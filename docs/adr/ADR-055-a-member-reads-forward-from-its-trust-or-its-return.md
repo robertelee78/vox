@@ -33,6 +33,12 @@ deleted; `vox trust add --history full` is removed.*
   164b); the moment before an author's node takes a return in, and two windows of a newcomer's
   first read, put in words; the owner's answers of 2026-11-28; and every proof change that belongs
   to this record, in the section "Amendment 2". Each amended place is marked.)*
+  *(Amended 2026-11-28, amendment 3, landed with pull request #1427, merge commit `56e7e0224`
+  on main: FO-15, a pending key delivery a member refused only with 0x23 is sent again as the same
+  bytes under the member's renewed debt; FO-16, the wait for a fresh one-time prekey ends only when
+  a frame is sealed; FO-17, a member's cached 'taken' answer does not outlive the key it stands for
+  (`exec/found-reds.md` entries 165 and 166); and what a member that trusts an author again is
+  owed, put in words, in the section "Amendment 3". Each amended place is marked.)*
 - **Date**: 2026-11-27
 - **Deciders**: Robert E. Lee
 - **Tags**: sender keys, leaving, rejoining, key deletion, history, migration, version cutover,
@@ -528,6 +534,11 @@ it because its proofs exposed them.
   still owed for posts written while the node was offline can arrive (the manual says so after
   `sec-code-4.md` finding 2).
 - A deleted key is never installed again on that node, whoever offers it.
+  *(Amended 2026-11-28, amendment 3, landed with #1427: this holds for a key deleted under R14
+  (FO-1), which leaves a tombstone. A member's untrust of an author deletes that author's
+  receivers with no tombstone (channel/pending_trust.rs:135-154, :221-227 at `b68b2f3cd`), and a
+  receiver that is absent can be installed again (channel/pending_package.rs:1222-1267), so after
+  a trust again such a key can be installed again (Amendment 3 (b bis) item 6).)*
 - Two computers on different versions exchange no history or keys with each other. While they are
   mixed, `vox status` on the updated computer shows, on the sync line of that room and peer, "last
   failure: that computer runs another Vox version; this computer exchanges no history or keys with
@@ -559,6 +570,9 @@ it because its proofs exposed them.
   "posts made meanwhile on either side are shown everywhere once the last one has updated"
   (`FwdProveUpdate.md`; its other wording, "A room exchanges nothing between computers until every
   computer in it runs v0.4.31", is room-wide and FO-10 item 4 says the refusal is per pair).
+  *(Amended 2026-11-28, amendment 3, landed with #1427: "a key this computer has deleted is never
+  installed again" holds for a key deleted under R14 (FO-1), which leaves a tombstone, not for the
+  receivers a member's untrust deletes, which leave none (Amendment 3 (b bis) item 7).)*
 
 ## (d) What is deliberately not built, and why
 
@@ -774,6 +788,12 @@ below ran on earlier trees, as named.
   key waits for the newcomer's fresh one-time prekey bundle (usually 0.3 to 2 s, bound 30 s), or it
   is refused before the newcomer has recorded the exchange and offered again after a 2 s backoff
   (Amendment 2 (b), "Two windows of a newcomer's first read").)*
+  *(Amended 2026-11-28, amendment 3, landed with #1427: "bound 30 s" bounds the key's wait for
+  that bundle while the newcomer is connected, not the key's delivery: the frame still needs the
+  author's room save, and a room whose save is busy without end has no bound (FO-16). A key
+  refused that way goes again as the same bytes, also when the newcomer's debt was owed anew
+  meanwhile, when FO-15's conditions hold; before, it was then selected afresh and waited for a
+  fresh bundle (Amendment 3 (a)).)*
 
 **Leaving and coming back** (`FwdProveRejoin.md`; second round `FwdProve2Rejoin.md`; file
 `a_room_can_be_left_and_ended_proof.rs` unless named):
@@ -1043,6 +1063,13 @@ pull request: they are in pull request #1424, with the other fixes of the sixth 
 resume step is removed there by the coordinating session's ruling, which the owner accepted on
 2026-11-27 (Amendment 2 (f)); `vox room read --history resume` after an interruption still has
 no proof in this release and is to be named in the release notes.
+*(Amendment 3, 2026-11-28:)* The last stretch of the release verifier's busy-room red, a newcomer's
+key delivered and never held by one member, is not established, and no act stages FO-15, FO-16
+or FO-17 (Amendment 3 (a) item 2.6 and (f)). The user-level check is the verifier's busy-room run
+in the macOS guest on a candidate that carries this change. It can be run only after this text
+has landed, so its result is recorded with the release (the release notes, "Tests"), not here. At
+filing, the only guest runs of this change are the trials of Amendment 3 (f), red on the member
+the journey pauses.
 
 ## Amendment 1 (2026-11-27): the key ledger is the set of generations each member has not acknowledged
 
@@ -1141,6 +1168,9 @@ acceptance queue in `simple-sync/review/STATE.md`. Code is cited by file and fun
      is kept in memory only: no delivery outlives the process, so nothing that survives a restart
      settles a debt. A refusal, a timeout, a cancelled or lost write and a publication settle
      nothing. That ends cause 1.
+     *(Amended 2026-11-28, amendment 3, landed with #1427: `r` is the revision the answered copy
+     was sent under. A delivery FO-15 rebinds is sent under the member's current revision, not
+     the one it was selected under; every other delivery as before.)*
   5. **A package in the log settles nothing.** It only makes a key available to a member that is
      not reachable; the generation stays in the member's set, and the next direct delivery carries
      it and settles it (`advance_owned_log_keys`, `actor/consent_release.rs`).
@@ -1652,6 +1682,12 @@ directories under `simple-sync/pull/runs/`. Nothing was built or run for this re
   the traced key receipt came 165 to 857 ms after the join (`FirstRead.md`, "Successor"). No run
   showed the fix's effect. The coordinating session's decision: "A change in the key paths whose effect no
   run shows is not landed". The owner's answer is in (e bis).
+  *(Amended 2026-11-28, amendment 3, landed with #1427: "up to 30 s" and window 1's "bound 30 s"
+  bound the wait for the bundle while connected, not the key's delivery. In the release verifier's
+  run in the macOS guest one old member did not hold a newcomer's key for over 100 s (Amendment 3
+  (a)). With FO-16 the frame goes, after the bound, at the next attempt the author's room save
+  admits; a room whose save is busy without end has no bound. Window 2's retry is the same bytes,
+  also under a debt owed anew meanwhile, when FO-15's conditions hold.)*
 
 **Also fixed in the same change** (not new rules of this record):
 
@@ -1706,6 +1742,9 @@ directories under `simple-sync/pull/runs/`. Nothing was built or run for this re
 - A newcomer's first read can miss a post written within about 2.5 s of its join, for a second or
   two, up to 30 s when its fresh key material is late; the release notes are to say so
   (`pr-body.md`, "Named, not fixed").
+  *(Amended 2026-11-28, amendment 3, landed with #1427: "up to 30 s" holds only while the
+  author's room save admits the key's frame; a room whose save is busy without end has no bound
+  (FO-16 item 4; Amendment 3 (a) item 1: over 100 s in the verifier's run).)*
 - After an author's node takes a returned member's return in, it seals the unexpired Session
   opening records again under the new drive generation, so the member can read those Sessions; in
   the moment before, it prepares nothing Session-related for that member. A room that met that
@@ -1752,6 +1791,9 @@ directories under `simple-sync/pull/runs/`. Nothing was built or run for this re
    accepted by the owner on 2026-11-28 ((e bis)).
 6. **A newcomer's first read can miss what is written in the first seconds after its join**
    ((b), "Two windows"): accepted by the owner, to be named, on 2026-11-28 ((e bis)).
+   *(Amended 2026-11-28, amendment 3, landed with #1427: "the first seconds" holds only while the
+   author's room save admits the key's frame; a room whose save is busy without end has no bound
+   (FO-16 item 4). What the owner accepted was put to him as "up to 30 s" ((e bis), (3)).)*
 
 ### (e bis) The owner's answers of 2026-11-28
 
@@ -1960,6 +2002,438 @@ text reports.
 
 - Merge commit `516c08746` of #1424 on main.
 
+## Amendment 3 (2026-11-28): a key delivery a member only refused with 0x23 is sent again as it is, the wait for a fresh one-time prekey ends when a frame is sealed, and a member's 'taken' answer does not outlive the key it stands for
+
+*(Added 2026-11-28, amendment 3. Landed with pull request #1427, merge commit `56e7e0224` on
+main. The change is the two commits `4541db4f3` and `b68b2f3cd` of branch `scratch/first-delivery`
+(`/opt/vox-worktrees/sweep6-land`) on main `2a19f5cf7`: 7 files, +107 −4, all under
+`crates/vox-core/src/node/`. This section is filed as its own documentation change.)* This
+section states FO-15, FO-16 and FO-17, puts in words one consequence of this record's rule that
+the change leaves as it is, and marks the places of this record it narrows. Sources, in
+`/opt/vox-evidence/v0431/`: `exec/found-reds.md` entries 165 (every row) and 166; under
+`release/journeys/`: `final-1-trace.md` (GuestBusy's trace of the release verifier's red),
+`KeyTurn.md` (the builders' record, all its sections: KeyTurn's, then KeyTurn2's from "Review
+fix" on), `KeyTurn-product.patch`, and the security reviews `KeyTurn-review-1.md` and
+`KeyTurn-review-2.md`. `KeyTurn-product.patch` is byte for byte `git diff origin/main -- crates`
+at `b68b2f3cd` (compared for this record). Code is cited by file:line at `b68b2f3cd`, under
+`crates/vox-core/src/node/` unless another root is given; a line marked "on main" is at
+`2a19f5cf7`. Lines of this record are those of this file at `2a19f5cf7`. Run labels are
+directories under `simple-sync/pull/runs/`, or under `release/journeys/KeyTurn/` where named.
+Nothing was built or run for this record.
+
+### (a) What was found
+
+1. **A newcomer's posts stayed unread on one old member for over 100 s on a slow machine**
+   (found-reds 165, first row; `final-1-trace.md`). The release verifier ran the busy-room journey
+   in the macOS guest on the installed binary of the release candidate `2a19f5cf7`: "RED PRODUCT:
+   … n-new acknowledged 100 posts since join; n-old2 shows none; … Timeline { held: Some(8),
+   grant: Some(12), key: None, shown: None }". n-new and n-old2 were two daemons of one guest,
+   directly connected the whole time (rtt 1 ms), and neither was the daemon the journey pauses.
+   The same journey was green on the host on the same product code (jrnS2). The trace's words
+   for what a person sees: "A newcomer's messages stay hidden for at least 70 s, and in this run
+   for over 100 s". Measured apart, in a separate later guest trial and the host run
+   busy100/run1 (not in the verifier's run and not in jrnS2): the loaded end-to-end post reply
+   times were about 0.5 s in the guest and about 0.1 s on the host: for an unpaused member under
+   the post-join load a mean of 689 ms (median 488) against 110 ms (median 52); a quiet post took
+   41 to 49 ms against 27 to 32 ms, and one full flush of a small file about 5.0 ms against 3.2 ms
+   (`spike-fix/report-2.md:116-134`, and its flush table at :9-10). How long a post save holds a
+   room's save slot was not measured.
+2. **The chain behind it**, traced on the host with the builder's throwaway slow-save apparatus
+   (`KeyTurn.md`, r1 and r2, "Cause") and read from the guest's logs (`final-1-trace.md`, "The
+   cause, as far as the evidence goes"):
+   1. **The first delivery was refused before anything was opened.** The newcomer's first direct
+      key to the member was answered 0x23 with no Respond stage on the member, so the one-time
+      prekey its opening named was never consumed and the member had no reason to publish a new
+      bundle. On the host the refusal came from the member's computer-wide publication lease, held
+      by a post of another node on the same computer (`begin_pending_maintenance`,
+      actor/maintenance_save.rs:859-871: "room publication is busy; retry this operation"); that
+      refusal is not parked, only a busy room save is, one key per room and sender
+      (actor/maintenance_save.rs:696-711). Which refusal the guest's member made (20:39:27.029) is
+      not established: its node logs nothing of inbound keys.
+   2. **The member's own fresh key renewed the debt's revision.** The newcomer then installed the
+      member's fresh key, which owes the member anew (`owed_again`,
+      channel/pending_package.rs:741-748) and moves its debt revision (`Ledger::apply`,
+      channel/pending_package.rs:283-284; `renew_history_debt`, channel.rs:5922-5925).
+   3. **The refused delivery was discarded.** On main a delivery whose debt revision moved is not
+      sent again, whatever its answers were (actor.rs:17654-17666 on main). The host trace:
+      "DISCARD delivery … key_changed=false rev 0->1".
+   4. **The fresh selection waited 30 s for a one-time prekey.** The selection named a one-time
+      prekey the newcomer had already used, and the member, which never consumed it, published no
+      new one, so the key could only wait out the connected bound (`ONE_TIME_WAIT_MS`,
+      actor.rs:324-327; actor.rs:15718-15728). Guest: the wait said at 20:39:29.335, the bound at
+      20:39:59.344.
+   5. **The wait restarted.** On main the selection cleared the wait (actor/session_save.rs:855
+      on main) before the frame's work was admitted; that work then found the room's save busy
+      and was refused (actor/maintenance_save.rs:712-718) with no retry state, silently for an
+      automatic pass (actor/consent_release.rs:836-842, `reject_owned_rekeys`,
+      actor/consent_release/rekeys.rs:743-745); the next pass found the spent prekey again and
+      began a second 30 s. Guest: the wait's words stayed in n-new's status until 20:40:32.4 and
+      were gone by 20:40:35.1, about 30 s after the bound fired (the trace's [INFERENCE],
+      "strongly supported").
+   6. **Not established: the last stretch**, 20:40:33 to the verdict at 20:41:08. No refusal,
+      timeout or write error is logged for the pair, and n-old2 never held the key; in the
+      ledger's words, "a delivery made 68 s after the join was still never held". It was not
+      reproduced: every slow-save run on the host (r1 to r3, f1 to f3 under
+      `release/journeys/KeyTurn/`) ended APPARATUS within about 5 s of the join, the harness's own
+      posters missing their one-second cadence, so none reached a product verdict. Nothing in this
+      amendment is shown to close it.
+
+   Separate, and not this record's: in the same run ten posts of the paused member were refused
+   after a 30 s wait (found-reds 165; measured apart).
+3. **A member's 'taken' answer could outlive the key it stood for** (found-reds 166; `KeyTurn.md`,
+   "Cached taken answer after untrust"; from code only, no run). On main: (i) author A writes
+   opening F of generation G under debt revision r; member B installs G, records F
+   (actor/package_save.rs:571-581) and answers KEY_TAKEN; A never gets the answer (a timeout or a
+   lost connection), and a delivery whose one-time prekey is named is kept and sent again as the
+   same bytes (actor.rs:12584-12604). (ii) B stops trusting A: B's trust save deletes A's
+   receivers in every room (channel/pending_trust.rs:135-154, :221-227), and B's record of F
+   stays, cleared only at lock (actor.rs:18429 on main). (iii) The resend reaches B, and B's
+   shortcut answers KEY_TAKEN from the record (actor/package_save.rs:1170-1176) ahead of the trust
+   gate (actor/package_save.rs:936-938), which would have answered 0x25 and made A owe B the
+   history again (actor.rs:12630-12637). (iv) A settles G for B under r (actor.rs:13058-13067), and
+   once no other member's set pins G, A may delete G's origin (`origins_needed`, channel.rs:4573;
+   FO-12 item 7) before B trusts A again; B then cannot read A's posts under G, ever. [INFERENCE,
+   the builder's: the timing of that deletion was not run.]
+4. **The first form of the fix was rejected in security review** (`KeyTurn-review-1.md`, at
+   `4541db4f3`): it reused a delivery while a copy was still queued or in flight, and counted an
+   end without an answer and a wrong byte as refusals ((g)).
+
+### (b) The rules as built
+
+- **FO-15. A pending delivery the member refused only with 0x23 is rebound to the member's
+  renewed debt and sent again as the same bytes.** *(Added 2026-11-28, amendment 3; found-reds
+  165; `KeyTurn.md`, "Product hunks" (a) and "Review fix"; reviewed in `KeyTurn-review-1.md` and
+  `KeyTurn-review-2.md`.)*
+  1. Where: `reserve_key_deliveries_waiting` (actor.rs:17611-17748), which both direct routes pass
+     before they reuse cached bytes: the rekey pass (actor/consent_release/rekeys.rs:415-417, the
+     reuse at :457-483) and the consent route (actor/consent_release/outbound.rs:43-54, the reuse
+     at :69-96, only while the delivery's revision is the member's current one). When the member's
+     debt was owed anew after a delivery was sealed, the delivery MUST be rebound to the current
+     revision, and sent again as its same bytes, only when all three hold (actor.rs:17694-17700):
+     1. **the release is identical**: the delivery's `key`, the `skdm_ref` of the key it carries
+        (actor.rs:96-98), is that of the key owed now (actor.rs:17657);
+     2. **every answer was a 0x23**: `untaken` (actor.rs:106-109) is set when the frame is sealed
+        (actor/consent_release/rekeys.rs:602-615; actor/consent_release/outbound.rs:277-290) and
+        survives an answer only when that answer is the member's authenticated stream reset with
+        0x23 (actor.rs:12606-12610, `delivery_answered`, actor.rs:17782-17798). Any other answer
+        clears it for good: a take (actor.rs:13005); a reset with any other code, 0x25 included; a
+        wrong byte ("answered N") and an end without an answer (`ENDED_UNANSWERED`), both of which
+        `refusal` counts as answered (pairwise_stream.rs:541-562); a lost connection or no answer
+        in time (pairwise_stream.rs:563-564);
+     3. **every copy was answered**: `copies` (actor.rs:110-111) counts a copy when its job is
+        handed to its writer's queue (`delivery_queued`, actor.rs:17761-17780, called at
+        actor/consent_release.rs:1154 and actor/consent_release/rekeys.rs:678 and :687, the last
+        inside the publication fence), and one answer to the delivery's opening takes one off
+        (actor.rs:17795). A job never handed to a queue is not counted.
+  2. Anything else MUST discard the delivery as before: a changed key, or a moved revision when
+     any condition above fails (actor.rs:17701-17709), after which the key is selected afresh
+     (actor/consent_release/rekeys.rs:485-490; actor/consent_release/outbound.rs:97-103). The
+     answers that discard a delivery whatever its revision still do: 0x22,
+     0x24 and 0x26, and a lost answer to a delivery whose one-time prekey is not yet named
+     (actor.rs:12584-12604). An answer from another delivery epoch is dropped (actor.rs:12568-12570,
+     :13002-13004), and a lock clears every delivery and moves the epoch (actor.rs:18455,
+     :18463-18464).
+  3. **What it rests on**: the member writes its taken record of an opening only together with
+     answering KEY_TAKEN, at the install's last stage (`Stage::Acknowledge`,
+     actor/package_save.rs:530, :571-592), and its cached-opening shortcut answers KEY_TAKEN too
+     (actor/package_save.rs:1170-1176). In the code's words (actor.rs:17684-17687): "a copy
+     answered by a reset with a code left no taken record, so this resend is not answered from
+     that shortcut; it is opened again through every gate, and a KEY_TAKEN for it is the member's
+     own install, settled under the revision it was sent with". The settlement is FO-12 item 4's,
+     unchanged, under the revision the resend's job carries (actor/consent_release/rekeys.rs:382,
+     :476; actor/consent_release/outbound.rs:64-68, :86; actor.rs:13058-13067;
+     channel/pending_text/consent_delivery.rs:70, :125). No refusal code is given only before the
+     opening is processed (`KeyTurn.md`, "Which refusals qualify"), so the rule MUST NOT be read as
+     resting on the refusal coming first.
+  4. **A 0x23 after an install**, in the code's words (actor.rs:17687-17691): "A 0x23 can also
+     follow an install whose later step failed: the member then holds the key with no taken
+     record; the resend is merged into the receiver it holds (or makes it again) and is answered
+     taken, or is refused 0x24 or 0x26 once a prekey it names is no longer kept, and then
+     discarded." The reviewer's: "installation alone creates no taken-opening cache; that cache is
+     written at final acknowledgement … A qualifying resend therefore runs the opening/install
+     gates again" (`KeyTurn-review-2.md`). On the member a one-time prekey consumed and still kept
+     is a reuse (prekeys.rs:421-422; channel/pending_package.rs:1471-1476), one not held is refused
+     0x26 (channel/pending_package.rs:1477), a signed prekey not held 0x24
+     (channel/pending_package.rs:1481-1482), and the install merges into the receiver held
+     (channel/pending_package.rs:1222-1250).
+  5. Only 0x23 qualifies: it is the code the chain of (a) item 2 met; 0x25 always comes after the
+     opening (actor/package_save.rs:936-938) and is left out (`KeyTurn.md`, "Qualifying class
+     built").
+  6. When it goes: at the next retry after the backoff (actor.rs:12730-12740), or at once when the
+     author installs the member's fresh key, which clears the backoff and starts the rekeys
+     (actor/package_save.rs:1088-1095). Both unchanged.
+- **FO-16. The wait for a fresh one-time prekey ends only when a frame is sealed.** *(Added
+  2026-11-28, amendment 3; found-reds 165; `KeyTurn.md`, "Product hunks" (b); reviewed in
+  `KeyTurn-review-1.md` and `KeyTurn-review-2.md`.)*
+  1. A frame's selection MUST NOT end its wait: only a key package's selection
+     (`offline_to_signed`) clears it there, as before (actor/session_save.rs:855-861). A frame's
+     wait ends in `key_left` (actor.rs:15677-15688) when the frame is sealed
+     (actor/consent_release/rekeys.rs:616; actor/consent_release/outbound.rs:291); as before, also
+     when a bundle naming a fresh one-time prekey is there (actor.rs:15705-15709), when the member
+     is not connected (actor.rs:15729-15730), and at lock (actor.rs:18458).
+  2. A selection or framing refused on this node, the room's save busy
+     (actor/maintenance_save.rs:712-718) or its publication lease held (:859-871), keeps its wait.
+     The next pass, which the one-second tick runs (actor.rs:194, :8744, :8832), finds the bound
+     already waited out and goes on the signed prekey at once (actor.rs:15720-15723,
+     :15738-15740), not after a second 30 s.
+  3. Unchanged: the connected bound of 30 s before the signed prekey, said once (actor.rs:324-327,
+     :15718-15728; ADR-030 S-5); the backoff after a refusal by the member, 2, 4 and then 8 s
+     (actor.rs:12730-12740); a key package's selection (actor/session_save.rs:827-833, :859-861).
+  4. **A room whose save is busy without end still has no bound on when the key is delivered**:
+     each pass can meet the busy save again. The reviewer: "A perpetually busy room still has no
+     delivery-time guarantee" (`KeyTurn-review-1.md`).
+- **FO-17. A member's cached 'taken' answer is kept only while the key it stands for can still be
+  held.** *(Added 2026-11-28, amendment 3; found-reds 166; `KeyTurn.md`, "Cached taken answer
+  after untrust", its option (a); reviewed in `KeyTurn-review-2.md`.)*
+  1. The record (`taken_deliveries`, actor.rs:7234-7243): per room and peer, the hashes of the
+     openings taken here, at most 64 (actor.rs:329-333), written only with the KEY_TAKEN answer
+     (actor/package_save.rs:571-592), and answered from ahead of every gate
+     (actor/package_save.rs:1170-1176).
+  2. When a keyring is installed, the records of every peer this node no longer trusts MUST be
+     dropped (`install_owned_policy`, actor/trust_save.rs:646-651): an untrust and any other
+     keyring change. An author no longer trusted has its keys deleted in every room by the trust
+     save (channel/pending_trust.rs:135-154, :221-227), with no tombstone. A resend of its
+     delivery is then answered from no record: it takes the member's normal path. Respond can
+     refuse it 0x26, a one-time prekey not held, or 0x24, a signed prekey not held
+     (channel/pending_package.rs:1471-1482); once it is opened, the gates can refuse it 0x23, a
+     locked node or no version-3 exchange on the connection (actor/package_save.rs:926-935); only
+     when opening and those gates pass is it refused 0x25 while A is untrusted
+     (actor/package_save.rs:936-938). On the author none of these settles the key, and the debt
+     stays owed (actor.rs:12626-12629). After 0x26 or 0x24 the delivery is discarded and the key
+     is selected afresh (actor.rs:12593-12604). After 0x23 it is kept and sent again as the same
+     bytes after the backoff (actor.rs:12730-12740), rebound under FO-15 if the debt was owed anew
+     meanwhile. After 0x25 the history is owed again and the debt revision renewed
+     (actor.rs:12630-12637; channel.rs:6837-6843, :5466-5467), so the delivery, its `untaken`
+     cleared, is discarded at the next pass and the key selected afresh (actor.rs:17701-17709).
+     Once trusted again, a resend goes through every gate, as in FO-15 item 4.
+  3. A purged room's records MUST go with the copy (`finish_saved_purge`,
+     actor/leave_save.rs:1187-1192), after a purge that succeeded (a failed one returns before,
+     :1176-1186); the purge is that of a leave and of a room end (actor/leave_save.rs:87-103,
+     :964-966, :980).
+  4. Lock clears every record, as before (actor.rs:18511).
+  5. A key the deletion of FO-1 (R14) removes keeps its record, by design (actor.rs:7241-7242):
+     that deletion writes an exact tombstone in the same batch
+     (channel/pending_key_prune.rs:537-559), and the opening path answers a tombstoned generation
+     as taken with nothing installed (channel/pending_package.rs:1159-1177), so the record answers
+     what the normal path would.
+  6. The shortcut still answers ahead of the other gates, the version-3 connection check among
+     them (actor/package_save.rs:932-935); it installs nothing, so it gives no key (`KeyTurn.md`,
+     "Why (a) and not (b) as well"). That this closes the fault of (a) item 3 rests on the code;
+     no act stages it ((f)).
+- **What a member that trusts an author again is owed.** *(Added 2026-11-28, amendment 3; not
+  changed by it; `KeyTurn.md`, "What B is owed after it trusts A again" and its "Observation";
+  `KeyTurn-review-2.md`, "Previously genuine acknowledgement".)* When B's genuine KEY_TAKEN
+  settled G under the still-current debt revision before B stopped trusting A, A MAY delete G's
+  origin once every entitled, non-excluded member has
+  acknowledged it and it is not the live one (`origins_needed`, channel.rs:4560-4578; FO-12 item
+  7). A take does not settle by itself: it starts the receipt's save (actor.rs:13058-13067;
+  actor/consent_release.rs:176-214), which a busy room save can refuse, and then nothing is
+  settled (actor/maintenance_save.rs:696-718; actor/consent_release.rs:830-835); a revision no
+  longer current settles nothing (channel/pending_text/consent_delivery.rs:70-74, :125-139). B's
+  untrust deleted its receiver of G (channel/pending_trust.rs:135-154), with no tombstone:
+  that deletion is not R14's. When B trusts A again, A owes B anew on B's 0x25
+  (actor.rs:12630-12637), when it installs B's fresh key (`owed_again`,
+  channel/pending_package.rs:736-748) or at a session reset (channel/pending_package.rs:521-527),
+  and each of these owes at most every generation from B's entitlement on **that A still
+  retains**, and the live one (`owed_anew`, channel/pending_package.rs:750-765;
+  `entitled_generations_of`, channel.rs:6845-6859; `entitled_generations`,
+  channel.rs:1726-1746). So what A sealed under a G
+  it has deleted is not readable to B again: nothing owes it, and only A could release it. This is
+  the design's, and it MUST NOT be read as a fault of FO-17. The reviewer: "subsequent deliberate
+  untrust/key deletion does not invalidate that acknowledgement retrospectively. Retrust renews
+  debt only for retained entitled generations …; it cannot resurrect pruned origins. This is an
+  existing forward-only deletion consequence, not a new security fault."
+  1. It follows from this record's forward-only rule on A's side: FO-1 ("A deleted key stays
+     deleted"), FO-12 item 7, the coordinating session's reading that an old key "is never handed
+     back" (line 105), and (c)'s "That is final … for posts under a deleted key" (lines 526-527).
+  2. The existing text does not name the case. The re-trust sentences (FO-5, lines 329-341; (c),
+     lines 506-508) and Amendment 2's (e) item 5 and (e bis) (2) (lines 1750-1752, 1762-1764) are
+     about the author's trust of a member, not a member's trust of the author.
+  3. Two sentences of the body promise more than the code, and are marked: (c)'s "A deleted key is
+     never installed again on that node, whoever offers it" (line 530) and, in its release-notes
+     bullet, "a key this computer has deleted is never installed again" (lines 556-557). The code
+     keeps that guarantee for a deletion under R14, which leaves a tombstone (FO-1 item 2), not for
+     the deletion at an untrust, which leaves none (channel/pending_trust.rs:135-154, :221-227): an
+     absent receiver can be installed again (channel/pending_package.rs:1222-1267). Two more read
+     close, and the code implements the narrower reading of each: FO-12 item 2's "add the entitled
+     generations and the live one" (lines 1126-1127) does not say "retained", and the code adds
+     only retained ones (channel.rs:1736-1741), as FO-12 item 1 says ("owing every retained
+     generation its entitlement allows through the live one", lines 1110-1111); and the reading "A
+     key of a superseded generation is deleted once its holder has read what was written under it"
+     (lines 104-105) describes R14's deletion, not the deletion at an untrust, which this record
+     does not describe elsewhere and which the code also makes.
+  4. Whether B still shows posts under G that it showed before its untrust was not read for this
+     record.
+
+### (b bis) The places of this record it narrows
+
+Each is marked where it stands, and its text stays beside the mark.
+
+1. Amendment 1, FO-12 item 4 (lines 1135-1138): "An authenticated direct answer that the member
+   took generation `g` …, selected under the member's debt revision `r`, removes exactly `g` from
+   that set, and only while `r` is still current". Narrowed: `r` is the revision the answered copy
+   was sent under; a delivery FO-15 rebinds is sent under the current revision, not the one it was
+   selected under.
+2. The body, (f), Amendment 2's mark (lines 773-776): "the key waits for the newcomer's fresh
+   one-time prekey bundle (usually 0.3 to 2 s, bound 30 s), or it is refused before the newcomer
+   has recorded the exchange and offered again after a 2 s backoff". Narrowed: 30 s bounds the
+   wait while connected, not the delivery (FO-16); the offer again is the same bytes, also under a
+   renewed debt, when FO-15's conditions hold.
+3. Amendment 2 (b), "Two windows of a newcomer's first read" (lines 1633-1643): "up to 30 s when
+   its fresh key material is late"; window 1's "bound 30 s (then the key goes on the signed
+   prekey)"; window 2's "a key sent between the two is refused (0x23) and retried after a 2 s
+   backoff". Narrowed as item 2, with the verifier's run of (a) item 1; the mark stands after the
+   section's last paragraph.
+4. Amendment 2 (c) (lines 1706-1708): "A newcomer's first read can miss a post written within about
+   2.5 s of its join, for a second or two, up to 30 s when its fresh key material is late".
+   Narrowed: only while the author's room save admits the frame (FO-16 item 4).
+5. Amendment 2 (e) item 6 (lines 1753-1754): "A newcomer's first read can miss what is written in
+   the first seconds after its join". Narrowed as item 4.
+6. The body, (c) (line 530): "A deleted key is never installed again on that node, whoever offers
+   it." Narrowed: for a deletion under R14, which leaves a tombstone; not for the receivers a
+   member's untrust deletes, which can be installed again after a trust again.
+7. The body, (c), the release-notes bullet (lines 556-557): "a key this computer has deleted is
+   never installed again". Narrowed as item 6.
+
+Not amended: (e bis) records what was put to the owner, "up to 30 s", and his answer; this
+amendment records no new answer of his ((e) item 4).
+
+### (c) What a person sees
+
+- A newcomer's key that a member refused once with 0x23, while the newcomer took that member's
+  fresh key, goes again as it was at the next retry, instead of waiting up to 30 s for a fresh
+  one-time prekey bundle the member had no reason to publish.
+- After the 30 s wait for a bundle, a key whose frame met the author's busy room save goes at the
+  next attempt the save admits, not after a second 30 s. On a computer whose room save stays busy,
+  `vox status` can still show the key waiting, with no end (FO-16 item 4).
+- No new words: the change adds no status text, log line or refusal code
+  (`KeyTurn-product.patch`).
+- FO-17 changes nothing a person is shown in an ordinary run; its effect is on the fault of (a)
+  item 3.
+
+### (d) What is deliberately not built
+
+- **No fix for the last stretch** of (a) item 2.6: its cause is not established (`KeyTurn.md`,
+  "Product hunks" (c)).
+- **The asker still records the version-3 exchange at the end of each round**, not when the reply
+  arrives (`KeyTurn.md`, "Product hunks" (d): "Not built … not small"); window 2 of Amendment 2
+  stays.
+- **0x25 does not qualify** for FO-15 (item 5).
+- **No taken record carries its author and generation, and the gates do not move in front of the
+  shortcut** (`KeyTurn.md`, option (b)).
+- **Every KeyNotTaken is still said once per reason** (actor.rs:12741-12751): the trace's optional
+  evidence change is not built.
+- **No act and no test knob** for the blocker path or the cached-answer fault ((f)).
+
+### (e) What it costs
+
+1. **A room whose save is busy without end still has no delivery-time bound** (FO-16 item 4).
+2. **A member that stops trusting an author and trusts it again cannot read what the author sealed
+   under a generation it has since deleted** ((b), "What a member that trusts an author again is
+   owed"): unchanged, named here.
+3. **A member whose keyring changes drops its taken records for every peer it no longer trusts**:
+   a resend from such a peer takes the member's normal path, and is refused 0x26, 0x24 or 0x23
+   before the trust gate or 0x25 at it while the peer is untrusted, none of which settles the key
+   (FO-17 item 2); after a trust again it is a reuse of its one-time prekey or is refused 0x24 or
+   0x26 and then selected afresh (FO-15 item 4).
+4. **The owner's acceptance of a newcomer's first-read window** ((e bis), answer (3)) was asked as
+   "up to 30 s"; the run of (a) item 1 was over 100 s, and this amendment records no new answer of
+   the owner. The change is made so that the window is no longer the compounded one of (a) item 2:
+   a key refused only with 0x23 is no longer discarded and selected afresh under a renewed debt
+   (FO-15), and the 30 s wait for a fresh one-time prekey is no longer started again by a frame
+   refused on the author's node (FO-16). What the code bounds is the connected wait for that
+   bundle, 30 s; it does not bound the delivery, which still needs the author's room save, so a
+   room whose save is busy without end has no bound (FO-16 item 4).
+
+### (f) Proof
+
+Each run below was one run; the results are as `KeyTurn.md` records them, except p2 and lint2,
+read from their own files for this record.
+
+- **The fix's first form**, before the review fix (`release/journeys/KeyTurn/p1/tree.patch`):
+  the busy-room journey on the host, p1, exit 0, `test result: ok`; join to the old member
+  holding n-new's key 4501 to 19790 ms (n-old3 shown at 13431 ms with no `no_key_owed` mark), and
+  no "before" figure from a slow host run. Green on the same tree: kta keep
+  (`an_author_keeps_a_key_only_while_a_member_still_needs_it`), ktb back
+  (`a_member_that_comes_back_reads_forward_from_each_return`) and rejn
+  (`a_node_that_left_rejoins_and_posts_at_once`), ktc rst and crsh
+  (`a_taken_first_key_is_not_sent_again_after_a_restart`, `…_after_a_crash`), ktd offl
+  (`keys_reach_an_offline_member_through_an_always_on_member`).
+- **With the review fix, before FO-17**: k2a rst and crsh, k2b keep, k2c
+  (`a_retrust_does_not_inherit_a_withdrawn_key`,
+  `a_retrust_through_the_log_does_not_inherit_a_withdrawn_key_either`), k2d back: each exit 0.
+- **With both fixes, the tree of `KeyTurn-product.patch`**: k4a rst (44.52 s) and crsh (50.73
+  s), k4b keep (84.97 s), k4c rtd (27.25 s) and rtl (55.79 s), k4d back (152.94 s), k4e del
+  (`a_member_deletes_another_members_key_once_it_has_read_everything_sealed_under_it`, 84.70 s):
+  each exit 0, "test result: ok. 1 passed".
+- **The slow-save proof on the host: NO RESULT.** r1 to r3 (without the fix) and f1 to f3 (with
+  its first form) ended APPARATUS on the harness's cadence check, at 400 ms and at 200 ms.
+- **With both fixes, the busy-room journey on the host**, p2 (`release/journeys/KeyTurn/p2/`, its
+  `tree.patch` byte for byte `KeyTurn-product.patch`; exit 0): "GREEN: RG-1 apparatus_smoke=false;
+  every member shown both ways; every post each member is owed (of 3618 acknowledged) shown on it
+  after authors stop; daemons=4 anchor_processes=1 run=167.19990325s"
+  (`KeyTurn/p2/paused/receipt.log:629017`).
+- **Lint on `b68b2f3cd`**, lint2 (`KeyTurn/lint2/run.log`): "fmt=0 diffs=0",
+  "clippy-default=0 errors=0", "clippy-mutant-sender=0 errors=0", "clippy-test-knobs=0 errors=0",
+  "clippy-optional-proofs=0 errors=0".
+- **Compile checks**, as the builders report them on each tree: `cargo check --workspace` and
+  `cargo check --workspace --tests --features test-knobs`, exit 0, 0 warnings.
+- **Not shown by any run**: no act stages the blocker path (a 0x23 at the Respond admission,
+  then a renewed debt), so FO-15 is not seen engaged ("The blocker path itself … is not re-proved
+  by these acts"); none stages FO-16's attempt after the bound; none stages FO-17 or the fault of
+  (a) item 3 (`KeyTurn.md`, "Proof": the closest act, `a_retrust_does_not_inherit_a_withdrawn_key`,
+  would need a B→A-only freeze timed after B's install, a deletion of G before B's fresh key
+  reaches A, and B's failed read; not built). The acts above and p2 guard what the change must not
+  break.
+- **Guest trials, not the verifier's run and not this record's proof**
+  (`release/journeys/spike-fix/report.md` and `report-2.md`; found-reds 165, the guest spike row): a local build of
+  the change's first form, `4541db4f3`, before the review fix and FO-17, with the installer and
+  its Developer ID checks bypassed; the second trial reused that binary with the guest's disk in
+  its fsync mode. n-old2, which never showed the newcomer in the verifier's run, showed it both
+  ways by join+12.979 s in the first trial (10.058 s in the second), and all seven members that
+  are not paused by join+15.990 s (10.867 s in the second). Both trials stayed RED on the member
+  the journey pauses, which this amendment does not claim to fix: "RED PRODUCT:
+  apparatus_smoke=false; refused 0 of 7 joins: []; 20 posts refused; 0 other commands refused;
+  tail=n-new acknowledged 103 posts since join; y1 shows none; …" (`report.md:8`) and "RED
+  PRODUCT: apparatus_smoke=false; refused 0 of 7 joins: []; 1 posts refused; 0 other commands
+  refused; tail=y1 acknowledged 104 posts since join; n-new shows none; …" (`report-2.md:20`).
+- **The user-level check of (a) item 1** is the release verifier's busy-room run in the macOS
+  guest on a candidate that carries this change. It can be run only after this text has landed;
+  its result is recorded with the release (the release notes, "Tests"), not here.
+
+### (g) Reviews
+
+Both by SecKeyDebt, source review only.
+
+1. `KeyTurn-review-1.md`, at `4541db4f3`: **REJECT**, "one P1 history-loss race": "`untaken`
+   starts true when framed and remains true while an answer is outstanding. It therefore does not
+   prove that the receiver lacks a taken-opening record." Its smallest fix: "forbid cross-revision
+   reuse while any copy remains queued/in flight; require completed explicit refusals for reuse.
+   Also distinguish unanswered FIN/wrong-byte outcomes from explicit refusals". On the wait: "the
+   connected 30-second fallback remains; local framing-admission failure no longer restarts it. A
+   perpetually busy room still has no delivery-time guarantee." Fixed by `copies` and the 0x23
+   class (FO-15 item 1); reading the code for it, the builder found the shortcut's fault on main
+   (found-reds 166), fixed by FO-17.
+2. `KeyTurn-review-2.md`, the revised patch (7 files): **ACCEPT**, "No remaining patch-introduced
+   blocker found", with the words quoted in FO-15 item 4 and in (b), "What a member that trusts an
+   author again is owed"; "These conclusions rest on source reading alone. I ran no builds,
+   tests, or reproductions; the recorded runs are builder evidence, not independently verified
+   here."
+
+### (h) Built
+
+Branch `scratch/first-delivery` (`/opt/vox-worktrees/sweep6-land`) on main `2a19f5cf7`:
+`4541db4f3` (FO-15's first form and FO-16) and `b68b2f3cd` (the review fix and FO-17), both
+"local only". Files: `actor.rs`, `actor/consent_release.rs`, `actor/consent_release/outbound.rs`,
+`actor/consent_release/rekeys.rs`, `actor/leave_save.rs`, `actor/session_save.rs` and
+`actor/trust_save.rs`, under `crates/vox-core/src/node/`. No proof file, test knob, manual page or
+user-facing text changes. The builders report the compile checks of (f); lint2 is clean on
+`b68b2f3cd` ((f)).
+
+### Landing
+
+- Landed with pull request #1427; merge commit `56e7e0224` on main.
+
 ## Links
 
 - `/opt/vox-evidence/v0431/exec/deviations.md` (the 2026-11-27 sections)
@@ -1976,3 +2450,7 @@ text reports.
   `release/owed/Trace145c.md`, `Trace145d.md`; `exec/found-reds.md` entries 145, 154, 155, 158
   to 162, 164a and 164b (amendment 2); `release/regress6/FirstRead.md`, `KeyPrune.md`,
   `jrnS2/`; pull request #1424, branch `scratch/sweep6-land` (`/opt/vox-worktrees/sweep6-land`)
+- `/opt/vox-evidence/v0431/release/journeys/` (`final-1-trace.md`, `KeyTurn.md`,
+  `KeyTurn-product.patch`, `KeyTurn-review-1.md`, `KeyTurn-review-2.md`, `KeyTurn/`);
+  `exec/found-reds.md` entries 165 and 166 (amendment 3); branch `scratch/first-delivery`
+  (`/opt/vox-worktrees/sweep6-land`); pull request #1427
