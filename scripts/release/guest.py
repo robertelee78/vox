@@ -29,6 +29,7 @@ def main():
     p.add_argument("--candidate-name")
     p.add_argument("--candidate-dist", type=Path)
     p.add_argument("--readiness-only", action="store_true")
+    p.add_argument("--root-disk-opts", help="start only: passed to tart run as --root-disk-opts=<value>")
     args = p.parse_args()
     lock = Path("/tmp/vox-guest.lock/owner")
     if not lock.is_file() or not lock.read_text().startswith("rg15 "):
@@ -41,8 +42,10 @@ def main():
         if str(machine.get("State", machine.get("state"))).lower() != "stopped":
             raise RuntimeError("APPARATUS: guest already running; do not borrow an unowned run")
         log = (state / "tart.log").open("wb")
-        child = subprocess.Popen(["tart", "run", VM, "--no-graphics", "--no-clipboard", "--no-audio", "--no-usb-accessories"],
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        run = ["tart", "run", VM, "--no-graphics", "--no-clipboard", "--no-audio", "--no-usb-accessories"]
+        if args.root_disk_opts:
+            run.append(f"--root-disk-opts={args.root_disk_opts}")
+        child = subprocess.Popen(run, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         (state / "tart.pid").write_text(str(child.pid))
         (state / "started-here").write_text(str(child.pid))
         for _ in range(120):
