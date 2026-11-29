@@ -283,6 +283,8 @@ impl Node {
                         reservation,
                         opening: frame.opening,
                         revision,
+                        untaken: true,
+                        copies: 0,
                         prekey: prekey.clone(),
                     },
                 );

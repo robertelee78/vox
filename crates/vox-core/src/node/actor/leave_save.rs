@@ -1188,6 +1188,8 @@ impl Node {
         self.delivery_reserved.retain(|(r, _, _), _| r != room);
         self.key_waiting.retain(|(r, _), _| r != room);
         self.key_delivery_settling.retain(|(r, _)| r != room);
+        // The copy that took them is gone: no taken delivery of it is answered again.
+        self.taken_deliveries.retain(|(r, _), _| r != room);
         self.refresh_network_view().await;
         self.publish().await;
         let _ = self
