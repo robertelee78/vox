@@ -1151,6 +1151,7 @@ impl Node {
                         .keys_in_flight
                         .entry((room, continuation.target))
                         .or_default() += 1;
+                    Self::delivery_queued(&mut self.deliveries, continuation.target, &job);
                     queue.send(job);
                     self.after_owned_consent_enqueue(
                         room,

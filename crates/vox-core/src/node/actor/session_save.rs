@@ -852,7 +852,13 @@ impl Node {
             }
         };
         let selected = self.reserve_owned_outbound(context, bundle, target)?;
-        self.one_time_waits.remove(&(*room, target));
+        // A key package's wait for a fresh one-time prekey ends with its selection. A frame's
+        // ends when the frame is sealed (`key_left`): selected, it still needs the room's save,
+        // and one that found it busy is selected again at the next tick past the bound it has
+        // waited out, not after a second one.
+        if offline_to_signed {
+            self.one_time_waits.remove(&(*room, target));
+        }
         Some(selected)
     }
 

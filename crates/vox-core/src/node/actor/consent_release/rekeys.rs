@@ -608,6 +608,8 @@ impl Node {
                         reservation,
                         opening: frame.opening,
                         revision: target.revision,
+                        untaken: true,
+                        copies: 0,
                         prekey: prekey.clone(),
                     },
                 );
@@ -670,8 +672,10 @@ impl Node {
                 .insert(pair, (watched, !target.all_sent));
         }
         let jobs = std::mem::take(&mut target.jobs);
+        let peer = target.peer;
         let published = if target.live.is_some() {
             for (queue, job) in jobs {
+                Self::delivery_queued(&mut self.deliveries, peer, &job);
                 queue.send(job);
             }
             true
@@ -680,6 +684,7 @@ impl Node {
                 .and_then(|authority| {
                     authority.publish(|| {
                         for (queue, job) in jobs {
+                            Self::delivery_queued(&mut self.deliveries, peer, &job);
                             queue.send(job);
                         }
                         true

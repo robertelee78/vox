@@ -100,8 +100,15 @@ struct Delivery {
     reservation: DeliveryReservation,
     opening: Digest32,
     /// The revision of the member's key debt the key was selected under: a delivery from
-    /// before the debt was owed anew is not resent (`ChannelState::history_revision`).
+    /// before the debt was owed anew is not resent (`ChannelState::history_revision`), unless
+    /// it is `untaken` with no `copies` out.
     revision: u64,
+    /// Every copy of these bytes answered so far came back as a stream reset with
+    /// [`crate::node::pairwise_stream::KeyRefusal::NotAccepted`] (`0x23`): no taken, no lost
+    /// write, no timeout, no end without an answer, no wrong byte, no other code.
+    untaken: bool,
+    /// Copies of these bytes queued to a writer whose answer has not come back yet.
+    copies: u32,
     /// Shared with every queued copy until the opening is first written or retired.
     prekey: Option<prekeys::OneTimeReservation>,
 }
@@ -7228,7 +7235,11 @@ pub struct Node {
     /// opening, newest last, at most [`TAKEN_DELIVERIES_KEPT`] a pair. A slot of their own (W-3):
     /// kept in [`Self::accepted_hello`], a delivery would evict the long-lived session's replay
     /// pin. A sender resends a delivery's exact bytes until it hears `KEY_TAKEN` (D-4), so a
-    /// replay of one already taken is answered that, with nothing opened.
+    /// replay of one already taken is answered that, with nothing opened. **A record never
+    /// outlives the key it stands for**: it goes with the peer's trust (`install_owned_policy`,
+    /// where its keys are deleted) and with the room's copy (`finish_saved_purge`), and at
+    /// lock. A key deleted because it is no longer needed (R14) keeps its record: its tombstone
+    /// is answered taken by the opening path too.
     taken_deliveries: BTreeMap<(Digest32, Digest32), std::collections::VecDeque<Digest32>>,
     /// Sessions this node kept against a peer's competing hello, whose peer must now
     /// be sent this node's hello so it adopts the same session; drained on the tick.
@@ -12592,6 +12603,11 @@ impl Node {
                             self.delivery_reserved.insert(delivery, old.reservation);
                         }
                     }
+                    self.delivery_answered(
+                        delivery,
+                        opening,
+                        answered && refused_as(KeyRefusal::NotAccepted),
+                    );
                 }
                 // The exact release this answer is for: the key the delivery carried.
                 let offered = self
@@ -12986,6 +13002,7 @@ impl Node {
                 if epoch != self.delivery_epoch {
                     return;
                 }
+                self.delivery_answered((channel_id, peer, chain_id), opening, false);
                 let current = removal_generation.zip(self.profile.as_ref()).is_some_and(
                     |(generation, profile)| {
                         crate::node::channel::governance::removal_generation(
@@ -15657,11 +15674,14 @@ impl Node {
         }
     }
 
-    /// A delivery to `target` opened: what made its key wait for a bundle is over.
+    /// A delivery to `target` opened: what made its key wait for a bundle is over, and so is its
+    /// wait for a fresh one-time prekey ([`ONE_TIME_WAIT_MS`]), which a frame selected but never
+    /// sealed does not end.
     fn key_left(&mut self, channel_id: &Digest32, target: Digest32) {
         let pair = (*channel_id, target);
         self.key_waits_said.remove(&pair);
         self.key_waiting.remove(&pair);
+        self.one_time_waits.remove(&pair);
         if let Some(net) = self.net.as_ref() {
             net.forget_prejoin(channel_id, &target);
         }
@@ -17655,6 +17675,29 @@ impl Node {
                 // Nor is a delivery from before the member's debt was owed anew resent: it
                 // may be answered taken without opening anything (W-3), and the member may
                 // no longer hold what it took then.
+                //
+                // **Except one whose every copy the member refused with 0x23, none still out**:
+                // it carries this same release again, under the debt as it stands now. Selected
+                // afresh instead, it would name a new one-time prekey and wait for one. Sound
+                // because the member writes its taken record of an opening only together with
+                // answering KEY_TAKEN (`package_save` `Stage::Acknowledge`), and its cached-opening
+                // shortcut answers KEY_TAKEN too: a copy answered by a reset with a code left no
+                // taken record, so this resend is not answered from that shortcut; it is opened
+                // again through every gate, and a KEY_TAKEN for it is the member's own install,
+                // settled under the revision it was sent with. A 0x23 can also follow an install
+                // whose later step failed: the member then holds the key with no taken record;
+                // the resend is merged into the receiver it holds (or makes it again) and is
+                // answered taken, or is refused 0x24 or 0x26 once a prekey it names is no longer
+                // kept, and then discarded. A copy queued or in flight, a lost write, a
+                // timeout, an end without an answer, a wrong byte or any other code proves no
+                // such thing: that delivery is discarded as before.
+                if let Some(d) = self
+                    .deliveries
+                    .get_mut(&id)
+                    .filter(|d| d.key == key_ref && d.untaken && d.copies == 0)
+                {
+                    d.revision = revision;
+                }
                 if self
                     .deliveries
                     .get(&id)
@@ -17713,6 +17756,45 @@ impl Node {
         self.key_delivery_settling.insert((channel_id, target));
         *self.keys_in_flight.entry((channel_id, target)).or_default() += 1;
         self.delivery_epoch
+    }
+
+    /// One more copy of the delivery `job` carries to `target` is queued to its writer: until
+    /// its answer comes back, the member may have taken it. Over the map alone, so a queue send
+    /// inside a publication fence can count it.
+    fn delivery_queued(
+        deliveries: &mut BTreeMap<(Digest32, Digest32, u64), Delivery>,
+        target: Digest32,
+        job: &PairwiseJob,
+    ) {
+        if let AfterWrite::Key {
+            chain_id, opening, ..
+        } = job.after
+        {
+            if let Some(d) = deliveries
+                .get_mut(&(job.channel_id, target, chain_id))
+                .filter(|d| Some(d.opening) == opening)
+            {
+                d.copies += 1;
+            }
+        }
+    }
+
+    /// The answer to one copy of `delivery`'s `opening` came back: `refused_not_yet` only for
+    /// the member's stream reset with 0x23 (`Delivery::untaken`).
+    fn delivery_answered(
+        &mut self,
+        delivery: (Digest32, Digest32, u64),
+        opening: Option<Digest32>,
+        refused_not_yet: bool,
+    ) {
+        if let Some(d) = self
+            .deliveries
+            .get_mut(&delivery)
+            .filter(|d| Some(d.opening) == opening)
+        {
+            d.copies = d.copies.saturating_sub(1);
+            d.untaken &= refused_not_yet;
+        }
     }
 
     /// **A port with no connection reaches its peer** (ADR-025 D2, #246), as on main. A room's

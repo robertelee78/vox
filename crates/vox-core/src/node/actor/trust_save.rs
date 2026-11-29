@@ -644,6 +644,11 @@ impl Node {
                 .retain(|(_, peer)| peer != target);
         }
         self.trust = saved.trust;
+        // An author no longer trusted has its keys deleted in every room (`TrustWrite::Delete`),
+        // so its taken deliveries stand for nothing held: a resend is opened, refused 0x25 while
+        // untrusted, which owes the history again (V210-118), instead of answered taken.
+        self.taken_deliveries
+            .retain(|(_, peer), _| self.trust.is_trusted(peer));
         self.trust_incarnation = saved.incarnation;
         // The private serve's Drive holders and their incarnation move together, at once, and
         // every open room's tellers decide again what they tell (permission news).
