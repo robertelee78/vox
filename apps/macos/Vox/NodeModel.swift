@@ -1166,6 +1166,11 @@ final class NodeModel: ObservableObject {
     @Published private(set) var health: [HealthNotice] = []
     @Published private(set) var recovered: [HealthNotice] = []
     @Published private(set) var logPath: String?
+    /// Dismiss only the current problem keys, for this launch. A new or recurring key resurfaces.
+    @Published private(set) var healthDismissed: Set<String>?
+    var problemWords: String { health.count == 1 ? "1 problem" : "\(health.count) problems" }
+    func dismissHealth() { healthDismissed = Set(health.lazy.map(\.key)) }
+    func showHealth() { healthDismissed = nil }
 
     func roomHealth(_ room: String) -> String? {
         guard daemonReachable else { return nil }
@@ -1181,6 +1186,11 @@ final class NodeModel: ObservableObject {
             if report.unhealthy != health { health = report.unhealthy }
             if report.recovered ?? [] != recovered { recovered = report.recovered ?? [] }
             if report.log_path != logPath { logPath = report.log_path }
+            if let dismissed = healthDismissed {
+                let keys = Set(report.unhealthy.lazy.map(\.key))
+                let kept = keys.isSubset(of: dismissed) ? keys : nil
+                if kept != dismissed { healthDismissed = kept }
+            }
         } catch {
             reportBackground(error)
         }
