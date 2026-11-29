@@ -18843,8 +18843,12 @@ impl Node {
                         me,
                         now_ms,
                         paused_legacy_owner,
+                        // Called while the room's upgrade holds the store's writer (a batch is
+                        // open): it must never wait on the actor or the runtime, whose workers
+                        // may themselves be waiting for that writer. A line that finds the
+                        // queue full is dropped; the daemon log has it, and the next replaces it.
                         &mut |what: &str| {
-                            let _ = progress.blocking_send(NetEvent::RoomUpgrading {
+                            let _ = progress.try_send(NetEvent::RoomUpgrading {
                                 channel_id: id,
                                 what: what.to_owned(),
                             });
@@ -18953,8 +18957,10 @@ impl Node {
                     me,
                     now_ms,
                     paused_legacy_owner,
+                    // Called while the room's upgrade holds the store's writer: never wait here
+                    // (see `reopen_remembered`); a line that finds the queue full is dropped.
                     &mut |what: &str| {
-                        let _ = progress.blocking_send(NetEvent::RoomUpgrading {
+                        let _ = progress.try_send(NetEvent::RoomUpgrading {
                             channel_id,
                             what: what.to_owned(),
                         });

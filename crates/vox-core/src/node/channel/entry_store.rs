@@ -85,6 +85,8 @@ fn invalid(why: &'static str) -> Error {
 /// One step of the one-time upgrade of a store written before this version, in words: a line
 /// in the daemon log, and to whoever opens the room (`prepare_owned`'s `upgrading`), which shows
 /// it as what the room waits for.
+/// `upgrading` is called while a store batch, the store's writer, may be held
+/// (`reindex_display`): it must never wait on the actor or the runtime.
 fn say_upgrade(channel: &Digest32, upgrading: &mut dyn FnMut(&str), what: &str) {
     eprintln!(
         "vox: room {} is upgrading its saved history once after the update: {what}",
