@@ -1880,7 +1880,21 @@ impl Management {
 
     /// Public readback; never treats a timeout or missing receipt as established policy.
     pub fn status(&self) -> Result<ComputerStatus> {
-        let s = lock(&self.computer.state);
+        blocking_transaction(|| self.status_snapshot())
+    }
+
+    fn status_snapshot(&self) -> Result<ComputerStatus> {
+        // Status replays retained history and verifies receipts. Capture one consistent
+        // policy/reservation snapshot, then release the policy lock before that work:
+        // room reads and publication currency checks need the same lock.
+        let (s, exchanged, inflight) = {
+            let s = lock(&self.computer.state);
+            let exchanged = lock(&self.exchanged).clone();
+            // Pairing reserves under `inflight` and then consults `exchanged`.
+            // Take these sequentially while the policy snapshot is still held.
+            let inflight: BTreeSet<_> = lock(&self.inflight).keys().copied().collect();
+            (s.clone(), exchanged, inflight)
+        };
         let local = self.computer.signer.fingerprint();
         let pairing = s
             .pending
@@ -1944,11 +1958,6 @@ impl Management {
         } else {
             BTreeMap::new()
         };
-        let exchanged = lock(&self.exchanged).clone();
-        // Snapshot sequentially, never while holding `exchanged`: operator pairing reserves
-        // under `inflight` and then consults `exchanged`. The state lock held by this status call
-        // prevents a policy snapshot from being paired with reservations for another revision.
-        let inflight: BTreeSet<_> = lock(&self.inflight).keys().copied().collect();
         let ready = std::cell::OnceCell::new();
         let applications: Vec<_> = descriptions
             .iter()

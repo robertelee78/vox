@@ -1015,6 +1015,7 @@ final class NodeModel: ObservableObject {
     /// Nodes bound to computers with verified receipts for the current policy frontier.
     @Published private(set) var computerApplicationConfirmed: Set<String> = []
     private var computerPairingRead = UUID()
+    private var computerPairingTask: Task<Void, Never>?
     @Published private(set) var trusted: [TrustedNode] = []
     /// Trust offers waiting on this node: newcomers, and nodes that trust it (ADR-028 K-15, K-17).
     @Published private(set) var offers: [OfferInfo] = []
@@ -1123,6 +1124,11 @@ final class NodeModel: ObservableObject {
             keyringObservationError = "Node trust observation unavailable; displayed information may be stale."
             invalidateHistoryObservation()
             cancelSidebarSelection()
+            computerPairingRead = UUID()
+            computerPairingTask?.cancel()
+            computerPairingTask = nil
+            computerPairingAttention = nil
+            computerApplicationConfirmed = []
             invalidateSessionPause()
             invalidateSessionAttention()
             invalidateMemberPlatforms()
@@ -1160,6 +1166,11 @@ final class NodeModel: ObservableObject {
     @Published private(set) var health: [HealthNotice] = []
     @Published private(set) var recovered: [HealthNotice] = []
     @Published private(set) var logPath: String?
+    /// Dismiss only the current problem keys, for this launch. A new or recurring key resurfaces.
+    @Published private(set) var healthDismissed: Set<String>?
+    var problemWords: String { health.count == 1 ? "1 problem" : "\(health.count) problems" }
+    func dismissHealth() { healthDismissed = Set(health.lazy.map(\.key)) }
+    func showHealth() { healthDismissed = nil }
 
     func roomHealth(_ room: String) -> String? {
         guard daemonReachable else { return nil }
@@ -1175,6 +1186,11 @@ final class NodeModel: ObservableObject {
             if report.unhealthy != health { health = report.unhealthy }
             if report.recovered ?? [] != recovered { recovered = report.recovered ?? [] }
             if report.log_path != logPath { logPath = report.log_path }
+            if let dismissed = healthDismissed {
+                let keys = Set(report.unhealthy.lazy.map(\.key))
+                let kept = keys.isSubset(of: dismissed) ? keys : nil
+                if kept != dismissed { healthDismissed = kept }
+            }
         } catch {
             reportBackground(error)
         }
@@ -1252,6 +1268,7 @@ final class NodeModel: ObservableObject {
 
     deinit {
         sidebarSelectionTask?.cancel()
+        computerPairingTask?.cancel()
         sessionPauseRequest?.cancel()
         sessionPauseTask?.cancel()
         sessionAttentionRequest?.cancel()
@@ -1762,6 +1779,35 @@ final class NodeModel: ObservableObject {
 
     private var observationNeedsRestart = false
 
+    /// Account-wide pairing readback must not hold up room history or event consumption.
+    /// Its own daemon connection is single-flight; an obsolete observation cannot publish.
+    private func scheduleComputerStatusRead() {
+        guard computerPairingTask == nil else { return }
+        let request = UUID(), epoch = nodeObservationEpoch, reader = client
+        computerPairingRead = request
+        computerPairingTask = Task { [weak self] in
+            let computer = try? await reader.computerStatus()
+            guard let self, self.computerPairingRead == request else { return }
+            self.computerPairingTask = nil
+            guard epoch == self.nodeObservationEpoch, !Task.isCancelled else { return }
+            var attention: ComputerPairingAttention?
+            if let computer, let pairing = computer.pairing,
+               Double(pairing.expiresMs) > Date().timeIntervalSince1970 * 1_000 {
+                if computer.state == "needs-approval", !pairing.approvedHere {
+                    attention = .approveHere
+                } else if computer.state == "waiting", pairing.approvedHere, !pairing.approvedThere {
+                    attention = .approveThere
+                }
+            }
+            if attention != self.computerPairingAttention { self.computerPairingAttention = attention }
+            let confirmedComputers = Set((computer?.applications ?? []).filter(\.confirmed).map { $0.computer.fingerprint })
+            let confirmedNodes = Set((computer?.nodes ?? []).filter {
+                confirmedComputers.contains($0.computer)
+            }.map(\.fingerprint))
+            if confirmedNodes != self.computerApplicationConfirmed { self.computerApplicationConfirmed = confirmedNodes }
+        }
+    }
+
     private func readFacts(restartObservation: Bool = true) async {
         let epoch = nodeObservationEpoch
         let request = UUID()
@@ -1883,27 +1929,7 @@ final class NodeModel: ObservableObject {
         let currentOffers = try? await client.pendingOffers()
         guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
         if let currentOffers, currentOffers != offers { offers = currentOffers }
-        let pairingRead = UUID()
-        computerPairingRead = pairingRead
-        let computer = try? await client.computerStatus()
-        guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
-        if computerPairingRead == pairingRead {
-            var attention: ComputerPairingAttention?
-            if let computer, let pairing = computer.pairing,
-               Double(pairing.expiresMs) > Date().timeIntervalSince1970 * 1_000 {
-                if computer.state == "needs-approval", !pairing.approvedHere {
-                    attention = .approveHere
-                } else if computer.state == "waiting", pairing.approvedHere, !pairing.approvedThere {
-                    attention = .approveThere
-                }
-            }
-            if attention != computerPairingAttention { computerPairingAttention = attention }
-            let confirmedComputers = Set((computer?.applications ?? []).filter(\.confirmed).map { $0.computer.fingerprint })
-            let confirmedNodes = Set((computer?.nodes ?? []).filter {
-                confirmedComputers.contains($0.computer)
-            }.map(\.fingerprint))
-            if confirmedNodes != computerApplicationConfirmed { computerApplicationConfirmed = confirmedNodes }
-        }
+        scheduleComputerStatusRead()
         let eligibilityTargets = Set(members.map(\.id) + offers.map(\.fingerprint) + (card.map { [$0.fingerprint] } ?? []))
         for fingerprint in eligibilityTargets {
             await refreshIndividualTrustEligibility(fingerprint)
@@ -2273,15 +2299,12 @@ final class NodeModel: ObservableObject {
             // state and its action boundary until this room can publish both.
             return !whileRecovering
         }
-        if !whileRecovering { watchReads(id) }
         let view = selectedRoomView, viewGeneration = roomViewGeneration
         let generation = roomReadGeneration
         let epoch = nodeObservationEpoch
         let startingInstance = roomInstance
         var rosterReadRevision = rosterRevision
         let messageRevision = roomMessageRevision
-        let metadataToken = sessionsMetadataRead
-        let liveAfter = sessionsOpenAfter, historyAfter = sessionsHistoryAfter
         roomShowsInFlight += 1
         defer { roomShowsInFlight -= 1 }
         do {
@@ -2325,12 +2348,6 @@ final class NodeModel: ObservableObject {
             // A retained or unavailable roster keeps the readable page and its other room data;
             // it only withholds the roster commit and recovery completion.
             let staleRoster = rows == nil || rows?.failure.isEmpty == false
-            let services = try await client.servicesPage(room: id, after: nil, revision: nil)
-            let kept = (try? await client.retention(room: id)) ?? ""
-            let keptSecs = try? await client.retentionSecs(room: id)
-            let done = try await client.noticesPage(room: id, before: nil, revision: nil)
-            let livePage = try await client.sessionsOpenPage(room: id, after: liveAfter)
-            let historyPage = try await client.sessionsPage(room: id, after: historyAfter)
             guard !Task.isCancelled, viewGeneration == roomViewGeneration, generation == roomReadGeneration,
                   epoch == nodeObservationEpoch, self.selection == .room(id),
                   ended == nil || whileRecovering && observationNeedsRestart else { return false }
@@ -2343,27 +2360,12 @@ final class NodeModel: ObservableObject {
                 guard commitRoster(rows, owner: owner, revision: rosterReadRevision,
                                    allowRecovery: whileRecovering) else { return false }
             }
-            // The page and its inspector replace the prior view together, after both reads
-            // have succeeded. An ordinary refresh must not publish a half-empty room.
+            // Publish readable history and its roster outcome before unrelated metadata.
+            // The existing watcher owns services, retention, notices and Session pages.
             publishRoomPage(page, unread: unread)
             roomOpened = true
             clearRoomOpenRetry()
-            roomServices = services.shared
-            roomOffered = services.offered.map(\.tag)
-            roomServicesNext = services.next
-            roomServicesRevision = services.revision
             // Members, reciprocal consent and presentation were committed together above.
-            retention = kept
-            retentionSecs = keptSecs
-            notices = done.rows
-            noticesBefore = done.before
-            noticesRevision = done.revision
-            if metadataToken == sessionsMetadataRead,
-               liveAfter == sessionsOpenAfter, historyAfter == sessionsHistoryAfter {
-                sessions = livePage.sessions + historyPage.sessions.filter { !$0.open }
-                sessionsOpenNext = livePage.next
-                sessionsHistoryNext = historyPage.next
-            }
             // Only this joint room-page/roster publication retires reconnect's unavailable state;
             // the visible stale page is not recovery completion.
             if whileRecovering {
@@ -2373,6 +2375,7 @@ final class NodeModel: ObservableObject {
             #if VOX_PROOF_STUB_SERVICES
             if !staleRoster { proofRosterPublished("initial") }
             #endif
+            watchReads(id)
             await loadStepRetention()
             guard !Task.isCancelled, generation == roomReadGeneration,
                   self.selection == .room(id), ended == nil else { return false }
@@ -2384,7 +2387,6 @@ final class NodeModel: ObservableObject {
                 if whileRecovering { await readSelectedSessionMetadata() }
                 if showingSession { await readSession() }
             }
-            watchReads(id)
             return true
         } catch {
             guard viewGeneration == roomViewGeneration, generation == roomReadGeneration,

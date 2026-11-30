@@ -12,6 +12,8 @@ struct MainWindow: View {
     @ObservedObject private var app = AppModel.shared
     /// The sidebar's width at launch, the one last kept, read once for this window.
     @State private var sidebarIdeal = Columns.width(.sidebar)
+    /// Expanded problem details never take more than a quarter of the window.
+    @State private var windowHeight: CGFloat = 600
 
     var body: some View {
         VStack(spacing: 0) {
@@ -38,20 +40,9 @@ struct MainWindow: View {
                 .padding(Space.s12)
                 Divider()
             }
-            if model.daemonReachable && (!model.health.isEmpty || !model.recovered.isEmpty) {
-                VStack(alignment: .leading, spacing: Space.s4) {
-                    ForEach(model.health) { issue in
-                        StateMark(kind: .danger, words: issue.message)
-                            .accessibilityIdentifier("health-\(issue.key)")
-                    }
-                    ForEach(model.recovered) { notice in
-                        StateMark(kind: .plain, words: notice.message)
-                            .accessibilityIdentifier("recovered-\(notice.key)")
-                    }
-                }
-                .textSelection(.enabled)
-                .padding(Space.s12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if model.daemonReachable && (!model.health.isEmpty || !model.recovered.isEmpty)
+                && model.healthDismissed == nil {
+                HealthBlock(model: model, maxListHeight: windowHeight / 4)
                 Divider()
             }
             NavigationSplitView {
@@ -139,6 +130,7 @@ struct MainWindow: View {
                 .raisedSurface()
                 .textSelection(.enabled)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
         // Detail owns bg.base above; leave the root transparent so WindowBackground supplies
         // bg.panel in the narrow gutter outside the sidebar's rounded split-view pane.
         .foregroundStyle(VoxTokens.Colors.textPrimary)
@@ -170,6 +162,74 @@ struct MainWindow: View {
             }
             .help(model.inspectorShown ? "Hide Inspector (⌥⌘I)" : "Show Inspector (⌥⌘I)")
             .accessibilityIdentifier("toggle-inspector")
+        }
+    }
+}
+
+/// Keep health details available without letting them displace room navigation (#1432).
+private struct HealthBlock: View {
+    @ObservedObject var model: NodeModel
+    let maxListHeight: CGFloat
+    @State private var expanded = false
+    @State private var listHeight: CGFloat = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.s8) {
+            if let first = model.health.first?.message {
+                let firstLine = first.prefix { $0 != "\n" }
+                let summary = StateMark(kind: .danger,
+                                        words: expanded ? model.problemWords : "\(model.problemWords): \(firstLine)")
+                    .lineLimit(1)
+                    .accessibilityIdentifier("health-summary")
+                ViewThatFits(in: .horizontal) {
+                    line(summary.fixedSize(), showAll: expanded || model.health.count > 1
+                                                       || !model.recovered.isEmpty || firstLine != first)
+                    line(summary, showAll: true)
+                }
+                if expanded {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: Space.s4) {
+                            ForEach(model.health) { issue in
+                                StateMark(kind: .danger, words: issue.message)
+                                    .accessibilityIdentifier("health-\(issue.key)")
+                            }
+                            ForEach(model.recovered) { notice in
+                                StateMark(kind: .plain, words: notice.message)
+                                    .accessibilityIdentifier("recovered-\(notice.key)")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+                    }
+                    .frame(height: min(listHeight, maxListHeight))
+                }
+            } else {
+                let words = model.recovered.lazy.map(\.message).joined(separator: " · ")
+                line(StateMark(kind: .plain, words: words).lineLimit(1).help(words)
+                        .accessibilityIdentifier("health-summary"),
+                     showAll: false)
+            }
+        }
+        .textSelection(.enabled)
+        .padding(Space.s12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func line(_ words: some View, showAll: Bool) -> some View {
+        HStack(spacing: Space.s12) {
+            words
+            Spacer(minLength: 0)
+            if showAll {
+                Button(expanded ? "Show Less" : "Show All") { expanded.toggle() }
+                    .fixedSize()
+                    .accessibilityIdentifier("health-show-all")
+            }
+            Button("Dismiss") {
+                expanded = false
+                model.dismissHealth()
+            }
+            .fixedSize()
+            .accessibilityIdentifier("health-dismiss")
         }
     }
 }
@@ -3097,6 +3157,13 @@ private struct StatusBar: View {
             Text("node \(model.node)")
             Text(model.peerWords)
             Text(model.keyring)
+            if hiddenProblems {
+                Button(model.problemWords) { model.showHealth() }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(VoxTokens.Colors.danger)
+                    .help("Show the problems")
+                    .accessibilityIdentifier("health-hidden-count")
+            }
             if model.notifying == false {
                 // M-23: said where the person works, so a missing notification is explained.
                 Text("notifications off (System Settings, Notifications, Vox)")
@@ -3132,10 +3199,17 @@ private struct StatusBar: View {
         .accessibilityLabel(words)
     }
 
+    private var hiddenProblems: Bool {
+        model.daemonReachable && model.healthDismissed != nil && !model.health.isEmpty
+    }
+
     /// The bar, in words.
     private var words: String {
         var parts = ["node \(model.node)", model.peerWords,
                      model.keyring]
+        if hiddenProblems {
+            parts.append(model.problemWords)
+        }
         if model.notifying == false {
             parts.append("notifications off (System Settings, Notifications, Vox)")
         }

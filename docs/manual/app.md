@@ -46,6 +46,15 @@ Opening the selected node also waits for its actual computer-trust application t
 A busy room does not turn that elapsed wait into a failed selection; a node that actually
 stops or changes during selection still requires a fresh choice.
 
+**Unreleased recovery correction:** computer-pairing status is to refresh independently of room
+history. A room's readable page and roster outcome are to appear before services, retention,
+notices and Session lists finish refreshing. This correction has not yet been verified on the
+affected Mac; it is not a claim that an installed release has recovered.
+The same candidate is to show health problems as one summary line with **Show All** and
+**Dismiss**. Expanded details are to scroll within a quarter of the window; the status bar's
+problem count is to restore dismissed details. A newly reported or resolved-then-recurring
+problem is to bring the summary back. These controls also await real-window verification.
+
 ## Open, quit and lock
 
 - **Opening** the app uses your Ready node, or offers Unlock for a Locked node.
