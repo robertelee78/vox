@@ -1091,6 +1091,10 @@ impl NodeNet {
         let class = self.classify_on(&policy, &peer);
         if !(PeerPolicy::allows(class, kind)
             || policy.allows_peer(&peer, kind)
+            // A configured anchor may also be joining a room. Its live, signed pre-join
+            // grants this stream independently of its anchor role; room authentication
+            // still happens in the join responder.
+            || kind == StreamKind::Join && self.peer_has_prejoin(&peer)
             || kind == StreamKind::Circuit && self.service.computer_transport_peer(&peer))
         {
             crate::node::net::refuse_disallowed(class, kind, &mut send, &mut recv);

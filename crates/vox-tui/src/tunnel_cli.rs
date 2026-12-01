@@ -847,6 +847,11 @@ pub(crate) fn join_advice_after(fault: Option<Fault>, said: &str) -> &'static st
     let reached = said.contains(": exchange: ") || said.contains(": exchange (incl. solve) ");
     match fault {
         Some(Fault::Unreachable)
+            if reached && said.contains(": exchange: the peer refused: ") =>
+        {
+            "a member was reached and explicitly refused the join stream\n       this is not a timeout or a verdict on your passphrase\n       `said:` below contains the member's refusal"
+        }
+        Some(Fault::Unreachable)
             if reached && said.contains(vox_core::node::actor::MEMBER_CLOSED) =>
         {
             "a member was reached, then closed the connection during the join exchange\n       your passphrase was never checked — this is not a verdict on it\n       run the join again; `said:` below names why the member closed it"
