@@ -193,31 +193,10 @@ struct RoomAnchorsView: View {
 }
 
 
-/// One explicit input field is reusable by New Room once its authenticated search/creation
-/// handoff (#782) exists. Typing here alone never dials or writes a manual anchor.
-struct RoomAnchorInput: View {
-    @Binding var input: String
-    let busy: Bool
-    let allowed: Bool
-    let add: () -> Void
-    var body: some View {
-        HStack {
-            TextField("fingerprint@address or host:port", text: $input)
-                .disabled(busy)
-                .accessibilityIdentifier("room-anchor-input")
-                .onSubmit { if allowed && !busy { add() } }
-            Button("Add Anchor", action: add)
-                .disabled(!allowed || busy || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .accessibilityIdentifier("room-anchor-add")
-        }
-    }
-}
-
 /// Only selected-room signed governance is changed; machine manual sources remain independent.
 struct RoomAnchorEditor: View {
     @ObservedObject var model: NodeModel
     @Environment(\.dismiss) private var dismiss
-    @State private var input = ""
     @StateObject private var choices = RoomAnchorChoices()
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s16) {
@@ -229,12 +208,6 @@ struct RoomAnchorEditor: View {
                     Text("Anchors bridge peers that cannot connect directly. Changes apply to this room's members only; direct connections do not need one.")
                         .secondaryText().fixedSize(horizontal: false, vertical: true)
                     RoomAnchorSearch(model: model, choices: choices, applyingToRoom: true)
-                    RoomAnchorInput(input: $input, busy: model.roomAnchorChanging,
-                                    allowed: model.canManageRoomAnchors) {
-                        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !value.isEmpty else { return }
-                        Task { if await model.changeRoomAnchor(input: value) { input = "" } }
-                    }
                     VStack(alignment: .leading, spacing: Space.s16) {
                         if model.roomAnchorEntries.isEmpty && model.roomAnchorError == nil && !model.roomAnchorLoading {
                             Text("This room has no anchors.").secondaryText()
@@ -324,17 +297,15 @@ final class RoomAnchorChoices: ObservableObject {
         guard !busy else { return }
         let request = UUID(), context = model.anchorChoiceContext
         generation = request; busy = true; problem = nil
+        searched = false; noSearchAnswers = false; found = kept
         defer { if generation == request { busy = false } }
         do {
             let result: [RoomAnchorEndpoint]
-            if let input { result = [try await model.resolveRoomAnchorChoice(input, context: context)] }
+            if let input { result = try await model.resolveRoomAnchorChoices(input, context: context) }
             else { result = try await model.searchRoomAnchorChoices(context: context) }
             guard !Task.isCancelled, generation == request, model.anchorChoiceContext == context else { return }
-            if input == nil {
-                searched = true
-                noSearchAnswers = result.isEmpty
-                found = kept
-            }
+            searched = true
+            noSearchAnswers = result.isEmpty
             for endpoint in result {
                 found.removeAll { $0.fingerprint == endpoint.fingerprint }
                 if let existing = kept.first(where: { $0.fingerprint == endpoint.fingerprint }),
@@ -388,9 +359,11 @@ struct RoomAnchorSearch: View {
                 }.disabled(choices.busy || input.isEmpty || (applyingToRoom && !model.canManageRoomAnchors))
             }
             if choices.busy { ProgressView("Looking for anchors…") }
-            if choices.searched && !choices.busy && choices.noSearchAnswers {
-                Text(applyingToRoom ? "No anchors found. This room's configuration is unchanged."
-                     : "No anchors found. You can create without one.").secondaryText()
+            if choices.searched && !choices.busy && choices.noSearchAnswers && choices.problem == nil {
+                Text(!choices.kept.isEmpty ? "No additional anchors found. Your selections are unchanged."
+                     : (applyingToRoom ? "No anchors found. This room's configuration is unchanged."
+                        : "No anchors found. You can create without one."))
+                    .secondaryText().accessibilityIdentifier("room-anchor-search-empty")
             }
             if !choices.found.isEmpty {
                 ScrollView {
@@ -424,7 +397,10 @@ struct RoomAnchorSearch: View {
                     }
                 }.frame(height: Theme.scaled(140))
             }
-            if let problem = choices.problem { Text(problem).foregroundStyle(VoxTokens.Colors.danger) }
+            if let problem = choices.problem {
+                Text(problem).foregroundStyle(VoxTokens.Colors.danger)
+                    .accessibilityIdentifier("room-anchor-choice-problem")
+            }
             if !applyingToRoom {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.s4) {

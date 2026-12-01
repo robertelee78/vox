@@ -1161,17 +1161,40 @@ impl Router {
         &self,
         input: &str,
     ) -> Result<(String, vox_core::nat::bootstrap::BootstrapNode), String> {
-        let mut input = input.trim().to_owned();
+        let input = input.trim();
+        let anchors = self.resolve_anchor_choices(input).await?;
+        let mut nodes = anchors.into_iter();
+        let node = nodes.next().ok_or("no anchor was verified")?;
+        if !nodes.as_slice().is_empty() {
+            let choices = std::iter::once(node)
+                .chain(nodes)
+                .flat_map(|node| vox_core::node::link::anchor_specs(&node))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "more than one anchor was verified; choose one with fingerprint@address: {choices}"
+            ));
+        }
+        let spec = if input.contains('@') {
+            input.to_owned()
+        } else {
+            format!("{}@{input}", vox_core::node::link::b32_encode(&node.id))
+        };
+        Ok((spec, node))
+    }
+
+    async fn resolve_anchor_choices(&self, input: &str) -> Result<BootstrapSet, String> {
+        let input = input.trim();
         if !input.contains('@') {
-            input = self
+            return self
                 .inner
                 .defaults
                 .computer
-                .lookup_anchor(&input)
+                .lookup_anchors(input)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.to_string());
         }
-        let checked = input.clone();
+        let checked = input.to_owned();
         let node = tokio::time::timeout(
             Duration::from_secs(3),
             tokio::task::spawn_blocking(move || vox_core::node::link::parse_anchor_spec(&checked)),
@@ -1180,7 +1203,9 @@ impl Router {
         .map_err(|_| "anchor address resolution did not finish within 3 seconds".to_owned())?
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
-        Ok((input, node))
+        let mut anchors = BootstrapSet::new();
+        anchors.add(node).map_err(|error| error.to_string())?;
+        Ok(anchors)
     }
 
     /// The proxy runs while any node is attached: bound at the first attach, stopped at the last
@@ -5831,8 +5856,8 @@ impl Dispatch for Router {
                 }
             }
             DaemonRequest::AnchorResolve { input } => {
-                match self.resolve_anchor_input(&input).await {
-                    Ok((spec, _)) => DaemonFrame::AnchorResolved(spec),
+                match self.resolve_anchor_choices(&input).await {
+                    Ok(anchors) => DaemonFrame::AnchorsFound(anchors),
                     Err(why) => DaemonFrame::AnchorFailed(why),
                 }
             }

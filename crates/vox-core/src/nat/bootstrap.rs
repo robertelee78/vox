@@ -182,3 +182,12 @@ impl BootstrapSet {
         Ok(())
     }
 }
+
+impl IntoIterator for BootstrapSet {
+    type Item = BootstrapNode;
+    type IntoIter = std::vec::IntoIter<BootstrapNode>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.nodes.into_iter()
+    }
+}

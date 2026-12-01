@@ -1,7 +1,7 @@
 //! The bounded computer-group enrollment ceremony on the daemon's existing authenticated QUIC presence.
 use super::*;
 use crate::join::{cpace, pop};
-use crate::nat::bootstrap::BootstrapSet;
+use crate::nat::bootstrap::{BootstrapNode, BootstrapSet};
 use crate::nat::multiaddr::{EndpointList, Multiaddr};
 use crate::node::network::NodeNet;
 use crate::node::presence::NetPresence;
@@ -736,12 +736,11 @@ impl Management {
         });
     }
 
-    /// The account's explicit host:port lookup uses its existing socket, but no management
-    /// identity or authority. The returned fingerprint is proved; lookup persists no anchor source.
-    pub async fn lookup_anchor(&self, input: &str) -> Result<String> {
-        let input = input.to_owned();
+    /// Explicit lookup uses the account's existing socket, but no management identity or
+    /// authority. Every returned identity is proved at its numeric endpoint; nothing is saved.
+    pub async fn lookup_anchors(&self, input: &str) -> Result<BootstrapSet> {
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            let resolve = input.clone();
+            let resolve = input.to_owned();
             let addresses = tokio::task::spawn_blocking(move || {
                 crate::node::link::parse_anchor_addrs(&resolve)
             })
@@ -750,16 +749,27 @@ impl Management {
                 Error::Handshake(format!("anchor address lookup stopped: {error}"))
             })??;
             let mut errors = Vec::new();
-            for address in addresses.iter().filter_map(|a| a.socket_addr()).take(8) {
+            for (endpoint, address) in addresses
+                .iter()
+                .filter_map(|endpoint| endpoint.socket_addr().map(|address| (*endpoint, address)))
+                .take(8)
+            {
                 match self
                     .net
                     .manager()
                     .endpoint()
                     .shared()
-                    .lookup_anchor(address)
+                    .lookup_anchors(address)
                     .await
                 {
-                    Ok(id) => return Ok(format!("{}@{input}", crate::node::link::b32_encode(&id))),
+                    Ok(ids) => {
+                        let mut anchors = BootstrapSet::new();
+                        for id in ids {
+                            anchors
+                                .add(BootstrapNode::new(id, EndpointList::new(vec![endpoint])?)?)?;
+                        }
+                        return Ok(anchors);
+                    }
                     Err(error) => errors.push(format!("{address}: {error}")),
                 }
             }

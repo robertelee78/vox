@@ -59,7 +59,6 @@ const T_ROOM_ASKS: u64 = 4012;
 const T_ROOM_ANSWER: u64 = 4013;
 const T_ANCHORS: u64 = 4014;
 const T_ANCHOR_FAILED: u64 = 4015;
-const T_ANCHOR_RESOLVED: u64 = 4016;
 const T_ROOM_DECISION: u64 = 4018;
 const T_REQ_ROOM_DECISION: u64 = 4148;
 const T_REQ_ROOM_REPLACE: u64 = 4149;
@@ -884,9 +883,7 @@ pub enum DaemonFrame {
     Anchors(Vec<AnchorInfo>),
     /// A machine anchor operation failed, without selecting a node.
     AnchorFailed(String),
-    /// A pinned spec. Bare-address lookup proves its fingerprint; explicit pins are checked syntax.
-    AnchorResolved(String),
-    /// Concrete pinned endpoints found in one explicit LAN search; empty is a completed search.
+    /// Concrete pinned choices from explicit lookup or LAN search; empty is a completed search.
     AnchorsFound(crate::nat::bootstrap::BootstrapSet),
     /// Typed computer status encoded as public JSON, including the local one-time link.
     ComputerStatus(String),
@@ -1944,9 +1941,6 @@ impl DaemonFrame {
             DaemonFrame::AnchorFailed(why) => {
                 e.array(2).uint(T_ANCHOR_FAILED).text(why);
             }
-            DaemonFrame::AnchorResolved(spec) => {
-                e.array(2).uint(T_ANCHOR_RESOLVED).text(spec);
-            }
             DaemonFrame::AnchorsFound(anchors) => {
                 e.array(2).uint(T_ANCHORS_FOUND).bytes(&anchors.to_bytes());
             }
@@ -2069,7 +2063,6 @@ impl DaemonFrame {
                 DaemonFrame::Attached(info(&mut d)?, texts(&mut d, "ipc attached notes")?)
             }
             (T_ANCHOR_FAILED, 2) => DaemonFrame::AnchorFailed(text(&mut d, "anchor failure")?),
-            (T_ANCHOR_RESOLVED, 2) => DaemonFrame::AnchorResolved(text(&mut d, "resolved anchor")?),
             (T_ANCHORS_FOUND, 2) => DaemonFrame::AnchorsFound(
                 crate::nat::bootstrap::BootstrapSet::from_bytes(d.bytes()?)?,
             ),
