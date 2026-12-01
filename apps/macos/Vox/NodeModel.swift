@@ -3058,10 +3058,10 @@ final class NodeModel: ObservableObject {
         return found
     }
 
-    func resolveRoomAnchorChoice(_ input: String, context: String) async throws -> RoomAnchorEndpoint {
+    func resolveRoomAnchorChoices(_ input: String, context: String) async throws -> [RoomAnchorEndpoint] {
         guard context == anchorChoiceContext, ended == nil,
               sheet == .newRoom || sheet == .roomAnchors else { throw CancellationError() }
-        let found = try await client.resolveAnchorEndpoint(input: input)
+        let found = try await client.resolveAnchorEndpoints(input: input)
         guard !Task.isCancelled, context == anchorChoiceContext, ended == nil else { throw CancellationError() }
         return found
     }
@@ -3310,7 +3310,7 @@ final class NodeModel: ObservableObject {
         sheet = .roomAnchors
     }
 
-    /// Resolve input without a manual write; only the held actor signs this room's change.
+    /// Apply an explicitly kept pin or removal; only the held actor signs this room's change.
     @discardableResult
     func changeRoomAnchor(input: String? = nil, removing: String? = nil) async -> Bool {
         guard let room = roomOnScreen, ended == nil, !roomAnchorChanging, sheet == .roomAnchors,
@@ -3337,9 +3337,7 @@ final class NodeModel: ObservableObject {
             roomAnchorAuthorityEpoch = epoch
             roomAnchorAuthorityGeneration = generation
             if let input {
-                let spec = try await client.resolveAnchor(input: input)
-                guard current() else { return false }
-                try await client.addRoomAnchorPinned(room: room, spec: spec)
+                try await client.addRoomAnchorPinned(room: room, spec: input)
             } else if let removing {
                 try await client.removeRoomAnchor(room: room, fingerprint: removing)
             }

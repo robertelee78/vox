@@ -3639,15 +3639,20 @@ impl VoxClient {
         self.anchor_request(DaemonRequest::Anchors).await
     }
 
-    /// Resolve an optional room anchor field without saving it anywhere.
-    /// A bare host:port proves the responding anchor's fingerprint. An explicit
-    /// fingerprint@address is checked as input and authenticated when the room dials it.
-    /// Callers must still discard a stale result after the field, room or node changes.
-    pub async fn resolve_anchor(&self, input: String) -> Result<String, VoxError> {
+    /// Resolve optional room anchor choices without saving them anywhere.
+    /// A bare host:port proves each returned identity at its numeric endpoint. Explicit
+    /// fingerprint@address pins are checked as input and authenticated when the room dials them.
+    /// Callers discard stale results after the field, room or node changes.
+    pub async fn resolve_anchor_endpoints(
+        &self,
+        input: String,
+    ) -> Result<Vec<RoomAnchorEndpoint>, VoxError> {
         match self.daemon(DaemonRequest::AnchorResolve { input }).await? {
-            DaemonFrame::AnchorResolved(spec) => Ok(spec),
+            DaemonFrame::AnchorsFound(anchors) => Ok(anchor_endpoints(&anchors)),
             DaemonFrame::AnchorFailed(why) => Err(failed(why)),
-            _ => Err(failed("the daemon did not return the resolved anchor")),
+            _ => Err(failed(
+                "the daemon did not return the resolved anchor choices",
+            )),
         }
     }
 
@@ -3660,29 +3665,6 @@ impl VoxClient {
             DaemonFrame::AnchorFailed(why) => Err(failed(why)),
             _ => Err(failed("the daemon did not answer the anchor search")),
         }
-    }
-
-    /// Resolve a manually entered chip before creation, producing numeric pinned endpoints.
-    /// Hostname lookup happens here, never in create_room_with_anchors.
-    pub async fn resolve_anchor_endpoint(
-        &self,
-        input: String,
-    ) -> Result<RoomAnchorEndpoint, VoxError> {
-        let spec = self.resolve_anchor(input).await?;
-        self.on_rt(async move {
-            tokio::task::spawn_blocking(move || {
-                let mut set = vox_core::nat::bootstrap::BootstrapSet::new();
-                vox_core::node::link::merge_anchor_spec(&mut set, &spec)
-                    .map_err(|e| failed(e.to_string()))?;
-                anchor_endpoints(&set)
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| failed("the anchor has no endpoint"))
-            })
-            .await
-            .map_err(|e| failed(e.to_string()))?
-        })
-        .await
     }
 
     /// Add fingerprint@address or host:port; host lookup proves the returned fingerprint.

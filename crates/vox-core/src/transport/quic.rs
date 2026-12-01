@@ -964,38 +964,58 @@ impl SharedEndpoint {
         }
     }
 
-    /// Explicit lookup at this address, followed by the ordinary signed listener proof pinned
-    /// to its answer. No CLAIM, room stream, local identity or peer session is sent/created.
-    pub async fn lookup_anchor(&self, address: SocketAddr) -> Result<Digest32> {
+    /// Explicit lookup followed by a signed listener proof for each advertised identity.
+    /// No CLAIM, room stream, local identity or peer session is sent/created.
+    pub async fn lookup_anchors(&self, address: SocketAddr) -> Result<Vec<Digest32>> {
         let answer = self.mux.lookup_anchor(address).await?;
         if answer.fingerprints.is_empty() {
             return Err(Error::Handshake("that address advertised no anchor".into()));
         }
-        if answer.truncated || answer.fingerprints.len() != 1 {
-            let choices = answer
-                .fingerprints
-                .iter()
-                .map(crate::node::link::b32_encode)
-                .collect::<Vec<_>>()
-                .join(", ");
+        if answer.truncated {
+            return Err(Error::Handshake(
+                "that address advertises more anchors than fit in one lookup; use fingerprint@address"
+                    .into(),
+            ));
+        }
+        // The lookup reply is bounded. Prove its candidates independently so one bad
+        // advertisement cannot hold every other candidate behind its handshake.
+        let mut proving = tokio::task::JoinSet::new();
+        for expected in answer.fingerprints {
+            let endpoint = self.endpoint.clone();
+            let client = self.client.clone();
+            proving.spawn(async move {
+                let connecting = endpoint
+                    .connect_with(client, address, "vox.invalid")
+                    .map_err(|error| Error::Handshake(format!("anchor lookup: {error}")))?;
+                let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
+                    .await
+                    .map_err(|_| Error::Handshake("anchor lookup handshake timed out".into()))?
+                    .map_err(handshake_failed)?;
+                confirm_handshake(&connection)?;
+                identity::probe(&connection, expected)
+                    .await
+                    .map_err(|error| error.into_error(address, &expected))?;
+                Ok::<_, Error>(expected)
+            });
+        }
+        let mut verified = Vec::new();
+        let mut errors = Vec::new();
+        while let Some(result) = proving.join_next().await {
+            match result.map_err(|error| {
+                Error::Handshake(format!("anchor identity verification stopped: {error}"))
+            })? {
+                Ok(id) => verified.push(id),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        if verified.is_empty() {
             return Err(Error::Handshake(format!(
-                "that address serves more than one anchor; use fingerprint@address: {choices}"
+                "no advertised anchor proved its identity: {}",
+                errors.join("; ")
             )));
         }
-        let expected = answer.fingerprints[0];
-        let connecting = self
-            .endpoint
-            .connect_with(self.client.clone(), address, "vox.invalid")
-            .map_err(|error| Error::Handshake(format!("anchor lookup: {error}")))?;
-        let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
-            .await
-            .map_err(|_| Error::Handshake("anchor lookup handshake timed out".into()))?
-            .map_err(handshake_failed)?;
-        confirm_handshake(&connection)?;
-        identity::probe(&connection, expected)
-            .await
-            .map_err(|error| error.into_error(address, &expected))?;
-        Ok(expected)
+        verified.sort_unstable();
+        Ok(verified)
     }
 
     /// The fingerprints of the nodes registered now.

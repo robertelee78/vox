@@ -375,3 +375,7 @@ Return or Space on an identity does not approve the action. Escape cancels the s
 the daemon's authenticated dials. Add an anchor as `fingerprint@address` or `host:port`.
 **Remove** removes only its manual source; a room's creator or admin changes its own anchors.
 The room inspector shows that room's anchors and the same reach wording.
+
+In **Room Anchors**, enter an address and choose **Resolve**. When the address serves several
+anchor identities, the dialog lists each identity whose proof succeeds. Choose **Keep for This
+Room** for the anchor you want. Resolving or searching alone does not change the room's anchors.

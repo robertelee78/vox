@@ -6476,13 +6476,13 @@ async fn chosen_anchors(
     for input in inputs {
         // A daemon request is a connection's opening, followed by one reply and close.
         let mut daemon = DaemonClient::open(&paths.account().socket()).await?;
-        let spec = match daemon
+        let anchors = match daemon
             .request(DaemonRequest::AnchorResolve {
                 input: input.clone(),
             })
             .await?
         {
-            DaemonFrame::AnchorResolved(spec) => spec,
+            DaemonFrame::AnchorsFound(anchors) => anchors,
             DaemonFrame::AnchorFailed(why) => return Err(AppError::Usage(why)),
             DaemonFrame::Refused(why) => return Err(AppError::Usage(why.to_string())),
             _ => {
@@ -6491,12 +6491,20 @@ async fn chosen_anchors(
                 ))
             }
         };
-        set = tokio::task::spawn_blocking(move || {
-            vox_core::node::link::merge_anchor_spec(&mut set, &spec)?;
-            Ok::<_, vox_core::error::Error>(set)
-        })
-        .await
-        .map_err(|e| AppError::Usage(e.to_string()))??;
+        if anchors.len() != 1 {
+            let choices = anchors
+                .nodes()
+                .iter()
+                .flat_map(vox_core::node::link::anchor_specs)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AppError::Usage(format!(
+                "more than one anchor was verified; choose one with --anchor fingerprint@address: {choices}"
+            )));
+        }
+        for anchor in anchors {
+            set.add(anchor)?;
+        }
     }
     if find {
         let mut daemon = DaemonClient::open(&paths.account().socket()).await?;
