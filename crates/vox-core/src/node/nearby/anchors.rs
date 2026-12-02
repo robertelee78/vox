@@ -1,9 +1,10 @@
 //! Explicit LAN anchor search (ADR-032 AN-6/7). Nothing is announced unasked.
 //!
-//! Questions use nearby's TTL-one group, with a random nonce and no room identity. Replies go
-//! to the searcher's ephemeral port so the daemon's existing group listeners cannot consume
-//! them. The result is only a pinned dial target: ordinary anchor transport must prove that
-//! fingerprint before it is trusted. Neither search nor answering persists configuration.
+//! Questions use nearby's TTL-one group and a local IPv4 broadcast, with a random nonce and no
+//! room identity. Replies go to the searcher's ephemeral port so the daemon's existing group
+//! listeners cannot consume them. The result is only a pinned dial target: ordinary anchor
+//! transport must prove that fingerprint before it is trusted. Neither search nor answering
+//! persists configuration.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -68,8 +69,8 @@ impl Responder {
     }
 }
 
-/// Ask once on each nearby interface and collect bounded, nonce-matched answers. Only a person
-/// choosing search calls this; an empty result is a completed search, never a failed create.
+/// Ask once on nearby's multicast interfaces and by local IPv4 broadcast, collecting bounded,
+/// nonce-matched answers. Only an explicit search calls this; finding none never blocks create.
 pub async fn search() -> std::io::Result<BootstrapSet> {
     let s = socket2::Socket::new(
         socket2::Domain::IPV4,
@@ -77,6 +78,8 @@ pub async fn search() -> std::io::Result<BootstrapSet> {
         Some(socket2::Protocol::UDP),
     )?;
     s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())?;
+    s.set_ttl_v4(1)?;
+    s.set_broadcast(true)?;
     s.set_multicast_ttl_v4(1)?;
     s.set_multicast_loop_v4(true)?;
     s.set_nonblocking(true)?;
@@ -101,6 +104,15 @@ pub async fn search() -> std::io::Result<BootstrapSet> {
             Ok(_) => sent = true,
             Err(e) => last_error = Some(e),
         }
+    }
+    // Some LANs filter multicast while carrying limited broadcast. Ask once on that path too;
+    // 255.255.255.255 is never forwarded, and uses the same bounded, room-free exchange.
+    match socket
+        .send_to(&question, SocketAddr::from((Ipv4Addr::BROADCAST, PORT)))
+        .await
+    {
+        Ok(_) => sent = true,
+        Err(e) => last_error = Some(e),
     }
     if !sent {
         return Err(
