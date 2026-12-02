@@ -379,3 +379,7 @@ The room inspector shows that room's anchors and the same reach wording.
 In **Room Anchors**, enter an address and choose **Resolve**. When the address serves several
 anchor identities, the dialog lists each identity whose proof succeeds. Choose **Keep for This
 Room** for the anchor you want. Resolving or searching alone does not change the room's anchors.
+
+**Search Nearby Now** asks on the local network using multicast and IPv4 broadcast, so a LAN
+that filters multicast can still answer. Search runs only when you choose it; Vox does not
+automatically keep an anchor that answers.
