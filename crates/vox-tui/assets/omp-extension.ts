@@ -51,6 +51,7 @@ export default function vox(pi) {
   let bootstrap = null, bootstrapConsumed = false, bootstrapWork = null, proposedIdentity = null
   let forkParent = null
   const activeToolPermits = new Map()
+  let observedToolSlots = 0
 
   const dir = mkdtempSync(join(tmpdir(), "vox-omp-"))
   chmodSync(dir, 0o700)
@@ -938,12 +939,27 @@ export default function vox(pi) {
     return { kind: "tool", id, name: tool.name, intent: tool.intent ?? null, status,
       args: tool.args ?? null, content: resultContent(result), details: jsonDisclosure(result?.details) }
   }
+  function boundedToolRecord(record) {
+    const incomplete = () => ({ kind: "incomplete", reason: "record exceeds transport bound" })
+    if ((record.content?.length ?? 0) > 256) return incomplete()
+    let chars = 0
+    for (const value of [record.id, record.name, record.intent, record.args, record.details])
+      if (typeof value === "string") chars += value.length
+    for (const part of record.content ?? []) {
+      if (typeof part.text === "string") chars += part.text.length
+      if (chars > SEMANTIC_RECORD) return incomplete()
+    }
+    // The character preflight also bounds this temporary serialization; do not retain
+    // raw native output after eviction merely to discover later that it cannot travel.
+    if (chars > SEMANTIC_RECORD || Buffer.byteLength(JSON.stringify(record)) > SEMANTIC_RECORD) return incomplete()
+    return record
+  }
   function clearTools() {
     for (const tool of tools.values()) tool.unwatch?.()
     tools.clear()
   }
   function currentTool(id, tool) {
-    return tools.get(id) === tool && tool.generation === generation && tool.session === session
+    return !tool.finished && tools.get(id) === tool && tool.generation === generation && tool.session === session
       && tool.reference === generationRef && identityReady() && confirmed
   }
   function toolIntent(id) {
@@ -963,46 +979,99 @@ export default function vox(pi) {
     if (existing) {
       if (!currentTool(event.toolCallId, existing)) return null
       if (execution) {
-        existing.execution = true
         existing.intent = event.intent ?? existing.intent
       } else existing.args = jsonDisclosure(event.input)
       return existing
+    }
+    if (tools.size >= MAX_TOOL_PERMITS) {
+      for (const [id, previous] of tools) {
+        if (previous.finished) { tools.delete(id); break }
+      }
     }
     if (tools.size >= MAX_TOOL_PERMITS) {
       semantic({ kind: "incomplete", reason: "native tool lifecycle exceeds its bound" })
       return null
     }
     const tool = { generation, session, reference: generationRef, owner: watcher,
-      agent: context.agent.id, name: event.toolName, execution,
+      agent: context.agent.id, name: event.toolName,
       intent: execution ? event.intent ?? null : toolIntent(event.toolCallId),
-      args: jsonDisclosure(execution ? event.args : event.input), result: null, status: "running" }
+      args: jsonDisclosure(execution ? event.args : event.input), record: null, status: "running" }
     tools.set(event.toolCallId, tool)
     semantic(toolRecord(event.toolCallId, tool, "running", null))
     return tool
   }
-  function finishTool(id, tool, status, result) {
+  function finishTool(id, tool, status, record) {
     if (tool.finishing) return tool.finishing
     if (!currentTool(id, tool)) return
     tool.status = status
-    tool.result = result
+    tool.record = boundedToolRecord(record)
     tool.unwatch?.(); tool.unwatch = null
     discardSemantic("tool:" + id)
     tool.finishing = (async () => {
       await retireToolPermit(id)
       if (!currentTool(id, tool)) return
-      semantic(toolRecord(id, tool, status, result))
-      if (!tool.execution || tool.executionEnded) tools.delete(id)
+      semantic(tool.record)
+      // Keep bounded terminal correlation in the same lifecycle index: late model
+      // execution/end facts cannot reopen a direct/approval-completed native call.
+      tools.set(id, { generation: tool.generation, session: tool.session, reference: tool.reference,
+        finished: true, record: tool.record })
     })()
     return tool.finishing
   }
+  function failToolObservation(cell, reason) {
+    const state = cell.current
+    if (!state || !currentTool(state.id, state.tool)) return
+    state.tool.unwatch?.(); state.tool.unwatch = null
+    return failToolOwner(state.tool.owner, reason)
+  }
+  function captureToolJob(cell, index) {
+    const state = cell.current
+    if (!state || !currentTool(state.id, state.tool)) return
+    const slot = state.slots[index], job = slot.job
+    const current = state.manager.getJob(slot.id)
+    if (AsyncJobManager.instance() !== state.manager || (current && current !== job)
+      || job.id !== slot.id || job.startTime !== slot.started || job.ownerId !== slot.owner
+      || job.type !== slot.type || job.promise !== slot.promise
+      || !["completed", "failed", "cancelled"].includes(job.status))
+      throw new Error("the settled original native job owner or result changed")
+    // This runs only after the captured ORIGINAL promise fulfills. A cancellation
+    // request, progress state or endTime alone never owns final output/retirement.
+    const text = job.status === "failed" ? job.errorText : job.resultText ?? job.errorText
+    if (typeof text !== "string") throw new Error("the original native job final output is unavailable")
+    const content = [{ type: "text", text }]
+    if (Array.isArray(job.latestDetails?.images)) content.push(...job.latestDetails.images)
+    slot.status = job.status
+    slot.record = boundedToolRecord(toolRecord(slot.id, { name: state.tool.name }, slot.status,
+      { content, details: job.latestDetails }))
+    // The bounded public projection survives native eviction; raw job/result graphs do not.
+    slot.job = null; slot.promise = null
+  }
+  function finishToolObservation(cell) {
+    const state = cell.current
+    if (!state || !currentTool(state.id, state.tool)) return
+    if (AsyncJobManager.instance() !== state.manager)
+      return failToolObservation(cell, "the original native job manager changed; its outcome is unknown")
+    let status = state.initialStatus
+    const record = toolRecord(state.id, state.tool, status, null), details = []
+    for (const slot of state.slots) {
+      if (!slot.record) return failToolObservation(cell, "an original native job result is unconfirmed")
+      if (slot.status === "failed") status = "failed"
+      else if (slot.status === "cancelled" && status !== "failed") status = "cancelled"
+      if (slot.record.kind === "incomplete")
+        return finishTool(state.id, state.tool, status, slot.record)
+      record.content.push(...slot.record.content)
+      details.push({ id: slot.id, type: slot.type, ownerId: slot.owner, status: slot.status,
+        startTime: slot.started, details: slot.record.details })
+    }
+    record.status = status
+    record.details = jsonDisclosure({ initial: state.initial, jobs: details })
+    return finishTool(state.id, state.tool, status, record)
+  }
   function observeToolJobs(id, tool, result) {
     const async = result.details.async, manager = AsyncJobManager.instance()
-    const jobs = [], ids = new Set()
-    let initialStatus = result.isError ? "failed" : "completed"
+    const slots = [], ids = new Set()
     try {
       if (!manager) throw new Error("the native job manager is unavailable")
-      // Native task results name the first job in async.jobId and the entire original
-      // group in progress. Bash/eval each hand off one job. Never end a group at its first job.
       const sources = async.type === "task" ? result.details.progress : [{ id: async.jobId }]
       if (!Array.isArray(sources) || !sources.length || sources.length > MAX_TOOL_PERMITS)
         throw new Error("the native job group is unavailable or exceeds its bound")
@@ -1011,74 +1080,54 @@ export default function vox(pi) {
           throw new Error("the original native job group is ambiguous")
         ids.add(source.id)
         const job = manager.getJob(source.id)
-        if (!job && async.type === "task" && ["completed", "failed", "aborted"].includes(source.status)) {
-          // Genuine already-terminal inline/scheduling results need no live job.
-          // Absence by itself is never a terminal fact.
-          if (source.status === "failed") initialStatus = "failed"
-          else if (source.status === "aborted" && initialStatus !== "failed") initialStatus = "cancelled"
+        if (job) {
+          if (job.id !== source.id || job.type !== async.type || job.ownerId !== tool.agent
+            || typeof job.promise?.then !== "function")
+            throw new Error("the original native job owner is unavailable")
+          slots.push({ job, promise: job.promise, id: job.id, started: job.startTime,
+            owner: job.ownerId, type: job.type })
           continue
         }
-        if (!job || job.id !== source.id || job.type !== async.type || job.ownerId !== tool.agent)
-          throw new Error("the original native job owner is unavailable")
-        jobs.push({ job, id: job.id, started: job.startTime, owner: job.ownerId, type: job.type })
+        // Only a genuine per-call final TaskResult can prove an absent inline slot.
+        // Progress, an eviction tombstone or a delivered boolean cannot recover output.
+        const finals = async.type === "task" && Array.isArray(result.details.results)
+          ? result.details.results.filter(item => item?.id === source.id) : []
+        const final = finals.length === 1 ? finals[0] : null
+        if (!final || typeof final.output !== "string" || typeof final.stderr !== "string"
+          || !Number.isInteger(final.exitCode)
+          || (final.aborted !== undefined && typeof final.aborted !== "boolean"))
+          throw new Error("an original native job's actual final result is unavailable")
+        const status = final.aborted ? "cancelled" : final.exitCode !== 0 || final.error ? "failed" : "completed"
+        if (source.status !== (status === "cancelled" ? "aborted" : status))
+          throw new Error("the original native final result conflicts with its slot")
+        const text = final.output.trim() ? final.output : final.stderr
+        slots.push({ id: source.id, type: async.type, owner: tool.agent, status,
+          record: boundedToolRecord(toolRecord(source.id, { name: tool.name }, status, {
+            content: [{ type: "text", text }], details: final,
+          })) })
       }
-      let observed = jobs.length
-      for (const active of tools.values()) observed += active.jobs?.length ?? 0
-      if (!jobs.some(item => item.id === async.jobId) || observed > MAX_TOOL_PERMITS)
+      // Anchor membership and the total budget include EVERY validated original slot,
+      // including retained terminal/inline slots, not merely jobs still in the manager.
+      if (!ids.has(async.jobId) || observedToolSlots + slots.length > MAX_TOOL_PERMITS)
         throw new Error("the original native job group is unavailable or exceeds its bound")
     } catch {
       return failToolOwner(tool.owner, "native async tool ownership could not be confirmed; its outcome is unknown")
     }
-    tool.jobs = jobs
-    const watched = jobs.map(item => item.id)
+    observedToolSlots += slots.length
+    const count = slots.length
+    const cell = { current: { id, tool, manager, slots, initial: jsonDisclosure(result.details),
+      initialStatus: result.isError ? "failed" : "completed" } }
     const permit = activeToolPermits.get(id)
-    if (permit) permit.jobs = watched
-    const changed = () => {
-      if (!currentTool(id, tool)) { tool.unwatch?.(); tool.unwatch = null; return }
-      try {
-        if (AsyncJobManager.instance() !== manager)
-          throw new Error("the original native job manager changed")
-        let running = false, status = initialStatus
-        for (const item of jobs) {
-          if (!item.terminal) {
-            const job = item.job
-            if (manager.getJob(item.id) !== job || job.id !== item.id || job.startTime !== item.started
-              || job.ownerId !== item.owner || job.type !== item.type)
-              throw new Error("the original native job owner changed")
-            if (job.status === "running") { running = true; continue }
-            if (!["completed", "failed", "cancelled"].includes(job.status))
-              throw new Error("the original native job outcome is unknown")
-            const text = job.status === "failed" ? job.errorText : job.status === "cancelled"
-              ? job.resultText ?? job.errorText ?? job.progressText : job.resultText
-            item.terminal = { status: job.status, endTime: job.endTime, text,
-              images: job.latestDetails?.images, details: job.latestDetails }
-            // Keep the terminal proof before native retention can evict this part while
-            // another original part still runs; never replace it with a new same-ID job.
-            item.job = null
-          }
-          if (item.terminal.status === "failed") status = "failed"
-          else if (item.terminal.status === "cancelled" && status !== "failed") status = "cancelled"
-        }
-        if (running) return
-        // Read only these exact jobs' genuine terminal fields. Cancellation may have
-        // partial output; no recent-list guess or synthetic native event establishes it.
-        const content = [], details = []
-        for (const item of jobs) {
-          const terminal = item.terminal
-          if (typeof terminal.text === "string") content.push({ type: "text", text: terminal.text })
-          if (Array.isArray(terminal.images)) content.push(...terminal.images)
-          details.push({ id: item.id, type: item.type, ownerId: item.owner, status: terminal.status,
-            startTime: item.started, endTime: terminal.endTime, details: terminal.details })
-        }
-        return finishTool(id, tool, status, { content, details: { initial: result.details, jobs: details } })
-      } catch {
-        tool.unwatch?.(); tool.unwatch = null
-        return failToolOwner(tool.owner, "native async tool observation failed; its outcome is unknown")
-      }
-    }
-    // One exact-ID subscription closes the original group handoff/completion race.
-    tool.unwatch = manager.onJobsChanged(changed, watched)
-    return changed()
+    if (permit) permit.jobs = slots.map(slot => slot.id)
+    // Promise continuations cannot be removed. Cancel their observation cell before
+    // transitions, release its raw graph, and retain the slot budget until they settle.
+    tool.unwatch = () => { cell.current = null }
+    void Promise.allSettled(slots.map((slot, index) => slot.promise
+      ? slot.promise.then(() => captureToolJob(cell, index)).catch(() =>
+        failToolObservation(cell, "native original job settlement failed; its outcome is unknown")) : undefined))
+      .then(() => finishToolObservation(cell))
+      .catch(() => failToolObservation(cell, "native original result publication failed; its outcome is unknown"))
+      .finally(() => { cell.current = null; observedToolSlots -= count })
   }
   function toolStatus(result, isError) {
     if (result?.details?.async?.state === "cancelled"
@@ -1138,9 +1187,9 @@ export default function vox(pi) {
         const tool = calls.get(m.toolCallId) || { name: m.toolName, intent: null, args: null }
         if (!tools.has(m.toolCallId)) {
           let status = toolStatus(m, m.isError)
-          if (!m.isError && m.details?.async?.state === "running") {
-            const job = jobRecords().find(item => item.id === m.details.async.jobId)
-            status = job?.status ?? "unknown"
+          if (m.details?.async) {
+            // A historical handoff/progress state is not the original job's settlement.
+            status = "unknown"
           }
           record = toolRecord(m.toolCallId, tool, status, m)
         }
@@ -1154,7 +1203,7 @@ export default function vox(pi) {
     for (const id of calls.keys()) if (!tools.has(id)) complete = false
     for (const [id, tool] of tools) {
       if (bytes >= SEMANTIC_SNAPSHOT) { complete = false; break }
-      bytes += semanticTo(sock, toolRecord(id, tool, tool.status, tool.result))
+      bytes += semanticTo(sock, tool.record ?? toolRecord(id, tool, tool.status, null))
     }
     if (activeMessage && bytes < SEMANTIC_SNAPSHOT) {
       bytes += semanticTo(sock, activeMessage)
@@ -1810,19 +1859,13 @@ export default function vox(pi) {
     queueSemantic("message:" + activeMessage.id, activeMessage)
   })
   pi.on("tool_execution_start", (event, context) => { beginTool(event, context) })
-  pi.on("tool_execution_update", async event => {
+  pi.on("tool_execution_update", event => {
     const tool = tools.get(event.toolCallId)
     if (!tool || !currentTool(event.toolCallId, tool) || tool.finishing) return
-    tool.result = event.partialResult
-    const state = event.partialResult?.details?.async?.state
-    if (["completed", "failed", "cancelled"].includes(state)) {
-      tool.settled = event.partialResult
-      tool.settledStatus = state
-      await retireToolPermit(event.toolCallId)
-      if (!currentTool(event.toolCallId, tool)) return
-      if (tool.parked) return finishTool(event.toolCallId, tool, state, event.partialResult)
-    }
-    queueSemantic("tool:" + event.toolCallId, toolRecord(event.toolCallId, tool, "running", event.partialResult))
+    // Native task/bash terminal-looking progress precedes final output and promise
+    // settlement. It remains a running update; only the exact job promise can finish it.
+    tool.record = boundedToolRecord(toolRecord(event.toolCallId, tool, "running", event.partialResult))
+    queueSemantic("tool:" + event.toolCallId, tool.record)
   })
   pi.on("tool_result", async event => {
     const tool = tools.get(event.toolCallId)
@@ -1830,28 +1873,37 @@ export default function vox(pi) {
     tool.resultSeen = true
     tool.args = jsonDisclosure(event.input)
     const async = event.details?.async
-    if (async?.state === "running") {
-      if (tool.settled) return finishTool(event.toolCallId, tool, tool.settledStatus, tool.settled)
-      tool.parked = true
-      tool.result = event
+    if (async) {
+      tool.record = boundedToolRecord(toolRecord(event.toolCallId, tool, "running", event))
       discardSemantic("tool:" + event.toolCallId)
-      semantic(toolRecord(event.toolCallId, tool, "running", event))
+      semantic(tool.record)
       return observeToolJobs(event.toolCallId, tool, event)
     }
-    return finishTool(event.toolCallId, tool, toolStatus(event, event.isError), event)
+    return finishTool(event.toolCallId, tool, toolStatus(event, event.isError),
+      toolRecord(event.toolCallId, tool, toolStatus(event, event.isError), event))
+  })
+  pi.on("tool_approval_resolved", async (event, context) => {
+    if (event.approved !== false) return
+    const tool = tools.get(event.toolCallId)
+    if (!tool || !currentTool(event.toolCallId, tool) || event.toolName !== tool.name
+      || context.agent.id !== tool.agent || context.sessionManager.getSessionId() !== tool.session
+      || (event.sessionId && event.sessionId !== tool.session)) return
+    // The wrapper awaits this exact denial/aborted-approval fact and then throws
+    // before tool_result. Share the terminal owner with the model end path.
+    tool.resultSeen = true
+    return finishTool(event.toolCallId, tool, "cancelled", toolRecord(event.toolCallId, tool, "cancelled", {
+      content: typeof event.reason === "string" ? [{ type: "text", text: event.reason }] : [],
+      details: { approved: event.approved, reason: event.reason },
+    }))
   })
   pi.on("tool_execution_end", async event => {
     const tool = tools.get(event.toolCallId)
     if (!tool || !currentTool(event.toolCallId, tool)) return
-    tool.executionEnded = true
     // The wrapper's canonical result already owns completion. Only a genuine
     // pre-execution/approval/abort failure can end without that result.
-    if (tool.resultSeen) {
-      await tool.finishing
-      if (currentTool(event.toolCallId, tool) && tool.finishing) tools.delete(event.toolCallId)
-      return
-    }
-    return finishTool(event.toolCallId, tool, toolStatus(event.result, event.isError), event.result)
+    if (tool.resultSeen) return tool.finishing
+    return finishTool(event.toolCallId, tool, toolStatus(event.result, event.isError),
+      toolRecord(event.toolCallId, tool, toolStatus(event.result, event.isError), event.result))
   })
   pi.on("agent_start", () => publish({ type: "turn-start" }))
   pi.on("agent_end", async event => {
