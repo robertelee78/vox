@@ -33,6 +33,7 @@ pub(crate) struct Revision {
     generation: u64,
     gap: Arc<crate::node::api::SessionGapSnapshot>,
     gap_revision: u64,
+    gap_grant: Digest32,
 }
 
 // The IPC activity writer is to carry both onto the SessionPage wire (ADR-037 R4); until that
@@ -482,25 +483,26 @@ impl ChannelState {
                 | Query::Row { plan, .. }
                 | Query::Validate { plan } => Some(&plan.revision),
             };
+            let remote_drive =
+                refreshing.is_empty() && authors.iter().any(|author| *author != self.me());
+            let gap_grant = if remote_drive {
+                self.session_gap_grant_in(view)?
+            } else {
+                [0; 32]
+            };
             let (gap, gap_revision) = if let Some(pinned) = pinned {
                 (
                     Arc::clone(&pinned.gap),
                     super::super::session_gap::revision(snapshot, &self.sek, &self.channel_id)?,
                 )
             } else {
-                let remote_drive =
-                    refreshing.is_empty() && authors.iter().any(|author| *author != self.me());
                 let gap = super::super::session_gap::snapshot(
                     snapshot,
                     &self.sek,
                     &self.channel_id,
                     super::super::session_gap::ReadAccess {
                         instance: view.history_instance(),
-                        grant: if remote_drive {
-                            self.session_gap_grant_in(view)?
-                        } else {
-                            [0; 32]
-                        },
+                        grant: gap_grant,
                         remote_drive,
                     },
                 )?;
@@ -519,6 +521,7 @@ impl ChannelState {
                 generation: self.gen.load(std::sync::atomic::Ordering::Acquire),
                 gap,
                 gap_revision,
+                gap_grant,
             };
             let check_basis = |revision: &Revision| -> Result<()> {
                 if !Arc::ptr_eq(&current.incarnation, &revision.incarnation)
@@ -528,6 +531,7 @@ impl ChannelState {
                     || current.boundary < revision.boundary
                     || current.generation != revision.generation
                     || current.gap_revision != revision.gap_revision
+                    || current.gap_grant != revision.gap_grant
                 {
                     return Err(Error::StreamRefused(CHANGED));
                 }

@@ -3548,17 +3548,20 @@ impl Node {
             inputs.frontier.private_wake(room);
             inputs.frontier.advanced(room, false, false);
             let selected = selected.map_err(|error| error.to_string())?;
-            drop(guard);
             let Some((bounds, plan)) = selected else {
                 let mut acknowledged = status(room, instance, Phase::Cancelled,
                     "The unavailable old-scope notice was acknowledged, not recovered. Its audit is retained; prospective following remains separate.");
                 acknowledged.request = Some(selector);
                 let found = generation.map(|generation| Found::GapEnded(acknowledged.clone(), generation))
                     .into_iter().collect();
+                drop(guard);
                 return Ok((acknowledged, found));
             };
             let binding = Binding { audience: plan.donor, ..binding };
             let status = owe_saved_private(inputs, selector, binding, bounds, plan);
+            // Commit and registration are one serialized activation. A later Resume cannot
+            // publish G2 and then be replaced by this activation's older G1 registration.
+            drop(guard);
             Ok((status, Vec::new()))
         });
     }

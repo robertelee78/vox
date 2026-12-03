@@ -102,7 +102,7 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
     if state.quiet.as_ref() == Some(&at) && !republished {
         return archive_or_idle(c, state, owed).await;
     }
-    let (peer, prefer_live, told) = (c.peer, state.archive_last || !state.live_last, tip);
+    let (peer, prefer_live, told) = (c.peer, !state.live_last, tip);
     let chosen = locked(c, move |room, store| {
         room.select_private_ask(
             store,

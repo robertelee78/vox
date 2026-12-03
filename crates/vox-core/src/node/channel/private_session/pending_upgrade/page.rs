@@ -24,6 +24,7 @@ enum Stage {
     Behind(usize),
     Preview(usize),
     Apply(usize),
+    Retained(usize),
     Inventory(usize),
     Cursor,
     AutoCursor,
@@ -498,6 +499,17 @@ impl PageFlow {
                         )
                         .map(PagePreparation::Work);
                 }
+                Stage::Retained(i) => {
+                    let hash = self
+                        .archive
+                        .as_ref()
+                        .and_then(|(_, plan)| plan.positions.get(i))
+                        .ok_or(Error::Profile("private retained-record locator missing"))?
+                        .hash;
+                    return channel
+                        .prepare_pending_private_cached(store, owner, hash, now)
+                        .map(PagePreparation::Work);
+                }
                 Stage::Inventory(i) if i == self.page.hints.len() => {
                     if self.automatic.is_some() {
                         self.stage = Stage::AutoCursor;
@@ -714,7 +726,7 @@ impl PageFlow {
                 }
             }
             Stage::Apply(i) => {
-                saved
+                let received = saved
                     .received
                     .ok_or(Error::Profile("private record receipt missing"))?;
                 if self.automatic.is_some() {
@@ -723,10 +735,30 @@ impl PageFlow {
                 }
                 // The native receive includes its original bounded private-expiry sweep.
                 if self.archive.is_some() {
-                    Stage::Preview(i + 1)
+                    let expected = self
+                        .archive
+                        .as_ref()
+                        .and_then(|(_, plan)| plan.positions.get(i))
+                        .ok_or(Error::Profile("private retained-record locator missing"))?
+                        .hash;
+                    if received != expected {
+                        return Err(Error::Profile("private record receipt changed its locator"));
+                    }
+                    Stage::Retained(i)
                 } else {
                     Stage::Cached(i + 1)
                 }
+            }
+            Stage::Retained(i) => {
+                if !saved
+                    .cached
+                    .ok_or(Error::Profile("private retained-record receipt missing"))?
+                {
+                    return Err(Error::StreamRefused(
+                        "an advertised Session record expired or could not be retained; the selected history interval remains incomplete",
+                    ));
+                }
+                Stage::Preview(i + 1)
             }
             Stage::Inventory(i) => {
                 if self

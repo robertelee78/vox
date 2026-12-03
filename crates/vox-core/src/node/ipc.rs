@@ -10792,7 +10792,11 @@ impl IpcClient {
                 }
                 Ok(Frame::Error { reason })
                     if !retry
-                        && reason == "the room's Session activity changed; refresh the page" =>
+                        && reason
+                            == Error::StreamRefused(
+                                "the room's Session activity changed; refresh the page",
+                            )
+                            .to_string() =>
                 {
                     retry = true;
                 }
