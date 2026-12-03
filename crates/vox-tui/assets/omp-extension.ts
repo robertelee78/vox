@@ -704,6 +704,7 @@ export default function vox(pi) {
       const succession = code === 76 && !mismatchEpisode && !stopped
       const ownerSerial = reconcileSerial, ownerGeneration = generation, ownerSession = session, ownerRoute = route
       if (succession) {
+        clearTools()
         invalidateBootstrap()
         generationRef = null; installPending = null; confirmed = false; readyNode = false; availabilityEpoch++
         cancelRetry()
@@ -765,6 +766,7 @@ export default function vox(pi) {
       await hook(["--session", id, "--omp-check-uncertainty"])
       if (stamp === generation && reference === generationRef && observation === availabilityEpoch && current()) {
         confirmed = true; refusal = null; retryStep = 0; cancelRetry()
+        publishToolTerminals()
       }
     }).catch(error => {
       if (error.uncertain) {
@@ -958,9 +960,22 @@ export default function vox(pi) {
     for (const tool of tools.values()) tool.unwatch?.()
     tools.clear()
   }
-  function currentTool(id, tool) {
-    return !tool.finished && tools.get(id) === tool && tool.generation === generation && tool.session === session
-      && tool.reference === generationRef && identityReady() && confirmed
+  function ownsTool(id, tool) {
+    // Registration availability can flap without retiring this exact native owner.
+    // Settlement/cleanup belong to the captured tuple, not to confirmed/readyNode.
+    return tools.get(id) === tool && tool.generation === generation && tool.session === session
+      && tool.reference === generationRef && tool.owner === watcher && tool.instance === instance
+      && tool.route === route && tool.fingerprint === identityPin?.fingerprint && identityReady()
+  }
+  function publishToolTerminals() {
+    if (!followers.size || !semanticBoundary()) return
+    for (const [id, tool] of tools) {
+      if (!tool.finished || tool.published || !ownsTool(id, tool)) continue
+      for (const follower of followers) {
+        semanticTo(follower, tool.record)
+        if (!follower.destroyed) tool.published = true
+      }
+    }
   }
   function toolIntent(id) {
     const branch = ctx.sessionManager.getBranch()
@@ -977,7 +992,7 @@ export default function vox(pi) {
     const execution = event.type === "tool_execution_start"
     const existing = tools.get(event.toolCallId)
     if (existing) {
-      if (!currentTool(event.toolCallId, existing)) return null
+      if (existing.finished || !ownsTool(event.toolCallId, existing)) return null
       if (execution) {
         existing.intent = event.intent ?? existing.intent
       } else existing.args = jsonDisclosure(event.input)
@@ -985,15 +1000,15 @@ export default function vox(pi) {
     }
     if (tools.size >= MAX_TOOL_PERMITS) {
       for (const [id, previous] of tools) {
-        if (previous.finished) { tools.delete(id); break }
+        if (previous.finished && previous.published) { tools.delete(id); break }
       }
     }
     if (tools.size >= MAX_TOOL_PERMITS) {
       semantic({ kind: "incomplete", reason: "native tool lifecycle exceeds its bound" })
       return null
     }
-    const tool = { generation, session, reference: generationRef, owner: watcher,
-      agent: context.agent.id, name: event.toolName,
+    const tool = { generation, session, reference: generationRef, owner: watcher, instance, route,
+      fingerprint: identityPin.fingerprint, agent: context.agent.id, name: event.toolName,
       intent: execution ? event.intent ?? null : toolIntent(event.toolCallId),
       args: jsonDisclosure(execution ? event.args : event.input), record: null, status: "running" }
     tools.set(event.toolCallId, tool)
@@ -1002,31 +1017,33 @@ export default function vox(pi) {
   }
   function finishTool(id, tool, status, record) {
     if (tool.finishing) return tool.finishing
-    if (!currentTool(id, tool)) return
-    tool.status = status
-    tool.record = boundedToolRecord(record)
+    if (tool.finished || !ownsTool(id, tool)) return
+    const terminal = boundedToolRecord(record)
     tool.unwatch?.(); tool.unwatch = null
     discardSemantic("tool:" + id)
     tool.finishing = (async () => {
       await retireToolPermit(id)
-      if (!currentTool(id, tool)) return
-      semantic(tool.record)
-      // Keep bounded terminal correlation in the same lifecycle index: late model
-      // execution/end facts cannot reopen a direct/approval-completed native call.
-      tools.set(id, { generation: tool.generation, session: tool.session, reference: tool.reference,
-        finished: true, record: tool.record })
+      if (!ownsTool(id, tool)) return
+      // Snapshots must also wait for the exact retirement ACK before exposing terminal state.
+      tool.status = status
+      tool.record = terminal
+      // ACK releases mutation authority, not the bounded publication responsibility.
+      // The same original projection survives temporary unavailability until recovery.
+      tool.finished = true
+      tool.published = false
+      publishToolTerminals()
     })()
     return tool.finishing
   }
   function failToolObservation(cell, reason) {
     const state = cell.current
-    if (!state || !currentTool(state.id, state.tool)) return
+    if (!state || !ownsTool(state.id, state.tool)) return
     state.tool.unwatch?.(); state.tool.unwatch = null
     return failToolOwner(state.tool.owner, reason)
   }
   function captureToolJob(cell, index) {
     const state = cell.current
-    if (!state || !currentTool(state.id, state.tool)) return
+    if (!state || !ownsTool(state.id, state.tool)) return
     const slot = state.slots[index], job = slot.job
     const current = state.manager.getJob(slot.id)
     if (AsyncJobManager.instance() !== state.manager || (current && current !== job)
@@ -1048,7 +1065,7 @@ export default function vox(pi) {
   }
   function finishToolObservation(cell) {
     const state = cell.current
-    if (!state || !currentTool(state.id, state.tool)) return
+    if (!state || !ownsTool(state.id, state.tool)) return
     if (AsyncJobManager.instance() !== state.manager)
       return failToolObservation(cell, "the original native job manager changed; its outcome is unknown")
     let status = state.initialStatus
@@ -1202,8 +1219,10 @@ export default function vox(pi) {
     }
     for (const id of calls.keys()) if (!tools.has(id)) complete = false
     for (const [id, tool] of tools) {
+      if (!ownsTool(id, tool)) continue
       if (bytes >= SEMANTIC_SNAPSHOT) { complete = false; break }
       bytes += semanticTo(sock, tool.record ?? toolRecord(id, tool, tool.status, null))
+      if (tool.finished && !sock.destroyed) tool.published = true
     }
     if (activeMessage && bytes < SEMANTIC_SNAPSHOT) {
       bytes += semanticTo(sock, activeMessage)
@@ -1477,6 +1496,7 @@ export default function vox(pi) {
             reply({ type: "subscribed", session })
             reply({ type: "event", event: { type: "state", busy: !ctx.isIdle() } })
             semanticSnapshot(sock)
+            publishToolTerminals()
             // Enroll before the snapshot so later live events follow recoverable receipts.
             const accepted = [...acceptedHistory(ctx.sessionManager.getBranch()).values()].slice(-MAX_NOTICES / 4)
             for (const state of accepted) {
@@ -1861,7 +1881,7 @@ export default function vox(pi) {
   pi.on("tool_execution_start", (event, context) => { beginTool(event, context) })
   pi.on("tool_execution_update", event => {
     const tool = tools.get(event.toolCallId)
-    if (!tool || !currentTool(event.toolCallId, tool) || tool.finishing) return
+    if (!tool || tool.finished || !ownsTool(event.toolCallId, tool) || tool.finishing) return
     // Native task/bash terminal-looking progress precedes final output and promise
     // settlement. It remains a running update; only the exact job promise can finish it.
     tool.record = boundedToolRecord(toolRecord(event.toolCallId, tool, "running", event.partialResult))
@@ -1869,7 +1889,7 @@ export default function vox(pi) {
   })
   pi.on("tool_result", async event => {
     const tool = tools.get(event.toolCallId)
-    if (!tool || !currentTool(event.toolCallId, tool)) return
+    if (!tool || tool.finished || !ownsTool(event.toolCallId, tool)) return
     tool.resultSeen = true
     tool.args = jsonDisclosure(event.input)
     const async = event.details?.async
@@ -1885,7 +1905,7 @@ export default function vox(pi) {
   pi.on("tool_approval_resolved", async (event, context) => {
     if (event.approved !== false) return
     const tool = tools.get(event.toolCallId)
-    if (!tool || !currentTool(event.toolCallId, tool) || event.toolName !== tool.name
+    if (!tool || tool.finished || !ownsTool(event.toolCallId, tool) || event.toolName !== tool.name
       || context.agent.id !== tool.agent || context.sessionManager.getSessionId() !== tool.session
       || (event.sessionId && event.sessionId !== tool.session)) return
     // The wrapper awaits this exact denial/aborted-approval fact and then throws
@@ -1898,7 +1918,7 @@ export default function vox(pi) {
   })
   pi.on("tool_execution_end", async event => {
     const tool = tools.get(event.toolCallId)
-    if (!tool || !currentTool(event.toolCallId, tool)) return
+    if (!tool || tool.finished || !ownsTool(event.toolCallId, tool)) return
     // The wrapper's canonical result already owns completion. Only a genuine
     // pre-execution/approval/abort failure can end without that result.
     if (tool.resultSeen) return tool.finishing
