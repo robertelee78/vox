@@ -28,9 +28,11 @@ impl DeferredCommand {
     }
 
     pub(super) fn cancelled(&self) -> bool {
-        self.command
-            .as_ref()
-            .is_some_and(|(_, reply)| reply.is_closed())
+        // Only Leave uses its outer outcome as cancellation ownership here. Other
+        // commands may deliberately drop that receiver and await a typed inner reply.
+        self.command.as_ref().is_some_and(|(command, reply)| {
+            matches!(command, NodeCommand::LeaveRoom { .. }) && reply.is_closed()
+        })
             || self
                 .leave
                 .as_ref()
