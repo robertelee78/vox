@@ -3051,7 +3051,7 @@ async fn open_for_turn(paths: &Paths, turn: Option<&RestartTurn>) -> Result<IpcC
         if turn.is_some_and(|turn| turn.restarting.get()) {
             use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest, NodeState};
             let account = account.get_or_insert_with(|| paths.account());
-            let opened = in_turn(turn, crate::account_client::AccountClient::open(&account, None)).await?;
+            let opened = in_turn(turn, crate::account_client::AccountClient::open(account, None)).await?;
             if let Err(error) = &opened {
                 if restart_refusal(account, Some(error), turn).await? {
                     restart_poll(turn).await?;

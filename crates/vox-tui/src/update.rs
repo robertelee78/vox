@@ -1281,8 +1281,8 @@ pub fn run(check_only: bool, rollback: bool) -> Result<u8, AppError> {
         &format!("vox-{}", release.target),
         &mut downloading,
     );
+    #[cfg(target_os = "macos")]
     if let Err(error) = downloaded {
-        #[cfg(target_os = "macos")]
         if let Channel::Bundle { apps_dir, .. } = &installed {
             let outcome = bundle::repair(apps_dir, &exe)?;
             outcome.report();
@@ -1293,6 +1293,8 @@ pub fn run(check_only: bool, rollback: bool) -> Result<u8, AppError> {
         }
         return Err(error);
     }
+    #[cfg(not(target_os = "macos"))]
+    downloaded?;
     downloading
         .set_permissions(fs::Permissions::from_mode(0o555))
         .map_err(AppError::Io)?;

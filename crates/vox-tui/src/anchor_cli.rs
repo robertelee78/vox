@@ -13,7 +13,7 @@ use crate::app::AppError;
 /// The daemon is absent, cannot answer, or does not support this projection.
 pub async fn list(account: &Account, json: bool) -> Result<(), AppError> {
     let mut client =
-        crate::account_client::AccountClient::open(&account, Some(crate::client::say_daemon_waiting))
+        crate::account_client::AccountClient::open(account, Some(crate::client::say_daemon_waiting))
             .await
             .map_err(|error| {
                 AppError::Usage(format!("could not read the machine anchor list: {error}"))
@@ -41,7 +41,7 @@ pub async fn change(
     vox_core::node::layout::refuse_old_layout(account)?;
     crate::daemon_client::ensure_daemon(account, listen, anchors).await?;
     let mut client =
-        crate::account_client::AccountClient::open(&account, Some(crate::client::say_daemon_waiting))
+        crate::account_client::AccountClient::open(account, Some(crate::client::say_daemon_waiting))
             .await?;
     match client.request(request).await? {
         DaemonFrame::Anchors(anchors) => {

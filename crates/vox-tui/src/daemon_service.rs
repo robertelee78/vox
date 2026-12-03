@@ -161,7 +161,7 @@ fn unit_text_at(account: &Account, exe: &Path) -> Result<String, AppError> {
          UnsetEnvironment=VOX_IDENTITY_PASSPHRASE VOX_ROOM_PASSPHRASE VOX_NODE VOX_LISTEN VOX_PROXY VOX_ANCHORS\n\
          Restart=always\nSuccessExitStatus=71\n\n\
          [Install]\nWantedBy=default.target\n",
-        quote(&exe)?, quote(&account.data_root)?, quote(&account.config_dir)?
+        quote(exe)?, quote(&account.data_root)?, quote(&account.config_dir)?
     ))
 }
 

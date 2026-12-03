@@ -208,7 +208,7 @@ pub fn needs_you(asks: &[RoomAsk], data_root: &std::path::Path) -> String {
 /// # Errors
 /// The daemon answered with something else, or the connection failed after it greeted.
 pub async fn fetch(account: &Account) -> Result<Vec<RoomAsk>, AppError> {
-    let mut d = match crate::account_client::AccountClient::open(&account, None).await {
+    let mut d = match crate::account_client::AccountClient::open(account, None).await {
         Ok(d) => d,
         Err(_) => return Ok(Vec::new()),
     };

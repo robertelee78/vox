@@ -149,7 +149,7 @@ async fn open(account: &Account) -> Result<crate::account_client::AccountClient,
         }))) => return Err(ProbeError::Mismatch),
         _ => return Err(ProbeError::Unavailable),
     }
-    match tokio::time::timeout(DEADLINE, crate::account_client::AccountClient::open(&account, None)).await {
+    match tokio::time::timeout(DEADLINE, crate::account_client::AccountClient::open(account, None)).await {
         Ok(Ok(client)) => Ok(client),
         Ok(Err(vox_core::error::Error::Ipc(vox_core::error::IpcHandshake::Protocol {
             ..

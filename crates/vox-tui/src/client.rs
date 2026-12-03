@@ -468,7 +468,7 @@ async fn warn_if_listening_elsewhere(account: &Account, listen: SocketAddr) {
     if listen.to_string() == DEFAULT_LISTEN {
         return;
     }
-    let Ok(mut d) = crate::account_client::AccountClient::open(&account, None).await else {
+    let Ok(mut d) = crate::account_client::AccountClient::open(account, None).await else {
         return;
     };
     if let Ok(DaemonFrame::Status(s)) = d.request(DaemonRequest::Status).await {
@@ -1448,7 +1448,7 @@ pub async fn attach_with(
 
 /// Whether node `name` is attached to the account's running daemon now: `false` with no daemon.
 pub async fn attached(account: &Account, name: &NodeName) -> Result<bool, AppError> {
-    let mut d = match crate::account_client::AccountClient::open(&account, None).await {
+    let mut d = match crate::account_client::AccountClient::open(account, None).await {
         Ok(d) => d,
         Err(_) => return Ok(false),
     };
@@ -1651,7 +1651,7 @@ pub(crate) const START_DAEMON: &str = if cfg!(target_os = "macos") {
 
 /// The daemon, or why there is none.
 async fn daemon(account: &Account) -> Result<AccountClient, AppError> {
-    crate::account_client::AccountClient::open(&account, None).await.map_err(|e| {
+    crate::account_client::AccountClient::open(account, None).await.map_err(|e| {
         AppError::Usage(format!(
             "no vox daemon answers at {} ({e}); to start one, {START_DAEMON}",
             account.socket().display()

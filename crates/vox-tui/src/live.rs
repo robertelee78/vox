@@ -565,7 +565,6 @@ impl DaemonCore {
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Self, crate::app::AppError> {
         let (tx, rx) = tokio::sync::mpsc::channel(EVENT_QUEUE);
-        let socket = account.socket();
         let (attached, daemon_events) = rt.block_on(async {
             let mut daemon = crate::account_client::AccountClient::open(&account, None).await?;
             let attached: Vec<String> = daemon

@@ -75,7 +75,7 @@ pub async fn run(
             short(&room_b32)
         ),
     }
-    let mut d = crate::account_client::AccountClient::open(&account, None)
+    let mut d = crate::account_client::AccountClient::open(account, None)
         .await
         .map_err(|e| AppError::Usage(e.to_string()))?;
     let request = match native {
