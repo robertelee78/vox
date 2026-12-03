@@ -6405,6 +6405,7 @@ fn read_session_gap_status(d: &mut Decoder<'_>) -> Result<crate::node::api::Sess
 /// Validate and stream one bounded activity page. Preflight retains bounded multipart
 /// coordinates and emitted locators; emission retains those locators and one row.
 /// No room snapshot crosses an await.
+#[allow(clippy::too_many_arguments)] // The selected page and its two physical-stream fences.
 async fn write_session_activity(
     stream: &mut UnixStream,
     handle: &NodeHandle,

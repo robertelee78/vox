@@ -1697,10 +1697,8 @@ impl LifecycleCompletion {
         }
     }
 
-    pub(super) fn ready(&mut self) -> &mut Ready {
-        self.ready
-            .as_mut()
-            .expect("lifecycle completion owns its result until drop")
+    pub(super) fn ready(&mut self) -> Option<&mut Ready> {
+        self.ready.as_mut()
     }
 }
 

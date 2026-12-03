@@ -491,6 +491,7 @@ impl Owner {
         private_file(&self.dir, "tools", false)?.set_len(0).map_err(|_| FenceError::Invalid)?;
         write_binding(&self.dir, None)
     }
+    #[allow(clippy::too_many_arguments)] // One exact durable native binding and its live route.
     pub(crate) fn install(
         &self,
         account: &Account,

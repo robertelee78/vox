@@ -2333,6 +2333,7 @@ async fn history_exchange(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Existing history command selectors share one dispatch.
 async fn request_history(
     client: &mut IpcClient,
     channel_id: Digest32,

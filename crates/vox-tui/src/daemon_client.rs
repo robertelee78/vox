@@ -542,6 +542,7 @@ pub(crate) async fn start_for_handoff(
 }
 
 /// The replacement owns the handoff before it signals the old daemon.
+#[allow(clippy::too_many_arguments)] // Exact target, prior owner and original request receipt.
 pub(crate) async fn replace_daemon(
     exe: &Path,
     account: &Account,
@@ -658,6 +659,7 @@ enum Start {
 /// Start the daemon within a bounded observation window. Hooks and handoffs may return
 /// unconfirmed; ordinary interactive starts retain their definitive startup requirement.
 /// The reaper owns the child before any bounded result can return.
+#[allow(clippy::too_many_arguments)] // Startup authority and terminal observation travel together.
 async fn start_daemon_bounded(
     exe: &Path,
     account: &Account,

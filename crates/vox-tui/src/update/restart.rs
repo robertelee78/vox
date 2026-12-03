@@ -70,6 +70,7 @@ fn helper_digest(helper: &Path) -> Result<Vec<u8>, crate::app::AppError> {
     Ok(hash.finalize().to_vec())
 }
 
+#[allow(clippy::too_many_arguments)] // Capture the original handoff owner, target and request.
 fn remember_handoff(
     account: &Account,
     helper: &Path,
@@ -535,6 +536,7 @@ pub(super) fn finish_bundle_handoff(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Existing admission and repair guards retain one handoff.
 async fn restart_observed(
     account: &Account,
     helper: &Path,
@@ -1598,6 +1600,7 @@ async fn restart_checked(
     Ok(Handoff::Completed(missing))
 }
 
+#[allow(clippy::too_many_arguments)] // Selected owner, original receipt and startup admission.
 async fn start_selected(
     account: &Account,
     helper: &Path,
@@ -1632,7 +1635,7 @@ async fn start_selected(
             drop(admission);
             let mut command = Command::new("/bin/launchctl");
             command.args(["kickstart", "-k", target]);
-            return request_manager_restart(command, receipt);
+            request_manager_restart(command, receipt)
         }
         #[cfg(target_os = "linux")]
         Started::UserUnit(unit) => {
@@ -1703,10 +1706,10 @@ async fn start_selected(
             }
             let mut command = Command::new("systemctl");
             command.args(["--user", "restart", unit]);
-            return request_manager_restart(command, receipt);
+            request_manager_restart(command, receipt)
         }
         Started::ByClient | Started::ByHand => {
-            return crate::daemon_client::start_for_handoff(
+            crate::daemon_client::start_for_handoff(
                 helper,
                 account,
                 listen,
@@ -1716,7 +1719,7 @@ async fn start_selected(
                 receipt,
             )
             .await
-            .map(|answer| answer.map(|_| ()));
+            .map(|answer| answer.map(|_| ()))
         }
     }
 }

@@ -6464,6 +6464,7 @@ async fn native_admission_fence(
     }).await.map_err(|_| crate::omp_fence::FenceError::Invalid)?
 }
 
+#[allow(clippy::too_many_arguments)] // Revalidate one original admitted Session and destination.
 fn session_admission_current(
     router: &Router, holds: &SessionHolds, key: &SessionKey, owner: &Arc<()>,
     generation: u64, room: Digest32, require_destination: bool, expected: Option<&crate::wake::Session>,

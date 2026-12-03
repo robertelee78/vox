@@ -19767,13 +19767,13 @@ impl Node {
             },
         );
         tokio::spawn(async move {
-            let leave_save::Ready::LeftPurge {
+            let Some(leave_save::Ready::LeftPurge {
                 purpose,
                 instance,
                 admitted,
                 admission_fault,
                 ..
-            } = completion.ready()
+            }) = completion.ready()
             else {
                 unreachable!()
             };
@@ -19881,7 +19881,7 @@ impl Node {
         );
         tokio::spawn(async move {
             let retired = retirement.run().await;
-            let leave_save::Ready::LeftPurge {
+            let Some(leave_save::Ready::LeftPurge {
                 _secret: secret,
                 purpose,
                 instance,
@@ -19889,7 +19889,7 @@ impl Node {
                 retired: completed_retirement,
                 admission_fault: completed_fault,
                 ..
-            } = completion.ready()
+            }) = completion.ready()
             else {
                 unreachable!()
             };
@@ -19911,7 +19911,7 @@ impl Node {
                                 authority,
                                 publication: Some(publication),
                                 exclusive: None,
-                                secret: Arc::clone(&secret),
+                                secret: Arc::clone(secret),
                                 store,
                                 signer,
                             });
@@ -19964,9 +19964,9 @@ impl Node {
             },
         );
         tokio::spawn(async move {
-            let leave_save::Ready::EndedPurge {
+            let Some(leave_save::Ready::EndedPurge {
                 instance, admitted, ..
-            } = completion.ready()
+            }) = completion.ready()
             else {
                 unreachable!()
             };
@@ -20019,12 +20019,12 @@ impl Node {
         );
         tokio::spawn(async move {
             let retired = retirement.run().await;
-            let leave_save::Ready::EndedPurge {
+            let Some(leave_save::Ready::EndedPurge {
                 instance,
                 admitted,
                 retired: completed_retirement,
                 ..
-            } = completion.ready()
+            }) = completion.ready()
             else {
                 unreachable!()
             };
@@ -20076,13 +20076,13 @@ impl Node {
         );
         tokio::spawn(async move {
             let retired = retirement.run().await;
-            let leave_save::Ready::Close {
+            let Some(leave_save::Ready::Close {
                 instance,
                 reply,
                 admitted,
                 retired: completed_retirement,
                 ..
-            } = completion.ready()
+            }) = completion.ready()
             else {
                 unreachable!()
             };
@@ -20185,7 +20185,7 @@ impl Node {
         );
         tokio::spawn(async move {
             let retired = retirement.run().await;
-            let leave_save::Ready::Leave {
+            let Some(leave_save::Ready::Leave {
                 _secret: secret,
                 instance,
                 reply,
@@ -20193,7 +20193,7 @@ impl Node {
                 lifetime: completed_lifetime,
                 retired: completed_retirement,
                 ..
-            } = completion.ready()
+            }) = completion.ready()
             else {
                 unreachable!()
             };
@@ -20214,7 +20214,7 @@ impl Node {
                         authority,
                         publication: Some(publication),
                         exclusive: None,
-                        secret: Arc::clone(&secret),
+                        secret: Arc::clone(secret),
                         store,
                         signer,
                     })
