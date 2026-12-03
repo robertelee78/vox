@@ -145,6 +145,7 @@ enum Work {
     Signatures {
         entries: Vec<Entry>,
         swept: Vec<(Digest32, u64)>,
+        history_instance: [u8; 16],
     },
 }
 
@@ -581,13 +582,17 @@ impl ChannelState {
                 Work::HistoricalKeys { state, retire }
             }
             Step::Signatures => {
-                if retention == (0, 0) {
-                    return Ok(None);
+                let (entries, swept) = if retention == (0, 0) {
+                    (Vec::new(), Vec::new())
+                } else {
+                    self.dag
+                        .retention_signature_page(&read, SIGNATURE_SWEEP_PAGE)?
+                };
+                Work::Signatures {
+                    entries,
+                    swept,
+                    history_instance: read.sparse_history_instance(),
                 }
-                let (entries, swept) = self
-                    .dag
-                    .retention_signature_page(&read, SIGNATURE_SWEEP_PAGE)?;
-                Work::Signatures { entries, swept }
             }
         };
         drop(read);
@@ -1187,6 +1192,10 @@ impl PendingRetention {
                                     selected.entry.drop_signature();
                                 }
                                 index.put(&selected.entry)?;
+                                index.deduplicate_bodyless(
+                                    &selected.entry,
+                                    selected.tracked.log_id,
+                                )?;
                                 index.seal()?;
                             }
                             let tracked = selected.tracked;
@@ -1264,7 +1273,11 @@ impl PendingRetention {
                         committed = true;
                     }
                 }
-                Work::Signatures { entries, swept } => {
+                Work::Signatures {
+                    entries,
+                    swept,
+                    history_instance,
+                } => {
                     if !swept.is_empty() {
                         let mut batch = store.batch()?;
                         batch.derived();
@@ -1287,6 +1300,16 @@ impl PendingRetention {
                         index.seal()?;
                         batch.commit()?;
                         committed = true;
+                    }
+                    // Reuse the fair housekeeping slot, not the startup/preparation walk.
+                    // This Batch only changes representation and its bounded cursor; it
+                    // deliberately publishes no history, policy or cache invalidation.
+                    let mut batch = store.batch()?;
+                    batch.derived();
+                    let mut index = self.index.write(&mut batch, sek, &self.room)?;
+                    if index.cleanup_bodyless_headers(*history_instance)? {
+                        drop(index);
+                        batch.commit()?;
                     }
                 }
             }

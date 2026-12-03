@@ -779,7 +779,7 @@ impl Source<'_> {
             at.log,
             expected_entry_wire(&header)?,
         )?;
-        let entry = Entry::from_wire(&wire)?;
+        let entry = self.stored_entry(sek, room, at.log, &wire, Some(roots))?;
         if entry.entry_hash() != *hash
             || entry.skeleton.channel_id != *room
             || entry.skeleton.author_id != at.author
@@ -839,6 +839,27 @@ impl Source<'_> {
                 Ok(entry)
             })
             .transpose()
+    }
+    /// Header objects are immutable owners, not retired B-tree pages. Keep their
+    /// mapping and record until whole-room deletion: local LogDb rows may cite them.
+    pub(super) fn canonical_header(
+        &self,
+        sek: &Sek,
+        room: &Digest32,
+        roots: Roots,
+        hash: &Digest32,
+    ) -> Result<Option<(u64, Zeroizing<Vec<u8>>)>> {
+        self.number(
+            sek,
+            room,
+            roots.objects,
+            &object_key(ObjectKind::Header, hash),
+        )?
+        .map(|id| {
+            self.sparse_record(sek, room, id, MAX_HEADER_BYTES)
+                .map(|wire| (id, wire))
+        })
+        .transpose()
     }
     pub(super) fn sparse_header(
         &self,
@@ -1429,7 +1450,13 @@ impl Read<'_> {
             at.log,
             expected_entry_wire(&header)?,
         )?;
-        let entry = Entry::from_wire(&wire)?;
+        let entry = source.stored_entry(
+            self.sek,
+            self.channel,
+            at.log,
+            &wire,
+            Some(self.directory.active),
+        )?;
         if entry.entry_hash() != *hash
             || entry.skeleton.channel_id != *self.channel
             || entry.skeleton.author_id != at.author

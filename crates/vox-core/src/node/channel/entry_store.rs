@@ -65,6 +65,7 @@ mod restart;
 mod retention_facts;
 mod retention_frontier;
 pub(crate) mod sparse;
+mod stored_entry;
 use restart::RestartState;
 pub(crate) mod session_tree;
 pub use dag_facts::OrderView;
@@ -1490,7 +1491,13 @@ impl Read<'_> {
             .source()
             .open(self.sek, self.channel, SegmentKind::LogDb, at.log)?
             .ok_or(invalid("indexed body source absent"))?;
-        let (header, held) = Entry::header_from_wire(&wire)?;
+        let (header, held) = self.source().stored_header(
+            self.sek,
+            self.channel,
+            at.log,
+            &wire,
+            Some(self.directory.active),
+        )?;
         if header.entry_hash() != *hash
             || header.skeleton.channel_id != *self.channel
             || header.skeleton.author_id != at.author
@@ -1517,13 +1524,18 @@ fn indexed_entry(
     source: &Source<'_>,
     sek: &Sek,
     channel: &Digest32,
+    roots: Roots,
     kind: SegmentKind,
     at: Locator,
 ) -> Result<Entry> {
     let wire = source
         .open(sek, channel, kind, at.log)?
         .ok_or(invalid("indexed log entry missing"))?;
-    let entry = Entry::from_wire(&wire)?;
+    let entry = if kind == SegmentKind::LogDb {
+        source.stored_entry(sek, channel, at.log, &wire, Some(roots))?
+    } else {
+        Entry::from_wire(&wire)?
+    };
     if entry.skeleton.author_id != at.author
         || entry.skeleton.seq != at.seq
         || entry.skeleton.channel_id != *channel
@@ -1556,7 +1568,7 @@ fn find_position(
             if at.author != *author || at.seq != seq {
                 return Err(invalid("sequence locator differs"));
             }
-            return indexed_entry(source, sek, channel, kind, at).map(Some);
+            return indexed_entry(source, sek, channel, directory.active, kind, at).map(Some);
         }
     }
     Ok(None)
@@ -1580,7 +1592,9 @@ fn find_hash(
             continue;
         }
         if let Some(at) = source.find(sek, channel, root, &hashed(hash))? {
-            if indexed_entry(source, sek, channel, kind, at)?.entry_hash() != *hash {
+            if indexed_entry(source, sek, channel, directory.active, kind, at)?.entry_hash()
+                != *hash
+            {
                 return Err(invalid("hash locator differs"));
             }
             return Ok(Some((at.author, at.seq)));
@@ -1892,7 +1906,13 @@ impl<'s> Write<'_, 's> {
         let old_wire = Source::Batch(self.batch)
             .open(self.sek, self.channel, SegmentKind::LogDb, log)?
             .ok_or(invalid("indexed refill source absent"))?;
-        let (old, held) = Entry::header_from_wire(&old_wire)?;
+        let (old, held) = Source::Batch(self.batch).stored_header(
+            self.sek,
+            self.channel,
+            log,
+            &old_wire,
+            Some(self.directory.active),
+        )?;
         if old.header_wire() != entry.header_wire() {
             return Err(invalid("refill header differs"));
         }
@@ -1933,7 +1953,13 @@ impl<'s> Write<'_, 's> {
                 )?
                 .ok_or(invalid("key-package previous entry missing"))?;
             let wire = open_segment(self.sek, SegmentKind::LogDb, log, &previous)?;
-            let old = Entry::from_wire(&wire)?;
+            let old = Source::Batch(self.batch).stored_entry(
+                self.sek,
+                self.channel,
+                log,
+                &wire,
+                Some(self.directory.active),
+            )?;
             if old.entry_hash() != entry.entry_hash() {
                 return Err(invalid("key-package previous entry differs"));
             }
@@ -2023,6 +2049,7 @@ impl<'s> Write<'_, 's> {
                     &Source::Batch(self.batch),
                     self.sek,
                     self.channel,
+                    self.directory.active,
                     SegmentKind::ProvisionalLog,
                     at,
                 )?
@@ -2325,7 +2352,15 @@ impl Write<'_, '_> {
             let wire = source
                 .open(self.sek, self.channel, SegmentKind::LogDb, at.log)?
                 .ok_or(invalid("promotion base wire missing"))?;
-            Entry::from_wire(&wire)?.entry_hash()
+            source
+                .stored_entry(
+                    self.sek,
+                    self.channel,
+                    at.log,
+                    &wire,
+                    Some(self.directory.active),
+                )?
+                .entry_hash()
         };
         let count = witness
             .skeleton
@@ -2432,7 +2467,15 @@ impl Write<'_, '_> {
                         &position(&p.author, p.cursor - 1),
                     )?
                     .ok_or(invalid("promotion predecessor missing"))?;
-                indexed_entry(&source, self.sek, self.channel, SegmentKind::LogDb, at)?.entry_hash()
+                indexed_entry(
+                    &source,
+                    self.sek,
+                    self.channel,
+                    p.work,
+                    SegmentKind::LogDb,
+                    at,
+                )?
+                .entry_hash()
             };
             if (entry.skeleton.prev_hash != previous && !crate::log::feed::chain_unchecked())
                 || (p.cursor == p.through && at.log != p.witness)
@@ -3489,6 +3532,7 @@ impl Write<'_, '_> {
                 &Source::Batch(self.batch),
                 self.sek,
                 self.channel,
+                self.directory.active,
                 SegmentKind::ProvisionalLog,
                 at,
             )?
@@ -3517,6 +3561,7 @@ impl EntryWrite for Write<'_, '_> {
                         &Source::Batch(self.batch),
                         self.sek,
                         self.channel,
+                        self.directory.active,
                         SegmentKind::LogDb,
                         at,
                     )?
@@ -3566,6 +3611,17 @@ impl Transaction<'_, '_> {
             Self::Snapshot(s) => Source::Snapshot(s),
             Self::Batch(b) => Source::Batch(b),
         }
+    }
+    /// Decode a published local row using only this exact Snapshot or Batch.
+    /// Ordinary network Entry rows do not open the entry directory.
+    pub(crate) fn stored_entry(
+        &self,
+        sek: &Sek,
+        room: &Digest32,
+        log: u64,
+        wire: &[u8],
+    ) -> Result<Entry> {
+        self.source().stored_entry(sek, room, log, wire, None)
     }
 }
 

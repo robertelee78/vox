@@ -1007,7 +1007,9 @@ impl PendingUpgrade {
                 self.floor_replay_done = true;
                 return Ok(SessionAdvance::Advanced);
             };
-            let entry = Entry::from_wire(&open_segment(sek, SegmentKind::LogDb, id, &segment)?)?;
+            let wire = open_segment(sek, SegmentKind::LogDb, id, &segment)?;
+            let entry =
+                Transaction::Snapshot(&snapshot).stored_entry(sek, &self.room, id, &wire)?;
             let hash = entry.entry_hash();
             let read = self
                 .index
@@ -1136,7 +1138,8 @@ impl PendingUpgrade {
         if id >= work.through {
             return Ok(None);
         }
-        let entry = Entry::from_wire(&open_segment(sek, SegmentKind::LogDb, id, &sealed)?)?;
+        let wire = open_segment(sek, SegmentKind::LogDb, id, &sealed)?;
+        let entry = Transaction::Snapshot(&snapshot).stored_entry(sek, &self.room, id, &wire)?;
         if self
             .index
             .view(Transaction::Snapshot(&snapshot), sek, &self.room)?

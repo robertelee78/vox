@@ -134,8 +134,14 @@ impl Write<'_, '_> {
                     &position(author, seq),
                 )?
                 .ok_or(invalid("missing-body entry not published"))?;
-            let entry =
-                indexed_entry(&source, self.sek, self.channel, SegmentKind::LogDb, locator)?;
+            let entry = indexed_entry(
+                &source,
+                self.sek,
+                self.channel,
+                roots,
+                SegmentKind::LogDb,
+                locator,
+            )?;
             if entry.skeleton.author_id != *author
                 || entry.skeleton.seq != seq
                 || entry.payload.is_some()

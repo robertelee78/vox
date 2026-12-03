@@ -5,6 +5,7 @@
 //! changes and their work cursor commit together in the profile's existing batch.
 
 use super::super::entry_store::session_tree;
+use super::super::entry_store::Transaction;
 use crate::atrest::sek::Sek;
 use crate::atrest::store::{open_segment, seal_segment, SegmentKind};
 use crate::cbor::{Decoder, Encoder};
@@ -597,6 +598,13 @@ impl ReadSnapshot<'_> {
             Self::Batch(batch) => batch.get_segment(room, kind, id),
         }
     }
+    fn transaction(&self) -> Transaction<'_, '_> {
+        match self {
+            Self::Owned(snapshot) => Transaction::Snapshot(snapshot),
+            Self::Borrowed(snapshot) => Transaction::Snapshot(snapshot),
+            Self::Batch(batch) => Transaction::Batch(batch),
+        }
+    }
 
     fn segment_id_after(
         &self,
@@ -777,7 +785,10 @@ impl<'a> Read<'a> {
             .get_segment(self.room, SegmentKind::LogDb, log)?
             .ok_or(invalid("governance source entry missing"))?;
         let bytes = open_segment(self.sek, SegmentKind::LogDb, log, &sealed)?;
-        let entry = crate::log::entry::Entry::from_wire(&bytes)?;
+        let entry = self
+            .input
+            .transaction()
+            .stored_entry(self.sek, self.room, log, &bytes)?;
         if entry.skeleton.channel_id != *self.room
             || (self.locator(&entry.entry_hash())? != Some(log)
                 && self.get(Table::SourceHashes, &hash_key(&entry.entry_hash()))? != Some(log))
@@ -1745,7 +1756,8 @@ impl<'a, 'store> Write<'a, 'store> {
             .get_segment(self.room, SegmentKind::LogDb, log)?
             .ok_or(invalid("governance source entry missing"))?;
         let bytes = open_segment(self.sek, SegmentKind::LogDb, log, &sealed)?;
-        let entry = crate::log::entry::Entry::from_wire(&bytes)?;
+        let entry =
+            Transaction::Batch(self.batch).stored_entry(self.sek, self.room, log, &bytes)?;
         if entry.skeleton.channel_id != *self.room
             || (self.get(Table::Hashes, &hash_key(&entry.entry_hash()))? != Some(log)
                 && self.get(Table::SourceHashes, &hash_key(&entry.entry_hash()))? != Some(log))
@@ -1777,7 +1789,10 @@ impl<'a, 'store> Write<'a, 'store> {
                     return Err(invalid("governance source replay bound missing"));
                 }
                 let bytes = open_segment(self.sek, SegmentKind::LogDb, id, &sealed)?;
-                Ok((id, crate::log::entry::Entry::from_wire(&bytes)?))
+                Ok((
+                    id,
+                    Transaction::Batch(self.batch).stored_entry(self.sek, self.room, id, &bytes)?,
+                ))
             })
             .transpose()?
             .map(Some)
@@ -2464,7 +2479,8 @@ impl<'a, 'store> Write<'a, 'store> {
             .get_segment(self.room, SegmentKind::LogDb, log)?
             .ok_or(invalid("governance source entry missing"))?;
         let bytes = open_segment(self.sek, SegmentKind::LogDb, log, &sealed)?;
-        let entry = crate::log::entry::Entry::from_wire(&bytes)?;
+        let entry =
+            Transaction::Batch(self.batch).stored_entry(self.sek, self.room, log, &bytes)?;
         if entry.skeleton.channel_id != *self.room {
             return Err(invalid("governance source binding"));
         }

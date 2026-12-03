@@ -2694,6 +2694,31 @@ impl Batch<'_> {
             Some(plaintext_limit),
         )
     }
+    /// Serialized sealed bytes in this Batch, without copying or decrypting the row.
+    /// Bounded representation cleanup uses this to leave large full-body entries alone.
+    pub(crate) fn segment_stored_bytes(
+        &self,
+        channel: &Digest32,
+        kind: SegmentKind,
+        id: u64,
+    ) -> Result<Option<usize>> {
+        let mixed = self
+            .txn
+            .open_table(SEGMENTS)
+            .map_err(storage("open segments"))?;
+        let small = self
+            .txn
+            .open_table(SMALL_SEGMENTS)
+            .map_err(storage("open small segments"))?;
+        let key = (*channel, kind_code(kind), id);
+        for table in [&small, &mixed] {
+            if let Some(value) = table.get(key).map_err(storage("read segment"))? {
+                return Ok(Some(value.value().len()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Read the last segment key without opening its sealed body.
     pub(crate) fn last_segment_id(
         &self,

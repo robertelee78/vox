@@ -152,6 +152,7 @@ impl OrderView<'_> {
             &source,
             self.read.sek,
             self.read.channel,
+            self.read.directory.active,
             SegmentKind::LogDb,
             at,
         )?;
@@ -577,7 +578,14 @@ impl Write<'_, '_> {
         )? {
             return Ok(header);
         }
-        indexed_entry(&source, self.sek, self.channel, SegmentKind::LogDb, at)
+        indexed_entry(
+            &source,
+            self.sek,
+            self.channel,
+            roots,
+            SegmentKind::LogDb,
+            at,
+        )
     }
 
     /// One bounded parent-coordinate slice. A large verified context does not make one

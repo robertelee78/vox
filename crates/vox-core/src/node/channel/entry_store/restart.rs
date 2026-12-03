@@ -339,6 +339,7 @@ impl super::Write<'_, '_> {
             &source,
             self.sek,
             self.channel,
+            self.directory.active,
             crate::atrest::store::SegmentKind::LogDb,
             at,
         )?;
