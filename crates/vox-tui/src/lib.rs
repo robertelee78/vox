@@ -37,6 +37,8 @@ pub mod daemon;
 pub mod daemon_client;
 mod daemon_log;
 pub mod daemon_proxy;
+#[cfg(target_os = "linux")]
+pub(crate) mod daemon_service;
 pub mod doctor;
 pub mod drive;
 pub mod host;

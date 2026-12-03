@@ -1,10 +1,9 @@
 //! Starting the account's daemon from a client (ADR-026 S-2).
 //!
-//! A client that may attach a node (a session-holding verb, an agent's hook, the TUI, `vox node
-//! attach`) and finds no daemon starts `vox daemon` detached, with the daemon's stdout and stderr
-//! captured privately during startup, then in the bounded `<data root>/.daemon/log`, and waits up to [`START_WITHIN`] for its
-//! socket to answer. Two clients doing so at once end with one daemon: the second daemon cannot
-//! take the account lock (D-1) and leaves, and both clients find the first one's socket.
+//! A client that may attach a node first respects any enrolled manager's startup authority.
+//! Only an unenrolled account may start `vox daemon` detached. Detached startup captures output
+//! privately, then in the bounded `<data root>/.daemon/log`, and waits up to [`START_WITHIN`].
+//! Competing detached starters still converge on the account lock (D-1).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -69,9 +68,21 @@ pub async fn ensure_daemon(
     listen: std::net::SocketAddr,
     anchors: &[String],
 ) -> Result<Daemon, AppError> {
+    #[cfg(target_os = "linux")]
+    let service_pid = wait_for_service(account).await?;
     let socket = account.socket();
     match DaemonClient::open_noting(&socket, Some(crate::client::say_daemon_waiting)).await {
-        Ok(_) => return Ok(Daemon::Running),
+        Ok(daemon) => {
+            #[cfg(target_os = "linux")]
+            if service_pid.is_some_and(|pid| pid != daemon.pid) {
+                return Err(AppError::Usage(
+                    "the daemon changed after the service ownership check; no daemon was started; retry".into(),
+                ));
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = daemon;
+            return Ok(Daemon::Running);
+        }
         // **A daemon that took the connection and has not greeted is running**: busy, or stopped
         // (Ctrl-Z). Starting another would only meet its lock (D-1) and wait out the start bound
         // silently; this says what it is, and how to go on.
@@ -84,6 +95,12 @@ pub async fn ensure_daemon(
             return Err(AppError::Usage(format!("{e}")))
         }
         Err(_) => {}
+    }
+    #[cfg(target_os = "linux")]
+    if service_pid.is_some() {
+        return Err(AppError::Usage(
+            "the enrolled service stopped answering after its ownership check; no detached daemon was started; inspect `vox daemon service status` and retry".into(),
+        ));
     }
     if restarting(account)? {
         if wait_for_restart(account, START_WITHIN).await? {
@@ -135,6 +152,22 @@ pub async fn ensure_daemon_for_hook(
 ) -> Result<HookDaemon, AppError> {
     let began = Instant::now();
     let socket = account.socket();
+    #[cfg(target_os = "linux")]
+    let service_pid = {
+        use crate::daemon_service::ServiceObservation as Service;
+        match tokio::time::timeout(HOOK_WITHIN, crate::daemon_service::observe(account)).await {
+            Ok(Ok(Service::Unenrolled)) => None,
+            Ok(Ok(Service::Active { main_pid })) => Some(main_pid),
+            Ok(Ok(Service::Pending)) => return Ok(HookDaemon::Restarting),
+            Ok(Ok(Service::Inactive)) => return Err(service_stopped(false)),
+            Ok(Ok(Service::Failed)) => return Err(service_stopped(true)),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                eprintln!("vox: service ownership check did not finish; no daemon was started; retry next turn");
+                return Ok(HookDaemon::Unanswered);
+            }
+        }
+    };
     if restarting(account)? {
         eprintln!("vox: waiting for the daemon restart");
         return Ok(HookDaemon::Restarting);
@@ -150,7 +183,17 @@ pub async fn ensure_daemon_for_hook(
             return Ok(HookDaemon::Restarting);
         }
         Err(_) => return Ok(HookDaemon::Unanswered),
-        Ok(Ok(_)) => return Ok(HookDaemon::Ready),
+        Ok(Ok(daemon)) => {
+            #[cfg(target_os = "linux")]
+            if service_pid.is_some_and(|pid| pid != daemon.pid) {
+                return Err(AppError::Usage(
+                    "the daemon changed after the service ownership check; no daemon was started; retry next turn".into(),
+                ));
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = daemon;
+            return Ok(HookDaemon::Ready);
+        }
         Ok(Err(e @ vox_core::error::Error::Ipc(vox_core::error::IpcHandshake::Silent { .. }))) => {
             return Err(AppError::Core(e))
         }
@@ -161,6 +204,10 @@ pub async fn ensure_daemon_for_hook(
             e @ vox_core::error::Error::Ipc(vox_core::error::IpcHandshake::Protocol { .. }),
         )) => return Err(AppError::Core(e)),
         Ok(Err(_)) => {}
+    }
+    #[cfg(target_os = "linux")]
+    if service_pid.is_some() {
+        return Ok(HookDaemon::Unanswered);
     }
     if restarting(account)? {
         eprintln!("vox: waiting for the daemon restart");
@@ -184,6 +231,28 @@ pub async fn ensure_daemon_for_hook(
             Ok(Err(e)) => return Err(e),
         }
     }
+    #[cfg(target_os = "linux")]
+    let admission = {
+        use crate::daemon_service::ServiceObservation as Service;
+        let Some(admission) = try_startup_admission(account, StartupAccess::Shared)? else {
+            return Ok(HookDaemon::Restarting);
+        };
+        match tokio::time::timeout(
+            HOOK_WITHIN.saturating_sub(began.elapsed()),
+            crate::daemon_service::observe(account),
+        )
+        .await
+        {
+            Ok(Ok(Service::Unenrolled)) => Some(admission),
+            Ok(Ok(Service::Pending | Service::Active { .. })) => return Ok(HookDaemon::Restarting),
+            Ok(Ok(Service::Inactive)) => return Err(service_stopped(false)),
+            Ok(Ok(Service::Failed)) => return Err(service_stopped(true)),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Ok(HookDaemon::Unanswered),
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let admission = None;
     let remaining = HOOK_WITHIN.saturating_sub(began.elapsed());
     start_daemon_bounded(
         &std::env::current_exe()?,
@@ -193,9 +262,49 @@ pub async fn ensure_daemon_for_hook(
         env!("CARGO_PKG_VERSION"),
         remaining,
         Start::Hook,
+        admission,
     )
     .await
     .map(|answer| answer.map_or(HookDaemon::Starting, |_| HookDaemon::Ready))
+}
+
+#[cfg(target_os = "linux")]
+fn service_stopped(failed: bool) -> AppError {
+    AppError::Usage(format!(
+        "the enrolled Vox user service is {}; no detached daemon was started. Inspect `vox daemon service status`, then explicitly run `vox daemon service start`",
+        if failed { "failed" } else { "inactive" }
+    ))
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_service(account: &Account) -> Result<Option<u32>, AppError> {
+    use crate::daemon_service::ServiceObservation as Service;
+    let deadline = tokio::time::Instant::now() + START_WITHIN;
+    let mut waiting = false;
+    loop {
+        let observed = tokio::time::timeout_at(deadline, crate::daemon_service::observe(account))
+            .await.map_err(|_| AppError::Usage(
+                "the service ownership/startup check did not finish; no detached daemon was started; inspect `vox daemon service status` and retry".into()
+            ))??;
+        match observed {
+            Service::Unenrolled => return Ok(None),
+            Service::Active { main_pid } => return Ok(Some(main_pid)),
+            Service::Inactive => return Err(service_stopped(false)),
+            Service::Failed => return Err(service_stopped(true)),
+            Service::Pending => {
+                if !waiting {
+                    eprintln!("vox: waiting for the systemd user service");
+                    waiting = true;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(AppError::Usage(
+                        "the service has not greeted yet; no detached daemon was started; inspect `vox daemon service status` and retry".into()
+                    ));
+                }
+                tokio::time::sleep(NODE_WAIT_POLL).await;
+            }
+        }
+    }
 }
 
 /// Start `exe` as `account`'s daemon, detached, listening on `listen`, and wait for `expected_version`:
@@ -210,6 +319,27 @@ pub async fn start_daemon(
     anchors: &[String],
     expected_version: &str,
 ) -> Result<Daemon, AppError> {
+    // The decision and spawn share admission with explicit enrollment. The child inherits the
+    // same flock through stdin and releases it only after taking its own account lock.
+    #[cfg(target_os = "linux")]
+    let admission = {
+        let admission = try_startup_admission(account, StartupAccess::Shared)?
+            .ok_or_else(|| AppError::Usage(
+                "a service operation or daemon replacement owns startup; no daemon was started; retry".into()
+            ))?;
+        if let Some(pid) = wait_for_service(account).await? {
+            let daemon = DaemonClient::open(&account.socket()).await?;
+            if daemon.pid != pid || daemon.version != expected_version {
+                return Err(AppError::Usage(
+                    "the service daemon changed or is not the requested version; no daemon was started; retry".into(),
+                ));
+            }
+            return Ok(Daemon::Running);
+        }
+        Some(admission)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let admission = None;
     // This path serves interactive commands and update handoffs, which require a definitive
     // answer rather than an agent hook's bounded "still starting" result.
     start_daemon_bounded(
@@ -220,6 +350,7 @@ pub async fn start_daemon(
         expected_version,
         START_WITHIN,
         Start::Client,
+        admission,
     )
     .await
     .map(Option::unwrap)
@@ -243,6 +374,7 @@ pub(crate) async fn replace_daemon(
         expected_version,
         within,
         Start::Replacement(old_pid),
+        None,
     )
     .await?;
     Ok(())
@@ -262,6 +394,36 @@ pub(crate) fn restart_lock(account: &Account) -> Result<std::fs::File, AppError>
         .truncate(false)
         .mode(0o600)
         .open(account.restart_lock_file())?)
+}
+
+/// All Linux enrollment and detached-start decisions use the existing restart admission flock.
+/// Shared starters pass the same open file description to the child through stdin, so a hook's
+/// exit cannot release admission before the child takes its account lock or exits.
+/// Exclusive enrollment retains its guard through publication and the manager start request.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) enum StartupAccess {
+    Shared,
+    Exclusive,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn try_startup_admission(
+    account: &Account,
+    access: StartupAccess,
+) -> Result<Option<std::fs::File>, AppError> {
+    let file = restart_lock(account)?;
+    let acquired = match access {
+        StartupAccess::Shared => file.try_lock_shared(),
+        StartupAccess::Exclusive => file.try_lock(),
+    };
+    match acquired {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(AppError::Usage(format!(
+            "cannot acquire daemon startup admission: {e}"
+        ))),
+    }
 }
 
 pub(crate) fn restarting(account: &Account) -> Result<bool, AppError> {
@@ -317,6 +479,7 @@ async fn start_daemon_bounded(
     expected_version: &str,
     within: Duration,
     start: Start,
+    admission: Option<std::fs::File>,
 ) -> Result<Option<Daemon>, AppError> {
     let pending_ok = matches!(start, Start::Hook);
     let replacing = match start {
@@ -346,11 +509,20 @@ async fn start_daemon_bounded(
     for a in anchors {
         cmd.arg("--anchor").arg(a);
     }
+    // Stdio transfers the same flock-bearing open file description through exec without unsafe
+    // descriptor manipulation. The detached path never reads a credential from stdin.
+    // Keep a duplicate only to release an older helper's admission after its authenticated
+    // greeting; safety before then belongs to the child's inherited descriptor, not this caller.
+    let parent_admission = admission
+        .as_ref()
+        .map(std::fs::File::try_clone)
+        .transpose()?;
+    let stdin = admission.map_or_else(std::process::Stdio::null, std::process::Stdio::from);
     // The daemon reads no passphrase from the client's environment: every node it attaches is
     // given its passphrase over the socket (C-6).
     cmd.env_remove("VOX_IDENTITY_PASSPHRASE")
         .env_remove("VOX_ROOM_PASSPHRASE")
-        .stdin(std::process::Stdio::null())
+        .stdin(stdin)
         .stdout(startup.try_clone()?)
         .stderr(startup.try_clone()?);
     // Where this start's lines begin: a daemon that fails is reported in its own words, not in
@@ -362,9 +534,13 @@ async fn start_daemon_bounded(
             log_path.display()
         ))
     })?;
+    // Command owns the parent's Stdio source. It must not outlive a failed/retired child and
+    // accidentally keep that child's inherited admission locked.
+    drop(cmd);
     // Own the child from the moment it exists. In particular, an agent hook may return while this
     // daemon is still starting; dropping its bounded future must not leave the child unreaped.
     let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+    let child_pid = child.id();
     std::thread::spawn(move || {
         let _ = ended_tx.send(child.wait());
     });
@@ -374,16 +550,26 @@ async fn start_daemon_bounded(
         // Once a socket accepts but does not greet, `observe` has its own ten-second bound. Keep
         // that wait inside this caller's (shorter, for a hook) total bound too.
         let remaining = within.saturating_sub(t0.elapsed());
-        if !remaining.is_zero()
-            && matches!(
-                tokio::time::timeout(remaining, DaemonClient::observe(&socket)).await,
-                Ok(Ok(daemon)) if daemon.version == expected_version
+        if !remaining.is_zero() {
+            if let Ok(Ok(daemon)) =
+                tokio::time::timeout(remaining, DaemonClient::observe(&socket)).await
+            {
+                if daemon.pid == child_pid {
+                    // Current children release after acquiring their account lock. Older
+                    // helpers do not know this handoff, but their authenticated greeting proves
+                    // that exact child now owns the account: never release for a competitor.
+                    if let Some(admission) = &parent_admission {
+                        admission.unlock()?;
+                    }
+                }
+                if daemon.version == expected_version
                     && Some(daemon.pid) != replacing
                     && (expected_version != env!("CARGO_PKG_VERSION")
                         || daemon.protocol == vox_core::node::ipc::PROTOCOL_VERSION)
-            )
-        {
-            break Ok(Some(Daemon::Started));
+                {
+                    break Ok(Some(Daemon::Started));
+                }
+            }
         }
         // **A daemon that ended is not waited for** (S-2): it said why in its log, and the
         // client says it at once. One that ended because another took the lock first left

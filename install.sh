@@ -561,6 +561,8 @@ if [ "$os" = Darwin ]; then
   say "installed: $APPS/Vox.app (Vox $version); CLI: $INSTALL_DIR/vox"
 else
   "$INSTALL_DIR/vox" shell-setup </dev/null || say "warning: shell setup or the agent skill reported a problem (vox itself is installed)"
+  say 'Optional, as your ordinary Linux user: `vox daemon service install` explicitly installs, enables and starts the owned user service (requires a working systemd user manager).'
+  say 'Inspect with `vox daemon service status`; `stop` leaves it stopped, and `uninstall` removes only the service, retaining your data. Enrollment never enables lingering.'
 fi
 
 say ""

@@ -114,6 +114,8 @@ libproc = "0.14"
 # A daemon a client starts closes every descriptor it inherited past stdio (ADR-026 S-2), with
 # nix's safe `close`, so `#![forbid(unsafe_code)]` holds on Linux too.
 [target.'cfg(target_os = "linux")'.dependencies]
+# The user-service manager query is cancellable with the ordinary/hook caller.
+tokio = { workspace = true, features = ["process"] }
 nix = { version = "0.31", default-features = false, features = ["fs"] }
 
 # `tempfile` is a normal dependency above and is in scope for the integration proofs too.

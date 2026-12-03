@@ -2271,36 +2271,39 @@ fn a_linux_typed_unlock_survives_another_sessions_daemon() {
     stop_pid(a.lock_pid().unwrap());
 }
 
-/// RG-9: real systemd in the authorized disposable container, not an in-process supervisor.
+/// Actual installed product enrollment in an authorized disposable systemd user account.
+/// VOX_PROOF_BINARY must name the binary installed by the shipped installer, not a copied
+/// executable plus a fixture marker. The proof never supplies a unit or a replacement manager.
 #[cfg(all(target_os = "linux", feature = "optional-proofs"))]
 #[test]
-#[ignore = "optional: a systemd user session in the authorized vox-rg9 container"]
+#[ignore = "optional: installed Vox and a user manager in the authorized vox-rg9 container"]
 fn a_systemd_user_unit_recovers_foreign_signals_and_honors_product_stop() {
     use std::collections::BTreeMap;
-    use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
+    const UNIT: &str = "vox-daemon.service";
+
     fn manager(args: &[&str]) -> std::process::Output {
         Command::new("systemctl")
             .arg("--user")
             .args(args)
             .output()
-            .expect("APPARATUS: run the scratch user's systemctl")
+            .expect("APPARATUS: run the disposable account's real systemctl")
     }
-    fn properties(unit: &str) -> BTreeMap<String, String> {
+    fn properties() -> BTreeMap<String, String> {
         let output = manager(&[
             "show",
-            unit,
-            "--property=MainPID,ActiveState,SubState,ExecMainStatus,Result,NRestarts,Job",
+            "--all",
+            UNIT,
+            "--property=MainPID,ActiveState,SubState,Result,NRestarts,Job",
         ]);
         assert!(
             output.status.success(),
-            "APPARATUS: inspect our user unit: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "APPARATUS: inspect user manager: {output:?}"
         );
         String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter_map(|line| {
                 line.split_once('=')
-                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
             })
             .collect()
     }
@@ -2311,166 +2314,234 @@ fn a_systemd_user_unit_recovers_foreign_signals_and_honors_product_stop() {
             .ok()
             .filter(|pid| *pid > 1)
     }
-    fn serving(a: &Account, unit: &str, old: Option<u32>, recovery: bool) -> u32 {
+    fn product(a: &Account, args: &[&str], input: &str) -> (bool, String, String) {
+        let mut command = a.cmd(args);
+        // The manager belongs to the disposable account's real login, not a fixture HOME.
+        command.env(
+            "HOME",
+            std::env::var_os("HOME").expect("APPARATUS: disposable HOME"),
+        );
+        for key in [
+            "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("APPARATUS: run installed product");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+    fn service(a: &Account, operation: &str) -> String {
+        let (ok, out, err) = product(a, &["daemon", "service", operation], "");
+        assert!(ok, "PRODUCT: service {operation} failed: {out}{err}");
+        eprintln!("[proof] service {operation}: {out}{err}");
+        out
+    }
+    fn serving(a: &Account, old: Option<u32>) -> u32 {
         let began = Instant::now();
         loop {
-            let state = properties(unit);
+            let state = properties();
+            assert!(
+                !state.get("ActiveState").is_some_and(|s| s == "failed"),
+                "PRODUCT: enrolled service failed: {state:?}\n{}",
+                a.log()
+            );
             if let Some(current) = pid(&state).filter(|current| Some(*current) != old) {
                 if a.log().contains(&format!("serving (pid {current})")) {
-                    eprintln!("[proof] manager owns serving pid {current}: {state:?}");
                     return current;
                 }
             }
-            assert!(!(recovery && state.get("ActiveState").is_some_and(|s| s == "inactive")
-                && state.get("ExecMainStatus").is_some_and(|s| s == "0")),
-                "PRODUCT: a foreign TERM was reported as a successful stop, so Restart=on-failure left no daemon: {state:?}\n{}", a.log());
             assert!(
                 began.elapsed() < Duration::from_secs(60),
-                "APPARATUS: user unit never reached a new serving generation: {state:?}\n{}",
+                "APPARATUS: NO RESULT; manager has not produced a serving generation: {state:?}\n{}",
                 a.log()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    fn stop(a: &Account, unit: &str) {
-        let account = vox_core::node::paths::Account::of(Some(&a.data), Some(&a.cfg)).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let reply = runtime.block_on(async {
-            let mut client = DaemonClient::open(&account.socket())
-                .await
-                .expect("APPARATUS: reach the unit's serving daemon");
-            client
-                .request(DaemonRequest::Stop)
-                .await
-                .expect("PRODUCT: explicit Stop was not acknowledged")
-        });
-        assert!(
-            matches!(reply, DaemonFrame::Ok),
-            "PRODUCT: explicit Stop was refused: {reply:?}"
-        );
-        let mut final_state = BTreeMap::new();
-        assert!(
-            wait_until(Duration::from_secs(30), || {
-                final_state = properties(unit);
-                final_state
-                    .get("ActiveState")
-                    .is_some_and(|s| s == "inactive")
-            }),
-            "APPARATUS: explicit Stop did not finish: {final_state:?}\n{}",
-            a.log()
-        );
-        assert!(pid(&final_state).is_none()
-            && final_state.get("ExecMainStatus").is_some_and(|s| s == "0")
-            && final_state.get("Result").is_some_and(|s| s == "success")
-            && final_state.get("Job").is_none_or(|s| s.is_empty() || s == "0"),
-            "PRODUCT: explicit Stop must leave the on-failure unit stopped with no queued restart: {final_state:?}\n{}", a.log());
-        eprintln!("[proof] explicit product Stop leaves the unit stopped: {final_state:?}");
-    }
-    struct Unit {
-        name: String,
-        path: PathBuf,
-        data: PathBuf,
-    }
-    impl Drop for Unit {
+    struct Enrollment<'a>(&'a Account);
+    impl Drop for Enrollment<'_> {
         fn drop(&mut self) {
-            // All these processes were started for this proof's private profile, including its worker.
-            for pid in daemons_of(&self.data) {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-            }
-            let _ = manager(&["stop", &self.name]);
-            let _ = std::fs::remove_file(&self.path);
-            let _ = manager(&["daemon-reload"]);
+            let result = product(self.0, &["daemon", "service", "uninstall"], "");
+            eprintln!("[proof] cleanup uninstall: {result:?}");
         }
     }
+
     watchdog::arm();
     assert!(
         Path::new("/run/.containerenv").exists()
             && std::env::var("VOX_PROOF_SYSTEMD_CONTAINER")
                 .is_ok_and(|name| name.starts_with("vox-rg9-")),
-        "APPARATUS: this proof runs only in its authorized disposable podman container"
+        "APPARATUS: only the authorized disposable podman account may run this proof"
     );
-    let a = Account::new();
-    a.make_node("default");
-    let name = format!("vox-rg9-{}.service", std::process::id());
-    let runtime = PathBuf::from(
-        std::env::var_os("XDG_RUNTIME_DIR").expect("APPARATUS: container user runtime directory"),
-    );
-    let directory = runtime.join("systemd/user");
-    std::fs::create_dir_all(&directory).expect("APPARATUS: user unit directory");
-    let path = directory.join(&name);
+    let binary = std::env::var_os("VOX_PROOF_BINARY")
+        .expect("APPARATUS: VOX_PROOF_BINARY must name the actual shipped installation");
     assert!(
-        !path.exists(),
-        "APPARATUS: refusing an existing unit {}",
-        path.display()
+        Path::new(&binary).is_absolute(),
+        "APPARATUS: installed binary must be absolute"
     );
-    // Vox ships no unit. This proof enrolls only its private on-failure unit.
-    std::fs::write(&path, format!(
-        "[Unit]\nDescription=Vox RG-9 proof\n[Service]\nExecStart={VOX} daemon --no-node --listen 127.0.0.1:0 --data-dir {} --config-dir {}\nEnvironment=VOX_DATA_DIR={} VOX_CONFIG_DIR={} VOX_PROXY=127.0.0.1:0 HOME={}\nRestart=on-failure\nRestartSec=1\n",
-        a.data.display(), a.cfg.display(), a.data.display(), a.cfg.display(), a._tmp.path().join("home").display()
-    )).expect("APPARATUS: write our scratch unit");
-    let unit = Unit {
-        name,
-        path,
-        data: a.data.clone(),
+    // Service paths cannot traverse the public writable /tmp; use the disposable user's HOME.
+    let tmp = tempfile::Builder::new()
+        .prefix("vox-service-proof-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    let a = Account {
+        data: tmp.path().join("data %$\"\\ root"),
+        cfg: tmp.path().join("config %$\"\\ root"),
+        _tmp: tmp,
     };
-    for args in [vec!["daemon-reload"], vec!["start", unit.name.as_str()]] {
-        let output = manager(&args);
-        assert!(
-            output.status.success(),
-            "APPARATUS: enroll our user unit: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let first = serving(&a, &unit.name, None, false);
-    let (ok, out, err) = a.run(&["node", "attach", "default"], "");
+    std::fs::create_dir_all(&a.cfg).unwrap();
+    std::fs::write(a._tmp.path().join("identity.pass"), format!("{PASS}\n")).unwrap();
+    let (ok, out, err) = product(&a, &["id", "--node", "default"], "");
     assert!(
         ok,
-        "APPARATUS: attach the scratch node before TERM: {out}{err}"
+        "APPARATUS: create protected scratch identity: {out}{err}"
     );
-    let (ok, out, err) = a.run(&["status", "--json"], "");
-    assert!(ok, "APPARATUS: initial vox status failed: {out}{err}");
+    assert!(
+        service(&a, "status").contains("unenrolled"),
+        "APPARATUS: disposable account must begin unenrolled"
+    );
+    let enrollment = Enrollment(&a);
+    service(&a, "install");
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config"));
+    let unit_path = config.join("systemd/user").join(UNIT);
+    let original = std::fs::read(&unit_path).expect("PRODUCT: enrollment did not publish its unit");
+    assert!(
+        !String::from_utf8_lossy(&original).contains(PASS),
+        "PRODUCT: enrollment leaked the identity passphrase into its unit"
+    );
+    let first = serving(&a, None);
+    let status = service(&a, "status");
+    assert!(status.contains(&format!("pid {first}")) && status.contains("node default: Locked"),
+        "PRODUCT: service status must authenticate MainPID and leave protected identity Locked: {status}");
+
     assert!(
         Command::new("kill")
             .args(["-TERM", &first.to_string()])
             .status()
             .unwrap()
             .success(),
-        "APPARATUS: send TERM only to the unit daemon this proof started"
+        "APPARATUS: signal only this proof's service daemon"
     );
-    // No vox client has run: manager state plus the product's own serving line decide recovery.
-    let recovered = serving(&a, &unit.name, Some(first), true);
-    assert_ne!(
-        first, recovered,
-        "PRODUCT: foreign TERM left the same daemon generation"
-    );
-    let (ok, out, err) = a.run(&["node", "attach", "default"], "");
+    // No product client has run since TERM; the real manager must replace it without a shell.
+    let recovered = serving(&a, Some(first));
+    let status = service(&a, "status");
     assert!(
-        ok,
-        "PRODUCT: attach after manager recovery failed: {out}{err}"
+        status.contains(&format!("pid {recovered}")) && status.contains("node default: Locked"),
+        "PRODUCT: manager recovery must preserve Locked, not unlock or replace ownership: {status}"
     );
-    let (ok, out, err) = a.run(&["status", "--json"], "");
+
+    let passfile = a._tmp.path().join("identity.pass");
+    let (ok, out, err) = product(
+        &a,
+        &[
+            "node",
+            "unlock",
+            "default",
+            "--passphrase-file",
+            passfile.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(ok && service(&a, "status").contains("node default: Ready"),
+        "PRODUCT: explicit unlock must make the protected node Ready on the manager's daemon: {out}{err}");
     assert!(
-        ok,
-        "PRODUCT: vox status after manager recovery failed: {out}{err}"
+        !a.log().contains(PASS),
+        "PRODUCT: daemon log leaked the identity passphrase"
     );
-    let report: serde_json::Value = serde_json::from_str(&out)
-        .unwrap_or_else(|e| panic!("PRODUCT: vox status was not JSON: {e}: {out}"));
-    assert_eq!(
-        report["log_path"].as_str(),
-        a.data.join(".daemon/log").to_str(),
-        "PRODUCT: recovered vox status did not report this daemon's log: {out}"
-    );
+    service(&a, "stop");
+    let stopped = properties();
     assert!(
-        pid(&properties(&unit.name)) == Some(recovered) && a.lock_pid() == Some(recovered),
-        "PRODUCT: vox status did not use the manager's replacement: {out}{err}"
+        pid(&stopped).is_none()
+            && stopped.get("ActiveState").is_some_and(|s| s == "inactive")
+            && stopped.get("Result").is_some_and(|s| s == "success"),
+        "PRODUCT: explicit service stop must be inactive and nonfailed: {stopped:?}"
     );
-    eprintln!("[proof] vox status after TERM: {out}");
-    stop(&a, &unit.name);
+    let (ok, out, err) = product(&a, &["daemon", "--detach"], "");
+    assert!(
+        !ok,
+        "PRODUCT: ordinary startup must not defeat a stopped service: {out}{err}"
+    );
+    let _ = product(
+        &a,
+        &["agent", "hook", "--node", "default"],
+        r#"{"hook_event_name":"SessionStart","session_id":"service-stop-proof"}"#,
+    );
+    let after_clients = properties();
+    assert!(
+        pid(&after_clients).is_none()
+            && after_clients
+                .get("ActiveState")
+                .is_some_and(|s| s == "inactive")
+            && after_clients.get("NRestarts") == stopped.get("NRestarts"),
+        "PRODUCT: ordinary/hook clients resurrected the stopped service: {after_clients:?}"
+    );
+
+    // An edited product-installed unit is foreign, not permission to overwrite or take over.
+    let mut edited = original.clone();
+    edited.extend_from_slice(b"\n# operator edit\n");
+    std::fs::write(&unit_path, &edited).unwrap();
+    for operation in ["status", "start", "uninstall"] {
+        let (ok, out, err) = product(&a, &["daemon", "service", operation], "");
+        assert!(
+            !ok && std::fs::read(&unit_path).unwrap() == edited,
+            "PRODUCT: {operation} must refuse and preserve an edited unit: {out}{err}"
+        );
+    }
+    std::fs::write(&unit_path, &original).unwrap();
+    assert!(
+        manager(&["daemon-reload"]).status.success(),
+        "APPARATUS: reload restored owned unit"
+    );
+
+    let mut unavailable = a.cmd(&["daemon", "service", "start"]);
+    unavailable
+        .env("HOME", std::env::var_os("HOME").unwrap())
+        .env("XDG_CONFIG_HOME", &config)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}/no-bus", a._tmp.path().display()),
+        )
+        .env("XDG_RUNTIME_DIR", a._tmp.path().join("no-runtime"));
+    let refused = unavailable.output().unwrap();
+    assert!(!refused.status.success()
+        && std::fs::read(&unit_path).unwrap() == original
+        && pid(&properties()).is_none(),
+        "PRODUCT: unavailable manager must refuse without changing unit or starting a daemon: {refused:?}");
+
+    service(&a, "start");
+    let restarted = serving(&a, Some(recovered));
+    assert!(
+        service(&a, "status").contains(&format!("pid {restarted}")),
+        "PRODUCT: explicit start must recover authenticated service ownership"
+    );
+    service(&a, "uninstall");
+    assert!(
+        !unit_path.exists() && a.data.join("nodes/default").is_dir(),
+        "PRODUCT: uninstall must remove only enrollment and preserve the identity"
+    );
+    // The explicit uninstall above already completed; do not run a second cleanup operation.
+    std::mem::forget(enrollment);
 }
 
 /// RG-9: an explicit product Stop is final; a foreign signal remains a clean but failed exit.

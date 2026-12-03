@@ -91,12 +91,11 @@ pub fn run(args: &DaemonArgs) -> Result<(), AppError> {
         return crate::update::restart::restart_current(&account);
     }
     if args.as_detached {
-        // **None of its starter's descriptors** (ADR-026 S-2): stdin is /dev/null and stdout and
-        // stderr are a private startup file until capture begins; anything else it inherited — a
-        // harness's pipe that reached the hook without close-on-exec, say — is closed here,
-        // before anything of the daemon's own (its runtime) is open. Kept open, it held the
-        // hook's output pipe for the daemon's life, and a harness that reads its hook to the end
-        // waited for ever (#405, the two_hooks hang).
+        // Nothing from the caller survives except stdio: stdout/stderr capture startup
+        // privately. On Linux stdin may carry the same startup-admission flock through exec;
+        // otherwise it is /dev/null. This detached path never reads a passphrase from stdin.
+        // Close everything else before opening the runtime: an inherited harness pipe would
+        // otherwise make a hook which waits for EOF hang for the daemon's entire life.
         close_inherited_fds();
     }
     // **A daemon run as root would serve nobody** (ADR-026 C-1): it admits no uid 0, and a client
@@ -133,6 +132,14 @@ pub fn run(args: &DaemonArgs) -> Result<(), AppError> {
     if let Err(e) = vox_core::node::layout::refuse_old_layout(&account) {
         return refused_for_good(args, AppError::Usage(e.to_string()));
     }
+    #[cfg(target_os = "linux")]
+    let startup_admission = if args.as_detached {
+        inherited_startup_admission(&account)?
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let startup_admission: Option<std::fs::File> = None;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(vox_core::node::actor::NODE_THREAD_STACK)
@@ -218,7 +225,7 @@ pub fn run(args: &DaemonArgs) -> Result<(), AppError> {
         None
     };
     let take = |rt: &tokio::runtime::Runtime| {
-        let take = if args.replace_pid.is_some() {
+        let take = if args.replace_pid.is_some() || startup_admission.is_some() {
             take_account_unlocked
         } else {
             take_account
@@ -306,6 +313,11 @@ pub fn run(args: &DaemonArgs) -> Result<(), AppError> {
             }
         },
     };
+    if let Some(admission) = startup_admission {
+        // fd 0 and the starter's duplicate refer to this same flock. Dropping only our cloned
+        // File would leave fd 0 locked; unlock explicitly, now that Serving owns the account.
+        admission.unlock()?;
+    }
     let _log = crate::daemon_log::Capture::start(&account.log_file(), !args.as_detached)?;
     println!("vox daemon: serving (pid {})", std::process::id());
     drop(restart);
@@ -500,7 +512,44 @@ pub(crate) fn take_account(
     }
 }
 
-/// The replacement already holds exclusive restart admission.
+/// Recognize only the exact private restart-lock file inherited as detached stdin. A regular
+/// terminal, /dev/null or any unrelated stdin keeps its ordinary meaning and grants no admission.
+#[cfg(target_os = "linux")]
+fn inherited_startup_admission(account: &Account) -> Result<Option<std::fs::File>, AppError> {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let stdin = std::io::stdin();
+    let inherited = std::fs::File::from(stdin.as_fd().try_clone_to_owned()?);
+    let actual = inherited.metadata()?;
+    if !actual.is_file() {
+        return Ok(None);
+    }
+    let expected = match std::fs::symlink_metadata(account.restart_lock_file()) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+        return Ok(None);
+    }
+    if !expected.is_file()
+        || expected.uid() != vox_core::node::paths::my_uid()
+        || expected.mode() & 0o077 != 0
+    {
+        return Err(AppError::Usage(
+            "inherited daemon startup admission is not this user's private lock file".into(),
+        ));
+    }
+    inherited.try_lock_shared().map_err(|error| {
+        AppError::Usage(format!(
+            "cannot retain inherited daemon startup admission: {error}"
+        ))
+    })?;
+    Ok(Some(inherited))
+}
+
+/// The caller already holds shared inherited startup admission or exclusive replacement admission.
 fn take_account_unlocked(
     account: &Account,
     rt: &tokio::runtime::Runtime,

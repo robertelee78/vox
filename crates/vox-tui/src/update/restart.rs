@@ -1316,20 +1316,39 @@ fn arguments(pid: u32) -> Vec<String> {
 /// manager's tree (`…/user@<uid>.service/…/<unit>.service`), whose `MainPID` is `pid`. A daemon
 /// started from a terminal is in a session's or an app's `.scope`, and is not.
 #[cfg(target_os = "linux")]
-fn user_unit(pid: u32) -> Option<String> {
+pub(crate) fn user_unit(pid: u32) -> Option<String> {
     let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
-    let (_, inside) = path.split_once(".slice/user@")?;
-    let unit = inside
-        .rsplit('/')
-        .next()
-        .filter(|u| u.ends_with(".service") && !u.starts_with("user@"))?
-        .to_owned();
+    // Unified cgroup v2 and the legacy named systemd hierarchy carry the same manager
+    // ownership boundary. CPU/memory controller paths alone do not establish ownership.
+    let uid = vox_core::node::paths::my_uid();
+    let manager = format!("/user@{uid}.service/");
+    let user_slice = format!("/user-{uid}.slice");
+    let unit = cgroup.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ':');
+        let hierarchy = fields.next()?;
+        let controllers = fields.next()?;
+        let path = fields.next()?;
+        if !((hierarchy == "0" && controllers.is_empty())
+            || controllers.split(',').any(|name| name == "name=systemd"))
+        {
+            return None;
+        }
+        let (outside, inside) = path.split_once(manager.as_str())?;
+        if !outside.ends_with(user_slice.as_str()) {
+            return None;
+        }
+        inside
+            .rsplit('/')
+            .next()
+            .filter(|unit| unit.ends_with(".service") && !unit.starts_with("user@"))
+            .map(str::to_owned)
+    })?;
     let main = Command::new("systemctl")
         .args(["--user", "show", "--property=MainPID", "--value", &unit])
         .bounded_output()
         .ok()?;
-    (String::from_utf8_lossy(&main.stdout).trim() == pid.to_string()).then_some(unit)
+    (main.status.success() && String::from_utf8_lossy(&main.stdout).trim() == pid.to_string())
+        .then_some(unit)
 }
 
 /// OS service managers and process inspection are bounded too: a stalled helper cannot leave

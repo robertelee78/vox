@@ -701,6 +701,8 @@ pub struct GetFileArgs {
 /// `vox daemon`
 #[derive(Args, Debug, Clone)]
 pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub command: Option<DaemonCommand>,
     /// Restart this data root's daemon using the installed vox; remembered nodes return Ready.
     #[arg(long, conflicts_with_all = ["node", "keep", "passphrase_file", "detach", "no_node", "as_detached", "login_item"])]
     pub restart: bool,
@@ -754,6 +756,31 @@ pub struct DaemonArgs {
     /// Where the `.vox` SOCKS5 proxy listens while a node is Ready. Loopback only.
     #[arg(long, env = "VOX_PROXY", default_value = crate::daemon_proxy::DEFAULT_PROXY)]
     pub proxy: SocketAddr,
+}
+
+/// Explicit daemon administration; ordinary commands never enroll a service.
+#[derive(Subcommand, Debug, Clone)]
+pub enum DaemonCommand {
+    /// Manage the default account's owned Linux systemd user service.
+    /// Root overrides go before `service` (or use VOX_DATA_DIR and VOX_CONFIG_DIR).
+    Service {
+        #[command(subcommand)]
+        command: DaemonServiceCommand,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, Copy)]
+pub enum DaemonServiceCommand {
+    /// Explicitly install, enable and start a private user unit. Never enables lingering.
+    Install,
+    /// Inspect manager state and authenticated daemon/node state separately.
+    Status,
+    /// Start the enrolled service without replacing another daemon.
+    Start,
+    /// Stop through the manager; ordinary clients leave it stopped.
+    Stop,
+    /// Stop, disable and remove only the owned unit; keep all account data.
+    Uninstall,
 }
 
 /// `vox tunnel …`.
@@ -3527,16 +3554,39 @@ pub fn run() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Cmd::Daemon(args) => match crate::daemon::run(&args) {
-            Ok(()) => ExitCode::SUCCESS,
-            // Not `eprintln!`: after a hangup stderr can be a terminal that is gone, and a
-            // write that fails there must not turn the reason into a panic.
-            Err(e) => {
-                use std::io::Write as _;
-                let _ = writeln!(io::stderr(), "vox: {e}");
-                e.exit_code()
+        Cmd::Daemon(args) => {
+            let result = if let Some(DaemonCommand::Service { command }) = args.command {
+                #[cfg(target_os = "linux")]
+                {
+                    vox_core::node::paths::Account::of(
+                        args.profile.data_dir.as_deref(),
+                        args.profile.config_dir.as_deref(),
+                    )
+                    .map_err(AppError::from)
+                    .and_then(|account| {
+                        block_on_client(crate::daemon_service::run(&account, command))
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = command;
+                    Err(AppError::Usage(
+                        "daemon service requires Linux with a systemd user manager".into(),
+                    ))
+                }
+            } else {
+                crate::daemon::run(&args)
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                // stderr may be a terminal which disappeared after a hangup.
+                Err(e) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(io::stderr(), "vox: {e}");
+                    e.exit_code()
+                }
             }
-        },
+        }
         Cmd::Agent(AgentCmd::Doctor(args)) => {
             let paths = match args.profile.paths() {
                 Ok(p) => p,

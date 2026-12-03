@@ -2896,6 +2896,28 @@ async fn restart_refusal(
     }) {
         return Ok(false);
     }
+    #[cfg(target_os = "linux")]
+    {
+        use crate::daemon_service::ServiceObservation as Service;
+        let observed =
+            tokio::time::timeout_at(turn.deadline, crate::daemon_service::observe(account))
+                .await
+                .map_err(|_| {
+                    AppError::Usage(
+            "service ownership check did not finish; no daemon was started; retry next turn".into(),
+        )
+                })??;
+        match observed {
+            Service::Pending => {
+                turn.restarting.set(true);
+                return Ok(true);
+            }
+            Service::Inactive | Service::Failed => return Err(AppError::Usage(
+                "the enrolled Vox service is stopped or failed; inspect `vox daemon service status` and explicitly start it; no daemon was started".into(),
+            )),
+            Service::Unenrolled | Service::Active { .. } => {}
+        }
+    }
     let locked = crate::daemon_client::restarting(account)?;
     // The login item may be what this turn waits on: it is read again at each poll.
     #[cfg(target_os = "macos")]
