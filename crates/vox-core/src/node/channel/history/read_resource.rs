@@ -592,8 +592,14 @@ impl ReadResource {
 impl ChannelState {
     /// Observe before taking the history publication mutex or a Store writer. A retained
     /// Computer publication lease is the native write boundary and may already be held.
+    /// Native preparation uses the room's current committed index, which may be ahead of its
+    /// last reader publication. Only an admitted save's explicit MVCC pin selects that view.
     pub(crate) fn observe_retention_now(&mut self, store: &Store, requested: u64) -> Result<u64> {
-        if let Some(resource) = &self.history_read {
+        if let Some(resource) = self
+            .history_read
+            .as_ref()
+            .filter(|resource| resource.has_pending_snapshot())
+        {
             self.now_hint = resource.observe_retention(requested.max(self.now_hint))?;
             return Ok(self.now_hint);
         }
