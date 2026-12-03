@@ -340,11 +340,12 @@ impl PendingHistorySource {
         index.publish_key_body_debt(entry, now.get())?;
         index.seal()?;
         drop(index);
+        let arrival = retention_clock::arrive_for_log(batch, sek, &self.room, self.log, now.get())?;
         let first_seen = seal_segment(
             sek,
             SegmentKind::Index,
             self.log,
-            &first_seen_bytes(now.get(), false),
+            &first_seen_bytes(arrival.first_seen_ms, false, arrival.sequence),
         )?;
         batch.put_segment(&self.room, SegmentKind::Index, self.log, &first_seen)?;
         let accepted = governance::accepted_into(

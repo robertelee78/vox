@@ -497,7 +497,12 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
 
 /// Whether a private Session record (message lifetime) or step (step lifetime) has expired here
 /// by `now`, including what a lengthening keeps expired (`retention::Fence`).
-pub(super) fn expired(saved: &Stored, now: u64, expiry: Expiry) -> bool {
+pub(super) fn expired(
+    saved: &Stored,
+    now: u64,
+    expiry: Expiry,
+    read: &impl crate::node::retention::FenceRead,
+) -> Result<bool> {
     let kind = if saved
         .row
         .as_ref()
@@ -513,7 +518,14 @@ pub(super) fn expired(saved: &Stored, now: u64, expiry: Expiry) -> bool {
         .map(|row| row.created_millis)
         .or_else(|| saved.record.legacy_claimed_ms())
         .unwrap_or(saved.first_seen);
-    expiry.expired(kind, saved.first_seen.min(claimed), saved.first_seen, now)
+    expiry.expired(
+        kind,
+        saved.first_seen.min(claimed),
+        saved.first_seen,
+        saved.arrival,
+        now,
+        read,
+    )
 }
 
 /// Callers only signal that committed public steps need inspection. The actual work is a
@@ -615,6 +627,7 @@ pub(super) struct Stored {
     // data. It leaves/erases with that row and never enters Record::wire.
     opener: Option<crate::group::senderkey::MessageKey>,
     pub(super) first_seen: u64,
+    pub(super) arrival: u64,
     // Own lifecycle records retain the public arrival boundary of their publication.
     // This stays local, is copied on grant refresh, and is never transmitted to peers.
     attention_after: Option<AttentionOpening>,
@@ -665,8 +678,8 @@ pub(super) struct PrivateSessions {
 impl Stored {
     fn bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut e = Encoder::for_secrets();
-        e.array(if self.opener.is_some() { 8 } else { 7 })
-            .uint(if self.opener.is_some() { 3 } else { 2 })
+        e.array(if self.opener.is_some() { 9 } else { 8 })
+            .uint(if self.opener.is_some() { 5 } else { 4 })
             .bytes(&self.record.wire());
         if self.opener.is_some() {
             let mut metadata = Encoder::new();
@@ -686,6 +699,7 @@ impl Stored {
             e.bytes(&self.row.as_ref().map_or_else(Vec::new, session_cache_bytes));
         }
         e.uint(self.first_seen);
+        e.uint(self.arrival);
         if let Some(after) = self.attention_after {
             e.bytes(&after.after.instance)
                 .uint(after.after.arrival)
@@ -703,7 +717,10 @@ impl Stored {
         let mut d = Decoder::new(bytes);
         let fields = d.array()?;
         let version = d.uint()?;
-        if !matches!((fields, version), (4, 1) | (7, 2) | (8, 3)) {
+        if !matches!(
+            (fields, version),
+            (4, 1) | (7, 2) | (8, 3) | (8, 4) | (9, 5)
+        ) {
             return Err(Error::MalformedAtRest("private Session state version"));
         }
         let record = Record::read(d.bytes()?)?;
@@ -717,6 +734,7 @@ impl Stored {
             }
         };
         let first_seen = d.uint()?;
+        let arrival = if version >= 4 { d.uint()? } else { 0 };
         let attention_after = if version >= 2 {
             let instance = d.bytes()?;
             let arrival = d.uint()?;
@@ -738,7 +756,7 @@ impl Stored {
         } else {
             None
         };
-        let opener = if version == 3 {
+        let opener = if version == 3 || version == 5 {
             let key = crate::group::senderkey::MessageKey::from_bytes(
                 d.bytes()?
                     .try_into()
@@ -775,6 +793,7 @@ impl Stored {
             row,
             opener,
             first_seen,
+            arrival,
             attention_after,
         })
     }
@@ -1523,14 +1542,21 @@ impl ChannelState {
         if self.needs_session_upgrade() {
             return Ok(false);
         }
-        Ok(private_index::next_expired(
-            &store.snapshot()?,
-            &self.sek,
-            &self.channel_id,
-            now,
-            self.walk_expiry(1),
-        )?
-        .is_none())
+        let snapshot = store.snapshot()?;
+        let now = now.max(
+            super::retention_clock::read_snapshot(&snapshot, &self.sek, &self.channel_id)?
+                .observed_ms,
+        );
+        Ok(matches!(
+            private_index::next_expired(
+                &snapshot,
+                &self.sek,
+                &self.channel_id,
+                now,
+                self.walk_expiry(1),
+            )?,
+            private_index::ExpiryStep::Complete
+        ))
     }
 
     fn private_save_failed(&mut self, error: &Error) {

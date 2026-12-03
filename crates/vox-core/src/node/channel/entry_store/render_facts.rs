@@ -873,7 +873,8 @@ impl Write<'_, '_> {
     /// retained plaintext is sealed again under a new arrival `next_log` takes from the room's
     /// shared log/cache allocator, the old row is deleted, and the retention fact points at the
     /// new one and is marked returned (a hash continuation naming it is refused, its place in
-    /// arrival moved). Every expiry input (log id, first sight, claimed time, step kind) stays:
+    /// arrival moved). Every expiry input (log id, first sight, receipt sequence, claimed time,
+    /// step kind) stays:
     /// it never gets a fresh lifetime. Its fixed display key and created time stay, so
     /// it is back in its place in the conversation and its threads. The row gets what
     /// `put_rendered` gives a row shown for the first time, with `shown` as its visibility time;
@@ -932,7 +933,14 @@ impl Write<'_, '_> {
                     "VOX_MUTANT_MP11_FRESH_LIFETIME",
                     "a row that comes back gets a fresh lifetime",
                 ) {
-                    tracked.first_seen_ms = shown;
+                    let seen = super::super::retention_clock::arrive(
+                        self.batch,
+                        self.sek,
+                        self.channel,
+                        shown,
+                    )?;
+                    tracked.first_seen_ms = seen.first_seen_ms;
+                    tracked.arrival = seen.sequence;
                     tracked.claimed_ms = Some(shown);
                 }
                 self.set_retention(*hash, Some(tracked))?;
@@ -1173,7 +1181,9 @@ impl RenderView<'_> {
         fence: [crate::node::retention::Fence; 2],
     ) -> Result<bool> {
         let read = &self.order.read;
-        if !read.retention_due(now, ttl, step_ttl, fence, 0)?.1
+        if !read
+            .retention_due(now, ttl, step_ttl, fence, 0, [None; 2])?
+            .1
             && self.next_owed_expiry()?.is_none_or(|at| at > now)
         {
             return Ok(false);
@@ -1181,7 +1191,8 @@ impl RenderView<'_> {
         if expiry_mutant("refuse") {
             return Ok(true);
         }
-        let (selected, more) = read.retention_due(now, ttl, step_ttl, fence, DUE_ENTRIES)?;
+        let (selected, more, _) =
+            read.retention_due(now, ttl, step_ttl, fence, DUE_ENTRIES, [None; 2])?;
         if more {
             return Ok(true);
         }
@@ -2005,6 +2016,31 @@ impl RenderView<'_> {
             self.order.read.channel,
             self.roots().owed_expiry,
             &[0; 64],
+            0,
+        )?;
+        match item {
+            Some((key, Value::Owed(_))) => {
+                let (expires, _) = order_key(key)?;
+                Ok((expires != u64::MAX).then_some(expires))
+            }
+            None => Ok(None),
+            _ => Err(invalid("owed expiry value")),
+        }
+    }
+}
+
+impl Read<'_> {
+    /// Next finite owed-body deadline strictly after the durable observation, including
+    /// persisted deadlines from a preceding policy while projection catches up.
+    pub(crate) fn next_owed_expiry_after(&self, after_ms: u64) -> Result<Option<u64>> {
+        let Some(next) = after_ms.checked_add(1) else {
+            return Ok(None);
+        };
+        let item = self.source().first(
+            self.sek,
+            self.channel,
+            self.directory.active.rendered.owed_expiry,
+            &ordered((next, [0; 32])),
             0,
         )?;
         match item {

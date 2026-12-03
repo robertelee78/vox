@@ -22,9 +22,9 @@ use crate::node::store::{Batch, Snapshot, Store};
 const PAGE_BYTES: usize = 16 * 1024;
 const DIRECTORY_BYTES: usize = 1024 * 1024;
 const PAGE_ITEMS: usize = 128;
-/// The saved projection record's bound (`history::State`): up to `retention::FENCE_PAIRS`
-/// lengthenings per kind beside its positions.
-const PROJECTION_BYTES: usize = 512;
+/// The saved projection record's bound (`history::State`), including bounded committed
+/// retention frontier descriptors and inline legacy wall-time pairs.
+const PROJECTION_BYTES: usize = 1024;
 // A one-pair redb leaf has a 4-byte header, a 4-byte value offset and a
 // fixed 41-byte SegmentKey. Sealing adds 34 bytes at this size: CBOR array
 // and version (2), nonce bytes and header (13), ciphertext header (3), and
@@ -63,12 +63,14 @@ mod receipt_facts;
 mod render_facts;
 mod restart;
 mod retention_facts;
+mod retention_frontier;
 pub(crate) mod sparse;
 use restart::RestartState;
 pub(crate) mod session_tree;
 pub use dag_facts::OrderView;
 pub(crate) use render_facts::{Filter, RenderFact, RenderView};
-pub(crate) use retention_facts::{DUE_ENTRIES, DUE_PAYLOAD_BYTES};
+pub(crate) use retention_facts::{RetentionCursor, DUE_ENTRIES, DUE_PAYLOAD_BYTES};
+pub(crate) use retention_frontier::{fence_batch, fence_snapshot};
 
 fn flag(d: &mut Decoder<'_>) -> Result<bool> {
     match d.uint()? {
@@ -1091,7 +1093,7 @@ impl Value {
                 6 => Ok(Self::Operation(render_facts::OperationFact::read(d)?)),
                 _ => Err(invalid("entry page value kind")),
             },
-            arity @ (6 | 7) if d.uint()? == 5 => {
+            arity @ (6 | 7 | 8) if d.uint()? == 5 => {
                 Ok(Self::Retained(retention_facts::read_fact(d, arity)?))
             }
             _ => Err(invalid("entry page value kind")),
@@ -2468,11 +2470,17 @@ impl Write<'_, '_> {
             // Bodyless skeletons have no decrypt/ratchet effect. Their first-seen facts still
             // land with their wire and locator; the witness effects are queued at publication.
             if p.cursor < p.through && p.bodyless_prefix {
+                let arrival = super::retention_clock::arrive(
+                    self.batch,
+                    self.sek,
+                    self.channel,
+                    p.received_ms,
+                )?;
                 let seen = seal_segment(
                     self.sek,
                     SegmentKind::Index,
                     log,
-                    &super::first_seen_bytes(p.received_ms, false),
+                    &super::first_seen_bytes(arrival.first_seen_ms, false, arrival.sequence),
                 )?;
                 self.batch
                     .put_segment(self.channel, SegmentKind::Index, log, &seen)?;

@@ -281,30 +281,106 @@ fn age(saved: &Stored, id: u64) -> (Tree, Key) {
     )
 }
 
-/// The first private Session item expired by `expiry` at `now`, records then steps. An item a
-/// fence reaches by age but first seen here after it was set arrived late and is walked past.
+const EXPIRY_CURSOR: u64 = 35;
+const EXPIRY_QUANTUM: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::node::channel) struct ExpiryCursor {
+    generation: u64,
+    bound: u64,
+    kind: u64,
+    after: Option<Key>,
+}
+
+pub(in crate::node::channel) enum ExpiryStep {
+    Found(u64),
+    Progress(Option<ExpiryCursor>, ExpiryCursor, u64),
+    Complete,
+}
+
+fn expiry_cursor(
+    segment: Option<crate::atrest::store::SealedSegment>,
+    sek: &Sek,
+) -> Result<Option<ExpiryCursor>> {
+    let Some(segment) = segment else {
+        return Ok(None);
+    };
+    let bytes = open_segment(sek, SegmentKind::KeyMaterial, EXPIRY_CURSOR, &segment)?;
+    let mut d = Decoder::new(&bytes);
+    if d.array()? != 5 || d.uint()? != 1 {
+        return Err(Error::MalformedAtRest("private expiry cursor version"));
+    }
+    let generation = d.uint()?;
+    let bound = d.uint()?;
+    let kind = d.uint()?;
+    let key = d.bytes()?;
+    let after = if key.is_empty() {
+        None
+    } else {
+        Some(
+            key.try_into()
+                .map_err(|_| Error::MalformedAtRest("private expiry cursor key"))?,
+        )
+    };
+    d.finish()?;
+    if kind > 2 || (kind == 2 && after.is_some()) {
+        return Err(Error::MalformedAtRest("private expiry cursor position"));
+    }
+    Ok(Some(ExpiryCursor {
+        generation,
+        bound,
+        kind,
+        after,
+    }))
+}
+
+pub(in crate::node::channel) fn save_expiry_progress(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    expected: Option<ExpiryCursor>,
+    next: ExpiryCursor,
+    revision: u64,
+) -> Result<bool> {
+    let current = expiry_cursor(
+        batch.get_segment(room, SegmentKind::KeyMaterial, EXPIRY_CURSOR)?,
+        sek,
+    )?;
+    if current != expected {
+        return Ok(false);
+    }
+    if Write::open(batch, sek, room)?.header.activity_generation != revision {
+        return Ok(false);
+    }
+    let mut e = Encoder::new();
+    e.array(5)
+        .uint(1)
+        .uint(next.generation)
+        .uint(next.bound)
+        .uint(next.kind);
+    e.bytes(next.after.as_ref().map_or(&[][..], |key| &key[..]));
+    let segment = seal_segment(sek, SegmentKind::KeyMaterial, EXPIRY_CURSOR, &e.finish())?;
+    batch.put_segment(room, SegmentKind::KeyMaterial, EXPIRY_CURSOR, &segment)?;
+    Ok(true)
+}
+
+/// Ordinary TTL candidates are sought independently; fence-only work advances a bounded cursor.
 pub(in crate::node::channel) fn next_expired(
     snapshot: &Snapshot,
     sek: &Sek,
     room: &Digest32,
     now: u64,
     expiry: crate::node::retention::Expiry,
-) -> Result<Option<u64>> {
+) -> Result<ExpiryStep> {
     let Some(read) = Read::existing(snapshot, sek, room)? else {
-        return Ok(None);
+        return Ok(ExpiryStep::Complete);
     };
-    for (kind, tree) in [Tree::PrivateAge, Tree::PrivateStepAge]
-        .into_iter()
-        .enumerate()
-    {
-        let ttl = expiry.ttl[kind];
-        let fence = expiry.fence[kind];
-        let cutoff = (ttl != 0).then(|| now.saturating_sub(ttl.saturating_mul(1000)));
-        let Some(reach) = cutoff.max(fence.reach()) else {
+    let trees = [Tree::PrivateAge, Tree::PrivateStepAge];
+    for (kind, tree) in trees.into_iter().enumerate() {
+        if expiry.ttl[kind] == 0 {
             continue;
-        };
-        let mut after = None;
-        while let Some((key, id)) = read.next(tree, after)? {
+        }
+        if let Some((key, id)) = read.next(tree, None)? {
             let base = u64::from_be_bytes(
                 key[..8]
                     .try_into()
@@ -318,33 +394,139 @@ pub(in crate::node::channel) fn next_expired(
             if indexed != id {
                 return Err(Error::MalformedAtRest("Session age locator differs"));
             }
-            if base > reach {
-                break;
+            if base <= now.saturating_sub(expiry.ttl[kind].saturating_mul(1000)) {
+                return Ok(ExpiryStep::Found(id));
             }
-            if cutoff.is_some_and(|cutoff| base <= cutoff) {
-                return Ok(Some(id));
-            }
-            let segment = snapshot
-                .get_segment_bounded(
-                    room,
-                    SegmentKind::PrivateSession,
-                    id,
-                    2 * crate::node::sessionstream::MAX_RECORD,
-                )?
-                .ok_or(Error::MalformedAtRest("Session expiry locator missing"))?;
-            let saved = Stored::read(&open_segment(
-                sek,
-                SegmentKind::PrivateSession,
-                id,
-                &segment,
-            )?)?;
-            if expiry.expired(kind, base, saved.first_seen, now) {
-                return Ok(Some(id));
-            }
-            after = Some(key);
         }
     }
-    Ok(None)
+    let expected = expiry_cursor(
+        snapshot.get_segment(room, SegmentKind::KeyMaterial, EXPIRY_CURSOR)?,
+        sek,
+    )?;
+    let mut cursor = match expected.filter(|cursor| cursor.generation == expiry.generation) {
+        Some(cursor) => cursor,
+        None => ExpiryCursor {
+            generation: expiry.generation,
+            bound: super::super::retention_clock::read_snapshot(snapshot, sek, room)?.arrival,
+            kind: 0,
+            after: None,
+        },
+    };
+    if cursor.kind == 2 {
+        return Ok(ExpiryStep::Complete);
+    }
+    let mut walked = 0;
+    while cursor.kind < 2 && walked < EXPIRY_QUANTUM {
+        let kind = cursor.kind as usize;
+        let Some(reach) = expiry.fence[kind].reach() else {
+            cursor.kind += 1;
+            cursor.after = None;
+            continue;
+        };
+        let Some((key, id)) = read.next(trees[kind], cursor.after)? else {
+            cursor.kind += 1;
+            cursor.after = None;
+            continue;
+        };
+        let base = u64::from_be_bytes(
+            key[..8]
+                .try_into()
+                .map_err(|_| Error::MalformedAtRest("Session age key"))?,
+        );
+        let indexed = u64::from_be_bytes(
+            key[8..16]
+                .try_into()
+                .map_err(|_| Error::MalformedAtRest("Session age locator"))?,
+        );
+        if indexed != id {
+            return Err(Error::MalformedAtRest("Session age locator differs"));
+        }
+        if base > reach {
+            cursor.kind += 1;
+            cursor.after = None;
+            continue;
+        }
+        let segment = snapshot
+            .get_segment_bounded(
+                room,
+                SegmentKind::PrivateSession,
+                id,
+                2 * crate::node::sessionstream::MAX_RECORD,
+            )?
+            .ok_or(Error::MalformedAtRest("Session expiry locator missing"))?;
+        let saved = Stored::read(&open_segment(
+            sek,
+            SegmentKind::PrivateSession,
+            id,
+            &segment,
+        )?)?;
+        if expiry.expired(
+            kind,
+            base,
+            saved.first_seen,
+            saved.arrival,
+            now,
+            &super::super::entry_store::fence_snapshot(snapshot, sek, room),
+        )? {
+            return Ok(ExpiryStep::Found(id));
+        }
+        cursor.after = Some(key);
+        walked += 1;
+    }
+    Ok(ExpiryStep::Progress(
+        expected,
+        cursor,
+        read.header.activity_generation,
+    ))
+}
+
+/// Earliest age-based expiration strictly after the durable observation.
+pub(in crate::node::channel) fn next_expiry_after(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    after_ms: u64,
+    ttl: [u64; 2],
+) -> Result<Option<u64>> {
+    let Some(read) = Read::existing(snapshot, sek, room)? else {
+        return Ok(None);
+    };
+    let mut earliest = None;
+    for (kind, tree) in [Tree::PrivateAge, Tree::PrivateStepAge]
+        .into_iter()
+        .enumerate()
+    {
+        if ttl[kind] == 0 {
+            continue;
+        }
+        let duration = ttl[kind].saturating_mul(1000);
+        let minimum = after_ms.saturating_sub(duration);
+        let mut after = [0xff; 64];
+        after[..8].copy_from_slice(&minimum.to_be_bytes());
+        let cursor = Some(after);
+        if let Some((key, id)) = read.next(tree, cursor)? {
+            let base = u64::from_be_bytes(
+                key[..8]
+                    .try_into()
+                    .map_err(|_| Error::MalformedAtRest("Session age key"))?,
+            );
+            let indexed = u64::from_be_bytes(
+                key[8..16]
+                    .try_into()
+                    .map_err(|_| Error::MalformedAtRest("Session age locator"))?,
+            );
+            if indexed != id {
+                return Err(Error::MalformedAtRest("Session age locator differs"));
+            }
+            let Some(due) = base.checked_add(duration) else {
+                continue;
+            };
+            if due > after_ms {
+                earliest = Some(earliest.map_or(due, |old: u64| old.min(due)));
+            }
+        }
+    }
+    Ok(earliest)
 }
 
 /// Authenticated observations only. A generation is never a permission or key, and expiry
@@ -587,6 +769,24 @@ pub(in crate::node::channel) fn put(
     id: u64,
     saved: &Stored,
 ) -> Result<()> {
+    let cursor = expiry_cursor(
+        batch.get_segment(room, SegmentKind::KeyMaterial, EXPIRY_CURSOR)?,
+        sek,
+    )?;
+    let (_, age_key) = age(saved, id);
+    let kind = u64::from(
+        !saved
+            .row
+            .as_ref()
+            .is_some_and(|row| crate::node::sessions::is_record(&row.body)),
+    );
+    if cursor.is_some_and(|cursor| {
+        saved.arrival <= cursor.bound
+            && (kind < cursor.kind
+                || (kind == cursor.kind && cursor.after.is_some_and(|after| age_key <= after)))
+    }) {
+        batch.delete_segment(room, SegmentKind::KeyMaterial, EXPIRY_CURSOR)?;
+    }
     let mut index = Write::open(batch, sek, room)?;
     index.header.activity_generation =
         index

@@ -50,7 +50,12 @@ impl ChannelState {
             .get_segment(&self.channel_id, SegmentKind::PrivateSession, id)?
             .ok_or(Error::MalformedAtRest("Session file locator has no record"))?;
         let saved = self.read_private(id, &segment)?;
-        if super::super::private_session::expired(&saved, now, retention.at()) {
+        if super::super::private_session::expired(
+            &saved,
+            now,
+            retention.at(),
+            &super::super::entry_store::fence_snapshot(snapshot, &self.sek, &self.channel_id),
+        )? {
             return Ok(None);
         }
         let Some(row) = saved.row else {
@@ -69,6 +74,9 @@ impl ChannelState {
         max_bytes: usize,
         now: u64,
     ) -> std::result::Result<FileReply, String> {
+        let now = self
+            .observe_retention_now(store, now)
+            .map_err(|error| error.to_string())?;
         let resource = self.history_read_resource();
         if self.poisoned.get()
             && !resource
@@ -78,8 +86,8 @@ impl ChannelState {
             return Err(self.save_failure().to_string());
         }
         let answer = match resource {
-            Some(resource) => resource.with_snapshot(|_, view, retention| {
-                self.session_file_query_view(view, query, max_bytes, now, retention)
+            Some(resource) => resource.with_snapshot_at(now, |_, view, retention, at| {
+                self.session_file_query_view(view, query, max_bytes, at, retention)
             }),
             None => self
                 .entries

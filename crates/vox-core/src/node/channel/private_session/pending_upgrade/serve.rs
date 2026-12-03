@@ -206,17 +206,22 @@ impl PendingUpgrade {
         {
             return Ok(false);
         }
-        let Some(id) = private_index::find(&store.snapshot()?, sek, &self.room, &admission.hash)?
-        else {
+        let snapshot = store.snapshot()?;
+        let Some(id) = private_index::find(&snapshot, sek, &self.room, &admission.hash)? else {
             return Ok(false);
         };
-        let Some(saved) = self.at(store, sek, id)? else {
+        let Some(saved) = self.at_in(&snapshot, sek, id)? else {
             return Ok(false);
         };
         let bound = saved.record.hash() == admission.hash
             && saved.record.legacy_entry().is_none()
             && saved.record.message.header.author_id == self.me
-            && !expired(&saved, self.now, self.retention)
+            && !expired(
+                &saved,
+                self.now,
+                self.retention,
+                &entry_store::fence_snapshot(&snapshot, sek, &self.room),
+            )?
             && saved.row.as_ref().is_some_and(|row| {
                 row.entry_hash == admission.hash
                     && admission.media.names(row, &self.me, &admission.tag)
@@ -311,8 +316,12 @@ impl PendingUpgrade {
             };
             bytes = bytes.saturating_add(saved.record.message.ciphertext.len());
             // The serve's `permitted` conjunction, exactly; a fact not known yet is a wait.
-            let allowed = !expired(&saved, self.now, self.retention)
-                && (saved.record.message.header.author_id != self.me || holder)
+            let allowed = !expired(
+                &saved,
+                self.now,
+                self.retention,
+                &entry_store::fence_snapshot(&snapshot, sek, &self.room),
+            )? && (saved.record.message.header.author_id != self.me || holder)
                 && match self.permitted_to(store, sek, &saved.record, &peer) {
                     Ok(allowed) => allowed,
                     Err(error) if floor_index::preparing(&error) => {
@@ -379,9 +388,14 @@ impl PendingUpgrade {
             charge,
         };
         let mut wire_bytes = PAGE_OVERHEAD;
+        let snapshot = store.snapshot()?;
         let permitted = |saved: &Stored| -> Result<bool> {
-            Ok(!expired(saved, self.now, self.retention)
-                && (saved.record.message.header.author_id != self.me || holder)
+            Ok(!expired(
+                saved,
+                self.now,
+                self.retention,
+                &entry_store::fence_snapshot(&snapshot, sek, &self.room),
+            )? && (saved.record.message.header.author_id != self.me || holder)
                 && self.permitted_to(store, sek, &saved.record, &peer)?)
         };
         match &page.query {
@@ -395,7 +409,7 @@ impl PendingUpgrade {
                 // window ending at it; no search. An anchor that is not this donor's, not above
                 // the peer's cursor, or no longer servable answers the peer's own cursor, no
                 // records and no `more`: nothing about this feed.
-                let snapshot = store.snapshot()?;
+
                 let anchored = through.incarnation == incarnation
                     && through.after > seen
                     && match self.at_in(&snapshot, sek, through.after)? {
@@ -449,7 +463,7 @@ impl PendingUpgrade {
                     ));
                 }
                 let mut before = *before;
-                let snapshot = store.snapshot()?;
+
                 for _ in 0..PAGE_RECORDS {
                     let Some(id) =
                         private_index::arrival_before(&snapshot, sek, &self.room, Some(before))?
@@ -487,11 +501,11 @@ impl PendingUpgrade {
                     ));
                 }
                 for position in positions {
-                    let saved = self
-                        .at(store, sek, position.id)?
-                        .ok_or(Error::StreamRefused(
-                            "requested private history is no longer retained",
-                        ))?;
+                    let saved =
+                        self.at_in(&snapshot, sek, position.id)?
+                            .ok_or(Error::StreamRefused(
+                                "requested private history is no longer retained",
+                            ))?;
                     if saved.record.hash() != position.hash || !permitted(&saved)? {
                         return Err(Error::StreamRefused(
                             "requested private history is not authorized",

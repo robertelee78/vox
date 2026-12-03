@@ -133,6 +133,8 @@ enum Work {
         /// `due` is everything due now: once removed, no stored row is covered.
         complete: bool,
         legacy: legacy_session::LegacyProjectionContext,
+        state: history::State,
+        progress: bool,
     },
     /// `None`: removal held (`removal_held`).
     PrivateExpiry(Option<crate::node::retention::Expiry>),
@@ -166,6 +168,7 @@ pub(crate) struct PendingRetention {
     index: entry_store::EntryIndex,
     next_log_id: u64,
     now: u64,
+    expiry: Expiry,
     work: Work,
     pin: Option<history::PendingHistoryRead>,
 }
@@ -240,7 +243,6 @@ impl ChannelState {
                 Err(error) => return Err(error),
             }
         }
-        let now_ms = self.now_hint.max(now.get());
         if self
             .entries
             .read(store, &self.sek, &self.channel_id)?
@@ -248,6 +250,7 @@ impl ChannelState {
         {
             return Ok(None);
         }
+        let now_ms = self.observe_retention_now(store, self.now_hint.max(now.get()))?;
         if step == Step::Projection && self.lengthening_waits() {
             if lengthening_held() {
                 return Ok(None);
@@ -256,6 +259,12 @@ impl ChannelState {
             if let Err(error) = self.with_readers_held(store, |room, batch, watermark| {
                 room.switch_lifetimes(batch, fresh.max(watermark))
             }) {
+                if matches!(
+                    error,
+                    Error::StreamRefused(crate::node::api::HISTORY_REFRESHING)
+                ) {
+                    return Ok(None);
+                }
                 self.poison(&error);
                 return Err(error);
             }
@@ -295,7 +304,8 @@ impl ChannelState {
                         (Some(entry), Some(age)) => {
                             self.private_id(store, &entry.entry_hash())?.is_none()
                                 && !(self.governance_display_current(now_ms)
-                                    && history::owed_window(entry, now_ms, expiry, age).is_none())
+                                    && history::owed_window(entry, now_ms, expiry, age, &read)?
+                                        .is_none())
                         }
                         _ => false,
                     };
@@ -342,7 +352,9 @@ impl ChannelState {
                     };
                     match (owed, written) {
                         (true, false) => {
-                            if let Some(window) = history::owed_window(entry, now_ms, expiry, age) {
+                            if let Some(window) =
+                                history::owed_window(entry, now_ms, expiry, age, &read)?
+                            {
                                 rows.push((hash, Some(window)));
                             }
                         }
@@ -403,7 +415,7 @@ impl ChannelState {
             }
             Step::Projection => {
                 let mut state = self.projection_state.clone();
-                let before = state.to_bytes();
+                let before = state.to_bytes()?;
                 // The configured lifetimes, not those in force: this turn is what makes them so.
                 let configured = self.configured_lifetimes();
                 let policy = [
@@ -432,6 +444,7 @@ impl ChannelState {
                     state.pending = true;
                     state.cursor = None;
                     state.through = None;
+                    state.walk_after = [None; 2];
                 }
                 let mut owed = Vec::new();
                 if state.pending {
@@ -475,9 +488,10 @@ impl ChannelState {
                             let expiry = crate::node::retention::Expiry {
                                 ttl: configured,
                                 fence: state.fence,
+                                generation: state.generation,
                             };
                             let age = self.place_age_in(read.transaction(), &entry)?;
-                            history::owed_window(&entry, now_ms, expiry, age)
+                            history::owed_window(&entry, now_ms, expiry, age, &read)?
                         };
                         owed.push((hash, visibility));
                     }
@@ -495,8 +509,8 @@ impl ChannelState {
             }
             Step::Prune => {
                 let held = removal_held();
-                let (selected, more) = if held {
-                    (Vec::new(), true)
+                let (selected, more, after) = if held {
+                    (Vec::new(), true, self.projection_state.walk_after)
                 } else {
                     read.retention_due(
                         now_ms,
@@ -504,6 +518,7 @@ impl ChannelState {
                         retention.1,
                         self.walk_expiry(0).fence,
                         entry_store::DUE_ENTRIES,
+                        self.projection_state.walk_after,
                     )?
                 };
                 let selected_len = selected.len();
@@ -542,10 +557,17 @@ impl ChannelState {
                 // Everything due was selected and fits this pass: once it is removed, no stored
                 // row is covered by the fences any more.
                 let complete = !more && due.len() == selected_len;
+                let mut state = self.projection_state.clone();
+                if due.len() == selected_len {
+                    state.walk_after = after;
+                }
+                let progress = state.walk_after != self.projection_state.walk_after;
                 Work::Prune {
                     due,
                     complete,
                     legacy: self.legacy_projection_context(store)?,
+                    state,
+                    progress,
                 }
             }
             Step::PrivateExpiry => {
@@ -578,6 +600,7 @@ impl ChannelState {
             index: entry_store::EntryIndex::default(),
             next_log_id: self.next_log_id,
             now: now_ms,
+            expiry: self.expiry(),
             work,
             pin: Some(pin),
         }))
@@ -596,6 +619,9 @@ impl ChannelState {
     /// flushed, the lifetimes it is about to apply, so that no read or arrival ever applies
     /// lifetimes its saved record does not name. Nothing reads it yet, so it switches at once.
     pub(crate) fn save_lifetimes_before_opening(&mut self, store: &Store, now: u64) -> Result<()> {
+        let observed =
+            retention_clock::read_snapshot(&store.snapshot()?, &self.sek, &self.channel_id)?;
+        self.now_hint = self.now_hint.max(now).max(observed.observed_ms);
         let configured = self.configured_lifetimes();
         let policy = [
             configured[0],
@@ -605,7 +631,7 @@ impl ChannelState {
         if self.projection_state.policy == Some(policy) && self.projection_state.stopped == 0 {
             return Ok(());
         }
-        self.switch_lifetimes(store.batch()?, self.now_hint.max(now))
+        self.switch_lifetimes(store.batch()?, self.now_hint)
     }
 
     /// Switch this room to its configured lifetimes, longer ones among them, with readers held
@@ -623,8 +649,16 @@ impl ChannelState {
         boundary: u64,
     ) -> Result<()> {
         let configured = self.configured_lifetimes();
+        batch.ruled();
+        let clock = retention_clock::observe(
+            &mut batch,
+            &self.sek,
+            &self.channel_id,
+            boundary.max(self.now_hint),
+        )?;
+        let boundary = boundary.max(clock.observed_ms);
         let mut state = self.projection_state.clone();
-        let fence = state.fence_in_force(configured, boundary);
+        let fence = state.fence_in_force(configured, boundary, clock.arrival);
         if !lengthening_unfenced() {
             state.fence = fence;
         }
@@ -639,10 +673,16 @@ impl ChannelState {
         state.stopped = 0;
         // A new pair may cover stored rows: the next cleanup passes walk for them again.
         state.clean = [false; 2];
-        batch.ruled();
+        state.walk_after = [None; 2];
+        let clock = retention_clock::advance_policy(&mut batch, &self.sek, &self.channel_id)?;
+        state.generation = clock.generation;
+        state.seen_by = clock.arrival;
         let mut index =
             entry_store::EntryIndex::default().write(&mut batch, &self.sek, &self.channel_id)?;
-        index.note_projection(state.to_bytes())?;
+        for fence in &mut state.fence {
+            *fence = index.persist_retention_fence(*fence)?;
+        }
+        index.note_projection(state.to_bytes()?)?;
         index.seal()?;
         batch.commit()?;
         self.entries.committed();
@@ -894,7 +934,14 @@ impl ChannelState {
                     self.key_debt_retention_pending = more;
                 }
                 Work::HistoricalKeys { state, .. } => self.historical_retirement = state,
-                Work::Prune { complete: true, .. } => self.note_clean(0),
+                Work::Prune {
+                    state, complete, ..
+                } => {
+                    self.projection_state.walk_after = state.walk_after;
+                    if complete {
+                        self.note_clean(0);
+                    }
+                }
                 Work::PrivateExpiry(Some(_))
                     if result
                         .as_ref()
@@ -1009,8 +1056,20 @@ impl PendingRetention {
                     }
                     let mut batch = store.batch()?;
                     batch.derived();
+                    if !retention_clock::matches_policy(
+                        &batch,
+                        sek,
+                        &self.room,
+                        self.expiry.generation,
+                    )? {
+                        return Err(Error::StreamRefused(crate::node::api::HISTORY_REFRESHING));
+                    }
                     if *flush {
                         batch.ruled();
+                        let clock = retention_clock::advance_policy(&mut batch, sek, &self.room)?;
+                        state.generation = clock.generation;
+                        state.seen_by = clock.arrival;
+                        state.walk_after = [None; 2];
                     }
                     let mut index = self.index.write(&mut batch, sek, &self.room)?;
                     let mut changed = false;
@@ -1027,7 +1086,7 @@ impl PendingRetention {
                     }
                     installed.projection_ready =
                         !state.pending && index.first_expired_owed(self.now)?.is_none();
-                    let progress = state.to_bytes();
+                    let progress = state.to_bytes()?;
                     if changed || *before != progress {
                         index.note_projection(progress)?;
                         index.seal()?;
@@ -1036,10 +1095,16 @@ impl PendingRetention {
                         display_changed |= changed;
                     }
                 }
-                Work::Prune { due, legacy, .. } => {
+                Work::Prune {
+                    due,
+                    legacy,
+                    state,
+                    progress,
+                    ..
+                } => {
                     // Keep both existing bounded classification passes: the first learns
                     // declarations before expiry, the second shares the prune transaction.
-                    if !due.is_empty() {
+                    if !due.is_empty() || *progress {
                         legacy.reconcile(store, sek, self.now)?;
                         legacy.prepare_reconcile(store, sek, self.now, None, |legacy, batch| {
                             for selected in due.iter() {
@@ -1059,11 +1124,37 @@ impl PendingRetention {
                         })?;
                         let mut batch = store.batch()?;
                         batch.derived();
+                        if !retention_clock::matches_policy(
+                            &batch,
+                            sek,
+                            &self.room,
+                            self.expiry.generation,
+                        )? {
+                            return Err(Error::StreamRefused(crate::node::api::HISTORY_REFRESHING));
+                        }
                         semantic_projection::SelectedReceiverInput::check(&batch)?;
                         let mut dropped = 0;
                         let mut shown = false;
                         for selected in due.iter_mut() {
                             let hash = selected.entry.entry_hash();
+                            let retained = self
+                                .index
+                                .in_batch(&batch, sek, &self.room)?
+                                .retention(&hash)?;
+                            if retained != Some(selected.tracked)
+                                || !self.expiry.expired(
+                                    usize::from(selected.tracked.steps),
+                                    selected.tracked.base(),
+                                    selected.tracked.first_seen_ms,
+                                    selected.tracked.arrival,
+                                    self.now,
+                                    &self.index.in_batch(&batch, sek, &self.room)?,
+                                )?
+                            {
+                                return Err(Error::StreamRefused(
+                                    crate::node::api::HISTORY_REFRESHING,
+                                ));
+                            }
                             session_projection::private_index::observe_public(
                                 &mut batch,
                                 sek,
@@ -1103,7 +1194,11 @@ impl PendingRetention {
                                 sek,
                                 SegmentKind::Index,
                                 tracked.log_id,
-                                &first_seen_bytes(tracked.first_seen_ms, tracked.steps),
+                                &first_seen_bytes(
+                                    tracked.first_seen_ms,
+                                    tracked.steps,
+                                    tracked.arrival,
+                                ),
                             )?;
                             batch.put_segment(
                                 &self.room,
@@ -1121,6 +1216,9 @@ impl PendingRetention {
                         }
                         legacy.reconcile_in(&mut batch, sek, self.now)?;
                         legacy.require_inputs()?;
+                        let mut index = self.index.write(&mut batch, sek, &self.room)?;
+                        index.note_projection(state.to_bytes()?)?;
+                        index.seal()?;
                         batch.commit()?;
                         committed = true;
                         legacy.committed();
@@ -1153,6 +1251,14 @@ impl PendingRetention {
                     if let Some((key, id)) = retire {
                         // Key deletion remains an ordinary durable commit, never Derived.
                         let mut batch = store.batch()?;
+                        if !retention_clock::matches_policy(
+                            &batch,
+                            sek,
+                            &self.room,
+                            self.expiry.generation,
+                        )? {
+                            return Err(Error::StreamRefused(crate::node::api::HISTORY_REFRESHING));
+                        }
                         own_historical_keys::retire(&mut batch, sek, &self.room, *key, *id)?;
                         batch.commit()?;
                         committed = true;
@@ -1162,6 +1268,14 @@ impl PendingRetention {
                     if !swept.is_empty() {
                         let mut batch = store.batch()?;
                         batch.derived();
+                        if !retention_clock::matches_policy(
+                            &batch,
+                            sek,
+                            &self.room,
+                            self.expiry.generation,
+                        )? {
+                            return Err(Error::StreamRefused(crate::node::api::HISTORY_REFRESHING));
+                        }
                         let mut index = self.index.write(&mut batch, sek, &self.room)?;
                         index.committing(self.next_log_id);
                         for entry in entries {

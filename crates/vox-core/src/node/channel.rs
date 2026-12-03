@@ -78,21 +78,23 @@ pub(super) fn entry_steps_in(
     })
 }
 
-/// The age of `entry`'s place here as expiry needs it: `(kind, first sight)`, kind 0 a message,
-/// 1 a Session step. From its retention fact, else from the first sight its place keeps
-/// (`[3, first_seen, steps]`, written when this node first saw it and kept when a body is
-/// pruned), so a body-less place ages exactly as its body would have.
+/// A place's `(kind, first sight, arrival sequence)`, retained even after its body is pruned.
+/// Legacy first-sight records have sequence zero; new first receipts allocate it atomically.
 pub(super) fn place_age_in(
     entries: &entry_store::EntryIndex,
     transaction: Transaction<'_, '_>,
     sek: &Sek,
     room: &Digest32,
     entry: &Entry,
-) -> Result<(usize, u64)> {
+) -> Result<(usize, u64, u64)> {
     let index = entries.view(transaction, sek, room)?;
     let hash = entry.entry_hash();
     if let Some(tracked) = index.retention(&hash)? {
-        return Ok((usize::from(tracked.steps), tracked.first_seen_ms));
+        return Ok((
+            usize::from(tracked.steps),
+            tracked.first_seen_ms,
+            tracked.arrival,
+        ));
     }
     let log = index
         .log_id(&hash)?
@@ -102,9 +104,9 @@ pub(super) fn place_age_in(
         Transaction::Batch(batch) => batch.get_segment(room, SegmentKind::Index, log)?,
     }
     .ok_or(Error::MalformedAtRest("place age missing"))?;
-    let (first_seen, steps) =
+    let (first_seen, steps, arrival) =
         parse_first_seen(&open_segment(sek, SegmentKind::Index, log, &segment)?)?;
-    Ok((usize::from(steps), first_seen))
+    Ok((usize::from(steps), first_seen, arrival))
 }
 
 mod attention;
@@ -138,6 +140,7 @@ pub(crate) mod pending_roster;
 pub(crate) mod pending_text;
 pub(crate) mod pending_trust;
 mod private_session;
+mod retention_clock;
 pub(crate) mod semantic_projection;
 pub(crate) use private_session::{pending_control, pending_session, pending_upgrade};
 pub(crate) use private_session::{PrivateAsk, SessionAdvance, SessionRefresh};
@@ -275,32 +278,29 @@ fn initialize_sparse_identity(
 /// bundle at all, and would fall off every board.
 const SEG_ADMISSION: u64 = 8;
 
-/// Version of an entry's retention record: the `Index` segment sharing its `LogDb` id,
-/// `[version, first_seen]` (ADR-023 decision 2). Version 2 holds milliseconds; version 1, which
-/// stores made before held, whole seconds.
-const FIRST_SEEN_VERSION: u64 = 3;
+/// First-sight facts retain a wall-time age and a distinct monotonic receipt sequence.
+const FIRST_SEEN_VERSION: u64 = 4;
 
-fn first_seen_bytes(first_seen_ms: u64, steps: bool) -> Vec<u8> {
+fn first_seen_bytes(first_seen_ms: u64, steps: bool, arrival: u64) -> Vec<u8> {
     let mut e = Encoder::new();
-    e.array(3)
+    e.array(4)
         .uint(FIRST_SEEN_VERSION)
         .uint(first_seen_ms)
-        .uint(u64::from(steps));
+        .uint(u64::from(steps))
+        .uint(arrival);
     e.finish()
 }
 
-/// Old records keep their original age. Version 3 also remembers a pruned Session
-/// body's kind, so restarting cannot turn expired activity into an owed message.
-fn parse_first_seen(bytes: &[u8]) -> Result<(u64, bool)> {
+fn parse_first_seen(bytes: &[u8]) -> Result<(u64, bool, u64)> {
     let mut d = Decoder::new(bytes);
     let arity = d.array()?;
     let version = d.uint()?;
     let t = match (version, arity) {
         (1, 2) => d.uint()?.saturating_mul(1_000),
-        (2, 2) | (3, 3) => d.uint()?,
+        (2, 2) | (3, 3) | (4, 4) => d.uint()?,
         _ => return Err(Error::MalformedAtRest("retention record")),
     };
-    let steps = if version == FIRST_SEEN_VERSION {
+    let steps = if version >= 3 {
         match d.uint()? {
             0 => false,
             1 => true,
@@ -309,8 +309,13 @@ fn parse_first_seen(bytes: &[u8]) -> Result<(u64, bool)> {
     } else {
         false
     };
+    let arrival = if version == FIRST_SEEN_VERSION {
+        d.uint()?
+    } else {
+        0
+    };
     d.finish()?;
-    Ok((t, steps))
+    Ok((t, steps, arrival))
 }
 
 fn history_first_seen_at(
@@ -399,6 +404,8 @@ const SEG_ROOM_REMOVAL_SENDER: u64 = 28;
 const SEG_ROOM_REMOVAL_DRIVE: u64 = 29;
 // KeyMaterial slot 30 belongs to entry_store's one-time serving-proof cleanup completion bit.
 // KeyMaterial slot 31 belongs to pending_key_prune's deleted-receiver tombstones (R1).
+// KeyMaterial slot 34 belongs to retention_clock's observation and receipt-order ledger.
+// KeyMaterial slot 35 belongs to the private retention sweep's generation-scoped cursor.
 /// An older build's own readability cursor: never read; deleted when own recovery completes.
 // KeyMaterial slots 21 and 23 belong to the key-package queue and private pulls.
 const SEG_OWN_READABILITY: u64 = 24;
@@ -6243,7 +6250,7 @@ impl ChannelState {
         &self,
         transaction: Transaction<'_, '_>,
         entry: &Entry,
-    ) -> Result<(usize, u64)> {
+    ) -> Result<(usize, u64, u64)> {
         place_age_in(
             &self.entries,
             transaction,
@@ -6256,14 +6263,24 @@ impl ChannelState {
     /// Whether a held row, `tracked` its retention fact, has expired here by `now`: by the
     /// lifetime in force or by what a lengthening keeps expired (`Expiry::expired`). A retained
     /// control never expires.
-    pub(super) fn held_expired(&self, entry: &Entry, tracked: &Tracked, now: u64) -> bool {
-        !entry.payload.as_deref().is_some_and(retained_control)
-            && self.expiry().expired(
-                usize::from(tracked.steps),
-                tracked.base(),
-                tracked.first_seen_ms,
-                now,
-            )
+    pub(super) fn held_expired(
+        &self,
+        entry: &Entry,
+        tracked: &Tracked,
+        now: u64,
+        read: &impl crate::node::retention::FenceRead,
+    ) -> Result<bool> {
+        if entry.payload.as_deref().is_some_and(retained_control) {
+            return Ok(false);
+        }
+        self.expiry().expired(
+            usize::from(tracked.steps),
+            tracked.base(),
+            tracked.first_seen_ms,
+            tracked.arrival,
+            now.max(self.now_hint),
+            read,
+        )
     }
 
     /// `(this node's own retention, the room's)` when the node's own asks to keep messages longer
@@ -6542,10 +6559,18 @@ impl ChannelState {
             return Ok(false);
         }
         let kind = usize::from(self.entry_steps_in(transaction, entry)?);
-        let (_, first_seen) = self.place_age_in(transaction, entry)?;
-        Ok(self
-            .expiry()
-            .expired(kind, claimed_ms.min(first_seen), first_seen, now_ms))
+        let (_, first_seen, arrival) = self.place_age_in(transaction, entry)?;
+        let read = self
+            .entries
+            .view(transaction, &self.sek, &self.channel_id)?;
+        self.expiry().expired(
+            kind,
+            claimed_ms.min(first_seen),
+            first_seen,
+            arrival,
+            now_ms.max(self.now_hint),
+            &read,
+        )
     }
 
     /// Append an already-built governance struct as a signed log entry.
@@ -7848,16 +7873,20 @@ impl ChannelState {
             resource.revoke();
         }
         let mut state = self.projection_state.clone();
-        state.stopped = clock();
+        state.stopped = clock().max(self.now_hint);
         let _ = (|| -> Result<()> {
             let mut batch = store.batch()?;
             batch.ruled();
+            let observed =
+                retention_clock::observe(&mut batch, &self.sek, &self.channel_id, state.stopped)?;
+            state.stopped = observed.observed_ms;
+            state.seen_by = observed.arrival;
             let mut index = entry_store::EntryIndex::default().write(
                 &mut batch,
                 &self.sek,
                 &self.channel_id,
             )?;
-            index.note_projection(state.to_bytes())?;
+            index.note_projection(state.to_bytes()?)?;
             index.seal()?;
             batch.commit()
         })();

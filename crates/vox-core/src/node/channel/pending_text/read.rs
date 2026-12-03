@@ -96,6 +96,7 @@ impl ReadAppend {
                 &sender.to_state(),
             )?,
         )?;
+        let arrival = retention_clock::arrive_for_log(batch, sek, room, id, row.created_millis)?;
         batch.put_segment(
             room,
             SegmentKind::Index,
@@ -104,7 +105,7 @@ impl ReadAppend {
                 sek,
                 SegmentKind::Index,
                 id,
-                &first_seen_bytes(row.created_millis, false),
+                &first_seen_bytes(arrival.first_seen_ms, false, arrival.sequence),
             )?,
         )?;
         let mut index = entries.write(batch, sek, room)?;
@@ -112,7 +113,8 @@ impl ReadAppend {
             entry.entry_hash(),
             Some(Tracked {
                 log_id: id,
-                first_seen_ms: row.created_millis,
+                first_seen_ms: arrival.first_seen_ms,
+                arrival: arrival.sequence,
                 steps: false,
                 claimed_ms: Some(row.created_millis),
                 cache_id: Some(id),
@@ -134,6 +136,9 @@ impl ChannelState {
         work: Work,
         now: crate::time::Ms,
     ) -> Result<Prepared> {
+        if self.history_publication_busy(store)? {
+            return Err(Error::StreamRefused(crate::node::api::HISTORY_REFRESHING));
+        }
         let me = self.me();
         let selected = match work {
             Work::Mark {
@@ -177,7 +182,7 @@ impl ChannelState {
                     let retained = rendered.retention(&hash)?.ok_or(Error::MalformedAtRest(
                         "rendered read-mark retention missing",
                     ))?;
-                    if self.held_expired(&entry, &retained, now.get()) {
+                    if self.held_expired(&entry, &retained, now.get(), &rendered)? {
                         return Err(Error::Profile("read selection changed; refresh and retry"));
                     }
                     if entry.skeleton.author_id == me {
@@ -326,7 +331,7 @@ impl ChannelState {
                 "pending read-mark retention missing",
             ))?;
             if entry.skeleton.author_id == me
-                || self.held_expired(&entry, &retained, now.get())
+                || self.held_expired(&entry, &retained, now.get(), &rendered)?
                 || !facts.can_read(&me, &entry.skeleton.author_id)
             {
                 continue;

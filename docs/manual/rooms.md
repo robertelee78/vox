@@ -174,12 +174,12 @@ saving that room's stop failed or was skipped because a write was in progress, y
 from its restart instead and removes those. A lengthening of your node's own setting made while
 it was stopped is known at its restart. A room's lengthening made by its admin while your node
 was stopped is learned only by syncing: before syncing, a restarting node uses the room policy in
-its saved log and may delete messages the newer room policy retains. After more than eight
-lengthenings of the same kind of retention, your node folds the oldest two together, and some
-messages that first reached it late may then be removed. All of this assumes the computer's clock
-does not step backwards: if it does, messages your node had already left out can be shown again,
-and messages that reach it late can be removed although the room keeps them. In each case other
-members may still retain copies.
+its saved log and may delete messages the newer room policy retains. Repeated lengthenings keep
+the same distinction between messages already held and messages that arrive later; there is no
+eight-change limit. Once your node has excluded an expired message, that decision survives a
+crash and a backwards clock adjustment. A backwards adjustment also does not make a newly
+arriving message count as an earlier arrival. An incorrect forward clock can still expire
+messages early; other members may retain copies.
 
 A row that reads `(not received yet)` is a message whose text your node is still waiting for. See
 [a message says not received yet](troubleshooting.md#a-message-says-not-received-yet).
