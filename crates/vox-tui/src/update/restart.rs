@@ -24,6 +24,690 @@ use std::time::{Duration, Instant};
 use vox_core::node::daemonipc::{DaemonClient, DaemonObservation, NodeState};
 use vox_core::node::paths::{Account, NodeName};
 
+pub(crate) use crate::daemon_client::Handoff;
+use crate::daemon_client::{read_start_receipt, write_start_receipt, ProcessIdentity, StartReceipt};
+
+macro_rules! completed {
+    ($observation:expr) => {
+        match $observation {
+            Handoff::Completed(value) => value,
+            Handoff::Pending(why) => return Ok(Handoff::Pending(why)),
+            Handoff::Unconfirmed(why) => return Ok(Handoff::Unconfirmed(why)),
+        }
+    };
+}
+
+/// A retained request is repair authority for observation, never recovered-PID signal authority.
+#[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PendingHandoff {
+    helper: Vec<u8>,
+    digest: Vec<u8>,
+    version: String,
+    data: Vec<u8>,
+    config: Vec<u8>,
+    previous: Option<u32>,
+    owner: Started,
+    listen: std::net::SocketAddr,
+    anchors: Vec<String>,
+    attached: Vec<String>,
+    kept: Vec<String>,
+    request_receipt: String,
+}
+
+fn helper_digest(helper: &Path) -> Result<Vec<u8>, crate::app::AppError> {
+    use sha2::Digest as _;
+    let mut file = std::fs::File::open(helper)?;
+    let mut hash = sha2::Sha256::new();
+    let mut buffer = [0_u8; 32 * 1024];
+    loop {
+        use std::io::Read as _;
+        let size = file.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        hash.update(&buffer[..size]);
+    }
+    Ok(hash.finalize().to_vec())
+}
+
+fn remember_handoff(
+    account: &Account,
+    helper: &Path,
+    now: &str,
+    previous: Option<u32>,
+    owner: Started,
+    attached: Vec<NodeName>,
+    listen: std::net::SocketAddr,
+    anchors: &[String],
+    kept: &[NodeName],
+    request: StartReceipt,
+) -> Result<std::path::PathBuf, crate::app::AppError> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = account.daemon_dir();
+    vox_core::node::paths::create_private_dir(&dir)
+        .map_err(|e| crate::app::AppError::Usage(e.to_string()))?;
+    let superseded = read_handoff(account, helper)?
+        .map(|record| receipt_path(account, &record))
+        .transpose()?;
+    let receipt = tempfile::Builder::new()
+        .prefix("handoff-start-")
+        .tempfile_in(&dir)?;
+    let (file, receipt_path) = receipt.keep().map_err(|e| e.error)?;
+    drop(file);
+    write_start_receipt(&receipt_path, &request)?;
+    let record = PendingHandoff {
+        helper: std::fs::canonicalize(helper)?
+            .as_os_str()
+            .as_bytes()
+            .to_vec(),
+        digest: helper_digest(helper)?,
+        version: now.to_owned(),
+        data: account.data_root.as_os_str().as_bytes().to_vec(),
+        config: account.config_dir.as_os_str().as_bytes().to_vec(),
+        previous,
+        owner,
+        attached: attached
+            .iter()
+            .map(|name| name.as_str().to_owned())
+            .collect(),
+        listen,
+        anchors: anchors.to_vec(),
+        kept: kept.iter().map(|name| name.as_str().to_owned()).collect(),
+        request_receipt: receipt_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| crate::app::AppError::Usage("invalid handoff receipt name".into()))?
+            .to_owned(),
+    };
+    write_handoff_record(account, &record)?;
+    if let Some(old) = superseded {
+        match std::fs::remove_file(old) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(receipt_path)
+}
+
+fn write_handoff_record(
+    account: &Account,
+    record: &PendingHandoff,
+) -> Result<(), crate::app::AppError> {
+    let dir = account.daemon_dir();
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer(file.as_file_mut(), record)
+        .map_err(|e| crate::app::AppError::Usage(e.to_string()))?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join("handoff.json"))
+        .map_err(|e| e.error)?;
+    std::fs::File::open(&dir)?.sync_all()?;
+    Ok(())
+}
+
+fn receipt_path(
+    account: &Account,
+    record: &PendingHandoff,
+) -> Result<std::path::PathBuf, crate::app::AppError> {
+    if !record.request_receipt.starts_with("handoff-start-")
+        || Path::new(&record.request_receipt).components().count() != 1
+    {
+        return Err(crate::app::AppError::Usage(
+            "invalid retained handoff request authority".into(),
+        ));
+    }
+    Ok(account.daemon_dir().join(&record.request_receipt))
+}
+
+fn read_handoff_record(account: &Account) -> Result<Option<PendingHandoff>, crate::app::AppError> {
+    let bytes = match std::fs::read(account.daemon_dir().join("handoff.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+        crate::app::AppError::Usage(format!("cannot read pending daemon handoff: {e}"))
+    })
+}
+
+fn read_handoff(
+    account: &Account,
+    helper: &Path,
+) -> Result<Option<PendingHandoff>, crate::app::AppError> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Some(record) = read_handoff_record(account)? else {
+        return Ok(None);
+    };
+    if record.helper != std::fs::canonicalize(helper)?.as_os_str().as_bytes()
+        || record.digest != helper_digest(helper)?
+        || record.data != account.data_root.as_os_str().as_bytes()
+        || record.config != account.config_dir.as_os_str().as_bytes()
+    {
+        return Err(crate::app::AppError::Usage(
+            "pending daemon handoff target/account changed; journal retained; restore the selected installation before retrying".into(),
+        ));
+    }
+    receipt_path(account, &record)?;
+    Ok(Some(record))
+}
+
+fn clear_handoff(account: &Account, helper: &Path) -> Result<(), crate::app::AppError> {
+    if let Some(record) = read_handoff(account, helper)? {
+        std::fs::remove_file(account.daemon_dir().join("handoff.json"))?;
+        std::fs::File::open(account.daemon_dir())?.sync_all()?;
+        match std::fs::remove_file(receipt_path(account, &record)?) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Terminal receipts and process birth identity remain useful after the starter exits.
+/// None of these facts authorizes a signal.
+fn observed_child(path: Option<&Path>) -> Result<Option<ProcessIdentity>, crate::app::AppError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    match read_start_receipt(path)? {
+        StartReceipt::Failed(why) | StartReceipt::Exited { why, .. } => {
+            Err(crate::app::AppError::Usage(why))
+        }
+        StartReceipt::Started(identity) => {
+            if !identity.is_current()? {
+                let why = format!(
+                    "replacement process {} exited before handoff completed",
+                    identity.pid
+                );
+                write_start_receipt(
+                    path,
+                    &StartReceipt::Exited {
+                        why: why.clone(),
+                        identity: Some(identity.clone()),
+                    },
+                )?;
+                return Err(crate::app::AppError::Usage(why));
+            }
+            Ok(Some(identity))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn handoff_lock(account: &Account) -> Result<std::fs::File, crate::app::AppError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    vox_core::node::paths::create_private_dir(&account.daemon_dir())
+        .map_err(|e| crate::app::AppError::Usage(e.to_string()))?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(account.daemon_dir().join("handoff.lock"))?;
+    lock.try_lock().map_err(|e| {
+        crate::app::AppError::Usage(format!("another daemon handoff owns repair: {e}"))
+    })?;
+    Ok(lock)
+}
+
+/// Serialize publication with explicit restart intent, using the same repair lock as restart.
+/// Startup admission remains a separate, single shared manager/startup guard.
+pub(super) fn prepare_publication_handoff(
+    account: &Account,
+) -> Result<std::fs::File, crate::app::AppError> {
+    let lock = handoff_lock(account)?;
+    if account.daemon_dir().join("handoff.json").try_exists()? {
+        return Err(crate::app::AppError::Usage("a daemon handoff awaits observation/repair; installation unchanged; run `vox update` to reconcile it first".into()));
+    }
+    Ok(lock)
+}
+
+/// The existing bundle transition owns this exact original request after transfer.
+/// Its receipt/attempt name, phase and birth identities remain durable across a swap.
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct BundleRequestDebt {
+    record: PendingHandoff,
+    request: StartReceipt,
+    observed: Option<ProcessIdentity>,
+}
+
+#[cfg(target_os = "macos")]
+impl BundleRequestDebt {
+    pub(super) fn valid_for_roots(&self, data: &[u8], config: &[u8]) -> bool {
+        let record = &self.record;
+        let owner = match &record.owner {
+            Started::LoginItem(target) => {
+                *target == format!("gui/{}/{LOGIN_ITEM}", rustix::process::getuid().as_raw())
+            }
+            Started::ByClient | Started::ByHand => true,
+        };
+        record.data == data
+            && record.config == config
+            && record.digest.len() == 32
+            && record.helper.first() == Some(&b'/')
+            && !record.helper.contains(&0)
+            && semver::Version::parse(&record.version).is_ok()
+            && record.request_receipt.starts_with("handoff-start-")
+            && Path::new(&record.request_receipt).components().count() == 1
+            && record
+                .attached
+                .iter()
+                .chain(&record.kept)
+                .all(|name| NodeName::parse(name).is_ok())
+            && record
+                .anchors
+                .iter()
+                .all(|anchor| !anchor.is_empty() && !anchor.contains('\0'))
+            && owner
+    }
+
+    pub(super) fn intent(&self) -> DaemonIntent {
+        DaemonIntent::Running {
+            started: self.record.owner.clone(),
+            listen: self.record.listen,
+            anchors: self.record.anchors.clone(),
+            attached: self.record.attached.clone(),
+        }
+    }
+
+    pub(super) fn same_attempt(&self, previous: &Self) -> bool {
+        self.record.request_receipt == previous.record.request_receipt
+    }
+
+    pub(super) fn can_follow(&mut self, previous: &Self) -> Result<bool, crate::app::AppError> {
+        if self.record == previous.record {
+            if self.observed.is_none() {
+                self.observed = previous.observed.clone();
+            }
+            return Ok(true);
+        }
+        if let Some(identity) = previous.observed.as_ref() {
+            return identity.is_current().map(|alive| !alive);
+        }
+        match &previous.request {
+            StartReceipt::Started(identity) => identity.is_current().map(|alive| !alive),
+            StartReceipt::Requesting
+            | StartReceipt::ManagerRequested
+            | StartReceipt::Exited { identity: None, .. } => Ok(false),
+            _ => Ok(true),
+        }
+    }
+}
+
+/// Called under handoff_lock after the successor transition captured the source process.
+/// This only snapshots authority; retirement must follow a durable write of that snapshot.
+#[cfg(target_os = "macos")]
+pub(super) fn capture_bundle_handoff(
+    account: &Account,
+    source_helper: &Path,
+    intent: &DaemonIntent,
+    captured: Option<&DaemonProcess>,
+) -> Result<Handoff<Option<BundleRequestDebt>>, crate::app::AppError> {
+    use crate::app::AppError;
+    let Some(record) = read_handoff(account, source_helper)? else {
+        return Ok(Handoff::Completed(None));
+    };
+    let request = read_start_receipt(&receipt_path(account, &record)?)?;
+    let (identity, uncertain_request) = match &request {
+        StartReceipt::Started(identity) if identity.is_current()? => {
+            (Some(identity.clone()), false)
+        }
+        StartReceipt::Requesting | StartReceipt::ManagerRequested => (None, true),
+        StartReceipt::Started(identity)
+        | StartReceipt::Exited {
+            identity: Some(identity),
+            ..
+        } => {
+            let observed = Some(identity.clone());
+            return Ok(Handoff::Completed(Some(BundleRequestDebt {
+                record,
+                request,
+                observed,
+            })));
+        }
+        _ => {
+            return Ok(Handoff::Completed(Some(BundleRequestDebt {
+                record,
+                request,
+                observed: None,
+            })))
+        }
+    };
+    let Some(expected) = captured else {
+        return Ok(Handoff::Unconfirmed("prior request has no captured source identity; no swap performed; both authorities retained".into()));
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let observed = rt.block_on(async {
+        tokio::time::timeout(
+            crate::daemon_client::START_WITHIN,
+            DaemonClient::observe(&account.socket()),
+        )
+        .await
+    });
+    let daemon = match observed {
+        Ok(Ok(daemon)) => daemon,
+        Err(_) | Ok(Err(vox_core::error::Error::Ipc(
+            vox_core::error::IpcHandshake::Unreachable { .. } | vox_core::error::IpcHandshake::Silent { .. },
+        ))) => return Ok(Handoff::Unconfirmed("prior request has no current authenticated greeting; no swap performed; both authorities retained".into())),
+        Ok(Err(error)) => return Err(AppError::Core(error)),
+    };
+    if daemon.pid != expected.pid
+        || !same_daemon_process(expected, &daemon_process(daemon.pid)?)
+        || daemon.version != record.version
+        || identity
+            .as_ref()
+            .is_some_and(|identity| identity.pid != daemon.pid)
+        || (uncertain_request && Some(daemon.pid) == record.previous)
+    {
+        return Ok(Handoff::Unconfirmed("prior replacement is not covered by the fresh captured source; no swap performed; both authorities retained".into()));
+    }
+    require_daemon_executable(daemon.pid, source_helper)?;
+    let actual = how_started(daemon.pid)?;
+    let same_owner = |left: &Started, right: &Started| match (left, right) {
+        (Started::ByClient | Started::ByHand, Started::ByClient | Started::ByHand) => true,
+        (Started::LoginItem(left), Started::LoginItem(right)) => left == right,
+        _ => false,
+    };
+    let DaemonIntent::Running { started, .. } = intent else {
+        return Err(AppError::Usage(
+            "live request has no captured bundle owner; both authorities retained".into(),
+        ));
+    };
+    if !same_owner(&actual, started) || !same_owner(&actual, &record.owner) {
+        return Err(AppError::Usage(
+            "startup owner changed before publication; both authorities retained".into(),
+        ));
+    }
+    let observed = ProcessIdentity::capture(daemon.pid)?
+        .ok_or_else(|| AppError::Usage("source process exited during request capture".into()))?;
+    if identity
+        .as_ref()
+        .is_some_and(|identity| *identity != observed)
+    {
+        return Ok(Handoff::Unconfirmed(
+            "source process changed during request capture; no swap performed".into(),
+        ));
+    }
+    Ok(Handoff::Completed(Some(BundleRequestDebt {
+        record,
+        request,
+        observed: Some(observed),
+    })))
+}
+
+/// Bundle transition has durably accepted this debt. Keep the original receipt alive:
+/// its reaper may still add terminal facts, and source restoration may republish it.
+#[cfg(target_os = "macos")]
+pub(super) fn retire_bundle_handoff(
+    account: &Account,
+    source_helper: &Path,
+    debt: &BundleRequestDebt,
+) -> Result<(), crate::app::AppError> {
+    if let Some(current) = read_handoff(account, source_helper)? {
+        if current != debt.record {
+            return Err(crate::app::AppError::Usage(
+                "account request changed before authority transfer; both journals retained".into(),
+            ));
+        }
+        std::fs::remove_file(account.daemon_dir().join("handoff.json"))?;
+        std::fs::File::open(account.daemon_dir())?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Idempotent recovery on either side of retirement. Never retarget a digest: restore
+/// the exact record only on its authenticated source, or leave it in bundle custody.
+#[cfg(target_os = "macos")]
+fn restore_bundle_handoff(
+    account: &Account,
+    helper: &Path,
+    debt: &BundleRequestDebt,
+) -> Result<(), crate::app::AppError> {
+    use std::os::unix::ffi::OsStrExt as _;
+    if !debt.valid_for_roots(
+        account.data_root.as_os_str().as_bytes(),
+        account.config_dir.as_os_str().as_bytes(),
+    ) {
+        return Err(crate::app::AppError::Usage(
+            "bundle request account/authority changed; all journals retained".into(),
+        ));
+    }
+    let on_source = debt.record.helper == std::fs::canonicalize(helper)?.as_os_str().as_bytes()
+        && debt.record.digest == helper_digest(helper)?;
+    match read_handoff_record(account)? {
+        Some(current) if current == debt.record => {
+            if !on_source {
+                std::fs::remove_file(account.daemon_dir().join("handoff.json"))?;
+                std::fs::File::open(account.daemon_dir())?.sync_all()?;
+            }
+        }
+        Some(_) => {
+            read_handoff(account, helper)?;
+        }
+        None if on_source => {
+            if let Some(identity) = debt.observed.as_ref() {
+                if identity.is_current()? {
+                    let path = receipt_path(account, &debt.record)?;
+                    if !path.try_exists()? {
+                        write_start_receipt(&path, &debt.request)?;
+                    }
+                    write_handoff_record(account, &debt.record)?;
+                }
+            }
+            // With no admitted live source child, captured bundle intent is the retry
+            // authority. Do not resurrect a terminal receipt as a permanently failed start.
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn finish_bundle_handoff(
+    account: &Account,
+    debt: &BundleRequestDebt,
+    _serialization: &std::fs::File,
+) -> Result<(), crate::app::AppError> {
+    use std::os::unix::ffi::OsStrExt as _;
+    if !debt.valid_for_roots(
+        account.data_root.as_os_str().as_bytes(),
+        account.config_dir.as_os_str().as_bytes(),
+    ) {
+        return Err(crate::app::AppError::Usage(
+            "completed bundle request authority changed; journal retained".into(),
+        ));
+    }
+    if read_handoff_record(account)?
+        .is_some_and(|record| record.request_receipt == debt.record.request_receipt)
+    {
+        return Ok(());
+    }
+    match std::fs::remove_file(receipt_path(account, &debt.record)?) {
+        Ok(()) => std::fs::File::open(account.daemon_dir())?.sync_all()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+async fn restart_observed(
+    account: &Account,
+    helper: &Path,
+    now: &str,
+    start_if_absent: bool,
+    admission: Option<std::fs::File>,
+    repair: Option<std::fs::File>,
+    intent: Option<&DaemonIntent>,
+    #[cfg(target_os = "macos")] captured: Option<&DaemonProcess>,
+    explicit_retry: bool,
+) -> Result<Handoff<Vec<NodeName>>, crate::app::AppError> {
+    let _lock = match repair {
+        Some(lock) => lock,
+        None => handoff_lock(account)?,
+    };
+    let retained = read_handoff(account, helper)?;
+    let mut fresh = retained.is_none();
+    if let Some(record) = retained.as_ref() {
+        let receipt = receipt_path(account, record)?;
+        let request = match read_start_receipt(&receipt)? {
+            StartReceipt::Started(identity) if !identity.is_current()? => {
+                let why = format!(
+                    "replacement process {} exited before handoff completed",
+                    identity.pid
+                );
+                write_start_receipt(
+                    &receipt,
+                    &StartReceipt::Exited {
+                        why: why.clone(),
+                        identity: Some(identity.clone()),
+                    },
+                )?;
+                StartReceipt::Exited {
+                    why,
+                    identity: Some(identity),
+                }
+            }
+            request => request,
+        };
+        match request {
+            StartReceipt::Prepared | StartReceipt::Failed(_) | StartReceipt::Exited { .. } if explicit_retry => {
+                // Recapture the live socket/manager below. Recovered old/child PIDs are
+                // deliberately not passed to the new operation.
+                fresh = true;
+                #[cfg(target_os = "linux")]
+                if matches!(&record.owner, Started::UserUnit(_))
+                    && matches!(crate::daemon_service::observe_for_install(account, helper).await?,
+                        crate::daemon_service::ServiceObservation::Unenrolled) {
+                    return Err(crate::app::AppError::Usage("captured service authority was removed; no detached retry attempted".into()));
+                }
+                #[cfg(target_os = "macos")]
+                if let Started::LoginItem(target) = &record.owner {
+                    let manager = tokio::time::timeout(crate::daemon_client::START_WITHIN,
+                        pending_login_item(account)).await
+                        .map_err(|_| crate::app::AppError::Usage("login item retry authority is unconfirmed; no startup requested".into()))??
+                        .ok_or_else(|| crate::app::AppError::Usage("captured login item is stopped, disabled or foreign; no detached retry attempted".into()))?;
+                    if !matches!(&manager.0, Started::LoginItem(actual) if actual == target) {
+                        return Err(crate::app::AppError::Usage("login item retry owner changed; no restart attempted".into()));
+                    }
+                }
+            }
+            StartReceipt::Prepared => return Ok(Handoff::Unconfirmed(
+                "no replacement was requested; explicitly run `vox daemon --restart` for a fresh verified attempt".into(),
+            )),
+            StartReceipt::ManagerDeferred => {
+                #[cfg(target_os = "linux")]
+                {
+                    use crate::daemon_service::ServiceObservation as Service;
+                    if !matches!(&record.owner, Started::UserUnit(unit) if unit == "vox-daemon.service") {
+                        return Err(crate::app::AppError::Usage("deferred startup owner changed; no restart attempted".into()));
+                    }
+                    match crate::daemon_service::observe_for_install(account, helper).await? {
+                        Service::Active { .. } => fresh = true,
+                        Service::Pending => return Ok(Handoff::Unconfirmed(
+                            "the original service is still preparing; its replacement has not been requested".into(),
+                        )),
+                        Service::Inactive => {
+                            clear_handoff(account, helper)?;
+                            eprintln!("vox: the service was intentionally stopped; no replacement requested");
+                            return Ok(Handoff::Completed(Vec::new()));
+                        }
+                        _ => return Err(crate::app::AppError::Usage("deferred service is failed, unenrolled or foreign; no restart attempted".into())),
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                return Err(crate::app::AppError::Usage("invalid deferred manager authority".into()));
+            }
+            _ => { observed_child(Some(&receipt))?; }
+        }
+        if !fresh {
+            let parse = |names: &[String]| {
+                names
+                    .iter()
+                    .map(|name| {
+                        NodeName::parse(name)
+                            .map_err(|e| crate::app::AppError::Usage(e.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let kept = parse(&record.kept)?;
+            let attached = parse(&record.attached)?;
+            let answer = wait_for_replacement(
+                account,
+                helper,
+                &record.version,
+                record.previous,
+                &kept,
+                Some(&record.owner),
+                Some(&receipt),
+            )
+            .await?
+            .map(|daemon| {
+                attached
+                    .into_iter()
+                    .filter(|name| {
+                        !daemon
+                            .attached
+                            .iter()
+                            .any(|node| node.name == *name && node.state == NodeState::Attached)
+                    })
+                    .collect()
+            });
+            if matches!(answer, Handoff::Completed(_)) {
+                clear_handoff(account, helper)?;
+            }
+            return Ok(answer);
+        }
+    }
+    let selected = retained
+        .as_ref()
+        .map_or(now, |record| record.version.as_str());
+    let answer = restart_checked(
+        account,
+        helper,
+        selected,
+        start_if_absent,
+        intent,
+        #[cfg(target_os = "macos")]
+        captured,
+        admission,
+    )
+    .await?;
+    if matches!(answer, Handoff::Completed(_)) {
+        clear_handoff(account, helper)?;
+    }
+    Ok(answer)
+}
+
+pub(super) fn repair_pending(
+    helper: &Path,
+) -> Result<Option<Handoff<Vec<NodeName>>>, crate::app::AppError> {
+    let account = Account::of(None, None)?;
+    if !account.daemon_dir().join("handoff.json").try_exists()? {
+        return Ok(None);
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(restart_observed(
+        &account,
+        helper,
+        "",
+        false,
+        None,
+        None,
+        None,
+        #[cfg(target_os = "macos")]
+        None,
+        false,
+    ))
+    .map(Some)
+}
+
 /// How long the old daemon is given to stop: it detaches every node first, each within its own
 /// bound (`SHUTDOWN_PATIENCE`).
 const STOP_WITHIN: Duration = Duration::from_secs(30);
@@ -34,7 +718,7 @@ const REATTACH_WITHIN: Duration = Duration::from_secs(30);
 const LOGIN_ITEM: &str = "us.vox.daemon";
 
 /// How the running daemon was started, and so how it is started again.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Started {
     /// By a client.
     ByClient,
@@ -195,7 +879,7 @@ pub(super) fn capture_daemon_state(
                 }
             })
             .collect();
-        let started = how_started(daemon.pid);
+        let started = how_started(daemon.pid)?;
         let again = DaemonClient::observe(&account.socket())
             .await
             .map_err(|e| {
@@ -263,7 +947,7 @@ pub(super) fn stop_captured_daemon(
             {
                 require_daemon_executable(current.pid, helper)?;
                 if let DaemonIntent::Running { started: Started::LoginItem(target), .. } = intent {
-                    if !matches!(how_started(current.pid), Started::LoginItem(actual) if actual == *target) {
+                    if !matches!(how_started(current.pid)?, Started::LoginItem(actual) if actual == *target) {
                         return Err(AppError::Usage(
                             "the captured login-item daemon is no longer launchd's matching job".into(),
                         ));
@@ -295,24 +979,29 @@ pub(super) fn stop_captured_daemon(
 
 /// Restart the account's daemon, if one runs, onto `helper`, the vox now in place, and say what that did: the version it runs, and each node it no longer has attached.
 ///
-/// Returns the nodes it left detached.
-/// A failed restart is an error, not a successful handoff with no detached nodes.
+/// Returns completion (including nodes left Locked), a pending/unconfirmed observation,
+/// or a demonstrated failure. An absent daemon is deliberately left absent.
 pub(super) fn restart_daemon(
     helper: &Path,
     now: &str,
-) -> Result<Vec<NodeName>, crate::app::AppError> {
+    admission: Option<std::fs::File>,
+    repair: Option<std::fs::File>,
+) -> Result<Handoff<Vec<NodeName>>, crate::app::AppError> {
     let account = Account::of(None, None)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    rt.block_on(restart_checked(
+    rt.block_on(restart_observed(
         &account,
         helper,
         now,
         false,
+        admission,
+        repair,
         None,
         #[cfg(target_os = "macos")]
         None,
+        false,
     ))
 }
 
@@ -324,15 +1013,30 @@ pub(super) fn restart_daemon_checked(
     now: &str,
     intent: Option<&DaemonIntent>,
     captured: Option<&DaemonProcess>,
-) -> Result<Vec<NodeName>, crate::app::AppError> {
+    debt: Option<&BundleRequestDebt>,
+) -> Result<Handoff<Vec<NodeName>>, crate::app::AppError> {
+    let serialization = handoff_lock(account)?;
+    if let Some(debt) = debt {
+        restore_bundle_handoff(account, helper, debt)?;
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let required = matches!(intent, Some(DaemonIntent::Running { .. }));
-    let detached = rt.block_on(restart_checked(
-        account, helper, now, required, intent, captured,
+    let detached = rt.block_on(restart_observed(
+        account,
+        helper,
+        now,
+        required,
+        None,
+        Some(serialization),
+        intent,
+        captured,
+        false,
     ))?;
-    say_detached(&detached);
+    if let Handoff::Completed(nodes) = &detached {
+        say_detached(nodes);
+    }
     Ok(detached)
 }
 
@@ -342,16 +1046,22 @@ pub(crate) fn restart_current(account: &Account) -> Result<(), crate::app::AppEr
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let detached = rt.block_on(restart_checked(
+    let detached = rt.block_on(restart_observed(
         account,
         &helper,
         env!("CARGO_PKG_VERSION"),
         true,
         None,
+        None,
+        None,
         #[cfg(target_os = "macos")]
         None,
+        true,
     ))?;
-    say_detached(&detached);
+    detached.report();
+    if let Handoff::Completed(nodes) = &detached {
+        say_detached(nodes);
+    }
     Ok(())
 }
 
@@ -362,41 +1072,69 @@ async fn restart_checked(
     start_if_absent: bool,
     intent: Option<&DaemonIntent>,
     #[cfg(target_os = "macos")] captured: Option<&DaemonProcess>,
-) -> Result<Vec<NodeName>, crate::app::AppError> {
+    admission: Option<std::fs::File>,
+) -> Result<Handoff<Vec<NodeName>>, crate::app::AppError> {
     use crate::app::AppError;
     let default_listen = crate::client::DEFAULT_LISTEN.parse().map_err(|e| {
         AppError::Usage(format!("the default daemon listen address is invalid: {e}"))
     })?;
     let socket = account.socket();
+    #[cfg(target_os = "linux")]
+    let admission = match admission {
+        Some(guard) => Some(guard),
+        None => match crate::daemon_client::try_startup_admission(
+            account,
+            crate::daemon_client::StartupAccess::Shared,
+        )? {
+            Some(guard) => Some(guard),
+            None => {
+                return Ok(Handoff::Unconfirmed(
+                    "another startup operation owns admission; no replacement requested".into(),
+                ))
+            }
+        },
+    };
+    #[cfg(target_os = "linux")]
+    let service = crate::daemon_service::observe_for_install(account, helper).await?;
+    #[cfg(target_os = "linux")]
+    match service {
+        crate::daemon_service::ServiceObservation::Inactive => return Ok(Handoff::Completed(Vec::new())),
+        crate::daemon_service::ServiceObservation::Failed => return Err(AppError::Usage(
+            "the enrolled daemon service failed; inspect `vox daemon service status`; no detached daemon was started".into(),
+        )),
+        crate::daemon_service::ServiceObservation::Pending => {
+            remember_handoff(account, helper, now, None, Started::UserUnit("vox-daemon.service".into()), Vec::new(), default_listen, &[], &remembered_nodes(account)?, StartReceipt::ManagerDeferred)?;
+            return Ok(Handoff::Unconfirmed("the original systemd service is still preparing; replacement has not been requested".into()));
+        }
+        _ => {}
+    }
     // Read only Hello, then close. An optional absent daemon needs no node inspection.
     let before = match DaemonClient::observe(&socket).await {
         Ok(daemon) => Some(daemon),
         Err(vox_core::error::Error::Ipc(vox_core::error::IpcHandshake::Unreachable { .. })) => {
             if !start_if_absent {
-                return Ok(Vec::new());
+                return Ok(Handoff::Completed(Vec::new()));
             }
             None
         }
         Err(e) => return Err(AppError::Usage(e.to_string())),
     };
-    let mut kept = crate::host::read_attach_file(&account.attach_file())
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect::<Vec<_>>();
-    // No-passphrase nodes also start themselves, even after Forget. Wait for their actual
-    // startup before reporting the update complete.
-    for name in account.nodes_on_disk() {
-        let paths = account.node_paths_as_they_are(&name);
-        let headless = !paths.vault_file().is_file()
-            && vox_core::node::headless::identity_file(&paths).is_file();
-        if (headless || !paths.requires_passphrase()?) && !kept.contains(&name) {
-            kept.push(name);
+    #[cfg(target_os = "linux")]
+    if let crate::daemon_service::ServiceObservation::Active { main_pid } = service {
+        if before.as_ref().is_none_or(|daemon| daemon.pid != main_pid) {
+            return Err(AppError::Usage(
+                "daemon changed after the systemd ownership check; no replacement started".into(),
+            ));
         }
     }
+    let kept = remembered_nodes(account)?;
     #[cfg(target_os = "macos")]
     if let (Some(intent), Some(existing)) = (intent, before.as_ref()) {
         let DaemonIntent::Running {
-            started, attached, ..
+            started,
+            attached,
+            listen,
+            anchors,
         } = intent
         else {
             return Err(AppError::Usage(
@@ -417,7 +1155,7 @@ async fn restart_checked(
             require_daemon_executable(existing.pid, helper)?;
         }
         if let Started::LoginItem(target) = started {
-            if !matches!(how_started(existing.pid), Started::LoginItem(actual) if actual == *target)
+            if !matches!(how_started(existing.pid)?, Started::LoginItem(actual) if actual == *target)
             {
                 return Err(AppError::Usage(
                     "the replacement daemon is not the captured launchd login item".into(),
@@ -431,6 +1169,7 @@ async fn restart_checked(
             && crate::claude_injector::exe_of(existing.pid).as_ref()
                 != Some(&std::fs::canonicalize(helper)?);
         let replacing = replacing || retired;
+        let receipt;
         if replacing {
             let DaemonIntent::Running {
                 started,
@@ -443,6 +1182,22 @@ async fn restart_checked(
                     "the captured old daemon has no login item to replace it".into(),
                 ));
             };
+            let prior_attached = attached
+                .iter()
+                .map(|name| NodeName::parse(name).map_err(|e| AppError::Usage(e.to_string())))
+                .collect::<Result<Vec<_>, _>>()?;
+            receipt = Some(remember_handoff(
+                account,
+                helper,
+                now,
+                Some(existing.pid),
+                started.clone(),
+                prior_attached,
+                *listen,
+                anchors,
+                &kept,
+                StartReceipt::Prepared,
+            )?);
             if !matches!(started, Started::LoginItem(_)) {
                 if !retired {
                     return Err(AppError::Usage(
@@ -458,10 +1213,52 @@ async fn restart_checked(
                     )));
                 }
             }
-            start_selected(account, helper, *listen, anchors, started, now).await?;
+            completed!(
+                start_selected(
+                    account,
+                    helper,
+                    *listen,
+                    anchors,
+                    started,
+                    now,
+                    admission,
+                    receipt.as_deref()
+                )
+                .await?
+            );
+        } else {
+            drop(admission);
+            let identity = ProcessIdentity::capture(existing.pid)?
+                .ok_or_else(|| AppError::Usage("observed target daemon exited".into()))?;
+            let prior_attached = attached
+                .iter()
+                .map(|name| NodeName::parse(name).map_err(|e| AppError::Usage(e.to_string())))
+                .collect::<Result<Vec<_>, _>>()?;
+            receipt = Some(remember_handoff(
+                account,
+                helper,
+                now,
+                None,
+                started.clone(),
+                prior_attached,
+                *listen,
+                anchors,
+                &kept,
+                StartReceipt::Started(identity),
+            )?);
         }
-        let after =
-            wait_for_replacement(account, now, replacing.then_some(existing.pid), &kept).await?;
+        let after = completed!(
+            wait_for_replacement(
+                account,
+                helper,
+                now,
+                replacing.then_some(existing.pid),
+                &kept,
+                Some(started),
+                receipt.as_deref(),
+            )
+            .await?
+        );
         if !replacing
             && (after.pid != process.pid
                 || !same_daemon_process(&process, &daemon_process(after.pid)?))
@@ -486,23 +1283,121 @@ async fn restart_checked(
             })
             .map(|name| NodeName::parse(name).map_err(|e| AppError::Usage(e.to_string())))
             .collect::<Result<Vec<_>, _>>()?;
-        return Ok(missing);
+        return Ok(Handoff::Completed(missing));
     }
     let Some(before) = before else {
-        let attached = if let Some(DaemonIntent::Running {
+        #[cfg(target_os = "macos")]
+        if let Some(expected) = captured {
+            if ProcessIdentity::capture(expected.pid)?.is_some()
+                && same_daemon_process(expected, &daemon_process(expected.pid)?)
+            {
+                return Ok(Handoff::Unconfirmed(
+                    "captured daemon is still present but has no authenticated greeting; no additional daemon requested".into(),
+                ));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let fresh_manager_intent = if intent.is_none() {
+            tokio::time::timeout(
+                crate::daemon_client::START_WITHIN,
+                pending_login_item(account),
+            )
+            .await
+            .map_err(|_| {
+                AppError::Usage(
+                    "login item startup authority did not answer; no daemon started".into(),
+                )
+            })??
+            .map(|manager| DaemonIntent::Running {
+                started: manager.0,
+                listen: default_listen,
+                anchors: Vec::new(),
+                attached: Vec::new(),
+            })
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let intent = intent.or(fresh_manager_intent.as_ref());
+        let (attached, receipt) = if let Some(DaemonIntent::Running {
             started,
             listen,
             anchors,
             attached,
         }) = intent
         {
-            start_selected(account, helper, *listen, anchors, started, now).await?;
-            attached.as_slice()
+            let prior_attached = attached
+                .iter()
+                .map(|name| NodeName::parse(name).map_err(|e| AppError::Usage(e.to_string())))
+                .collect::<Result<Vec<_>, _>>()?;
+            let receipt = remember_handoff(
+                account,
+                helper,
+                now,
+                None,
+                started.clone(),
+                prior_attached,
+                *listen,
+                anchors,
+                &kept,
+                StartReceipt::Prepared,
+            )?;
+            completed!(
+                start_selected(
+                    account,
+                    helper,
+                    *listen,
+                    anchors,
+                    started,
+                    now,
+                    admission,
+                    Some(&receipt)
+                )
+                .await?
+            );
+            (attached.as_slice(), receipt)
         } else {
-            crate::daemon_client::start_daemon(helper, account, default_listen, &[], now).await?;
-            &[]
+            let receipt = remember_handoff(
+                account,
+                helper,
+                now,
+                None,
+                Started::ByClient,
+                Vec::new(),
+                default_listen,
+                &[],
+                &kept,
+                StartReceipt::Prepared,
+            )?;
+            completed!(
+                crate::daemon_client::start_for_handoff(
+                    helper,
+                    account,
+                    default_listen,
+                    &[],
+                    now,
+                    admission,
+                    Some(&receipt),
+                )
+                .await?
+            );
+            (&[][..], receipt)
         };
-        let after = wait_for_replacement(account, now, None, &kept).await?;
+        let after = completed!(
+            wait_for_replacement(
+                account,
+                helper,
+                now,
+                None,
+                &kept,
+                intent.and_then(|intent| match intent {
+                    DaemonIntent::Running { started, .. } => Some(started),
+                    DaemonIntent::Absent => None,
+                }),
+                Some(&receipt),
+            )
+            .await?
+        );
         #[cfg(target_os = "macos")]
         if intent.is_some() {
             require_daemon_executable(after.pid, helper)?;
@@ -520,10 +1415,23 @@ async fn restart_checked(
             })
             .map(|name| NodeName::parse(name).map_err(|e| AppError::Usage(e.to_string())))
             .collect::<Result<Vec<_>, _>>()?;
-        return Ok(missing);
+        return Ok(Handoff::Completed(missing));
     };
-    let started = how_started(before.pid);
+    #[cfg(target_os = "linux")]
+    let started = match service {
+        crate::daemon_service::ServiceObservation::Active { .. } => {
+            Started::UserUnit("vox-daemon.service".into())
+        }
+        _ => how_started(before.pid)?,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let started = how_started(before.pid)?;
     let words = arguments(before.pid);
+    if words.is_empty() {
+        return Err(AppError::Usage(
+            "cannot inspect the captured daemon's startup intent; no restart attempted".into(),
+        ));
+    }
     let anchors = words
         .windows(2)
         .filter(|w| w[0] == "--anchor")
@@ -539,6 +1447,18 @@ async fn restart_checked(
         .iter()
         .map(|n| n.name.clone())
         .collect::<Vec<_>>();
+    let receipt = remember_handoff(
+        account,
+        helper,
+        now,
+        Some(before.pid),
+        started.clone(),
+        attached.clone(),
+        listen,
+        &anchors,
+        &kept,
+        StartReceipt::Prepared,
+    )?;
     // The updater still runs its original release after replacement. Conservatively ask
     // only a matching release for held names; a repair across releases reads Hello only.
     let held = if before.version == env!("CARGO_PKG_VERSION") {
@@ -570,18 +1490,36 @@ async fn restart_checked(
         })
         .unwrap_or(false);
     if matches!(started, Started::ByClient | Started::ByHand) && can_replace {
-        crate::daemon_client::replace_daemon(
-            helper,
-            account,
-            listen,
-            &anchors,
-            now,
-            before.pid,
-            STOP_WITHIN + crate::daemon_client::START_WITHIN,
-        )
-        .await?;
+        // The authenticated old account owner still excludes enrollment. The replacement
+        // child must acquire Exclusive itself, not inherit a parent's Shared lock.
+        let current = DaemonClient::observe(&socket).await?;
+        if current.pid != before.pid || current.version != before.version {
+            return Err(AppError::Usage(
+                "daemon changed before replacement admission; no replacement requested".into(),
+            ));
+        }
+        drop(admission);
+        completed!(
+            crate::daemon_client::replace_daemon(
+                helper,
+                account,
+                listen,
+                &anchors,
+                now,
+                before.pid,
+                STOP_WITHIN + crate::daemon_client::START_WITHIN,
+                Some(&receipt),
+            )
+            .await?
+        );
     } else {
         if matches!(started, Started::ByClient | Started::ByHand) {
+            let current = DaemonClient::observe(&socket).await?;
+            if current.pid != before.pid || current.version != before.version {
+                return Err(AppError::Usage(
+                    "daemon changed before stopping; no replacement requested".into(),
+                ));
+            }
             let pid = i32::try_from(before.pid)
                 .ok()
                 .and_then(rustix::process::Pid::from_raw)
@@ -597,9 +1535,32 @@ async fn restart_checked(
                 )));
             }
         }
-        start_selected(account, helper, listen, &anchors, &started, now).await?;
+        completed!(
+            start_selected(
+                account,
+                helper,
+                listen,
+                &anchors,
+                &started,
+                now,
+                admission,
+                Some(&receipt)
+            )
+            .await?
+        );
     }
-    let after = wait_for_replacement(account, now, Some(before.pid), &kept).await?;
+    let after = completed!(
+        wait_for_replacement(
+            account,
+            helper,
+            now,
+            Some(before.pid),
+            &kept,
+            Some(&started),
+            Some(&receipt),
+        )
+        .await?
+    );
     let ended = match (held.is_empty(), attached.is_empty()) {
         (false, _) => format!(
             "; held sessions {} ended, along with other connections on nodes {}",
@@ -634,7 +1595,7 @@ async fn restart_checked(
                 .any(|n| &n.name == a && n.state == NodeState::Attached)
         })
         .collect::<Vec<_>>();
-    Ok(missing)
+    Ok(Handoff::Completed(missing))
 }
 
 async fn start_selected(
@@ -644,11 +1605,22 @@ async fn start_selected(
     anchors: &[String],
     started: &Started,
     expected_version: &str,
-) -> Result<(), crate::app::AppError> {
+    admission: Option<std::fs::File>,
+    receipt: Option<&Path>,
+) -> Result<Handoff<()>, crate::app::AppError> {
     use crate::app::AppError;
     match started {
         #[cfg(target_os = "macos")]
         Started::LoginItem(target) => {
+            let manager = tokio::time::timeout(
+                crate::daemon_client::START_WITHIN, pending_login_item(account),
+            ).await.map_err(|_| AppError::Usage("login item ownership check did not finish; no restart attempted".into()))??
+                .ok_or_else(|| AppError::Usage("captured login item is stopped, disabled, foreign or unknown; no restart attempted".into()))?;
+            if !matches!(&manager.0, Started::LoginItem(actual) if actual == target) {
+                return Err(AppError::Usage(
+                    "login item ownership changed; no restart attempted".into(),
+                ));
+            }
             #[cfg(feature = "test-knobs")]
             if let Some(dir) = std::env::var_os("VOX_TEST_HOLD_BEFORE_BUNDLE_HANDOFF") {
                 let dir = std::path::PathBuf::from(dir);
@@ -657,82 +1629,325 @@ async fn start_selected(
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            let out = Command::new("/bin/launchctl")
-                .args(["kickstart", "-k", target])
-                .bounded_output()?;
-            if !out.status.success() {
-                return Err(AppError::Usage(format!(
-                    "launchd did not restart the daemon: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
-            }
+            drop(admission);
+            let mut command = Command::new("/bin/launchctl");
+            command.args(["kickstart", "-k", target]);
+            return request_manager_restart(command, receipt);
         }
         #[cfg(target_os = "linux")]
         Started::UserUnit(unit) => {
-            let out = Command::new("systemctl")
-                .args(["--user", "restart", unit])
-                .bounded_output()?;
-            if !out.status.success() {
-                return Err(AppError::Usage(format!(
-                    "systemd did not restart the daemon: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
+            match crate::daemon_service::observe_for_install(account, helper).await? {
+                crate::daemon_service::ServiceObservation::Active { .. } => {}
+                crate::daemon_service::ServiceObservation::Pending => {
+                    if let Some(path) = receipt {
+                        write_start_receipt(path, &StartReceipt::ManagerDeferred)?;
+                    }
+                    return Ok(Handoff::Unconfirmed(
+                        "the original systemd service is still preparing; no replacement requested"
+                            .into(),
+                    ));
+                }
+                crate::daemon_service::ServiceObservation::Inactive => {
+                    return Ok(Handoff::Unconfirmed(
+                        "the service was deliberately stopped; it was not restarted".into(),
+                    ))
+                }
+                _ => {
+                    return Err(AppError::Usage(
+                        "service ownership or health changed; no restart attempted".into(),
+                    ))
+                }
             }
+            if unit != "vox-daemon.service" {
+                return Err(AppError::Usage(
+                    "the daemon belongs to a different systemd unit; no restart attempted".into(),
+                ));
+            }
+            drop(admission);
+            // Replace Shared with the same Exclusive admission used by explicit service
+            // mutations, then revalidate. No enrollment/uninstall can change the unit
+            // between this ownership check and the actual manager restart request.
+            let Some(_exclusive) = crate::daemon_client::try_startup_admission(
+                account,
+                crate::daemon_client::StartupAccess::Exclusive,
+            )?
+            else {
+                if let Some(path) = receipt {
+                    write_start_receipt(path, &StartReceipt::ManagerDeferred)?;
+                }
+                return Ok(Handoff::Unconfirmed(
+                    "a service operation owns admission; replacement has not been requested".into(),
+                ));
+            };
+            match crate::daemon_service::observe_for_install(account, helper).await? {
+                crate::daemon_service::ServiceObservation::Active { .. } => {}
+                crate::daemon_service::ServiceObservation::Pending => {
+                    if let Some(path) = receipt {
+                        write_start_receipt(path, &StartReceipt::ManagerDeferred)?;
+                    }
+                    return Ok(Handoff::Unconfirmed(
+                        "original service is transitioning; replacement has not been requested"
+                            .into(),
+                    ));
+                }
+                crate::daemon_service::ServiceObservation::Inactive => {
+                    return Ok(Handoff::Unconfirmed(
+                        "the service was deliberately stopped; no restart requested".into(),
+                    ))
+                }
+                _ => {
+                    return Err(AppError::Usage(
+                        "service ownership/health changed before restart request".into(),
+                    ))
+                }
+            }
+            let mut command = Command::new("systemctl");
+            command.args(["--user", "restart", unit]);
+            return request_manager_restart(command, receipt);
         }
         Started::ByClient | Started::ByHand => {
-            crate::daemon_client::start_daemon(helper, account, listen, anchors, expected_version)
-                .await?;
+            return crate::daemon_client::start_for_handoff(
+                helper,
+                account,
+                listen,
+                anchors,
+                expected_version,
+                admission,
+                receipt,
+            )
+            .await
+            .map(|answer| answer.map(|_| ()));
         }
     }
-    Ok(())
+    Ok(Handoff::Completed(()))
+}
+
+fn request_manager_restart(
+    mut command: Command,
+    receipt: Option<&Path>,
+) -> Result<Handoff<()>, crate::app::AppError> {
+    use crate::app::AppError;
+    if let Some(path) = receipt {
+        write_start_receipt(path, &StartReceipt::Requesting)?;
+    }
+    // A helper timeout is an unknown request, not proof the manager did nothing.
+    let out = command.bounded_output()?;
+    if !out.status.success() {
+        let why = format!(
+            "service manager restart failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        if let Some(path) = receipt {
+            write_start_receipt(path, &StartReceipt::Failed(why.clone()))?;
+        }
+        return Err(AppError::Usage(why));
+    }
+    if let Some(path) = receipt {
+        write_start_receipt(path, &StartReceipt::ManagerRequested)?;
+    }
+    Ok(Handoff::Completed(()))
+}
+
+fn remembered_nodes(account: &Account) -> Result<Vec<NodeName>, crate::app::AppError> {
+    let mut kept = crate::host::read_attach_file(&account.attach_file())
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    for name in account.nodes_on_disk() {
+        let paths = account.node_paths_as_they_are(&name);
+        let headless = !paths.vault_file().is_file()
+            && vox_core::node::headless::identity_file(&paths).is_file();
+        if (headless || !paths.requires_passphrase()?) && !kept.contains(&name) {
+            kept.push(name);
+        }
+    }
+    Ok(kept)
 }
 
 async fn wait_for_replacement(
     account: &Account,
+    helper: &Path,
     now: &str,
     previous_pid: Option<u32>,
     kept: &[NodeName],
-) -> Result<DaemonObservation, crate::app::AppError> {
+    owner: Option<&Started>,
+    receipt: Option<&Path>,
+) -> Result<Handoff<DaemonObservation>, crate::app::AppError> {
     use crate::app::AppError;
     let socket = account.socket();
-    let t0 = Instant::now();
-    let mut preparing = None;
-    // Keep the authenticated replacement continuously observed while remembered nodes prepare.
-    let mut _held_after = None;
+    let deadline = tokio::time::Instant::now() + REATTACH_WITHIN;
+    let mut held: Option<DaemonObservation> = None;
+    let mut witnessed = observed_child(receipt)?;
+    #[cfg(target_os = "macos")]
+    let mut first_manager_run = None;
     loop {
-        if let Ok(daemon) = DaemonClient::observe_held(&socket).await {
-            if daemon.version == now
-                && (now != env!("CARGO_PKG_VERSION")
-                    || daemon.protocol == vox_core::node::ipc::PROTOCOL_VERSION)
-                && Some(daemon.pid) != previous_pid
-            {
-                let pending =
-                    kept.iter()
-                        .filter(|name| {
-                            !daemon.attached.iter().any(|node| {
-                                node.name == **name && node.state == NodeState::Attached
-                            })
-                        })
-                        .map(NodeName::as_str)
-                        .collect::<Vec<_>>();
-                if pending.is_empty() {
-                    return Ok(daemon);
-                }
-                preparing = Some(pending.join(", "));
-                _held_after = Some(daemon);
+        // A current unavailable greeting is never upgraded by historical progress.
+        // Birth identity/terminal receipts can still establish a real process exit.
+        observed_child(receipt)?;
+        if let Some(identity) = witnessed.as_ref() {
+            if !identity.is_current()? {
+                return Err(AppError::Usage(
+                    "the observed replacement exited before handoff completed".into(),
+                ));
             }
         }
-        if t0.elapsed() >= REATTACH_WITHIN {
-            return Err(AppError::Usage(match preparing {
-                Some(nodes) => format!(
-                    "the new daemon answered on vox {now}, but these remembered nodes did not become Ready within {} s: {nodes}; its log is {}",
-                    REATTACH_WITHIN.as_secs(), account.log_file().display()),
-                None => format!(
-                    "the daemon did not return with its remembered nodes Ready on vox {now} within {} s; its log is {}",
-                    REATTACH_WITHIN.as_secs(), account.log_file().display()),
-            }));
+        let observed = tokio::time::timeout_at(deadline, async {
+            #[cfg(target_os = "linux")]
+            {
+                use crate::daemon_service::ServiceObservation as Service;
+                match crate::daemon_service::observe_for_install(account, helper).await? {
+                    Service::Failed => {
+                        let why = "replacement systemd service failed; inspect `vox daemon service status`";
+                        if let Some(path) = receipt { write_start_receipt(path, &StartReceipt::Failed(why.into()))?; }
+                        return Err(AppError::Usage(why.into()));
+                    }
+                    Service::Inactive => return Err(AppError::Usage("replacement service stopped; no further restart attempted".into())),
+                    Service::Unenrolled if matches!(owner, Some(Started::UserUnit(_))) =>
+                        return Err(AppError::Usage("captured systemd owner is no longer enrolled".into())),
+                    Service::Active { main_pid } => {
+                        if matches!(owner, Some(Started::ByClient | Started::ByHand)) {
+                            return Err(AppError::Usage("replacement startup authority changed to systemd".into()));
+                        }
+                        return match DaemonClient::observe_held(&socket).await {
+                            Ok(daemon) if daemon.pid == main_pid => Ok(Some(daemon)),
+                            Ok(_) => Err(AppError::Usage("replacement differs from systemd MainPID".into())),
+                            Err(vox_core::error::Error::Ipc(
+                                vox_core::error::IpcHandshake::Unreachable { .. }
+                                | vox_core::error::IpcHandshake::Silent { .. },
+                            )) => Ok(None),
+                            Err(error) => Err(AppError::Core(error)),
+                        };
+                    }
+                    Service::Pending => return Ok(None),
+                    Service::Unenrolled => {}
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(Started::LoginItem(target)) = owner {
+                let state = DaemonManager(Started::LoginItem(target.clone())).progress().await?
+                    .ok_or_else(|| AppError::Usage("captured login item stopped or was disabled; no daemon was started".into()))?;
+                if !state.pending { return Err(AppError::Usage("login item replacement stopped".into())); }
+                if let Some(runs) = state.runs {
+                    let first = first_manager_run.get_or_insert_with(|| {
+                        if state.pid.is_some() && state.pid != previous_pid { runs } else { runs.saturating_add(1) }
+                    });
+                    if runs > *first {
+                        return Err(AppError::Usage("login item replacement exited before handoff completed".into()));
+                    }
+                }
+            }
+            match DaemonClient::observe_held(&socket).await {
+                Ok(daemon) => Ok(Some(daemon)),
+                Err(vox_core::error::Error::Ipc(
+                    vox_core::error::IpcHandshake::Unreachable { .. }
+                    | vox_core::error::IpcHandshake::Silent { .. },
+                )) => Ok(None),
+                Err(error) => Err(AppError::Core(error)),
+            }
+        }).await;
+        observed_child(receipt)?;
+        if let Some(identity) = witnessed.as_ref() {
+            if !identity.is_current()? {
+                return Err(AppError::Usage(
+                    "replacement exited during the current observation".into(),
+                ));
+            }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let current = match observed {
+            Ok(Ok(Some(daemon))) if Some(daemon.pid) != previous_pid => {
+                if daemon.version != now
+                    || (now == env!("CARGO_PKG_VERSION")
+                        && daemon.protocol != vox_core::node::ipc::PROTOCOL_VERSION)
+                {
+                    return Err(AppError::Usage(
+                        "replacement daemon version/protocol does not match the selected target"
+                            .into(),
+                    ));
+                }
+                #[cfg(target_os = "macos")]
+                require_daemon_executable(daemon.pid, helper)?;
+                #[cfg(target_os = "linux")]
+                if std::fs::read_link(format!("/proc/{}/exe", daemon.pid))?
+                    != std::fs::canonicalize(helper)?
+                {
+                    return Err(AppError::Usage(
+                        "replacement executable differs from the selected target".into(),
+                    ));
+                }
+                if witnessed
+                    .as_ref()
+                    .is_some_and(|identity| identity.pid != daemon.pid)
+                {
+                    return Err(AppError::Usage(
+                        "a different daemon appeared in place of the recorded replacement".into(),
+                    ));
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(Started::LoginItem(target)) = owner {
+                    if !matches!(how_started(daemon.pid)?, Started::LoginItem(actual) if actual == *target)
+                    {
+                        return Err(AppError::Usage(
+                            "replacement is not the captured login item".into(),
+                        ));
+                    }
+                }
+                if witnessed.is_none() {
+                    let identity = ProcessIdentity::capture(daemon.pid)?.ok_or_else(|| {
+                        AppError::Usage(
+                            "replacement exited while authenticating its identity".into(),
+                        )
+                    })?;
+                    if let Some(path) = receipt {
+                        write_start_receipt(path, &StartReceipt::Started(identity.clone()))?;
+                    }
+                    witnessed = Some(identity);
+                }
+                observed_child(receipt)?;
+                if kept.iter().all(|name| {
+                    daemon
+                        .attached
+                        .iter()
+                        .any(|node| node.name == *name && node.state == NodeState::Attached)
+                }) {
+                    return Ok(Handoff::Completed(daemon));
+                }
+                let preparing = daemon
+                    .attached
+                    .iter()
+                    .any(|node| node.state == NodeState::Attaching);
+                held = Some(daemon);
+                if preparing {
+                    Handoff::Pending(
+                        "authenticated replacement is currently attaching remembered nodes".into(),
+                    )
+                } else {
+                    Handoff::Unconfirmed("replacement authenticated, but remembered nodes are not Ready; inspect Locked nodes and daemon log".into())
+                }
+            }
+            Ok(Err(error)) => return Err(error),
+            Ok(Ok(_)) => Handoff::Unconfirmed(
+                "no current authenticated replacement greeting; request authority retained".into(),
+            ),
+            Err(_) => {
+                observed_child(receipt)?;
+                if let Some(identity) = witnessed.as_ref() {
+                    if !identity.is_current()? {
+                        return Err(AppError::Usage(
+                            "replacement exited while its greeting was unavailable".into(),
+                        ));
+                    }
+                }
+                return Ok(Handoff::Unconfirmed("current replacement observation did not finish; earlier progress is not a completion or pending verdict".into()));
+            }
+        };
+        // Return only the latest completed probe, not an older held greeting. The held stream
+        // keeps a detached replacement alive while the next current probe is made.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining <= crate::daemon_client::NODE_WAIT_POLL {
+            return Ok(current);
+        }
+        tokio::time::sleep(crate::daemon_client::NODE_WAIT_POLL.min(remaining)).await;
+        let _ = &held;
     }
 }
 
@@ -1123,7 +2338,7 @@ impl DaemonManager {
 /// Keep the confirmed manager identity, not a lock owned by the restart caller.
 #[cfg(target_os = "macos")]
 pub(crate) fn managed_daemon(pid: u32) -> Option<DaemonManager> {
-    let started = how_started(pid);
+    let started = how_started(pid).ok()?;
     if matches!(started, Started::ByClient | Started::ByHand) {
         None
     } else {
@@ -1256,31 +2471,49 @@ pub(crate) async fn pending_login_item(
 /// How the daemon `pid` was started: by launchd's login item or a systemd user unit when either
 /// names it, by a client when its arguments carry the flag a client starts it with, by hand
 /// otherwise.
-fn how_started(pid: u32) -> Started {
+fn how_started(pid: u32) -> Result<Started, crate::app::AppError> {
     #[cfg(target_os = "macos")]
     {
         let target = format!("gui/{}/{LOGIN_ITEM}", rustix::process::getuid().as_raw());
-        if let Ok(o) = Command::new("/bin/launchctl")
+        let out = Command::new("/bin/launchctl")
             .args(["print", &target])
-            .bounded_output()
-        {
-            let launchd_pid = String::from_utf8_lossy(&o.stdout)
+            .bounded_output()?;
+        if out.status.success() {
+            let text = std::str::from_utf8(&out.stdout).map_err(|_| {
+                crate::app::AppError::Usage("launchd returned invalid ownership text".into())
+            })?;
+            let launchd_pid = text
                 .lines()
-                .find_map(|l| l.trim().strip_prefix("pid = ").map(str::to_owned));
-            if o.status.success() && launchd_pid.as_deref() == Some(pid.to_string().as_str()) {
-                return Started::LoginItem(target);
+                .find_map(|line| line.trim().strip_prefix("pid = "));
+            if launchd_pid.is_some_and(|value| value.parse::<u32>().is_err()) {
+                return Err(crate::app::AppError::Usage(
+                    "launchd returned an invalid owner PID".into(),
+                ));
             }
+            if launchd_pid == Some(pid.to_string().as_str()) {
+                return Ok(Started::LoginItem(target));
+            }
+        } else if out.status.code() != Some(113) {
+            return Err(crate::app::AppError::Usage(format!(
+                "launchd ownership check failed; no restart attempted: {}",
+                String::from_utf8_lossy(&out.stderr).trim(),
+            )));
         }
     }
     #[cfg(target_os = "linux")]
     if let Some(unit) = user_unit(pid) {
-        return Started::UserUnit(unit);
+        return Ok(Started::UserUnit(unit));
     }
     let words = arguments(pid);
-    if !words.iter().any(|w| w == crate::daemon_client::AS_DETACHED) {
-        return Started::ByHand;
+    if words.is_empty() {
+        return Err(crate::app::AppError::Usage(
+            "cannot inspect daemon startup authority".into(),
+        ));
     }
-    Started::ByClient
+    if !words.iter().any(|w| w == crate::daemon_client::AS_DETACHED) {
+        return Ok(Started::ByHand);
+    }
+    Ok(Started::ByClient)
 }
 
 /// Process `pid`'s arguments.

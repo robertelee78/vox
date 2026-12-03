@@ -16,6 +16,7 @@ use super::{
     IO_BUFFER_BYTES, MAX_VERSION_OUTPUT_BYTES,
 };
 use crate::app::AppError;
+use super::restart::Handoff;
 
 /// The bundle's name in its folder.
 const BUNDLE: &str = "Vox.app";
@@ -117,6 +118,12 @@ struct Transition {
     deferred_daemon: Option<super::restart::DaemonIntent>,
     #[serde(default)]
     daemon_process: Option<super::restart::DaemonProcess>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    account_request: Option<super::restart::BundleRequestDebt>,
     #[serde(default)]
     archive: Option<ArchiveTransition>,
     #[serde(default)]
@@ -516,7 +523,7 @@ fn transition_record(
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
     let source = bundle_identity(source)?;
     let target = bundle_identity(target)?;
-    let (account, deferred_daemon) = match pending {
+    let (account, deferred_daemon, account_request) = match pending {
         Some(pending) => {
             if !pending.source.matches(&source)
                 || !saved_matches(
@@ -543,7 +550,7 @@ fn transition_record(
                     "the running app uses a different profile than the pending handoff; all state retained",
                 ));
             }
-            (account, pending.deferred_daemon)
+            (account, pending.deferred_daemon, pending.account_request)
         }
         None => (
             match app.as_ref() {
@@ -554,6 +561,7 @@ fn transition_record(
                 None => vox_core::node::paths::Account::of(None, None)
                     .map_err(|e| usage(format!("cannot resolve daemon account: {e}")))?,
             },
+            None,
             None,
         ),
     };
@@ -581,6 +589,7 @@ fn transition_record(
         daemon,
         daemon_process,
         deferred_daemon,
+        account_request,
         archive: None,
         candidate_preparation: None,
         legacy_preparation: None,
@@ -830,14 +839,16 @@ pub(super) fn update(
         return Ok(());
     }
     let _lock = InstallLock::acquire(apps)?;
-    if repair_locked(apps, exe, None)? {
+    let outcome = repair_locked(apps, exe, None)?;
+    outcome.report();
+    if !matches!(outcome, Handoff::Completed(false)) {
         return Ok(());
     }
     refresh(apps, exe)
 }
 
 /// Repair retained local work after a release lookup fails, without requiring network access.
-pub(super) fn repair(apps: &Path, exe: &Path) -> Result<bool, AppError> {
+pub(super) fn repair(apps: &Path, exe: &Path) -> Result<Handoff<bool>, AppError> {
     let _lock = InstallLock::acquire(apps)?;
     repair_locked(apps, exe, None)
 }
@@ -846,26 +857,33 @@ fn repair_locked(
     apps: &Path,
     exe: &Path,
     upgrade: Option<&semver::Version>,
-) -> Result<bool, AppError> {
-    let repaired = recover(
+) -> Result<Handoff<bool>, AppError> {
+    let mut repaired = recover(
         apps,
         upgrade.map_or(RecoveryMode::Repair, RecoveryMode::Upgrade),
     )?;
+    if let Some(outcome) = repaired.handoff_pending.take() {
+        return Ok(outcome.map(|_| true));
+    }
     if repaired.handoff_deferred {
-        return Ok(false);
+        return Ok(Handoff::Completed(false));
     }
     if repaired.is_empty() {
-        return Ok(false);
+        return Ok(Handoff::Completed(false));
     }
     if !repaired.handoff_done {
         let active = apps.join(BUNDLE);
         let now = app_version(&active)
             .ok_or_else(|| usage("the repaired Vox.app has no readable version"))?;
-        journaled_refresh(apps, &active, &now)?;
+        let outcome = journaled_refresh(apps, &active, &now)?;
+        outcome.report();
+        if !matches!(outcome, Handoff::Completed(())) {
+            return Ok(outcome.map(|_| true));
+        }
     }
     shell_setup_from(apps, exe)?;
     repaired.say_without_swap(apps)?;
-    Ok(true)
+    Ok(Handoff::Completed(true))
 }
 
 fn installed_version(apps: &Path) -> Result<semver::Version, AppError> {
@@ -888,7 +906,11 @@ fn refresh(apps: &Path, exe: &Path) -> Result<(), AppError> {
             active.display()
         ))
     })?;
-    journaled_refresh(apps, &active, &now)?;
+    let outcome = journaled_refresh(apps, &active, &now)?;
+    outcome.report();
+    if !matches!(outcome, Handoff::Completed(())) {
+        return Ok(());
+    }
     shell_setup_from(apps, exe)?;
     sweep(apps, &mut Recovery::default())?;
     println!("Vox {now} is current");
@@ -921,6 +943,13 @@ pub(super) fn apply(
         }
     }
     let repaired = repair_locked(apps, exe, Some(&vox.version))?;
+    let repaired = match repaired {
+        Handoff::Completed(repaired) => repaired,
+        outcome => {
+            outcome.report();
+            return Ok(());
+        }
+    };
     let current = installed_version(apps)?;
     if vox.version <= current {
         return if repaired { Ok(()) } else { refresh(apps, exe) };
@@ -990,9 +1019,64 @@ pub(super) fn apply(
         &running,
     )
     .map_err(|e| preparation_failed(apps, e))?;
+    use std::os::unix::ffi::OsStringExt as _;
+    let account = vox_core::node::paths::Account {
+        data_root: PathBuf::from(std::ffi::OsString::from_vec(
+            transition.daemon_data_root.clone(),
+        )),
+        config_dir: PathBuf::from(std::ffi::OsString::from_vec(
+            transition.daemon_config_dir.clone(),
+        )),
+    };
+    // The durable transition now owns source/target identities and captured startup intent.
+    // Serialize its account-debt transfer with explicit restart through filesystem commit.
+    let handoff_serialization = super::restart::handoff_lock(&account)?;
+    let transfer = super::restart::capture_bundle_handoff(
+        &account,
+        &active.join(HELPER),
+        transition.handoff_daemon(),
+        transition.daemon_process.as_ref(),
+    )?;
+    let debt = match transfer {
+        Handoff::Completed(debt) => debt,
+        outcome => {
+            outcome.report();
+            return Ok(());
+        }
+    };
+    if let Some(mut debt) = debt {
+        if let Some(previous) = transition.account_request.as_ref() {
+            if !debt.can_follow(previous)? {
+                Handoff::<()>::Unconfirmed("an earlier transferred request is still live or unconfirmed; no swap performed; both authorities retained".into()).report();
+                return Ok(());
+            }
+        }
+        if transition.deferred_daemon.is_none() {
+            transition.deferred_daemon = Some(debt.intent());
+        }
+        let replaced_attempt = transition
+            .account_request
+            .as_ref()
+            .is_some_and(|previous| !debt.same_attempt(previous));
+        let previous = transition.account_request.replace(debt);
+        // Crash ordering: original request/attempt/birth identity is durably in the bundle
+        // journal BEFORE retiring its account record, and before any stop or filesystem swap.
+        write_transition(apps, &transition)?;
+        super::restart::retire_bundle_handoff(
+            &account,
+            &active.join(HELPER),
+            transition.account_request.as_ref().ok_or_else(|| {
+                usage("durable account request transfer is unavailable; both authorities retained")
+            })?,
+        )?;
+        if let Some(previous) = previous.filter(|_| replaced_attempt) {
+            super::restart::finish_bundle_handoff(&account, &previous, &handoff_serialization)?;
+        }
+    }
     if let Err(e) = stop_transaction(apps, &running, &mut transition)
         .and_then(|()| publish(apps, &mut transition))
     {
+        drop(handoff_serialization);
         return Err(transition_failed_journal(
             apps,
             &running,
@@ -1006,15 +1090,23 @@ pub(super) fn apply(
         .ok_or_else(|| usage("missing archive transaction authority"))?
         .phase = FilesystemPhase::HandingOff;
     write_transition(apps, &transition)?;
+    drop(handoff_serialization);
     let handoff = transition_handoff(apps, &active, &vox.version_text, &running, &mut transition);
     let integration = shell_setup_from(apps, exe);
     let mut failures = Vec::new();
-    if let Err(e) = handoff {
+    if let Err(e) = &handoff {
         failures.push(e.to_string());
     }
     if let Err(e) = integration {
         failures.push(format!("integration failed: {e}"));
     }
+    let pending = match handoff {
+        Ok(outcome) => {
+            outcome.report();
+            !matches!(outcome, Handoff::Completed(()))
+        }
+        Err(_) => false,
+    };
     if !failures.is_empty() {
         return Err(usage(format!(
             "CLI and app Vox {} are installed; transition incomplete (app handoff: {}; daemon handoff: {}): {}; run `vox update` for local repair",
@@ -1023,6 +1115,10 @@ pub(super) fn apply(
             if transition.daemon_complete { "complete" } else { "incomplete" },
             failures.join("; ")
         )));
+    }
+    if pending {
+        println!("Vox {} is installed; handoff is not complete; journal retained; run `vox update` for local repair", vox.version_text);
+        return Ok(());
     }
     finish_journal(apps)?;
     println!(
@@ -1037,74 +1133,35 @@ pub(super) fn apply(
 pub(super) fn rollback(apps: &Path, exe: &Path) -> Result<(), AppError> {
     let active = apps.join(BUNDLE);
     let _lock = InstallLock::acquire(apps)?;
-    let repaired = recover(apps, RecoveryMode::Repair)?;
+    let mut repaired = recover(apps, RecoveryMode::Repair)?;
+    if let Some(outcome) = repaired.handoff_pending.take() {
+        outcome.report();
+        return Ok(());
+    }
     if !repaired.is_empty() && !repaired.legacy_migrated {
         if !repaired.handoff_done {
             let now = app_version(&active)
                 .ok_or_else(|| usage("the repaired Vox.app has no readable version"))?;
-            journaled_refresh(apps, &active, &now)?;
+            let outcome = journaled_refresh(apps, &active, &now)?;
+            outcome.report();
+            if !matches!(outcome, Handoff::Completed(())) {
+                return Ok(());
+            }
         }
         shell_setup_from(apps, exe)?;
         repaired.say_without_swap(apps)?;
         return Ok(());
     }
-    let authority = read_rollback_authority(apps)?
-        .ok_or_else(|| usage("no rollback archive was retained — nothing to roll back to"))?;
-    let mut preparation = prepare_candidate_journal(apps)?;
-    let candidate = extract_archive(
-        &apps.join(ROLLBACK_ARCHIVE),
-        &authority,
-        &apps.join(UNPACK_PARTIAL),
-    )
-    .map_err(|e| preparation_failed(apps, e))?;
-    let staged = stage_candidate(apps, &candidate, &mut preparation)
-        .map_err(|e| preparation_failed(apps, e))?;
-    let running = inspect_app(&active).map_err(|e| preparation_failed(apps, e))?;
-    let was = app_version(&active)
-        .ok_or_else(|| preparation_failed(apps, usage("active Vox.app version is unavailable")))?;
-    let now = authority.version.clone();
-    let mut transition =
-        prepare_transition(apps, &staged, TransitionKind::Rollback, &now, &running)
-            .map_err(|e| preparation_failed(apps, e))?;
-    if let Err(e) = stop_transaction(apps, &running, &mut transition)
-        .and_then(|()| publish(apps, &mut transition))
-    {
-        return Err(transition_failed_journal(
-            apps,
-            &running,
-            &mut transition,
-            e,
+    if read_rollback_authority(apps)?.is_none() {
+        return Err(usage(
+            "no rollback archive was retained — nothing to roll back to",
         ));
     }
-    transition
-        .archive
-        .as_mut()
-        .ok_or_else(|| usage("missing archive transaction authority"))?
-        .phase = FilesystemPhase::HandingOff;
-    write_transition(apps, &transition)?;
-    let handoff = transition_handoff(apps, &active, &now, &running, &mut transition);
-    let integration = shell_setup_from(apps, exe);
-    let mut failures = Vec::new();
-    if let Err(e) = handoff {
-        failures.push(e.to_string());
-    }
-    if let Err(e) = integration {
-        failures.push(format!("integration failed: {e}"));
-    }
-    if !failures.is_empty() {
-        return Err(usage(format!(
-            "CLI and app Vox {now} are installed; rollback incomplete (app handoff: {}; daemon handoff: {}); do not repeat --rollback: {}",
-            if transition.app_complete { "complete" } else { "incomplete" },
-            if transition.daemon_complete { "complete" } else { "incomplete" },
-            failures.join("; ")
-        )));
-    }
-    finish_journal(apps)?;
-    println!(
-        "rolled back: {} -> Vox {now}; Vox {was} retained for rollback",
-        active.display()
-    );
-    Ok(())
+    Err(usage(
+        "rollback compatibility cannot be established; current installation and data unchanged.\n\
+         Keep Vox.app and saved data. Run `vox update` for local repair or a supported forward update, \
+         or contact Vox support for recovery; do not open the retained older app on this data.",
+    ))
 }
 
 /// Exchange two paths in one step (`renameatx_np` with `RENAME_SWAP`): each name holds a whole
@@ -1242,6 +1299,35 @@ fn finish_journal(apps: &Path) -> Result<(), AppError> {
             "unresolved legacy bundle {} retained",
             older.display()
         )));
+    }
+    match fs::read(journal.join(TRANSITION)) {
+        Ok(bytes) => {
+            let transition: Transition = serde_json::from_slice(&bytes).map_err(|e| {
+                usage(format!(
+                    "cannot read completed transition authority: {e}; journal retained"
+                ))
+            })?;
+            if let Some(debt) = transition.account_request.as_ref() {
+                if !transition.handoff_complete {
+                    return Err(usage(
+                        "startup request debt is incomplete; journal and original receipt retained",
+                    ));
+                }
+                use std::os::unix::ffi::OsStringExt as _;
+                let account = vox_core::node::paths::Account {
+                    data_root: PathBuf::from(std::ffi::OsString::from_vec(
+                        transition.daemon_data_root,
+                    )),
+                    config_dir: PathBuf::from(std::ffi::OsString::from_vec(
+                        transition.daemon_config_dir,
+                    )),
+                };
+                let serialization = super::restart::handoff_lock(&account)?;
+                super::restart::finish_bundle_handoff(&account, debt, &serialization)?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     // The live journal must never lose its record through a partial recursive removal.
     // Retire its completed authority atomically; interrupted disposal is then only cleanup.
@@ -1918,6 +2004,18 @@ fn defer_daemon_handoff(
     if path_exists(&prior_record)? && prior != Some(&read_archive_record(&prior_record)?) {
         return Ok(false);
     }
+    use std::os::unix::ffi::OsStringExt as _;
+    let account = vox_core::node::paths::Account {
+        data_root: PathBuf::from(std::ffi::OsString::from_vec(
+            transition.daemon_data_root.clone(),
+        )),
+        config_dir: PathBuf::from(std::ffi::OsString::from_vec(
+            transition.daemon_config_dir.clone(),
+        )),
+    };
+    // Keep the account journal on its current target until a freshly captured durable
+    // successor transition can take over. Never leave old digest authority after a swap.
+    let _handoff_serialization = super::restart::handoff_lock(&account)?;
     if !transition.app_complete {
         let stopped = stopped_from_transition(transition);
         reconcile_app_handoff(
@@ -2218,6 +2316,9 @@ fn recover_transition(
         || !valid_root(&transition.daemon_data_root)
         || !valid_root(&transition.daemon_config_dir)
         || !transition.daemon.is_valid()
+        || transition.account_request.as_ref().is_some_and(|debt| {
+            !debt.valid_for_roots(&transition.daemon_data_root, &transition.daemon_config_dir)
+        })
         || transition
             .daemon_process
             .as_ref()
@@ -2445,6 +2546,7 @@ fn recover_transition(
     if let Err(e) = sync_dir(apps) {
         errors.push(format!("cannot sync directory {}: {e}", apps.display()));
     }
+    let mut pending = None;
     if !transition.handoff_complete {
         let app = stopped_from_transition(&transition);
         if !transition.daemon_complete {
@@ -2462,13 +2564,15 @@ fn recover_transition(
                 &now,
                 Some(transition.handoff_daemon()),
                 transition.daemon_process.as_ref(),
+                transition.account_request.as_ref(),
             ) {
-                Ok(_detached) => {
+                Ok(Handoff::Completed(_detached)) => {
                     transition.daemon_complete = true;
                     if let Err(e) = write_transition(apps, &transition) {
                         errors.push(e.to_string());
                     }
                 }
+                Ok(outcome) => pending = Some(outcome.map(|_| ())),
                 Err(e) => errors.push(format!(
                     "installed Vox {now}, but daemon handoff failed: {e}"
                 )),
@@ -2503,6 +2607,13 @@ fn recover_transition(
             errors.join("; ")
         )));
     }
+    if let Some(outcome) = pending {
+        return Ok(Recovery {
+            interrupted_publish: true,
+            handoff_pending: Some(outcome),
+            ..Recovery::default()
+        });
+    }
     finish_journal(apps).map_err(|e| usage(format!(
         "Vox {now} is installed and handoff completed{}; cleanup failed: {e}; run `vox update` for local repair",
         if committed && matches!(transition.kind, TransitionKind::Rollback) { "; do not repeat --rollback" } else { "" }
@@ -2531,6 +2642,7 @@ struct Recovery {
     interrupted_publish: bool,
     handoff_done: bool,
     handoff_deferred: bool,
+    handoff_pending: Option<Handoff<()>>,
     legacy_migrated: bool,
     retired_removed: usize,
     daemon_was_running: Option<bool>,
@@ -4127,15 +4239,17 @@ fn restart_for_handoff(
     stopped: &Option<StoppedApp>,
     intent: Option<&super::restart::DaemonIntent>,
     captured: Option<&super::restart::DaemonProcess>,
-) -> Result<(), AppError> {
+    debt: Option<&super::restart::BundleRequestDebt>,
+) -> Result<Handoff<()>, AppError> {
     use vox_core::node::paths::Account;
     let restart = |account: &Account| {
-        let _detached = super::restart::restart_daemon_checked(
+        let outcome = super::restart::restart_daemon_checked(
             account,
             &active.join(HELPER),
             now,
             intent,
             captured,
+            debt,
         )
         .map_err(|e| {
             usage(format!(
@@ -4144,7 +4258,7 @@ fn restart_for_handoff(
             ))
         })?;
 
-        Ok::<(), AppError>(())
+        Ok::<_, AppError>(outcome.map(|_| ()))
     };
     if let Some(app) = stopped {
         restart(&app.account)
@@ -4207,13 +4321,16 @@ fn relaunch_app(active: &Path, stopped: &Option<StoppedApp>) -> Result<(), AppEr
     Ok(())
 }
 
-fn journaled_refresh(apps: &Path, active: &Path, version: &str) -> Result<(), AppError> {
+fn journaled_refresh(apps: &Path, active: &Path, version: &str) -> Result<Handoff<()>, AppError> {
     let running = inspect_app(active)?;
     let mut transition =
         prepare_transition(apps, active, TransitionKind::Refresh, version, &running)?;
     stop_captured_app(active, &running)?;
-    transition_handoff(apps, active, version, &running, &mut transition)?;
-    finish_journal(apps)
+    let outcome = transition_handoff(apps, active, version, &running, &mut transition)?;
+    if matches!(outcome, Handoff::Completed(())) {
+        finish_journal(apps)?;
+    }
+    Ok(outcome)
 }
 
 fn transition_handoff(
@@ -4222,8 +4339,9 @@ fn transition_handoff(
     version: &str,
     stopped: &Option<StoppedApp>,
     transition: &mut Transition,
-) -> Result<(), AppError> {
+) -> Result<Handoff<()>, AppError> {
     let mut failures = Vec::new();
+    let mut pending = None;
     if !transition.daemon_complete {
         match restart_for_handoff(
             active,
@@ -4231,13 +4349,15 @@ fn transition_handoff(
             stopped,
             Some(transition.handoff_daemon()),
             transition.daemon_process.as_ref(),
+            transition.account_request.as_ref(),
         ) {
-            Ok(()) => {
+            Ok(Handoff::Completed(())) => {
                 transition.daemon_complete = true;
                 if let Err(e) = write_transition(apps, transition) {
                     failures.push(e.to_string());
                 }
             }
+            Ok(outcome) => pending = Some(outcome),
             Err(e) => failures.push(e.to_string()),
         }
     }
@@ -4259,7 +4379,7 @@ fn transition_handoff(
         }
     }
     if failures.is_empty() {
-        Ok(())
+        Ok(pending.unwrap_or(Handoff::Completed(())))
     } else {
         Err(usage(failures.join("; ")))
     }
@@ -4331,24 +4451,46 @@ fn restore_source_and_handoff(
             transition.daemon_config_dir.clone(),
         )),
     };
+    let mut pending = None;
     if !transition.daemon_complete {
-        super::restart::restart_daemon_checked(
+        let outcome = super::restart::restart_daemon_checked(
             &account,
             &active.join(HELPER),
             &version,
             Some(transition.handoff_daemon()),
             transition.daemon_process.as_ref(),
+            transition.account_request.as_ref(),
         )?;
-        transition.daemon_complete = true;
-        write_transition(apps, transition)?;
+        match outcome {
+            Handoff::Completed(_) => {
+                transition.daemon_complete = true;
+                write_transition(apps, transition)?;
+            }
+            outcome => pending = Some(outcome.map(|_| ())),
+        }
     }
     if !transition.app_complete {
         reconcile_app_handoff(&active, stopped, false)?;
         transition.app_complete = true;
         write_transition(apps, transition)?;
     }
-    transition_handoff(apps, &active, &version, stopped, transition)?;
     filesystem?;
+    if let Some(outcome) = pending {
+        return Ok(Recovery {
+            interrupted_publish: true,
+            handoff_pending: Some(outcome),
+            ..Recovery::default()
+        });
+    }
+    let outcome = transition_handoff(apps, &active, &version, stopped, transition)?;
+    if !matches!(outcome, Handoff::Completed(())) {
+        outcome.report();
+        return Ok(Recovery {
+            interrupted_publish: true,
+            handoff_pending: Some(outcome),
+            ..Recovery::default()
+        });
+    }
     finish_journal(apps)?;
     Ok(Recovery {
         interrupted_publish: true,
@@ -4377,7 +4519,12 @@ fn transition_failed_journal(
         return usage(format!("{error}; filesystem commit may have completed; retained journal for handoff, no automatic downgrade"));
     }
     match restore_source_and_handoff(apps, stopped, transition, RecoveryMode::Repair) {
-        Ok(_) => usage(format!("{error}; previous installation and startup intent restored")),
+        Ok(recovered) => match recovered.handoff_pending {
+            Some(Handoff::Pending(why)) => usage(format!("{error}; previous bundle restored, but daemon handoff remains pending: {why}; recovery authority retained; run `vox update` for local repair")),
+            Some(Handoff::Unconfirmed(why)) => usage(format!("{error}; previous bundle restored, but daemon handoff is unconfirmed: {why}; recovery authority retained; run `vox update` for local repair")),
+            _ if recovered.handoff_done => usage(format!("{error}; previous installation and startup intent restored")),
+            _ => usage(format!("{error}; previous bundle restored, but startup handoff is incomplete/deferred; recovery authority retained; run `vox update` for local repair")),
+        },
         Err(restoration) => usage(format!("{error}; automatic source restoration incomplete: {restoration}; recovery authority retained")),
     }
 }

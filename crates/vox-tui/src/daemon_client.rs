@@ -36,6 +36,133 @@ pub enum Daemon {
     Started,
 }
 
+/// A bounded handoff observation. Terminal failures remain `Err(AppError)`.
+#[derive(Debug)]
+pub(crate) enum Handoff<T> {
+    Completed(T),
+    Pending(String),
+    Unconfirmed(String),
+}
+
+impl<T> Handoff<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Handoff<U> {
+        match self {
+            Self::Completed(value) => Handoff::Completed(f(value)),
+            Self::Pending(why) => Handoff::Pending(why),
+            Self::Unconfirmed(why) => Handoff::Unconfirmed(why),
+        }
+    }
+
+    pub(crate) fn report(&self) {
+        match self {
+            Self::Completed(_) => {}
+            Self::Pending(why) => eprintln!("vox: daemon handoff pending: {why}; run `vox daemon --restart` to observe/retry"),
+            Self::Unconfirmed(why) => eprintln!("vox: daemon handoff unconfirmed: {why}; inspect the daemon log and run `vox daemon --restart`"),
+        }
+    }
+}
+
+/// Observational identity only: never authority to signal a process recovered from disk.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ProcessIdentity {
+    pub(crate) pid: u32,
+    born: [u64; 2],
+}
+
+impl ProcessIdentity {
+    pub(crate) fn capture(pid: u32) -> Result<Option<Self>, AppError> {
+        #[cfg(target_os = "linux")]
+        {
+            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            if stat
+                .rsplit_once(") ")
+                .and_then(|(_, fields)| fields.split_whitespace().next())
+                .is_some_and(|state| matches!(state, "Z" | "X"))
+            {
+                return Ok(None);
+            }
+            let ticks = stat
+                .rsplit_once(") ")
+                .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| {
+                    AppError::Usage("cannot establish replacement process birth identity".into())
+                })?;
+            Ok(Some(Self {
+                pid,
+                born: [ticks, 0],
+            }))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let raw = i32::try_from(pid)
+                .map_err(|_| AppError::Usage("invalid replacement PID".into()))?;
+            match libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(raw, 0) {
+                Ok(info) if info.pbi_status == 5 => Ok(None), // Darwin SZOMB: exited, not a live replacement.
+                Ok(info) => Ok(Some(Self {
+                    pid,
+                    born: [info.pbi_start_tvsec, info.pbi_start_tvusec],
+                })),
+                Err(error) => {
+                    let process = rustix::process::Pid::from_raw(raw)
+                        .ok_or_else(|| AppError::Usage("invalid replacement PID".into()))?;
+                    if matches!(
+                        rustix::process::test_kill_process(process),
+                        Err(rustix::io::Errno::SRCH)
+                    ) {
+                        Ok(None)
+                    } else {
+                        Err(AppError::Usage(format!(
+                            "cannot inspect replacement process identity: {error}"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_current(&self) -> Result<bool, AppError> {
+        Ok(Self::capture(self.pid)?.as_ref() == Some(self))
+    }
+}
+
+/// Request and terminal facts survive the bounded caller. Prepared/deferred is not a request.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum StartReceipt {
+    Prepared,
+    ManagerDeferred,
+    Requesting,
+    ManagerRequested,
+    Started(ProcessIdentity),
+    Failed(String),
+    Exited {
+        why: String,
+        identity: Option<ProcessIdentity>,
+    },
+}
+
+pub(crate) fn read_start_receipt(path: &Path) -> Result<StartReceipt, AppError> {
+    serde_json::from_slice(&std::fs::read(path)?)
+        .map_err(|e| AppError::Usage(format!("cannot read daemon handoff request receipt: {e}")))
+}
+
+pub(crate) fn write_start_receipt(path: &Path, receipt: &StartReceipt) -> Result<(), AppError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| AppError::Usage("invalid handoff receipt path".into()))?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(file.as_file_mut(), receipt)
+        .map_err(|e| AppError::Usage(format!("cannot encode daemon handoff receipt: {e}")))?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 /// What the hook's bounded daemon path found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookDaemon {
@@ -262,10 +389,14 @@ pub async fn ensure_daemon_for_hook(
         env!("CARGO_PKG_VERSION"),
         remaining,
         Start::Hook,
+        None,
         admission,
     )
     .await
-    .map(|answer| answer.map_or(HookDaemon::Starting, |_| HookDaemon::Ready))
+    .map(|answer| match answer {
+        Handoff::Completed(_) => HookDaemon::Ready,
+        Handoff::Pending(_) | Handoff::Unconfirmed(_) => HookDaemon::Starting,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -340,8 +471,7 @@ pub async fn start_daemon(
     };
     #[cfg(not(target_os = "linux"))]
     let admission = None;
-    // This path serves interactive commands and update handoffs, which require a definitive
-    // answer rather than an agent hook's bounded "still starting" result.
+    // Ordinary interactive startup still requires a definitive answer.
     start_daemon_bounded(
         exe,
         account,
@@ -350,10 +480,65 @@ pub async fn start_daemon(
         expected_version,
         START_WITHIN,
         Start::Client,
+        None,
         admission,
     )
     .await
-    .map(Option::unwrap)
+    .map(|answer| match answer {
+        Handoff::Completed(daemon) => daemon,
+        _ => unreachable!("interactive startup does not return pending"),
+    })
+}
+
+/// Start for an update/restart without turning an observation bound into a failure.
+pub(crate) async fn start_for_handoff(
+    exe: &Path,
+    account: &Account,
+    listen: std::net::SocketAddr,
+    anchors: &[String],
+    expected_version: &str,
+    admission: Option<std::fs::File>,
+    receipt: Option<&Path>,
+) -> Result<Handoff<Daemon>, AppError> {
+    #[cfg(target_os = "linux")]
+    let admission = {
+        use crate::daemon_service::ServiceObservation as Service;
+        let admission = match admission {
+            Some(guard) => guard,
+            None => match try_startup_admission(account, StartupAccess::Shared)? {
+                Some(guard) => guard,
+                None => return Ok(Handoff::Unconfirmed(
+                    "startup admission is owned by another operation; no replacement was requested"
+                        .into(),
+                )),
+            },
+        };
+        match crate::daemon_service::observe_for_install(account, exe).await? {
+            Service::Unenrolled => Some(admission),
+            Service::Inactive => {
+                return Ok(Handoff::Unconfirmed(
+                    "the enrolled service is stopped; no detached replacement was requested".into(),
+                ))
+            }
+            Service::Failed => return Err(service_stopped(true)),
+            Service::Pending | Service::Active { .. } => return Ok(Handoff::Unconfirmed(
+                "service authority changed before detached startup; no replacement was requested"
+                    .into(),
+            )),
+        }
+    };
+    start_daemon_bounded(
+        exe,
+        account,
+        listen,
+        anchors,
+        expected_version,
+        START_WITHIN,
+        Start::Handoff,
+        receipt,
+        admission,
+    )
+    .await
 }
 
 /// The replacement owns the handoff before it signals the old daemon.
@@ -365,7 +550,8 @@ pub(crate) async fn replace_daemon(
     expected_version: &str,
     old_pid: u32,
     within: Duration,
-) -> Result<(), AppError> {
+    receipt: Option<&Path>,
+) -> Result<Handoff<Daemon>, AppError> {
     start_daemon_bounded(
         exe,
         account,
@@ -374,10 +560,10 @@ pub(crate) async fn replace_daemon(
         expected_version,
         within,
         Start::Replacement(old_pid),
+        receipt,
         None,
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// This flock is held by the replacement until it serves, not by its mortal caller.
@@ -465,12 +651,13 @@ async fn wait_for_restart(account: &Account, within: Duration) -> Result<bool, A
 enum Start {
     Client,
     Hook,
+    Handoff,
     Replacement(u32),
 }
 
-/// Start the daemon and wait up to `within` for its socket. For a hook, an otherwise healthy
-/// child still starting at that bound is `Ok(None)`. The child moves to its reaper immediately, so
-/// returning early can neither abandon an unreaped child nor stop the daemon.
+/// Start the daemon within a bounded observation window. Hooks and handoffs may return
+/// unconfirmed; ordinary interactive starts retain their definitive startup requirement.
+/// The reaper owns the child before any bounded result can return.
 async fn start_daemon_bounded(
     exe: &Path,
     account: &Account,
@@ -479,12 +666,13 @@ async fn start_daemon_bounded(
     expected_version: &str,
     within: Duration,
     start: Start,
+    receipt: Option<&Path>,
     admission: Option<std::fs::File>,
-) -> Result<Option<Daemon>, AppError> {
-    let pending_ok = matches!(start, Start::Hook);
+) -> Result<Handoff<Daemon>, AppError> {
+    let pending_ok = !matches!(start, Start::Client);
     let replacing = match start {
         Start::Replacement(pid) => Some(pid),
-        Start::Client | Start::Hook => None,
+        Start::Client | Start::Hook | Start::Handoff => None,
     };
     let socket = account.socket();
     let log_path = account.log_file();
@@ -528,22 +716,66 @@ async fn start_daemon_bounded(
     // Where this start's lines begin: a daemon that fails is reported in its own words, not in
     // an earlier start's.
     let from = std::fs::metadata(&log_path).map_or(0, |m| m.len());
-    let mut child = cmd.spawn().map_err(|e| {
-        AppError::Usage(format!(
-            "could not start the daemon: {e}; its log is {}",
-            log_path.display()
-        ))
-    })?;
-    // Command owns the parent's Stdio source. It must not outlive a failed/retired child and
-    // accidentally keep that child's inherited admission locked.
+    if let Some(path) = receipt {
+        write_start_receipt(path, &StartReceipt::Requesting)?;
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let why = format!(
+                "could not start the daemon: {e}; its log is {}",
+                log_path.display()
+            );
+            if let Some(path) = receipt {
+                write_start_receipt(path, &StartReceipt::Failed(why.clone()))?;
+            }
+            return Err(AppError::Usage(why));
+        }
+    };
+    // The child's stdin, not its mortal starter/reaper, owns startup admission.
     drop(cmd);
     // Own the child from the moment it exists. In particular, an agent hook may return while this
     // daemon is still starting; dropping its bounded future must not leave the child unreaped.
     let (ended_tx, ended_rx) = std::sync::mpsc::channel();
     let child_pid = child.id();
+    let child_identity = if receipt.is_some() {
+        ProcessIdentity::capture(child_pid)
+    } else {
+        Ok(None)
+    };
+    let recorded = if let Some(path) = receipt {
+        match &child_identity {
+            Ok(Some(identity)) => {
+                write_start_receipt(path, &StartReceipt::Started(identity.clone()))
+            }
+            Ok(None) => Ok(()),
+            Err(error) => Err(AppError::Usage(error.to_string())),
+        }
+    } else {
+        Ok(())
+    };
+    let terminal_receipt = receipt.map(Path::to_path_buf);
+    let child_identity = child_identity.ok().flatten();
     std::thread::spawn(move || {
-        let _ = ended_tx.send(child.wait());
+        let finish = |result: std::io::Result<std::process::ExitStatus>| {
+            if let Some(path) = terminal_receipt.as_ref().filter(|path| path.exists()) {
+                let why = match &result {
+                    Ok(status) => format!("replacement process {child_pid} exited: {status}"),
+                    Err(error) => format!("replacement process observation failed: {error}"),
+                };
+                let _ = write_start_receipt(
+                    path,
+                    &StartReceipt::Exited {
+                        why,
+                        identity: child_identity.clone(),
+                    },
+                );
+            }
+            let _ = ended_tx.send(result);
+        };
+        finish(child.wait());
     });
+    recorded?;
     let t0 = Instant::now();
     let mut lost = false;
     let outcome = loop {
@@ -551,24 +783,32 @@ async fn start_daemon_bounded(
         // that wait inside this caller's (shorter, for a hook) total bound too.
         let remaining = within.saturating_sub(t0.elapsed());
         if !remaining.is_zero() {
-            if let Ok(Ok(daemon)) =
-                tokio::time::timeout(remaining, DaemonClient::observe(&socket)).await
-            {
-                if daemon.pid == child_pid {
-                    // Current children release after acquiring their account lock. Older
-                    // helpers do not know this handoff, but their authenticated greeting proves
-                    // that exact child now owns the account: never release for a competitor.
-                    if let Some(admission) = &parent_admission {
-                        admission.unlock()?;
+            match tokio::time::timeout(remaining, DaemonClient::observe(&socket)).await {
+                Ok(Ok(daemon)) if Some(daemon.pid) == replacing => {}
+                Ok(Ok(daemon)) => {
+                    if daemon.pid == child_pid {
+                        // An older target may not consume the inherited guard itself.
+                        // Authentication proves this exact child now owns its account lock.
+                        if let Some(admission) = &parent_admission {
+                            admission.unlock()?;
+                        }
                     }
+                    if daemon.version != expected_version
+                        || (expected_version == env!("CARGO_PKG_VERSION")
+                            && daemon.protocol != vox_core::node::ipc::PROTOCOL_VERSION)
+                    {
+                        break Err(AppError::Usage(
+                            "the replacement daemon has the wrong version or protocol".into(),
+                        ));
+                    }
+                    break Ok(Handoff::Completed(Daemon::Started));
                 }
-                if daemon.version == expected_version
-                    && Some(daemon.pid) != replacing
-                    && (expected_version != env!("CARGO_PKG_VERSION")
-                        || daemon.protocol == vox_core::node::ipc::PROTOCOL_VERSION)
-                {
-                    break Ok(Some(Daemon::Started));
-                }
+                Ok(Err(vox_core::error::Error::Ipc(
+                    vox_core::error::IpcHandshake::Unreachable { .. }
+                    | vox_core::error::IpcHandshake::Silent { .. },
+                )))
+                | Err(_) => {}
+                Ok(Err(error)) => break Err(AppError::Core(error)),
             }
         }
         // **A daemon that ended is not waited for** (S-2): it said why in its log, and the
@@ -577,22 +817,27 @@ async fn start_daemon_bounded(
         if !lost {
             match ended_rx.try_recv() {
                 Ok(Ok(_)) => {
-                    let remaining = within.saturating_sub(t0.elapsed());
-                    if !remaining.is_zero()
-                        && matches!(
-                            tokio::time::timeout(remaining, DaemonClient::observe(&socket)).await,
-                            Ok(Ok(daemon)) if daemon.version == expected_version
-                                && Some(daemon.pid) != replacing
-                                && (expected_version != env!("CARGO_PKG_VERSION")
-                                    || daemon.protocol == vox_core::node::ipc::PROTOCOL_VERSION)
-                        )
-                    {
-                        break Ok(Some(Daemon::Running));
+                    // A real child exit is terminal for this handoff, even if an unrelated
+                    // daemon happens to greet on the account socket.
+                    if !matches!(start, Start::Handoff | Start::Replacement(_)) {
+                        let remaining = within.saturating_sub(t0.elapsed());
+                        if !remaining.is_zero()
+                            && matches!(
+                                tokio::time::timeout(remaining, DaemonClient::observe(&socket)).await,
+                                Ok(Ok(daemon)) if daemon.version == expected_version
+                                    && (expected_version != env!("CARGO_PKG_VERSION")
+                                        || daemon.protocol == vox_core::node::ipc::PROTOCOL_VERSION)
+                            )
+                        {
+                            break Ok(Handoff::Completed(Daemon::Running));
+                        }
                     }
                     // **Lost the race to another start** (D-1, S-2): that daemon holds the lock
                     // and may not have bound the socket yet. Its socket is waited for within the
                     // same bound.
-                    if startup_text(&startup).contains("a daemon is already running") {
+                    if !matches!(start, Start::Handoff | Start::Replacement(_))
+                        && startup_text(&startup).contains("a daemon is already running")
+                    {
                         lost = true;
                         continue;
                     }
@@ -619,7 +864,9 @@ async fn start_daemon_bounded(
         }
         if t0.elapsed() >= within {
             if pending_ok {
-                break Ok(None);
+                break Ok(Handoff::Unconfirmed(
+                    "the started process has not authenticated on the selected version; startup continues under its owner".into(),
+                ));
             }
             break Err(AppError::Usage(format!(
                 "the daemon did not start within {} s. Its log, {}, ends:\n{}",

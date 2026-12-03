@@ -14,7 +14,7 @@ mod watchdog;
 mod optional_proof;
 optional_proof::not_run!(
     an_interrupted_rollback_is_finished_by_the_next_one,
-    a_rollback_to_an_older_release_restarts_its_running_daemon,
+    an_unknown_rollback_preserves_its_running_daemon,
 );
 
 use std::path::{Path, PathBuf};
@@ -142,8 +142,8 @@ fn impostor(path: &Path, body: &str) {
 ///
 /// 1. **between the renames** — `--rollback` finishes the swap and stops there: `vox` is still
 ///    this build, `.vox-previous` is the other binary, no partial is left;
-/// 2. **before the first rename** — the partial is only a copy of `vox`: it is discarded, and the
-///    rollback runs;
+/// 2. **before the first rename** — the partial is only a copy of `vox`: it is discarded,
+///    then ordinary rollback refuses unknown compatibility without swapping;
 /// 3. **a partial that does not run** (cut short before its flush) — it is never installed: it is
 ///    discarded, `vox` is untouched, and with no previous the rollback refuses.
 ///
@@ -202,13 +202,14 @@ fn an_interrupted_rollback_is_finished_by_the_next_one() {
             "[proof] (2) before the first rename: ok={ok}; vox {active:?}; .vox-previous \
              {previous:?}; partial left: {partial_left}"
         );
-        if !(ok
-            && active.as_deref() == Some(other_version.as_str())
-            && previous.as_deref().is_some_and(|v| v.contains(VERSION))
+        if !(!ok
+            && said.contains("rollback compatibility cannot be established")
+            && active.as_deref().is_some_and(|v| v.contains(VERSION))
+            && previous.as_deref() == Some(other_version.as_str())
             && !partial_left)
         {
             failures.push(format!(
-                "(2) a rollback over a leftover copy did not run cleanly: ok={ok}, vox {active:?}, \
+                "(2) an uncommitted rollback did not refuse safely: ok={ok}, vox {active:?}, \
                  .vox-previous {previous:?}, partial left {partial_left}: {said}"
             ));
         }
@@ -248,11 +249,11 @@ fn an_interrupted_rollback_is_finished_by_the_next_one() {
     );
 }
 
-/// RG-9: a rollback target without --replace-pid still replaces the running daemon.
+/// Unknown rollback preserves the running daemon, including an older target without --replace-pid.
 #[cfg(feature = "optional-proofs")]
 #[test]
 #[ignore = "optional: set VOX_PROOF_OLDER_BINARY to a published older release and run in release"]
-fn a_rollback_to_an_older_release_restarts_its_running_daemon() {
+fn an_unknown_rollback_preserves_its_running_daemon() {
     struct StopChild(std::process::Child);
     impl Drop for StopChild {
         fn drop(&mut self) {
@@ -341,10 +342,10 @@ fn a_rollback_to_an_older_release_restarts_its_running_daemon() {
                 .status();
         }
         assert!(
-            ok && active.as_deref() == Some(older.as_str()) && old_exited
-                && pid.is_some_and(|pid| pid != old_pid)
-                && said.contains(&format!("was restarted and runs vox {older_version}")),
-            "PRODUCT: rollback to an older release did not replace its running daemon (detached={detached}): {said}; active={active:?}; old_exited={old_exited}; replacement={pid:?}"
+            !ok && active.as_deref().is_some_and(|v| v.contains(VERSION)) && !old_exited
+                && pid == Some(old_pid)
+                && said.contains("rollback compatibility cannot be established"),
+            "PRODUCT: unknown rollback changed its installation or running daemon (detached={detached}): {said}; active={active:?}; old_exited={old_exited}; daemon={pid:?}"
         );
     }
 }

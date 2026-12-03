@@ -1162,6 +1162,19 @@ pub fn run(check_only: bool, rollback: bool) -> Result<u8, AppError> {
     let exe =
         fs::canonicalize(std::env::current_exe().map_err(AppError::Io)?).map_err(AppError::Io)?;
     let installed = detect_channel(&exe)?;
+    if !check_only && !rollback {
+        if let Channel::Standalone { install_dir, .. } = &installed {
+            let _lock = InstallLock::acquire(install_dir)?;
+            if let Some(outcome) = restart::repair_pending(&exe)? {
+                outcome.report();
+                if let restart::Handoff::Completed(nodes) = outcome {
+                    println!("daemon handoff completed on the installed version");
+                    restart::say_detached(&nodes);
+                }
+                return Ok(0);
+            }
+        }
+    }
     if rollback {
         if let Channel::Bundle { apps_dir, channel } = &installed {
             run_bundle(apps_dir, channel, &exe, false, true)?;
@@ -1201,7 +1214,9 @@ pub fn run(check_only: bool, rollback: bool) -> Result<u8, AppError> {
             #[cfg(target_os = "macos")]
             if !check_only {
                 if let Channel::Bundle { apps_dir, .. } = &installed {
-                    if bundle::repair(apps_dir, &exe)? {
+                    let outcome = bundle::repair(apps_dir, &exe)?;
+                    outcome.report();
+                    if !matches!(outcome, restart::Handoff::Completed(false)) {
                         return Ok(0);
                     }
                 }
@@ -1266,24 +1281,18 @@ pub fn run(check_only: bool, rollback: bool) -> Result<u8, AppError> {
         &format!("vox-{}", release.target),
         &mut downloading,
     );
-    #[cfg(target_os = "macos")]
-    let downloaded = downloaded.map_err(|error| {
+    if let Err(error) = downloaded {
+        #[cfg(target_os = "macos")]
         if let Channel::Bundle { apps_dir, .. } = &installed {
-            match bundle::repair(apps_dir, &exe) {
-                Ok(true) => {
-                    return usage(format!(
-                        "local repair completed; the newer updater could not be downloaded: {error}"
-                    ));
-                }
-                Err(repair) => {
-                    return usage(format!("{error}; local repair also failed: {repair}"));
-                }
-                Ok(false) => {}
+            let outcome = bundle::repair(apps_dir, &exe)?;
+            outcome.report();
+            if !matches!(outcome, restart::Handoff::Completed(false)) {
+                eprintln!("vox: newer updater download failed: {error}; local handoff observation retained");
+                return Ok(0);
             }
         }
-        error
-    });
-    downloaded?;
+        return Err(error);
+    }
     downloading
         .set_permissions(fs::Permissions::from_mode(0o555))
         .map_err(AppError::Io)?;
@@ -1473,15 +1482,36 @@ pub(crate) fn apply_request(path: &Path) -> Result<(), AppError> {
                 println!("vox {current} is already installed; no downgrade performed");
                 return Ok(());
             }
+            if let Some(outcome) = restart::repair_pending(&active)? {
+                outcome.report();
+                if !matches!(outcome, restart::Handoff::Completed(_)) {
+                    return Ok(());
+                }
+            }
+            let account = vox_core::node::paths::Account::of(None, None)?;
+            let repair = Some(restart::prepare_publication_handoff(&account)?);
+            #[cfg(target_os = "linux")]
+            let admission = Some(crate::daemon_client::try_startup_admission(
+                &account,
+                crate::daemon_client::StartupAccess::Shared,
+            )?.ok_or_else(|| usage("another service/startup operation owns admission; current installation and data unchanged; retry after it finishes"))?);
+            #[cfg(not(target_os = "linux"))]
+            let admission = None;
             publish(&install_dir, &engine)?;
-            let detached = restart::restart_daemon(&active, &release.version_text)?;
+            let outcome =
+                restart::restart_daemon(&active, &release.version_text, admission, repair)?;
             run_shell_setup(&active)?;
-            println!("updated: {} -> {}", active.display(), release.version_text);
-            println!(
-                "         previous kept at {}",
-                install_dir.join(PREVIOUS_NAME).display()
-            );
-            restart::say_detached(&detached);
+            outcome.report();
+            if let restart::Handoff::Completed(detached) = outcome {
+                println!("updated: {} -> {}", active.display(), release.version_text);
+                println!(
+                    "         previous kept at {}",
+                    install_dir.join(PREVIOUS_NAME).display()
+                );
+                restart::say_detached(&detached);
+            } else {
+                println!("vox {} is installed; daemon handoff is not complete; saved repair authority retained", release.version_text);
+            }
             Ok(())
         }
         _ => Err(usage("update request does not name an owned installation")),
@@ -1540,6 +1570,12 @@ fn do_rollback(install_dir: &Path) -> Result<(), AppError> {
     let previous = install_dir.join(PREVIOUS_NAME);
     let scratch = install_dir.join(ROLLBACK_PARTIAL);
     let _lock = InstallLock::acquire(install_dir)?;
+    if let Some(outcome) = restart::repair_pending(&active)? {
+        outcome.report();
+        if !matches!(outcome, restart::Handoff::Completed(_)) {
+            return Ok(());
+        }
+    }
     // **A rollback a power loss interrupted is finished, not refused** (#242, verifier). The steps
     // below leave two states behind them. Between the renames, the previous binary is already
     // `vox` and the other one is still the scratch copy, with no `.vox-previous`. That rollback
@@ -1551,15 +1587,18 @@ fn do_rollback(install_dir: &Path) -> Result<(), AppError> {
             fs::rename(&scratch, &previous).map_err(AppError::Io)?;
             sync_dir(install_dir)?;
             // As any rollback does: restart the daemon and refresh integrations first.
-            let detached = restart_onto(&active)?;
+            let outcome = restart_onto(&active)?;
             run_shell_setup(&active)?;
-            println!(
-                "finished a rollback that was interrupted: {} is {}, and {} is kept for --rollback",
-                active.display(),
-                binary_version(&active).unwrap_or_else(|| "unknown".to_owned()),
-                previous.display()
-            );
-            restart::say_detached(&detached);
+            outcome.report();
+            if let restart::Handoff::Completed(detached) = outcome {
+                println!(
+                    "finished a rollback that was interrupted: {} is {}, and {} is retained",
+                    active.display(),
+                    binary_version(&active).unwrap_or_else(|| "unknown".to_owned()),
+                    previous.display()
+                );
+                restart::say_detached(&detached);
+            }
             return Ok(());
         }
         fs::remove_file(&scratch).map_err(AppError::Io)?;
@@ -1571,36 +1610,19 @@ fn do_rollback(install_dir: &Path) -> Result<(), AppError> {
             install_dir.display()
         )));
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let checked = run_check(&previous, None, ANSWERS_WITHIN);
-        if checked.verdict != RunVerdict::Ran {
-            return Err(not_running(&checked, &active, None, true));
-        }
-    }
-    // Durably, step by step (V210-56): the copy of the active binary is on disk before either
-    // rename, and each rename is on disk before the next — so a power loss anywhere leaves a
-    // runnable `vox` under that name, and the other binary under one of the two others.
-    copy_durably(&active, &scratch, None)?;
-    fs::rename(&previous, &active).map_err(AppError::Io)?;
-    sync_dir(install_dir)?;
-    fs::rename(&scratch, &previous).map_err(AppError::Io)?;
-    sync_dir(install_dir)?;
-    let detached = restart_onto(&active)?;
-    run_shell_setup(&active)?;
-    println!(
-        "rolled back: {} -> {}",
-        active.display(),
-        binary_version(&active).unwrap_or_else(|| "unknown".to_owned())
-    );
-    restart::say_detached(&detached);
-    Ok(())
+    Err(usage(
+        "rollback compatibility cannot be established; current installation and data unchanged.\n\
+         Keep the current installation and saved data. Run `vox update` to repair/advance the current release, \
+         or contact Vox support for recovery; do not run the retained older executable on this data.",
+    ))
 }
 
 /// Restart the daemon onto the binary a rollback put in place, as the version it says it is.
-fn restart_onto(active: &Path) -> Result<Vec<vox_core::node::paths::NodeName>, AppError> {
+fn restart_onto(
+    active: &Path,
+) -> Result<restart::Handoff<Vec<vox_core::node::paths::NodeName>>, AppError> {
     let now = binary_version(active).unwrap_or_else(|| "unknown".to_owned());
-    restart::restart_daemon(active, &now)
+    restart::restart_daemon(active, &now, None, None)
 }
 
 /// Whether an interrupted rollback's retained binary is a runnable vox.

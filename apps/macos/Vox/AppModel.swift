@@ -221,8 +221,9 @@ final class AppModel: ObservableObject {
         let generation = beginNodeRequest()
         phase = .starting
         do {
-            _ = try await Daemon.command(["daemon", "--restart"], patience: 45)
+            let words = try await Daemon.command(["daemon", "--restart"], patience: 45)
             guard nodeRequestGeneration == generation else { return }
+            updateSaid = words
             await reach()
         } catch {
             guard nodeRequestGeneration == generation else { return }

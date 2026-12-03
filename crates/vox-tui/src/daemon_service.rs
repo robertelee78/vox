@@ -95,14 +95,24 @@ fn unit_path() -> Result<PathBuf, AppError> {
 
 fn installed_exe() -> Result<PathBuf, AppError> {
     let exe = std::env::current_exe()?;
+    validated_installed_exe(&exe)
+}
+
+fn validated_installed_exe(exe: &Path) -> Result<PathBuf, AppError> {
+    let requested = std::fs::canonicalize(exe)?;
     let crate::update::Channel::Standalone { install_dir, .. } =
-        crate::update::detect_channel(&exe)?
+        crate::update::detect_channel(&requested)?
     else {
         return Err(usage(
             "service enrollment requires a Vox standalone installation; run the installer first",
         ));
     };
     let exe = install_dir.join("vox");
+    if std::fs::canonicalize(&exe)? != exe || requested != exe {
+        return Err(usage(
+            "the helper is not the canonical active installed executable",
+        ));
+    }
     safe_ancestors(&exe)?;
     let metadata = std::fs::symlink_metadata(&exe)?;
     if !metadata.is_file()
@@ -136,7 +146,10 @@ fn quote(path: &Path) -> Result<String, AppError> {
 }
 
 fn unit_text(account: &Account) -> Result<String, AppError> {
-    let exe = installed_exe()?;
+    unit_text_at(account, &installed_exe()?)
+}
+
+fn unit_text_at(account: &Account, exe: &Path) -> Result<String, AppError> {
     safe_root(&account.data_root)?;
     safe_root(&account.config_dir)?;
     // ':' disables systemd's environment expansion, including '$' in literal paths.
@@ -243,6 +256,10 @@ fn check_enable_link(unit: &Path) -> Result<(), AppError> {
 }
 
 fn owned_file(account: &Account) -> Result<Option<PathBuf>, AppError> {
+    owned_file_at(account, None)
+}
+
+fn owned_file_at(account: &Account, helper: Option<&Path>) -> Result<Option<PathBuf>, AppError> {
     let path = unit_path()?;
     safe_ancestors(path.parent().ok_or_else(|| usage("invalid unit path"))?)?;
     check_enable_link(&path)?;
@@ -258,7 +275,11 @@ fn owned_file(account: &Account) -> Result<Option<PathBuf>, AppError> {
             path.display()
         )));
     }
-    if std::fs::read(&path)? != unit_text(account)?.as_bytes() {
+    let expected = match helper {
+        Some(helper) => unit_text_at(account, &validated_installed_exe(helper)?)?,
+        None => unit_text(account)?,
+    };
+    if std::fs::read(&path)? != expected.as_bytes() {
         return Err(usage(format!(
             "{} is foreign, edited, or enrolled for different roots/install; it was preserved",
             path.display()
@@ -268,7 +289,14 @@ fn owned_file(account: &Account) -> Result<Option<PathBuf>, AppError> {
 }
 
 async fn checked_manager(account: &Account) -> Result<(Option<PathBuf>, Manager), AppError> {
-    let file = owned_file(account)?;
+    checked_manager_at(account, None).await
+}
+
+async fn checked_manager_at(
+    account: &Account,
+    helper: Option<&Path>,
+) -> Result<(Option<PathBuf>, Manager), AppError> {
+    let file = owned_file_at(account, helper)?;
     let state = manager().await?;
     match &file {
         None if state.load == "not-found" && state.fragment.is_empty() && state.dropins.is_empty() => {}
@@ -290,6 +318,19 @@ async fn checked_manager(account: &Account) -> Result<(Option<PathBuf>, Manager)
 /// Active requires both actual manager authority and the authenticated IPC greeting.
 pub(crate) async fn observe(account: &Account) -> Result<ServiceObservation, AppError> {
     let (file, state) = checked_manager(account).await?;
+    if file.is_none() {
+        return Ok(ServiceObservation::Unenrolled);
+    }
+    observe_loaded(account, &state).await
+}
+
+/// Observe the same enrolled authority while an authenticated update engine executes outside
+/// the installation. The helper must resolve to the active owned standalone installation.
+pub(crate) async fn observe_for_install(
+    account: &Account,
+    installed_helper: &Path,
+) -> Result<ServiceObservation, AppError> {
+    let (file, state) = checked_manager_at(account, Some(installed_helper)).await?;
     if file.is_none() {
         return Ok(ServiceObservation::Unenrolled);
     }

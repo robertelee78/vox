@@ -12,7 +12,7 @@
 //!
 //! The journeys that move an install, a daemon or a claim to another genuinely compiled version
 //! need `VOX_PROOF_NEXT_BINARY`, which the release gate does not supply, so they are optional
-//! proofs: [`vox_update_moves_an_install_it_owns_to_another_compiled_version_and_back`],
+//! proofs: [`vox_update_preserves_an_install_when_rollback_compatibility_is_unknown`],
 //! [`an_update_restarts_its_daemon_and_uses_a_different_local_version`],
 //! [`a_client_uses_another_package_version_with_the_same_control_protocol`] and
 //! [`a_claim_is_still_held_after_the_package_version_changes`].
@@ -68,7 +68,7 @@ optional_proof::not_run!(
     an_update_and_rollback_leave_one_launchable_vox,
     a_published_install_updates_through_github_with_its_agent_turn,
     a_candidate_source_pair_updates_with_its_agent_turn,
-    vox_update_moves_an_install_it_owns_to_another_compiled_version_and_back,
+    vox_update_preserves_an_install_when_rollback_compatibility_is_unknown,
     an_update_restarts_its_daemon_and_uses_a_different_local_version,
     a_client_uses_another_package_version_with_the_same_control_protocol,
     a_claim_is_still_held_after_the_package_version_changes,
@@ -538,14 +538,12 @@ fn vox_update_replaces_an_install_it_owns_and_refuses_the_rest() {
     dispose("vox update proof", &claims, &receipts, true);
 }
 
-/// The half of [`vox_update_replaces_an_install_it_owns_and_refuses_the_rest`] that moves an
-/// install to another genuinely compiled version and back: it needs `VOX_PROOF_NEXT_BINARY`,
-/// which the release gate does not supply, so it is an optional proof
-/// (docs/release/optional-proofs.md) and accepts no gap.
+/// An unknown retained target is refused without mutating an owned installation or shell setup.
+/// The retained binary is genuinely compiled; no compatibility is inferred from its version.
 #[cfg(feature = "optional-proofs")]
 #[test]
 #[ignore = "optional: set VOX_PROOF_NEXT_BINARY to a vox compiled as the next version"]
-fn vox_update_moves_an_install_it_owns_to_another_compiled_version_and_back() {
+fn vox_update_preserves_an_install_when_rollback_compatibility_is_unknown() {
     watchdog::arm();
     let mut claims: Vec<Claim> = Vec::new();
     let mut receipts: BTreeMap<String, String> = BTreeMap::new();
@@ -569,16 +567,20 @@ fn vox_update_moves_an_install_it_owns_to_another_compiled_version_and_back() {
         );
         let rc = std::fs::read_to_string(home.join(".zshrc")).unwrap_or_default();
         claims.push(claim(
-            "rollback.honours_the_opt_out",
-            out.status.success()
-                && reports(&dir.join("vox")) == format!("vox {next}")
+            "rollback.unknown_target_preserves_installation_and_shell",
+            !out.status.success()
+                && said(&out).contains("rollback compatibility cannot be established")
+                && reports(&dir.join("vox")) == format!("vox {VERSION}")
                 && rc == "export VOX_PROOF_USER_LINE=kept\n",
             format!(
                 "with VOX_NO_SHELL_SETUP=1, --rollback said {:?} and the rc is {rc:?}",
                 said(&out)
             ),
         ));
-        receipts.insert("rollback.honours_the_opt_out".into(), said(&out));
+        receipts.insert(
+            "rollback.unknown_target_preserves_installation_and_shell".into(),
+            said(&out),
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -813,7 +815,7 @@ fn bundle_claims(claims: &mut Vec<Claim>, receipts: &mut BTreeMap<String, String
         ),
     ];
 
-    // The update installs the new app; offline rollback must restore each real version.
+    // An update installs the new app; unknown offline rollback preserves it.
     {
         let tmp = tmpdir();
         let home = tmp.path();
@@ -850,22 +852,17 @@ fn bundle_claims(claims: &mut Vec<Claim>, receipts: &mut BTreeMap<String, String
         let cli = reports(&link);
         let app = app_says(&apps.join("Vox.app"));
         claims.push(claim(
-            "bundle.rollback_restores_the_whole_previous_bundle",
-            rolled.status.success() && cli == format!("vox {VERSION}") && app == VERSION,
+            "bundle.unknown_rollback_preserves_the_whole_bundle",
+            !rolled.status.success()
+                && rolled_text.contains("rollback compatibility cannot be established")
+                && cli == format!("vox {next}")
+                && app == next,
             format!(
                 "after offline --rollback (it said {rolled_text:?}): vox reports {cli:?}, \
                  Vox.app says {app:?}"
             ),
         ));
         receipts.insert("bundle.rollback".into(), rolled_text);
-        let reversed = vox(&link, home, &["update", "--rollback"], &offline);
-        claims.push(claim(
-            "bundle.offline_second_rollback_restores_replaced_version",
-            reversed.status.success()
-                && reports(&link) == format!("vox {next}")
-                && app_says(&apps.join("Vox.app")) == next,
-            format!("second offline rollback: {}", said(&reversed)),
-        ));
     }
 
     // A forged record must not change the installed bundle.
@@ -2552,9 +2549,10 @@ fn daemon_restart_claim(
     let restored_version = reports(&link);
     let (kept_rolled_back, plain_rolled_back, restored_nodes) = listed(&link);
     claims.push(claim(
-        "update.rollback_restores_the_previous_binary_and_ready_node",
-        rolled.status.success()
-            && restored_version == format!("vox {VERSION}")
+        "update.unknown_rollback_preserves_installed_binary_and_ready_node",
+        !rolled.status.success()
+            && rolled_text.contains("rollback compatibility cannot be established")
+            && restored_version == format!("vox {next}")
             && kept_rolled_back
             && !plain_rolled_back,
         format!(
@@ -2566,7 +2564,7 @@ fn daemon_restart_claim(
     #[cfg(target_os = "linux")]
     if !bundle {
         let dead = work.path().join("dead-previous");
-        let need = dead_candidate::stage(Path::new(VOX), &dead);
+        let _need = dead_candidate::stage(Path::new(VOX), &dead);
         let previous = link.with_file_name(".vox-previous");
         copy(&dead, &previous);
         let planted = std::fs::read(&previous).expect("APPARATUS: dead previous");
@@ -2579,18 +2577,16 @@ fn daemon_restart_claim(
         ));
         let text = said(&out);
         claims.push(claim(
-            "rollback.refuses_a_previous_that_does_not_run",
+            "rollback.unknown_target_is_not_executed_or_installed",
             timely
                 && leaked.is_empty()
                 && !out.status.success()
-                && reports(&link) == format!("vox {VERSION}")
+                && reports(&link) == format!("vox {next}")
                 && std::fs::read(&previous).unwrap_or_default() == planted
                 && !link.with_file_name(".vox-rollback.partial").exists()
                 && std::fs::read(data.join(".daemon/lock")).unwrap_or_default() == daemon
-                && text.contains("the retained previous vox")
-                && text.contains("it is not put back")
-                && text.contains(&format!("version `{need}' not found"))
-                && text.contains("there is nothing to roll back to"),
+                && text.contains("rollback compatibility cannot be established")
+                && text.contains("current installation and data unchanged"),
             text,
         ));
     }
@@ -4294,10 +4290,11 @@ fn an_update_and_rollback_leave_one_launchable_vox() {
             said(&rollback)
         );
         claims.push(claim(
-            "bundle.offline_rollback_restores_the_signed_bundle",
-            rollback.status.success()
-                && app_says(&active) == before_version
-                && reports(&helper) == format!("vox {before_version}")
+            "bundle.unknown_offline_rollback_preserves_the_signed_bundle",
+            !rollback.status.success()
+                && said(&rollback).contains("rollback compatibility cannot be established")
+                && app_says(&active) == after_version
+                && reports(&helper) == format!("vox {after_version}")
                 && signed(&active).is_ok()
                 && profile_intact(),
             said(&rollback),
@@ -4305,19 +4302,9 @@ fn an_update_and_rollback_leave_one_launchable_vox() {
         let opened = opened_bundle("us.vox.app", &home.join("data"), &home.join("config"), home)
             .unwrap_or_else(|e| panic!("APPARATUS: {e}"));
         claims.push(claim(
-            "bundle.identifier_launches_the_signed_rollback",
+            "bundle.identifier_still_launches_the_signed_updated_bundle",
             opened.ok && opened.path.as_deref() == Some(active.as_path()),
             format!("selected={:?}, error={:?}", opened.path, opened.error),
-        ));
-        let reversed = vox(&helper, home, &["update", "--rollback"], &offline);
-        claims.push(claim(
-            "bundle.second_offline_rollback_restores_signed_candidate",
-            reversed.status.success()
-                && app_says(&active) == after_version
-                && reports(&helper) == format!("vox {after_version}")
-                && signed(&active).is_ok()
-                && profile_intact(),
-            said(&reversed),
         ));
         receipts.insert(
             scenario.to_owned(),

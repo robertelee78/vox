@@ -781,12 +781,12 @@ The Linux form runs unprivileged in a network namespace and is an ordinary proof
 
 `update_proof`'s blocking test, `vox_update_replaces_an_install_it_owns_and_refuses_the_rest`, measures this build's refusals, record lookup, `--check` and `--rollback` with nothing to roll back to, and is not optional. Its half that needs another compiled version is optional; see the next section but one.
 
-### Rollback to a published older CLI (macOS, RG-9)
+### Unknown rollback preserves the installation and daemon (macOS)
 
-`a_rollback_survives_a_power_loss_proof::a_rollback_to_an_older_release_restarts_its_running_daemon`
-proves that a scratch standalone `vox update --rollback` replaces both hand-started and
-client-started daemons when the older release lacks `--replace-pid`. It needs a genuine
-published binary older than this build, so it is optional and blocks neither CI nor release.
+`a_rollback_survives_a_power_loss_proof::an_unknown_rollback_preserves_its_running_daemon`
+checks that a scratch standalone `vox update --rollback` refuses unknown compatibility before
+replacing the installation or either a hand-started or client-started daemon. It retains a genuine
+published older binary but never starts it on the account's data.
 `VOX_PROOF_OLDER_BINARY` is separate from the newer `VOX_PROOF_NEXT_BINARY` fixture.
 Without `optional-proofs`, its stand-in prints `OPTIONAL PROOF NOT RUN`.
 
@@ -806,7 +806,7 @@ chmod +x "$older/vox-aarch64-apple-darwin"
 VOX_PROOF_OLDER_BINARY="$older/vox-aarch64-apple-darwin" \
 cargo test --release -p vox-tui --features test-knobs,optional-proofs \
   --test a_rollback_survives_a_power_loss_proof \
-  a_rollback_to_an_older_release_restarts_its_running_daemon \
+  an_unknown_rollback_preserves_its_running_daemon \
   -- --ignored --exact --nocapture
 ```
 
@@ -827,7 +827,7 @@ product process uses the proof's scratch HOME and data/config roots. None reads
 | Proof | Helps troubleshoot |
 |---|---|
 | `a_rollback_survives_a_power_loss_proof::an_interrupted_rollback_is_finished_by_the_next_one` | A rollback cut short between its renames is refused afterwards ("no previous vox was retained") instead of finished, or a leftover copy is installed (#242). |
-| `update_proof::vox_update_moves_an_install_it_owns_to_another_compiled_version_and_back` | `vox update --rollback` to another version ignores `VOX_NO_SHELL_SETUP`; on macOS, a controlled Vox.app bundle is not updated, rolled back and rolled back again as a whole, or a forged record changes it (ADR-014 M-29). macOS also needs `codesign`, `ditto` and `PlistBuddy`. |
+| `update_proof::vox_update_preserves_an_install_when_rollback_compatibility_is_unknown` | Unknown `vox update --rollback` compatibility changes the active installation or shell setup rather than refusing; on macOS, the same refusal must preserve the updated whole bundle. macOS also needs `codesign`, `ditto` and `PlistBuddy`. |
 | `update_proof::an_update_restarts_its_daemon_and_uses_a_different_local_version` | After `vox update` the daemon is not restarted onto the new version, or a node is left detached without being named (ADR-034 UP-1, UP-2). |
 | `update_proof::a_client_uses_another_package_version_with_the_same_control_protocol` | A client of another package version with the same control protocol is refused by the daemon (ADR-041 RS-12). |
 | `update_proof::a_claim_is_still_held_after_the_package_version_changes` | A claim made before an update is no longer held by its session afterwards (ADR-041 RS-10). |
