@@ -1677,10 +1677,13 @@ fn render_members(
                     theme::fg(theme::TEXT_SECONDARY),
                 )));
                 if let Some(warning) = &m.software_warning {
-                    lines.push(Line::from(Span::styled(
-                        format!("    {warning}"),
-                        theme::fg(theme::TEXT_SECONDARY),
-                    )));
+                    lines.extend(wrap(
+                        Line::from(Span::styled(
+                            format!("    {warning}"),
+                            theme::fg(theme::TEXT_SECONDARY),
+                        )),
+                        usize::from(area.width.saturating_sub(2).max(1)),
+                    ));
                 }
             }
             // The selected member's card (ADR-028 K-1, L-9): its fingerprint whole and grouped,
