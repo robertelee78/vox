@@ -866,6 +866,28 @@ impl ChannelDetail {
     }
 }
 
+pub use crate::node::presentation::{version_warning, PeerSoftware};
+
+/// Bounded descriptive observation from the selected local node. An unsupported daemon
+/// yields no observation at all, distinct from a supported daemon with no connected peers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSoftwareObservation {
+    /// The hosting application's own reported release, not a remote peer's version.
+    pub application_release: Option<String>,
+    /// Current connections in fingerprint order, with explicit unknown metadata.
+    pub peers: Vec<(Digest32, Option<PeerSoftware>)>,
+}
+
+impl PeerSoftwareObservation {
+    /// Metadata of this current connection, if successfully authenticated and decoded.
+    pub fn peer(&self, peer: &Digest32) -> Option<&PeerSoftware> {
+        self.peers
+            .binary_search_by_key(peer, |(id, _)| *id)
+            .ok()
+            .and_then(|i| self.peers[i].1.as_ref())
+    }
+}
+
 /// The node's latest-wins view (published over a `watch`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NodeView {
@@ -916,6 +938,10 @@ pub struct NodeView {
     pub trusted: Vec<(Digest32, String)>,
     /// Authenticated remote self-names, held only in memory; never keyring or authority.
     pub presented: Vec<(Digest32, String)>,
+    /// Application-owned local metadata, never inferred for a remote peer.
+    pub application_info: Option<crate::node::presentation::ApplicationInfo>,
+    /// Current authenticated connections in fingerprint order; absent metadata stays unknown.
+    pub peer_software: Vec<(Digest32, Option<crate::node::presentation::PeerSoftware>)>,
     /// The keyring entries that carry drive (ADR-028 K-14), in fingerprint order; every other
     /// entry in [`NodeView::trusted`] grants read.
     pub drive: Vec<Digest32>,

@@ -59,6 +59,12 @@ pub struct MemberView {
     pub machine: Option<String>,
     /// Pending or unavailable is distinct from a complete scan with no platform claim.
     pub machine_note: Option<String>,
+    /// Current authenticated connection metadata, unknown when absent.
+    pub software: Option<vox_core::node::api::PeerSoftware>,
+    /// False when this daemon's optional metadata operation is unsupported or unavailable.
+    pub software_observation_supported: bool,
+    /// Informational only; never part of health, consent or key status.
+    pub software_warning: Option<String>,
 }
 
 /// One line the timeline tells about the room, not a message (ADR-028 E-5).

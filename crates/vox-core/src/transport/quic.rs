@@ -1632,7 +1632,7 @@ fn finish_connection(
         dropped: None,
         tracked: None,
         introduced: Mutex::new(std::collections::BTreeSet::new()),
-        other_version: std::sync::atomic::AtomicBool::new(false),
+        other_version: Mutex::new(None),
     })
 }
 
@@ -1711,8 +1711,8 @@ pub struct VoxConnection {
     /// The rooms whose request streams the peer has answered on this connection: it knows this
     /// node there, so later requests open without this node's board record (ledger 91).
     introduced: Mutex<std::collections::BTreeSet<Digest32>>,
-    /// The peer opened a history stream here with another Vox version's preamble (R10).
-    other_version: std::sync::atomic::AtomicBool,
+    /// The unsupported history protocol the peer actually reported on this connection.
+    other_version: Mutex<Option<u64>>,
 }
 
 impl Drop for VoxConnection {
@@ -2304,23 +2304,17 @@ impl VoxConnection {
         }
     }
 
-    /// The peer opened a history stream on this connection with another Vox version's preamble
-    /// (R10).
-    pub(crate) fn note_other_version(&self) {
-        self.other_version
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+    /// Remember an actually decoded history protocol, not an application release.
+    pub(crate) fn note_other_version(&self, protocol: u64) {
+        *lock(&self.other_version) = Some(protocol);
     }
-    /// The peer completed a current-version exchange on this connection: what it spoke before
-    /// no longer explains a later failure (R11).
+    /// A completed current-protocol exchange retires the older refusal evidence.
     pub(crate) fn retire_other_version(&self) {
-        self.other_version
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *lock(&self.other_version) = None;
     }
-    /// Whether the peer spoke another Vox version's history preamble on this connection: what
-    /// this node's failed exchanges with it then come to (R11).
-    pub(crate) fn other_version(&self) -> bool {
-        self.other_version
-            .load(std::sync::atomic::Ordering::Relaxed)
+    /// The unsupported history protocol observed on this exact connection, if any.
+    pub(crate) fn other_version(&self) -> Option<u64> {
+        *lock(&self.other_version)
     }
 
     /// The TLS key-exchange group this session negotiated, as rustls observed it in the

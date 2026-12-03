@@ -802,6 +802,16 @@ pub struct Member {
     /// D-5, W-4): that the key waits, and why, or that it runs an older Vox. As `vox room roster`
     /// says it.
     pub key_waits: Option<String>,
+    /// Unknown is distinct from an observed release; never copied from the local greeting.
+    pub software_release: Option<String>,
+    /// Peer-reported history protocol; descriptive, not permission to bypass its decoder.
+    pub software_history_protocol: Option<u64>,
+    /// Application-owned claim-rules information; existing actual validation is independent.
+    pub software_claim_rules: Option<String>,
+    /// False when the daemon's optional observation is unsupported or unavailable.
+    pub software_observation_supported: bool,
+    /// Unequal known releases only; informational and outside unhealthy.
+    pub software_warning: Option<String>,
 }
 
 /// One saved-room membership projection, with its actual freshness.
@@ -4094,6 +4104,7 @@ impl VoxClient {
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            let software = c.peer_software().await.ok().flatten();
             let members = match ask(c, &Request::Roster { channel_id }).await? {
                 Frame::Members { members } => members,
                 other => return Err(unexpected(&other)),
@@ -4105,11 +4116,27 @@ impl VoxClient {
                 };
             Ok(members
                 .into_iter()
-                .map(|m| Member {
-                    presented_name: presented.get(&m).cloned().unwrap_or_default(),
-                    fingerprint: b32_encode(&m),
-                    name: names.get(&m).cloned().unwrap_or_default(),
-                    key_waits: waits.get(&m).cloned(),
+                .map(|m| {
+                    let metadata = software
+                        .as_ref()
+                        .and_then(|observation| observation.peer(&m));
+                    Member {
+                        presented_name: presented.get(&m).cloned().unwrap_or_default(),
+                        fingerprint: b32_encode(&m),
+                        name: names.get(&m).cloned().unwrap_or_default(),
+                        key_waits: waits.get(&m).cloned(),
+                        software_release: metadata.and_then(|s| s.application.release.clone()),
+                        software_history_protocol: metadata.map(|s| s.history_protocol),
+                        software_claim_rules: metadata
+                            .and_then(|s| s.application.claim_rules.clone()),
+                        software_observation_supported: software.is_some(),
+                        software_warning: vox_core::node::api::version_warning(
+                            software
+                                .as_ref()
+                                .and_then(|observation| observation.application_release.as_deref()),
+                            metadata.and_then(|s| s.application.release.as_deref()),
+                        ),
+                    }
                 })
                 .collect())
         })
@@ -4132,6 +4159,7 @@ impl VoxClient {
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            let software = c.peer_software().await.ok().flatten();
             let (instance, members, inbound, waits, failure) =
                 match ask(c, &Request::MemberObservation { channel_id }).await? {
                     Frame::MemberObservation {
@@ -4148,11 +4176,27 @@ impl VoxClient {
                 instance: instance.to_vec(),
                 members: members
                     .into_iter()
-                    .map(|m| Member {
-                        presented_name: presented.get(&m).cloned().unwrap_or_default(),
-                        fingerprint: b32_encode(&m),
-                        name: names.get(&m).cloned().unwrap_or_default(),
-                        key_waits: waits.get(&m).cloned(),
+                    .map(|m| {
+                        let metadata = software
+                            .as_ref()
+                            .and_then(|observation| observation.peer(&m));
+                        Member {
+                            presented_name: presented.get(&m).cloned().unwrap_or_default(),
+                            fingerprint: b32_encode(&m),
+                            name: names.get(&m).cloned().unwrap_or_default(),
+                            key_waits: waits.get(&m).cloned(),
+                            software_release: metadata.and_then(|s| s.application.release.clone()),
+                            software_history_protocol: metadata.map(|s| s.history_protocol),
+                            software_claim_rules: metadata
+                                .and_then(|s| s.application.claim_rules.clone()),
+                            software_observation_supported: software.is_some(),
+                            software_warning: vox_core::node::api::version_warning(
+                                software.as_ref().and_then(|observation| {
+                                    observation.application_release.as_deref()
+                                }),
+                                metadata.and_then(|s| s.application.release.as_deref()),
+                            ),
+                        }
                     })
                     .collect(),
                 inbound: inbound.iter().map(b32_encode).collect(),

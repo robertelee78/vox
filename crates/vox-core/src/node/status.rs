@@ -393,6 +393,10 @@ impl GatewayFamily {
 /// Everything `vox status` shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusReport {
+    /// Current authenticated software observations; unknown is not equal or incompatible.
+    pub peer_software: Vec<(Digest32, Option<crate::node::api::PeerSoftware>)>,
+    /// Application-owned local release, absent for legitimate standalone embedders.
+    pub application_release: Option<String>,
     /// Why the sync lanes stand as they do, pre-rendered JSON (ADR-038 FX-16): slots, budget
     /// lanes, the bounded lane's flow slots, the history request and each port's last start.
     pub lanes: String,
@@ -605,6 +609,40 @@ impl StatusReport {
         let mut j = String::from("{\"status\":\"Ready\",");
         let _ = write!(j, "\"now_ms\":{},", self.now);
         let _ = write!(j, "\"not_receiving_after_ms\":{},", NOT_RECEIVING_AFTER);
+        let _ = write!(
+            j,
+            "\"application_release\":{},",
+            self.application_release
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), q)
+        );
+        let _ = write!(j, "\"peer_software\":[{}],", list(self.peer_software.iter().map(|(peer, software)| {
+            let release = software.as_ref().and_then(|s| s.application.release.as_deref());
+            let rules = software.as_ref().and_then(|s| s.application.claim_rules.as_deref());
+            format!("{{\"peer\":{},\"application_release\":{},\"history_protocol\":{},\"claim_rules\":{}}}",
+                q(&b32_encode(peer)), release.map_or_else(|| "null".to_owned(), q),
+                software.as_ref().map_or_else(|| "null".to_owned(), |s| s.history_protocol.to_string()),
+                rules.map_or_else(|| "null".to_owned(), q))
+        })));
+        let _ = write!(
+            j,
+            "\"version_warnings\":[{}],",
+            list(self.peer_software.iter().filter_map(|(peer, software)| {
+                crate::node::api::version_warning(
+                    self.application_release.as_deref(),
+                    software
+                        .as_ref()
+                        .and_then(|s| s.application.release.as_deref()),
+                )
+                .map(|message| {
+                    format!(
+                        "{{\"peer\":{},\"message\":{}}}",
+                        q(&b32_encode(peer)),
+                        q(&message)
+                    )
+                })
+            }))
+        );
         let _ = write!(j, "\"full_flushes\":{},", super::store::full_flushes());
         let _ = write!(j, "\"log_path\":{},", q(&self.log_path));
         let _ = write!(
@@ -663,8 +701,13 @@ impl StatusReport {
         );
         let rooms = self.rooms.iter().map(|r| {
             let members = r.members.iter().map(|m| {
+                let software = self.peer_software.binary_search_by_key(&m.id, |(peer, _)| *peer)
+                    .ok().and_then(|i| self.peer_software[i].1.as_ref());
+                let release = if m.me { self.application_release.as_deref() }
+                    else { software.and_then(|s| s.application.release.as_deref()) };
+                let warning = crate::node::api::version_warning(self.application_release.as_deref(), release);
                 format!(
-                    "{{\"id\":{},\"me\":{},\"trusted\":{},\"connected\":{},\"daemon_answered\":{},\"advertised_through\":{},\"last_seen_ms\":{},\"last_sync_ms\":{},\"key_waits\":{},\"held_through\":{},\"holds_through\":{},\"verified_through\":{},\"missing_live_entries\":{},\"receipt_wait_ms\":{},\"key_delivery_pending\":{},\"not_shown\":{}}}",
+                    "{{\"id\":{},\"me\":{},\"trusted\":{},\"connected\":{},\"daemon_answered\":{},\"advertised_through\":{},\"last_seen_ms\":{},\"last_sync_ms\":{},\"key_waits\":{},\"held_through\":{},\"holds_through\":{},\"verified_through\":{},\"missing_live_entries\":{},\"receipt_wait_ms\":{},\"key_delivery_pending\":{},\"not_shown\":{},\"application_release\":{},\"history_protocol\":{},\"claim_rules\":{},\"version_warning\":{}}}",
                     q(&b32_encode(&m.id)),
                     m.me,
                     m.trusted,
@@ -680,7 +723,11 @@ impl StatusReport {
                     m.missing_live_entries(),
                     opt(m.receipt_wait_ms),
                     m.key_delivery_pending,
-                    m.not_shown.map_or_else(|| "null".to_owned(), q)
+                    m.not_shown.map_or_else(|| "null".to_owned(), q),
+                    release.map_or_else(|| "null".to_owned(), q),
+                    software.map_or_else(|| "null".to_owned(), |s| s.history_protocol.to_string()),
+                    software.and_then(|s| s.application.claim_rules.as_deref()).map_or_else(|| "null".to_owned(), q),
+                    warning.as_deref().map_or_else(|| "null".to_owned(), q)
                 )
             });
             let frozen = list(r.frozen.iter().map(|d| q(&b32_encode(d))));

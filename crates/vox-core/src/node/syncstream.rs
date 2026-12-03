@@ -15,9 +15,8 @@ pub(crate) enum Opening {
     Request(Preamble),
     /// A valid legacy preamble, which the caller refuses explicitly.
     Legacy,
-    /// A history preamble of another Vox version, naming this room (R10): the caller refuses it
-    /// and says so on that member's sync row (R11).
-    OtherVersion(Digest32),
+    /// A different history security protocol, naming an unverified room.
+    OtherVersion { room: Digest32, protocol: u64 },
 }
 
 pub(crate) async fn read_request_preamble(recv: &mut quinn::RecvStream) -> Result<Opening> {
@@ -32,7 +31,7 @@ pub(crate) async fn read_request_preamble(recv: &mut quinn::RecvStream) -> Resul
         return match Preamble::decode(&bytes) {
             Ok(preamble) => Ok(Opening::Request(preamble)),
             Err(error) => Preamble::other_version(&bytes)
-                .map(Opening::OtherVersion)
+                .map(|(room, protocol)| Opening::OtherVersion { room, protocol })
                 .ok_or(error),
         };
     }

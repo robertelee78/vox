@@ -326,6 +326,8 @@ const T_TRUST_LIST: u64 = 16;
 const T_PRESENTATION: u64 = 7960;
 const T_PRESENTATIONS: u64 = 7961;
 const T_PRESENTED: u64 = 7962;
+const T_PEER_SOFTWARE_REQ: u64 = 14540;
+const T_PEER_SOFTWARE: u64 = 14541;
 // Setting a room's retention deletes what is already stored (ADR-023 decision 2), so it is an
 // operator decision like the keyring and carries the identity passphrase the same way.
 const T_RETENTION: u64 = 23;
@@ -1244,6 +1246,11 @@ pub enum Request {
     /// Paged remote presentation metadata, independent of the sealed keyring.
     Presentations {
         /// Last fingerprint of the previous page.
+        after: Option<Digest32>,
+    },
+    /// Current authenticated peer software, independent of names and trust.
+    PeerSoftware {
+        /// Last fingerprint on the preceding bounded page.
         after: Option<Digest32>,
     },
     /// Read sealed local aliases and grants, distinct from remote presentations.
@@ -2222,6 +2229,11 @@ impl Request {
                     .uint(T_PRESENTATIONS)
                     .bytes(after.as_ref().map_or(&[][..], |d| &d[..]));
             }
+            Request::PeerSoftware { after } => {
+                e.array(2)
+                    .uint(T_PEER_SOFTWARE_REQ)
+                    .bytes(after.as_ref().map_or(&[][..], |d| &d[..]));
+            }
             Request::TrustList {
                 identity_passphrase,
                 after,
@@ -2872,6 +2884,11 @@ impl Request {
                 let after = optional_digest(&mut d)?;
                 d.finish()?;
                 Ok(Request::Presentations { after })
+            }
+            (T_PEER_SOFTWARE_REQ, 2) => {
+                let after = optional_digest(&mut d)?;
+                d.finish()?;
+                Ok(Request::PeerSoftware { after })
             }
             // The unpaged form, as for `Rooms` above.
             (T_TRUST_LIST, 2) => {
@@ -3650,6 +3667,13 @@ pub enum Frame {
         /// Fingerprints and authenticated self-names in fingerprint order.
         entries: Vec<(Digest32, String)>,
     },
+    /// Bounded current-connection metadata; None values explicitly mean unknown.
+    PeerSoftware {
+        /// The selected node's application-owned local release.
+        application_release: Option<String>,
+        /// Current connections, sorted by fingerprint; None metadata means unknown.
+        entries: Vec<(Digest32, Option<crate::node::api::PeerSoftware>)>,
+    },
     /// Sealed local aliases and their grants.
     Trusted {
         /// `(fingerprint, petname, capability)` in fingerprint order (ADR-028 K-14).
@@ -4109,6 +4133,37 @@ impl Frame {
                 e.array(2).uint(T_PRESENTED).array(entries.len());
                 for (id, name) in entries {
                     e.array(2).bytes(id).text(name);
+                }
+            }
+            Frame::PeerSoftware {
+                application_release,
+                entries,
+            } => {
+                e.array(3).uint(T_PEER_SOFTWARE);
+                if let Some(release) = application_release {
+                    e.text(release);
+                } else {
+                    e.null();
+                }
+                e.array(entries.len());
+                for (peer, software) in entries {
+                    e.array(2).bytes(peer);
+                    if let Some(software) = software {
+                        e.array(3);
+                        if let Some(release) = &software.application.release {
+                            e.text(release);
+                        } else {
+                            e.null();
+                        }
+                        e.uint(software.history_protocol);
+                        if let Some(rules) = &software.application.claim_rules {
+                            e.text(rules);
+                        } else {
+                            e.null();
+                        }
+                    } else {
+                        e.null();
+                    }
                 }
             }
             Frame::Trusted { entries } => {
@@ -5726,6 +5781,47 @@ fn decode_body(d: &mut Decoder<'_>, tag: u64, n: usize) -> Result<Frame> {
                 entries.push((digest(d)?, d.text()?.to_owned()));
             }
             return Ok(Frame::Presented { entries });
+        }
+        (T_PEER_SOFTWARE, 3) => {
+            let application_release = crate::node::presentation::read_field(d)?;
+            let n = d.array()?;
+            if n > PAGE_ENTRIES {
+                return Err(Error::MalformedIpc("peer software page too large"));
+            }
+            let mut entries = Vec::with_capacity(n);
+            let mut previous = None;
+            for _ in 0..n {
+                if d.array()? != 2 {
+                    return Err(Error::MalformedIpc("peer software row"));
+                }
+                let peer = digest(d)?;
+                if previous.is_some_and(|p| p >= peer) {
+                    return Err(Error::MalformedIpc("peer software page not sorted"));
+                }
+                previous = Some(peer);
+                let software = if d.null() {
+                    None
+                } else {
+                    if d.array()? != 3 {
+                        return Err(Error::MalformedIpc("peer software metadata"));
+                    }
+                    let release = crate::node::presentation::read_field(d)?;
+                    let history_protocol = d.uint()?;
+                    let claim_rules = crate::node::presentation::read_field(d)?;
+                    Some(crate::node::api::PeerSoftware {
+                        application: crate::node::actor::ApplicationInfo {
+                            release,
+                            claim_rules,
+                        },
+                        history_protocol,
+                    })
+                };
+                entries.push((peer, software));
+            }
+            return Ok(Frame::PeerSoftware {
+                application_release,
+                entries,
+            });
         }
         (T_TRUSTED, 2) => {
             let count = d
@@ -7610,6 +7706,7 @@ async fn serve_requests(
                 | Frame::MemberConsents { .. }
                 | Frame::Trusted { .. }
                 | Frame::Presented { .. }
+                | Frame::PeerSoftware { .. }
                 | Frame::Rooms { .. }
                 | Frame::Services { .. }
                 | Frame::Shares { .. }
@@ -8848,6 +8945,13 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
                 (*fp, name.len())
             }),
         },
+        Request::PeerSoftware { after } => {
+            let view = handle.view();
+            Frame::PeerSoftware {
+                application_release: view.application_info.and_then(|a| a.release),
+                entries: page(view.peer_software, after, |(fp, _)| (*fp, 192)),
+            }
+        }
         Request::TrustList { after, .. } => {
             handle.reconcile_local_folders();
             // Never an empty list for a keyring that is not known: every reader (`vox trust
@@ -11038,6 +11142,51 @@ impl IpcClient {
                     all.extend(entries);
                 }
                 _ => return Ok(Vec::new()),
+            }
+        }
+    }
+
+    /// None means this daemon does not support the observation, not a known empty cache.
+    pub async fn peer_software(&self) -> Result<Option<crate::node::api::PeerSoftwareObservation>> {
+        // An older daemon may close an unrecognized operation's connection. Keep optional
+        // metadata off the caller's working connection, and pin this observation's attachment.
+        let mut client = if let Some(node) = &self.node {
+            Self::open_at(&NodeSocket::one_shot(self.path.clone(), node.clone())).await?
+        } else {
+            Self::open(&self.path).await?
+        };
+        if client.me != self.me || client.attachment != self.attachment {
+            return Err(Error::MalformedIpc("peer software attachment changed"));
+        }
+        client.answer_within = self.answer_within;
+        let mut all = Vec::new();
+        let mut after = None;
+        loop {
+            match client.request(&Request::PeerSoftware { after }).await? {
+                Frame::PeerSoftware {
+                    application_release,
+                    entries,
+                } => {
+                    let Some(last) = entries.last() else {
+                        return Ok(Some(crate::node::api::PeerSoftwareObservation {
+                            application_release,
+                            peers: all,
+                        }));
+                    };
+                    if after.is_some_and(|a| entries.first().is_some_and(|first| first.0 <= a)) {
+                        return Err(Error::MalformedIpc("peer software page did not advance"));
+                    }
+                    after = Some(last.0);
+                    all.extend(entries);
+                    if all.len() > 4096 {
+                        return Err(Error::MalformedIpc("peer software cache too large"));
+                    }
+                }
+                Frame::Error { reason } if reason == Error::UnknownIpcRequest.to_string() => {
+                    return Ok(None)
+                }
+                Frame::Error { .. } => return Err(Error::MalformedIpc("peer software refused")),
+                _ => return Err(Error::MalformedIpc("unexpected peer software reply")),
             }
         }
     }

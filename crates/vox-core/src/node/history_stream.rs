@@ -394,8 +394,10 @@ fn spoken_version() -> u64 {
 /// What `vox status` says on a member's sync row while that member's computer speaks another
 /// history preamble version (R10, R11): this node refused its preamble, or it refused this
 /// node's. Said of that computer only: the room's other computers may still exchange.
-pub(crate) const OTHER_VERSION: &str = "that computer runs another Vox version; this computer \
-     exchanges no history or keys with it until both run the same version";
+pub(crate) const OTHER_VERSION: &str = "history protocol/security requirements differ; the peer \
+     refused this computer's history protocol (remote protocol not reported); this computer \
+     requires history protocol 3 (forward-only keys); no history or keys are exchanged with that \
+     computer; update to releases supporting the same history protocol";
 
 impl Preamble {
     pub fn encode(self) -> Vec<u8> {
@@ -425,10 +427,10 @@ impl Preamble {
         if other_taken {
             eprintln!("test-knobs: preamble-any mutant engaged: took a version-{version} preamble");
         } else if version != spoken_version() {
-            return Err(invalid(
-                "history preamble version: the other computer runs another Vox version; this \
-                 computer exchanges no history or keys with it until both run the same version",
-            ));
+            return Err(Error::HistoryProtocolMismatch {
+                local: spoken_version(),
+                remote: version,
+            });
         }
         let room = digest(&mut d)?;
         let epoch = d.uint()?;
@@ -451,16 +453,16 @@ impl Preamble {
         })
     }
 
-    /// The room a preamble of another Vox version names, so its refusal is said on that
-    /// member's sync row (R10, R11); `None` for a preamble of this node's version or bytes that
-    /// are not a preamble. The room is the sender's claim: the caller checks it.
-    pub(crate) fn other_version(bytes: &[u8]) -> Option<Digest32> {
+    /// A different history protocol's room and actual protocol number. The room is
+    /// unverified sender input: the caller checks membership before reporting a refusal.
+    pub(crate) fn other_version(bytes: &[u8]) -> Option<(Digest32, u64)> {
         let mut d = Decoder::new(bytes);
         arity(&mut d, 6).ok()?;
-        if d.uint().ok()? == spoken_version() {
+        let protocol = d.uint().ok()?;
+        if protocol == spoken_version() {
             return None;
         }
-        digest(&mut d).ok()
+        Some((digest(&mut d).ok()?, protocol))
     }
 }
 

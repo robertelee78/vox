@@ -180,6 +180,7 @@ pub struct DaemonCore {
     service_window_rows: Vec<(Digest32, vox_core::node::channel::Share)>,
 
     presented: Vec<(Digest32, String)>,
+    peer_software: Option<vox_core::node::api::PeerSoftwareObservation>,
     /// Storage failures by room id; a recovery replaces the failure with a notice.
     room_save_errors: BTreeMap<Digest32, String>,
     recovered_rooms: BTreeSet<String>,
@@ -624,6 +625,7 @@ impl DaemonCore {
             service_window_next: 0,
             service_window_rows: Vec::new(),
             presented: Vec::new(),
+            peer_software: None,
             room_save_errors: BTreeMap::new(),
             recovered_rooms: BTreeSet::new(),
             asked: None,
@@ -1043,6 +1045,7 @@ impl DaemonCore {
         self.invalidate_attention();
         self.session_instance = None;
         self.conn = None;
+        self.peer_software = None;
         self.active = None;
         self.timeline = None;
         self.member_platforms = None;
@@ -1515,6 +1518,9 @@ impl DaemonCore {
         {
             self.presented = names;
         }
+        self.peer_software = until_stopped(&self.rt, &self.stop, conn.client.peer_software())
+            .and_then(Result::ok)
+            .flatten();
         match answer {
             Ok(reply) => match NodeSnapshot::from_bytes(&reply) {
                 Ok(Some(s)) => {
@@ -3351,8 +3357,24 @@ impl DaemonCore {
                         .iter()
                         .map(|m| {
                             let is_me = me == Some(*m);
+                            let software = self
+                                .peer_software
+                                .as_ref()
+                                .and_then(|observation| observation.peer(m))
+                                .cloned();
+                            let software_warning = vox_core::node::api::version_warning(
+                                self.peer_software.as_ref().and_then(|observation| {
+                                    observation.application_release.as_deref()
+                                }),
+                                software
+                                    .as_ref()
+                                    .and_then(|s| s.application.release.as_deref()),
+                            );
                             MemberView {
                                 id: *m,
+                                software,
+                                software_warning,
+                                software_observation_supported: self.peer_software.is_some(),
                                 machine: self
                                     .member_platforms
                                     .as_ref()

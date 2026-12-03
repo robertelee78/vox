@@ -7356,8 +7356,7 @@ fn a_computer_on_an_older_vox_exchanges_nothing_until_it_updates() {
     let reads = |i: usize, room: &str, text: &str| -> bool {
         run(i, &["room", "read", room], "").1.contains(text)
     };
-    let other_version = "that computer runs another Vox version; this computer exchanges no \
-                         history or keys with it until both run the same version";
+    let other_version = "history protocol/security";
     let engaged = |daemons: &[Option<Daemon>]| -> Vec<String> {
         daemons
             .iter()
@@ -7485,9 +7484,13 @@ fn a_computer_on_an_older_vox_exchanges_nothing_until_it_updates() {
         let mut shown = None;
         let told = wait_until(RETURN_WITHIN, || {
             shown = sync_row(i, of);
-            shown
-                .as_deref()
-                .is_some_and(|row| row.contains(other_version))
+            shown.as_deref().is_some_and(|row| {
+                row.contains(other_version)
+                    && row.contains("this computer requires")
+                    && row.contains("no history or keys are exchanged")
+                    && row.contains("update to releases supporting the same history protocol")
+                    && !row.contains("both run the same version")
+            })
         });
         println!(
             "[proof] mixed: {}'s `vox status` says of {}: {shown:?}",
@@ -7495,9 +7498,9 @@ fn a_computer_on_an_older_vox_exchanges_nothing_until_it_updates() {
         );
         assert!(
             told,
-            "PRODUCT: {}'s `vox status` never said, on {}'s sync row, that {} runs another Vox \
-             version and nothing is exchanged with it until both run the same version (R10, \
-             R11); the row: {shown:?}",
+            "PRODUCT: {}'s `vox status` never said, on {}'s sync row, that {} has incompatible \
+             history protocol/security requirements and no history or keys are exchanged; \
+             the row: {shown:?}",
             names[i], names[of], names[of]
         );
     }

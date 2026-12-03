@@ -361,6 +361,18 @@ fn render(v: &Value) -> Result<String, AppError> {
         "{}",
         crate::ui::keyring_label(v.get("keyring_open_secs").and_then(Value::as_u64))
     );
+    for peer in arr("peer_software") {
+        let release = peer["application_release"].as_str().unwrap_or("unknown");
+        let _ = writeln!(o, "peer {}: Vox {release}", short(s(peer, "peer")));
+    }
+    for warning in arr("version_warnings") {
+        let _ = writeln!(
+            o,
+            "warning (informational), peer {}: {}",
+            short(s(warning, "peer")),
+            s(warning, "message")
+        );
+    }
     let unhealthy = arr("unhealthy");
     if unhealthy.is_empty() {
         if v["anchor_inventory_error"].as_str().is_none() {

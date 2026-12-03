@@ -863,6 +863,7 @@ fn net_event_name(e: &NetEvent) -> &'static str {
         NetEvent::Stream { .. } => "serving a stream",
         NetEvent::PresentationAsk { .. } => "signing node presentation",
         NetEvent::PresentationDone { .. } => "receiving node presentation",
+        NetEvent::PeerSoftwareDone { .. } => "receiving peer software",
         NetEvent::Connected { .. } => "filing a new connection",
         NetEvent::ConnectionClosed { .. } => "retiring work for a closed connection",
         NetEvent::BetterPath { .. } => "adopting a connection",
@@ -1025,10 +1026,14 @@ impl std::fmt::Debug for Bind {
     }
 }
 
+pub use crate::node::presentation::ApplicationInfo;
+
 /// Everything a node is configured with. [`Node::spawn_config`] takes it; the other
 /// constructors are shorthands for common shapes of it.
 #[derive(Clone)]
 pub struct NodeConfig {
+    /// Public application-owned software information. Standalone embedders may omit it.
+    pub application_info: Option<ApplicationInfo>,
     /// Shared by all nodes in the hosting daemon; standalone nodes own a private budget.
     pub history_budget: Arc<crate::node::history_budget::Budget>,
     /// The wall clock, in milliseconds (tests inject a fixed one).
@@ -1122,6 +1127,7 @@ impl NodeConfig {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            application_info: None,
             history_budget: crate::node::history_budget::Budget::new(),
             clock: crate::time::clock_with_test_skew(),
             // The system clock unless a proof set the test-only clock step (V210-64); the
@@ -1548,13 +1554,18 @@ enum NetEvent {
     },
     /// A peer connected inbound: it gets a sync schedule, due immediately.
     PresentationAsk {
-        nonce: Digest32,
+        ask: crate::node::presentation::Ask,
         send: quinn::SendStream,
     },
     PresentationDone {
         peer: Digest32,
         serial: u64,
         name: Option<String>,
+    },
+    PeerSoftwareDone {
+        peer: Digest32,
+        serial: u64,
+        software: Option<crate::node::presentation::PeerSoftware>,
     },
     Connected {
         /// The authenticated peer.
@@ -2139,11 +2150,11 @@ fn spawn_stream_loop(
     })
 }
 
-/// A member's computer opened a history stream with another Vox version's preamble (R10): its
-/// sync row here says so while it stands (R11). The room is the peer's unverified claim, so a
+/// A member opened with a different history security protocol: its sync row says the
+/// actual local and remote protocols. The room is the peer's unverified claim, so a
 /// row is written only for a room this node serves and a peer that is a member there whose
 /// removal is not applied (the check ordinary serving makes, `answer_off_actor`).
-async fn other_version_refused(net: &NodeNet, room: Digest32, peer: Digest32) {
+async fn other_version_refused(net: &NodeNet, room: Digest32, peer: Digest32, protocol: u64) {
     let Some(serving) = net.serving().cloned() else {
         return;
     };
@@ -2164,7 +2175,13 @@ async fn other_version_refused(net: &NodeNet, room: Digest32, peer: Digest32) {
     if matches!(removed, Ok(Ok(false))) {
         crate::node::status::SyncBook::with(&serving.book, room, peer, |counts| {
             counts.failed += 1;
-            counts.note_failure(crate::node::history_stream::OTHER_VERSION.to_owned());
+            counts.note_failure(
+                Error::HistoryProtocolMismatch {
+                    local: crate::node::history_stream::PREAMBLE_VERSION,
+                    remote: protocol,
+                }
+                .to_string(),
+            );
         });
     }
 }
@@ -2512,8 +2529,8 @@ async fn serve_typed(
             state.failures = 0;
             let tx = tx.clone();
             tokio::spawn(async move {
-                if let Ok(nonce) = crate::node::presentation::read_ask(&mut recv).await {
-                    let _ = tx.send(NetEvent::PresentationAsk { nonce, send }).await;
+                if let Ok(ask) = crate::node::presentation::read_ask(&mut recv).await {
+                    let _ = tx.send(NetEvent::PresentationAsk { ask, send }).await;
                 }
             });
         }
@@ -2548,9 +2565,9 @@ async fn serve_typed(
                     }
                     // R10: refused with the version code, so a peer that knows it can say why;
                     // said here on that member's row (R11).
-                    Ok(crate::node::syncstream::Opening::OtherVersion(room)) => {
-                        conn.note_other_version();
-                        other_version_refused(&net, room, peer).await;
+                    Ok(crate::node::syncstream::Opening::OtherVersion { room, protocol }) => {
+                        conn.note_other_version(protocol);
+                        other_version_refused(&net, room, peer, protocol).await;
                         let mut send = send;
                         crate::node::net::refuse_stream_because(
                             &mut send,
@@ -6816,6 +6833,8 @@ pub struct Node {
     /// Remote self-names remain separate from sealed local aliases (#796).
     presented: BTreeMap<Digest32, (String, std::time::Instant)>,
     presentation_due: BTreeMap<Digest32, (u64, std::time::Instant)>,
+    application_info: Option<ApplicationInfo>,
+    peer_software: BTreeMap<Digest32, (u64, Option<crate::node::presentation::PeerSoftware>)>,
     /// Every identity this node treats as an anchor: the configured set plus the
     /// anchors of each open channel. The peer policy is rebuilt from channel
     /// membership whenever channels change, and these are carried into it.
@@ -7521,6 +7540,7 @@ impl Node {
     ) -> crate::error::Result<(NodeHandle, tokio::task::JoinHandle<()>)> {
         let display_incarnation = crate::identity::rng::random_array::<32>()?;
         let NodeConfig {
+            application_info,
             history_budget,
             clock,
             millis_clock,
@@ -7536,6 +7556,7 @@ impl Node {
             serve_only,
             on_profile_wait,
         } = cfg;
+        let application_info = application_info.map(ApplicationInfo::checked).transpose()?;
         let profile_wait = move || {
             if let Some(notice) = &on_profile_wait {
                 notice();
@@ -7630,6 +7651,8 @@ impl Node {
             anchors,
             presented: BTreeMap::new(),
             presentation_due: BTreeMap::new(),
+            application_info,
+            peer_software: BTreeMap::new(),
             headless,
             anchor_boards,
             serve_only,
@@ -12458,7 +12481,7 @@ impl Node {
             NetEvent::BetterPath { conn } => {
                 self.adopt_connection(conn);
             }
-            NetEvent::PresentationAsk { nonce, send } => {
+            NetEvent::PresentationAsk { ask, send } => {
                 let name = self
                     .paths
                     .profile_dir
@@ -12467,14 +12490,36 @@ impl Node {
                     .unwrap_or("default");
                 if let Some(profile) = self.profile.as_ref() {
                     if let Ok(signer) = profile.signer() {
-                        if let Ok(frame) = crate::node::presentation::signed_answer(
-                            nonce,
-                            name,
-                            (self.millis_clock)(),
-                            signer,
-                        ) {
+                        let frame = match ask {
+                            crate::node::presentation::Ask::Name(nonce) => {
+                                crate::node::presentation::signed_answer(
+                                    nonce,
+                                    name,
+                                    (self.millis_clock)(),
+                                    signer,
+                                )
+                            }
+                            crate::node::presentation::Ask::Software(nonce) => {
+                                crate::node::presentation::signed_software(
+                                    nonce,
+                                    self.application_info.as_ref(),
+                                    signer,
+                                )
+                            }
+                        };
+                        if let Ok(frame) = frame {
                             tokio::spawn(crate::node::presentation::answer(send, frame));
                         }
+                    }
+                } else if let (crate::node::presentation::Ask::Software(nonce), Some(signer)) =
+                    (ask, self.headless.as_ref())
+                {
+                    if let Ok(frame) = crate::node::presentation::signed_software(
+                        nonce,
+                        self.application_info.as_ref(),
+                        signer.as_ref(),
+                    ) {
+                        tokio::spawn(crate::node::presentation::answer(send, frame));
                     }
                 }
             }
@@ -12498,6 +12543,24 @@ impl Node {
                         }
                         self.presented
                             .insert(peer, (name, std::time::Instant::now()));
+                    }
+                }
+            }
+            NetEvent::PeerSoftwareDone {
+                peer,
+                serial,
+                software,
+            } => {
+                if self
+                    .net
+                    .as_ref()
+                    .and_then(|n| n.manager().existing(&peer))
+                    .is_some_and(|conn| conn.serial() == serial)
+                {
+                    if let Some((observed_serial, value)) = self.peer_software.get_mut(&peer) {
+                        if *observed_serial == serial {
+                            *value = software;
+                        }
                     }
                 }
             }
@@ -12548,6 +12611,13 @@ impl Node {
                 }
             }
             NetEvent::ConnectionClosed { peer, serial } => {
+                if self
+                    .peer_software
+                    .get(&peer)
+                    .is_some_and(|(held, _)| *held == serial)
+                {
+                    self.peer_software.remove(&peer);
+                }
                 self.retire_parked_keys(Some((peer, serial)));
                 let current = self
                     .net
@@ -14358,6 +14428,7 @@ impl Node {
 
     fn adopt_connection(&mut self, conn: Arc<VoxConnection>) {
         self.note_peer_endpoint(&conn);
+        self.pull_presentation(conn.peer_id());
         let peer = conn.peer_id();
         if let Some(net) = self.net.as_ref().map(Arc::clone) {
             self.stream_loops.retain(|_, held| held.strong_count() > 0);
@@ -21303,6 +21374,11 @@ impl Node {
             .unwrap_or_default();
         let mut report = StatusReport {
             now,
+            application_release: self
+                .application_info
+                .as_ref()
+                .and_then(|a| a.release.clone()),
+            peer_software: self.peer_software_view(),
             log_path: self.paths.account().log_file().display().to_string(),
             refusals: self.decisions.recent(
                 crate::node::decisions::REFUSALS_SHOWN,
@@ -22001,11 +22077,64 @@ impl Node {
             .collect()
     }
 
+    fn peer_software_view(
+        &self,
+    ) -> Vec<(Digest32, Option<crate::node::presentation::PeerSoftware>)> {
+        let Some(net) = &self.net else {
+            return Vec::new();
+        };
+        let mut peers = net.manager().peers();
+        peers.sort_unstable();
+        peers.truncate(4096);
+        peers
+            .into_iter()
+            .map(|peer| {
+                let software = self
+                    .peer_software
+                    .get(&peer)
+                    .and_then(|(serial, software)| {
+                        net.manager()
+                            .existing(&peer)
+                            .filter(|c| c.serial() == *serial)
+                            .and_then(|_| software.clone())
+                    });
+                (peer, software)
+            })
+            .collect()
+    }
+
     fn pull_presentation(&mut self, peer: Digest32) {
         let Some(conn) = self.net.as_ref().and_then(|n| n.manager().existing(&peer)) else {
             return;
         };
         let serial = conn.serial();
+        self.peer_software.retain(|p, (s, _)| {
+            self.net
+                .as_ref()
+                .and_then(|n| n.manager().existing(p))
+                .is_some_and(|c| c.serial() == *s)
+        });
+        if !self.peer_software.contains_key(&peer) && self.peer_software.len() < 4096 {
+            self.peer_software.insert(peer, (serial, None));
+            let tx = self.net_tx.clone();
+            let software_conn = conn.clone();
+            tokio::spawn(async move {
+                let software = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    crate::node::presentation::pull_software(&software_conn),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                let _ = tx
+                    .send(NetEvent::PeerSoftwareDone {
+                        peer,
+                        serial,
+                        software,
+                    })
+                    .await;
+            });
+        }
         let now = std::time::Instant::now();
         if self
             .presentation_due
@@ -22462,6 +22591,8 @@ impl Node {
             forwards: Vec::new(),
             trusted: self.trust_rows(),
             presented: Vec::new(),
+            application_info: self.application_info.clone(),
+            peer_software: Vec::new(),
             drive: self
                 .trust
                 .iter()
@@ -23019,6 +23150,8 @@ impl Node {
                     .map(|(fp, (name, _))| (*fp, name.clone()))
                     .collect()
             },
+            application_info: self.application_info.clone(),
+            peer_software: self.peer_software_view(),
             drive,
             relayed_peers,
             relaying,

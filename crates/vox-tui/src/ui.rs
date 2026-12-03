@@ -1661,6 +1661,28 @@ fn render_members(
                     theme::fg(theme::TEXT_SECONDARY),
                 )));
             }
+            if m.trust != Trust::You {
+                let release = m
+                    .software
+                    .as_ref()
+                    .and_then(|s| s.application.release.as_deref())
+                    .unwrap_or("unknown");
+                let support = if m.software_observation_supported {
+                    ""
+                } else {
+                    " (metadata unavailable)"
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("    Vox {release}{support}"),
+                    theme::fg(theme::TEXT_SECONDARY),
+                )));
+                if let Some(warning) = &m.software_warning {
+                    lines.push(Line::from(Span::styled(
+                        format!("    {warning}"),
+                        theme::fg(theme::TEXT_SECONDARY),
+                    )));
+                }
+            }
             // The selected member's card (ADR-028 K-1, L-9): its fingerprint whole and grouped,
             // with its art beside it, never the art alone.
             if selected == Some(m.id) && focus {

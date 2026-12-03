@@ -2995,6 +2995,17 @@ private struct Inspector: View {
                                 .padding(.leading, Space.s20)
                                 .accessibilityIdentifier("member-key-waits-\(member.name)")
                         }
+                        Text("Vox \(member.softwareRelease ?? "unknown")"
+                             + (member.softwareObservationSupported ? "" : " (metadata unavailable)"))
+                            .secondaryText()
+                            .padding(.leading, Space.s20)
+                            .accessibilityIdentifier("member-software-" + member.id)
+                        if let warning = member.softwareWarning {
+                            Text(warning).secondaryText()
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.leading, Space.s20)
+                                .accessibilityIdentifier("member-software-warning-" + member.id)
+                        }
                         // The platform its node says it runs on (ADR-020 §4.9b): its claim, said
                         // as one.
                         if let platform = model.platforms[member.id] {
@@ -3162,6 +3173,16 @@ private struct StatusBar: View {
             Text("node \(model.node)")
             Text(model.peerWords)
             Text(model.keyring)
+            if model.daemonReachable && !model.versionWarnings.isEmpty {
+                Menu("\(model.versionWarnings.count) release differences") {
+                    ForEach(model.versionWarnings) { warning in
+                        Text("\(warning.peer.prefix(12)): \(warning.message)")
+                    }
+                }
+                .secondaryText()
+                .help("Informational only; matching Vox releases are recommended.")
+                .accessibilityIdentifier("status-release-differences")
+            }
             if hiddenProblems {
                 Button(model.problemWords) { model.showHealth() }
                     .buttonStyle(.plain)
@@ -3214,6 +3235,9 @@ private struct StatusBar: View {
                      model.keyring]
         if hiddenProblems {
             parts.append(model.problemWords)
+        }
+        if model.daemonReachable {
+            parts.append(contentsOf: model.versionWarnings.map { "\($0.peer.prefix(12)): \($0.message)" })
         }
         if model.notifying == false {
             parts.append("notifications off (System Settings, Notifications, Vox)")

@@ -2892,16 +2892,19 @@ impl Connection {
         }
     }
 
-    /// The peer's last failure, with the product's sentence, shown while it stands; `counted`:
-    /// the loop ended with it, one `failed`. With a computer of another Vox version, any failed
-    /// exchange is that (R10, R11): it opened here with another version's preamble, or it refused
-    /// this node's.
+    /// Failed exchange, with actual observed history protocol numbers where available.
+    /// A bare protocol refusal cannot reveal the remote protocol; do not invent a release.
     fn failure(&self, error: &Error, counted: bool) {
-        let why = if self.conn.other_version()
-            || matches!(
-                error,
-                Error::PeerRefused(crate::wire::WireError::ProtocolVersionUnsupported)
-            ) {
+        let why = if let Some(remote) = self.conn.other_version() {
+            Error::HistoryProtocolMismatch {
+                local: super::PREAMBLE_VERSION,
+                remote,
+            }
+            .to_string()
+        } else if matches!(
+            error,
+            Error::PeerRefused(crate::wire::WireError::ProtocolVersionUnsupported)
+        ) {
             super::OTHER_VERSION.to_owned()
         } else {
             error.to_string()

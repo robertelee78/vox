@@ -136,6 +136,11 @@ final class NodeModel: ObservableObject {
         var trustsYou = false
         /// Why this node's key for it here waits, if it does (ADR-030 D-5, W-4).
         var keyWaits: String?
+        var softwareRelease: String?
+        var softwareHistoryProtocol: UInt64?
+        var softwareClaimRules: String?
+        var softwareObservationSupported = false
+        var softwareWarning: String?
     }
 
     let node: String
@@ -1234,10 +1239,17 @@ final class NodeModel: ObservableObject {
         let unhealthy: [HealthNotice]
         let recovered: [HealthNotice]?
         let log_path: String?
+        let version_warnings: [VersionWarning]?
+    }
+    struct VersionWarning: Decodable, Identifiable, Equatable {
+        let peer: String
+        let message: String
+        var id: String { peer }
     }
     @Published private(set) var health: [HealthNotice] = []
     @Published private(set) var recovered: [HealthNotice] = []
     @Published private(set) var logPath: String?
+    @Published private(set) var versionWarnings: [VersionWarning] = []
     /// Dismiss only the current problem keys, for this launch. A new or recurring key resurfaces.
     @Published private(set) var healthDismissed: Set<String>?
     var problemWords: String { health.count == 1 ? "1 problem" : "\(health.count) problems" }
@@ -1258,6 +1270,7 @@ final class NodeModel: ObservableObject {
             if report.unhealthy != health { health = report.unhealthy }
             if report.recovered ?? [] != recovered { recovered = report.recovered ?? [] }
             if report.log_path != logPath { logPath = report.log_path }
+            if report.version_warnings ?? [] != versionWarnings { versionWarnings = report.version_warnings ?? [] }
             if let dismissed = healthDismissed {
                 let keys = Set(report.unhealthy.lazy.map(\.key))
                 let kept = keys.isSubset(of: dismissed) ? keys : nil
@@ -4010,7 +4023,12 @@ final class NodeModel: ObservableObject {
                              name: m.name.isEmpty && !m.presentedName.isEmpty ? "\(shown) · \(m.fingerprint.prefix(12))" : shown,
                              trust: trust, drive: keyring[m.fingerprint] ?? false,
                              trustsYou: back.contains(m.fingerprint),
-                             keyWaits: m.keyWaits)
+                             keyWaits: m.keyWaits,
+                             softwareRelease: m.softwareRelease,
+                             softwareHistoryProtocol: m.softwareHistoryProtocol,
+                             softwareClaimRules: m.softwareClaimRules,
+                             softwareObservationSupported: m.softwareObservationSupported,
+                             softwareWarning: m.softwareWarning)
         }
         return (rows, back, Dictionary(uniqueKeysWithValues: roster.filter { !$0.presentedName.isEmpty }
             .map { ($0.fingerprint, $0.presentedName) }), observation.instance, observation.failure)

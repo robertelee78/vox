@@ -17,6 +17,15 @@ pub enum Error {
     #[error("incompatible Vox transport protocol")]
     ProtocolMismatch,
 
+    /// The history protocol is an independent forward-only key security requirement.
+    #[error("history protocol/security mismatch: this computer requires protocol {local}, the other reported protocol {remote}; no history or keys are exchanged; update to releases supporting the same history protocol")]
+    HistoryProtocolMismatch {
+        /// This running decoder's history protocol.
+        local: u64,
+        /// The peer's actually decoded history preamble protocol.
+        remote: u64,
+    },
+
     /// Exact history allocation pressure; retained work waits for its existing byte pool.
     #[error("history demand buffer budget is busy")]
     HistoryCapacity(Box<crate::node::history_budget::BytePressure>),

@@ -237,14 +237,18 @@ The terminal interface shows `[locked — not shared with you]` for a message yo
 
 **Check:** both of you run `vox trust list` and `vox room roster family`, and compare whole
 fingerprints, not names. Then run `vox status`: each member's line says whether it is `trusted`
-and `connected`, and when it last synced. If the `sync, per room and peer` line for the other
-member says `last failure: that computer runs another Vox version; this computer exchanges no
-history or keys with it until both run the same version`, nothing is exchanged with that computer
-until it runs the same Vox as yours.
+and `connected`, and when it last synced. A `history protocol/security requirements differ`
+failure means the computers cannot meet the same history and forward-only key security
+requirements; no history or keys are exchanged with that computer.
 
-**Fix:** if a trust decision is missing, make it on the right side. If the versions differ, update
-the older computer. If trust is right, get both nodes online and let them sync. Do not remove and
-add trust again.
+Different software releases alone are not a refusal. When both releases are observed, status
+and member details show an informational warning naming them and recommend matching releases.
+An older compatible peer may have unknown software metadata and still exchange normally.
+
+**Fix:** if a trust decision is missing, make it on the right side. For a protocol/security
+refusal, update to releases supporting the same history protocol. Matching releases are
+recommended, but a software warning alone does not block exchange. If trust is right, get both
+nodes online and let them sync. Do not remove and add trust again.
 
 **Confirm:** post a new message and see it on the other node, then the other way round.
 

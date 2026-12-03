@@ -5186,6 +5186,10 @@ impl Router {
             cfg.history_budget = Arc::clone(&self.inner.history_budget);
             cfg.computer = Some(Arc::clone(&self.inner.defaults.computer.computer));
             cfg.session_room_removed = Some(room_removed.clone());
+            cfg.application_info = Some(vox_core::node::actor::ApplicationInfo {
+                release: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                claim_rules: Some(vox_agentcomms::version::CLAIM_RULES.to_owned()),
+            });
             if let Some(bind) = &bind {
                 cfg = cfg.bind(bind.clone());
             }
