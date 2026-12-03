@@ -187,6 +187,10 @@ impl Publication {
         if view.directory_revision() != self.directory_revision {
             return Err(Error::StreamRefused(CHANGED));
         }
+        if !view.read_index().retention_ready() {
+            // An incomplete age index cannot prove this boundary redundant.
+            return Ok((now, true));
+        }
         let owed = view
             .read_index()
             .next_owed_expiry_after(clock.observed_ms)?;
@@ -600,23 +604,27 @@ impl ChannelState {
         if read.publication_busy() {
             return Err(Error::StreamRefused(crate::node::api::HISTORY_REFRESHING));
         }
-        let ttl = self.lifetimes_in_force();
-        let public = read.next_retention_expiry(clock.observed_ms, ttl)?;
-        let owed = read.next_owed_expiry_after(clock.observed_ms)?;
-        let private = session_projection::private_index::next_expiry_after(
-            &snapshot,
-            &self.sek,
-            &self.channel_id,
-            clock.observed_ms,
-            ttl,
-        )?;
-        if public
-            .into_iter()
-            .chain(private)
-            .chain(owed)
-            .min()
-            .is_none_or(|at| at > now)
-        {
+        let crossed = if read.retention_ready() {
+            let ttl = self.lifetimes_in_force();
+            let public = read.next_retention_expiry(clock.observed_ms, ttl)?;
+            let owed = read.next_owed_expiry_after(clock.observed_ms)?;
+            let private = session_projection::private_index::next_expiry_after(
+                &snapshot,
+                &self.sek,
+                &self.channel_id,
+                clock.observed_ms,
+                ttl,
+            )?;
+            public
+                .into_iter()
+                .chain(private)
+                .chain(owed)
+                .min()
+                .is_some_and(|at| at <= now)
+        } else {
+            now > clock.observed_ms
+        };
+        if !crossed {
             self.now_hint = now;
             return Ok(now);
         }

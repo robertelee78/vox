@@ -335,6 +335,9 @@ impl View<'_, '_> {
     }
 }
 impl Read<'_> {
+    pub(crate) fn retention_ready(&self) -> bool {
+        self.directory.retention_stage == 2
+    }
     pub(crate) fn retention(&self, hash: &Digest32) -> Result<Option<Tracked>> {
         if self.directory.retention_stage != 2 {
             return Err(invalid("retention index not ready"));
