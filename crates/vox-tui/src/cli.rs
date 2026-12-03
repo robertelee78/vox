@@ -121,7 +121,7 @@ where
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("vox: {e}");
-            ExitCode::FAILURE
+            e.exit_code()
         }
     }
 }
@@ -3374,7 +3374,7 @@ pub fn run() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("vox: {e}");
-                    ExitCode::FAILURE
+                    e.exit_code()
                 }
             }
         }
@@ -3408,7 +3408,7 @@ pub fn run() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("vox: {e}");
-                    ExitCode::FAILURE
+                    e.exit_code()
                 }
             }
         }
