@@ -34,8 +34,15 @@ pub async fn run(
     session_flag: Option<&str>,
     room: &str,
 ) -> Result<(), AppError> {
-    let session = crate::coord::require_session(session_flag)?;
     let paths = account.node_paths(node)?;
+    let native = crate::omp_identity::NativeAuthority::from_environment(&paths, session_flag)?;
+    let session = match native.as_ref() {
+        Some(native) => native.session.clone(),
+        None => crate::coord::require_session(session_flag)?,
+    };
+    let identity = native.as_ref()
+        .map(|native| native.guard_registered(&paths, &session).map_err(crate::omp_identity::guard_error))
+        .transpose()?;
     // The room, as the node holds it: an id, a unique start of one, or its name.
     let mut client = crate::room_cli::attach(&paths).await?;
     let channel_id = crate::room_cli::room_of(&mut client, room).await?;
@@ -43,6 +50,9 @@ pub async fn run(
     let short = |r: &str| r.chars().take(12).collect::<String>();
     let before = crate::wake::registration(&paths, &session).and_then(|r| r.room);
     let label: String = session.chars().take(8).collect();
+    // Reads above need no host native lock. The host owns the single final mutation guard;
+    // retaining this client guard across SessionRoomNative would contend with itself.
+    drop(identity);
     match before.as_deref() {
         Some(old) if old == room_b32 => {
             println!(
@@ -68,12 +78,16 @@ pub async fn run(
     let mut d = DaemonClient::open(&account.socket())
         .await
         .map_err(|e| AppError::Usage(e.to_string()))?;
+    let request = match native {
+        Some(native) => DaemonRequest::SessionRoomNative {
+            node: node.clone(), session: session.clone(), room: room_b32.clone(), native: native.encode()?,
+        },
+        None => DaemonRequest::SessionRoom {
+            node: node.clone(), session: session.clone(), room: room_b32.clone(),
+        },
+    };
     match d
-        .request(DaemonRequest::SessionRoom {
-            node: node.clone(),
-            session: session.clone(),
-            room: room_b32.clone(),
-        })
+        .request(request)
         .await
         .map_err(|e| AppError::Usage(e.to_string()))?
     {
@@ -114,8 +128,15 @@ pub fn decline(
     node: &NodeName,
     session_flag: Option<&str>,
 ) -> Result<(), AppError> {
-    let session = crate::coord::require_session(session_flag)?;
     let paths = account.node_paths(node)?;
+    let native = crate::omp_identity::NativeAuthority::from_environment(&paths, session_flag)?;
+    let session = match native.as_ref() {
+        Some(native) => native.session.clone(),
+        None => crate::coord::require_session(session_flag)?,
+    };
+    let _identity = native.as_ref()
+        .map(|native| native.guard_registered(&paths, &session).map_err(crate::omp_identity::guard_error))
+        .transpose()?;
     let start = crate::wake::registration(&paths, &session)
         .and_then(|r| r.start)
         .ok_or_else(|| {
@@ -219,6 +240,9 @@ async fn offer_save(
     let passphrase = zeroize::Zeroizing::new(crate::tunnel_cli::prompt_passphrase(&format!(
         "room {room}'s passphrase (Enter if it has none)"
     ))?);
+    let _identity = crate::omp_identity::NativeAuthority::from_environment(paths, Some(session))?
+        .map(|native| native.guard_registered(paths, session).map_err(crate::omp_identity::guard_error))
+        .transpose()?;
     crate::room_map::add(&account.data_root, &start, &link, &passphrase)?;
     println!(
         "vox: saved {} → room {room} in the room map {}",

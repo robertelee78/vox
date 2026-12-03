@@ -485,6 +485,7 @@ pub(crate) async fn post(
     let channel_id = room_of(&mut client, room).await?;
     let body = prepare_post_origin(paths, channel_id, &body, session.as_deref())?;
     let body = prepare_reply(&mut client, channel_id, &body).await?;
+    let _identity = crate::omp_identity::environment_guard(paths)?;
     match client
         .request(&Request::Post {
             channel_id,
@@ -958,7 +959,7 @@ pub(crate) async fn post_structured(
         card: !opts.no_card,
     };
     let is_result = draft.kind == vox_agentcomms::envelope::work::RESULT;
-    let posting = coord::post_once(&mut client, cid, &draft, &session, &op, &snap).await?;
+    let posting = coord::post_once(paths, &mut client, cid, &draft, &session, &op, &snap).await?;
     // **An addressee that cannot be interrupted is named to the poster** (V210-169): the
     // message is posted, and waits in the room for that session's next turn. This node's
     // sessions only: another node decides for its own.
@@ -3686,7 +3687,7 @@ async fn run_op(
         tags,
         ..Draft::default()
     };
-    let posting = coord::post_once(&mut client, cid, &draft, &session, &op, &snap).await?;
+    let posting = coord::post_once(paths, &mut client, cid, &draft, &session, &op, &snap).await?;
     let outcome = posting
         .after
         .fold

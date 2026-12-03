@@ -324,6 +324,8 @@ pub(crate) async fn current_attention(
             .filter(|route| AttentionRoute::claude(session).as_ref() == Some(route)));
     }
     if session.harness == "omp" {
+        let _identity = crate::omp_identity::registration_guard(paths, session)
+            .map_err(|error| error.to_string())?;
         let Some(route) = session.attention.as_ref() else {
             return Ok(None);
         };
@@ -1605,12 +1607,19 @@ pub(crate) async fn attention_on_route(
                 "the registered conversation changed before submission".into(),
             );
         }
+        let identity = if session.harness == "omp" {
+            match crate::omp_identity::registration_guard(paths, session) {
+                Ok(guard) => Some(guard),
+                Err(error) => return Outcome::NotSent(error.to_string()),
+            }
+        } else { None };
         written = true;
         if let Err(error) = stream.write_all(payload.as_bytes()).await {
             return Outcome::Unknown(format!(
                 "attention write failed; acceptance is unknown: {error}"
             ));
         }
+        drop(identity);
         let mut line = String::new();
         if let Err(error) = tokio::io::BufReader::new(stream)
             .take(8193)

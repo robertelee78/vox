@@ -28,8 +28,17 @@ pub async fn run(
     path: &std::path::Path,
     note: Option<&str>,
 ) -> Result<(), AppError> {
-    let session = crate::coord::require_session(session_flag)?;
     let paths = account.node_paths(node)?;
+    let native = crate::omp_identity::NativeAuthority::from_environment(&paths, session_flag)?;
+    let session = match native.as_ref() {
+        Some(native) => native.session.clone(),
+        None => crate::coord::require_session(session_flag)?,
+    };
+    // SessionShare reaches core Shares/AppendSession directly; the host does not reacquire
+    // this inode. Keep this one guard through the actual share/publication acknowledgement.
+    let _identity = native.as_ref()
+        .map(|native| native.guard_registered(&paths, &session).map_err(crate::omp_identity::guard_error))
+        .transpose()?;
     let label: String = session.chars().take(8).collect();
     let room = crate::wake::registration(&paths, &session)
         .and_then(|r| r.room)

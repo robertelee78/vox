@@ -88,7 +88,7 @@ behavior and app menu apparatus change relevant inputs. Those differences are re
 not concealed by rebinding old observations as new runtime evidence. No integration-only
 fixer-green replay is required or claimed.
 
-## Version and conversation identity proofs (ADR-052 RG-10)
+## Version proofs (ADR-052 RG-10)
 
 The targeted release proofs use private profiles and the shipped `vox` executable.
 `update_proof` takes `VOX_PROOF_NEXT_BINARY`, a genuinely compiled `test-knobs`
@@ -98,18 +98,6 @@ patches are not a release fixture. Its two selected functions are optional proof
 
 - `a_client_uses_another_package_version_with_the_same_control_protocol`
 - `a_claim_is_still_held_after_the_package_version_changes`
-
-`the_daemon_and_its_nodes_proof` runs the generated native extension through a
-Node.js event driver, with real Vox hooks and its availability watcher:
-
-- `a_conversation_refuses_a_rebuilt_node_under_the_same_name`
-- `a_conversation_reports_one_reconnecting_line_when_its_daemon_restarts`
-
-Run each explicitly with
-`cargo test --release -p vox-tui --features test-knobs --test FILE FUNCTION -- --ignored --exact --nocapture`
-under the execution environment's required build slot. The node-rebuild proof stops
-the old daemon before replacing the node directory; it does not prove safety of
-store rewriting across a replaced directory (RG-10 item 3).
 
 The former package-version refusal acts in `work_version_proof` are removed.
 `claims_use_their_rules_and_keep_the_v0430_package_stamp` reads the actual board

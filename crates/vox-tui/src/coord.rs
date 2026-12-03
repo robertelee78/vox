@@ -1002,6 +1002,7 @@ fn envelope(draft: &Draft, session: &str, op: &str) -> Envelope {
 /// # Errors
 /// A conflict ([`EXIT_CONFLICT`]), or a node that cannot be reached.
 pub async fn post_once(
+    paths: &vox_core::node::paths::Paths,
     client: &mut IpcClient,
     channel_id: Digest32,
     draft: &Draft,
@@ -1055,6 +1056,7 @@ pub async fn post_once(
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     }
 
+    let identity = crate::omp_identity::environment_guard(paths)?;
     match ask(
         client,
         &Request::Post {
@@ -1068,6 +1070,7 @@ pub async fn post_once(
         Frame::Ok => {}
         other => return Err(crate::client::unexpected(&other)),
     }
+    drop(identity);
 
     // **This post's own entry, by content — and waited for.** The node answers `Ok` once the
     // entry is appended, but the view a read is served from skips a room a sync session holds at
@@ -1190,7 +1193,7 @@ pub async fn announce(
         ..Draft::default()
     };
     let op = new_op()?;
-    Ok(post_once(client, channel_id, &hello, session, &op, snap)
+    Ok(post_once(paths, client, channel_id, &hello, session, &op, snap)
         .await?
         .after)
 }

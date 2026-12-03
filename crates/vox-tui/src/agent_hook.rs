@@ -78,6 +78,8 @@ struct HookInput {
     native_notice: Option<crate::wake::NativeNotice>,
     /// Exact OMP registration captured before selecting any room content.
     omp_registration: Option<crate::wake::Session>,
+    /// Only the extension's prepare protocol reads a second stdin decision.
+    omp_transaction: bool,
     omp_recipient: Option<vox_core::node::attention::Recipient>,
     omp_note_marker: Option<std::path::PathBuf>,
 }
@@ -86,6 +88,7 @@ fn parse_input(raw: &str) -> HookInput {
     let v: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
     HookInput {
         omp_registration: None,
+        omp_transaction: false,
         omp_recipient: None,
         omp_note_marker: None,
         native_notice: None,
@@ -272,21 +275,29 @@ fn omp_route_matches(saved: &crate::wake::Session) -> bool {
         && route.token == saved.token
         && route.attention.is_some()
         && route.attention == saved.attention
+        && route.omp_fence == saved.omp_fence
         && std::env::var("VOX_SESSION").as_deref() == Ok(saved.session.as_str())
         && std::env::var("VOX_OPENCODE_MIRROR_SOCKET").as_deref() == Ok(saved.mirror.as_str())
 }
 
-async fn check_omp_registration(
+fn native_hook_guard(
     paths: &Paths,
     saved: &crate::wake::Session,
-) -> Result<(), AppError> {
-    if !omp_route_matches(saved)
-        || !crate::wake::pause_registration(paths, &saved.session)
-            .map_err(AppError::Usage)?
-            .is_some_and(|current| current.same(saved))
+) -> Result<crate::omp_fence::MutationGuard, AppError> {
+    let native = crate::omp_identity::NativeAuthority::from_environment(paths, Some(&saved.session))?
+        .ok_or_else(|| AppError::Usage("the native OMP command authority is unavailable".into()))?;
+    let (current, guard) = native.checked_registration(paths, &saved.session)
+        .map_err(crate::omp_identity::guard_error)?;
+    if !current.same(saved) || current.first_seen_ms != saved.first_seen_ms
+        || current.mirror != saved.mirror || current.omp_fence != saved.omp_fence
     {
         return Err(AppError::Usage("Vox OMP registration changed".into()));
     }
+    Ok(guard)
+}
+
+async fn check_omp_registration(paths: &Paths, saved: &crate::wake::Session) -> Result<(), AppError> {
+    drop(native_hook_guard(paths, saved)?);
     Ok(())
 }
 
@@ -345,6 +356,9 @@ pub(crate) async fn omp_uncertainty_lock(
     session: &str,
 ) -> Result<std::fs::File, AppError> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let native = crate::omp_identity::NativeAuthority::from_environment(paths, Some(session))?
+        .ok_or_else(|| AppError::Usage("native OMP preparation authority is unavailable".into()))?;
+    drop(native.guard_registered(paths, session).map_err(crate::omp_identity::guard_error)?);
     let path = omp_uncertainty_file(paths, session);
     let dir = path
         .parent()
@@ -415,6 +429,9 @@ fn omp_uncertainty_begin(
 // Local cursor writes finish before the decision is saved. Neither step asks the daemon.
 // An undecided marker still means exactly what it did before: no delivery may be guessed.
 fn omp_save_decision(paths: &Paths, session: &str, commit: bool) -> Result<(), AppError> {
+    let native = crate::omp_identity::NativeAuthority::from_environment(paths, Some(session))?
+        .ok_or_else(|| AppError::Usage("native OMP decision authority is unavailable".into()))?;
+    let _identity = native.guard_registered(paths, session).map_err(crate::omp_identity::guard_error)?;
     let file = omp_uncertainty_file(paths, session);
     let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)
         .map_err(|e| AppError::Usage(e.to_string()))?;
@@ -488,6 +505,10 @@ async fn omp_finish_decision(paths: &Paths, session: &str) -> Result<(), AppErro
                     ticket,
                 }
             };
+            let registration = crate::wake::pause_registration(paths, session)
+                .map_err(AppError::Usage)?
+                .ok_or_else(|| AppError::Usage("OMP receipt route is unavailable".into()))?;
+            let _identity = native_hook_guard(paths, &registration)?;
             let reply = local(&at, owner, room, Some(instance), operation)
                 .await
                 .map_err(retry)?;
@@ -500,6 +521,9 @@ async fn omp_finish_decision(paths: &Paths, session: &str) -> Result<(), AppErro
 }
 
 fn omp_uncertainty_resolved(paths: &Paths, session: &str) -> Result<(), AppError> {
+    let native = crate::omp_identity::NativeAuthority::from_environment(paths, Some(session))?
+        .ok_or_else(|| AppError::Usage("native OMP receipt authority is unavailable".into()))?;
+    let _identity = native.guard_registered(paths, session).map_err(crate::omp_identity::guard_error)?;
     let path = omp_uncertainty_file(paths, session);
     std::fs::remove_file(&path)
         .map_err(|e| AppError::Usage(format!("cannot resolve OMP delivery uncertainty: {e}")))?;
@@ -536,14 +560,17 @@ async fn omp_prepare(
         })?;
     check_omp_registration(paths, &saved).await?;
     let mut input = parse_input("");
+    input.omp_transaction = true;
     input.session_id = session.to_owned();
     if std::env::var("VOX_OMP_DRIVE").as_deref() == Ok("1") {
+        let identity = native_hook_guard(paths, &saved)?;
         input.omp_registration = Some(saved.clone());
         omp_uncertainty_begin(paths, &input, None, None, &[])?;
         emit_receipts(format, "", &input.event, "", "", &[]);
         turn.published.set(true);
         std::io::Write::flush(&mut std::io::stdout())
             .map_err(|e| AppError::Usage(format!("OMP output is unconfirmed: {e}")))?;
+        drop(identity);
         let commit = omp_decision()?;
         omp_save_decision(paths, session, commit)?;
         return omp_finish_decision(paths, session).await;
@@ -598,6 +625,7 @@ async fn omp_prepare(
                 .as_ref()
                 .ok_or_else(|| AppError::Usage("Vox OMP route changed".into()))?
                 .route;
+            let _identity = native_hook_guard(paths, &saved)?;
             let reply = local(
                 &at,
                 owner,
@@ -695,13 +723,16 @@ async fn omp_restart_deferral(
         .ok_or_else(|| AppError::Usage("Vox OMP conversation is no longer registered".into()))?;
     check_omp_registration(paths, &saved).await?;
     let mut input = parse_input("");
+    input.omp_transaction = true;
     input.session_id = session.to_owned();
+    let identity = native_hook_guard(paths, &saved)?;
     input.omp_registration = Some(saved);
     let words = turn.late(&input, daemon);
     omp_uncertainty_begin(paths, &input, None, None, &[])?;
     emit_receipts(format, "", &input.event, &format!("{words}\n"), "", &[]);
     std::io::Write::flush(&mut std::io::stdout())
         .map_err(|e| AppError::Usage(format!("OMP output is unconfirmed: {e}")))?;
+    drop(identity);
     let commit = omp_decision()?;
     omp_save_decision(paths, session, commit)?;
     omp_finish_decision(paths, session).await
@@ -2203,6 +2234,15 @@ pub async fn run(
     session: Option<&str>,
     mode: HookMode,
 ) -> Result<(), AppError> {
+    let native = crate::omp_identity::NativeAuthority::from_environment(paths, session)?;
+    if matches!(mode, HookMode::AttentionRegister) {
+        if let Some(native) = &native {
+            if native.tool.is_some() {
+                return Err(AppError::Usage("the native OMP extension owns registration; a shell hook cannot replace it".into()));
+            }
+            drop(native.guard_owner(paths, &native.session).map_err(crate::omp_identity::guard_error)?);
+        }
+    }
     let attention_register = matches!(mode, HookMode::AttentionRegister);
     let native_attention = matches!(mode, HookMode::NativeAttention);
     if matches!(mode, HookMode::OmpPrepare) {
@@ -2242,6 +2282,20 @@ pub async fn run(
         }
     }
     let mut input = parse_input(&raw);
+    if let Some(native) = &native {
+        if input.session_id != "unknown-session" && input.session_id != native.session {
+            return Err(AppError::Usage("hook input differs from the actual native OMP Session".into()));
+        }
+        input.session_id.clone_from(&native.session);
+        input.claude = false;
+        input.codex = false;
+        if !attention_register {
+            let (saved, guard) = native.checked_registration(paths, &input.session_id)
+                .map_err(crate::omp_identity::guard_error)?;
+            input.omp_registration = Some(saved);
+            drop(guard);
+        }
+    }
     let notice = crate::wake::NativeNotice::parse(&input.prompt);
     // The fail-closed command handles only automatic notices; the ordinary command handles
     // every other prompt. Claude may run these commands concurrently, so they never share a drain.
@@ -2416,6 +2470,9 @@ pub async fn run(
                     message: error.said(&input, &daemon.account),
                 })?;
         if route.harness == "omp" {
+            let _identity = native.as_ref()
+                .map(|native| native.guard_registered(paths, &input.session_id)
+                    .map_err(crate::omp_identity::guard_error)).transpose()?;
             if let Some(joining) = registered.joining {
                 let marker = under_cursors(paths, "omp", &input.session_id, "omp-room-note");
                 let pending = under_cursors(paths, "omp", &input.session_id, "omp-room-joining");
@@ -2470,7 +2527,7 @@ pub async fn run(
 
     // ADR-029 SC-1: what the session does goes to its Session (#540), and an approval or a
     // question waits there for an answer from either side (#545).
-    let mirrored = crate::session_mirror::Event::parse(&raw)
+    let mirrored = native.is_none().then(|| crate::session_mirror::Event::parse(&raw)).flatten()
         .filter(|ev| crate::session_mirror::mirrors(&ev.name));
     if let Some(ev) = &mirrored {
         if ev.name != "UserPromptSubmit" {
@@ -2492,13 +2549,17 @@ pub async fn run(
 
     match input.event.as_str() {
         "Stop" => {
+            let _identity = input.omp_registration.as_ref()
+                .map(|saved| native_hook_guard(paths, saved)).transpose()?;
             crate::wake::record_idle(paths, &input.session_id);
             return Ok(());
         }
         "SessionEnd" => {
-            daemon
-                .session_end(paths, &input.session_id, &input.reason)
-                .await;
+            if let Some(native) = &native {
+                daemon.session_end_native(paths, native, &input.reason).await?;
+            } else {
+                daemon.session_end(paths, &input.session_id, &input.reason).await;
+            }
             return Ok(());
         }
         _ => {}
@@ -2535,17 +2596,22 @@ pub async fn run(
         emit(format, &raw, &input.event, &with_note(words), "");
     };
     let work = async {
-        let drained = match daemon.register_turn(&input, room_arg, Some(&turn)).await {
+        let registration = if let Some(saved) = &input.omp_registration {
+            check_omp_registration(paths, saved).await.map(|()| Registered {
+                room: saved.room.clone(), new: false, joining: None,
+            }).map_err(Unregistered::Failed)
+        } else {
+            daemon.register_turn(&input, room_arg, Some(&turn)).await
+        };
+        let drained = match registration {
             Ok(answer) => {
                 // The prompt goes to the Session first: it is what the turn the drain starts answers.
                 if let Some(ev) = &mirrored {
                     crate::session_mirror::hook(daemon, ev, &input.session_id).await;
                 }
-                let setup_note = crate::agent_onboarding::outcome(
-                    &daemon.account,
-                    harness_key(&input),
-                    &input.session_id,
-                );
+                let setup_note = native.is_none().then(|| crate::agent_onboarding::outcome(
+                    &daemon.account, harness_key(&input), &input.session_id,
+                )).flatten();
                 let note = setup_note.or_else(|| {
                     crate::room_map::note(
                         answer.room.as_deref(),
@@ -3308,6 +3374,26 @@ impl Daemon {
         }
     }
 
+    async fn session_end_native(
+        &self, paths: &Paths, native: &crate::omp_identity::NativeAuthority, reason: &str,
+    ) -> Result<(), AppError> {
+        use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
+        // The host settles prior activity first, then acquires its own final exact guard.
+        // Holding the client's inode during that settlement would deadlock its predecessor.
+        drop(native.guard_registered(paths, &native.session).map_err(crate::omp_identity::guard_error)?);
+        let mut daemon = DaemonClient::open(&self.account.socket()).await?;
+        match daemon.request(DaemonRequest::SessionEndNative {
+            node: self.node.clone(), session: native.session.clone(),
+            reason: reason.to_owned(), native: native.encode()?,
+        }).await? {
+            DaemonFrame::SessionEnded { .. } => Ok(()),
+            DaemonFrame::Refused(reason) => Err(AppError::Usage(crate::daemon::refusal_words(
+                &reason, &self.account, &self.node,
+            ))),
+            other => Err(crate::client::unexpected_daemon(&other)),
+        }
+    }
+
     /// `SessionEnd`: the daemon unregisters the session, and detaches the node if that was its
     /// last holder, in one decision (L-3). With no daemon running there is nothing it holds, and
     /// the record is removed here.
@@ -3911,8 +3997,10 @@ async fn drain(
             }
             return Ok(());
         };
-        if input.omp_registration.is_some() {
+        if input.omp_transaction {
             check_omp_opening(paths, input, turn).await?;
+            let identity = input.omp_registration.as_ref()
+                .map(|saved| native_hook_guard(paths, saved)).transpose()?;
             omp_uncertainty_begin(paths, input, me, selected_room, &[])?;
             emit_receipts(format, raw_input, &input.event, "", "", &[]);
             if let Some(turn) = turn {
@@ -3920,15 +4008,19 @@ async fn drain(
             }
             std::io::Write::flush(&mut std::io::stdout())
                 .map_err(|e| AppError::Usage(format!("OMP output is unconfirmed: {e}")))?;
+            drop(identity);
             drop(publication);
             if !omp_decision()? {
                 omp_save_decision(paths, &input.session_id, false)?;
                 omp_finish_decision(paths, &input.session_id).await?;
                 return Ok(());
             }
+            let identity = input.omp_registration.as_ref()
+                .map(|saved| native_hook_guard(paths, saved)).transpose()?;
             for d in &drains {
                 d.commit(paths, &input.session_id, 0, true)?;
             }
+            drop(identity);
             omp_save_decision(paths, &input.session_id, true)?;
             omp_finish_decision(paths, &input.session_id).await?;
             return Ok(());
@@ -3936,6 +4028,8 @@ async fn drain(
         // Nothing new: emit nothing at all rather than "no new messages". An
         // agent's context is not the place for a heartbeat, and a quiet room
         // should cost zero tokens per turn.
+        let _identity = input.omp_registration.as_ref()
+            .map(|saved| native_hook_guard(paths, saved)).transpose()?;
         for d in &drains {
             d.commit(paths, &input.session_id, 0, false)?;
         }
@@ -4112,11 +4206,11 @@ async fn drain(
                     Ok(Reply::Resolved { recipient, .. }) => recipient,
                     Err(reason) if not_a_recipient(&reason) => continue,
                     Err(reason) => {
-                        cancel_attention_receipts(paths, owner, &attention_receipts).await;
+                        cancel_attention_receipts(paths, input, owner, &attention_receipts).await;
                         return Err(AppError::Usage(reason));
                     }
                     _ => {
-                        cancel_attention_receipts(paths, owner, &attention_receipts).await;
+                        cancel_attention_receipts(paths, input, owner, &attention_receipts).await;
                         return Err(AppError::Usage(
                             "unexpected attention recipient answer".into(),
                         ));
@@ -4132,6 +4226,8 @@ async fn drain(
                 turn.published.set(true);
             }
             for chunk in sources.chunks(6) {
+                let identity = input.omp_registration.as_ref()
+                    .map(|saved| native_hook_guard(paths, saved)).transpose()?;
                 let prepared = local(
                     &at,
                     owner,
@@ -4145,6 +4241,7 @@ async fn drain(
                     },
                 )
                 .await;
+                drop(identity);
                 match prepared {
                     Ok(Reply::Prepared(prepared))
                         if prepared.len() <= chunk.len()
@@ -4161,7 +4258,7 @@ async fn drain(
                         }
                     }
                     reply => {
-                        cancel_attention_receipts(paths, owner, &attention_receipts).await;
+                        cancel_attention_receipts(paths, input, owner, &attention_receipts).await;
                         return Err(AppError::Usage(reply.err().unwrap_or_else(|| {
                             "unexpected attention preparation answer".into()
                         })));
@@ -4172,7 +4269,7 @@ async fn drain(
     }
     if input.native_notice.is_some() && !prepared_source {
         if let Some(owner) = me {
-            cancel_attention_receipts(paths, owner, &attention_receipts).await;
+            cancel_attention_receipts(paths, input, owner, &attention_receipts).await;
         }
         return Err(AppError::Usage(
             "Vox attention source is no longer pending".into(),
@@ -4184,7 +4281,7 @@ async fn drain(
         Ok(NewsPublication::Ready(publication)) => publication,
         held => {
             if let Some(owner) = me {
-                cancel_attention_receipts(paths, owner, &attention_receipts).await;
+                cancel_attention_receipts(paths, input, owner, &attention_receipts).await;
             }
             if input.native_notice.is_some() || input.omp_registration.is_some() {
                 return Err(AppError::Usage("Vox attention publication is held".into()));
@@ -4196,7 +4293,7 @@ async fn drain(
         if let Err(error) = check_native_notice(paths, notice, turn).await {
             drop(publication);
             if let Some(owner) = me {
-                cancel_attention_receipts(paths, owner, &attention_receipts).await;
+                cancel_attention_receipts(paths, input, owner, &attention_receipts).await;
             }
             return Err(error);
         }
@@ -4204,17 +4301,20 @@ async fn drain(
     if let Err(error) = check_omp_opening(paths, input, turn).await {
         drop(publication);
         if let Some(owner) = me {
-            cancel_attention_receipts(paths, owner, &attention_receipts).await;
+            cancel_attention_receipts(paths, input, owner, &attention_receipts).await;
         }
         return Err(error);
     }
-    if input.omp_registration.is_some() {
+    let native_identity = input.omp_registration.as_ref()
+        .map(|saved| native_hook_guard(paths, saved)).transpose()?;
+    if input.omp_transaction {
         if let Err(error) =
             omp_uncertainty_begin(paths, input, me, selected_room, &attention_receipts)
         {
             drop(publication);
+            drop(native_identity);
             if let Some(owner) = me {
-                cancel_attention_receipts(paths, owner, &attention_receipts).await;
+                cancel_attention_receipts(paths, input, owner, &attention_receipts).await;
             }
             return Err(error);
         }
@@ -4241,7 +4341,8 @@ async fn drain(
         }
         return Ok(());
     }
-    let publication = if input.omp_registration.is_some() {
+    drop(native_identity);
+    let publication = if input.omp_transaction {
         drop(publication);
         if !omp_decision()? {
             omp_save_decision(paths, &input.session_id, false)?;
@@ -4252,13 +4353,15 @@ async fn drain(
     } else {
         publication
     };
+    let native_identity = input.omp_registration.as_ref()
+        .map(|saved| native_hook_guard(paths, saved)).transpose()?;
     if let Some(marker) = &input.omp_note_marker {
         let dir = paths.cursor_dir().join("omp-room-note");
         vox_core::node::paths::create_private_dir(&dir)
             .and_then(|()| vox_core::node::paths::write_private_file_unique(marker, b""))
             .map_err(|e| AppError::Usage(format!("could not record OMP room notice: {e}")))?;
     }
-    offered.commit(paths, &input.session_id, input.omp_registration.is_some())?;
+    offered.commit(paths, &input.session_id, input.omp_transaction)?;
 
     for (file, _) in joined {
         let saved = vox_core::node::paths::create_private_dir(&paths.cursor_dir().join("joined"))
@@ -4275,17 +4378,20 @@ async fn drain(
             paths,
             &input.session_id,
             *shown,
-            input.omp_registration.is_some(),
+            input.omp_transaction,
         )?;
     }
     drop(publication);
-    if input.omp_registration.is_some() {
+    drop(native_identity);
+    if input.omp_transaction {
         omp_save_decision(paths, &input.session_id, true)?;
         omp_finish_decision(paths, &input.session_id).await?;
     } else if let Some(owner) = me {
         match crate::client::one_shot(paths) {
             Ok(at) => {
                 for (recipient, sources, ticket) in attention_receipts {
+                    let _identity = input.omp_registration.as_ref()
+                        .map(|saved| native_hook_guard(paths, saved)).transpose()?;
                     if let Err(reason) = vox_core::node::attention::local(
                         &at,
                         owner,
@@ -4311,6 +4417,8 @@ async fn drain(
         }
     }
     for (d, shown) in drains.iter().zip(shown_in) {
+        let _identity = input.omp_registration.as_ref()
+            .map(|saved| native_hook_guard(paths, saved)).transpose()?;
         mark_read(&mut client, d, shown, turn).await;
     }
     Ok(())
@@ -4320,6 +4428,7 @@ async fn drain(
 /// it cannot be guessed away or turn into a second automatic notice.
 async fn cancel_attention_receipts(
     paths: &Paths,
+    input: &HookInput,
     owner: Digest32,
     receipts: &[(
         vox_core::node::attention::Recipient,
@@ -4336,6 +4445,15 @@ async fn cancel_attention_receipts(
     let mut confirmed = true;
     for (recipient, sources, ticket) in receipts {
         for chunk in sources.chunks(64) {
+            let identity = input.omp_registration.as_ref()
+                .map(|saved| native_hook_guard(paths, saved)).transpose();
+            let _identity = match identity {
+                Ok(identity) => identity,
+                Err(error) => {
+                    eprintln!("vox agent hook: context cancellation was not authorized: {error}");
+                    return false;
+                }
+            };
             let result = vox_core::node::attention::local(
                 &at,
                 owner,

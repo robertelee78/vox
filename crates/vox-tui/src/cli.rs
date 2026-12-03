@@ -1053,6 +1053,9 @@ pub struct RoomTailArgs {
 /// `vox agent` — wiring an agent session into a room.
 #[derive(Subcommand, Debug, Clone)]
 enum AgentCmd {
+    /// Confirm one native OMP conversation's full node fingerprint.
+    #[command(subcommand)]
+    Session(AgentSessionCmd),
     /// Internal OMP lifetime and read-only availability bridge.
     #[command(hide = true)]
     OmpWatch(OmpWatchArgs),
@@ -1169,6 +1172,18 @@ enum AgentCmd {
     ///
     /// For example: vox agent send ./report.pdf --note "the numbers you asked for"
     Send(AgentSendArgs),
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum AgentSessionCmd {
+    /// Bind an unpinned live conversation once. Prior identity/ancestry may be unknown.
+    Bind {
+        #[command(flatten)]
+        profile: AccountArgs,
+        session: String,
+        #[arg(long)]
+        fingerprint: String,
+    },
 }
 
 #[derive(Args, Debug, Clone)]
@@ -3395,6 +3410,18 @@ pub fn run() -> ExitCode {
                     eprintln!("vox: {e}");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        Cmd::Agent(AgentCmd::Session(AgentSessionCmd::Bind { profile, session, fingerprint })) => {
+            let result = vox_core::node::paths::Account::of(
+                profile.data_dir.as_deref(), profile.config_dir.as_deref(),
+            ).map_err(|error| error.to_string()).and_then(|account| {
+                vox_core::node::layout::refuse_old_layout(&account).map_err(|error| error.to_string())?;
+                crate::omp_identity::bind(&account, &session, &fingerprint)
+            });
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => { eprintln!("vox: {error}"); ExitCode::FAILURE }
             }
         }
         Cmd::Agent(AgentCmd::OmpWatch(args)) => {

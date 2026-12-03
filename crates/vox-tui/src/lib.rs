@@ -50,6 +50,7 @@ pub mod live;
 pub mod node_tasks;
 pub mod notify;
 pub mod omp_fence;
+pub(crate) mod omp_identity;
 pub mod omp_mirror;
 pub(crate) mod omp_watch;
 pub mod opencode_mirror;

@@ -141,7 +141,7 @@ pub async fn ping(
     };
     let session = crate::coord::posting_session(paths, None)?.unwrap_or_default();
     let op = crate::coord::new_op()?;
-    let posted = crate::coord::post_once(&mut client, channel_id, &draft, &session, &op, &snap)
+    let posted = crate::coord::post_once(paths, &mut client, channel_id, &draft, &session, &op, &snap)
         .await?
         .entry_hash;
     let ping_key = b32_encode(&posted);

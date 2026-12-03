@@ -165,6 +165,7 @@ pub(crate) async fn offer(
         }
         e
     };
+    let identity = crate::omp_identity::environment_guard(paths)?;
     let shared = shares_of(
         client
             .request(&Request::Share {
@@ -177,6 +178,7 @@ pub(crate) async fn offer(
             })
             .await,
     )?;
+    drop(identity);
     let Some(row) = shared.into_iter().next() else {
         return Err(AppError::Usage(
             "the daemon did not say what it shares".into(),

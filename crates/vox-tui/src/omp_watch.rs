@@ -1,5 +1,6 @@
 //! Daemon availability observation and OMP lifetime ownership.
 use crate::omp_fence::{FenceError, Owner};
+use crate::omp_identity::{account_identity, Bootstrap, NativePin};
 use crate::wake::AttentionRoute;
 use std::io::{BufRead, Read, Write};
 use std::sync::{
@@ -34,6 +35,9 @@ struct Command {
     endpoint: Option<String>,
     token: Option<String>,
     route: Option<String>,
+    pin: Option<NativePin>,
+    binding: Option<Bootstrap>,
+    tool: Option<String>,
 }
 
 fn output(value: serde_json::Value) -> bool {
@@ -276,7 +280,8 @@ pub(crate) async fn run(
             Err(_) => return 1,
         }
     };
-    if !output(serde_json::json!({"type":"owner","instance":owner.instance_id})) {
+    let Ok((account_id, config_id)) = account_identity(&account) else { return 1; };
+    if !output(serde_json::json!({"type":"owner","instance":owner.instance_id,"account":account_id,"config":config_id})) {
         return 1;
     }
     let mut mismatch_consumed = successor;
@@ -306,15 +311,49 @@ pub(crate) async fn run(
                 last_command = sequence;
                 match command.op.as_str() {
                     "revoke" => if !ack(&command.id, owner.revoke().map_err(reason)) { return 1; },
+                    "retire-bootstrap" => if !ack(&command.id, owner.retire_bootstrap().map_err(reason)) { return 1; },
+                    "identity" => {
+                        match owner.inspect(&account, node.as_str()) {
+                            Ok(fp) => if !output(serde_json::json!({"type":"ack","id":command.id,"ok":true,"fingerprint":fp})) { return 1; },
+                            Err(error) => if !ack(&command.id, Err(reason(error))) { return 1; },
+                        }
+                    }
+                    "bootstrap" => {
+                        let result = command.binding.as_ref().ok_or("invalid")
+                            .and_then(|binding| owner.bootstrap(&account, node.as_str(), binding).map_err(reason));
+                        if !ack(&command.id, result) { return 1; }
+                    }
+                    "verify" => {
+                        let result = match (command.session.as_deref(), command.pin.as_ref()) {
+                            (Some(session), Some(pin)) => owner.verify(&account, node.as_str(), session, pin).map_err(reason),
+                            _ => Err("invalid"),
+                        };
+                        if !ack(&command.id, result) { return 1; }
+                    }
+                    "tool" => {
+                        let result = match (command.generation.as_deref(), command.session.as_deref(), decode_route(&command), command.tool.as_deref()) {
+                            (Some(generation), Some(session), Some(route), Some(tool)) =>
+                                owner.authorize_tool(&account, node.as_str(), generation, session, &route, tool).map_err(reason),
+                            _ => Err("invalid"),
+                        };
+                        if !ack(&command.id, result) { return 1; }
+                    }
+                    "retire-tool" => {
+                        let result = match (command.generation.as_deref(), command.tool.as_deref()) {
+                            (Some(generation), Some(tool)) => owner.retire_tool(generation, tool).map_err(reason),
+                            _ => Err("invalid"),
+                        };
+                        if !ack(&command.id, result) { return 1; }
+                    }
                     "install" => {
                         let pin_result = pin(&owner, &account, &node);
                         if pinned.is_none() { pinned = pin_result.as_ref().ok().copied().flatten(); }
-                        let result = match (pin_result, pinned, command.generation.clone(), command.session.clone(), decode_route(&command)) {
-                            (Ok(Some(current)), Some(fp), Some(generation), Some(session), Some(route)) if current == fp => {
-                                owner.install(generation, vox_core::node::link::b32_encode(&fp), session, route).map_err(reason)
+                        let result = match (pin_result, pinned, command.generation.clone(), command.session.clone(), decode_route(&command), command.pin.clone()) {
+                            (Ok(Some(current)), Some(fp), Some(generation), Some(session), Some(route), Some(native)) if current == fp => {
+                                owner.install(&account, generation, vox_core::node::link::b32_encode(&fp), node.as_str().to_owned(), session, route, native).map_err(reason)
                             },
-                            (Ok(None), _, _, _, _) => Err("busy"),
-                            (Err(error), _, _, _, _) => Err(reason(error)),
+                            (Ok(None), _, _, _, _, _) => Err("busy"),
+                            (Err(error), _, _, _, _, _) => Err(reason(error)),
                             _ => Err("invalid"),
                         };
                         if !ack(&command.id, result) { return 1; }
@@ -343,7 +382,9 @@ pub(crate) async fn run(
                         delay = 1;
                         continue;
                     }
-                    output(serde_json::json!({"type":"unavailable","reason":"identity-changed"}));
+                    output(serde_json::json!({"type":"unavailable","reason":"identity-changed",
+                        "expected": pinned.map(|fp| vox_core::node::link::b32_encode(&fp)),
+                        "current": fingerprint(&account, &node).map(|fp| vox_core::node::link::b32_encode(&fp))}));
                     return 77;
                 }
                 if pinned.is_none() { pinned = pin_result.ok().flatten(); }
