@@ -151,6 +151,24 @@ export default function vox(pi) {
     }
     return pin
   }
+  function nativeHeaderLine(line) {
+    if (typeof line !== "string" || Buffer.byteLength(line) + 1 > 1024 * 1024)
+      throw new Error("native conversation header exceeds its bound or is missing")
+    return JSON.parse(line)
+  }
+  function nativeTitleSlot(value, line) {
+    // Installed 19.4.1 UH/k writes exactly 256 UTF-8 bytes including LF. Reconstruct
+    // its versioned schema to reject unknown/duplicate fields, not arbitrary metadata.
+    if (Buffer.byteLength(line) + 1 !== 256 || value.v !== 1
+      || typeof value.title !== "string" || typeof value.updatedAt !== "string"
+      || typeof value.pad !== "string" || !/^ *$/.test(value.pad)
+      || (Object.hasOwn(value, "source") && value.source !== "auto" && value.source !== "user"))
+      throw new Error("native title slot is malformed or unsupported")
+    const title = Object.hasOwn(value, "source")
+      ? { type: "title", v: 1, title: value.title, source: value.source, updatedAt: value.updatedAt, pad: value.pad }
+      : { type: "title", v: 1, title: value.title, updatedAt: value.updatedAt, pad: value.pad }
+    if (JSON.stringify(title) !== line) throw new Error("native title slot is malformed or unsupported")
+  }
   function nativeFile(file, id) {
     if (typeof file !== "string" || !isAbsolute(file)) throw new Error("Vox binding requires a persistent native conversation")
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -165,10 +183,23 @@ export default function vox(pi) {
       const parent = openSync(dirname(file), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
       try { fsyncSync(parent) } finally { closeSync(parent) }
       if (!text.endsWith("\n")) throw new Error("native conversation has an incomplete record")
-      const entries = text.slice(0, -1).split("\n").map(line => JSON.parse(line))
-      const header = entries.shift()
-      if (header?.type !== "session" || header.id !== id || entries.some(entry => entry.type === "session"))
-        throw new Error("native conversation ID is ambiguous or changed")
+      const lines = text.slice(0, -1).split("\n")
+      let index = 0
+      let header = nativeHeaderLine(lines[index++])
+      if (header?.type === "title") {
+        nativeTitleSlot(header, lines[0])
+        header = nativeHeaderLine(lines[index++])
+      }
+      if (header?.type !== "session" || header.id !== id
+        || (Object.hasOwn(header, "version") && ![1, 2, 3].includes(header.version)))
+        throw new Error("native conversation ID or header version is ambiguous or changed")
+      const entries = []
+      for (; index < lines.length; index++) {
+        const entry = JSON.parse(lines[index])
+        if (entry?.type === "session" || entry?.type === "title")
+          throw new Error("ambiguous native conversation header")
+        entries.push(entry)
+      }
       identityRecord(entries)
       return { header, entries }
     } finally { closeSync(fd) }

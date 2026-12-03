@@ -47,6 +47,66 @@ pub(crate) fn full_fingerprint(value: &str) -> bool {
         .is_ok_and(|fp| vox_core::node::link::b32_encode(&fp) == value)
 }
 
+// Installed OMP 19.4.1 writes a fixed 256-byte title slot (including LF), followed
+// immediately by its native header. Its header reader bounds that header at 1 MiB.
+const NATIVE_TITLE_SLOT_BYTES: usize = 256;
+const NATIVE_HEADER_MAX_BYTES: usize = 1024 * 1024;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+enum NativeTitleSource {
+    #[default]
+    #[serde(skip)]
+    Absent,
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "user")]
+    User,
+}
+
+impl NativeTitleSource {
+    fn is_absent(&self) -> bool { matches!(self, Self::Absent) }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeTitle {
+    #[serde(rename = "type")]
+    kind: String,
+    v: u64,
+    title: String,
+    #[serde(default, skip_serializing_if = "NativeTitleSource::is_absent")]
+    source: NativeTitleSource,
+    #[serde(rename = "updatedAt")]
+    updated_at: String,
+    pad: String,
+}
+
+fn verify_native_title(line: &str) -> Result<(), String> {
+    if line.len() != NATIVE_TITLE_SLOT_BYTES {
+        return Err("native title slot has an invalid bound".into());
+    }
+    let title: NativeTitle = serde_json::from_str(line)
+        .map_err(|_| "native title slot is malformed or unsupported")?;
+    if title.kind != "title" || title.v != 1 || !title.pad.bytes().all(|byte| byte == b' ')
+        || serde_json::to_string(&title).map_err(|_| "native title slot is malformed")?
+            != line.strip_suffix('\n').ok_or("native title slot is incomplete")?
+    {
+        return Err("native title slot is malformed or unsupported".into());
+    }
+    Ok(())
+}
+
+fn legacy_native_version() -> u64 { 1 }
+
+#[derive(serde::Deserialize)]
+struct NativeHeader {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default = "legacy_native_version")]
+    version: u64,
+    id: String,
+}
+
 /// Read all native entries, not just the selected branch. The exact entry and proposal must
 /// occur once; malformed or conflicting identity records cannot be replaced by a later pin.
 pub(crate) fn verify_native(pin: &NativePin, session: &str) -> Result<(), String> {
@@ -71,6 +131,7 @@ pub(crate) fn verify_native(pin: &NativePin, session: &str) -> Result<(), String
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     let mut header = false;
+    let mut title = false;
     let mut exact = 0;
     let mut proposal = 0;
     let mut entry_ids = std::collections::HashSet::new();
@@ -78,18 +139,39 @@ pub(crate) fn verify_native(pin: &NativePin, session: &str) -> Result<(), String
     let mut exact_ids = 0;
     loop {
         line.clear();
-        if reader.read_line(&mut line).map_err(|_| "native readback failed")? == 0 { break; }
+        let read = if header {
+            reader.read_line(&mut line)
+        } else {
+            // Only the optional title slot and exact following header precede entries.
+            // Do not allocate an unbounded first record while looking for authority.
+            reader.by_ref().take((NATIVE_HEADER_MAX_BYTES + 1) as u64).read_line(&mut line)
+        }.map_err(|_| "native readback failed")?;
+        if read == 0 { break; }
+        if !header && line.len() > NATIVE_HEADER_MAX_BYTES {
+            return Err("native conversation header exceeds its bound".into());
+        }
         // A partially appended record is not durable authority.
         if !line.ends_with('\n') { return Err("native conversation has an incomplete record".into()); }
         let value: NativeRecord = serde_json::from_str(&line).map_err(|_| "native conversation is malformed")?;
         if !header {
-            if value.kind != "session" || value.id.as_deref() != Some(session) {
+            if !title && value.kind == "title" {
+                verify_native_title(&line)?;
+                title = true;
+                continue;
+            }
+            let native: NativeHeader = serde_json::from_str(&line)
+                .map_err(|_| "native conversation header is malformed")?;
+            // OMP migrates native versions 1/2 (including an omitted legacy version)
+            // to its current version 3. Unknown versions are not identity authority.
+            if native.kind != "session" || native.id != session || !(1..=3).contains(&native.version) {
                 return Err("native conversation ID changed".into());
             }
             header = true;
             continue;
         }
-        if value.kind == "session" { return Err("ambiguous native conversation header".into()); }
+        if value.kind == "session" || value.kind == "title" {
+            return Err("ambiguous native conversation header".into());
+        }
         if value.id.as_deref() == Some(pin.entry.as_str()) { exact_ids += 1; }
         if value.kind != "custom" || value.custom_type.as_deref() != Some("vox-identity") { continue; }
         let data = &value.data;
