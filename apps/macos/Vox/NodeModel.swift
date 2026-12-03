@@ -1069,6 +1069,25 @@ final class NodeModel: ObservableObject {
     @Published private(set) var computerApplicationConfirmed: Set<String> = []
     private var computerPairingRead = UUID()
     private var computerPairingTask: Task<Void, Never>?
+
+    /// Read-only snapshots stay with their explicit computer; no address-to-host inference.
+    static func computerNodeStatusWords(_ observation: ComputerNodeStatus) -> String {
+        switch observation.result {
+        case let .observed(state, generation):
+            let lifecycle: String
+            switch state {
+            case .detached: lifecycle = "not attached"
+            case .attaching: lifecycle = "attaching"
+            case .attached: lifecycle = "attached"
+            case .detaching: lifecycle = "detaching"
+            }
+            return "Computer reachable; node \(lifecycle). Observed generation \(generation), not a Ready or unlocked assertion."
+        case .unknownAtThisComputer:
+            return "Computer reachable; this node was unknown at this computer at observation."
+        case .unconfirmed:
+            return "Node status unconfirmed. The computer may be unavailable, no longer paired, unsupported, or unable to verify its inventory."
+        }
+    }
     @Published private(set) var trusted: [TrustedNode] = []
     /// Trust offers waiting on this node: newcomers, and nodes that trust it (ADR-028 K-15, K-17).
     @Published private(set) var offers: [OfferInfo] = []

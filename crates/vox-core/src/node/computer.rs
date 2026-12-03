@@ -21,6 +21,10 @@ use crate::node::paths::{
 };
 use zeroize::Zeroizing;
 
+mod diagnostics;
+pub use diagnostics::{
+    ComputerNodeStatus, DiagnosticState, NodeDiagnostic, NodeDiagnosticProvider,
+};
 mod pairing;
 mod publication_gate;
 mod removal;

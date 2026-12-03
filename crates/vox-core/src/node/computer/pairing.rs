@@ -13,6 +13,8 @@ use crate::transport::{
 use base64::Engine as _;
 use quinn::{RecvStream, SendStream};
 use std::time::Duration;
+mod diagnostics;
+use diagnostics::NODE_DIAGNOSTIC_OP;
 
 const PAIR_DOMAIN: &[u8] = b"vox/computer-pair/v1\0";
 const AUTH_DOMAIN: &[u8] = b"vox/computer-auth/v1";
@@ -411,6 +413,12 @@ struct RegisteredLease {
     peer: Option<Digest32>,
 }
 
+/// Diagnostic success is not an ordinary exchange/reconciliation cause.
+enum Answered {
+    ReadOnly,
+    Exchange,
+}
+
 /// Management network and ceremony. It never dispatches room streams, even for enrolled peers.
 pub struct Management {
     /// The sole persistent transaction domain.
@@ -422,6 +430,7 @@ pub struct Management {
     /// waits for every computer, so a slow one delays no other (#989).
     inflight: Mutex<BTreeMap<Digest32, Flight>>,
     slots: Arc<tokio::sync::Semaphore>,
+    diagnostics: std::sync::OnceLock<NodeDiagnosticProvider>,
     closed_problem: Mutex<Option<String>>,
     retry_problem: Mutex<Option<(BackgroundOwner, String)>>,
     application_problem: Mutex<Option<(BackgroundOwner, String)>>,
@@ -979,6 +988,7 @@ impl Management {
             serving: Mutex::new(Default::default()),
             inflight: Mutex::new(BTreeMap::new()),
             slots: Arc::new(tokio::sync::Semaphore::new(MANAGEMENT_SLOTS)),
+            diagnostics: std::sync::OnceLock::new(),
             closed_problem: Mutex::new(None),
             retry_problem: Mutex::new(None),
             application_problem: Mutex::new(None),
@@ -1173,10 +1183,9 @@ impl Management {
                             &mut stopped_reader_generation,
                         )
                         .await;
-                    // Only a fully parsed and meaningfully answered request on this
-                    // authenticated computer stream proves the path is usable. A typed but
-                    // malformed/refused/timed-out stream cannot bypass retry backoff.
-                    if matches!(result, Ok(())) {
+                    // Only exchange/reachability may promote ordinary retry; diagnostics must
+                    // not turn an observation into reconciliation or policy-merge work.
+                    if matches!(result, Ok(Answered::Exchange)) {
                         me.retry_peer_now(c.peer_id());
                     }
                     if let Err(e) = result {
@@ -2983,7 +2992,7 @@ impl Management {
         recv: &mut RecvStream,
         response_deadline: &mut std::time::Instant,
         #[cfg(feature = "test-knobs")] stopped_reader_generation: &mut Option<Digest32>,
-    ) -> Result<()> {
+    ) -> Result<Answered> {
         let (op, peer, id, remaining_ms) = read_hello_until(recv, conn, *response_deadline).await?;
         #[cfg(feature = "test-knobs")]
         {
@@ -2994,6 +3003,7 @@ impl Management {
                 Self::admit_stopped_reader_generation_for_proof(op, &id, remaining_ms);
         }
         let deadline = match op {
+            NODE_DIAGNOSTIC_OP if remaining_ms > 0 => local_deadline(remaining_ms, PATIENCE),
             REACHABILITY_WAKE_OP => std::time::Instant::now() + PATIENCE,
             PAIR_OP if remaining_ms > 0 => local_deadline(remaining_ms, COMPUTER_PAIR_WITHIN),
             2 if remaining_ms > 0 => local_deadline(remaining_ms, COMPUTER_RETURN_SHOWN_WITHIN),
@@ -3013,10 +3023,17 @@ impl Management {
         #[cfg(feature = "test-knobs")]
         if let Some(generation) = *stopped_reader_generation {
             return Self::release_stopped_reader_answer_for_proof(generation, response_deadline)
-                .await;
+                .await
+                .map(|()| Answered::Exchange);
         }
         if op == REACHABILITY_WAKE_OP {
-            return Ok(());
+            return Ok(Answered::Exchange);
+        }
+        if op == NODE_DIAGNOSTIC_OP {
+            return self
+                .answer_node_diagnostic(conn.peer_id(), id, send, recv, deadline)
+                .await
+                .map(|()| Answered::ReadOnly);
         }
         if let Err(error) = self.computer.reconcile_local_folders() {
             eprintln!(
@@ -3046,7 +3063,7 @@ impl Management {
             self.hold_answer_after_merge_for_proof(conn.peer_id()).await;
             write_frame_until(send, &reply, deadline).await?;
             self.record_answered(conn.peer_id(), merged, policy_revision, involved)?;
-            return Ok(());
+            return Ok(Answered::Exchange);
         }
         let (invite, initial_policy_revision) = {
             let s = lock(&self.computer.state);
@@ -3161,7 +3178,7 @@ impl Management {
                 }
                 Ok(())
             })?;
-            return Ok(());
+            return Ok(Answered::Exchange);
         }
         let mut g = {
             let s = lock(&self.computer.state);
@@ -3373,7 +3390,7 @@ impl Management {
         write_frame_until(send, &e.finish(), deadline).await?;
         // The enrollment handshake is an exchange this daemon answered (ADR-038 FX-28).
         self.record_answered(conn.peer_id(), revision, policy_revision, involved)?;
-        Ok(())
+        Ok(Answered::Exchange)
     }
     /// Wake one failed peer from authenticated connection/application activity. A peer that has
     /// no failed exchange cannot spend work by sending streams: it is not put on this set.

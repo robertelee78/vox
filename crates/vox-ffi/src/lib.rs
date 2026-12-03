@@ -49,7 +49,8 @@ pub use client::{
 };
 pub use computer::{
     ComputerApplication, ComputerBindingAction, ComputerGroupConflict, ComputerGroupRetirement,
-    ComputerIdentity, ComputerNode, ComputerStatus, ExchangeRecord, PairingPreview,
+    ComputerIdentity, ComputerNode, ComputerNodeLifecycle, ComputerNodeObservation,
+    ComputerNodeStatus, ComputerStatus, ExchangeRecord, PairingPreview,
 };
 
 /// Anything that went wrong, with the core's reason.

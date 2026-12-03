@@ -50,6 +50,8 @@ const T_REQ_COMPUTER_CANCEL: u64 = 4144;
 const T_REQ_COMPUTER_PERSONAL: u64 = 4145;
 const T_REQ_COMPUTER_REMOVE: u64 = 4146;
 const T_REQ_COMPUTER_BINDING: u64 = 4147;
+const T_REQ_COMPUTER_NODE_STATUS: u64 = 4148;
+const T_COMPUTER_NODE_STATUS: u64 = 4042;
 const T_DAEMON_EVENT: u64 = 4007;
 const T_METRICS: u64 = 4008;
 const T_DAEMON_STATUS: u64 = 4009;
@@ -255,6 +257,13 @@ pub enum DaemonRequest {
     },
     /// Read this installation's computer trust and pending approval.
     ComputerStatus,
+    /// Read one local or explicitly paired computer's node lifecycle without reconciliation.
+    ComputerNodeStatus {
+        /// None selects this computer; Some is an exact current paired computer identity.
+        computer: Option<Digest32>,
+        /// Full target node identity.
+        target: Digest32,
+    },
     /// Operator starts an expiring one-time invitation.
     ComputerBegin,
     /// Prove a pairing secret before offering the peer for approval.
@@ -887,6 +896,8 @@ pub enum DaemonFrame {
     AnchorsFound(crate::nat::bootstrap::BootstrapSet),
     /// Typed computer status encoded as public JSON, including the local one-time link.
     ComputerStatus(String),
+    /// Single-target, read-only lifecycle observation, independent of all-policy status.
+    ComputerNodeStatus(crate::node::computer::ComputerNodeStatus),
     /// A computer operation failed; no node identity is involved.
     ComputerFailed(String),
     /// Sent once on connect, before anything else (C-4).
@@ -1453,6 +1464,11 @@ impl Opening {
                 DaemonRequest::ComputerStatus => {
                     e.array(1).uint(T_REQ_COMPUTER_STATUS);
                 }
+                DaemonRequest::ComputerNodeStatus { computer, target } => {
+                    e.array(3).uint(T_REQ_COMPUTER_NODE_STATUS);
+                    put_fp(&mut e, computer.as_ref());
+                    e.bytes(target);
+                }
                 DaemonRequest::ComputerBegin => {
                     e.array(1).uint(T_REQ_COMPUTER_BEGIN);
                 }
@@ -1707,6 +1723,13 @@ impl Opening {
                 rooms: crate::node::computer::RemovalRoom::read_review(&mut d)?,
             }),
             (T_REQ_COMPUTER_STATUS, 1) => Opening::Daemon(DaemonRequest::ComputerStatus),
+            (T_REQ_COMPUTER_NODE_STATUS, 3) => Opening::Daemon(DaemonRequest::ComputerNodeStatus {
+                computer: fp(&mut d, "diagnostic computer")?,
+                target: d
+                    .bytes()?
+                    .try_into()
+                    .map_err(|_| Error::MalformedIpc("diagnostic target"))?,
+            }),
             (T_REQ_COMPUTER_BEGIN, 1) => Opening::Daemon(DaemonRequest::ComputerBegin),
             (T_REQ_COMPUTER_PREVIEW, 2) => Opening::Daemon(DaemonRequest::ComputerPreview {
                 link: Zeroizing::new(text(&mut d, "computer pairing link")?),
@@ -1813,6 +1836,13 @@ impl DaemonFrame {
             }
             DaemonFrame::ComputerStatus(json) => {
                 e.array(2).uint(T_COMPUTER_STATUS).text(json);
+            }
+            DaemonFrame::ComputerNodeStatus(status) => {
+                e.array(4)
+                    .uint(T_COMPUTER_NODE_STATUS)
+                    .bytes(&status.computer)
+                    .bytes(&status.target);
+                status.result.encode(&mut e);
             }
             DaemonFrame::ComputerFailed(why) => {
                 e.array(2).uint(T_COMPUTER_FAILED).text(why);
@@ -2067,6 +2097,19 @@ impl DaemonFrame {
                 crate::nat::bootstrap::BootstrapSet::from_bytes(d.bytes()?)?,
             ),
             (T_COMPUTER_STATUS, 2) => DaemonFrame::ComputerStatus(text(&mut d, "computer status")?),
+            (T_COMPUTER_NODE_STATUS, 4) => {
+                DaemonFrame::ComputerNodeStatus(crate::node::computer::ComputerNodeStatus {
+                    computer: d
+                        .bytes()?
+                        .try_into()
+                        .map_err(|_| Error::MalformedIpc("diagnostic computer"))?,
+                    target: d
+                        .bytes()?
+                        .try_into()
+                        .map_err(|_| Error::MalformedIpc("diagnostic target"))?,
+                    result: crate::node::computer::NodeDiagnostic::decode(&mut d)?,
+                })
+            }
             (T_COMPUTER_FAILED, 2) => {
                 DaemonFrame::ComputerFailed(text(&mut d, "computer refusal")?)
             }

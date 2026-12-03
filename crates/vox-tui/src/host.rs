@@ -28,6 +28,7 @@ use std::future::Future;
 mod anchor_discovery;
 mod attention;
 mod computer;
+mod diagnostics;
 mod local_trust;
 pub(crate) mod room_pause;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -96,7 +97,7 @@ struct Inner {
     manual_anchors: tokio::sync::Mutex<MachineAnchors>,
     /// At most one blocking DNS refresh, including one whose bounded caller has timed out.
     manual_refresh: Arc<tokio::sync::Mutex<()>>,
-    slots: Mutex<BTreeMap<NodeName, Slot>>,
+    slots: Mutex<diagnostics::SlotTable>,
     /// For a headless node in the anchor role, the creators whose rooms it serves; absent, any
     /// room (`vox node --serve`, ADR-026 N-5).
     serve_only: Mutex<BTreeMap<NodeName, BTreeSet<Digest32>>>,
@@ -848,7 +849,7 @@ impl Router {
                     }),
                     manual_refresh: Arc::new(tokio::sync::Mutex::new(())),
                     defaults,
-                    slots: Mutex::new(BTreeMap::new()),
+                    slots: Mutex::new(diagnostics::SlotTable::default()),
                     events: broadcast::channel(256).0,
                     metrics: Arc::new(DaemonMetrics::default()),
                     stopping: AtomicBool::new(false),
@@ -5874,6 +5875,7 @@ impl Dispatch for Router {
                 }
             }
             DaemonRequest::ComputerStatus
+            | DaemonRequest::ComputerNodeStatus { .. }
             | DaemonRequest::ComputerBegin
             | DaemonRequest::ComputerPreview { .. }
             | DaemonRequest::ComputerApprove { .. }

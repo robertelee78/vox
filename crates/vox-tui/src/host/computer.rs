@@ -421,6 +421,11 @@ impl Router {
 
     pub(super) async fn computer_request(&self, request: DaemonRequest) -> DaemonFrame {
         let management = &self.inner.defaults.computer;
+        if let DaemonRequest::ComputerNodeStatus { computer, target } = &request {
+            return DaemonFrame::ComputerNodeStatus(
+                management.node_status(*computer, *target).await,
+            );
+        }
         let result = match request {
             DaemonRequest::ComputerStatus => {
                 let computer = Arc::clone(&management.computer);

@@ -7,6 +7,18 @@ use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
 /// Computer trust commands do not take a node or any identity/room passphrase.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ComputerCmd {
+    /// Read one node's lifecycle here or at an explicitly paired computer; never unlocks it.
+    NodeStatus {
+        /// Full node fingerprint, not a name or prefix.
+        target: String,
+        /// Full currently paired computer fingerprint; omit for this computer.
+        #[arg(long)]
+        computer: Option<String>,
+        #[command(flatten)]
+        account: AccountArgs,
+        #[arg(long)]
+        json: bool,
+    },
     /// Release this node to one enrolled computer, or approve its transfer/recovery here.
     Binding {
         /// release requires --destination; transfer accepts its signed release; recover requires removal/fault evidence.
@@ -103,6 +115,15 @@ pub enum ComputerCmd {
 
 /// Drive the operator's requested account operation, checking the agent mark before any writes.
 pub async fn run(command: ComputerCmd) -> Result<(), AppError> {
+    if let ComputerCmd::NodeStatus {
+        target,
+        computer,
+        account,
+        json,
+    } = command
+    {
+        return node_status(target, computer, account, json).await;
+    }
     if !matches!(&command, ComputerCmd::Status { .. }) {
         operator_only()?;
     }
@@ -110,6 +131,7 @@ pub async fn run(command: ComputerCmd) -> Result<(), AppError> {
     let retire = matches!(&command, ComputerCmd::Retire { .. });
     let include_invitation = matches!(&command, ComputerCmd::Pair { link: None, .. });
     let (account, json, request, prompt) = match command {
+        ComputerCmd::NodeStatus { .. } => unreachable!("read-only branch returned above"),
         ComputerCmd::Binding {
             action,
             node,
@@ -378,6 +400,64 @@ async fn confirm(prompt: &'static str) -> Result<bool, AppError> {
     .map_err(|_| AppError::Usage("computer approval input stopped".into()))?
     .map_err(Into::into)
 }
+async fn node_status(
+    target: String,
+    computer: Option<String>,
+    account: AccountArgs,
+    json: bool,
+) -> Result<(), AppError> {
+    use vox_core::node::computer::{DiagnosticState, NodeDiagnostic};
+    let target = vox_core::node::link::fingerprint_input(&target, "full node fingerprint")?;
+    let computer = computer
+        .as_deref()
+        .map(|value| vox_core::node::link::fingerprint_input(value, "full computer fingerprint"))
+        .transpose()?;
+    let root = vox_core::node::paths::Account::of(
+        account.data_dir.as_deref(),
+        account.config_dir.as_deref(),
+    )?;
+    vox_core::node::layout::refuse_old_layout(&root)?;
+    let mut client = DaemonClient::open(&root.socket()).await.map_err(|_| {
+        AppError::Usage(
+            "Node status unconfirmed: the daemon is unavailable; observation does not start it"
+                .into(),
+        )
+    })?;
+    let status = match client
+        .request(DaemonRequest::ComputerNodeStatus { computer, target })
+        .await
+    {
+        Ok(DaemonFrame::ComputerNodeStatus(status))
+            if status.target == target && computer.is_none_or(|id| status.computer == id) =>
+        {
+            status
+        }
+        _ => return Err(AppError::Usage(
+            "Node status unconfirmed: this daemon does not support or could not complete the query"
+                .into(),
+        )),
+    };
+    let computer = vox_core::node::link::b32_encode(&status.computer);
+    let target = vox_core::node::link::b32_encode(&status.target);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "computer": computer, "target": target, "result": status.result })
+        );
+    } else {
+        let words = match status.result {
+            NodeDiagnostic::Observed { state, generation } => format!("computer reachable; node {} (observed generation {generation}; not a Ready/unlocked assertion)", match state {
+                DiagnosticState::Detached => "not attached", DiagnosticState::Attaching => "attaching",
+                DiagnosticState::Attached => "attached", DiagnosticState::Detaching => "detaching",
+            }),
+            NodeDiagnostic::UnknownAtThisComputer => "computer reachable; node unknown at this computer at observation".into(),
+            NodeDiagnostic::Unconfirmed => "node status unconfirmed (computer unavailable, unauthorized, unsupported, or inventory uncertain)".into(),
+        };
+        println!("Computer {computer}\nNode {target}\n{words}");
+    }
+    Ok(())
+}
+
 async fn ask(
     client: &mut DaemonClient,
     request: DaemonRequest,

@@ -3647,6 +3647,27 @@ impl VoxClient {
     pub async fn computer_status(&self) -> Result<crate::ComputerStatus, VoxError> {
         self.computer_request(DaemonRequest::ComputerStatus).await
     }
+    /// Observe exactly one node at this computer or an explicitly selected paired computer.
+    pub async fn computer_node_status(
+        &self,
+        computer: Option<String>,
+        target: String,
+    ) -> Result<crate::ComputerNodeStatus, VoxError> {
+        let target = vox_core::node::link::fingerprint_input(&target, "full node fingerprint")
+            .map_err(|error| failed(error.to_string()))?;
+        let computer = computer
+            .as_deref()
+            .map(|value| {
+                vox_core::node::link::fingerprint_input(value, "full computer fingerprint")
+            })
+            .transpose()
+            .map_err(|error| failed(error.to_string()))?;
+        match self.daemon(DaemonRequest::ComputerNodeStatus { computer, target }).await {
+            Ok(DaemonFrame::ComputerNodeStatus(status))
+                if status.target == target && computer.is_none_or(|id| status.computer == id) => Ok(status.into()),
+            _ => Err(failed("Node status unconfirmed: this daemon does not support or could not complete the query")),
+        }
+    }
     /// Explicit operator release, destination transfer approval, or recovery after removal/fault.
     pub async fn change_computer_binding(
         &self,

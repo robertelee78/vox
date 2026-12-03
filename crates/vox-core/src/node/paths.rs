@@ -538,10 +538,27 @@ impl Paths {
     /// or made again): a fingerprint people read out to each other is never shown stale.
     #[must_use]
     pub fn shown_fingerprint(&self) -> Option<crate::hash::Digest32> {
-        let text = std::fs::read_to_string(self.fingerprint_file()).ok()?;
+        self.shown_fingerprint_bounded(u64::MAX - 1)
+    }
+
+    /// The same public decoder with explicit read limits for a bounded diagnostic request.
+    /// Missing, malformed, stale or oversized facts are uncertainty, never proof of absence.
+    #[must_use]
+    pub fn shown_fingerprint_bounded(&self, max_vault_bytes: u64) -> Option<crate::hash::Digest32> {
+        use std::io::Read;
+        fn bounded(path: PathBuf, limit: u64) -> Option<Vec<u8>> {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .ok()?
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .ok()?;
+            ((bytes.len() as u64) <= limit).then_some(bytes)
+        }
+        let text = String::from_utf8(bounded(self.fingerprint_file(), 1024)?).ok()?;
         let mut lines = text.lines();
         let fingerprint = crate::node::link::b32_decode(lines.next()?, "fingerprint file").ok()?;
-        let vault = std::fs::read(self.vault_file()).ok()?;
+        let vault = bounded(self.vault_file(), max_vault_bytes)?;
         let beside = format!("{:?}", crate::hash::Hex(&crate::hash::sha256(&vault)));
         (lines.next()? == beside).then_some(fingerprint)
     }

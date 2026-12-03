@@ -1,6 +1,59 @@
 //! Public computer-pairing facts; node and management signing keys remain in the daemon.
 use vox_core::node::computer as core;
 
+/// Attachment is not Ready/unlocked and confers no room access.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum ComputerNodeLifecycle {
+    Detached,
+    Attaching,
+    Attached,
+    Detaching,
+}
+
+/// A single observation, never a permanent absence or availability certificate.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum ComputerNodeObservation {
+    Observed {
+        state: ComputerNodeLifecycle,
+        generation: u64,
+    },
+    UnknownAtThisComputer,
+    Unconfirmed,
+}
+
+/// Exact queried computer and node, independent of computer-policy reconciliation.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ComputerNodeStatus {
+    pub computer: String,
+    pub target: String,
+    pub result: ComputerNodeObservation,
+}
+impl From<core::ComputerNodeStatus> for ComputerNodeStatus {
+    fn from(status: core::ComputerNodeStatus) -> Self {
+        Self {
+            computer: vox_core::node::link::b32_encode(&status.computer),
+            target: vox_core::node::link::b32_encode(&status.target),
+            result: match status.result {
+                core::NodeDiagnostic::Observed { state, generation } => {
+                    ComputerNodeObservation::Observed {
+                        state: match state {
+                            core::DiagnosticState::Detached => ComputerNodeLifecycle::Detached,
+                            core::DiagnosticState::Attaching => ComputerNodeLifecycle::Attaching,
+                            core::DiagnosticState::Attached => ComputerNodeLifecycle::Attached,
+                            core::DiagnosticState::Detaching => ComputerNodeLifecycle::Detaching,
+                        },
+                        generation,
+                    }
+                }
+                core::NodeDiagnostic::UnknownAtThisComputer => {
+                    ComputerNodeObservation::UnknownAtThisComputer
+                }
+                core::NodeDiagnostic::Unconfirmed => ComputerNodeObservation::Unconfirmed,
+            },
+        }
+    }
+}
+
 /// One authenticated Vox installation, distinct from physical hardware or another data root.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ComputerIdentity {

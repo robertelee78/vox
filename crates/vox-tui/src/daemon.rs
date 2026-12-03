@@ -581,6 +581,7 @@ fn take_account_unlocked(
             proxy: Some(proxy),
         },
     );
+    router.register_node_diagnostics();
     // The kept nodes are attaching from before the socket serves (#666): `attach_kept` starts
     // them once it does.
     router.mark_kept_attaching();

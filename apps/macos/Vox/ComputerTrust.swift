@@ -10,6 +10,57 @@ private final class ComputerTrustModel: ObservableObject {
     @Published private(set) var reachable = false
     @Published private(set) var problem: String?
     @Published private(set) var actionProblem: String?
+    @Published private(set) var nodeDiagnostic: ComputerNodeStatus?
+    @Published private(set) var diagnosticProblem: String?
+    @Published private(set) var diagnosticBusy = false
+
+    @Published private(set) var diagnosticComputerRequest: String?
+    @Published private(set) var diagnosticTargetRequest: String?
+    private var diagnosticRead = UUID()
+    private var diagnosticTask: Task<Void, Never>?
+
+    func invalidateNodeDiagnostic() {
+        diagnosticRead = UUID()
+        diagnosticTask?.cancel()
+        diagnosticTask = nil
+        diagnosticBusy = false
+        nodeDiagnostic = nil
+        diagnosticProblem = nil
+        diagnosticComputerRequest = nil
+        diagnosticTargetRequest = nil
+    }
+
+    func observeNode(computer: String, local: Bool, target: String) {
+        guard !diagnosticBusy else { return }
+        invalidateNodeDiagnostic()
+        let request = diagnosticRead
+        diagnosticComputerRequest = computer
+        diagnosticTargetRequest = target
+        diagnosticBusy = true
+        diagnosticTask = Task {
+            defer {
+                if diagnosticRead == request {
+                    diagnosticBusy = false
+                    diagnosticTask = nil
+                }
+            }
+            do {
+                let reader = try await VoxClient.open(dataRoot: "")
+                let result = try await reader.computerNodeStatus(computer: local ? nil : computer, target: target)
+                guard diagnosticRead == request, !Task.isCancelled else { return }
+                // FFI binds the response to the parsed canonical request target. Keep the editor
+                // snapshot separately, rather than comparing its reading separators/case to wire IDs.
+                guard result.computer == computer else {
+                    diagnosticProblem = "Node status unconfirmed: the responding computer changed."
+                    return
+                }
+                nodeDiagnostic = result
+            } catch {
+                guard diagnosticRead == request, !Task.isCancelled else { return }
+                diagnosticProblem = "Node status unconfirmed: " + sentence(error)
+            }
+        }
+    }
     private var client: VoxClient?
     private var working = false
     /// One operator action may wait behind the active refresh; refreshes never queue.
@@ -85,6 +136,8 @@ struct ComputerTrustView: View {
     @State private var handoff: ComputerGroupConflict?
     @State private var retirement: ComputerGroupRetirement?
     @FocusState private var focused: ComputerTrustFocus?
+    @State private var diagnosticComputer: ComputerIdentity?
+    @State private var diagnosticTarget = ""
 
     private struct BindingChoice {
         let binding: ComputerBindingAction
@@ -118,6 +171,11 @@ struct ComputerTrustView: View {
                             identity(status.thisComputer, title: "This computer")
                             Text("Computer trust covers this Vox installation and its nodes.")
                                 .secondaryText()
+                            Button("Observe a Node on This Computer…") {
+                                diagnosticTarget = ""
+                                diagnosticComputer = status.thisComputer
+                            }
+                            .accessibilityIdentifier("computer-node-status-local")
                             Text(status.policy)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .accessibilityIdentifier("computer-trust-policy")
@@ -174,6 +232,11 @@ struct ComputerTrustView: View {
                                         }
                                         .focused($focused, equals: .computerDetails(application.computer.fingerprint))
                                         .id(ComputerTrustFocus.computerDetails(application.computer.fingerprint))
+                                        Button("Observe a Node on This Computer…") {
+                                            diagnosticTarget = ""
+                                            diagnosticComputer = application.computer
+                                        }
+                                        .accessibilityIdentifier("computer-node-status-" + application.computer.fingerprint)
                                         Button(application.computer.fingerprint == status.thisComputer.fingerprint
                                                ? "Remove This Computer" : "Remove Computer") {
                                             removal = RemovalChoice(computer: application.computer, frontier: status.frontier,
@@ -299,6 +362,50 @@ struct ComputerTrustView: View {
                 await model.refresh()
             }
         }
+        .sheet(isPresented: Binding(get: { diagnosticComputer != nil }, set: { if !$0 { diagnosticComputer = nil } }), onDismiss: {
+            model.invalidateNodeDiagnostic()
+        }) {
+            if let computer = diagnosticComputer {
+                VStack(alignment: .leading, spacing: Space.s16) {
+                    Text("Observe Node Status").font(.title2)
+                    Text(computer.name).font(.headline)
+                    Text(computer.fingerprint).font(Theme.mono).textSelection(.enabled)
+                    Text("Queries only this computer. Does not unlock or attach a node, change trust, or grant room access.").secondaryText()
+                    TextField("Full node fingerprint", text: $diagnosticTarget)
+                        .accessibilityIdentifier("computer-node-status-target")
+                        .onChange(of: diagnosticTarget) { _ in model.invalidateNodeDiagnostic() }
+                    Button(model.diagnosticBusy ? "Observing…" : "Observe") {
+                        model.observeNode(
+                            computer: computer.fingerprint,
+                            local: computer.fingerprint == model.status?.thisComputer.fingerprint,
+                            target: diagnosticTarget)
+                    }
+                    .disabled(model.diagnosticBusy || diagnosticTarget.isEmpty)
+                    .accessibilityIdentifier("computer-node-status-query")
+                    if let result = model.nodeDiagnostic,
+                       model.diagnosticComputerRequest == computer.fingerprint,
+                       model.diagnosticTargetRequest == diagnosticTarget {
+                        Text(NodeModel.computerNodeStatusWords(result))
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("computer-node-status-result")
+                        Text("Observed node: " + result.target).font(Theme.mono).textSelection(.enabled)
+                    }
+                    if let problem = model.diagnosticProblem,
+                       model.diagnosticComputerRequest == computer.fingerprint,
+                       model.diagnosticTargetRequest == diagnosticTarget {
+                        Text(problem).secondaryText()
+                            .accessibilityIdentifier("computer-node-status-unconfirmed")
+                    }
+                    Button("Done") {
+                        model.invalidateNodeDiagnostic()
+                        diagnosticComputer = nil
+                    }
+                }
+                .padding(Space.s24)
+                .frame(width: Theme.scaled(540))
+            }
+        }
+        .onChange(of: diagnosticComputer?.fingerprint) { _ in model.invalidateNodeDiagnostic() }
         .sheet(isPresented: Binding(get: { replacement != nil }, set: { if !$0 { replacement = nil } })) {
             if let choice = replacement {
                 ComputerTrustConfirmation(
