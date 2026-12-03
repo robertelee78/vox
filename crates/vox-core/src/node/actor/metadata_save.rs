@@ -727,6 +727,7 @@ pub(super) struct RoomPending {
     // Only the actor consumes this owner; no guard crosses a native save or await.
     after: std::sync::Mutex<RoomAfter>,
     reply: oneshot::Sender<Outcome>,
+    join_attempt: Option<Arc<leave_save::JoinAttempt>>,
     stage: RoomStage,
 }
 
@@ -844,6 +845,9 @@ impl Node {
             .as_ref()
             .filter(|profile| profile.is_unlocked())
         else {
+            if matches!(&after, RoomAfter::Join(_)) {
+                self.fail_metadata_join_attempt(room, Fault::Locked);
+            }
             let _ = reply.send(Outcome::Failed(Fault::Locked));
             return;
         };
@@ -855,6 +859,9 @@ impl Node {
         {
             Ok(signer) => signer,
             Err(error) => {
+                if matches!(&after, RoomAfter::Join(_)) {
+                    self.fail_metadata_join_attempt(room, fault_of(&error));
+                }
                 let _ = reply.send(Outcome::Failed(fault_of(&error)));
                 return;
             }
@@ -864,6 +871,9 @@ impl Node {
             None => match self.secret_work.clone().try_read_owned() {
                 Ok(secret) => Arc::new(secret),
                 Err(_) => {
+                    if matches!(&after, RoomAfter::Join(_)) {
+                        self.fail_metadata_join_attempt(room, Fault::Locked);
+                    }
                     let _ = reply.send(Outcome::Failed(Fault::Locked));
                     return;
                 }
@@ -886,6 +896,14 @@ impl Node {
         let worker_store = Arc::clone(&store);
         let worker_signer = Arc::clone(&signer);
         let worker_secret = Arc::clone(&secret);
+        let completion = post_save::CompletionFallback::new(
+            output,
+            wake,
+            (
+                None,
+                Err(Error::Profile("native room metadata completion stopped")),
+            ),
+        );
         let task = tokio::spawn(async move {
             // Continuations retain their exact original physical reader/exclusive transition.
             let held = match lifetime {
@@ -924,10 +942,7 @@ impl Node {
             })
             .await
             .unwrap_or_else(|_| Err(Error::Profile("native room metadata worker stopped")));
-            *output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((held, saved));
-            wake.notify_one();
+            completion.complete((held, saved));
         });
         self.pending_posts.insert(
             room,
@@ -943,6 +958,7 @@ impl Node {
                 task,
                 after: std::sync::Mutex::new(after),
                 reply,
+                join_attempt: self.join_attempts.get(&room).cloned(),
                 stage: RoomStage::Remember,
             }),
         );
@@ -965,6 +981,11 @@ impl Node {
             return;
         };
         if let RoomStage::Purge(fault) = pending.stage {
+            if let Err(error) = &result {
+                if let Some(attempt) = &pending.join_attempt {
+                    attempt.settle(leave_save::JoinSettlement::Failed(fault_of(error)));
+                }
+            }
             let outcome = match result {
                 Ok(saved) => {
                     if let Some(delta) = &saved.journal {
@@ -984,6 +1005,7 @@ impl Node {
                 pending.reply,
                 outcome,
                 lifetime,
+                pending.join_attempt,
             )
             .await;
             return;
@@ -1014,6 +1036,14 @@ impl Node {
                 let output = Arc::clone(&pending.result);
                 let wake = Arc::clone(&self.post_save_wake);
                 pending.stage = RoomStage::Purge(fault);
+                let completion = post_save::CompletionFallback::new(
+                    output,
+                    wake,
+                    (
+                        None,
+                        Err(Error::Profile("native unpublished-room completion stopped")),
+                    ),
+                );
                 pending.task = tokio::spawn(async move {
                     let held = lifetime;
                     let saved = tokio::task::spawn_blocking(move || {
@@ -1035,10 +1065,7 @@ impl Node {
                     .unwrap_or_else(|_| {
                         Err(Error::Profile("native unpublished-room cleanup stopped"))
                     });
-                    *output
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((held, saved));
-                    wake.notify_one();
+                    completion.complete((held, saved));
                 });
                 self.pending_posts
                     .insert(room, post_save::Pending::Metadata(pending));
@@ -1117,6 +1144,7 @@ impl Node {
         reply: oneshot::Sender<Outcome>,
         outcome: Outcome,
         lifetime: Option<Arc<maintenance_save::Lifetime>>,
+        attempt: Option<Arc<leave_save::JoinAttempt>>,
     ) {
         match after {
             RoomAfter::Create { .. } => {
@@ -1124,9 +1152,49 @@ impl Node {
                 self.answer_when_published(room, reply, outcome).await
             }
             RoomAfter::Join(_) => {
-                self.finish_metadata_join_reply(room, reply, outcome, lifetime, None)
+                self.finish_metadata_join_reply(room, reply, outcome, lifetime, None, attempt)
                     .await
             }
+        }
+    }
+
+    fn fail_metadata_join_attempt(&mut self, room: Digest32, fault: Fault) {
+        let attempt = self.join_attempts.get(&room).cloned();
+        if let Some(attempt) = &attempt {
+            attempt.settle(leave_save::JoinSettlement::Failed(fault));
+        }
+        self.settle_metadata_join_attempt(room, false, attempt.as_ref());
+    }
+
+    fn settle_metadata_join_attempt(
+        &mut self,
+        room: Digest32,
+        installed: bool,
+        expected: Option<&Arc<leave_save::JoinAttempt>>,
+    ) {
+        if let Some(attempt) = expected.filter(|expected| {
+            expected.attachment == self.delivery_epoch
+                && self
+                    .join_attempts
+                    .get(&room)
+                    .is_some_and(|current| Arc::ptr_eq(current, expected))
+        }) {
+            self.join_attempts.remove(&room);
+            let result = if installed {
+                self.channels
+                    .get(&room)
+                    .map(|instance| leave_save::JoinSettlement::Installed(Arc::downgrade(instance)))
+                    .unwrap_or(leave_save::JoinSettlement::Failed(Fault::RoomChangePending))
+            } else if self.join_name_reservations.contains_key(&room)
+                && self.join_cleanup.contains_key(&room)
+            {
+                leave_save::JoinSettlement::Cleanup(self.channels.get(&room).map(Arc::downgrade))
+            } else {
+                leave_save::JoinSettlement::Gone
+            };
+            attempt.settle(result);
+            self.joining.remove(&room);
+            self.post_save_wake.notify_one();
         }
     }
 
@@ -1137,8 +1205,25 @@ impl Node {
         outcome: Outcome,
         lifetime: Option<Arc<maintenance_save::Lifetime>>,
         completed: Option<Arc<CompletedJoinRollback>>,
+        attempt: Option<Arc<leave_save::JoinAttempt>>,
     ) {
-        self.joining.remove(&room);
+        if attempt.as_ref().is_some_and(|attempt| {
+            attempt.attachment != self.delivery_epoch
+                || !self
+                    .join_attempts
+                    .get(&room)
+                    .is_some_and(|current| Arc::ptr_eq(current, attempt))
+        }) {
+            let _ = reply.send(Outcome::Failed(Fault::RoomChangePending));
+            return;
+        }
+        if completed.is_some() && outcome.is_done() {
+            // This install still owns its final accept-or-rollback journal. Keep the exact
+            // token parked until that durable owner settles, even though peer joining ended.
+            self.joining.remove(&room);
+        } else {
+            self.settle_metadata_join_attempt(room, outcome.is_done(), attempt.as_ref());
+        }
         if self.joining.is_empty() {
             if let Some(net) = self.net.as_ref() {
                 net.policy().forget_join_responders();
@@ -1895,6 +1980,14 @@ impl Node {
         let retire_store = Arc::clone(&store);
         let retire_signer = Arc::clone(&signer);
         let retire_secret = Arc::clone(&secret);
+        let completion = post_save::CompletionFallback::new(
+            output,
+            wake,
+            (
+                None,
+                Err(Error::Profile("native publication completion stopped")),
+            ),
+        );
         let task = tokio::spawn(async move {
             let held = match lifetime {
                 Some(held) => Some(held),
@@ -1907,11 +2000,7 @@ impl Node {
                         }) {
                             Ok(publication) => publication,
                             Err(error) => {
-                                *output
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some((None, Err(error)));
-                                wake.notify_one();
+                                completion.complete((None, Err(error)));
                                 return;
                             }
                         };
@@ -1958,10 +2047,7 @@ impl Node {
             })
             .await
             .unwrap_or_else(|_| Err(Error::Profile("native publication dependency stopped")));
-            *output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((held, public));
-            wake.notify_one();
+            completion.complete((held, public));
         });
         self.pending_metadata
             .get_or_insert_with(Pending::default)
@@ -2701,6 +2787,7 @@ struct JournalPending {
     task: tokio::task::JoinHandle<()>,
     after: JournalAfter,
     following_withdrawal: Option<RoomWithdrawal>,
+    join_attempt: Option<Arc<leave_save::JoinAttempt>>,
 }
 impl JournalPending {
     async fn retire(self) {
@@ -2900,6 +2987,12 @@ impl Node {
             Some((profile.fingerprint(), store, signer, secret))
         })();
         let Some((node, store, signer, secret)) = captured else {
+            if matches!(
+                &after,
+                JournalAfter::Joined { .. } | JournalAfter::Abort { joining: true, .. }
+            ) {
+                self.fail_metadata_join_attempt(room, Fault::Locked);
+            }
             match after {
                 JournalAfter::Joined { reply, .. } | JournalAfter::AcceptedJoined { reply, .. } => {
                     let _ = reply.send(Outcome::Failed(Fault::Locked));
@@ -2982,17 +3075,21 @@ impl Node {
             &after,
             JournalAfter::Joined { .. } | JournalAfter::AcceptedJoined { .. }
         );
+        let completion = post_save::CompletionFallback::new(
+            output,
+            wake,
+            (
+                None,
+                Err(Error::Profile("native join journal completion stopped")),
+            ),
+        );
         let task = tokio::spawn(async move {
             let (lifetime, withdrawal_fence) =
                 if let Some((authority, mut room_cancel, instance, room_epoch, now, idle)) =
                     withdrawal
                 {
                     if *attachment.borrow() != epoch || *room_cancel.borrow() {
-                        *output
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some((lifetime, Err(Error::AtRestLocked)));
-                        wake.notify_one();
+                        completion.complete((lifetime, Err(Error::AtRestLocked)));
                         return;
                     }
                     let held = match lifetime {
@@ -3022,11 +3119,7 @@ impl Node {
                         } else {
                             Error::ComputerPolicySuperseded
                         };
-                        *output
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some((None, Err(error)));
-                        wake.notify_one();
+                        completion.complete((None, Err(error)));
                         return;
                     }
                     (
@@ -3059,11 +3152,7 @@ impl Node {
                 match acquired {
                     Ok(()) => Some((authority, room_cancel)),
                     Err(error) => {
-                        *output
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some((lifetime, Err(error)));
-                        wake.notify_one();
+                        completion.complete((lifetime, Err(error)));
                         return;
                     }
                 }
@@ -3158,10 +3247,7 @@ impl Node {
             })
             .await
             .unwrap_or_else(|_| Err(Error::Profile("native join journal worker stopped")));
-            *output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((lifetime, saved));
-            wake.notify_one();
+            completion.complete((lifetime, saved));
         });
         self.pending_metadata
             .get_or_insert_with(Pending::default)
@@ -3180,6 +3266,7 @@ impl Node {
                     task,
                     after,
                     following_withdrawal: None,
+                    join_attempt: self.join_attempts.get(&room).cloned(),
                 },
             );
     }
@@ -3249,6 +3336,11 @@ impl Node {
             .map(|held| crate::identity::composite::RootSigner::fingerprint(held.signer.as_ref()))
             .or_else(|| self.profile.as_ref().map(Profile::fingerprint))
         else {
+            let attempt = self.join_attempts.get(&room).cloned();
+            if let Some(attempt) = &attempt {
+                attempt.settle(leave_save::JoinSettlement::Failed(Fault::Locked));
+            }
+            self.settle_metadata_join_attempt(room, false, attempt.as_ref());
             if let Some(reply) = reply {
                 let _ = reply.send(Outcome::Failed(Fault::Locked));
             }
@@ -3372,6 +3464,22 @@ impl Node {
                     Ok(delta) => {
                         if current {
                             self.install_metadata_journal(room, &delta);
+                            self.settle_metadata_join_attempt(
+                                room,
+                                true,
+                                pending.join_attempt.as_ref(),
+                            );
+                        } else {
+                            if let Some(attempt) = &pending.join_attempt {
+                                attempt.settle(leave_save::JoinSettlement::Failed(
+                                    Fault::RoomChangePending,
+                                ));
+                            }
+                            self.settle_metadata_join_attempt(
+                                room,
+                                false,
+                                pending.join_attempt.as_ref(),
+                            );
                         }
                         self.pending_metadata
                             .get_or_insert_with(Pending::default)
@@ -3436,6 +3544,7 @@ impl Node {
                                 Outcome::Done,
                                 lifetime,
                                 delta.completed_join.take(),
+                                pending.join_attempt,
                             )
                             .await;
                         } else if let Some(completed) = delta.completed_join.take() {
@@ -3534,12 +3643,44 @@ impl Node {
                     joining,
                     cancelled,
                 } => {
+                    let settling_join = joining
+                        || pending.join_attempt.as_ref().is_some_and(|attempt| {
+                            self.join_attempts
+                                .get(&room)
+                                .is_some_and(|current| Arc::ptr_eq(current, attempt))
+                        });
                     if !current {
+                        let fault = match &result {
+                            Err(error) => fault_of(error),
+                            Ok(_) if pending.epoch != self.delivery_epoch => Fault::Locked,
+                            Ok(_) => Fault::RoomChangePending,
+                        };
+                        if settling_join {
+                            if let Some(attempt) = &pending.join_attempt {
+                                attempt.settle(leave_save::JoinSettlement::Failed(fault));
+                            }
+                            self.settle_metadata_join_attempt(
+                                room,
+                                false,
+                                pending.join_attempt.as_ref(),
+                            );
+                        }
                         if let Some(reply) = reply {
-                            let _ = reply.send(Outcome::Failed(Fault::ChannelNotOpen));
+                            let _ = reply.send(Outcome::Failed(fault));
                         }
                         self.resume_metadata_withdrawal(room, following);
                         continue;
+                    }
+                    if settling_join {
+                        if let Err(error) = &result {
+                            if !matches!(error, Error::Profile("accepted join remains pending")) {
+                                if let Some(attempt) = &pending.join_attempt {
+                                    attempt.settle(leave_save::JoinSettlement::Failed(fault_of(
+                                        error,
+                                    )));
+                                }
+                            }
+                        }
                     }
                     let outcome = match result {
                         Ok(delta) => {
@@ -3568,16 +3709,36 @@ impl Node {
                         }
                         Err(error) => Outcome::Failed(fault_of(&error)),
                     };
+                    if settling_join && !joining {
+                        self.settle_metadata_join_attempt(
+                            room,
+                            false,
+                            pending.join_attempt.as_ref(),
+                        );
+                    }
                     if let Some(reply) = reply {
                         if cancelled {
                             self.publish().await;
                             let _ = reply.send(outcome);
                         } else if joining {
-                            self.finish_metadata_join_reply(room, reply, outcome, lifetime, None)
-                                .await;
+                            self.finish_metadata_join_reply(
+                                room,
+                                reply,
+                                outcome,
+                                lifetime,
+                                None,
+                                pending.join_attempt,
+                            )
+                            .await;
                         } else {
                             self.answer_when_published(room, reply, outcome).await;
                         }
+                    } else if joining {
+                        self.settle_metadata_join_attempt(
+                            room,
+                            false,
+                            pending.join_attempt.as_ref(),
+                        );
                     }
                 }
             }

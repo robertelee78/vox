@@ -5,6 +5,184 @@ use crate::identity::composite::RootSigner as _;
 use crate::node::channel::pending_text::leave;
 use crate::node::store::Store;
 
+#[derive(Clone)]
+pub(super) enum JoinSettlement {
+    Installed(std::sync::Weak<crate::node::channel::RoomLock>),
+    Cleanup(Option<std::sync::Weak<crate::node::channel::RoomLock>>),
+    Gone,
+    Failed(Fault),
+}
+
+/// A non-secret identity for one joining attempt, retained only by that attempt's Leave.
+pub(super) struct JoinAttempt {
+    pub(super) attachment: u64,
+    settled: std::sync::Mutex<Option<JoinSettlement>>,
+    worker_failed: std::sync::atomic::AtomicBool,
+}
+
+impl JoinAttempt {
+    pub(super) fn new(attachment: u64) -> Self {
+        Self {
+            attachment,
+            settled: std::sync::Mutex::new(None),
+            worker_failed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn settle(&self, result: JoinSettlement) {
+        let mut settled = self
+            .settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if settled.is_none() {
+            *settled = Some(result);
+        }
+    }
+}
+
+pub(super) struct JoinTaskCompletion {
+    attempt: Arc<JoinAttempt>,
+    wake: Arc<tokio::sync::Notify>,
+    completed: bool,
+}
+
+impl JoinTaskCompletion {
+    pub(super) fn new(attempt: Arc<JoinAttempt>, wake: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            attempt,
+            wake,
+            completed: false,
+        }
+    }
+
+    pub(super) fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for JoinTaskCompletion {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.attempt
+                .worker_failed
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.wake.notify_one();
+        }
+    }
+}
+
+pub(super) struct CapacityWait {
+    result: Arc<std::sync::Mutex<Option<std::result::Result<RetirementPermit, Fault>>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for CapacityWait {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub(super) enum Deferred {
+    Leave {
+        room: Digest32,
+        attachment: u64,
+        attempt: Option<Arc<JoinAttempt>>,
+        instance: Option<SharedChannel>,
+    },
+    Purge {
+        room: Digest32,
+        attachment: u64,
+        instance: SharedChannel,
+        purpose: Option<LeftPurgePurpose>,
+        capacity: Option<CapacityWait>,
+    },
+}
+
+impl Deferred {
+    pub(super) fn capture(node: &Node, room: Digest32) -> Self {
+        Self::Leave {
+            room,
+            attachment: node.delivery_epoch,
+            attempt: node.join_attempts.get(&room).cloned(),
+            instance: node.channels.get(&room).cloned(),
+        }
+    }
+
+    pub(super) fn room(&self) -> Digest32 {
+        match self {
+            Self::Leave { room, .. } | Self::Purge { room, .. } => *room,
+        }
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        match self {
+            Self::Purge {
+                purpose: Some(purpose),
+                ..
+            } => purpose.is_closed(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn fail(self, fault: Fault) {
+        if let Self::Purge {
+            purpose: Some(purpose),
+            ..
+        } = self
+        {
+            purpose.fail(fault);
+        }
+    }
+
+    pub(super) fn runnable(&self, node: &Node) -> bool {
+        match self {
+            Self::Leave {
+                room,
+                attachment,
+                attempt,
+                ..
+            } => {
+                *attachment != node.delivery_epoch
+                    || (attempt.as_ref().is_none_or(|attempt| {
+                        node.join_attempts
+                            .get(room)
+                            .is_none_or(|active| !Arc::ptr_eq(active, attempt))
+                    }) && !node.own_key_leave_pending.contains_key(room)
+                        && !node.own_key_ended_pending.contains_key(room))
+            }
+            Self::Purge {
+                room,
+                attachment,
+                capacity,
+                ..
+            } => {
+                if *attachment != node.delivery_epoch
+                    || node.session_retirement_error.is_some()
+                    || node
+                        .session_room_removed
+                        .as_ref()
+                        .is_some_and(mpsc::Sender::is_closed)
+                {
+                    return true;
+                }
+                !node.policy_save_pending()
+                    && !node
+                        .session_rooms_retiring
+                        .keys()
+                        .any(|pending| pending.room == *room)
+                    && node.session_rooms_retiring.len() < 2
+                    && capacity.as_ref().is_none_or(|capacity| {
+                        capacity.task.is_finished()
+                            || capacity
+                                .result
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .is_some()
+                    })
+            }
+        }
+    }
+}
 pub(super) use leave::{Completed, Prepared, Saved};
 pub(super) struct Work {
     now: crate::time::Ms,
@@ -26,6 +204,7 @@ pub(super) struct Continuation {
     attachment: u64,
     authority: computer::ComputerAuthority,
     secret: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
+    credit: CommandCredit,
     lifetime: Option<Arc<maintenance_save::Lifetime>>,
 }
 impl Continuation {
@@ -74,7 +253,8 @@ impl CommittedDeparture {
 }
 
 type Reply = Option<oneshot::Sender<Outcome>>;
-type RetirementPermit = mpsc::OwnedPermit<crate::node::session_ingress::Retirement>;
+pub(super) type RetirementPermit = mpsc::OwnedPermit<crate::node::session_ingress::Retirement>;
+pub(super) type CommandCredit = Option<mpsc::OwnedPermit<(NodeCommand, oneshot::Sender<Outcome>)>>;
 enum NativeWork {
     Withdrawal {
         epoch: u64,
@@ -374,12 +554,274 @@ pub(super) fn retire_detached(
 }
 
 impl Node {
+    pub(super) fn complete_failed_join_workers(&mut self) {
+        if self.store_save_pending() {
+            return;
+        }
+        let failed: Vec<_> = self
+            .join_attempts
+            .iter()
+            .filter_map(|(room, attempt)| {
+                attempt
+                    .worker_failed
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                    .then_some(*room)
+            })
+            .collect();
+        for room in failed {
+            self.begin_metadata_abort_join(room, Fault::Internal, None, None);
+        }
+    }
+
+    pub(super) async fn resume_deferred_leave(
+        &mut self,
+        deferred: Deferred,
+        command: Option<(NodeCommand, oneshot::Sender<Outcome>)>,
+        mut credit: CommandCredit,
+    ) {
+        match deferred {
+            Deferred::Leave {
+                room,
+                attachment,
+                attempt,
+                instance,
+            } => {
+                let Some((_, reply)) = command else { return };
+                if reply.is_closed() {
+                    return;
+                }
+                if attachment != self.delivery_epoch {
+                    let _ = reply.send(Outcome::Failed(Fault::Locked));
+                    return;
+                }
+                let settlement = attempt.as_ref().and_then(|attempt| {
+                    attempt
+                        .settled
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                });
+                match settlement {
+                    Some(JoinSettlement::Failed(fault)) => {
+                        let _ = reply.send(Outcome::Failed(fault));
+                    }
+                    Some(JoinSettlement::Gone) => {
+                        let outcome = if self.join_attempts.contains_key(&room)
+                            || self.channels.contains_key(&room)
+                        {
+                            Outcome::Failed(Fault::RoomChangePending)
+                        } else {
+                            Outcome::Done
+                        };
+                        let _ = reply.send(outcome);
+                    }
+                    Some(JoinSettlement::Cleanup(expected)) => {
+                        let matching = match expected {
+                            Some(expected) => self.channels.get(&room).is_some_and(|current| {
+                                expected
+                                    .upgrade()
+                                    .is_some_and(|expected| Arc::ptr_eq(current, &expected))
+                            }),
+                            None => !self.channels.contains_key(&room),
+                        };
+                        if self.join_attempts.contains_key(&room) {
+                            let _ = reply.send(Outcome::Failed(Fault::RoomChangePending));
+                        } else if !self.join_name_reservations.contains_key(&room)
+                            && !self.join_cleanup.contains_key(&room)
+                            && !self.channels.contains_key(&room)
+                        {
+                            let _ = reply.send(Outcome::Done);
+                        } else if !matching {
+                            let _ = reply.send(Outcome::Failed(Fault::RoomChangePending));
+                        } else {
+                            self.begin_metadata_cancel_accepted(room, reply);
+                        }
+                    }
+                    Some(JoinSettlement::Installed(expected)) => {
+                        if self.join_attempts.contains_key(&room)
+                            || !self.channels.get(&room).is_some_and(|current| {
+                                expected
+                                    .upgrade()
+                                    .is_some_and(|expected| Arc::ptr_eq(current, &expected))
+                            })
+                        {
+                            let _ = reply.send(Outcome::Failed(Fault::RoomChangePending));
+                        } else {
+                            self.begin_own_key_leave(room, reply, credit.take()).await;
+                        }
+                    }
+                    None => {
+                        let current = match instance {
+                            Some(expected) => self
+                                .channels
+                                .get(&room)
+                                .is_some_and(|current| Arc::ptr_eq(current, &expected)),
+                            None => {
+                                !self.channels.contains_key(&room)
+                                    && !self.join_attempts.contains_key(&room)
+                            }
+                        };
+                        if !current {
+                            let _ = reply.send(Outcome::Failed(Fault::RoomChangePending));
+                        } else if self.join_name_reservations.contains_key(&room)
+                            && self.join_cleanup.contains_key(&room)
+                        {
+                            self.begin_metadata_cancel_accepted(room, reply);
+                        } else {
+                            self.begin_own_key_leave(room, reply, credit.take()).await;
+                        }
+                    }
+                }
+            }
+            Deferred::Purge {
+                room,
+                attachment,
+                instance,
+                mut purpose,
+                capacity,
+            } => {
+                if attachment != self.delivery_epoch {
+                    self.refuse_owned_purge(room, purpose, Fault::Locked);
+                    return;
+                }
+                if !self
+                    .channels
+                    .get(&room)
+                    .is_some_and(|current| Arc::ptr_eq(current, &instance))
+                {
+                    self.refuse_owned_purge(room, purpose, Fault::RoomChangePending);
+                    return;
+                }
+                if self.session_retirement_error.is_some()
+                    || self
+                        .session_room_removed
+                        .as_ref()
+                        .is_some_and(mpsc::Sender::is_closed)
+                {
+                    self.refuse_owned_purge(room, purpose, Fault::SessionCleanupUnavailable);
+                    return;
+                }
+                let retirement = match capacity {
+                    Some(capacity) => {
+                        let result = capacity
+                            .result
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        match result {
+                            Some(Ok(permit)) => Some(permit),
+                            Some(Err(fault)) => {
+                                self.refuse_owned_purge(room, purpose, fault);
+                                return;
+                            }
+                            None => {
+                                self.refuse_owned_purge(
+                                    room,
+                                    purpose,
+                                    Fault::SessionCleanupUnavailable,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let mut purpose = purpose.take().unwrap_or(LeftPurgePurpose::Leave {
+                    replies: Vec::new(),
+                    lifetimes: Vec::new(),
+                    credit: None,
+                });
+                if let LeftPurgePurpose::Leave {
+                    credit: original, ..
+                } = &mut purpose
+                {
+                    *original = credit.take();
+                }
+                self.begin_reserved_left_purge(room, instance, purpose, retirement)
+                    .await;
+            }
+        }
+        drop(credit);
+    }
+
+    fn defer_owned_purge(
+        &mut self,
+        room: Digest32,
+        instance: SharedChannel,
+        mut purpose: Option<LeftPurgePurpose>,
+        wait_capacity: bool,
+    ) {
+        // A durable departure needs no old publication/secret lease while cleanup waits.
+        let credit = match &mut purpose {
+            Some(LeftPurgePurpose::Leave {
+                lifetimes, credit, ..
+            }) => {
+                lifetimes.clear();
+                credit.take()
+            }
+            _ => None,
+        };
+        let permit = credit.or_else(|| {
+            self.command_sender
+                .upgrade()
+                .and_then(|sender| sender.try_reserve_owned().ok())
+        });
+        if permit.is_none() && purpose.as_ref().is_none_or(|purpose| {
+            matches!(purpose, LeftPurgePurpose::Leave { replies, .. } if replies.is_empty())
+        }) {
+            // Background cleanup already has its ordinary room retry; it cannot add an
+            // uncredited queue entry while an original caller owns the in-hand admission.
+            return;
+        }
+        let capacity = if wait_capacity {
+            self.session_room_removed.as_ref().map(|sender| {
+                let sender = sender.clone();
+                let result = Arc::new(std::sync::Mutex::new(None));
+                let output = Arc::clone(&result);
+                let wake = Arc::clone(&self.post_save_wake);
+                let mut attachment = self.pairwise_epoch.subscribe();
+                let completion = post_save::CompletionFallback::new(output, wake, Err(Fault::SessionCleanupUnavailable));
+                let task = tokio::spawn(async move {
+                    let saved = tokio::select! {
+                        biased;
+                        _ = attachment.changed() => Err(Fault::Locked),
+                        permit = sender.reserve_owned() => permit.map_err(|_| Fault::SessionCleanupUnavailable),
+                    };
+                    completion.complete(saved);
+                });
+                CapacityWait { result, task }
+            })
+        } else {
+            None
+        };
+        let original_leave = matches!(&purpose, Some(LeftPurgePurpose::Leave { .. }));
+        let deferred = post_save::DeferredCommand {
+            command: None,
+            leave: Some(Deferred::Purge {
+                room,
+                attachment: self.delivery_epoch,
+                instance,
+                purpose,
+                capacity,
+            }),
+            _permit: permit,
+        };
+        if original_leave {
+            // This is the already-admitted Leave, not a new command. Its cleanup precedes
+            // successors and global barriers retained while its native save was running.
+            self.deferred_commands.push_front(deferred);
+        } else {
+            self.deferred_commands.push_back(deferred);
+        }
+    }
+
     pub(super) async fn begin_leave(
         &mut self,
         room: Digest32,
         reply: oneshot::Sender<Outcome>,
         original_secret: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
         original_lifetime: Option<Arc<maintenance_save::Lifetime>>,
+        credit: CommandCredit,
     ) {
         self.history_demand.retire_room(room);
         let Some(instance) = self.channels.get(&room).cloned() else {
@@ -435,6 +877,7 @@ impl Node {
             authority,
             secret,
             lifetime: original_lifetime,
+            credit,
         };
         self.begin_pending_maintenance(
             room,
@@ -480,6 +923,7 @@ impl Node {
                     LeftPurgePurpose::Leave {
                         replies: reply.into_iter().collect(),
                         lifetimes: vec![lifetime],
+                        credit: next.credit,
                     },
                 )
                 .await;
@@ -587,6 +1031,11 @@ impl Node {
         let wake = Arc::clone(&self.post_save_wake);
         let held_secret = Arc::clone(&secret);
         let held_lifetime = lifetime.as_ref().map(Arc::clone);
+        let completion = post_save::CompletionFallback::new(
+            output,
+            wake,
+            NativeSaved::Failed(Error::Profile("native leave metadata completion stopped")),
+        );
         let task = tokio::spawn(async move {
             let saved = tokio::task::spawn_blocking(move || {
                 let _secret = held_secret;
@@ -597,10 +1046,7 @@ impl Node {
             let saved = saved.unwrap_or_else(|_| {
                 NativeSaved::Failed(Error::Profile("native leave metadata worker stopped"))
             });
-            *output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved);
-            wake.notify_one();
+            completion.complete(saved);
         });
         let retained = lifetime.is_some() && self.pending_policy.is_some();
         let mut pending = Pending {
@@ -730,12 +1176,23 @@ impl Node {
         mut channel: crate::node::channel::OwnedRoomGuard,
         purpose: Option<LeftPurgePurpose>,
         secret: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
+        reserved_retirement: Option<RetirementPermit>,
     ) {
         self.history_demand.retire_room(room);
+        if self.session_retirement_error.is_some()
+            || self
+                .session_room_removed
+                .as_ref()
+                .is_some_and(mpsc::Sender::is_closed)
+        {
+            self.refuse_owned_purge(room, purpose, Fault::SessionCleanupUnavailable);
+            return;
+        }
         if self.pending_policy.is_some()
             && !matches!(&purpose, Some(LeftPurgePurpose::Leave { lifetimes, .. }) if !lifetimes.is_empty())
         {
-            self.refuse_owned_purge(room, purpose, Fault::RoomChangePending);
+            drop(channel);
+            self.defer_owned_purge(room, instance, purpose, false);
             return;
         }
         if self
@@ -743,7 +1200,8 @@ impl Node {
             .keys()
             .any(|pending| pending.room == room)
         {
-            self.refuse_owned_purge(room, purpose, Fault::SessionCleanupBusy);
+            drop(channel);
+            self.defer_owned_purge(room, instance, purpose, false);
             return;
         }
         let Some(profile) = self.profile.as_ref() else {
@@ -753,9 +1211,14 @@ impl Node {
         match crate::node::session_ingress::retirements(profile) {
             Ok(pending)
                 if pending.iter().any(|pending| pending.room == room)
-                    || (self.session_room_removed.is_some() && pending.len() == 2) =>
+                    || (self.session_room_removed.is_some() && pending.len() >= 2) =>
             {
-                self.refuse_owned_purge(room, purpose, Fault::SessionCleanupBusy);
+                if self.session_retirement_error.is_some() {
+                    self.refuse_owned_purge(room, purpose, Fault::SessionCleanupUnavailable);
+                } else {
+                    drop(channel);
+                    self.defer_owned_purge(room, instance, purpose, false);
+                }
                 return;
             }
             Err(error) => {
@@ -764,18 +1227,22 @@ impl Node {
             }
             Ok(_) => {}
         }
-        let retirement = match &self.session_room_removed {
-            None => None,
-            Some(owner) => match owner.clone().try_reserve_owned() {
-                Ok(permit) => Some(permit),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.refuse_owned_purge(room, purpose, Fault::SessionCleanupBusy);
-                    return;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.refuse_owned_purge(room, purpose, Fault::SessionCleanupUnavailable);
-                    return;
-                }
+        let retirement = match reserved_retirement {
+            Some(permit) => Some(permit),
+            None => match &self.session_room_removed {
+                None => None,
+                Some(owner) => match owner.clone().try_reserve_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        drop(channel);
+                        self.defer_owned_purge(room, instance, purpose, true);
+                        return;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        self.refuse_owned_purge(room, purpose, Fault::SessionCleanupUnavailable);
+                        return;
+                    }
+                },
             },
         };
         let name = crate::node::resolver::room_shown(channel.name(), &room);
@@ -909,6 +1376,7 @@ impl Node {
                         LeftPurgePurpose::Leave {
                             replies,
                             lifetimes: vec![lifetime],
+                            credit: continuation.credit,
                         },
                     )
                     .await;
@@ -1206,6 +1674,41 @@ impl Node {
 
 /// Original lifecycle results, retained independently of bounded network ingress.
 /// Results retain original ownership; recovery's caller and reader stay in preparing_rooms.
+/// A lifecycle worker always returns its original owner, including during unwinding.
+pub(super) struct LifecycleCompletion {
+    completions: Arc<own_attempts::Completions>,
+    epoch: u64,
+    ready: Option<Ready>,
+}
+
+impl LifecycleCompletion {
+    pub(super) fn new(
+        completions: Arc<own_attempts::Completions>,
+        epoch: u64,
+        ready: Ready,
+    ) -> Self {
+        Self {
+            completions,
+            epoch,
+            ready: Some(ready),
+        }
+    }
+
+    pub(super) fn ready(&mut self) -> &mut Ready {
+        self.ready
+            .as_mut()
+            .expect("lifecycle completion owns its result until drop")
+    }
+}
+
+impl Drop for LifecycleCompletion {
+    fn drop(&mut self) {
+        if let Some(ready) = self.ready.take() {
+            self.completions.complete_lifecycle(self.epoch, ready);
+        }
+    }
+}
+
 pub(super) enum Ready {
     LeaveMetadata(Box<Pending>),
     Untrust {
@@ -1227,6 +1730,7 @@ pub(super) enum Ready {
         lifetime: std::result::Result<Arc<maintenance_save::Lifetime>, Fault>,
         retired: Option<admission::RetiredRoom>,
         reply: oneshot::Sender<Outcome>,
+        credit: CommandCredit,
     },
     Close {
         _secret: SecretLease,
@@ -1246,6 +1750,7 @@ pub(super) enum Ready {
         retired: Option<admission::RetiredRoom>,
         admission_fault: Option<Fault>,
         purpose: LeftPurgePurpose,
+        retirement: Option<RetirementPermit>,
     },
     EndedPurge {
         _secret: SecretLease,
@@ -1353,6 +1858,7 @@ impl Node {
                 lifetime,
                 retired,
                 reply,
+                credit,
             } => {
                 if let Some(retired) = retired {
                     if let Err(error) = self.finish_bounded_room_retirement(retired, admitted) {
@@ -1400,6 +1906,7 @@ impl Node {
                                             reply,
                                             Some(_secret),
                                             Some(lifetime),
+                                            credit,
                                         )
                                         .await;
                                     } else {
@@ -1474,6 +1981,7 @@ impl Node {
                 retired,
                 admission_fault,
                 purpose,
+                retirement,
             } => {
                 if let Some(retired) = retired {
                     if let Err(error) = self.finish_bounded_room_retirement(retired, admitted) {
@@ -1523,9 +2031,9 @@ impl Node {
                         purpose.fail(Fault::ChannelNotOpen);
                     } else {
                         match Arc::clone(&instance).try_lock_owned() {
-                            Err(_) => {
-                                self.wait_own_key_left_room(room, instance, owner, purpose, _secret)
-                            }
+                            Err(_) => self.wait_own_key_left_room(
+                                room, instance, owner, purpose, _secret, retirement,
+                            ),
                             Ok(channel)
                                 if !channel.has_left(&channel.me())
                                     && channel.ended(self.now_ms().get()).is_none() =>
@@ -1544,6 +2052,7 @@ impl Node {
                                     channel,
                                     Some(purpose),
                                     _secret,
+                                    retirement,
                                 )
                                 .await;
                             }
@@ -1629,7 +2138,7 @@ impl Node {
                                                 members: members.len(),
                                             });
                                             self.begin_owned_purge(
-                                                room, instance, channel, None, _secret,
+                                                room, instance, channel, None, _secret, None,
                                             )
                                             .await;
                                             return;

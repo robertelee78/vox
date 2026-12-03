@@ -9,9 +9,84 @@ use crate::node::store::Store;
 type Command = (NodeCommand, oneshot::Sender<Outcome>);
 
 pub(super) struct DeferredCommand {
-    pub(super) command: Command,
+    pub(super) command: Option<Command>,
+    pub(super) leave: Option<leave_save::Deferred>,
     // Reserve the original queue's released position; do not grow a second unbounded queue.
     pub(super) _permit: Option<mpsc::OwnedPermit<Command>>,
+}
+
+impl DeferredCommand {
+    pub(super) fn room(&self) -> Option<Digest32> {
+        self.leave
+            .as_ref()
+            .map(leave_save::Deferred::room)
+            .or_else(|| {
+                self.command
+                    .as_ref()
+                    .and_then(|(command, _)| Node::deferred_command_room(command))
+            })
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.command
+            .as_ref()
+            .is_some_and(|(_, reply)| reply.is_closed())
+            || self
+                .leave
+                .as_ref()
+                .is_some_and(leave_save::Deferred::cancelled)
+    }
+
+    pub(super) fn fail(self, fault: Fault) {
+        if let Some((_, reply)) = self.command {
+            let _ = reply.send(Outcome::Failed(fault));
+        }
+        if let Some(leave) = self.leave {
+            leave.fail(fault);
+        }
+    }
+}
+
+/// Dropping an async completion producer is a failure edge, not an absent result.
+pub(super) struct CompletionFallback<T> {
+    output: Arc<std::sync::Mutex<Option<T>>>,
+    fallback: Option<T>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl<T> CompletionFallback<T> {
+    pub(super) fn new(
+        output: Arc<std::sync::Mutex<Option<T>>>,
+        wake: Arc<tokio::sync::Notify>,
+        fallback: T,
+    ) -> Self {
+        Self {
+            output,
+            fallback: Some(fallback),
+            wake,
+        }
+    }
+
+    pub(super) fn complete(mut self, result: T) {
+        self.fallback = None;
+        *self
+            .output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        self.wake.notify_one();
+    }
+}
+
+impl<T> Drop for CompletionFallback<T> {
+    fn drop(&mut self) {
+        if let Some(fallback) = self.fallback.take() {
+            *self
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fallback);
+            self.wake.notify_one();
+        }
+    }
 }
 
 type SavedEnd = Option<std::result::Result<EndWithdrawal, Fault>>;
@@ -248,6 +323,129 @@ pub(super) struct PostProof {
 }
 
 impl Node {
+    // Only explicit room-local work may pass a parked Leave. Unknown/global work remains
+    // an ordering barrier; in particular no journal or authority mutation is reordered.
+    pub(super) fn deferred_command_room(command: &NodeCommand) -> Option<Digest32> {
+        match command {
+            NodeCommand::LeaveRoom { channel_id }
+            | NodeCommand::CloseChannel { channel_id }
+            | NodeCommand::OpenChannel { channel_id, .. }
+            | NodeCommand::SendText { channel_id, .. }
+            | NodeCommand::SendTextAt { channel_id, .. }
+            | NodeCommand::SendTextAdmitted { channel_id, .. }
+            | NodeCommand::RenameRoom { channel_id, .. }
+            | NodeCommand::RemoveRoomMember { channel_id, .. }
+            | NodeCommand::ReadmitRoomMember { channel_id, .. }
+            | NodeCommand::SetAdmin { channel_id, .. }
+            | NodeCommand::EndRoom { channel_id }
+            | NodeCommand::ChooseIdleEnd { channel_id, .. }
+            | NodeCommand::SetRetention { channel_id, .. }
+            | NodeCommand::SetStepRetention { channel_id, .. }
+            | NodeCommand::ChangeRoomAnchors { channel_id, .. }
+            | NodeCommand::Sync { channel_id }
+            | NodeCommand::HistoryDemand { channel_id, .. }
+            | NodeCommand::Attention { channel_id, .. }
+            | NodeCommand::PreparePost { channel_id, .. }
+            | NodeCommand::MarkRead { channel_id, .. }
+            | NodeCommand::Invite { channel_id }
+            | NodeCommand::CheckRoomPassphrase { channel_id, .. }
+            | NodeCommand::Up { channel_id, .. }
+            | NodeCommand::AddService { channel_id, .. }
+            | NodeCommand::RemoveService { channel_id, .. }
+            | NodeCommand::Forward { channel_id, .. }
+            | NodeCommand::AppendSession { channel_id, .. }
+            | NodeCommand::AcceptSessionBatch { channel_id, .. }
+            | NodeCommand::DeliverSessionDrive { channel_id, .. }
+            | NodeCommand::Agree { channel_id, .. }
+            | NodeCommand::RoomPause { channel_id, .. } => Some(*channel_id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn command_behind_deferred(&self, command: &NodeCommand) -> bool {
+        if matches!(command, NodeCommand::RetireSessionRoom { .. }) {
+            return false;
+        }
+        let room = Self::deferred_command_room(command);
+        self.deferred_commands
+            .iter()
+            .any(|earlier| earlier.leave.is_none() || room.is_none() || earlier.room() == room)
+    }
+
+    pub(super) fn runnable_deferred_command(&self, publication_busy: bool) -> Option<usize> {
+        if self.store_save_pending() {
+            return None;
+        }
+        self.deferred_commands
+            .iter()
+            .enumerate()
+            .find_map(|(index, deferred)| {
+                if deferred.command.as_ref().is_some_and(|(command, _)| {
+                    matches!(command, NodeCommand::RetireSessionRoom { .. })
+                }) {
+                    return Some(index);
+                }
+                let room = deferred.room();
+                if self.deferred_commands.iter().take(index).any(|earlier| {
+                    earlier.leave.is_none() || room.is_none() || earlier.room() == room
+                }) || deferred
+                    .leave
+                    .as_ref()
+                    .is_some_and(|leave| !leave.runnable(self))
+                {
+                    return None;
+                }
+                if let Some((command, _)) = &deferred.command {
+                    if Self::command_needs_journal(command)
+                        && self
+                            .computer
+                            .as_ref()
+                            .is_some_and(|computer| computer.writer_pending())
+                    {
+                        return None;
+                    }
+                    if matches!(
+                        command,
+                        NodeCommand::SendText { .. }
+                            | NodeCommand::SendTextAt { .. }
+                            | NodeCommand::SendTextAdmitted { .. }
+                    ) && (publication_busy
+                        || self.policy_save_pending()
+                        || !self.own_key_leave_pending.is_empty()
+                        || !self.own_key_ended_pending.is_empty()
+                        || self
+                            .computer_authority()
+                            .is_some_and(|authority| matches!(authority.superseded(), Ok(true))))
+                    {
+                        return None;
+                    }
+                }
+                Some(index)
+            })
+    }
+
+    pub(super) async fn resume_deferred_command(
+        &mut self,
+        deferred: DeferredCommand,
+    ) -> Option<ReadRequest> {
+        let DeferredCommand {
+            command,
+            leave,
+            _permit,
+        } = deferred;
+        if let Some(leave) = leave {
+            self.resume_deferred_leave(leave, command, _permit).await;
+            self.publish().await;
+            self.schedule().await;
+            None
+        } else {
+            command.map(|(command, reply)| ReadRequest {
+                command,
+                reply: Some(reply),
+            })
+        }
+    }
+
     /// Writer-dependent commands retain their original reply. Read-only requests continue
     /// through the same command loop, and deferred ownership consumes the original admission.
     pub(super) fn command_waits_for_save(command: &NodeCommand) -> bool {
@@ -308,12 +506,19 @@ impl Node {
                 self.pending_posts.contains_key(channel_id),
             );
         }
+        let leave = match &command {
+            NodeCommand::LeaveRoom { channel_id } => {
+                Some(leave_save::Deferred::capture(self, *channel_id))
+            }
+            _ => None,
+        };
         let permit = self
             .command_sender
             .upgrade()
             .and_then(|sender| sender.try_reserve_owned().ok());
         self.deferred_commands.push_back(DeferredCommand {
-            command: (command, reply),
+            command: Some((command, reply)),
+            leave,
             _permit: permit,
         });
     }

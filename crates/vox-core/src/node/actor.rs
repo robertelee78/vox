@@ -1874,6 +1874,7 @@ enum NetEvent {
     JoinerDone {
         /// The `JoinChannel` command's reply.
         reply: oneshot::Sender<Outcome>,
+        attempt: Arc<leave_save::JoinAttempt>,
         /// The link joined with.
         parsed: Box<crate::node::link::InviteLink>,
         /// The passphrase, kept by the room's state.
@@ -6226,6 +6227,7 @@ impl NodeHandle {
                 | NodeCommand::Shutdown
                 | NodeCommand::Status { .. }
                 | NodeCommand::PreparePost { .. }
+                | NodeCommand::RetireSessionRoom { .. }
                 | NodeCommand::Attention {
                     operation: crate::node::attention::Operation::Page(_),
                     ..
@@ -6656,6 +6658,7 @@ enum LeftPurgePurpose {
     Leave {
         replies: Vec<oneshot::Sender<Outcome>>,
         lifetimes: Vec<Arc<maintenance_save::Lifetime>>,
+        credit: leave_save::CommandCredit,
     },
 }
 
@@ -6663,7 +6666,28 @@ impl LeftPurgePurpose {
     async fn caller_closed(&mut self) {
         match self {
             Self::Join { reply, .. } => reply.closed().await,
+            Self::Leave { replies, .. } if !replies.is_empty() => {
+                std::future::poll_fn(|cx| {
+                    if replies
+                        .iter_mut()
+                        .all(|reply| reply.poll_closed(cx).is_ready())
+                    {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+            }
             Self::Leave { .. } => std::future::pending::<()>().await,
+        }
+    }
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Join { reply, .. } => reply.is_closed(),
+            Self::Leave { replies, .. } => {
+                !replies.is_empty() && replies.iter().all(oneshot::Sender::is_closed)
+            }
         }
     }
     fn fail(self, fault: Fault) {
@@ -6952,6 +6976,7 @@ pub struct Node {
     sync_book: crate::node::status::SharedSyncBook,
     /// Rooms this node is joining right now (their join is on a `Joiner` task).
     joining: std::collections::BTreeSet<Digest32>,
+    join_attempts: BTreeMap<Digest32, Arc<leave_save::JoinAttempt>>,
     join_name_reservations: BTreeMap<Digest32, String>,
     rename_name_reservations: BTreeMap<Digest32, String>,
     /// Joins this node answered, `(room, joiner)`, and when: until the joiner's first clean
@@ -7652,6 +7677,7 @@ impl Node {
             seat_promises: BTreeMap::new(),
             secret_work: Arc::new(tokio::sync::RwLock::new(())),
             joining: std::collections::BTreeSet::new(),
+            join_attempts: BTreeMap::new(),
             join_name_reservations: BTreeMap::new(),
             rename_name_reservations: BTreeMap::new(),
             joins_answered: BTreeMap::new(),
@@ -8146,6 +8172,7 @@ impl Node {
                         .await;
                 }
             }
+            self.complete_failed_join_workers();
             let save_pending = self.store_save_pending();
             let saved_ready = saved_events
                 .iter()
@@ -8155,29 +8182,14 @@ impl Node {
             let publication_busy = publication_computer
                 .as_ref()
                 .is_some_and(|computer| computer.publication_writer_pending());
-            let journal_busy = self.deferred_commands.front().is_some_and(|deferred| {
-                Self::command_needs_journal(&deferred.command.0)
-                    && self
-                        .computer
-                        .as_ref()
-                        .is_some_and(|computer| computer.writer_pending())
-            });
-            let authority_busy = self.deferred_commands.front().is_some_and(|deferred| {
-                matches!(
-                    deferred.command.0,
-                    NodeCommand::SendText { .. }
-                        | NodeCommand::SendTextAt { .. }
-                        | NodeCommand::SendTextAdmitted { .. }
-                ) && (publication_busy
-                    || self
-                        .computer_authority()
-                        .is_some_and(|authority| matches!(authority.superseded(), Ok(true))))
-            });
-            let resume_command = !self.store_save_pending()
-                && !journal_busy
-                && !authority_busy
-                && !self.deferred_commands.is_empty();
-            let receive_command = resume_command
+            let journal_busy = self
+                .computer
+                .as_ref()
+                .is_some_and(|computer| computer.writer_pending());
+            self.deferred_commands
+                .retain(|deferred| !deferred.cancelled());
+            let resume_command = self.runnable_deferred_command(publication_busy);
+            let receive_command = resume_command.is_some()
                 || self
                     .deferred_commands
                     .iter()
@@ -8370,19 +8382,23 @@ impl Node {
                     }
                 }
                 received = async {
-                    if resume_command {
-                        return deferred_commands.pop_front().map(|deferred| ReadRequest {
-                            command: deferred.command.0, reply: Some(deferred.command.1),
-                        });
+                    if let Some(index) = resume_command {
+                        return (None, deferred_commands.remove(index));
                     }
                     tokio::select! {
-                        read = read_rx.recv() => read,
+                        read = read_rx.recv() => (read, None),
                         command = cmd_rx.recv(), if receive_command => {
-                            command.map(|(command, reply)| ReadRequest { command, reply: Some(reply) })
+                            (command.map(|(command, reply)| ReadRequest { command, reply: Some(reply) }), None)
                         }
                     }
                 } => {
-                    let Some(ReadRequest { command, reply }) = received else { break };
+                    let (read, deferred) = received;
+                    let resumed = deferred.is_some();
+                    let read = if let Some(deferred) = deferred {
+                        let Some(read) = self.resume_deferred_command(deferred).await else { continue };
+                        Some(read)
+                    } else { read };
+                    let Some(ReadRequest { command, reply }) = read else { break };
                     // A handler decides on a current view (status answers from it), and the reply
                     // follows a publication that holds the command's own writes. An attention
                     // operation does neither: it decides from the room and answers from its own
@@ -8414,6 +8430,8 @@ impl Node {
                         continue;
                     }
                     if (self.store_save_pending() && Self::command_waits_for_save(&command))
+                        || (!matches!(command, NodeCommand::Shutdown)
+                            && !resumed && self.command_behind_deferred(&command))
                         || matches!(&command, NodeCommand::RoomPause {
                             channel_id, paused: None, ..
                         } if self.session_bookkeeping_blocks_room(channel_id))
@@ -8583,16 +8601,18 @@ impl Node {
                         continue;
                     }
                     if let NodeCommand::LeaveRoom { channel_id } = command {
-                        if self.join_name_reservations.contains_key(&channel_id)
+                        if self.joining.contains(&channel_id)
+                            || self.own_key_leave_pending.contains_key(&channel_id)
+                            || self.own_key_ended_pending.contains_key(&channel_id)
+                        {
+                            self.retain_store_command(NodeCommand::LeaveRoom { channel_id }, reply);
+                        } else if self.join_name_reservations.contains_key(&channel_id)
                             && self.join_cleanup.contains_key(&channel_id)
                         {
-                            if self.joining.contains(&channel_id) {
-                                let _ = reply.send(Outcome::Failed(Fault::RoomChangePending));
-                            } else {
-                                self.begin_metadata_cancel_accepted(channel_id, reply);
-                            }
+                            self.begin_metadata_cancel_accepted(channel_id, reply);
                         } else {
-                            self.begin_own_key_leave(channel_id, reply).await;
+                            let credit = self.command_sender.upgrade().and_then(|sender| sender.try_reserve_owned().ok());
+                            self.begin_own_key_leave(channel_id, reply, credit).await;
                         }
                         self.note_if_stalled(name, started);
                         self.publish().await;
@@ -9048,6 +9068,10 @@ impl Node {
                 } else {
                     None
                 };
+                if result.is_err() {
+                    self.session_retirement_error = Some("Session room cleanup failed".into());
+                }
+                self.post_save_wake.notify_one();
                 let _ = reply.send(result);
                 if let Some(join) = joining {
                     if tokio::time::Instant::now() >= join.deadline {
@@ -11874,6 +11898,7 @@ impl Node {
             }
             NetEvent::JoinerDone {
                 reply,
+                attempt,
                 parsed,
                 passphrase,
                 now,
@@ -11881,6 +11906,15 @@ impl Node {
                 result,
             } => {
                 let room = parsed.channel_id;
+                if attempt.attachment != self.delivery_epoch
+                    || !self
+                        .join_attempts
+                        .get(&room)
+                        .is_some_and(|current| Arc::ptr_eq(current, &attempt))
+                {
+                    let _ = reply.send(Outcome::Failed(Fault::Locked));
+                    return;
+                }
                 match *result {
                     Ok(won) => {
                         let _ = self.event_tx.send(NodeEvent::JoinSteps {
@@ -15367,6 +15401,9 @@ impl Node {
         }
         let seq = self.next_record_seq(&parsed.channel_id);
         self.joining.insert(parsed.channel_id);
+        let attempt = Arc::new(leave_save::JoinAttempt::new(self.delivery_epoch));
+        self.join_attempts
+            .insert(parsed.channel_id, Arc::clone(&attempt));
         let job = Joiner {
             net,
             tx: self.net_tx.clone(),
@@ -15392,14 +15429,26 @@ impl Node {
         // detached, it went on joining for tens of seconds after the node locked.
         let reply = AnsweredIfAborted(Some(reply));
         self.reap_join_tasks().await;
+        let mut completion = leave_save::JoinTaskCompletion::new(
+            Arc::clone(&attempt),
+            Arc::clone(&self.post_save_wake),
+        );
         self.spawn_join_housekeeping(async move {
-            let result = job.run().await;
+            // The local JoinSet aborts the secret-bearing child if lock cancels this owner;
+            // panic or dropped worker output becomes the same token's durable abort.
+            let mut worker = tokio::task::JoinSet::new();
+            worker.spawn(job.run());
+            let result = match worker.join_next().await {
+                Some(Ok(result)) => result,
+                _ => Err(JoinerLost::of(Fault::Internal)),
+            };
             let Some(reply) = reply.into_reply() else {
                 return;
             };
-            let _ = tx
+            let sent = tx
                 .send(NetEvent::JoinerDone {
                     reply,
+                    attempt,
                     parsed: Box::new(parsed),
                     passphrase,
                     now: now_ms,
@@ -15407,6 +15456,9 @@ impl Node {
                     result: Box::new(result),
                 })
                 .await;
+            if sent.is_ok() {
+                completion.complete();
+            }
         });
     }
 
@@ -18434,6 +18486,13 @@ impl Node {
         // An aborted joiner never reports back, so nothing is being joined any more, and what was
         // held for the join goes with the network.
         self.joining.clear();
+        for (_, attempt) in std::mem::take(&mut self.join_attempts) {
+            attempt.settle(leave_save::JoinSettlement::Failed(Fault::Locked));
+        }
+        for deferred in self.deferred_commands.drain(..) {
+            deferred.fail(Fault::Locked);
+        }
+        self.post_save_wake.notify_one();
         self.join_name_reservations.clear();
         self.rename_name_reservations.clear();
         // **Refused, never dropped** (ADR-030 W-4): a stream ended without an answer is what a node
@@ -19613,34 +19672,48 @@ impl Node {
         room: Digest32,
         instance: SharedChannel,
         owner: Arc<()>,
-        mut purpose: LeftPurgePurpose,
+        purpose: LeftPurgePurpose,
         secret: SecretLease,
+        retirement: Option<leave_save::RetirementPermit>,
     ) {
         let mut room_cancel = self.own_key_room_watch(room);
         let mut epoch_changed = self.pairwise_epoch.subscribe();
         let completions = Arc::clone(&self.own_key_completions);
         let lifecycle_epoch = completions.lifecycle_epoch();
+        let mut completion = leave_save::LifecycleCompletion::new(
+            completions,
+            lifecycle_epoch,
+            leave_save::Ready::LeftPurge {
+                _secret: secret,
+                room,
+                instance,
+                owner,
+                purpose,
+                retirement,
+                admitted: false,
+                retired: None,
+                admission_fault: Some(Fault::Internal),
+            },
+        );
         tokio::spawn(async move {
-            let admitted = tokio::select! {
+            let leave_save::Ready::LeftPurge {
+                purpose,
+                instance,
+                admitted,
+                admission_fault,
+                ..
+            } = completion.ready()
+            else {
+                unreachable!()
+            };
+            *admitted = tokio::select! {
                 biased;
                 _ = purpose.caller_closed() => false,
                 _ = room_cancel.changed() => false,
                 _ = epoch_changed.changed() => false,
                 _ = instance.lock() => true,
             };
-            completions.complete_lifecycle(
-                lifecycle_epoch,
-                leave_save::Ready::LeftPurge {
-                    _secret: secret,
-                    room,
-                    instance,
-                    owner,
-                    admitted,
-                    purpose,
-                    retired: None,
-                    admission_fault: None,
-                },
-            );
+            *admission_fault = None;
         });
     }
 
@@ -19648,7 +19721,23 @@ impl Node {
         &mut self,
         room: Digest32,
         instance: SharedChannel,
-        mut purpose: LeftPurgePurpose,
+        purpose: LeftPurgePurpose,
+    ) {
+        if self.deferred_commands.iter().any(|deferred| {
+            matches!(&deferred.leave, Some(leave_save::Deferred::Purge { room: pending, .. }) if *pending == room)
+        }) && matches!(&purpose, LeftPurgePurpose::Leave { replies, .. } if replies.is_empty()) {
+            return;
+        }
+        self.begin_reserved_left_purge(room, instance, purpose, None)
+            .await;
+    }
+
+    async fn begin_reserved_left_purge(
+        &mut self,
+        room: Digest32,
+        instance: SharedChannel,
+        purpose: LeftPurgePurpose,
+        reserved_retirement: Option<leave_save::RetirementPermit>,
     ) {
         if self.own_key_ended_pending.contains_key(&room)
             || self.own_key_leave_pending.contains_key(&room)
@@ -19704,8 +19793,35 @@ impl Node {
         let mut epoch_changed = self.pairwise_epoch.subscribe();
         let completions = Arc::clone(&self.own_key_completions);
         let lifecycle_epoch = completions.lifecycle_epoch();
+        let mut completion = leave_save::LifecycleCompletion::new(
+            completions,
+            lifecycle_epoch,
+            leave_save::Ready::LeftPurge {
+                _secret: secret,
+                room,
+                instance,
+                owner,
+                purpose,
+                retirement: reserved_retirement,
+                admitted: false,
+                retired: None,
+                admission_fault: Some(Fault::Internal),
+            },
+        );
         tokio::spawn(async move {
             let retired = retirement.run().await;
+            let leave_save::Ready::LeftPurge {
+                _secret: secret,
+                purpose,
+                instance,
+                admitted: completed_admission,
+                retired: completed_retirement,
+                admission_fault: completed_fault,
+                ..
+            } = completion.ready()
+            else {
+                unreachable!()
+            };
             let mut admission_fault = None;
             // Retire prior bounded workers before waiting for a new reader: their physical
             // work may itself hold a reader an already-waiting policy writer must drain.
@@ -19728,7 +19844,7 @@ impl Node {
                                 store,
                                 signer,
                             });
-                            if let LeftPurgePurpose::Leave { lifetimes, .. } = &mut purpose {
+                            if let LeftPurgePurpose::Leave { lifetimes, .. } = purpose {
                                 lifetimes.push(lifetime);
                             }
                         }
@@ -19747,19 +19863,9 @@ impl Node {
                     _ = epoch_changed.changed() => false,
                     _ = instance.lock() => true,
                 };
-            completions.complete_lifecycle(
-                lifecycle_epoch,
-                leave_save::Ready::LeftPurge {
-                    _secret: secret,
-                    room,
-                    instance,
-                    owner,
-                    admitted,
-                    purpose,
-                    retired: Some(retired),
-                    admission_fault,
-                },
-            );
+            *completed_admission = admitted;
+            *completed_retirement = Some(retired);
+            *completed_fault = admission_fault;
         });
     }
 
@@ -19774,28 +19880,40 @@ impl Node {
         let mut epoch_changed = self.pairwise_epoch.subscribe();
         let completions = Arc::clone(&self.own_key_completions);
         let lifecycle_epoch = completions.lifecycle_epoch();
+        let mut completion = leave_save::LifecycleCompletion::new(
+            completions,
+            lifecycle_epoch,
+            leave_save::Ready::EndedPurge {
+                _secret: secret,
+                room,
+                instance,
+                owner,
+                admitted: false,
+                retired: None,
+            },
+        );
         tokio::spawn(async move {
-            let admitted = tokio::select! {
+            let leave_save::Ready::EndedPurge {
+                instance, admitted, ..
+            } = completion.ready()
+            else {
+                unreachable!()
+            };
+            *admitted = tokio::select! {
                 biased;
                 _ = room_cancel.changed() => false,
                 _ = epoch_changed.changed() => false,
                 _ = instance.lock() => true,
             };
-            completions.complete_lifecycle(
-                lifecycle_epoch,
-                leave_save::Ready::EndedPurge {
-                    _secret: secret,
-                    room,
-                    instance,
-                    owner,
-                    admitted,
-                    retired: None,
-                },
-            );
         });
     }
 
     async fn begin_own_key_ended_purge(&mut self, room: Digest32, instance: SharedChannel) {
+        if self.deferred_commands.iter().any(|deferred| {
+            matches!(&deferred.leave, Some(leave_save::Deferred::Purge { room: pending, .. }) if *pending == room)
+        }) {
+            return;
+        }
         if self.own_key_ended_pending.contains_key(&room)
             || self.own_key_leave_pending.contains_key(&room)
         {
@@ -19816,31 +19934,42 @@ impl Node {
         let mut epoch_changed = self.pairwise_epoch.subscribe();
         let completions = Arc::clone(&self.own_key_completions);
         let lifecycle_epoch = completions.lifecycle_epoch();
+        let mut completion = leave_save::LifecycleCompletion::new(
+            completions,
+            lifecycle_epoch,
+            leave_save::Ready::EndedPurge {
+                _secret: secret,
+                room,
+                instance,
+                owner,
+                admitted: false,
+                retired: None,
+            },
+        );
         tokio::spawn(async move {
             let retired = retirement.run().await;
-            let admitted = retired.succeeded()
+            let leave_save::Ready::EndedPurge {
+                instance,
+                admitted,
+                retired: completed_retirement,
+                ..
+            } = completion.ready()
+            else {
+                unreachable!()
+            };
+            *admitted = retired.succeeded()
                 && tokio::select! {
                     biased;
                     _ = room_cancel.changed() => false,
                     _ = epoch_changed.changed() => false,
                     _ = instance.lock() => true,
                 };
-            completions.complete_lifecycle(
-                lifecycle_epoch,
-                leave_save::Ready::EndedPurge {
-                    _secret: secret,
-                    room,
-                    instance,
-                    owner,
-                    admitted,
-                    retired: Some(retired),
-                },
-            );
+            *completed_retirement = Some(retired);
         });
     }
 
     /// Retire the room's bounded network work off actor before the close can take effect.
-    async fn begin_own_key_close(&mut self, room: Digest32, mut reply: oneshot::Sender<Outcome>) {
+    async fn begin_own_key_close(&mut self, room: Digest32, reply: oneshot::Sender<Outcome>) {
         let instance = self.channels.get(&room).cloned();
         if self.own_key_leave_pending.contains_key(&room) {
             let _ = reply.send(Outcome::Failed(Fault::RoomChangePending));
@@ -19861,9 +19990,32 @@ impl Node {
         let mut epoch_changed = self.pairwise_epoch.subscribe();
         let completions = Arc::clone(&self.own_key_completions);
         let lifecycle_epoch = completions.lifecycle_epoch();
+        let mut completion = leave_save::LifecycleCompletion::new(
+            completions,
+            lifecycle_epoch,
+            leave_save::Ready::Close {
+                _secret: secret,
+                room,
+                instance,
+                owner,
+                reply,
+                admitted: false,
+                retired: None,
+            },
+        );
         tokio::spawn(async move {
             let retired = retirement.run().await;
-            let admitted = retired.succeeded()
+            let leave_save::Ready::Close {
+                instance,
+                reply,
+                admitted,
+                retired: completed_retirement,
+                ..
+            } = completion.ready()
+            else {
+                unreachable!()
+            };
+            *admitted = retired.succeeded()
                 && match instance.as_ref() {
                     Some(instance) => tokio::select! {
                         biased;
@@ -19874,25 +20026,19 @@ impl Node {
                     },
                     None => false,
                 };
-            completions.complete_lifecycle(
-                lifecycle_epoch,
-                leave_save::Ready::Close {
-                    _secret: secret,
-                    room,
-                    instance,
-                    owner,
-                    admitted,
-                    retired: Some(retired),
-                    reply,
-                },
-            );
+            *completed_retirement = Some(retired);
         });
     }
 
     /// Retire the room's bounded network work off actor before the leave can commit.
-    async fn begin_own_key_leave(&mut self, room: Digest32, mut reply: oneshot::Sender<Outcome>) {
+    async fn begin_own_key_leave(
+        &mut self,
+        room: Digest32,
+        reply: oneshot::Sender<Outcome>,
+        credit: leave_save::CommandCredit,
+    ) {
         let Some(instance) = self.channels.get(&room).cloned() else {
-            self.begin_leave(room, reply, None, None).await;
+            self.begin_leave(room, reply, None, None, credit).await;
             return;
         };
         if instance.lock().await.ended(self.now_ms().get()).is_some() {
@@ -19902,6 +20048,7 @@ impl Node {
                 LeftPurgePurpose::Leave {
                     replies: vec![reply],
                     lifetimes: Vec::new(),
+                    credit,
                 },
             )
             .await;
@@ -19950,8 +20097,35 @@ impl Node {
         let mut epoch_changed = self.pairwise_epoch.subscribe();
         let completions = Arc::clone(&self.own_key_completions);
         let lifecycle_epoch = completions.lifecycle_epoch();
+        let mut completion = leave_save::LifecycleCompletion::new(
+            completions,
+            lifecycle_epoch,
+            leave_save::Ready::Leave {
+                _secret: secret,
+                room,
+                instance,
+                owner,
+                reply,
+                credit,
+                admitted: false,
+                retired: None,
+                lifetime: Err(Fault::Internal),
+            },
+        );
         tokio::spawn(async move {
             let retired = retirement.run().await;
+            let leave_save::Ready::Leave {
+                _secret: secret,
+                instance,
+                reply,
+                admitted: completed_admission,
+                lifetime: completed_lifetime,
+                retired: completed_retirement,
+                ..
+            } = completion.ready()
+            else {
+                unreachable!()
+            };
             // Actual bounded retirement precedes publication. Nothing here holds an actor/room
             // guard while it waits.
             let lifetime = if let Some(error) = retired.failure() {
@@ -19983,19 +20157,9 @@ impl Node {
                     _ = epoch_changed.changed() => false,
                     _ = instance.lock() => true,
                 };
-            completions.complete_lifecycle(
-                lifecycle_epoch,
-                leave_save::Ready::Leave {
-                    _secret: secret,
-                    room,
-                    instance,
-                    owner,
-                    admitted,
-                    lifetime,
-                    retired: Some(retired),
-                    reply,
-                },
-            );
+            *completed_admission = admitted;
+            *completed_lifetime = lifetime;
+            *completed_retirement = Some(retired);
         });
     }
 
@@ -20298,6 +20462,7 @@ impl Node {
                 None => LeftPurgePurpose::Leave {
                     replies: Vec::new(),
                     lifetimes: Vec::new(),
+                    credit: None,
                 },
             };
             self.begin_own_key_left_purge(channel_id, instance, purpose)

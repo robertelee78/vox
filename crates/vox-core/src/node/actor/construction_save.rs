@@ -51,6 +51,7 @@ enum After {
 // The result is already stored in a heap-allocated shared slot; boxing adds another allocation.
 #[allow(clippy::large_enum_variant)]
 enum Returned {
+    Failed,
     Unadmitted {
         work: Work,
         lifetime: maintenance_save::Lifetime,
@@ -269,6 +270,10 @@ impl Pending {
         // Retirement still owns the actual durable result and its original secret/publication
         // lease. A successfully constructed room is private until its metadata tail installs it.
         let outcome = if let Some(returned) = returned {
+            if matches!(returned, Returned::Failed) {
+                let _ = self.reply.send(Outcome::Failed(Fault::Internal));
+                return;
+            }
             let Returned::Started { result, lifetime } = returned else {
                 let _ = self.reply.send(Outcome::Failed(Fault::Locked));
                 return;
@@ -399,7 +404,7 @@ impl Node {
         let (name, admission, responder_key, own_history, joined, resuming) = match joined {
             JoinAccepted::Fresh(joined) => {
                 let Some(history) = joined.own_history.clone() else {
-                    let _ = reply.send(Outcome::Failed(Fault::Internal));
+                    self.begin_metadata_abort_join(room, Fault::Internal, Some(reply), None);
                     return;
                 };
                 (
@@ -416,7 +421,7 @@ impl Node {
                     crate::node::joinstream::AdmissionProposal::from_body(&accepted.proposal);
                 let witness = crate::nat::record::JoinWitness::from_body(&accepted.witness);
                 let (Ok(proposal), Ok(witness)) = (parsed, witness) else {
-                    let _ = reply.send(Outcome::Failed(Fault::Storage));
+                    self.begin_metadata_abort_join(room, Fault::Storage, Some(reply), None);
                     return;
                 };
                 (
@@ -454,7 +459,7 @@ impl Node {
                 .as_ref()
                 == Some(&sealed.1);
             if !same {
-                let _ = reply.send(Outcome::Failed(Fault::RoomChangePending));
+                self.begin_metadata_abort_join(room, Fault::RoomChangePending, Some(reply), None);
                 return;
             }
             self.retract_live_channel(&room);
@@ -568,6 +573,7 @@ impl Node {
         } else {
             None
         };
+        let completion = post_save::CompletionFallback::new(returned, wake, Returned::Failed);
         let task = tokio::spawn(async move {
             #[cfg(feature = "test-knobs")]
             if let Some((listener, engaged, release)) = prelease_hold {
@@ -601,20 +607,13 @@ impl Node {
                                 .unwrap_or_else(|_| {
                                     Err(Error::Profile("room constructor worker stopped"))
                                 });
-                        *returned
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(Returned::Started { result, lifetime });
-                        wake.notify_one();
+                        completion.complete(Returned::Started { result, lifetime });
                         return;
                     }
                     Returned::Unadmitted { work, lifetime }
                 }
             };
-            *returned
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved);
-            wake.notify_one();
+            completion.complete(saved);
         });
         self.pending_policy = Some(policy_save::Pending::Construction(Pending {
             room,
@@ -634,7 +633,15 @@ impl Node {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let Some(returned) = returned else {
-            if pending.task.is_finished() {
+            if matches!(&pending.after, After::Join { .. }) && pending.task.is_finished() {
+                let _ = pending.task.await;
+                self.begin_metadata_abort_join(
+                    pending.room,
+                    Fault::Internal,
+                    Some(pending.reply),
+                    None,
+                );
+            } else if pending.task.is_finished() {
                 pending.retire().await;
             } else {
                 self.pending_policy = Some(policy_save::Pending::Construction(pending));
@@ -643,6 +650,21 @@ impl Node {
         };
         let _ = pending.task.await;
         let returned = match returned {
+            Returned::Failed => {
+                match pending.after {
+                    After::Join { .. } => self.begin_metadata_abort_join(
+                        pending.room,
+                        Fault::Internal,
+                        Some(pending.reply),
+                        None,
+                    ),
+                    After::Create => {
+                        self.join_name_reservations.remove(&pending.room);
+                        let _ = pending.reply.send(Outcome::Failed(Fault::Internal));
+                    }
+                }
+                return;
+            }
             Returned::Unadmitted { work, lifetime } => {
                 let superseded = lifetime.authority.superseded();
                 drop(lifetime);
