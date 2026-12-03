@@ -1719,7 +1719,6 @@ async fn start_selected(
             .map(|answer| answer.map(|_| ()));
         }
     }
-    Ok(Handoff::Completed(()))
 }
 
 fn request_manager_restart(

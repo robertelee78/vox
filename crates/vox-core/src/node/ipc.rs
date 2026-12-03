@@ -909,9 +909,13 @@ pub enum Request {
     },
     /// A Session page and room-level coverage from one revision-fenced saved snapshot.
     SessionPageWithGap {
+        /// Selected readable room.
         channel_id: Digest32,
+        /// Session selection, with the same semantics as [`Request::SessionPage`].
         which: crate::node::drive::SessionFilter,
+        /// First entry of the following page; absent selects the newest page.
         before: Option<Digest32>,
+        /// Smaller origin budget; zero keeps [`SESSION_PAGE_ROWS`].
         limit: u64,
     },
     /// A room's Sessions (ADR-029), as its log says, answered with [`Frame::Sessions`], all in one
@@ -3737,10 +3741,15 @@ pub enum Frame {
     },
     /// Coverage-aware page. The status concerns the room, not the selected Session alone.
     SessionPageWithGap {
+        /// Readable entries in their opened or authored order.
         rows: Vec<crate::node::drive::SessionRow>,
+        /// Number of older locally readable origins, not remote coverage.
         older: u64,
+        /// Saved room identity captured with these rows.
         instance: [u8; 16],
+        /// Durable coverage revision captured under the page's authority fence.
         gap_revision: u64,
+        /// Room-level uncertainty, independent of local pagination.
         gap_status: crate::node::api::SessionGapStatus,
     },
     /// A room's Sessions, oldest opening first, as a [`Request::Sessions`] asked for.

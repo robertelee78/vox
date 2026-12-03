@@ -2464,6 +2464,22 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    /// Read only a fixed metadata incarnation from this exact pinned snapshot.
+    pub(crate) fn get_meta_prefix<const N: usize>(&self, name: &str) -> Result<Option<[u8; N]>> {
+        let meta = self.txn.open_table(META).map_err(storage("open meta"))?;
+        let value = meta.get(name).map_err(storage("read meta"))?;
+        value
+            .map(|value| {
+                value
+                    .value()
+                    .get(..N)
+                    .ok_or(Error::MalformedAtRest("metadata prefix missing"))?
+                    .try_into()
+                    .map_err(|_| Error::MalformedAtRest("metadata prefix length"))
+            })
+            .transpose()
+    }
+
     /// Bound a sealed object's serialized size before copying ciphertext out of redb.
     /// The caller reserves its plaintext/ciphertext working set before this read.
     pub(crate) fn get_segment_bounded(

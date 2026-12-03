@@ -770,11 +770,11 @@ impl PendingUpgrade {
                         (SessionAdvance::Waiting, None)
                     }
                     Work::Serve(serving) => {
-                        page = Some(self.serve(store, sek, serving)?);
+                        page = Some(self.serve(store, sek, serving, &check)?);
                         (SessionAdvance::Waiting, None)
                     }
                     Work::Discover(discovery) => {
-                        discovered = Some(self.discover(store, sek, discovery)?);
+                        discovered = Some(self.discover(store, sek, discovery, &check)?);
                         (SessionAdvance::Waiting, None)
                     }
                     Work::Admit(admission) => {

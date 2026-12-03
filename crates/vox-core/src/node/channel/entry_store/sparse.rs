@@ -1072,6 +1072,10 @@ impl Directory {
 }
 
 impl View<'_, '_> {
+    pub(crate) fn sparse_history_instance(&self) -> [u8; 16] {
+        self.directory.history_instance
+    }
+
     pub(crate) fn sparse_publication_source(&self) -> Result<Option<(Digest32, u64)>> {
         self.directory.sparse_publication_source()
     }

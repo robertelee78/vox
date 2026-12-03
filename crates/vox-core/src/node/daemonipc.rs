@@ -88,6 +88,7 @@ const T_REQ_SESSION_ROOM: u64 = 4110;
 /// Additive native command: the ordinary SessionRoom tag and four-item shape stay unchanged.
 const T_REQ_SESSION_ROOM_NATIVE: u64 = 4153;
 const T_REQ_SESSION_END_NATIVE: u64 = 4154;
+/// Maximum native command authority proof accepted before allocating its text.
 pub const MAX_NATIVE_SESSION_PROOF_BYTES: usize = 32 * 1024;
 const T_REQ_UNKEEP: u64 = 4111;
 const T_REQ_ROOM_ASKS: u64 = 4112;
@@ -361,9 +362,13 @@ pub enum DaemonRequest {
     },
     /// End only the exact native Session whose live command authority the host verifies.
     SessionEndNative {
+        /// Exact local node receiving the lifecycle effect.
         node: NodeName,
+        /// Actual native Session identifier.
         session: String,
+        /// Native lifecycle end reason.
         reason: String,
+        /// Mandatory bounded versioned proof of the original live tool authority.
         native: String,
     },
     /// Register (or refresh) an agent session of `node` (ADR-020 6.10, ADR-026 D-3): the session
@@ -396,9 +401,13 @@ pub enum DaemonRequest {
     },
     /// Move only the exact native Session whose live command authority the host verifies.
     SessionRoomNative {
+        /// Exact local node receiving the room move.
         node: NodeName,
+        /// Actual native Session identifier.
         session: String,
+        /// Destination room identifier in base32.
         room: String,
+        /// Mandatory bounded versioned proof of the original live tool authority.
         native: String,
     },
     /// The directories harness sessions started in that no room is bound to, and that the operator

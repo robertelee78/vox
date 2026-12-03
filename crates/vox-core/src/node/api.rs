@@ -1028,36 +1028,58 @@ pub struct AnchoredChannel {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionGapSnapshot {
+    /// Durable room coverage revision captured with the page.
     pub revision: u64,
+    /// Current room-level uncertainty or bounded recovery state.
     pub status: SessionGapStatus,
 }
 
+/// Room-level coverage evidence; none of these states promises complete historical activity.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionGapStatus {
+    /// No authenticated prospective boundary has been established.
     UnknownCoverage,
+    /// Future activity is followed from an authenticated donor boundary.
     FollowingFromBoundary {
+        /// Exact authenticated donor.
         donor: Digest32,
+        /// Donor history incarnation.
         incarnation: Digest32,
+        /// Prospective boundary; no coverage before it is implied.
         after: u64,
     },
+    /// A saved discontinuity may be explicitly examined.
     Recoverable {
+        /// Opaque saved interval selector, never caller-supplied offsets.
         selector: [u8; 16],
     },
+    /// Explicit recovery has saved progress and may need resume or retry.
     Recovering {
+        /// Exact retained recovery interval.
         selector: [u8; 16],
     },
+    /// The selected interval was examined under the current grant, not all past history.
     ExaminedAtCurrentAuthority {
+        /// Authenticated donor used for this examination.
         donor: Digest32,
+        /// Examined donor incarnation.
         incarnation: Digest32,
+        /// Examined interval's upper donor boundary.
         through: u64,
     },
+    /// The selected recovery cannot currently advance.
     Blocked {
+        /// Exact retained interval available for explicit retry.
         selector: [u8; 16],
+        /// Bounded explanation of the unavailable prerequisite.
         reason: String,
     },
+    /// An earlier authority scope cannot be recovered under the current grant.
     Unavailable {
+        /// Exact old-scope notice that may be acknowledged without deleting its audit.
         selector: [u8; 16],
+        /// Bounded explanation, without old donor boundaries.
         reason: String,
     },
 }
@@ -1135,9 +1157,15 @@ pub enum HistoryDemandAction {
         peer: Digest32,
     },
     /// Recover one exact saved discontinuity under its pinned donor and Drive grant.
-    RecoverSessionGap { selector: [u8; 16] },
+    RecoverSessionGap {
+        /// Exact opaque saved interval.
+        selector: [u8; 16],
+    },
     /// Acknowledge an unavailable old scope without erasing its audit or calling it recovered.
-    AcknowledgeSessionGap { selector: [u8; 16] },
+    AcknowledgeSessionGap {
+        /// Exact opaque unavailable-scope notice.
+        selector: [u8; 16],
+    },
     /// Resume this exact retained operation, preserving its original bounds.
     Resume {
         /// Exact retained operation to resume.

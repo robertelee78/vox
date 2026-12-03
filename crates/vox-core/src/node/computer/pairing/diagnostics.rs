@@ -2,7 +2,6 @@
 use super::super::diagnostics::DiagnosticPermission;
 use super::*;
 use std::{pin::Pin, task::Poll};
-use tokio::io::AsyncWrite;
 
 pub(super) const NODE_DIAGNOSTIC_OP: u64 = 5;
 

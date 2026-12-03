@@ -586,7 +586,6 @@ impl ChannelState {
                         "cursor not among these Session entries",
                     )),
                     Query::Resolve { .. }
-                    | Query::Select { .. }
                     | Query::Companions { .. }
                     | Query::Row { .. }
                     | Query::Validate { .. } => Err(Error::StreamRefused(CHANGED)),

@@ -851,7 +851,7 @@ fn say_held(handle: &vox_core::node::actor::NodeHandle, account: &Account, node:
 
 /// What a person is told when the foreground node will not attach: what to do, not which variant
 /// lost.
-fn refusal_words(r: &Refusal, account: &Account, node: &NodeName) -> String {
+pub(crate) fn refusal_words(r: &Refusal, account: &Account, node: &NodeName) -> String {
     match r {
         // A new person is sent here by `vox room list`'s "start one: vox daemon", and this is
         // the second thing they see: it says that `vox id` is what makes an identity.

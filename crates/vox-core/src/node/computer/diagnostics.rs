@@ -6,9 +6,13 @@ use std::{future::Future, pin::Pin, time::Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticState {
+    /// Identity is present but not attached to this daemon.
     Detached,
+    /// Attachment is in progress, not yet a Ready assertion.
     Attaching,
+    /// Attached lifecycle state, independent of vault lock state.
     Attached,
+    /// Detachment is in progress.
     Detaching,
 }
 
@@ -18,7 +22,9 @@ pub enum DiagnosticState {
 pub enum NodeDiagnostic {
     /// Lifecycle and host observation generation.
     Observed {
+        /// Attachment lifecycle observed by the host.
         state: DiagnosticState,
+        /// Host generation captured with the observation.
         generation: u64,
     },
     /// A complete successful stable inventory scan found no such identity.

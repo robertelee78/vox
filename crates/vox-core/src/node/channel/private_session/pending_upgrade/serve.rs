@@ -231,6 +231,7 @@ impl PendingUpgrade {
 
     /// The donor incarnation, created (and saved with the cursors) the first time it is needed:
     /// a bounded local prerequisite of a served page or a found anchor.
+    #[allow(clippy::too_many_arguments)] // Original cursor source and publication check stay together.
     fn served_incarnation(
         &mut self,
         store: &Store,
@@ -239,6 +240,7 @@ impl PendingUpgrade {
         cursors: &BTreeMap<Digest32, Cursor>,
         demands: &BTreeMap<Digest32, PullDemand>,
         binding: Digest32,
+        check: &impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
     ) -> Result<Digest32> {
         if let Some(incarnation) = incarnation {
             return Ok(incarnation);
@@ -252,6 +254,8 @@ impl PendingUpgrade {
             demands,
             (Some(incarnation), binding),
             (None, None),
+            None,
+            check,
         )?;
         self.incarnation = Some(incarnation);
         Ok(incarnation)
@@ -264,6 +268,7 @@ impl PendingUpgrade {
         store: &Store,
         sek: &Sek,
         discovery: Discovery,
+        check: &impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
     ) -> Result<Discovered> {
         let Discovery {
             peer,
@@ -341,8 +346,15 @@ impl PendingUpgrade {
                 return Ok(Discovered::Preparing(before));
             }
             if allowed {
-                let incarnation =
-                    self.served_incarnation(store, sek, incarnation, &cursors, &demands, binding)?;
+                let incarnation = self.served_incarnation(
+                    store,
+                    sek,
+                    incarnation,
+                    &cursors,
+                    &demands,
+                    binding,
+                    check,
+                )?;
                 return Ok(Discovered::Found(
                     Cursor {
                         incarnation,
@@ -356,7 +368,13 @@ impl PendingUpgrade {
         Ok(Discovered::Below(before))
     }
 
-    pub(super) fn serve(&mut self, store: &Store, sek: &Sek, serving: Serving) -> Result<Page> {
+    pub(super) fn serve(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        serving: Serving,
+        check: &impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
+    ) -> Result<Page> {
         let Serving {
             ask,
             peer,
@@ -372,7 +390,7 @@ impl PendingUpgrade {
             return Err(Error::StreamRefused("private Session room unavailable"));
         }
         let incarnation =
-            self.served_incarnation(store, sek, incarnation, &cursors, &demands, binding)?;
+            self.served_incarnation(store, sek, incarnation, &cursors, &demands, binding, check)?;
         let mut page = Page {
             revision: 0,
             removal_generation: Some(self.removal_generation),
