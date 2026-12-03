@@ -362,7 +362,7 @@ async fn checked_manager_at(
 /// Admit the actual authenticated request peer. The caller retains Shared admission through
 /// the first request/Use acknowledgment; no reconnect may reuse this decision.
 pub(crate) async fn admit_request(account: &Account, daemon: &DaemonClient) -> Result<(), AppError> {
-    use crate::update::restart::{user_unit, user_unit_membership, UserUnitMembership};
+    use crate::update::restart::{user_unit_membership, UserUnitMembership};
     let file = owned_file(account)?;
     match query_manager().await? {
         ManagerQuery::Available(state) => {
@@ -376,7 +376,10 @@ pub(crate) async fn admit_request(account: &Account, daemon: &DaemonClient) -> R
                     ServiceObservation::Unenrolled => unreachable!("an owned unit was checked"),
                 };
             }
-            if user_unit(daemon.pid)?.is_some() {
+            if matches!(
+                user_unit_membership(daemon.pid)?,
+                UserUnitMembership::Service(_)
+            ) {
                 return Err(usage("the peer belongs to a foreign user service; no request sent"));
             }
             Ok(())
