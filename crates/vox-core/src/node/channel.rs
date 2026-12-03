@@ -142,6 +142,7 @@ pub(crate) mod pending_trust;
 mod private_session;
 mod retention_clock;
 pub(crate) mod semantic_projection;
+pub(crate) mod session_gap;
 pub(crate) use private_session::{pending_control, pending_session, pending_upgrade};
 pub(crate) use private_session::{PrivateAsk, SessionAdvance, SessionRefresh};
 pub(crate) mod held_history;

@@ -57,6 +57,14 @@ enum Work {
         authority_generation: Option<u64>,
         automatic: bool,
         notice: Option<String>,
+        live: Option<session_gap::LiveBoundary>,
+    },
+    GapCheckpoint {
+        bounds: crate::node::history_demand::Bounds,
+        plan: crate::node::history_demand::PrivatePlan,
+        authority: TrustNonce,
+        authority_generation: u64,
+        instance: [u8; 16],
     },
 }
 
@@ -85,6 +93,7 @@ pub(crate) type LivePullCursorRequest = (
     Option<(u64, u64)>,
     Option<Digest32>,
     Digest32,
+    bool,
 );
 
 #[derive(Default)]
@@ -144,6 +153,7 @@ pub(crate) struct PendingUpgrade {
     cursor: Option<PullCursorCheckpoint>,
     incarnation: Option<Digest32>,
     wait: Option<UpgradeWait>,
+    gap_changed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -167,6 +177,10 @@ pub(crate) struct Saved {
     checked_unknown: bool,
     pub(crate) cached: Option<bool>,
     pub(crate) cursor_committed: bool,
+    pub(crate) gap_checkpoint: Option<(
+        crate::node::history_demand::Bounds,
+        crate::node::history_demand::PrivatePlan,
+    )>,
     pub(crate) page: Option<Page>,
     pub(crate) admitted: Option<bool>,
     /// One discovery quantum's outcome (`serve::Discovered`).
@@ -334,6 +348,7 @@ impl ChannelState {
                 | Work::Legacy
                 | Work::Replay
                 | Work::PullCursor { .. }
+                | Work::GapCheckpoint { .. }
         ) {
             let snapshot = store.snapshot()?;
             let view =
@@ -408,6 +423,7 @@ impl ChannelState {
                     | Work::Discover(_)
                     | Work::Admit(_)
                     | Work::PullCursor { .. }
+                    | Work::GapCheckpoint { .. }
             ) {
                 None
             } else {
@@ -462,6 +478,7 @@ impl ChannelState {
             cursor: None,
             incarnation: None,
             wait: None,
+            gap_changed: false,
         }))
     }
 
@@ -529,6 +546,10 @@ impl ChannelState {
         self.drive.news.extend(pending.news);
         self.gen
             .fetch_add(pending.records, std::sync::atomic::Ordering::Relaxed);
+        if pending.gap_changed {
+            self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.display_news = true;
+        }
         if let Some((peer, cursor, demands, _, notice)) = pending.cursor {
             self.private_sessions.cursors.insert(peer, cursor);
             self.private_sessions.demands = demands;
@@ -599,6 +620,7 @@ impl PendingUpgrade {
                 let work = std::mem::replace(&mut self.work, Work::Controls);
                 let mut preview = None;
                 let mut cursor_committed = false;
+                let mut gap_checkpoint = None;
                 let mut cached = None;
                 let mut checked_wire = None;
                 let mut checked_record = None;
@@ -770,6 +792,7 @@ impl PendingUpgrade {
                         authority_generation,
                         automatic,
                         notice,
+                        live,
                     } => {
                         if self.removed.contains(&peer) || self.removed.contains(&self.me) {
                             return Err(Error::StreamRefused("private Session room unavailable"));
@@ -781,9 +804,56 @@ impl PendingUpgrade {
                             &demands,
                             (incarnation, binding),
                             (Some(authority), authority_generation),
+                            live.as_ref(),
+                            &check,
                         )?;
+                        self.gap_changed = live.as_ref().is_some_and(|live| live.after > 0);
                         self.cursor = Some((peer, cursor, demands, automatic, notice));
                         cursor_committed = true;
+                        (SessionAdvance::Advanced, None)
+                    }
+                    Work::GapCheckpoint {
+                        bounds,
+                        plan,
+                        authority,
+                        authority_generation,
+                        instance,
+                    } => {
+                        let mut batch = store.batch()?;
+                        batch.derived();
+                        check(&batch)?;
+                        governance::check_removal_generation_in(
+                            &batch,
+                            sek,
+                            &self.room,
+                            self.removal_generation,
+                        )?;
+                        governance::check_authority_generation_in(
+                            &batch,
+                            sek,
+                            &self.room,
+                            self.root,
+                            self.now,
+                            authority_generation,
+                        )?;
+                        if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                            crate::node::trust::TRUST_META_KEY,
+                        )? != authority
+                            || self
+                                .index
+                                .view(Transaction::Batch(&batch), sek, &self.room)?
+                                .sparse_history_instance()
+                                != instance
+                        {
+                            return Err(Error::StreamRefused(TRUST_CHANGED));
+                        }
+                        let next =
+                            session_gap::checkpoint_in(&mut batch, sek, &self.room, bounds, plan)?;
+                        self.receive_persisting = true;
+                        batch.commit()?;
+                        self.receive_persisting = false;
+                        self.gap_changed = true;
+                        gap_checkpoint = Some(next);
                         (SessionAdvance::Advanced, None)
                     }
                 };
@@ -798,6 +868,7 @@ impl PendingUpgrade {
                     checked_unknown,
                     cached,
                     cursor_committed,
+                    gap_checkpoint,
                     page,
                     admitted,
                     discovered,
@@ -1854,8 +1925,18 @@ impl ChannelState {
         request: LivePullCursorRequest,
         now: crate::time::Ms,
     ) -> Result<Box<PendingUpgrade>> {
-        let (peer, cursor, revision, authority, blocked, gap, unknown, gap_stamp, opening_basis) =
-            request;
+        let (
+            peer,
+            cursor,
+            revision,
+            authority,
+            blocked,
+            gap,
+            unknown,
+            gap_stamp,
+            opening_basis,
+            skipped,
+        ) = request;
         self.require_governance_ready(store, now)?;
         if self.poisoned.get()
             || self.private_sessions.revision != revision
@@ -1944,6 +2025,30 @@ impl ChannelState {
                 }
             }
         }
+        let view = self
+            .entries
+            .render_view(store, &self.sek, &self.channel_id)?;
+        let live = session_gap::LiveBoundary {
+            scope: session_gap::Scope {
+                instance: view.history_instance(),
+                donor: peer,
+                incarnation: cursor.incarnation,
+                grant: self.session_gap_grant_in(&view)?,
+                pull_grant: self.private_pull_binding(),
+            },
+            previous: self.private_sessions.cursors.get(&peer).cloned(),
+            after: cursor.after,
+            skipped,
+        };
+        let snapshot = view.snapshot();
+        let authority_generation = governance::View::pinned(
+            snapshot,
+            &self.sek,
+            &self.channel_id,
+            self.genesis.creator_pubkey().fingerprint(),
+            now.get(),
+        )?
+        .authority_generation();
         let work = Work::PullCursor {
             peer,
             cursor,
@@ -1952,12 +2057,13 @@ impl ChannelState {
             incarnation: self.private_sessions.incarnation,
             binding: self.private_pull_binding(),
             authority,
-            authority_generation: None,
+            authority_generation: Some(authority_generation),
             automatic: new_demand
                 || rediscover
                 || incarnation_changed
                 || self.private_refetch_evidence_changed(store)?,
             notice: None,
+            live: Some(live),
         };
         self.prepare_private_component(store, owner, now, false, work)
     }
@@ -2158,6 +2264,7 @@ impl ChannelState {
             authority_generation: Some(selected.authority_generation),
             automatic: true,
             notice,
+            live: None,
         };
         self.prepare_private_component(store, owner, now, false, work)
     }
@@ -2227,6 +2334,7 @@ impl ChannelState {
             authority_generation: Some(selected.authority_generation),
             automatic: true,
             notice: None,
+            live: None,
         };
         self.prepare_private_component(store, owner, now, false, work)
     }
@@ -2291,6 +2399,7 @@ impl PendingUpgrade {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)] // One cursor checkpoint and its original publication check.
     fn save_cursor(
         &mut self,
         store: &Store,
@@ -2299,13 +2408,14 @@ impl PendingUpgrade {
         demands: &BTreeMap<Digest32, PullDemand>,
         source: (Option<Digest32>, Digest32),
         authorization: (Option<TrustNonce>, Option<u64>),
+        live: Option<&session_gap::LiveBoundary>,
+        check: &impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
     ) -> Result<()> {
         let (incarnation, binding) = source;
         let (authority, authority_generation) = authorization;
         if cursors.len() > AUTHORS_HARD_LIMIT {
             return Err(Error::MalformedAtRest("private pull peer bound"));
         }
-        self.receive_persisting = true;
         let mut e = Encoder::new();
         e.array(5)
             .uint(1)
@@ -2327,6 +2437,7 @@ impl PendingUpgrade {
         )?;
         let mut batch = store.batch()?;
         batch.derived();
+        check(&batch)?;
         governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
         if let Some(expected) = authority_generation {
             governance::check_authority_generation_in(
@@ -2347,6 +2458,20 @@ impl PendingUpgrade {
             SEG_PRIVATE_PULLS,
             &segment,
         )?;
+        if let Some(live) = live {
+            if self
+                .index
+                .view(Transaction::Batch(&batch), sek, &self.room)?
+                .sparse_history_instance()
+                != live.scope.instance
+            {
+                return Err(Error::StreamRefused(
+                    "the Session gap room instance changed",
+                ));
+            }
+            session_gap::observe_in(&mut batch, sek, &self.room, live)?;
+        }
+        self.receive_persisting = true;
         batch.commit()?;
         self.receive_persisting = false;
         Ok(())
@@ -2438,4 +2563,42 @@ pub(super) fn control_ready(
     .through;
     let floor = floor_index::author(transaction, sek, room, author)?.through;
     Ok(verified >= target && control >= target && floor >= target)
+}
+
+impl ChannelState {
+    pub(super) fn prepare_pending_gap_checkpoint(
+        &mut self,
+        store: &Arc<Store>,
+        owner: Arc<()>,
+        bounds: crate::node::history_demand::Bounds,
+        plan: crate::node::history_demand::PrivatePlan,
+        authority: TrustNonce,
+        now: crate::time::Ms,
+    ) -> Result<Box<PendingUpgrade>> {
+        self.require_governance_ready(store, now)?;
+        self.private_history_ask(store, bounds, &plan)?;
+        let snapshot = store.snapshot()?;
+        let authority_generation = governance::View::pinned(
+            &snapshot,
+            &self.sek,
+            &self.channel_id,
+            self.genesis.creator_pubkey().fingerprint(),
+            now.get(),
+        )?
+        .authority_generation();
+        let instance = self.history_instance(store)?;
+        self.prepare_private_component(
+            store,
+            owner,
+            now,
+            false,
+            Work::GapCheckpoint {
+                bounds,
+                plan,
+                authority,
+                authority_generation,
+                instance,
+            },
+        )
+    }
 }

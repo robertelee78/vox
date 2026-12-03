@@ -8302,8 +8302,8 @@ impl Node {
                     if !settled.is_empty() {
                         self.take_public_found();
                     }
-                    for (request, outcome) in settled {
-                        self.settle_private(request, outcome);
+                    for settled in settled {
+                        self.settle_private(settled.request, settled.fence, settled.outcome);
                     }
                     self.note_if_stalled("publishing accepted current room work", started);
                 }

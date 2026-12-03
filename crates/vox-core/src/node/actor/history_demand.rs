@@ -45,6 +45,7 @@ struct PrivateHeld {
     grant: Digest32,
     bounds: Bounds,
     binding: Binding,
+    gap: Option<crate::node::channel::session_gap::GapRequest>,
 }
 
 /// What a task that saves, restores, resumes or settles public requests found, for the actor.
@@ -62,6 +63,8 @@ enum Found {
     },
     /// Its record ended: complete, or cancelled.
     Ended(Status),
+    /// A completion may only settle the exact persisted gap activation that produced it.
+    GapEnded(Status, u64),
     /// A newest-history scan's cursor in the room.
     Selection(Digest32, [u8; 16], Option<Digest32>),
 }
@@ -1457,6 +1460,9 @@ impl Node {
                         prepared.local_boundary == LocalBoundary::Durable
                             || prepared.accepted_selection
                     }
+                    Action::RecoverSessionGap { .. } | Action::AcknowledgeSessionGap { .. } => {
+                        prepared.local_boundary == LocalBoundary::Durable
+                    }
                     Action::Status => false,
                 };
                 if user_intent && accepted_intent {
@@ -1568,6 +1574,14 @@ impl Node {
                 self.accept_private(room, instance, peer, reply);
                 None
             }
+            Action::RecoverSessionGap { selector } => {
+                self.accept_session_gap(room, instance, selector, false, reply);
+                None
+            }
+            Action::AcknowledgeSessionGap { selector } => {
+                self.accept_session_gap(room, instance, selector, true, reply);
+                None
+            }
             Action::Status => {
                 let newest = self
                     .history_demand
@@ -1591,6 +1605,9 @@ impl Node {
                     .get(&request)
                     .and_then(|p| p.private)
                 {
+                    Some(private) if private.gap.is_some() => {
+                        self.accept_session_gap(room, instance, request, false, reply);
+                    }
                     Some(private) => self.resume_private(room, instance, request, private, reply),
                     None => self.resume_public(room, instance, request, reply),
                 }
@@ -1600,6 +1617,15 @@ impl Node {
                 let Some(public) = self.history_demand.public.get_mut(&request) else {
                     return Some(reply);
                 };
+                if let Some(gap) = public.private.and_then(|held| held.gap) {
+                    self.stop_session_gap(
+                        request,
+                        gap.generation,
+                        Some(reply),
+                        "Recovery was stopped explicitly; its saved discontinuity remains owed.",
+                    );
+                    return None;
+                }
                 public.fence.retire();
                 public.status.phase = Phase::Cancelled;
                 public.status.detail = "The saved history request is cancelled.".into();
@@ -1886,6 +1912,7 @@ impl Node {
                         grant: plan.grant,
                         bounds: saved.bounds,
                         binding: saved.binding,
+                        gap: None,
                     };
                     let owed = current
                         .map(|binding| Binding {
@@ -2156,6 +2183,7 @@ impl Node {
                 grant,
                 inventory_done: false,
                 positions: Vec::new(),
+                gap: None,
             };
             let fresh = crate::identity::rng::random_array::<16>().map_err(|e| e.to_string())?;
             let request = demand::owe_private(&inputs.context, fresh, binding, bounds, plan.clone())
@@ -2216,7 +2244,41 @@ impl Node {
     /// A private request's loop finished it (its interval examined) or could not go on as saved
     /// (`reason`): Complete ends its record, otherwise it is paused for the person to resume or
     /// cancel. The loops owe it no more either way.
-    pub(super) fn settle_private(&mut self, request: RequestId, outcome: Result<(), String>) {
+    pub(super) fn settle_private(
+        &mut self,
+        request: RequestId,
+        fence: Arc<Fence>,
+        outcome: Result<(), String>,
+    ) {
+        if self
+            .history_demand
+            .public
+            .get(&request)
+            .is_none_or(|public| public.settling || !Arc::ptr_eq(&public.fence, &fence))
+        {
+            return;
+        }
+        if let Some(gap) = self
+            .history_demand
+            .public
+            .get(&request)
+            .and_then(|public| public.private)
+            .and_then(|held| held.gap)
+        {
+            match outcome {
+                Ok(()) => {
+                    if let Some(public) = self.history_demand.public.get_mut(&request) {
+                        public.fence.retire();
+                        public.settling = false;
+                        public.status.phase = Phase::Complete;
+                        public.status.remaining = 0;
+                        public.status.detail = "The saved Session discontinuity was examined at its original donor and Drive authority; this is not complete historical coverage.".into();
+                    }
+                }
+                Err(reason) => self.stop_session_gap(request, gap.generation, None, &reason),
+            }
+            return;
+        }
         let Some(public) = self
             .history_demand
             .public
@@ -2352,7 +2414,7 @@ impl Node {
         .await;
         tokio::spawn(async move {
             let result = match wait.await {
-                Ok(Ok(receipt)) => Ok(Delivered::Archive(receipt.plan)),
+                Ok(Ok(receipt)) => Ok(Delivered::Archive(receipt.bounds, receipt.plan)),
                 Ok(Err(error)) => Err(error),
                 Err(_) => Err("The private page's admission stopped.".to_owned()),
             };
@@ -2427,6 +2489,22 @@ impl Node {
                         .request
                         .and_then(|request| self.history_demand.public.get_mut(&request))
                     {
+                        public.status = status;
+                        public.settling = false;
+                    }
+                }
+                Found::GapEnded(status, generation) => {
+                    if let Some(public) = status
+                        .request
+                        .and_then(|request| self.history_demand.public.get_mut(&request))
+                        .filter(|public| {
+                            public
+                                .private
+                                .and_then(|held| held.gap)
+                                .is_some_and(|gap| gap.generation == generation)
+                        })
+                    {
+                        public.fence.retire();
                         public.status = status;
                         public.settling = false;
                     }
@@ -2911,6 +2989,7 @@ fn owe_saved_private(
                 grant: plan.grant,
                 bounds,
                 binding,
+                gap: plan.gap,
             })),
         });
     inputs.frontier.owe_private(
@@ -3416,5 +3495,128 @@ impl Controller {
             "{{\"phase\":{phase},\"detail\":{detail},\"owner\":{owner},\"preparing\":{},\"owed\":{owed}}}",
             self.preparing.is_some(),
         )
+    }
+}
+
+impl Node {
+    fn accept_session_gap(
+        &mut self,
+        room: Digest32,
+        instance: [u8; 16],
+        selector: [u8; 16],
+        acknowledge: bool,
+        reply: Reply,
+    ) {
+        let inputs = match self.public_inputs(room) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let previous = self.history_demand.public.get(&selector);
+        if previous.is_some_and(|previous| {
+            previous.status.room != room
+                || previous.status.instance != instance
+                || previous.private.and_then(|held| held.gap).is_none()
+        }) {
+            let _ = reply.send(Err(
+                "Another history request owns that selector; refresh the saved Session gap.".into(),
+            ));
+            return;
+        }
+        let generation = previous
+            .and_then(|previous| previous.private)
+            .and_then(|held| held.gap)
+            .map(|gap| gap.generation);
+        if !acknowledge {
+            if let Some(previous) = previous {
+                previous.fence.retire();
+            }
+            self.history_frontier.forgive_archive(selector);
+        }
+        let now = self.now_ms().get();
+        self.public_task(inputs, Some(reply), move |mut guard, inputs| {
+            let binding = public_binding(&guard, inputs, instance, now)?;
+            let selected = if acknowledge {
+                guard.acknowledge_session_gap(&inputs.store, instance, selector).map(|()| None)
+            } else {
+                guard.begin_session_gap(&inputs.store, instance, selector).map(Some)
+            };
+            // A successful canonical commit set display_news. Use the existing room wake;
+            // no encrypted missing position is attributed to an invented Session ID.
+            inputs.frontier.private_wake(room);
+            inputs.frontier.advanced(room, false, false);
+            let selected = selected.map_err(|error| error.to_string())?;
+            drop(guard);
+            let Some((bounds, plan)) = selected else {
+                let mut acknowledged = status(room, instance, Phase::Cancelled,
+                    "The unavailable old-scope notice was acknowledged, not recovered. Its audit is retained; prospective following remains separate.");
+                acknowledged.request = Some(selector);
+                let found = generation.map(|generation| Found::GapEnded(acknowledged.clone(), generation))
+                    .into_iter().collect();
+                return Ok((acknowledged, found));
+            };
+            let binding = Binding { audience: plan.donor, ..binding };
+            let status = owe_saved_private(inputs, selector, binding, bounds, plan);
+            Ok((status, Vec::new()))
+        });
+    }
+
+    fn stop_session_gap(
+        &mut self,
+        request: RequestId,
+        generation: u64,
+        reply: Option<Reply>,
+        reason: &str,
+    ) {
+        let Some(public) = self.history_demand.public.get_mut(&request) else {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(
+                    "The Session gap request is unavailable; refresh its status.".into(),
+                ));
+            }
+            return;
+        };
+        public.fence.retire();
+        public.settling = true;
+        public.status.phase = Phase::Paused;
+        public.status.detail = format!("Session discontinuity retained: {reason}")
+            .chars()
+            .take(128)
+            .collect();
+        let mut stopped = public.status.clone();
+        let room = stopped.room;
+        let inputs = match self.public_inputs(room) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                if let Some(public) = self.history_demand.public.get_mut(&request) {
+                    public.settling = false;
+                    public.status.phase = Phase::Unavailable;
+                    public.status.detail = error.clone();
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(error));
+                }
+                return;
+            }
+        };
+        let reason = reason.chars().take(512).collect::<String>();
+        self.public_task(inputs, reply, move |mut guard, inputs| {
+            match guard.pause_session_gap(&inputs.store, request, Some(generation), &reason) {
+                Ok(true) => {}
+                Ok(false) => {
+                    stopped.phase = Phase::Unavailable;
+                    stopped.detail = "That discontinuity is no longer pending; refresh current coverage. This operation discarded no interval.".into();
+                }
+                Err(error) => {
+                    stopped.phase = Phase::Unavailable;
+                    stopped.detail = format!("The discontinuity remains saved; its paused status could not be committed: {error}")
+                        .chars().take(128).collect();
+                }
+            }
+            inputs.frontier.advanced(room, false, false);
+            Ok((stopped.clone(), vec![Found::GapEnded(stopped, generation)]))
+        });
     }
 }

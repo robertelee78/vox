@@ -14,7 +14,7 @@ pub(crate) enum LivePageResult {
 }
 pub(crate) enum PageResult {
     Live(LivePageResult),
-    Archive(PrivatePlan),
+    Archive(Bounds, PrivatePlan),
 }
 
 #[derive(Clone, Copy)]
@@ -28,6 +28,8 @@ enum Stage {
     Cursor,
     AutoCursor,
     Done(bool),
+    GapCheckpoint,
+    GapFinished,
 }
 
 pub(crate) struct PageFlow {
@@ -404,7 +406,15 @@ impl PageFlow {
                     }
                 }
                 Stage::Preview(i) if i == self.page.records.len() => {
-                    self.stage = Stage::Done(false)
+                    self.stage = if self
+                        .archive
+                        .as_ref()
+                        .is_some_and(|(_, plan)| plan.gap.is_some())
+                    {
+                        Stage::GapCheckpoint
+                    } else {
+                        Stage::Done(false)
+                    };
                 }
                 Stage::Preview(i) => {
                     let wire = std::mem::take(&mut self.page.records[i]);
@@ -498,7 +508,11 @@ impl PageFlow {
                             .ok_or(Error::Profile("private inventory plan missing"))?;
                         plan.positions = std::mem::take(&mut self.missing);
                         plan.inventory_done = true;
-                        self.stage = Stage::Done(false);
+                        self.stage = if plan.gap.is_some() {
+                            Stage::GapCheckpoint
+                        } else {
+                            Stage::Done(false)
+                        };
                     }
                 }
                 Stage::Inventory(i) => {
@@ -545,6 +559,7 @@ impl PageFlow {
                         self.stage = Stage::Done(false);
                         continue;
                     }
+                    let skipped = self.gap || !self.blocked.is_empty() || self.unknown.is_some();
                     return channel
                         .prepare_pending_private_cursor(
                             store,
@@ -559,6 +574,7 @@ impl PageFlow {
                                 self.unknown.take(),
                                 self.gap_stamp,
                                 self.opening_basis.unwrap_or(PROJECTION_UNAVAILABLE),
+                                skipped,
                             ),
                             now,
                         )
@@ -586,12 +602,38 @@ impl PageFlow {
                         )
                         .map(PagePreparation::Work);
                 }
+                Stage::GapCheckpoint => {
+                    let (bounds, plan) = self
+                        .archive
+                        .as_mut()
+                        .ok_or(Error::Profile("Session gap continuation missing"))?;
+                    if matches!(&self.page.query, PrivateQuery::ArchiveRecords { .. }) {
+                        plan.positions.drain(..self.page.records.len());
+                    }
+                    return channel
+                        .prepare_pending_gap_checkpoint(
+                            store,
+                            owner,
+                            *bounds,
+                            plan.clone(),
+                            self.authority,
+                            now,
+                        )
+                        .map(PagePreparation::Work);
+                }
+                Stage::GapFinished => {
+                    let (bounds, plan) = self
+                        .archive
+                        .take()
+                        .ok_or(Error::Profile("Session gap checkpoint receipt missing"))?;
+                    return Ok(PagePreparation::Finished(PageResult::Archive(bounds, plan)));
+                }
                 Stage::Done(advanced) => {
-                    let result = if let Some((_, mut plan)) = self.archive.take() {
+                    let result = if let Some((bounds, mut plan)) = self.archive.take() {
                         if matches!(&self.page.query, PrivateQuery::ArchiveRecords { .. }) {
                             plan.positions.drain(..self.page.records.len());
                         }
-                        PageResult::Archive(plan)
+                        PageResult::Archive(bounds, plan)
                     } else {
                         PageResult::Live(LivePageResult::Complete(advanced))
                     };
@@ -710,6 +752,15 @@ impl PageFlow {
             // saved for the donor: the announcement is consumed once (ruling-private-tip §5).
             Stage::Cursor if saved.cursor_committed => Stage::Done(!self.page.records.is_empty()),
             Stage::AutoCursor if saved.cursor_committed => Stage::Done(true),
+            Stage::GapCheckpoint => {
+                self.archive = Some(
+                    saved
+                        .gap_checkpoint
+                        .take()
+                        .ok_or(Error::Profile("Session gap checkpoint receipt missing"))?,
+                );
+                Stage::GapFinished
+            }
             _ => {
                 return Err(Error::Profile(
                     "private page completion does not match its continuation",

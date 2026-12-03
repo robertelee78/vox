@@ -1379,6 +1379,12 @@ pub(crate) struct PrivateOwed {
     pub(crate) fence: Arc<Fence>,
 }
 
+pub(crate) struct PrivateSettled {
+    pub request: super::RequestId,
+    pub fence: Arc<Fence>,
+    pub outcome: std::result::Result<(), String>,
+}
+
 /// The private Session debt the loops ask from: saved private requests, each room's private
 /// news (local key, floor, opening and evidence changes that can make old automatic debt
 /// runnable while no tip moves) with its permission-change serial (the news that can change
@@ -1387,7 +1393,7 @@ pub(crate) struct PrivateOwed {
 struct PrivateDebt {
     owed: BTreeMap<super::RequestId, PrivateOwed>,
     news: HashMap<Digest32, (u64, u64)>,
-    settled: Vec<(super::RequestId, std::result::Result<(), String>)>,
+    settled: Vec<PrivateSettled>,
 }
 
 /// What one live request asks: its author and its want. Whatever head it names, it asks the
@@ -1978,16 +1984,35 @@ impl Frontier {
     pub(super) fn private_progress(
         &self,
         request: super::RequestId,
+        fence: &Arc<Fence>,
+        bounds: crate::node::history_demand::Bounds,
         next: crate::node::history_demand::PrivatePlan,
     ) {
         let mut private = lock(&self.private);
-        if next.inventory_done && next.positions.is_empty() {
-            if private.owed.remove(&request).is_some() {
-                private.settled.push((request, Ok(())));
+        if private
+            .owed
+            .get(&request)
+            .is_none_or(|owed| !Arc::ptr_eq(&owed.fence, fence))
+        {
+            return;
+        }
+        if next
+            .gap
+            .map_or(next.inventory_done && next.positions.is_empty(), |gap| {
+                gap.complete
+            })
+        {
+            if let Some(owed) = private.owed.remove(&request) {
+                private.settled.push(PrivateSettled {
+                    request,
+                    fence: owed.fence,
+                    outcome: Ok(()),
+                });
                 drop(private);
                 self.advanced_wake.notify_one();
             }
         } else if let Some(owed) = private.owed.get_mut(&request) {
+            owed.bounds = bounds;
             owed.plan = next;
         }
     }
@@ -1995,19 +2020,33 @@ impl Frontier {
     /// A private request cannot go on as saved (its donor, incarnation, grant or interval no
     /// longer authorize it, or a page failed its native admission): owed no more, and the actor
     /// pauses it with `reason` until the person resumes or cancels it.
-    pub(super) fn private_stopped(&self, request: super::RequestId, reason: String) {
+    pub(super) fn private_stopped(
+        &self,
+        request: super::RequestId,
+        fence: &Arc<Fence>,
+        reason: String,
+    ) {
         let mut private = lock(&self.private);
-        if private.owed.remove(&request).is_some() {
-            private.settled.push((request, Err(reason)));
+        if private
+            .owed
+            .get(&request)
+            .is_none_or(|owed| !Arc::ptr_eq(&owed.fence, fence))
+        {
+            return;
+        }
+        if let Some(owed) = private.owed.remove(&request) {
+            private.settled.push(PrivateSettled {
+                request,
+                fence: owed.fence,
+                outcome: Err(reason),
+            });
             drop(private);
             self.advanced_wake.notify_one();
         }
     }
 
     /// The private requests that completed or stopped since the last take.
-    pub(crate) fn take_private_settled(
-        &self,
-    ) -> Vec<(super::RequestId, std::result::Result<(), String>)> {
+    pub(crate) fn take_private_settled(&self) -> Vec<PrivateSettled> {
         std::mem::take(&mut lock(&self.private).settled)
     }
 

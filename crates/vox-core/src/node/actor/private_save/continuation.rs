@@ -8,6 +8,7 @@ type ActorReply = Option<oneshot::Sender<Outcome>>;
 
 pub(in crate::node::actor) struct ArchiveReceipt {
     pub(in crate::node::actor) plan: PrivatePlan,
+    pub(in crate::node::actor) bounds: Bounds,
 }
 
 #[derive(Clone, Copy)]
@@ -1739,11 +1740,11 @@ impl Node {
                     charge,
                 },
                 maintenance_save::Saved::Private(Saved::PageFinished(
-                    pending_upgrade::PageResult::Archive(plan),
+                    pending_upgrade::PageResult::Archive(bounds, plan),
                 )),
             ) => {
                 drop((lifetime, guard, job, charge));
-                let _ = answer.send(Ok(ArchiveReceipt { plan }));
+                let _ = answer.send(Ok(ArchiveReceipt { bounds, plan }));
             }
             (
                 After::Admission { answer, guard },

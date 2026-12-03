@@ -33,7 +33,7 @@ pub(crate) enum Delivered {
     /// Live or automatic: whether the private pull advanced, or its projection is pending.
     Live(LivePageResult),
     /// A saved private request's page: its plan afterwards.
-    Archive(PrivatePlan),
+    Archive(crate::node::history_demand::Bounds, PrivatePlan),
 }
 
 /// One private page a loop fetched, for the native admission. `archive` names the saved
@@ -68,6 +68,8 @@ pub(super) struct Asking {
     undecided: Option<Arc<RoomSnapshot>>,
     /// The last automatic-or-live exchange was a live tail: the next prefers old debt.
     live_last: bool,
+    /// A selected archive slice gives an available live/automatic turn first next time.
+    archive_last: bool,
     /// A private exchange just ran: the public plan has the next turn.
     pub(super) yielded: bool,
 }
@@ -86,9 +88,9 @@ fn gone() -> Error {
 /// One private exchange of this connection, if one is owed. `Ok(true)`: an exchange ran.
 /// `Err`: the peer refused or failed it (the caller parks the connection until news).
 pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
-    if let Some((request, owed)) = c.frontier.private_owed(c.room, c.peer) {
-        archive(c, request, owed).await?;
-        return Ok(true);
+    let owed = c.frontier.private_owed(c.room, c.peer);
+    if owed.is_some() && !state.archive_last {
+        return archive_or_idle(c, state, owed).await;
     }
     let tip = c.holdings.private_tip(c.room, c.peer, c.conn.serial());
     let at = (tip.clone(), c.frontier.private_news(c.room));
@@ -98,9 +100,9 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
         .as_ref()
         .is_some_and(|was| !published.as_ref().is_some_and(|now| Arc::ptr_eq(was, now)));
     if state.quiet.as_ref() == Some(&at) && !republished {
-        return Ok(false);
+        return archive_or_idle(c, state, owed).await;
     }
-    let (peer, prefer_live, told) = (c.peer, !state.live_last, tip);
+    let (peer, prefer_live, told) = (c.peer, state.archive_last || !state.live_last, tip);
     let chosen = locked(c, move |room, store| {
         room.select_private_ask(
             store,
@@ -115,15 +117,16 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
         PrivateAsk::Nothing => {
             state.quiet = Some(at);
             state.undecided = None;
-            return Ok(false);
+            return archive_or_idle(c, state, owed).await;
         }
         PrivateAsk::Undecided => {
             state.quiet = Some(at);
             state.undecided = published;
-            return Ok(false);
+            return archive_or_idle(c, state, owed).await;
         }
     };
     state.undecided = None;
+    state.archive_last = false;
     let automatic = ask.query.archive();
     state.live_last = !automatic;
     let revision = ask.revision;
@@ -167,12 +170,27 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
     Ok(true)
 }
 
+async fn archive_or_idle(
+    c: &Connection,
+    state: &mut Asking,
+    owed: Option<(RequestId, PrivateOwed)>,
+) -> Result<bool> {
+    let Some((request, owed)) = owed else {
+        return Ok(false);
+    };
+    state.archive_last = true;
+    archive(c, request, owed).await?;
+    Ok(true)
+}
+
 /// One page of a person's saved private request, asked of its original donor only: the ask is
-/// built and checked by the unchanged `private_history_ask` (donor current, same incarnation,
+/// built and checked by `private_history_ask` (donor current, same incarnation,
 /// same Drive grant, interval within the donor's boundary). What no longer authorizes it stops
 /// the request (paused for the person); a refusal by the donor parks the connection and the
 /// request stays owed.
 async fn archive(c: &Connection, request: RequestId, owed: PrivateOwed) -> Result<()> {
+    let fence = Arc::clone(&owed.fence);
+    let gap = owed.plan.gap.is_some();
     let asked = {
         let (bounds, plan) = (owed.bounds, owed.plan.clone());
         locked(c, move |room, store| {
@@ -184,25 +202,45 @@ async fn archive(c: &Connection, request: RequestId, owed: PrivateOwed) -> Resul
         Ok(ask) => ask,
         Err(error) if c.fence.is_retired() => return Err(error),
         Err(error) => {
-            c.frontier.private_stopped(request, error.to_string());
+            c.frontier
+                .private_stopped(request, &fence, error.to_string());
             return Ok(());
         }
     };
     let revision = ask.revision;
-    let bytes = fetch(c, &ask).await?;
+    let bytes = match fetch(c, &ask).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if gap {
+                c.frontier
+                    .private_stopped(request, &fence, error.to_string());
+            }
+            return Err(error);
+        }
+    };
     let (job, charge, page_charge) = charges(c).await?;
-    let page = sessionstream::read_page(ask, &bytes, page_charge)?;
+    let page = match sessionstream::read_page(ask, &bytes, page_charge) {
+        Ok(page) => page,
+        Err(error) => {
+            if gap {
+                c.frontier
+                    .private_stopped(request, &fence, error.to_string());
+            }
+            return Err(error);
+        }
+    };
     drop(bytes);
     match deliver(c, revision, Ok(page), job, charge, Some((request, owed))).await {
-        Ok(Delivered::Archive(next)) => {
+        Ok(Delivered::Archive(bounds, next)) => {
             c.answered(RoundReason::Page, true);
-            c.frontier.private_progress(request, next);
+            c.frontier.private_progress(request, &fence, bounds, next);
         }
-        Ok(Delivered::Live(_)) => c
-            .frontier
-            .private_stopped(request, "private history page kind changed".into()),
+        Ok(Delivered::Live(_)) => {
+            c.frontier
+                .private_stopped(request, &fence, "private history page kind changed".into())
+        }
         Err(_) if c.fence.is_retired() => return Err(gone()),
-        Err(reason) => c.frontier.private_stopped(request, reason),
+        Err(reason) => c.frontier.private_stopped(request, &fence, reason),
     }
     Ok(())
 }

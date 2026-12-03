@@ -1160,7 +1160,7 @@ impl ChannelState {
             self.genesis.creator_pubkey().fingerprint(),
             self.now_hint,
         )?;
-        let trust = store.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+        let trust = snapshot.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
             crate::node::trust::TRUST_META_KEY,
         )?;
         let mut authors: BTreeSet<Digest32> =
@@ -1215,6 +1215,41 @@ impl ChannelState {
             }
         }
         Ok(crate::hash::sha256(&e.finish()))
+    }
+
+    pub(super) fn session_gap_grant_in(
+        &self,
+        view: &entry_store::RenderView<'_>,
+    ) -> Result<Digest32> {
+        let authority = governance::View::pinned(
+            view.snapshot(),
+            &self.sek,
+            &self.channel_id,
+            self.genesis.creator_pubkey().fingerprint(),
+            self.now_hint,
+        )?;
+        let trust = view
+            .snapshot()
+            .get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                crate::node::trust::TRUST_META_KEY,
+            )?;
+        let mut e = Encoder::new();
+        e.array(5)
+            .bytes(&self.private_pull_binding())
+            .uint(authority.authority_generation())
+            .uint(self.admission(&self.me()).0)
+            .bytes(trust.as_ref().map_or(&[][..], |nonce| &nonce[..]))
+            .array(self.drive.receivers.len());
+        for ((author, generation), receiver) in &self.drive.receivers {
+            e.array(3)
+                .bytes(author)
+                .uint(*generation)
+                .bytes(&receiver.history_release_binding().1);
+        }
+        Ok(crate::hash::sha256_concat(&[
+            b"vox/session-gap-grant/v1",
+            &e.finish(),
+        ]))
     }
 
     fn private_mark_evidence(&self, store: &Store, mark: &PullMark) -> Result<PullEvidence> {
@@ -1741,6 +1776,22 @@ impl ChannelState {
                 "private history donor or Drive generation changed",
             ));
         }
+        if let Some(gap) = plan.gap.filter(|gap| !gap.complete) {
+            let view = self
+                .entries
+                .render_view(store, &self.sek, &self.channel_id)?;
+            let scope =
+                session_gap::scope(view.snapshot(), &self.sek, &self.channel_id, gap.selector)?;
+            if scope.donor != plan.donor
+                || scope.instance != view.history_instance()
+                || scope.pull_grant != plan.grant
+                || scope.grant != self.session_gap_grant_in(&view)?
+            {
+                return Err(Error::StreamRefused(
+                    "the saved Session gap permission changed",
+                ));
+            }
+        }
         let query = if !plan.inventory_done {
             PrivateQuery::ArchiveInventory {
                 lo: bounds.lo,
@@ -1782,5 +1833,178 @@ impl ChannelState {
         self.private_sessions.cursors.clear();
         self.private_sessions.observed_tips.clear();
         self.private_sessions.automatic.clear();
+    }
+}
+
+impl ChannelState {
+    pub(crate) fn begin_session_gap(
+        &mut self,
+        store: &Store,
+        instance: [u8; 16],
+        selector: [u8; 16],
+    ) -> Result<(
+        crate::node::history_demand::Bounds,
+        crate::node::history_demand::PrivatePlan,
+    )> {
+        let view = self
+            .entries
+            .render_view(store, &self.sek, &self.channel_id)?;
+        let scope = session_gap::scope(view.snapshot(), &self.sek, &self.channel_id, selector)?;
+        let current_grant = self.session_gap_grant_in(&view)?;
+        let current_instance = view.history_instance();
+        let authority_generation = governance::View::pinned(
+            view.snapshot(),
+            &self.sek,
+            &self.channel_id,
+            self.genesis.creator_pubkey().fingerprint(),
+            self.now_hint,
+        )?
+        .authority_generation();
+        let trust = view
+            .snapshot()
+            .get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                crate::node::trust::TRUST_META_KEY,
+            )?;
+        drop(view);
+        let observed = self.private_history_scope(store, &scope.donor);
+        let (boundary, grant) = match observed {
+            Ok(observed) => observed,
+            Err(error) => {
+                self.pause_session_gap(store, selector, None, &error.to_string())?;
+                return Err(error);
+            }
+        };
+        if instance != scope.instance
+            || current_instance != instance
+            || boundary.incarnation != scope.incarnation
+            || grant != scope.pull_grant
+            || current_grant != scope.grant
+        {
+            self.pause_session_gap(
+                store,
+                selector,
+                None,
+                "The original room, donor incarnation or Drive grant changed.",
+            )?;
+            return Err(Error::StreamRefused("the original Session gap authority is unavailable; acknowledge its notice and refresh"));
+        }
+        let mut batch = store.batch()?;
+        batch.derived();
+        governance::check_authority_generation_in(
+            &batch,
+            &self.sek,
+            &self.channel_id,
+            self.genesis.creator_pubkey().fingerprint(),
+            self.now_hint,
+            authority_generation,
+        )?;
+        if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+            crate::node::trust::TRUST_META_KEY,
+        )? != trust
+            || self
+                .entries
+                .view(Transaction::Batch(&batch), &self.sek, &self.channel_id)?
+                .sparse_history_instance()
+                != instance
+        {
+            return Err(Error::StreamRefused(TRUST_CHANGED));
+        }
+        let next = session_gap::begin_in(
+            &mut batch,
+            &self.sek,
+            &self.channel_id,
+            selector,
+            scope,
+            boundary.after,
+        )?;
+        batch.commit()?;
+        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.display_news = true;
+        Ok(next)
+    }
+
+    pub(crate) fn pause_session_gap(
+        &mut self,
+        store: &Store,
+        selector: [u8; 16],
+        generation: Option<u64>,
+        reason: &str,
+    ) -> Result<bool> {
+        let scope =
+            match session_gap::scope(&store.snapshot()?, &self.sek, &self.channel_id, selector) {
+                Ok(scope) => scope,
+                Err(Error::StreamRefused(_)) => return Ok(false),
+                Err(error) => return Err(error),
+            };
+        let view = self
+            .entries
+            .render_view(store, &self.sek, &self.channel_id)?;
+        let unavailable = view.history_instance() != scope.instance
+            || (self
+                .require_governance_ready(store, crate::time::Ms(self.now_hint))
+                .is_ok()
+                && self.session_gap_grant_in(&view)? != scope.grant)
+            || self
+                .private_sessions
+                .observed_tips
+                .get(&scope.donor)
+                .is_some_and(|tip| tip.incarnation != scope.incarnation);
+        drop(view);
+        let mut batch = store.batch()?;
+        batch.derived();
+        let changed = session_gap::pause_in(
+            &mut batch,
+            &self.sek,
+            &self.channel_id,
+            selector,
+            generation,
+            reason,
+            unavailable,
+        )?;
+        if !changed {
+            return Ok(false);
+        }
+        batch.commit()?;
+        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.display_news = true;
+        Ok(changed)
+    }
+
+    pub(crate) fn acknowledge_session_gap(
+        &mut self,
+        store: &Store,
+        instance: [u8; 16],
+        selector: [u8; 16],
+    ) -> Result<()> {
+        let view = self
+            .entries
+            .render_view(store, &self.sek, &self.channel_id)?;
+        let scope = session_gap::scope(view.snapshot(), &self.sek, &self.channel_id, selector)?;
+        let authority_changed =
+            scope.instance != instance || scope.grant != self.session_gap_grant_in(&view)?;
+        drop(view);
+        let mut batch = store.batch()?;
+        batch.derived();
+        if self
+            .entries
+            .view(Transaction::Batch(&batch), &self.sek, &self.channel_id)?
+            .sparse_history_instance()
+            != instance
+        {
+            return Err(Error::StreamRefused(
+                "the Session gap room instance changed",
+            ));
+        }
+        session_gap::acknowledge_in(
+            &mut batch,
+            &self.sek,
+            &self.channel_id,
+            selector,
+            authority_changed,
+        )?;
+        batch.commit()?;
+        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.display_news = true;
+        Ok(())
     }
 }

@@ -248,10 +248,13 @@ pub(crate) struct PrivatePlan {
     pub grant: Digest32,
     pub inventory_done: bool,
     pub positions: Vec<super::sessionstream::Locator>,
+    #[serde(default)]
+    pub gap: Option<super::channel::session_gap::GapRequest>,
 }
 impl PrivatePlan {
     fn validate(&self, bounds: Bounds) -> Result<()> {
         if bounds.hi - bounds.lo >= super::sessionstream::PAGE_RECORDS as u64
+            || self.gap.is_some()
             || self.positions.len() > super::sessionstream::PAGE_RECORDS
             || (!self.inventory_done && !self.positions.is_empty())
             || self
