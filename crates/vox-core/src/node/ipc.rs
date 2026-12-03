@@ -45,6 +45,7 @@
 //! - A client that dies reads as a clean EOF and writing to it fails with
 //!   `BrokenPipe`; both are isolated to that connection.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7184,7 +7185,8 @@ async fn while_answering<T>(
     path: &Path,
     node: Option<&crate::node::paths::NodeName>,
     attachment: Option<Digest32>,
-    exchange: impl std::future::Future<Output = Result<T>>,
+    connector: Option<&std::sync::Arc<dyn NodeConnector>>,
+    exchange: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     tokio::pin!(exchange);
     loop {
@@ -7194,7 +7196,7 @@ async fn while_answering<T>(
             out = &mut exchange => return out,
             alive = async {
                 tokio::time::sleep(ANSWER_WITHIN).await;
-                still_answering(path, node, attachment).await
+                still_answering(path, node, attachment, connector).await
             } => alive?,
         }
     }
@@ -7206,12 +7208,16 @@ async fn still_answering(
     path: &Path,
     node: Option<&crate::node::paths::NodeName>,
     attachment: Option<Digest32>,
+    connector: Option<&std::sync::Arc<dyn NodeConnector>>,
 ) -> Result<()> {
     let opened = match (node, attachment) {
         (Some(node), Some(attachment)) => {
             let at = NodeSocket::one_shot(path.to_owned(), node.clone())
                 .for_attachment(attachment, false);
-            IpcClient::open_at(&at).await
+            match connector {
+                Some(connector) => std::sync::Arc::clone(connector).connect(&at).await,
+                None => IpcClient::open_at(&at).await,
+            }
         }
         (None, None) => IpcClient::open(path).await,
         _ => return Err(Error::MalformedIpc("ipc attachment missing")),
@@ -10142,6 +10148,16 @@ pub(crate) async fn subscriber_gone(stream: &UnixStream) {
 
 // ---- client ----------------------------------------------------------------
 
+/// Reopen an account-owned node connection through its original admission policy.
+/// A new peer must be checked afresh; attachment identity is still checked by the reader.
+pub trait NodeConnector: std::fmt::Debug + Send + Sync + 'static {
+    /// Open a new connection without inheriting authority from a previous peer.
+    fn connect<'a>(
+        self: std::sync::Arc<Self>,
+        at: &'a NodeSocket,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<IpcClient>> + Send + 'a>>;
+}
+
 /// A connected client of a node's control socket.
 #[derive(Debug)]
 pub struct IpcClient {
@@ -10163,6 +10179,7 @@ pub struct IpcClient {
     /// call wrapper. A stalled listener must not hold the app's mutex forever (WT-1).
     answer_within: Option<std::time::Duration>,
     session_gap_supported: Option<bool>,
+    connector: Option<std::sync::Arc<dyn NodeConnector>>,
 }
 
 /// Where a client of the daemon reaches its node (ADR-026 C-2): the account's one socket, and the
@@ -10180,6 +10197,8 @@ pub struct NodeSocket {
     /// ([`crate::node::daemonipc::DaemonClient::open_noting`]); the caller says the wait where its
     /// user sees it.
     pub waiting: Option<fn()>,
+    /// Local connection policy for fresh peers; never serialized or inherited as permission.
+    pub connector: Option<std::sync::Arc<dyn NodeConnector>>,
 }
 
 impl std::fmt::Debug for NodeSocket {
@@ -10207,6 +10226,7 @@ impl NodeSocket {
             },
             waiting: None,
             expected_identity: None,
+            connector: None,
         }
     }
 
@@ -10216,6 +10236,7 @@ impl NodeSocket {
         let mut at = Self {
             waiting: self.waiting,
             expected_identity: self.expected_identity,
+            connector: self.connector.clone(),
             ..Self::one_shot(self.path.clone(), self.using.node.clone())
         };
         at.using.attach = crate::node::daemonipc::AttachMode::Existing { attachment, hold };
@@ -10241,6 +10262,10 @@ pub async fn open_as(at: &NodeSocket) -> Result<(UnixStream, Option<Digest32>)> 
 pub async fn open_as_noting(
     at: &NodeSocket,
 ) -> Result<(UnixStream, Option<Digest32>, Vec<String>)> {
+    if let Some(connector) = &at.connector {
+        let client = std::sync::Arc::clone(connector).connect(at).await?;
+        return Ok((client.stream, client.me, client.notes));
+    }
     open_as_attached(at)
         .await
         .map(|(stream, me, _, notes)| (stream, me, notes))
@@ -10249,10 +10274,27 @@ pub async fn open_as_noting(
 async fn open_as_attached(
     at: &NodeSocket,
 ) -> Result<(UnixStream, Option<Digest32>, Digest32, Vec<String>)> {
+    use crate::node::daemonipc::{DaemonClient, Refusal};
+    let daemon = DaemonClient::open_noting(&at.path, at.waiting).await?;
+    let pid = daemon.pid;
+    match use_daemon_attached(daemon, at).await? {
+        Ok(attached) => Ok(attached),
+        Err(Refusal::Stopping) => Err(Error::Ipc(IpcHandshake::DaemonStopping { pid })),
+        Err(refusal) => Err(Error::Ipc(IpcHandshake::Refused {
+            reason: refusal.to_string(),
+        })),
+    }
+}
+
+async fn use_daemon_attached(
+    daemon: crate::node::daemonipc::DaemonClient,
+    at: &NodeSocket,
+) -> Result<std::result::Result<
+    (UnixStream, Option<Digest32>, Digest32, Vec<String>),
+    crate::node::daemonipc::Refusal,
+>> {
     use crate::node::daemonipc::{DaemonClient, DaemonFrame, Opening};
-    let DaemonClient {
-        mut stream, pid, ..
-    } = DaemonClient::open_noting(&at.path, at.waiting).await?;
+    let DaemonClient { mut stream, .. } = daemon;
     // Wiped once sent: it may carry the identity passphrase (C-6).
     let opening = zeroize::Zeroizing::new(Opening::Use(at.using.clone()).to_bytes());
     if let Err(e) = write_frame(&mut stream, &opening).await {
@@ -10274,14 +10316,9 @@ async fn open_as_attached(
                     reason: "the selected node's identity changed; no node request was sent".into(),
                 }));
             }
-            Ok((stream, me, attachment, notes))
+            Ok(Ok((stream, me, attachment, notes)))
         }
-        DaemonFrame::Refused(crate::node::daemonipc::Refusal::Stopping) => {
-            Err(Error::Ipc(IpcHandshake::DaemonStopping { pid }))
-        }
-        DaemonFrame::Refused(r) => Err(Error::Ipc(IpcHandshake::Refused {
-            reason: r.to_string(),
-        })),
+        DaemonFrame::Refused(refusal) => Ok(Err(refusal)),
         _ => Err(Error::Ipc(IpcHandshake::NotHello)),
     }
 }
@@ -10416,6 +10453,7 @@ impl IpcClient {
                 broken: false,
                 answer_within: None,
                 session_gap_supported: None,
+                connector: None,
             })),
             DaemonFrame::Refused(r) => Ok(Err(r)),
             _ => Err(Error::Ipc(IpcHandshake::NotHello)),
@@ -10471,6 +10509,7 @@ impl IpcClient {
             broken: false,
             answer_within: None,
             session_gap_supported: None,
+            connector: None,
         })
     }
 
@@ -10479,6 +10518,9 @@ impl IpcClient {
     /// # Errors
     /// As [`open_as`].
     pub async fn open_at(at: &NodeSocket) -> Result<Self> {
+        if let Some(connector) = &at.connector {
+            return std::sync::Arc::clone(connector).connect(at).await;
+        }
         let (stream, me, attachment, notes) = open_as_attached(at).await?;
         Ok(Self {
             stream,
@@ -10490,7 +10532,32 @@ impl IpcClient {
             broken: false,
             answer_within: None,
             session_gap_supported: None,
+            connector: None,
         })
+    }
+
+    /// Send Use on this exact daemon connection, preserving the caller's identity selection.
+    /// `connector` is retained only for future opens, never as authority for a replacement peer.
+    ///
+    /// # Errors
+    /// As `open_at`; a daemon refusal remains a typed response.
+    pub async fn from_daemon(
+        daemon: crate::node::daemonipc::DaemonClient,
+        at: &NodeSocket,
+        connector: Option<std::sync::Arc<dyn NodeConnector>>,
+    ) -> Result<std::result::Result<Self, crate::node::daemonipc::Refusal>> {
+        Ok(use_daemon_attached(daemon, at).await?.map(|(stream, me, attachment, notes)| Self {
+            stream,
+            me,
+            attachment: Some(attachment),
+            path: at.path.clone(),
+            node: Some(at.using.node.clone()),
+            notes,
+            broken: false,
+            answer_within: None,
+            session_gap_supported: None,
+            connector,
+        }))
     }
 
     /// What attaching the node said, when this connection's `Use` attached it: for a verb that
@@ -10536,6 +10603,7 @@ impl IpcClient {
             path,
             node,
             attachment,
+            connector,
             ..
         } = self;
         let exchange = async {
@@ -10548,7 +10616,7 @@ impl IpcClient {
             };
             Frame::from_bytes(&body)
         };
-        let answering = while_answering(path, node.as_ref(), *attachment, exchange);
+        let answering = while_answering(path, node.as_ref(), *attachment, connector.as_ref(), exchange);
         let out = match answer_within {
             Some(within) => {
                 tokio::time::timeout(within, answering)
@@ -10590,6 +10658,7 @@ impl IpcClient {
             path,
             node,
             attachment,
+            connector,
             ..
         } = self;
         let exchange = async {
@@ -10601,7 +10670,7 @@ impl IpcClient {
                 None => Err(hung_up(path).await),
             }
         };
-        let answering = while_answering(path, node.as_ref(), *attachment, exchange);
+        let answering = while_answering(path, node.as_ref(), *attachment, connector.as_ref(), exchange);
         let out = match answer_within {
             Some(within) => {
                 tokio::time::timeout(within, answering)
@@ -10940,7 +11009,10 @@ impl IpcClient {
         let mut next = if let (Some(node), Some(attachment)) = (&self.node, self.attachment) {
             let at = NodeSocket::one_shot(self.path.clone(), node.clone())
                 .for_attachment(attachment, true);
-            Self::open_at(&at).await?
+            match &self.connector {
+                Some(connector) => std::sync::Arc::clone(connector).connect(&at).await?,
+                None => Self::open_at(&at).await?,
+            }
         } else {
             Self::open(&self.path).await?
         };
@@ -11161,7 +11233,11 @@ impl IpcClient {
         // An older daemon may close an unrecognized operation's connection. Keep optional
         // metadata off the caller's working connection, and pin this observation's attachment.
         let mut client = if let Some(node) = &self.node {
-            Self::open_at(&NodeSocket::one_shot(self.path.clone(), node.clone())).await?
+            let at = NodeSocket::one_shot(self.path.clone(), node.clone());
+            match &self.connector {
+                Some(connector) => std::sync::Arc::clone(connector).connect(&at).await?,
+                None => Self::open_at(&at).await?,
+            }
         } else {
             Self::open(&self.path).await?
         };

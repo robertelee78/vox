@@ -1137,7 +1137,7 @@ async fn joined_notice(
         other => return Err(crate::client::unexpected(&other)),
     };
     // Local means held by this daemon, never a guessed name suffix or network address.
-    let local = vox_core::node::daemonipc::DaemonClient::open(&paths.account().socket())
+    let local = crate::account_client::AccountClient::open(&paths.account(), None)
         .await?
         .attached;
     let mut said = format!(
@@ -3049,9 +3049,9 @@ async fn open_for_turn(paths: &Paths, turn: Option<&RestartTurn>) -> Result<IpcC
     let mut account = None;
     loop {
         if turn.is_some_and(|turn| turn.restarting.get()) {
-            use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest, NodeState};
+            use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest, NodeState};
             let account = account.get_or_insert_with(|| paths.account());
-            let opened = in_turn(turn, DaemonClient::open(&account.socket())).await?;
+            let opened = in_turn(turn, crate::account_client::AccountClient::open(&account, None)).await?;
             if let Err(error) = &opened {
                 if restart_refusal(account, Some(error), turn).await? {
                     restart_poll(turn).await?;
@@ -3144,7 +3144,7 @@ impl Daemon {
         room_arg: Option<&str>,
         turn: Option<&RestartTurn>,
     ) -> Result<Registered, Unregistered> {
-        use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
+        use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest};
         let mut record = crate::wake::Session::from_env(&input.session_id, input.codex);
         if record.harness == "omp" && (record.omp_fence.is_none() || record.attention.is_none()) {
             return Err(Unregistered::Failed(AppError::Usage(
@@ -3286,7 +3286,7 @@ impl Daemon {
         let record = serde_json::to_string(&record)
             .map_err(|e| AppError::Usage(format!("the session's record: {e}")))?;
         loop {
-            let opened = DaemonClient::open(&self.account.socket()).await;
+            let opened = crate::account_client::AccountClient::open(&self.account, None).await;
             if let Err(error) = &opened {
                 if restart_refusal(&self.account, Some(error), turn).await? {
                     restarting = true;
@@ -3377,11 +3377,11 @@ impl Daemon {
     async fn session_end_native(
         &self, paths: &Paths, native: &crate::omp_identity::NativeAuthority, reason: &str,
     ) -> Result<(), AppError> {
-        use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
+        use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest};
         // The host settles prior activity first, then acquires its own final exact guard.
         // Holding the client's inode during that settlement would deadlock its predecessor.
         drop(native.guard_registered(paths, &native.session).map_err(crate::omp_identity::guard_error)?);
-        let mut daemon = DaemonClient::open(&self.account.socket()).await?;
+        let mut daemon = crate::account_client::AccountClient::open(&self.account, None).await?;
         match daemon.request(DaemonRequest::SessionEndNative {
             node: self.node.clone(), session: native.session.clone(),
             reason: reason.to_owned(), native: native.encode()?,
@@ -3398,8 +3398,8 @@ impl Daemon {
     /// last holder, in one decision (L-3). With no daemon running there is nothing it holds, and
     /// the record is removed here.
     async fn session_end(&self, paths: &Paths, session: &str, reason: &str) {
-        use vox_core::node::daemonipc::{DaemonClient, DaemonRequest};
-        match DaemonClient::open(&self.account.socket()).await {
+        use vox_core::node::daemonipc::DaemonRequest;
+        match crate::account_client::AccountClient::open(&self.account, None).await {
             Ok(mut d) => {
                 let _ = d
                     .request(DaemonRequest::SessionEnd {

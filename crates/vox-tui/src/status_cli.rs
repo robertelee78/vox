@@ -14,12 +14,12 @@ use crate::app::AppError;
 
 /// `vox status`.
 pub async fn status(paths: &Paths, json: bool) -> Result<(), AppError> {
-    use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest, NodeStatus};
+    use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest, NodeStatus};
     let at = crate::client::one_shot(paths)?;
     let account = paths.account();
     #[cfg(target_os = "macos")]
     let began = std::time::Instant::now();
-    let opened = DaemonClient::open(&account.socket()).await;
+    let opened = crate::account_client::AccountClient::open(&account, None).await;
     #[cfg(target_os = "macos")]
     let opened = match opened {
         Err(error)
@@ -32,7 +32,7 @@ pub async fn status(paths: &Paths, json: bool) -> Result<(), AppError> {
             )
             .await? =>
         {
-            DaemonClient::open(&account.socket()).await
+            crate::account_client::AccountClient::open(&account, None).await
         }
         other => other,
     };

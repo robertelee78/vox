@@ -17,6 +17,7 @@
 // deny so it wins under the test cfg.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub(crate) mod account_client;
 pub mod agent_hook;
 mod agent_onboarding;
 pub mod agent_room;

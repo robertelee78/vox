@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use vox_core::node::daemonipc::DaemonClient;
 use vox_core::node::paths::Account;
 
+#[cfg(target_os = "linux")]
+use crate::account_client::AccountClient;
 use crate::app::AppError;
 
 /// How long a client waits for a daemon it started, or for a room first seen preparing.
@@ -196,7 +198,7 @@ pub async fn ensure_daemon(
     anchors: &[String],
 ) -> Result<Daemon, AppError> {
     #[cfg(target_os = "linux")]
-    if crate::daemon_service::permits_existing_connection(account).await? {
+    if AccountClient::try_existing(account).await?.is_some() {
         return Ok(Daemon::Running);
     }
     #[cfg(target_os = "linux")]
@@ -286,12 +288,12 @@ pub async fn ensure_daemon_for_hook(
     #[cfg(target_os = "linux")]
     match tokio::time::timeout(
         HOOK_WITHIN,
-        crate::daemon_service::permits_existing_connection(account),
+        AccountClient::try_existing(account),
     )
     .await
     {
-        Ok(Ok(true)) => return Ok(HookDaemon::Ready),
-        Ok(Ok(false)) => {}
+        Ok(Ok(Some(_))) => return Ok(HookDaemon::Ready),
+        Ok(Ok(None)) => {}
         Ok(Err(error)) => return Err(error),
         Err(_) => return Ok(HookDaemon::Unanswered),
     }

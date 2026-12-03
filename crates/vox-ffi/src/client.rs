@@ -3913,6 +3913,7 @@ impl VoxClient {
             },
             waiting: None,
             expected_identity: None,
+            connector: None,
         };
         let held = Arc::clone(&self.held);
         let following = Arc::clone(&self.following);

@@ -5927,8 +5927,8 @@ fn require_operator_binding() -> Result<(), AppError> {
 }
 
 async fn repo_decision(paths: &Paths, dir: &std::path::Path) -> Result<String, AppError> {
-    use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
-    let mut daemon = DaemonClient::open(&paths.account().socket()).await?;
+    use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest};
+    let mut daemon = crate::account_client::AccountClient::open(&paths.account(), None).await?;
     match daemon
         .request(DaemonRequest::RoomDecisionExplicit {
             dir: dir.to_string_lossy().into_owned(),
@@ -5954,9 +5954,9 @@ async fn repo_decision(paths: &Paths, dir: &std::path::Path) -> Result<String, A
 }
 
 async fn cancel_repo_decision(paths: &Paths, token: Option<&str>) {
-    use vox_core::node::daemonipc::{DaemonClient, DaemonRequest};
+    use vox_core::node::daemonipc::DaemonRequest;
     let Some(token) = token else { return };
-    if let Ok(mut daemon) = DaemonClient::open(&paths.account().socket()).await {
+    if let Ok(mut daemon) = crate::account_client::AccountClient::open(&paths.account(), None).await {
         let _ = daemon
             .request(DaemonRequest::RoomDecisionCancel {
                 token: token.to_owned(),
@@ -5971,7 +5971,7 @@ async fn save_repo_binding(
     link: &str,
     passphrase: &str,
 ) -> Result<(), AppError> {
-    use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
+    use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest};
     let node = paths
         .profile_dir
         .file_name()
@@ -5979,7 +5979,7 @@ async fn save_repo_binding(
         .ok_or_else(|| {
             AppError::Usage("cannot identify the node; repository was not bound".into())
         })?;
-    let mut daemon = DaemonClient::open(&paths.account().socket()).await?;
+    let mut daemon = crate::account_client::AccountClient::open(&paths.account(), None).await?;
     match daemon
         .request(DaemonRequest::RoomReplace {
             token: token.to_owned(),
@@ -6154,8 +6154,8 @@ pub async fn join(
             }
             // Computer approval is separate from this room's membership and consent.
             // Offer its authenticated local action without attributing any member's state to it.
-            use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
-            if let Ok(mut daemon) = DaemonClient::open(&paths.account().socket()).await {
+            use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest};
+            if let Ok(mut daemon) = crate::account_client::AccountClient::open(&paths.account(), None).await {
                 if let Ok(DaemonFrame::ComputerStatus(json)) =
                     daemon.request(DaemonRequest::ComputerStatus).await
                 {
@@ -6506,7 +6506,7 @@ async fn chosen_anchors(
     find: bool,
 ) -> Result<vox_core::nat::bootstrap::BootstrapSet, AppError> {
     use vox_core::nat::bootstrap::{BootstrapSet, MAX_BOOTSTRAP_NODES};
-    use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
+    use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest};
     if inputs.len() > MAX_BOOTSTRAP_NODES {
         return Err(AppError::Usage(
             "at most 64 room anchors can be supplied".into(),
@@ -6519,7 +6519,7 @@ async fn chosen_anchors(
     }
     for input in inputs {
         // A daemon request is a connection's opening, followed by one reply and close.
-        let mut daemon = DaemonClient::open(&paths.account().socket()).await?;
+        let mut daemon = crate::account_client::AccountClient::open(&paths.account(), None).await?;
         let anchors = match daemon
             .request(DaemonRequest::AnchorResolve {
                 input: input.clone(),
@@ -6551,7 +6551,7 @@ async fn chosen_anchors(
         }
     }
     if find {
-        let mut daemon = DaemonClient::open(&paths.account().socket()).await?;
+        let mut daemon = crate::account_client::AccountClient::open(&paths.account(), None).await?;
         match daemon.request(DaemonRequest::AnchorSearch).await? {
             DaemonFrame::AnchorsFound(found) => {
                 if found.is_empty() {

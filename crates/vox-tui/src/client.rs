@@ -23,7 +23,7 @@ use vox_core::error::Error;
 use vox_core::hash::Digest32;
 use vox_core::nat::bootstrap::BootstrapSet;
 use vox_core::node::daemonipc::{
-    AttachMode, DaemonClient, DaemonFrame, DaemonRequest, KeepSource, NodeInfo, NodeState, Refusal,
+    AttachMode, DaemonFrame, DaemonRequest, KeepSource, NodeInfo, NodeState, Refusal,
     UseNode,
 };
 use vox_core::node::ipc::{Frame, IpcClient, NodeSocket};
@@ -32,6 +32,7 @@ use vox_core::node::paths::{Account, NodeName, Paths, DEFAULT_PROFILE};
 use zeroize::Zeroizing;
 
 use crate::app::AppError;
+use crate::account_client::AccountClient;
 
 /// The default bind address: every interface, kernel-chosen port. The bound address is not what
 /// peers are told to dial (see [`NodeArgs::listen`]), so binding broadly is right.
@@ -334,6 +335,7 @@ pub fn one_shot(paths: &Paths) -> Result<NodeSocket, AppError> {
     Ok(NodeSocket {
         expected_identity: paths.expected_identity,
         waiting: Some(say_daemon_waiting),
+        connector: Some(crate::account_client::connector(paths.account())),
         ..NodeSocket::one_shot(paths.account().socket(), name_of(paths)?)
     })
 }
@@ -408,7 +410,7 @@ pub async fn open(at: &NodeSocket, _account: &Account) -> Result<IpcClient, AppE
     #[cfg(target_os = "macos")]
     {
         let began = std::time::Instant::now();
-        let first = IpcClient::open_at(at).await;
+        let first = AccountClient::open_at(_account, at).await;
         let Err(error) = &first else {
             return first.map_err(|e| said(at, e));
         };
@@ -428,10 +430,10 @@ pub async fn open(at: &NodeSocket, _account: &Account) -> Result<IpcClient, AppE
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
-        return IpcClient::open_at(at).await.map_err(|e| said(at, e));
+        return AccountClient::open_at(_account, at).await.map_err(|e| said(at, e));
     }
     #[cfg(not(target_os = "macos"))]
-    IpcClient::open_at(at).await.map_err(|e| said(at, e))
+    AccountClient::open_at(_account, at).await.map_err(|e| said(at, e))
 }
 
 /// A failure to reach the node `at` names, for a person.
@@ -466,7 +468,7 @@ async fn warn_if_listening_elsewhere(account: &Account, listen: SocketAddr) {
     if listen.to_string() == DEFAULT_LISTEN {
         return;
     }
-    let Ok(mut d) = DaemonClient::open(&account.socket()).await else {
+    let Ok(mut d) = crate::account_client::AccountClient::open(&account, None).await else {
         return;
     };
     if let Ok(DaemonFrame::Status(s)) = d.request(DaemonRequest::Status).await {
@@ -534,9 +536,9 @@ pub async fn hold(
     // **Held open until the node is attached**: a daemon this started exits once it has no node
     // and no client (L-8), and making an identity or asking for a passphrase takes longer than
     // its linger. This connection is a client.
-    let _alive = DaemonClient::open(&account.socket()).await;
+    let _alive = crate::account_client::AccountClient::open(&account, None).await;
     warn_if_listening_elsewhere(&account, args.listen).await;
-    let attached = DaemonClient::open(&account.socket())
+    let attached = crate::account_client::AccountClient::open(&account, None)
         .await
         .map(|d| {
             d.attached
@@ -565,6 +567,7 @@ pub async fn hold(
         },
         waiting: Some(say_daemon_waiting),
         expected_identity: None,
+        connector: Some(crate::account_client::connector(account.clone())),
     };
     let client = open(&at, &account).await?;
     // What attaching the node said (a skipped anchors line, carrying on with no anchor), in the
@@ -989,7 +992,7 @@ fn remembered(name: &NodeName, passphrase: &str, typed: bool) -> Option<KeepSour
 
 /// Ask the daemon on `d` to attach `name`, kept as `keep` says, and say what it did.
 async fn attach_request(
-    d: &mut DaemonClient,
+    d: &mut AccountClient,
     name: &NodeName,
     passphrase: Zeroizing<String>,
     keep: Option<KeepSource>,
@@ -1155,7 +1158,7 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
         }
     }
     if kept.is_some() {
-        let forgotten = match DaemonClient::open(&account.socket()).await {
+        let forgotten = match crate::account_client::AccountClient::open(&account, None).await {
             Ok(mut d) => match d.request(DaemonRequest::Unkeep { node: old.clone() }).await {
                 Ok(DaemonFrame::Ok) => Ok(()),
                 Ok(DaemonFrame::Refused(r)) => Err(AppError::Usage(r.to_string())),
@@ -1445,13 +1448,13 @@ pub async fn attach_with(
 
 /// Whether node `name` is attached to the account's running daemon now: `false` with no daemon.
 pub async fn attached(account: &Account, name: &NodeName) -> Result<bool, AppError> {
-    let mut d = match DaemonClient::open(&account.socket()).await {
+    let mut d = match crate::account_client::AccountClient::open(&account, None).await {
         Ok(d) => d,
         Err(_) => return Ok(false),
     };
     let nodes = match d.request(DaemonRequest::Nodes).await {
         Ok(DaemonFrame::Nodes(n)) => n,
-        _ => d.attached.clone(),
+        _ => d.into_nodes(),
     };
     Ok(nodes
         .iter()
@@ -1606,7 +1609,7 @@ pub async fn node_signout(args: &NodeArgs, name: &str) -> Result<(), AppError> {
 pub async fn node_list(args: &NodeArgs) -> Result<(), AppError> {
     let account = args.account()?;
     ensure_daemon(&account, args.listen, &args.anchor_specs()).await?;
-    let running: Vec<NodeInfo> = match DaemonClient::open(&account.socket()).await {
+    let running: Vec<NodeInfo> = match crate::account_client::AccountClient::open(&account, None).await {
         Ok(mut d) => match d.request(DaemonRequest::Nodes).await {
             Ok(DaemonFrame::Nodes(n)) => n,
             Ok(DaemonFrame::Refused(r)) => return Err(AppError::Usage(r.to_string())),
@@ -1647,8 +1650,8 @@ pub(crate) const START_DAEMON: &str = if cfg!(target_os = "macos") {
 };
 
 /// The daemon, or why there is none.
-async fn daemon(account: &Account) -> Result<DaemonClient, AppError> {
-    DaemonClient::open(&account.socket()).await.map_err(|e| {
+async fn daemon(account: &Account) -> Result<AccountClient, AppError> {
+    crate::account_client::AccountClient::open(&account, None).await.map_err(|e| {
         AppError::Usage(format!(
             "no vox daemon answers at {} ({e}); to start one, {START_DAEMON}",
             account.socket().display()

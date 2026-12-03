@@ -2,7 +2,7 @@
 use crate::{app::AppError, cli::AccountArgs};
 use clap::Subcommand;
 use vox_core::node::computer::{operator_only, ComputerStatus};
-use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
+use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest};
 
 /// Computer trust commands do not take a node or any identity/room passphrase.
 #[derive(Debug, Clone, Subcommand)]
@@ -224,7 +224,7 @@ pub async fn run(command: ComputerCmd) -> Result<(), AppError> {
     )?;
     vox_core::node::layout::refuse_old_layout(&root)?;
     crate::daemon_client::ensure_daemon(&root, account.listen, &account.anchors).await?;
-    let mut client = DaemonClient::open(&root.socket()).await?;
+    let mut client = crate::account_client::AccountClient::open(&root, None).await?;
     let mut status = ask(&mut client, request).await?;
     if retire {
         let review = status.retirement.clone().ok_or_else(|| {
@@ -239,7 +239,7 @@ pub async fn run(command: ComputerCmd) -> Result<(), AppError> {
                 "local retirement declined; no trust was changed".into(),
             ));
         }
-        let mut retirement = DaemonClient::open(&root.socket()).await?;
+        let mut retirement = crate::account_client::AccountClient::open(&root, None).await?;
         status = ask(
             &mut retirement,
             DaemonRequest::ComputerBinding {
@@ -260,7 +260,7 @@ pub async fn run(command: ComputerCmd) -> Result<(), AppError> {
                     "group replacement declined; no trust was changed".into(),
                 ));
             }
-            let mut replacement = DaemonClient::open(&root.socket()).await?;
+            let mut replacement = crate::account_client::AccountClient::open(&root, None).await?;
             status = ask(
                 &mut replacement,
                 DaemonRequest::ComputerBinding {
@@ -293,7 +293,7 @@ pub async fn run(command: ComputerCmd) -> Result<(), AppError> {
             }
             // A daemon control connection answers one opening request. Preview consumed it;
             // approval uses a fresh authenticated connection after the person's confirmation.
-            let mut approval = DaemonClient::open(&root.socket()).await?;
+            let mut approval = crate::account_client::AccountClient::open(&root, None).await?;
             status = ask(&mut approval, DaemonRequest::ComputerApprove { operation }).await?;
         }
     }
@@ -313,7 +313,7 @@ async fn remove(
     )?;
     vox_core::node::layout::refuse_old_layout(&root)?;
     crate::daemon_client::ensure_daemon(&root, account.listen, &account.anchors).await?;
-    let mut client = DaemonClient::open(&root.socket()).await?;
+    let mut client = crate::account_client::AccountClient::open(&root, None).await?;
     let status = ask(&mut client, DaemonRequest::ComputerStatus).await?;
     let matches: Vec<_> = status
         .computers
@@ -324,7 +324,7 @@ async fn remove(
         return Err(AppError::Usage("name one active computer by its unique name or full fingerprint from vox computer status --details".into()));
     };
     let target = computer.fingerprint.clone();
-    let mut preview = DaemonClient::open(&root.socket()).await?;
+    let mut preview = crate::account_client::AccountClient::open(&root, None).await?;
     let status = ask(
         &mut preview,
         DaemonRequest::ComputerRemove {
@@ -371,7 +371,7 @@ async fn remove(
             ));
         }
     }
-    let mut client = DaemonClient::open(&root.socket()).await?;
+    let mut client = crate::account_client::AccountClient::open(&root, None).await?;
     let status = ask(
         &mut client,
         DaemonRequest::ComputerRemove {
@@ -417,7 +417,7 @@ async fn node_status(
         account.config_dir.as_deref(),
     )?;
     vox_core::node::layout::refuse_old_layout(&root)?;
-    let mut client = DaemonClient::open(&root.socket()).await.map_err(|_| {
+    let mut client = crate::account_client::AccountClient::open(&root, None).await.map_err(|_| {
         AppError::Usage(
             "Node status unconfirmed: the daemon is unavailable; observation does not start it"
                 .into(),
@@ -459,7 +459,7 @@ async fn node_status(
 }
 
 async fn ask(
-    client: &mut DaemonClient,
+    client: &mut crate::account_client::AccountClient,
     request: DaemonRequest,
 ) -> Result<ComputerStatus, AppError> {
     match client.request(request).await? {

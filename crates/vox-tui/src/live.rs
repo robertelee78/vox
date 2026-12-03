@@ -33,7 +33,7 @@ use secrecy::{ExposeSecret, SecretString};
 use vox_core::hash::Digest32;
 use vox_core::node::api::{Fault, HistoryCursor, MessageRow, NodeEvent};
 use vox_core::node::daemonipc::{
-    AttachMode, DaemonClient, DaemonEvent, DaemonFrame, DaemonRequest, DetachCause, Refusal,
+    AttachMode, DaemonEvent, DaemonFrame, DaemonRequest, DetachCause, Refusal,
     UseNode,
 };
 use vox_core::node::ipc::{Frame, IpcClient, Request};
@@ -567,7 +567,7 @@ impl DaemonCore {
         let (tx, rx) = tokio::sync::mpsc::channel(EVENT_QUEUE);
         let socket = account.socket();
         let (attached, daemon_events) = rt.block_on(async {
-            let mut daemon = DaemonClient::open(&socket).await?;
+            let mut daemon = crate::account_client::AccountClient::open(&account, None).await?;
             let attached: Vec<String> = daemon
                 .attached
                 .iter()
@@ -734,7 +734,7 @@ impl DaemonCore {
                 } else {
                     vox_core::node::daemonipc::KeepSource::Keychain(String::new())
                 };
-                let mut daemon = DaemonClient::open(&socket).await?;
+                let mut daemon = crate::account_client::AccountClient::open(&self.account, None).await?;
                 match daemon
                     .request(DaemonRequest::Attach {
                         node: self.node.clone(),
@@ -761,7 +761,11 @@ impl DaemonCore {
                     }
                 }
             }
-            let client = match IpcClient::open_node(&socket, first).await {
+            let at = vox_core::node::ipc::NodeSocket {
+                using: first,
+                ..vox_core::node::ipc::NodeSocket::one_shot(socket.clone(), self.node.clone())
+            };
+            let client = match crate::account_client::AccountClient::open_node(&self.account, &at).await {
                 Ok(Ok(c)) => c,
                 Ok(Err(refusal)) => return Ok(Err(refusal)),
                 Err(e) => return Err(e),
@@ -776,7 +780,7 @@ impl DaemonCore {
             let events_at =
                 vox_core::node::ipc::NodeSocket::one_shot(socket.clone(), self.node.clone())
                     .for_attachment(attachment, false);
-            let mut events = match IpcClient::open_node(&socket, events_at.using).await? {
+            let mut events = match crate::account_client::AccountClient::open_node(&self.account, &events_at).await? {
                 Ok(c) => c,
                 Err(refusal) => return Ok(Err(refusal)),
             };
@@ -1459,7 +1463,7 @@ impl DaemonCore {
         }
         self.asked = Some(Instant::now());
         let listed = until_stopped(&self.rt, &self.stop, async {
-            let mut daemon = DaemonClient::open(&self.account.socket()).await?;
+            let mut daemon = crate::account_client::AccountClient::open(&self.account, None).await?;
             daemon.request(DaemonRequest::Nodes).await
         });
         match listed {
@@ -1802,8 +1806,10 @@ impl DaemonCore {
 
     /// Status carries the OS write failure without adding private storage state to a snapshot.
     fn ask_storage_health(&mut self) {
-        let at =
-            vox_core::node::ipc::NodeSocket::one_shot(self.account.socket(), self.node.clone());
+        let at = vox_core::node::ipc::NodeSocket {
+            connector: Some(crate::account_client::connector(self.account.clone())),
+            ..vox_core::node::ipc::NodeSocket::one_shot(self.account.socket(), self.node.clone())
+        };
         let Some(Ok(json)) =
             until_stopped(&self.rt, &self.stop, vox_core::node::status::request(&at))
         else {
@@ -1862,6 +1868,7 @@ impl DaemonCore {
             },
             waiting: None,
             expected_identity: None,
+            connector: Some(crate::account_client::connector(self.account.clone())),
         };
         let asked = until_stopped(&self.rt, &self.stop, vox_core::node::nameipc::proxy(&at));
         if let Some(asked) = asked {

@@ -475,7 +475,7 @@ async fn send(
     daemon: &crate::agent_hook::Daemon,
     request: vox_core::node::daemonipc::DaemonRequest,
 ) -> vox_core::error::Result<vox_core::node::daemonipc::DaemonFrame> {
-    let mut d = vox_core::node::daemonipc::DaemonClient::open(&daemon.account.socket()).await?;
+    let mut d = crate::account_client::AccountClient::open(&daemon.account, None).await?;
     d.request(request).await
 }
 

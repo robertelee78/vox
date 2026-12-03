@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use vox_core::node::daemonipc::{AskingSession, DaemonClient, DaemonFrame, DaemonRequest, RoomAsk};
+use vox_core::node::daemonipc::{AskingSession, DaemonFrame, DaemonRequest, RoomAsk};
 use vox_core::node::paths::{Account, NodeName};
 
 use crate::app::AppError;
@@ -208,7 +208,7 @@ pub fn needs_you(asks: &[RoomAsk], data_root: &std::path::Path) -> String {
 /// # Errors
 /// The daemon answered with something else, or the connection failed after it greeted.
 pub async fn fetch(account: &Account) -> Result<Vec<RoomAsk>, AppError> {
-    let mut d = match DaemonClient::open(&account.socket()).await {
+    let mut d = match crate::account_client::AccountClient::open(&account, None).await {
         Ok(d) => d,
         Err(_) => return Ok(Vec::new()),
     };

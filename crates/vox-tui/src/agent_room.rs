@@ -18,7 +18,7 @@
 //! asks nothing and says how the operator can. Moving a session from one room to another never
 //! writes the map.
 
-use vox_core::node::daemonipc::{DaemonClient, DaemonFrame, DaemonRequest};
+use vox_core::node::daemonipc::{DaemonFrame, DaemonRequest};
 use vox_core::node::paths::{Account, NodeName};
 
 use crate::app::AppError;
@@ -75,7 +75,7 @@ pub async fn run(
             short(&room_b32)
         ),
     }
-    let mut d = DaemonClient::open(&account.socket())
+    let mut d = crate::account_client::AccountClient::open(&account, None)
         .await
         .map_err(|e| AppError::Usage(e.to_string()))?;
     let request = match native {

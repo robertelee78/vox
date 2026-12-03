@@ -92,7 +92,7 @@ fn pin(
     Ok(Some(fp))
 }
 async fn selected(
-    client: &mut DaemonClient,
+    client: &mut crate::account_client::AccountClient,
     node: &NodeName,
     fingerprint: &vox_core::hash::Digest32,
     stopping_pid: &AtomicU32,
@@ -136,7 +136,7 @@ enum ProbeError {
     Attaching,
     Stopping,
 }
-async fn open(account: &Account) -> Result<DaemonClient, ProbeError> {
+async fn open(account: &Account) -> Result<crate::account_client::AccountClient, ProbeError> {
     // The control protocol, not the release number, decides compatibility.
     let greeting = tokio::time::timeout(DEADLINE, DaemonClient::observe(&account.socket())).await;
     match greeting {
@@ -149,7 +149,7 @@ async fn open(account: &Account) -> Result<DaemonClient, ProbeError> {
         }))) => return Err(ProbeError::Mismatch),
         _ => return Err(ProbeError::Unavailable),
     }
-    match tokio::time::timeout(DEADLINE, DaemonClient::open(&account.socket())).await {
+    match tokio::time::timeout(DEADLINE, crate::account_client::AccountClient::open(&account, None)).await {
         Ok(Ok(client)) => Ok(client),
         Ok(Err(vox_core::error::Error::Ipc(vox_core::error::IpcHandshake::Protocol {
             ..

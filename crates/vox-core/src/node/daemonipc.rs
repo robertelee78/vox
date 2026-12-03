@@ -2332,6 +2332,27 @@ pub struct DaemonObservation {
     pub attached: Vec<NodeInfo>,
 }
 
+impl DaemonObservation {
+    /// Use this exact authenticated connection for requests, without opening another peer.
+    ///
+    /// # Errors
+    /// The held daemon uses a different control protocol.
+    pub fn into_client(self) -> Result<DaemonClient> {
+        if self.protocol != crate::node::ipc::PROTOCOL_VERSION {
+            return Err(Error::Ipc(crate::error::IpcHandshake::Protocol {
+                mine: crate::node::ipc::PROTOCOL_VERSION,
+                theirs: self.protocol,
+            }));
+        }
+        Ok(DaemonClient {
+            stream: self.stream,
+            version: self.version,
+            pid: self.pid,
+            attached: self.attached,
+        })
+    }
+}
+
 impl DaemonClient {
     /// Observe a local daemon without sending it anything, including across release versions.
     /// The returned value holds no connection and cannot issue a request.

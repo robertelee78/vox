@@ -1072,7 +1072,7 @@ fn already_running(
     let stopping = |r: &Refusal| matches!(r, Refusal::Stopping);
     let held = rt.block_on(async {
         if let Some(keep) = keep_source(args) {
-            let mut d = DaemonClient::open(&socket)
+            let mut d = crate::account_client::AccountClient::open(account, None)
                 .await
                 .map_err(|e| AppError::Usage(e.to_string()))?;
             match d
@@ -1098,15 +1098,16 @@ fn already_running(
                 other => return Err(crate::client::unexpected_daemon(&other)),
             }
         }
-        let client = IpcClient::open_node(
-            &socket,
-            UseNode {
+        let at = vox_core::node::ipc::NodeSocket {
+            using: UseNode {
                 node: node.clone(),
                 attach: AttachMode::Hold,
                 passphrase: Some(identity),
                 anchors: args.profile.anchors.clone(),
             },
-        )
+            ..vox_core::node::ipc::NodeSocket::one_shot(socket.clone(), node.clone())
+        };
+        let client = crate::account_client::AccountClient::open_node(account, &at)
         .await
         .map_err(|e| AppError::Usage(e.to_string()))?;
         let mut client = match client {
