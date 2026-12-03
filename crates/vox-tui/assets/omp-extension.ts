@@ -563,6 +563,17 @@ export default function vox(pi) {
     report(reason)
     if (watcher) { watcher.stdin.destroy(); watcher.kill() }
   }
+  async function failToolOwner(owner, reason) {
+    if (watcher === owner) failWatcher(reason)
+    // An unknown tool authorization/retirement must not survive as a late permit.
+    // Await this exact owner's death before returning control to native tool execution.
+    if (owner && owner.exitCode === null && owner.signalCode === null) {
+      const ended = Promise.withResolvers()
+      owner.once("exit", ended.resolve)
+      owner.kill("SIGKILL")
+      await ended.promise
+    }
+  }
   function watcherCommand(command) {
     const child = watcher
     if (!child || child.stdin.destroyed) return Promise.reject(new Error("Vox ownership unavailable"))
@@ -1339,26 +1350,48 @@ export default function vox(pi) {
   pi.on("session_tree", (event, context) => activate(context, event))
   pi.on("tool_call", async event => {
     if (!identityReady() || !generationRef || !confirmed) return
-    const reference = generationRef
+    if (activeToolPermits.size >= 256) {
+      report("native tool authority capacity is full; Vox commands will refuse for this tool")
+      return
+    }
+    const reference = generationRef, owner = watcher
+    const permit = { generation: reference, owner, job: null, authorization: null }
+    // Own cleanup before dispatch, not only after ACK: a tool/job end can race the ACK.
+    activeToolPermits.set(event.toolCallId, permit)
+    permit.authorization = watcherCommand({ op: "tool", tool: event.toolCallId, generation: reference,
+      session, endpoint: socketPath, token, route })
     try {
-      // Supported OMP bash snapshots PI_TOOL_CALL_ID even when its persistent shell has an
-      // older environment. Stamp that exact native call under the installed mutation fence.
-      await watcherCommand({ op: "tool", tool: event.toolCallId, generation: generationRef,
-        session, endpoint: socketPath, token, route })
-      if (generationRef === reference && identityReady()) activeToolPermits.set(event.toolCallId, { generation: reference, job: null })
-    } catch { report("this native tool's Vox authority could not be confirmed; Vox commands will refuse") }
+      // Supported OMP bash supplies the exact ID even when its shell environment is cached.
+      await permit.authorization
+      if (generationRef !== reference || !identityReady()) await retireToolPermit(event.toolCallId)
+    } catch (error) {
+      if (error.reason !== "busy")
+        await failToolOwner(owner, "native tool authorization was not confirmed; Vox has stopped for this conversation")
+      if (activeToolPermits.get(event.toolCallId) === permit) activeToolPermits.delete(event.toolCallId)
+      report("this native tool's Vox authority could not be confirmed; Vox commands will refuse")
+    }
   })
   async function retireToolPermit(id) {
     const permit = activeToolPermits.get(id)
     if (!permit) return
     if (permit.retiring) return permit.retiring
-    const work = watcher
-      ? watcherCommand({ op: "retire-tool", tool: id, generation: permit.generation })
-      : Promise.resolve()
-    permit.retiring = work
-    try { await work }
-    catch { failWatcher("native tool authority could not be retired; Vox has stopped for this conversation") }
-    finally { if (activeToolPermits.get(id) === permit) activeToolPermits.delete(id) }
+    permit.retiring = (async () => {
+      let authorized = false
+      try {
+        await permit.authorization
+        authorized = true
+        if (watcher === permit.owner)
+          await watcherCommand({ op: "retire-tool", tool: id, generation: permit.generation })
+      } catch (error) {
+        // A definite capacity refusal installed nothing. Every unknown authorization or
+        // retirement outcome instead retires this exact owner, including a late ACK.
+        if (authorized || error.reason !== "busy")
+          await failToolOwner(permit.owner, "native tool authority could not be retired; Vox has stopped for this conversation")
+      } finally {
+        if (activeToolPermits.get(id) === permit) activeToolPermits.delete(id)
+      }
+    })()
+    return permit.retiring
   }
   async function pruneToolPermits() {
     if (!activeToolPermits.size) return

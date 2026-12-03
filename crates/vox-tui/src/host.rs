@@ -6204,6 +6204,8 @@ type SessionReceiptFuture =
 enum SessionReceipt {
     Physical(vox_core::node::session_ingress::OwnedAdmission),
     Lost,
+    /// Proven terminal original authority, not a recoverable enqueue/storage failure.
+    AuthorityRetired(Option<Arc<crate::wake::Session>>),
     NotEnqueued(String, Vec<String>),
 }
 
@@ -6345,7 +6347,7 @@ fn start_session_hold(
         let native = match native {
             Ok(guard) => guard,
             Err(crate::omp_fence::FenceError::Invalid) => return (future_key, future_owner,
-                SessionReceipt::NotEnqueued("the original native identity or generation is no longer valid".into(), bodies)),
+                SessionReceipt::AuthorityRetired(expected)),
             Err(crate::omp_fence::FenceError::Busy) => {
                 let result = tokio::select! {
                     result = native_admission_fence(account, future_key.0.clone(), expected.clone(), Some(waiting_permit)) => result,
@@ -6355,7 +6357,7 @@ fn start_session_hold(
                 match result {
                     Ok(guard) => guard,
                     Err(_) => return (future_key, future_owner,
-                        SessionReceipt::NotEnqueued("the original native identity or generation is no longer valid".into(), bodies)),
+                        SessionReceipt::AuthorityRetired(expected)),
                 }
             }
         };
@@ -6367,6 +6369,10 @@ fn start_session_hold(
                 };
                 let router = Router { inner };
                 let holds = router.inner.posting.lock().await;
+                if expected.as_ref().is_some_and(|registration|
+                    !router.current_omp_registration(&future_key.0, registration)) {
+                    return (future_key, future_owner, SessionReceipt::AuthorityRetired(expected));
+                }
                 if !session_admission_current(&router, &holds, &future_key, &future_owner,
                     generation, room, require_current_destination, expected.as_deref()) {
                     return (future_key, future_owner,
@@ -6388,6 +6394,10 @@ fn start_session_hold(
                 if let (Some(slot), Some(inner)) = (slot, weak.upgrade()) {
                     let router = Router { inner };
                     let holds = router.inner.posting.lock().await;
+                    if expected.as_ref().is_some_and(|registration|
+                        !router.current_omp_registration(&future_key.0, registration)) {
+                        return (future_key, future_owner, SessionReceipt::AuthorityRetired(expected));
+                    }
                     if session_admission_current(&router, &holds, &future_key, &future_owner,
                         generation, room, require_current_destination, expected.as_deref()) {
                         Ok(slot.send(room, future_key.1.clone(), bodies))
@@ -6611,6 +6621,25 @@ fn complete_session_hold(
             held.why = why.clone();
             SessionAdmission::Unconfirmed(why)
         }
+        SessionReceipt::AuthorityRetired(native) => {
+            // No physical enqueue occurred. Retire only this invalid original's prefix and
+            // loss notice, including background retries with no direct waiter. Later valid
+            // ownership remains ordered and charged; it is never relabelled or adopted.
+            if held.loss.as_ref().is_some_and(|loss| loss.native == native) {
+                held.loss = None;
+            }
+            while held.items.front().is_some_and(|item| item.native == native) {
+                if let Some(item) = held.items.pop_front() {
+                    let charge = held_item_charge(&item);
+                    held.bytes -= charge;
+                    holds.bytes -= charge;
+                }
+            }
+            held.items.shrink_to_fit();
+            progressed = true;
+            held.why = "the original native identity, registration or generation was retired".into();
+            SessionAdmission::Refused(held.why.clone())
+        }
         SessionReceipt::NotEnqueued(why, bodies) => {
             if !flight.notice {
                 for (item, body) in held.items.iter_mut().take(flight.count).zip(bodies) {
@@ -6797,6 +6826,7 @@ impl SessionHolds {
             let mut must_drop = prior.saturating_add(added).saturating_sub(HELD_BYTES);
             let mut must_drop_items = (prior_count + bodies.len()).saturating_sub(HELD_ITEMS);
             let mut loss_room = held.loss.as_ref().map(|loss| loss.room);
+            let mut loss_native = held.loss.as_ref().map(|loss| loss.native.as_ref());
             for item in &held.items {
                 if must_drop == 0 && must_drop_items == 0 {
                     break;
@@ -6813,10 +6843,12 @@ impl SessionHolds {
                             .into(),
                     );
                 }
-                if loss_room.is_some_and(|old| old != item.room) {
-                    return SessionAdmission::Refused("unsaved activity from an earlier room fills the volatile hold; this batch was not retained".into());
+                if loss_room.is_some_and(|old| old != item.room)
+                    || loss_native.is_some_and(|old| old != item.native.as_ref()) {
+                    return SessionAdmission::Refused("unsaved activity from an earlier room or registration fills the volatile hold; this batch was not retained".into());
                 }
                 loss_room = Some(item.room);
+                loss_native = Some(item.native.as_ref());
                 must_drop = must_drop.saturating_sub(held_item_charge(item));
                 must_drop_items = must_drop_items.saturating_sub(1);
             }
