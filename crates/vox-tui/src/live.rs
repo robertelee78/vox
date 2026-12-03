@@ -200,6 +200,7 @@ pub struct DaemonCore {
     selected_session: Option<vox_core::node::sessions::SessionRow>,
     session_before: Option<Digest32>,
     session_instance: Option<[u8; 16]>,
+    session_gap: Option<vox_core::node::api::SessionGapSnapshot>,
     attention_token: std::sync::Arc<()>,
     attention_task: Option<tokio::task::JoinHandle<()>>,
     attention_selected: Option<crate::session_cli::AttentionSelection>,
@@ -638,6 +639,7 @@ impl DaemonCore {
             selected_session: None,
             session_before: None,
             session_instance: None,
+            session_gap: None,
             attention_token: std::sync::Arc::new(()),
             attention_task: None,
             attention_selected: None,
@@ -923,7 +925,12 @@ impl DaemonCore {
         room: Digest32,
         which: vox_core::node::drive::SessionFilter,
         before: Option<Digest32>,
-    ) -> Option<(Vec<vox_core::node::drive::SessionRow>, u64, [u8; 16])> {
+    ) -> Option<(
+        Vec<vox_core::node::drive::SessionRow>,
+        u64,
+        [u8; 16],
+        vox_core::node::api::SessionGapSnapshot,
+    )> {
         let conn = self.conn.as_mut()?;
         let answer = until_stopped(
             &self.rt,
@@ -931,28 +938,42 @@ impl DaemonCore {
             conn.client.session_page(room, which, before),
         )?;
         match self.answered(answer) {
-            Ok(Frame::SessionPage {
+            Ok(Frame::SessionPageWithGap {
                 rows,
                 older,
                 instance,
+                gap_revision,
+                gap_status,
             }) => {
                 let next = rows.first().map(|r| r.entry_hash);
                 if older > 0 && (next.is_none() || next == before) {
+                    self.session_gap = None;
                     self.notice = Some("the Session activity page made no progress".into());
                     None
                 } else {
-                    Some((rows, older, instance))
+                    Some((
+                        rows,
+                        older,
+                        instance,
+                        vox_core::node::api::SessionGapSnapshot {
+                            revision: gap_revision,
+                            status: gap_status,
+                        },
+                    ))
                 }
             }
             Ok(Frame::Error { reason }) => {
+                self.session_gap = None;
                 self.notice = Some(reason);
                 None
             }
             Err(lost) => {
+                self.session_gap = None;
                 self.notice = Some(lost_status(lost).message());
                 None
             }
             _ => {
+                self.session_gap = None;
                 self.notice = Some("the daemon did not answer the Session activity page".into());
                 None
             }
@@ -1039,6 +1060,7 @@ impl DaemonCore {
         self.selected_session = None;
         self.session_rows.clear();
         self.session_lines.clear();
+        self.session_gap = None;
         self.waiting.clear();
         self.waiting_of.clear();
         self.unread.clear();
@@ -2410,10 +2432,11 @@ impl DaemonCore {
         let which = vox_core::node::drive::SessionFilter::Session(id.clone());
         if std::mem::take(&mut self.session_want_older) && self.session_older > 0 {
             if let Some(first) = self.session_rows.first().map(|r| r.entry_hash) {
-                if let Some((rows, older, instance)) =
+                if let Some((rows, older, instance, gap)) =
                     self.session_page(room, which.clone(), Some(first))
                 {
                     self.session_instance = Some(instance);
+                    self.session_gap = Some(gap);
                     self.session_before = Some(first);
                     self.session_rows = rows;
                     self.session_older = older;
@@ -2425,16 +2448,19 @@ impl DaemonCore {
                 Ok(row) => row,
                 Err(why) => {
                     self.notice = Some(why);
+                    self.session_gap = None;
                     self.session_stale = true;
                     return;
                 }
             };
-            let Some((rows, older, instance)) = self.session_page(room, which, self.session_before)
+            let Some((rows, older, instance, gap)) =
+                self.session_page(room, which, self.session_before)
             else {
                 self.session_stale = true;
                 return;
             };
             self.session_instance = Some(instance);
+            self.session_gap = Some(gap);
             self.selected_session = selected;
             self.session_rows = rows;
             self.session_older = older;
@@ -3534,6 +3560,16 @@ impl DaemonCore {
                         .as_ref()
                         .filter(|(room, _, _)| *room == d.channel_id)
                         .and(self.session_before),
+                    session_instance: self
+                        .shown_session
+                        .as_ref()
+                        .filter(|(room, _, _)| *room == d.channel_id)
+                        .and(self.session_instance),
+                    session_gap: self
+                        .shown_session
+                        .as_ref()
+                        .filter(|(room, _, _)| *room == d.channel_id)
+                        .and(self.session_gap.clone()),
                     sessions: self
                         .session_listing
                         .as_ref()
@@ -4207,6 +4243,59 @@ impl CoreHandle for DaemonCore {
                 session: (node, id),
                 act,
             } => self.drive(channel_id, node, &id, act),
+            Command::SessionGapAction {
+                channel_id,
+                instance,
+                revision,
+                selector,
+                acknowledge,
+            } => {
+                let expected = if acknowledge {
+                    "acknowledge-session-gap"
+                } else {
+                    "recover-session-gap"
+                };
+                if self.active != Some(channel_id)
+                    || self.shown_session.is_none()
+                    || self.session_instance != Some(instance)
+                    || !self.session_gap.as_ref().is_some_and(|gap| {
+                        gap.revision == revision
+                            && gap.status.action().is_some_and(|(action, saved)| {
+                                action == expected && *saved == selector
+                            })
+                    })
+                {
+                    return CommandStatus::Said(
+                        "Session coverage changed; refresh the selected Session before acting"
+                            .into(),
+                    );
+                }
+                let action = if acknowledge {
+                    vox_core::node::api::HistoryDemandAction::AcknowledgeSessionGap { selector }
+                } else {
+                    vox_core::node::api::HistoryDemandAction::RecoverSessionGap { selector }
+                };
+                let result = self.request(&Request::HistoryDemand {
+                    channel_id,
+                    instance,
+                    action,
+                });
+                self.session_gap = None;
+                self.session_stale = true;
+                match result {
+                    Ok(Frame::HistoryDemand { status })
+                        if status.room == channel_id && status.instance == instance =>
+                    {
+                        CommandStatus::Said(status.detail)
+                    }
+                    Ok(Frame::Error { reason }) => CommandStatus::Said(reason),
+                    Err(lost) => lost_status(lost),
+                    _ => CommandStatus::Said(
+                        "Session gap action outcome is unknown; refresh coverage before retrying"
+                            .into(),
+                    ),
+                }
+            }
             Command::SessionAttention {
                 channel_id,
                 session: (node, id),
@@ -4228,6 +4317,7 @@ impl CoreHandle for DaemonCore {
             } => {
                 self.invalidate_attention();
                 self.session_instance = None;
+                self.session_gap = None;
                 if self.room_view != view {
                     self.timeline = None;
                     self.thread_summaries.clear();
@@ -4277,6 +4367,7 @@ impl CoreHandle for DaemonCore {
                     Some(Ok(row)) => {
                         self.invalidate_attention();
                         self.session_instance = None;
+                        self.session_gap = None;
                         let node = row.node;
                         let id = row.id.clone();
                         self.thread = None;

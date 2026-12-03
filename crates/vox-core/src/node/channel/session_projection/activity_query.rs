@@ -30,6 +30,9 @@ pub(crate) struct Revision {
     pending: Option<(u64, u64)>,
     refreshing: Vec<Digest32>,
     provisional: bool,
+    generation: u64,
+    gap: Arc<crate::node::api::SessionGapSnapshot>,
+    gap_revision: u64,
 }
 
 // The IPC activity writer is to carry both onto the SessionPage wire (ADR-037 R4); until that
@@ -63,6 +66,9 @@ pub(crate) struct Plan {
 impl Plan {
     pub(crate) fn instance(&self) -> [u8; 16] {
         self.revision.instance
+    }
+    pub(crate) fn gap(&self) -> &crate::node::api::SessionGapSnapshot {
+        &self.revision.gap
     }
     /// See [`Revision::refreshing`].
     pub(crate) fn refreshing(&self) -> &[Digest32] {
@@ -105,6 +111,9 @@ pub(crate) enum Query {
         plan: Plan,
         arrival: u64,
     },
+    Validate {
+        plan: Plan,
+    },
 }
 
 pub(crate) enum Reply {
@@ -120,6 +129,7 @@ pub(crate) enum Reply {
         next: Option<Cursor>,
     },
     Row(SessionRow),
+    Validated,
 }
 
 fn bad() -> Error {
@@ -464,6 +474,39 @@ impl ChannelState {
             // boundary, so a page under way re-reads.
             let provisional = read.as_ref().is_none_or(|read| !read.header.activity.ready)
                 || self.needs_session_upgrade();
+            let pinned = match &query {
+                Query::Resolve { revision, .. } | Query::Select { revision, .. } => {
+                    revision.as_ref()
+                }
+                Query::Companions { plan, .. }
+                | Query::Row { plan, .. }
+                | Query::Validate { plan } => Some(&plan.revision),
+            };
+            let (gap, gap_revision) = if let Some(pinned) = pinned {
+                (
+                    Arc::clone(&pinned.gap),
+                    super::super::session_gap::revision(snapshot, &self.sek, &self.channel_id)?,
+                )
+            } else {
+                let remote_drive =
+                    refreshing.is_empty() && authors.iter().any(|author| *author != self.me());
+                let gap = super::super::session_gap::snapshot(
+                    snapshot,
+                    &self.sek,
+                    &self.channel_id,
+                    super::super::session_gap::ReadAccess {
+                        instance: view.history_instance(),
+                        grant: if remote_drive {
+                            self.session_gap_grant_in(view)?
+                        } else {
+                            [0; 32]
+                        },
+                        remote_drive,
+                    },
+                )?;
+                let revision = gap.revision;
+                (Arc::new(gap), revision)
+            };
             let current = Revision {
                 incarnation: self.gen.clone(),
                 instance: view.history_instance(),
@@ -473,6 +516,22 @@ impl ChannelState {
                 pending: None,
                 refreshing: refreshing.clone(),
                 provisional,
+                generation: self.gen.load(std::sync::atomic::Ordering::Acquire),
+                gap,
+                gap_revision,
+            };
+            let check_basis = |revision: &Revision| -> Result<()> {
+                if !Arc::ptr_eq(&current.incarnation, &revision.incarnation)
+                    || current.instance != revision.instance
+                    || current.invalidated != revision.invalidated
+                    || current.drive != revision.drive
+                    || current.boundary < revision.boundary
+                    || current.generation != revision.generation
+                    || current.gap_revision != revision.gap_revision
+                {
+                    return Err(Error::StreamRefused(CHANGED));
+                }
+                Ok(())
             };
             let Some(read) = read else {
                 // No fold has run here yet: nothing is known, and the plan says so. An
@@ -492,9 +551,12 @@ impl ChannelState {
                     Query::Select {
                         which,
                         before: None,
-                        revision: None,
+                        revision,
                         ..
                     } => {
+                        if let Some(revision) = revision {
+                            check_basis(&revision)?;
+                        }
                         let (_, _, visible) = selection(&which, &authors)?;
                         Ok(Reply::Selected(Plan {
                             origins: Vec::new(),
@@ -504,10 +566,15 @@ impl ChannelState {
                         }))
                     }
                     Query::Companions { plan, .. } if plan.origins.is_empty() => {
+                        check_basis(&plan.revision)?;
                         Ok(Reply::Companions {
                             arrivals: Vec::new(),
                             next: None,
                         })
+                    }
+                    Query::Validate { plan } if plan.origins.is_empty() => {
+                        check_basis(&plan.revision)?;
+                        Ok(Reply::Validated)
                     }
                     Query::Select {
                         before: Some(_), ..
@@ -517,18 +584,12 @@ impl ChannelState {
                     Query::Resolve { .. }
                     | Query::Select { .. }
                     | Query::Companions { .. }
-                    | Query::Row { .. } => Err(Error::StreamRefused(CHANGED)),
+                    | Query::Row { .. }
+                    | Query::Validate { .. } => Err(Error::StreamRefused(CHANGED)),
                 };
             };
             let check = |revision: &Revision| -> Result<()> {
-                if !Arc::ptr_eq(&current.incarnation, &revision.incarnation)
-                    || current.instance != revision.instance
-                    || current.invalidated != revision.invalidated
-                    || current.drive != revision.drive
-                    || current.boundary < revision.boundary
-                {
-                    return Err(Error::StreamRefused(CHANGED));
-                }
+                check_basis(revision)?;
                 if let Some((membership, resolved)) = revision.pending {
                     if membership != read.header.activity.roots[T::RawPending.index()]
                         || resolved != read.header.activity.roots[T::RawResolved.index()]
@@ -540,6 +601,10 @@ impl ChannelState {
                 Ok(())
             };
             match query {
+                Query::Validate { plan } => {
+                    check(&plan.revision)?;
+                    Ok(Reply::Validated)
+                }
                 Query::Companions { plan, mut cursor } => {
                     check(&plan.revision)?;
                     if plan.origins.len() > crate::node::ipc::SESSION_PAGE_ROWS {

@@ -12,6 +12,9 @@ struct SessionPages: Equatable {
     private(set) var older: UInt64 = 0
     /// Where the older entries end, for `sessionReadOlder`; nil when there are none.
     private(set) var before: String?
+    /// Room-level uncertainty is independent of the number of locally older entries.
+    private(set) var gapRevision: UInt64 = 0
+    private(set) var gapStatus: FfiSessionGapStatus = .unknownCoverage
 
     /// At most 128 protocol-admitted activity entries, independently of stored history.
     /// This row budget is not a measured process-memory or whole-app byte bound.
@@ -28,6 +31,8 @@ struct SessionPages: Equatable {
     /// retaining one complete oversized activity. Keep its older count and cursor intact:
     /// trimming rendered lines here could skip origins that join or render no line.
     mutating func newest(_ page: FfiSessionRead, following: Bool) {
+        if following && instance != page.instance { gapRevision = 0; instance = page.instance }
+        takeCoverage(page)
         if following {
             instance = page.instance
             entries = page.entries
@@ -48,6 +53,7 @@ struct SessionPages: Equatable {
     @discardableResult
     mutating func older(_ page: FfiSessionRead, asked cursor: String) -> Bool {
         guard before == cursor, instance == page.instance else { return false }
+        takeCoverage(page)
         let have = Set(entries.map(\.id))
         let joined = page.entries.filter { !have.contains($0.id) } + entries
         entries = joined
@@ -62,6 +68,7 @@ struct SessionPages: Equatable {
     @discardableResult
     mutating func revalidate(_ page: FfiSessionRead) -> Bool {
         guard instance == page.instance else { return false }
+        takeCoverage(page)
         let current = Dictionary(page.entries.map { ($0.id, $0) },
                                  uniquingKeysWith: { _, latest in latest })
         entries = entries.compactMap { current[$0.id] }
@@ -119,6 +126,20 @@ struct SessionPages: Equatable {
             }
         }
         return size
+    }
+
+    private mutating func takeCoverage(_ page: FfiSessionRead) {
+        guard instance == nil || instance == page.instance else { return }
+        if instance == nil { instance = page.instance }
+        if page.gapRevision == 0, case .unknownCoverage = page.gapStatus {
+            gapRevision = 0
+            gapStatus = .unknownCoverage
+            return
+        }
+        if page.gapRevision >= gapRevision {
+            gapRevision = page.gapRevision
+            gapStatus = page.gapStatus
+        }
     }
 
     /// Nothing loaded: another Session, or none, on screen.

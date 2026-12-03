@@ -104,13 +104,15 @@ pub async fn show(
     } else {
         vox_core::node::drive::SessionFilter::Session(named.clone())
     };
-    let (mut rows, mut older, instance) =
+    let (mut rows, mut older, instance, gap_revision, gap_status) =
         match client.session_page(channel_id, which.clone(), before).await {
-            Ok(Frame::SessionPage {
+            Ok(Frame::SessionPageWithGap {
                 rows,
                 older,
                 instance,
-            }) => (rows, older, instance),
+                gap_revision,
+                gap_status,
+            }) => (rows, older, instance, gap_revision, gap_status),
             Ok(Frame::Error { reason }) => return Err(AppError::Usage(reason)),
             Ok(other) => return Err(crate::client::unexpected(&other)),
             Err(e) => return Err(AppError::Usage(e.to_string())),
@@ -137,12 +139,14 @@ pub async fn show(
                 .session_page(channel_id, which.clone(), Some(first))
                 .await
             {
-                Ok(Frame::SessionPage {
+                Ok(Frame::SessionPageWithGap {
                     rows: earlier,
                     older: left,
                     instance: same,
+                    gap_revision: revision,
+                    ..
                 }) => {
-                    if earlier.is_empty() || same != instance {
+                    if earlier.is_empty() || same != instance || revision != gap_revision {
                         break;
                     }
                     older = left;
@@ -156,6 +160,30 @@ pub async fn show(
             }
             followed += 1;
         }
+    }
+    let mut coverage = gap_status.note();
+    if let Some((action, selector)) = gap_status.action() {
+        let selector = vox_core::node::api::session_gap_selector(selector);
+        let command = vox_text::shell::node_command(
+            &[
+                "vox",
+                "room",
+                "read",
+                &room_id,
+                "--history",
+                action,
+                "--history-gap",
+                &selector,
+            ],
+            acting_node.as_str(),
+        );
+        coverage.push('\n');
+        coverage.push_str(&command);
+    }
+    if raw || json {
+        eprintln!("{coverage}");
+    } else {
+        println!("{coverage}");
     }
     let first = rows
         .first()

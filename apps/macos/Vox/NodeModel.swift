@@ -690,6 +690,59 @@ final class NodeModel: ObservableObject {
     var readingOlderTimeline: Bool { showingSession ? sessionReadingOlder : roomReadingOlder }
     /// What the node says of the Session on screen besides its entries: "opening not received yet".
     @Published private(set) var sessionNote: String?
+    var sessionGapStatus: FfiSessionGapStatus { sessionPages.gapStatus }
+    var sessionGapRevision: UInt64 { sessionPages.gapRevision }
+    @Published private(set) var sessionGapWorking = false
+
+    var sessionGapActionTitle: String? {
+        guard shownSession != nil, sessionPages.instance != nil else { return nil }
+        switch sessionGapStatus {
+        case .recoverable: return "Recover room Session gap"
+        case .recovering: return "Resume saved room Session recovery"
+        case .blocked: return "Retry room Session recovery"
+        case .unavailable: return "Acknowledge unavailable room Session scope"
+        default: return nil
+        }
+    }
+
+    /// Acknowledgement never means recovery. The daemon resolves the exact saved selector.
+    func actOnSessionGap() async {
+        guard !sessionGapWorking, let room = roomOnScreen, let session = shownSession,
+              let instance = sessionPages.instance else { return }
+        let selector: String, acknowledge: Bool
+        switch sessionGapStatus {
+        case let .recoverable(saved), let .recovering(saved), let .blocked(saved, _):
+            selector = saved; acknowledge = false
+        case let .unavailable(saved, _):
+            selector = saved; acknowledge = true
+        default: return
+        }
+        let actor = me, epoch = nodeObservationEpoch, generation = roomReadGeneration
+        let operation = acknowledge ? "acknowledge-session-gap" : "recover-session-gap"
+        let attempt = begin(operation)
+        sessionGapWorking = true
+        defer { sessionGapWorking = false; end(attempt) }
+        do {
+            let status: FfiHistoryDemandStatus
+            if acknowledge {
+                status = try await client.acknowledgeSessionGap(room: room, node: actor,
+                    instance: instance, selector: selector)
+            } else {
+                status = try await client.recoverSessionGap(room: room, node: actor,
+                    instance: instance, selector: selector)
+            }
+            guard me == actor, epoch == nodeObservationEpoch, generation == roomReadGeneration,
+                  roomOnScreen == room, shownSession?.sessionId == session.sessionId,
+                  shownSession?.nodeFingerprint == session.nodeFingerprint else { return }
+            report(operation: operation, done: asSentence(status.detail))
+            await readSession()
+        } catch {
+            guard me == actor, epoch == nodeObservationEpoch, generation == roomReadGeneration,
+                  roomOnScreen == room else { return }
+            report(error, operation: operation)
+            await readSession()
+        }
+    }
     @Published private(set) var sessionReloadNeeded = false
     /// What was done to the room on screen (its retention set, its name changed), oldest first.
     @Published private(set) var notices: [RoomNoticeRow] = []
@@ -4568,13 +4621,13 @@ extension NodeModel {
     /// Capacity refusal alone permits splitting an exact selection. Every other error
     /// propagates; the caller publishes only after all batches have succeeded.
     private func retainedSessionEntries(room: String, session: FfiSession, instance: Data,
-                                        ids: [String], current: () -> Bool) async throws -> [FfiSessionEntry] {
+                                        gapRevision: UInt64, ids: [String], current: () -> Bool) async throws -> [FfiSessionEntry] {
         guard current(), !Task.isCancelled else { throw CancellationError() }
         do {
             let page = try await client.sessionEntries(room: room, node: session.nodeFingerprint,
                 sessionId: session.sessionId, instance: instance, ids: ids)
             guard current(), !Task.isCancelled else { throw CancellationError() }
-            guard page.instance == instance else {
+            guard page.instance == instance, page.gapRevision == gapRevision else {
                 throw VoxError.Failed(reason: "The saved room changed while refreshing held Session activity.")
             }
             return page.entries
@@ -4586,9 +4639,9 @@ extension NodeModel {
             }
             let middle = ids.count / 2
             let left = try await retainedSessionEntries(room: room, session: session, instance: instance,
-                ids: Array(ids[..<middle]), current: current)
+                gapRevision: gapRevision, ids: Array(ids[..<middle]), current: current)
             let right = try await retainedSessionEntries(room: room, session: session, instance: instance,
-                ids: Array(ids[middle...]), current: current)
+                gapRevision: gapRevision, ids: Array(ids[middle...]), current: current)
             return left + right
         }
     }
@@ -4597,10 +4650,9 @@ extension NodeModel {
     func readSession(reloadNewest: Bool = false) async {
         // Surviving rows still need exact authorization/expiry checks while reload is
         // offered. That refresh must not acknowledge reload or replace the held window.
-        guard !sessionReloadNeeded || reloadNewest || !sessionEntries.isEmpty else { return }
         guard !reloadNewest || timelineFollowingNewest else { return }
         if showingSession && selectedSessionMetadataKnown && selectedSessionMetadata == nil { return }
-        guard let room = roomOnScreen, let s = shownSession, s.canDrive else {
+        guard let room = roomOnScreen, let s = shownSession else {
             sessionPages.clear()
             selectedEarlierRequest = nil
             if sessionNote != nil { sessionNote = nil }
@@ -4615,7 +4667,7 @@ extension NodeModel {
         let heldInstance = sessionPages.instance
         func current() -> Bool {
             roomOnScreen == room && shownSession?.nodeFingerprint == s.nodeFingerprint
-                && shownSession?.sessionId == s.sessionId && shownSession?.canDrive == true
+                && shownSession?.sessionId == s.sessionId && shownSession?.canDrive == s.canDrive
                 && revision == sessionWindowRevision && following == timelineFollowingNewest
                 && epoch == nodeObservationEpoch && generation == roomReadGeneration
         }
@@ -4629,9 +4681,9 @@ extension NodeModel {
                     throw VoxError.Failed(reason: "The saved room changed while its Session window was open.")
                 }
                 let entries = try await retainedSessionEntries(room: room, session: s,
-                    instance: heldInstance, ids: heldIDs, current: current)
+                    instance: heldInstance, gapRevision: read.gapRevision, ids: heldIDs, current: current)
                 retained = FfiSessionRead(instance: heldInstance, entries: entries,
-                    note: nil, older: 0, before: nil)
+                    note: nil, gapRevision: read.gapRevision, gapStatus: read.gapStatus, older: 0, before: nil)
             }
             guard current() else { return }
             var pages = sessionPages

@@ -432,6 +432,9 @@ const T_SESSION_ROWS: u64 = 5432;
 const T_SESSION_PAGE_REQ: u64 = 5435;
 /// `[5436, [row, …], older, instance]` — [`Frame::SessionPage`].
 const T_SESSION_PAGE: u64 = 5436;
+/// Additive coverage-aware page; the legacy four-element reply remains unchanged.
+const T_SESSION_PAGE_GAP_REQ: u64 = 5439;
+const T_SESSION_PAGE_GAP: u64 = 5440;
 /// One authorized OMP media page and its reply.
 const T_OMP_MEDIA_REQ: u64 = 89911;
 const T_OMP_MEDIA: u64 = 89912;
@@ -900,6 +903,13 @@ pub enum Request {
         before: Option<Digest32>,
         /// A smaller origin count for a bounded consumer; zero keeps [`SESSION_PAGE_ROWS`].
         /// Applied before selection, so `older` and the returned cursor remain authoritative.
+        limit: u64,
+    },
+    /// A Session page and room-level coverage from one revision-fenced saved snapshot.
+    SessionPageWithGap {
+        channel_id: Digest32,
+        which: crate::node::drive::SessionFilter,
+        before: Option<Digest32>,
         limit: u64,
     },
     /// A room's Sessions (ADR-029), as its log says, answered with [`Frame::Sessions`], all in one
@@ -1918,6 +1928,12 @@ impl Request {
                 which,
                 before,
                 limit,
+            }
+            | Request::SessionPageWithGap {
+                channel_id,
+                which,
+                before,
+                limit,
             } => {
                 use crate::node::drive::SessionFilter;
                 let (kind, id) = match which {
@@ -1935,7 +1951,11 @@ impl Request {
                     _ => 5,
                 };
                 e.array(fields + usize::from(*limit != 0))
-                    .uint(T_SESSION_PAGE_REQ)
+                    .uint(if matches!(self, Request::SessionPageWithGap { .. }) {
+                        T_SESSION_PAGE_GAP_REQ
+                    } else {
+                        T_SESSION_PAGE_REQ
+                    })
                     .bytes(channel_id)
                     .bytes(before.as_ref().map_or(&[][..], |d| &d[..]))
                     .uint(kind)
@@ -3070,7 +3090,7 @@ impl Request {
                     .map_err(|_| Error::MalformedIpc("ipc request trailing"))?;
                 Ok(Request::SessionsPage { channel_id, after })
             }
-            (T_SESSION_PAGE_REQ, 5..=9) => {
+            (tag @ (T_SESSION_PAGE_REQ | T_SESSION_PAGE_GAP_REQ), 5..=9) => {
                 use crate::node::drive::SessionFilter;
                 let channel_id = digest(&mut d)?;
                 let before = optional_digest(&mut d)?;
@@ -3122,11 +3142,20 @@ impl Request {
                 let limit = if n == fields + 1 { d.uint()? } else { 0 };
                 d.finish()
                     .map_err(|_| Error::MalformedIpc("ipc request trailing"))?;
-                Ok(Request::SessionPage {
-                    channel_id,
-                    which,
-                    before,
-                    limit,
+                Ok(if tag == T_SESSION_PAGE_GAP_REQ {
+                    Request::SessionPageWithGap {
+                        channel_id,
+                        which,
+                        before,
+                        limit,
+                    }
+                } else {
+                    Request::SessionPage {
+                        channel_id,
+                        which,
+                        before,
+                        limit,
+                    }
                 })
             }
             (T_PULL, 3) => {
@@ -3682,6 +3711,14 @@ pub enum Frame {
         /// The saved-room identity under the same authority/revision fence as the rows.
         instance: [u8; 16],
     },
+    /// Coverage-aware page. The status concerns the room, not the selected Session alone.
+    SessionPageWithGap {
+        rows: Vec<crate::node::drive::SessionRow>,
+        older: u64,
+        instance: [u8; 16],
+        gap_revision: u64,
+        gap_status: crate::node::api::SessionGapStatus,
+    },
     /// A room's Sessions, oldest opening first, as a [`Request::Sessions`] asked for.
     Sessions {
         /// Each Session.
@@ -4159,6 +4196,18 @@ impl Frame {
                 e.array(4).uint(T_SESSION_PAGE);
                 encode_session_rows(&mut e, rows);
                 e.uint(*older).bytes(instance);
+            }
+            Frame::SessionPageWithGap {
+                rows,
+                older,
+                instance,
+                gap_revision,
+                gap_status,
+            } => {
+                e.array(6).uint(T_SESSION_PAGE_GAP);
+                encode_session_rows(&mut e, rows);
+                e.uint(*older).bytes(instance).uint(*gap_revision);
+                put_session_gap_status(&mut e, gap_status);
             }
             Frame::Pulled { path } => {
                 e.array(2).uint(T_PULLED).text(path);
@@ -5453,6 +5502,23 @@ fn decode_body(d: &mut Decoder<'_>, tag: u64, n: usize) -> Result<Frame> {
                 instance,
             });
         }
+        (T_SESSION_PAGE_GAP, 6) => {
+            let rows = decode_session_rows(d)?;
+            let older = d.uint()?;
+            let instance = d
+                .bytes()?
+                .try_into()
+                .map_err(|_| Error::MalformedIpc("Session room instance"))?;
+            let gap_revision = d.uint()?;
+            let gap_status = read_session_gap_status(d)?;
+            return Ok(Frame::SessionPageWithGap {
+                rows,
+                older,
+                instance,
+                gap_revision,
+                gap_status,
+            });
+        }
         (T_PULLED, 2) => {
             let path = text(d, "ipc pulled path")?;
             return Ok(Frame::Pulled { path });
@@ -6142,6 +6208,95 @@ async fn write_found(
     Ok(true)
 }
 
+fn put_session_gap_status(e: &mut Encoder, status: &crate::node::api::SessionGapStatus) {
+    use crate::node::api::SessionGapStatus as S;
+    match status {
+        S::UnknownCoverage => {
+            e.array(1).uint(0);
+        }
+        S::FollowingFromBoundary {
+            donor,
+            incarnation,
+            after,
+        } => {
+            e.array(4)
+                .uint(1)
+                .bytes(donor)
+                .bytes(incarnation)
+                .uint(*after);
+        }
+        S::Recoverable { selector } => {
+            e.array(2).uint(2).bytes(selector);
+        }
+        S::Recovering { selector } => {
+            e.array(2).uint(3).bytes(selector);
+        }
+        S::ExaminedAtCurrentAuthority {
+            donor,
+            incarnation,
+            through,
+        } => {
+            e.array(4)
+                .uint(4)
+                .bytes(donor)
+                .bytes(incarnation)
+                .uint(*through);
+        }
+        S::Blocked { selector, reason } => {
+            e.array(3).uint(5).bytes(selector).text(reason);
+        }
+        S::Unavailable { selector, reason } => {
+            e.array(3).uint(6).bytes(selector).text(reason);
+        }
+    }
+}
+
+fn read_session_gap_status(d: &mut Decoder<'_>) -> Result<crate::node::api::SessionGapStatus> {
+    use crate::node::api::SessionGapStatus as S;
+    let n = d.array()?;
+    let tag = d.uint()?;
+    let selector = |d: &mut Decoder<'_>| -> Result<[u8; 16]> {
+        d.bytes()?
+            .try_into()
+            .map_err(|_| Error::MalformedIpc("Session gap selector"))
+    };
+    Ok(match (tag, n) {
+        (0, 1) => S::UnknownCoverage,
+        (1, 4) => S::FollowingFromBoundary {
+            donor: digest(d)?,
+            incarnation: digest(d)?,
+            after: d.uint()?,
+        },
+        (2, 2) => S::Recoverable {
+            selector: selector(d)?,
+        },
+        (3, 2) => S::Recovering {
+            selector: selector(d)?,
+        },
+        (4, 4) => S::ExaminedAtCurrentAuthority {
+            donor: digest(d)?,
+            incarnation: digest(d)?,
+            through: d.uint()?,
+        },
+        (5 | 6, 3) => {
+            let selector = selector(d)?;
+            let reason = d
+                .text()
+                .map_err(|_| Error::MalformedIpc("Session gap reason"))?;
+            if reason.len() > 4096 {
+                return Err(Error::MalformedIpc("Session gap reason bound"));
+            }
+            let reason = reason.to_owned();
+            if tag == 5 {
+                S::Blocked { selector, reason }
+            } else {
+                S::Unavailable { selector, reason }
+            }
+        }
+        _ => return Err(Error::MalformedIpc("Session gap status")),
+    })
+}
+
 /// Validate and stream one bounded activity page. Preflight retains bounded multipart
 /// coordinates and emitted locators; emission retains those locators and one row.
 /// No room snapshot crosses an await.
@@ -6152,7 +6307,9 @@ async fn write_session_activity(
     mut which: crate::node::drive::SessionFilter,
     before: Option<Digest32>,
     page_limit: Option<usize>,
+    with_gap: bool,
     writing: &std::sync::atomic::AtomicBool,
+    started: &std::sync::atomic::AtomicBool,
 ) -> Result<bool> {
     use crate::node::channel::session_projection::{
         ActivityCursor as Cursor, ActivityQuery as Query, ActivityReply as Reply,
@@ -6170,6 +6327,11 @@ async fn write_session_activity(
             match answer {
                 Ok(reply) => reply,
                 Err(reason) => {
+                    if started.load(std::sync::atomic::Ordering::Relaxed)
+                        || writing.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Ok(false);
+                    }
                     found_frame(stream, &Frame::Error { reason }.to_bytes(), writing).await?;
                     return Ok(true);
                 }
@@ -6234,6 +6396,11 @@ async fn write_session_activity(
         .await?;
         return Ok(true);
     }
+    let Reply::Validated = answer!(Query::Validate { plan: plan.clone() }) else {
+        return Err(Error::MalformedIpc(
+            "unexpected Session activity validation",
+        ));
+    };
     let mut preflight = session_activity::Preflight::new(plan.visible);
     // A page can select the same part/outcome through several origins. Keep the first
     // occurrence without asking the actor to re-read every preceding origin. Insert only
@@ -6292,11 +6459,24 @@ async fn write_session_activity(
             return Ok(true);
         }
     };
+    let Reply::Validated = answer!(Query::Validate { plan: plan.clone() }) else {
+        return Err(Error::MalformedIpc(
+            "unexpected Session activity validation",
+        ));
+    };
     let mut prefix = Encoder::new();
     prefix
-        .array(if whole { 2 } else { 4 })
+        .array(if whole {
+            2
+        } else if with_gap {
+            6
+        } else {
+            4
+        })
         .uint(if whole {
             T_SESSION_ROWS
+        } else if with_gap {
+            T_SESSION_PAGE_GAP
         } else {
             T_SESSION_PAGE
         })
@@ -6304,11 +6484,16 @@ async fn write_session_activity(
     if count == 0 {
         if !whole {
             prefix.uint(plan.older).bytes(&plan.instance());
+            if with_gap {
+                prefix.uint(plan.gap().revision);
+                put_session_gap_status(&mut prefix, &plan.gap().status);
+            }
         }
         found_frame(stream, &prefix.finish(), writing).await?;
         return Ok(true);
     }
     let mut offset = 0usize;
+    started.store(true, std::sync::atomic::Ordering::Relaxed);
     reply_part(stream, &prefix.finish(), &mut offset, true, writing).await?;
     cursor = Cursor::default();
     emitted.clear();
@@ -6346,19 +6531,8 @@ async fn write_session_activity(
                 .text(&row.body);
             drop(row);
             let encoded = zeroize::Zeroizing::new(e.finish());
-            for (i, part) in encoded.chunks(rows_budget()).enumerate() {
-                let last_piece = (i + 1).saturating_mul(rows_budget()) >= encoded.len();
-                reply_part(
-                    stream,
-                    part,
-                    &mut offset,
-                    !(whole && sent == count && last_piece),
-                    writing,
-                )
-                .await?;
-            }
-            if whole && sent == count {
-                return Ok(true);
+            for part in encoded.chunks(rows_budget()) {
+                reply_part(stream, part, &mut offset, true, writing).await?;
             }
         }
         match next {
@@ -6369,10 +6543,22 @@ async fn write_session_activity(
     if sent != count {
         return Err(Error::MalformedIpc("Session activity row count changed"));
     }
+    let Reply::Validated = answer!(Query::Validate { plan: plan.clone() }) else {
+        return Err(Error::MalformedIpc(
+            "unexpected Session activity validation",
+        ));
+    };
     if !whole {
         let mut e = Encoder::new();
         e.uint(plan.older).bytes(&plan.instance());
+        if with_gap {
+            e.uint(plan.gap().revision);
+            put_session_gap_status(&mut e, &plan.gap().status);
+        }
         reply_part(stream, &e.finish(), &mut offset, false, writing).await?;
+    } else {
+        // Finish only after the final authority/gap check, including legacy whole-room reads.
+        reply_part(stream, &[], &mut offset, false, writing).await?;
     }
     Ok(true)
 }
@@ -6789,7 +6975,10 @@ pub(crate) async fn read_reply(s: &mut UnixStream) -> Result<Option<Vec<u8>>> {
             let mut prefix = Decoder::new(&joined);
             if let (Ok(_), Ok(tag)) = (prefix.array(), prefix.uint()) {
                 // A malformed arity is still bounded before the full decoder refuses it.
-                bounded_session = Some(matches!(tag, T_SESSION_ROWS | T_SESSION_PAGE));
+                bounded_session = Some(matches!(
+                    tag,
+                    T_SESSION_ROWS | T_SESSION_PAGE | T_SESSION_PAGE_GAP
+                ));
             }
         }
         d.finish().map_err(|_| bad())?;
@@ -7256,6 +7445,12 @@ async fn serve_requests(
                 which,
                 before,
                 limit,
+            }
+            | Request::SessionPageWithGap {
+                channel_id,
+                which,
+                before,
+                limit,
             } => {
                 let limit = if *limit == 0 {
                     SESSION_PAGE_ROWS
@@ -7276,12 +7471,14 @@ async fn serve_requests(
         };
         if let Some((room, which, before, page_limit)) = activity {
             let writing = std::sync::atomic::AtomicBool::new(false);
+            let started = std::sync::atomic::AtomicBool::new(false);
             tokio::select! {
-                result = write_session_activity(&mut stream,handle,room,which,before,page_limit,&writing) => {
+                result = write_session_activity(&mut stream,handle,room,which,before,page_limit,matches!(request, Request::SessionPageWithGap { .. }),&writing,&started) => {
                     if !result? { return Ok(()); }
                 },
                 () = node_detached(&mut watch) => {
-                    if !writing.load(std::sync::atomic::Ordering::Relaxed) {
+                    if !writing.load(std::sync::atomic::Ordering::Relaxed)
+                        && !started.load(std::sync::atomic::Ordering::Relaxed) {
                         if let Some(body) = gone(&node) { let _ = write_frame(&mut stream,&body).await; }
                     }
                     return Ok(());
@@ -7417,6 +7614,7 @@ async fn serve_requests(
                 | Frame::Services { .. }
                 | Frame::Shares { .. }
                 | Frame::SessionPage { .. }
+                | Frame::SessionPageWithGap { .. }
                 | Frame::Sessions { .. }
                 | Frame::SessionsPage { .. }
                 | Frame::SessionLifecyclePage { .. }
@@ -8060,6 +8258,7 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
         | Request::OmpMedia { channel_id, .. }
         | Request::SessionEntries { channel_id, .. }
         | Request::SessionPage { channel_id, .. }
+        | Request::SessionPageWithGap { channel_id, .. }
         | Request::Sessions { channel_id, .. }
         | Request::SessionsPage { channel_id, .. }
         | Request::SessionsOpenPage { channel_id, .. }
@@ -9143,11 +9342,12 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
             Ok(states) => Frame::PullStates { states },
             Err(reason) => Frame::Error { reason },
         },
-        Request::SessionEntries { .. } | Request::SessionPage { .. } | Request::OmpMedia { .. } => {
-            Frame::Error {
-                reason: "Session activity requires the streaming IPC handler".into(),
-            }
-        }
+        Request::SessionEntries { .. }
+        | Request::SessionPage { .. }
+        | Request::SessionPageWithGap { .. }
+        | Request::OmpMedia { .. } => Frame::Error {
+            reason: "Session activity requires the streaming IPC handler".into(),
+        },
         // Newest first. The reply envelope carries every event across pages, without a byte cap.
         Request::Decisions { limit } => Frame::Decisions {
             events: handle.decisions().recent(
@@ -9848,6 +10048,7 @@ pub struct IpcClient {
     /// App-owned connections also bound background requests, which bypass the exported FFI
     /// call wrapper. A stalled listener must not hold the app's mutex forever (WT-1).
     answer_within: Option<std::time::Duration>,
+    session_gap_supported: Option<bool>,
 }
 
 /// Where a client of the daemon reaches its node (ADR-026 C-2): the account's one socket, and the
@@ -10100,6 +10301,7 @@ impl IpcClient {
                 notes,
                 broken: false,
                 answer_within: None,
+                session_gap_supported: None,
             })),
             DaemonFrame::Refused(r) => Ok(Err(r)),
             _ => Err(Error::Ipc(IpcHandshake::NotHello)),
@@ -10154,6 +10356,7 @@ impl IpcClient {
             notes: Vec::new(),
             broken: false,
             answer_within: None,
+            session_gap_supported: None,
         })
     }
 
@@ -10172,6 +10375,7 @@ impl IpcClient {
             notes,
             broken: false,
             answer_within: None,
+            session_gap_supported: None,
         })
     }
 
@@ -10515,10 +10719,10 @@ impl IpcClient {
     }
 
     /// One page of a room's Session entries (ADR-034 FR-4): `which`'s newest before `before`, or
-    /// the newest when `None`, as one [`Frame::SessionPage`], or the reply that was not a page (an
-    /// error). Never more: a client shows the newest page and asks for an older one only when the
-    /// person goes to it. A daemon older than this client is said as
-    /// [`IpcClient::older_daemon`] says it.
+    /// the newest when `None`, as one [`Frame::SessionPageWithGap`]. A legacy daemon's page
+    /// is explicitly marked [`crate::node::api::SessionGapStatus::UnknownCoverage`].
+    /// Never fetches another history page without the caller asking; one interrupted or
+    /// revision-changed page is retried once, retaining no partial rows.
     ///
     /// # Errors
     /// If the node cannot be reached or answers with a malformed frame.
@@ -10546,15 +10750,89 @@ impl IpcClient {
         before: Option<Digest32>,
         limit: u64,
     ) -> Result<Frame> {
-        let reply = self
-            .request(&Request::SessionPage {
-                channel_id,
-                which,
-                before,
-                limit,
-            })
-            .await?;
-        Ok(self.older_daemon(reply))
+        let mut retry = false;
+        loop {
+            let supported = self.session_gap_supported != Some(false);
+            let request = if supported {
+                Request::SessionPageWithGap {
+                    channel_id,
+                    which: which.clone(),
+                    before,
+                    limit,
+                }
+            } else {
+                Request::SessionPage {
+                    channel_id,
+                    which: which.clone(),
+                    before,
+                    limit,
+                }
+            };
+            let reply = self.request(&request).await;
+            match reply {
+                Ok(Frame::Error { reason })
+                    if supported && reason == Error::UnknownIpcRequest.to_string() =>
+                {
+                    self.broken = true;
+                    self.reopen_session_reader().await?;
+                    self.session_gap_supported = Some(false);
+                }
+                Ok(Frame::SessionPage {
+                    rows,
+                    older,
+                    instance,
+                }) if !supported => {
+                    return Ok(Frame::SessionPageWithGap {
+                        rows,
+                        older,
+                        instance,
+                        gap_revision: 0,
+                        gap_status: crate::node::api::SessionGapStatus::UnknownCoverage,
+                    });
+                }
+                Ok(Frame::Error { reason })
+                    if !retry
+                        && reason == "the room's Session activity changed; refresh the page" =>
+                {
+                    retry = true;
+                }
+                Err(Error::Ipc(
+                    IpcHandshake::Cut
+                    | IpcHandshake::HungUp {
+                        still_running: true,
+                    },
+                )) if !retry => {
+                    retry = true;
+                    self.reopen_session_reader().await?;
+                }
+                Ok(other) => {
+                    if matches!(other, Frame::SessionPageWithGap { .. }) {
+                        self.session_gap_supported = Some(true);
+                    }
+                    return Ok(self.older_daemon(other));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn reopen_session_reader(&mut self) -> Result<()> {
+        let bound = self.answer_within;
+        let supported = self.session_gap_supported;
+        let mut next = if let (Some(node), Some(attachment)) = (&self.node, self.attachment) {
+            let at = NodeSocket::one_shot(self.path.clone(), node.clone())
+                .for_attachment(attachment, true);
+            Self::open_at(&at).await?
+        } else {
+            Self::open(&self.path).await?
+        };
+        if next.me != self.me || next.attachment != self.attachment {
+            return Err(Error::MalformedIpc("Session reader attachment changed"));
+        }
+        next.answer_within = bound;
+        next.session_gap_supported = supported;
+        *self = next;
+        Ok(())
     }
 
     /// One bounded page of a room's Sessions. `after` is the last opening of the

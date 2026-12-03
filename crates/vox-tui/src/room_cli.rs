@@ -2340,6 +2340,7 @@ async fn request_history(
     before: Option<Digest32>,
     saved_request: Option<[u8; 16]>,
     private_peer: Option<Digest32>,
+    gap: Option<[u8; 16]>,
 ) -> Result<vox_core::node::api::HistoryDemandStatus, AppError> {
     use vox_core::node::api::{HistoryDemandAction as Action, HistoryDemandPhase as Phase};
     let chosen = match action {
@@ -2348,6 +2349,20 @@ async fn request_history(
             peer: private_peer.ok_or_else(|| {
                 AppError::Usage(
                     "--history private-recover requires --history-peer FINGERPRINT".into(),
+                )
+            })?,
+        },
+        "recover-session-gap" => Action::RecoverSessionGap {
+            selector: gap.ok_or_else(|| {
+                AppError::Usage(
+                    "--history recover-session-gap requires --history-gap SELECTOR".into(),
+                )
+            })?,
+        },
+        "acknowledge-session-gap" => Action::AcknowledgeSessionGap {
+            selector: gap.ok_or_else(|| {
+                AppError::Usage(
+                    "--history acknowledge-session-gap requires --history-gap SELECTOR".into(),
                 )
             })?,
         },
@@ -2414,11 +2429,22 @@ pub async fn read(
     history_instance: Option<&str>,
     history_request: Option<&str>,
     history_peer: Option<&str>,
+    history_gap: Option<&str>,
     tagged: &Tagged,
 ) -> Result<(), AppError> {
     let retained_instance = history_instance.map(parse_history_id).transpose()?;
     let retained_request = history_request.map(parse_history_id).transpose()?;
     let private_peer = history_peer.map(parse_cursor).transpose()?;
+    let gap = history_gap.map(|text| vox_core::node::api::parse_session_gap_selector(text)
+        .ok_or_else(|| AppError::Usage("--history-gap requires the exact lowercase 32-hex-digit selector from the Session notice".into())))
+        .transpose()?;
+    let gap_action = matches!(
+        history,
+        Some("recover-session-gap" | "acknowledge-session-gap")
+    );
+    if gap_action != gap.is_some() {
+        return Err(AppError::Usage("Session gap actions require --history-gap SELECTOR; this selector is only for those actions.".into()));
+    }
     if private_peer.is_some() && history != Some("private-recover") {
         return Err(AppError::Usage(
             "Private history selectors require --history private-recover.".into(),
@@ -2461,11 +2487,20 @@ pub async fn read(
             before,
             retained_request,
             private_peer,
+            gap,
         )
         .await
         {
             Ok(state) => {
-                if matches!(action, "status" | "cancel" | "resume" | "private-recover") {
+                if matches!(
+                    action,
+                    "status"
+                        | "cancel"
+                        | "resume"
+                        | "private-recover"
+                        | "recover-session-gap"
+                        | "acknowledge-session-gap"
+                ) {
                     if json {
                         println!(
                             "{}",
@@ -2485,7 +2520,14 @@ pub async fn read(
             Err(error) => {
                 // A failed network-history request must not erase or prevent cached reads.
                 eprintln!("vox: history request unavailable: {error}; showing cached messages");
-                if matches!(action, "status" | "cancel" | "resume") {
+                if matches!(
+                    action,
+                    "status"
+                        | "cancel"
+                        | "resume"
+                        | "recover-session-gap"
+                        | "acknowledge-session-gap"
+                ) {
                     return Err(error);
                 }
             }
@@ -5010,7 +5052,7 @@ pub async fn get_file(
     'pages: while offers.is_empty() {
         let which = vox_core::node::drive::SessionFilter::FilesOut;
         let (rows, older) = match client.session_page(channel_id, which, before).await {
-            Ok(Frame::SessionPage { rows, older, .. }) => (rows, older),
+            Ok(Frame::SessionPageWithGap { rows, older, .. }) => (rows, older),
             Ok(Frame::Error { reason }) => return Err(AppError::Usage(reason)),
             Ok(other) => return Err(crate::client::unexpected(&other)),
             Err(error) => {

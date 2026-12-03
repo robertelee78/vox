@@ -311,6 +311,9 @@ pub struct ChannelView {
     pub session_older: u64,
     /// Exclusive boundary of the currently published selected-Session activity page.
     pub session_before: Option<Digest32>,
+    /// Saved room identity and room-level coverage, independent of local pagination.
+    pub session_instance: Option<[u8; 16]>,
+    pub session_gap: Option<vox_core::node::api::SessionGapSnapshot>,
     /// This channel's reachability.
     pub reachability: Reachability,
 }
@@ -681,6 +684,14 @@ pub enum Command {
         session: Option<(Digest32, String)>,
         /// General or an exact tag; ignored while a Session is selected.
         view: vox_core::node::api::RoomView,
+    },
+    /// Explicit saved room Session discontinuity action, pinned to the displayed snapshot.
+    SessionGapAction {
+        channel_id: Digest32,
+        instance: [u8; 16],
+        revision: u64,
+        selector: [u8; 16],
+        acknowledge: bool,
     },
     /// Read one private attention page for the selected Session, without blocking the TUI.
     SessionAttention {

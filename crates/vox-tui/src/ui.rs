@@ -816,6 +816,31 @@ fn render_channel(frame: &mut Frame, area: Rect, vm: &ViewModel, ui: &mut UiStat
     } else {
         area
     };
+    let area = if matches!(ui.showing, Showing::Session(..)) {
+        let status = channel.session_gap.as_ref().map(|gap| &gap.status);
+        let mut words = status.map_or_else(
+            || vox_core::node::api::SessionGapStatus::UnknownCoverage.note(),
+            vox_core::node::api::SessionGapStatus::note,
+        );
+        if let Some((action, selector)) =
+            status.and_then(vox_core::node::api::SessionGapStatus::action)
+        {
+            words.push_str(&format!(
+                "\n:{action} · saved selector {}",
+                vox_core::node::api::session_gap_selector(selector)
+            ));
+        }
+        let height = ((words.chars().count() as u16 / area.width.max(1)) + 2)
+            .min(area.height.saturating_sub(1));
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(height), Constraint::Min(1)])
+            .split(area);
+        frame.render_widget(Paragraph::new(words).wrap(Wrap { trim: false }), split[0]);
+        split[1]
+    } else {
+        area
+    };
     // Inside a Session, for a member with drive: its activity, a line each (SC-1).
     let inside = session.filter(|x| x.can_drive || !channel.session_lines.is_empty());
     if let Some(x) = inside {

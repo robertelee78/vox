@@ -1175,6 +1175,75 @@ pub struct FfiPendingPage {
     pub next: Option<String>,
 }
 
+/// Room-level coverage, independent of the selected Session's local older-page count.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiSessionGapStatus {
+    UnknownCoverage,
+    FollowingFromBoundary {
+        donor: String,
+        incarnation: String,
+        after: u64,
+    },
+    Recoverable {
+        selector: String,
+    },
+    Recovering {
+        selector: String,
+    },
+    ExaminedAtCurrentAuthority {
+        donor: String,
+        incarnation: String,
+        through: u64,
+    },
+    Blocked {
+        selector: String,
+        reason: String,
+    },
+    Unavailable {
+        selector: String,
+        reason: String,
+    },
+}
+
+fn session_gap_status(status: vox_core::node::api::SessionGapStatus) -> FfiSessionGapStatus {
+    use vox_core::node::api::{session_gap_selector, SessionGapStatus as S};
+    match status {
+        S::UnknownCoverage => FfiSessionGapStatus::UnknownCoverage,
+        S::FollowingFromBoundary {
+            donor,
+            incarnation,
+            after,
+        } => FfiSessionGapStatus::FollowingFromBoundary {
+            donor: b32_encode(&donor),
+            incarnation: b32_encode(&incarnation),
+            after,
+        },
+        S::Recoverable { selector } => FfiSessionGapStatus::Recoverable {
+            selector: session_gap_selector(&selector),
+        },
+        S::Recovering { selector } => FfiSessionGapStatus::Recovering {
+            selector: session_gap_selector(&selector),
+        },
+        S::ExaminedAtCurrentAuthority {
+            donor,
+            incarnation,
+            through,
+        } => FfiSessionGapStatus::ExaminedAtCurrentAuthority {
+            donor: b32_encode(&donor),
+            incarnation: b32_encode(&incarnation),
+            through,
+        },
+        S::Blocked { selector, reason } => FfiSessionGapStatus::Blocked {
+            selector: session_gap_selector(&selector),
+            reason,
+        },
+        S::Unavailable { selector, reason } => FfiSessionGapStatus::Unavailable {
+            selector: session_gap_selector(&selector),
+            reason,
+        },
+    }
+}
+
 /// One Session read as a member with drive reads it (ADR-029 SC-1, #554), word for word as
 /// `vox room session` prints it (CL-1).
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1186,6 +1255,10 @@ pub struct FfiSessionRead {
     /// What to say besides: "opening not received yet", or whose trust this node lacks to see
     /// inside; `None` when there is nothing to say.
     pub note: Option<String>,
+    /// Durable room coverage revision captured with these entries, including an empty page.
+    pub gap_revision: u64,
+    /// Structured room-level uncertainty; never folded into a no-Drive/held-window note.
+    pub gap_status: FfiSessionGapStatus,
     /// How many older entries the Session has before these (ADR-034 FR-4).
     pub older: u64,
     /// Where the older ones end, for [`VoxClient::session_read_older`]; `None` when there are none.
@@ -1659,17 +1732,34 @@ async fn session_page(
     channel_id: Digest32,
     session_id: &str,
     before: Option<Digest32>,
-) -> Result<(Vec<vox_core::node::drive::SessionRow>, u64, [u8; 16]), VoxError> {
+) -> Result<
+    (
+        Vec<vox_core::node::drive::SessionRow>,
+        u64,
+        [u8; 16],
+        u64,
+        FfiSessionGapStatus,
+    ),
+    VoxError,
+> {
     let which = vox_core::node::drive::SessionFilter::Session(session_id.to_owned());
     match c
         .session_page_limited(channel_id, which, before, SESSION_WINDOW_ROWS as u64)
         .await
     {
-        Ok(Frame::SessionPage {
+        Ok(Frame::SessionPageWithGap {
             rows,
             older,
             instance,
-        }) => Ok((rows, older, instance)),
+            gap_revision,
+            gap_status,
+        }) => Ok((
+            rows,
+            older,
+            instance,
+            gap_revision,
+            session_gap_status(gap_status),
+        )),
         Ok(other) => Err(unexpected(&answered(other)?)),
         Err(e) => Err(listing_failed("a Session's entries", e)),
     }
@@ -3093,7 +3183,8 @@ impl VoxClient {
             let actor = c.me().ok_or_else(not_attached)?;
             let (sessions, _) = exact_session(c, channel_id, node, &session_id).await?;
             let known = Known::of(c).await?;
-            let (rows, older, instance) = session_page(c, channel_id, &session_id, before).await?;
+            let (rows, older, instance, gap_revision, gap_status) =
+                session_page(c, channel_id, &session_id, before).await?;
             let first_hash = rows.first().map(|r| r.entry_hash);
             if older > 0 && (first_hash.is_none() || first_hash == before) {
                 return Err(failed("the Session activity page made no progress"));
@@ -3120,6 +3211,8 @@ impl VoxClient {
                         .map(|l| session_entry(l, &HashMap::new()))
                         .collect(),
                     note,
+                    gap_revision,
+                    gap_status,
                     older,
                     before: first.filter(|_| older > 0),
                 },
@@ -4184,6 +4277,15 @@ impl VoxClient {
             "cancel" if before.is_none() => Action::Cancel {
                 request: request.ok_or_else(|| failed("Cancel requires the saved request."))?,
             },
+            "recover-session-gap" if before.is_none() => Action::RecoverSessionGap {
+                selector: request
+                    .ok_or_else(|| failed("Recovery requires the saved Session gap selector."))?,
+            },
+            "acknowledge-session-gap" if before.is_none() => Action::AcknowledgeSessionGap {
+                selector: request.ok_or_else(|| {
+                    failed("Acknowledgement requires the saved Session gap selector.")
+                })?,
+            },
             _ => return Err(failed("The history action or its arguments are invalid.")),
         };
         on_held!(self, |c| {
@@ -4228,6 +4330,52 @@ impl VoxClient {
                 other => Err(unexpected(&other)),
             }
         })
+    }
+
+    /// Explicitly recover or retry the exact saved room Session gap. Never fetches on read.
+    pub async fn recover_session_gap(
+        &self,
+        room: String,
+        node: String,
+        instance: Vec<u8>,
+        selector: String,
+    ) -> Result<FfiHistoryDemandStatus, VoxError> {
+        let selector =
+            vox_core::node::api::parse_session_gap_selector(&selector).ok_or_else(|| {
+                failed("The Session gap selector must be exactly 32 lowercase hex digits.")
+            })?;
+        self.room_history_demand(
+            room,
+            node,
+            instance,
+            "recover-session-gap".into(),
+            None,
+            Some(selector.to_vec()),
+        )
+        .await
+    }
+
+    /// Acknowledge only an unavailable old scope; the daemon retains its audit, not recovery.
+    pub async fn acknowledge_session_gap(
+        &self,
+        room: String,
+        node: String,
+        instance: Vec<u8>,
+        selector: String,
+    ) -> Result<FfiHistoryDemandStatus, VoxError> {
+        let selector =
+            vox_core::node::api::parse_session_gap_selector(&selector).ok_or_else(|| {
+                failed("The Session gap selector must be exactly 32 lowercase hex digits.")
+            })?;
+        self.room_history_demand(
+            room,
+            node,
+            instance,
+            "acknowledge-session-gap".into(),
+            None,
+            Some(selector.to_vec()),
+        )
+        .await
     }
 
     /// Open a room at its newest bounded history page (ADR-034 FR-4).
@@ -6333,10 +6481,11 @@ impl VoxClient {
                 .await
                 .map_err(|e| listing_failed("Session media", e))?
             {
-                Frame::SessionPage {
+                Frame::SessionPageWithGap {
                     rows,
                     instance: actual,
                     older: 0,
+                    ..
                 } if actual == instance && rows.iter().any(|row| row.entry_hash == entry) => {}
                 _ => return Err(failed("The Session image is no longer available.")),
             }
@@ -6394,16 +6543,20 @@ impl VoxClient {
                 entries: entries.clone(),
                 instance: expected,
             };
-            let (rows, instance) = match c
+            let (rows, instance, gap_revision, gap_status) = match c
                 .session_page(channel_id, which, None)
                 .await
                 .map_err(|e| listing_failed("held Session entries", e))?
             {
-                Frame::SessionPage {
+                Frame::SessionPageWithGap {
                     rows,
                     instance,
                     older: 0,
-                } if instance == expected => (rows, instance),
+                    gap_revision,
+                    gap_status,
+                } if instance == expected => {
+                    (rows, instance, gap_revision, session_gap_status(gap_status))
+                }
                 other => return Err(unexpected(&answered(other)?)),
             };
             // Authority, readiness and the room instance were checked by the successful
@@ -6415,6 +6568,8 @@ impl VoxClient {
                         instance: instance.to_vec(),
                         entries: Vec::new(),
                         note: None,
+                        gap_revision,
+                        gap_status,
                         older: 0,
                         before: None,
                     },
@@ -6440,6 +6595,8 @@ impl VoxClient {
                         .map(|line| session_entry(line, &HashMap::new()))
                         .collect(),
                     note: r.hidden,
+                    gap_revision,
+                    gap_status,
                     older: 0,
                     before: None,
                 },
@@ -6480,16 +6637,24 @@ impl VoxClient {
                 },
                 None => SessionFilter::Pending(session_id.clone()),
             };
-            let (rows, older, instance) = match c
+            let (rows, older, instance, gap_revision, gap_status) = match c
                 .session_page(channel_id, which, before)
                 .await
                 .map_err(|e| listing_failed("a Session's requests", e))?
             {
-                Frame::SessionPage {
+                Frame::SessionPageWithGap {
                     rows,
                     older,
                     instance,
-                } => (rows, older, instance),
+                    gap_revision,
+                    gap_status,
+                } => (
+                    rows,
+                    older,
+                    instance,
+                    gap_revision,
+                    session_gap_status(gap_status),
+                ),
                 other => return Err(unexpected(&answered(other)?)),
             };
             let next = rows.first().map(|r| r.entry_hash);
@@ -6514,6 +6679,8 @@ impl VoxClient {
                     .map(|l| session_entry(l, &HashMap::new()))
                     .collect(),
                 note: r.hidden,
+                gap_revision,
+                gap_status,
                 older,
                 before: next.filter(|_| older > 0).map(|id| b32_encode(&id)),
             })
@@ -8430,6 +8597,12 @@ async fn follow(
                     | NodeEvent::SenderKeyReceived { channel_id, .. } => Some(*channel_id),
                     _ => None,
                 };
+                // A canonical gap checkpoint/ack can change no Session row or projection
+                // token. The existing room wake must still refresh the selected activity.
+                if let Some(room) = room {
+                    seen.remove(&room);
+                    sessions_in.push(room);
+                }
                 if !owner.notice(listener, ev.words()).await {
                     return Ok(());
                 }

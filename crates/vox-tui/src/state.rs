@@ -2122,6 +2122,34 @@ pub fn parse_command(line: &str, ui: &UiState, vm: &ViewModel) -> Option<Parsed>
     }
     // Channel-scoped verbs require an active channel.
     let channel = ui.active_channel_id(vm)?;
+    if matches!(verb, "recover-session-gap" | "acknowledge-session-gap") {
+        if !rest.is_empty() || !matches!(ui.showing, Showing::Session(..)) {
+            return Some(Parsed::Refused(
+                "select a Session; its room coverage notice supplies the exact saved selector"
+                    .into(),
+            ));
+        }
+        let room = vm.active.as_ref()?;
+        let Some(gap) = room.session_gap.as_ref() else {
+            return Some(Parsed::Refused(
+                "room Session coverage is unknown; refresh before acting".into(),
+            ));
+        };
+        let Some((action, selector)) = gap.status.action() else {
+            return Some(Parsed::Refused(gap.status.note()));
+        };
+        if action != verb {
+            return Some(Parsed::Refused(gap.status.note()));
+        }
+        let instance = room.session_instance?;
+        return Some(Parsed::Core(Command::SessionGapAction {
+            channel_id: channel,
+            instance,
+            revision: gap.revision,
+            selector: *selector,
+            acknowledge: verb == "acknowledge-session-gap",
+        }));
+    }
     if matches!(verb, "pause" | "resume") {
         return Some(Parsed::Core(Command::RoomPause {
             channel_id: channel,

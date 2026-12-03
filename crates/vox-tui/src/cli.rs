@@ -1577,13 +1577,16 @@ pub struct RoomSessionsArgs {
 /// `vox room read`
 #[derive(Args, Debug, Clone)]
 pub struct RoomReadArgs {
-    /// Explicit bounded peer history: newest, older (with --before), resume, cancel or status.
+    /// Explicit bounded peer history, saved Session gap recovery or unavailable-scope acknowledgement.
     /// Ordinary human reads request newest once; agent/watch/cursor reads remain cache-only.
-    #[arg(long, value_parser = ["newest", "older", "private-recover", "resume", "cancel", "status"], conflicts_with_all = ["since", "unread", "tag", "late", "hashes"])]
+    #[arg(long, value_parser = ["newest", "older", "private-recover", "recover-session-gap", "acknowledge-session-gap", "resume", "cancel", "status"], conflicts_with_all = ["since", "unread", "tag", "late", "hashes"])]
     pub history: Option<String>,
     /// Exact donor fingerprint for --history private-recover.
     #[arg(long, requires = "history")]
     pub history_peer: Option<String>,
+    /// Exact lowercase 32-hex-digit selector printed by the Session coverage notice.
+    #[arg(long, requires = "history")]
+    pub history_gap: Option<String>,
     /// Exact 32-hex-digit saved-room instance from history status; permits local cleanup after forgetting a room.
     #[arg(long, requires = "history")]
     pub history_instance: Option<String>,
@@ -2862,6 +2865,7 @@ pub fn run() -> ExitCode {
                                 a.history_instance.as_deref(),
                                 a.history_request.as_deref(),
                                 a.history_peer.as_deref(),
+                                a.history_gap.as_deref(),
                                 &crate::room_cli::Tagged {
                                     tags: a.tag.clone(),
                                     from: a.from.clone(),

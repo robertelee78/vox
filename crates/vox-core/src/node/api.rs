@@ -997,6 +997,101 @@ pub struct AnchoredChannel {
     pub holding: Vec<(Digest32, Vec<String>)>,
 }
 
+/// Room-level private Session coverage from the same saved snapshot as an activity page.
+/// Local pagination says nothing about donor intervals that have not been examined.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGapSnapshot {
+    pub revision: u64,
+    pub status: SessionGapStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionGapStatus {
+    UnknownCoverage,
+    FollowingFromBoundary {
+        donor: Digest32,
+        incarnation: Digest32,
+        after: u64,
+    },
+    Recoverable {
+        selector: [u8; 16],
+    },
+    Recovering {
+        selector: [u8; 16],
+    },
+    ExaminedAtCurrentAuthority {
+        donor: Digest32,
+        incarnation: Digest32,
+        through: u64,
+    },
+    Blocked {
+        selector: [u8; 16],
+        reason: String,
+    },
+    Unavailable {
+        selector: [u8; 16],
+        reason: String,
+    },
+}
+
+impl SessionGapStatus {
+    /// This is room-level uncertainty, never a claim that one Session lost rows.
+    #[must_use]
+    pub fn note(&self) -> String {
+        match self {
+            Self::UnknownCoverage => "Room Session coverage is unknown; local pages do not establish that earlier activity was received.".into(),
+            Self::FollowingFromBoundary { after, .. } => format!("Room Sessions are following from donor boundary {after}; earlier coverage is unknown."),
+            Self::Recoverable { .. } => "Room Session activity may be missing. Explicit recovery is available.".into(),
+            Self::Recovering { .. } => "Room Session gap recovery progress is saved; activity may still be missing. Explicit resume or retry is available.".into(),
+            Self::ExaminedAtCurrentAuthority { through, .. } => format!("The saved room Session interval through donor boundary {through} was examined under the current donor and Drive grant; this does not establish historical or expired coverage."),
+            Self::Blocked { reason, .. } => format!("Room Session gap recovery is blocked: {reason}. Explicit retry is available."),
+            Self::Unavailable { reason, .. } => format!("An earlier room Session scope is unavailable: {reason}. Acknowledgement retains its audit; it does not recover activity."),
+        }
+    }
+
+    /// The exact saved selector and explicit action; no caller supplies donor offsets.
+    #[must_use]
+    pub fn action(&self) -> Option<(&'static str, &[u8; 16])> {
+        match self {
+            Self::Recoverable { selector }
+            | Self::Recovering { selector }
+            | Self::Blocked { selector, .. } => Some(("recover-session-gap", selector)),
+            Self::Unavailable { selector, .. } => Some(("acknowledge-session-gap", selector)),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical recovery selector shown by every client.
+#[must_use]
+pub fn session_gap_selector(selector: &[u8; 16]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(32);
+    for byte in selector {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// Accept only the exact opaque lowercase-hex selector, never donor offsets or prefixes.
+#[must_use]
+pub fn parse_session_gap_selector(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut selector = [0; 16];
+    for (index, byte) in selector.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(selector)
+}
+
 /// An explicit local request for bounded peer history. Cache queries never construct this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -1013,6 +1108,10 @@ pub enum HistoryDemandAction {
         /// Exact donor whose next private interval is recovered.
         peer: Digest32,
     },
+    /// Recover one exact saved discontinuity under its pinned donor and Drive grant.
+    RecoverSessionGap { selector: [u8; 16] },
+    /// Acknowledge an unavailable old scope without erasing its audit or calling it recovered.
+    AcknowledgeSessionGap { selector: [u8; 16] },
     /// Resume this exact retained operation, preserving its original bounds.
     Resume {
         /// Exact retained operation to resume.

@@ -1259,6 +1259,11 @@ private struct RoomTimelineView: View {
             }
             .accessibilityIdentifier("session-reload-newest")
         }
+        if model.showingSession, let action = model.sessionGapActionTitle {
+            Button(action) { Task { await model.actOnSessionGap() } }
+                .disabled(model.sessionGapWorking)
+                .accessibilityIdentifier("session-gap-action")
+        }
         if !model.showingSession && model.roomReloadNeeded {
             Button("Reload newest messages") {
                 Task { await model.readNewestTimeline() }

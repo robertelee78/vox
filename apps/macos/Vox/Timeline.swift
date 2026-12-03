@@ -142,6 +142,7 @@ extension NodeModel {
                 if let note = sessionNote {
                     lines.append(.notice("note-\(s.sessionId)", note, at: .max))
                 }
+                lines.append(.notice("coverage-\(s.sessionId)", sessionGapStatus.coverageNote, at: .max))
             } else {
                 // The way in, for the person (#666): the app never grants drive (#614), so the
                 // command for the node's own Mac, run as that node, with Copy.
@@ -158,6 +159,7 @@ extension NodeModel {
                                      // identity on that Mac; a local alias is not needed here.
                                      command: shellCommand(words: ["vox", "trust", "drive", me,
                                          "--node", "fp:" + s.nodeFingerprint])))
+                lines.append(.notice("coverage-\(s.sessionId)", sessionGapStatus.coverageNote, at: .max))
             }
             return lines
         }
@@ -299,5 +301,27 @@ enum TimelineTime {
             above = day
         }
         return out
+    }
+}
+
+extension FfiSessionGapStatus {
+    /// A room-level donor interval, not a completeness verdict about this selected Session.
+    var coverageNote: String {
+        switch self {
+        case .unknownCoverage:
+            return "Room Session coverage is unknown. Local older pages do not establish that earlier activity was received."
+        case let .followingFromBoundary(_, _, after):
+            return "Room Sessions are following from donor boundary \(after); earlier coverage is unknown."
+        case let .recoverable(selector):
+            return "Room Session activity may be missing. Recover the saved room gap (\(selector))."
+        case let .recovering(selector):
+            return "Room Session recovery progress is saved, not necessarily running. Resume or retry (\(selector)); activity may still be missing."
+        case let .examinedAtCurrentAuthority(_, _, through):
+            return "The saved room Session interval through donor boundary \(through) was examined under its current donor and Drive grant. This does not establish historical or expired coverage."
+        case let .blocked(selector, reason):
+            return "Room Session gap recovery is blocked: \(reason). Explicit retry is available (\(selector))."
+        case let .unavailable(selector, reason):
+            return "An earlier room Session scope is unavailable: \(reason). Acknowledge (\(selector)) to retain its audit, not recover activity."
+        }
     }
 }
