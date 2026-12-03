@@ -794,7 +794,10 @@ impl Node {
         } else {
             None
         };
-        let original_leave = matches!(&purpose, Some(LeftPurgePurpose::Leave { .. }));
+        let original_leave = matches!(
+            &purpose,
+            Some(LeftPurgePurpose::Leave { replies, .. }) if !replies.is_empty()
+        );
         let deferred = post_save::DeferredCommand {
             command: None,
             leave: Some(Deferred::Purge {
