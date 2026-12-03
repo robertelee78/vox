@@ -155,11 +155,11 @@ pub(super) enum Prepared {
 }
 pub(super) enum Completed {
     Native {
-        completed: pending_upgrade::CompletedUpgrade,
+        completed: Box<pending_upgrade::CompletedUpgrade>,
         kind: NativeKind,
     },
     Import(pending_control::CompletedImport),
-    Expiry(pending_retention::CompletedRetention),
+    Expiry(Box<pending_retention::CompletedRetention>),
     Ready(Result<Saved>),
 }
 
@@ -351,10 +351,13 @@ impl Prepared {
                         }
                     }
                 }
-                Completed::Native { completed, kind }
+                Completed::Native {
+                    completed: Box::new(completed),
+                    kind,
+                }
             }
             Self::Import(pending) => Completed::Import(pending.run(store)),
-            Self::Expiry(pending) => Completed::Expiry(pending.save(store)),
+            Self::Expiry(pending) => Completed::Expiry(Box::new(pending.save(store))),
             Self::Ready { saved, boundary } => Completed::Ready(match boundary {
                 Some(boundary) => boundary
                     .check(store, false)
@@ -388,14 +391,14 @@ impl Completed {
     pub(super) fn finish(self, channel: &mut ChannelState, store: &Store) -> Result<Saved> {
         match self {
             Self::Native { completed, kind } => {
-                native_saved(channel.finish_pending_private_upgrade(completed)?, kind)
+                native_saved(channel.finish_pending_private_upgrade(*completed)?, kind)
             }
             Self::Import(completed) => channel
                 .finish_pending_control_import(completed)
                 .map(|_| Saved::Imported),
             Self::Expiry(completed) => {
                 channel
-                    .finish_pending_retention(store, completed)
+                    .finish_pending_retention(store, *completed)
                     .map(|installed| Saved::Expired {
                         pruned: installed.pruned,
                     })

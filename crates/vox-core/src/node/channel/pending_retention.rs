@@ -121,7 +121,7 @@ enum Work {
         more: bool,
     },
     Projection {
-        state: history::State,
+        state: Box<history::State>,
         before: Vec<u8>,
         owed: Vec<(Digest32, Option<(u64, u64)>)>,
         idle: bool,
@@ -133,7 +133,7 @@ enum Work {
         /// `due` is everything due now: once removed, no stored row is covered.
         complete: bool,
         legacy: legacy_session::LegacyProjectionContext,
-        state: history::State,
+        state: Box<history::State>,
         progress: bool,
     },
     /// `None`: removal held (`removal_held`).
@@ -501,7 +501,7 @@ impl ChannelState {
                 }
                 Work::Projection {
                     flush: state.retention() != self.projection_state.retention(),
-                    state,
+                    state: Box::new(state),
                     before,
                     owed,
                     idle,
@@ -566,7 +566,7 @@ impl ChannelState {
                     due,
                     complete,
                     legacy: self.legacy_projection_context(store)?,
-                    state,
+                    state: Box::new(state),
                     progress,
                 }
             }
@@ -929,7 +929,7 @@ impl ChannelState {
                     self.projection_state.cleanup_cursor = next;
                     self.owed_decided.page(turn, first, next.is_none());
                 }
-                Work::Projection { state, .. } => self.projection_state = state,
+                Work::Projection { state, .. } => self.projection_state = *state,
                 Work::KeyDebt { more, .. } => {
                     self.key_debt_retention_pending = more;
                 }

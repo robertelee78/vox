@@ -11,6 +11,8 @@ const DUE_BYTES: usize = 16 * 1024;
 
 /// Last inspected `(age base, hash)` per fence kind, scoped by the saved policy generation.
 pub(crate) type RetentionCursor = [Option<(u64, Digest32)>; 2];
+/// Selected due rows, remaining work, and the next bounded scan cursor.
+type RetentionDue = (Vec<(Digest32, Tracked)>, bool, RetentionCursor);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Roots {
@@ -66,7 +68,7 @@ pub(super) fn write_fact(t: Tracked, e: &mut Encoder) {
         .uint(t.arrival);
 }
 pub(super) fn read_fact(d: &mut Decoder<'_>, arity: usize) -> Result<Tracked> {
-    if !matches!(arity, 6 | 7 | 8) {
+    if !matches!(arity, 6..=8) {
         return Err(invalid("retention fact arity"));
     }
     let t = Tracked {
@@ -166,7 +168,7 @@ fn due(
     fence: [Fence; 2],
     limit: usize,
     mut cursor: RetentionCursor,
-) -> Result<(Vec<(Digest32, Tracked)>, bool, RetentionCursor)> {
+) -> Result<RetentionDue> {
     let limit = limit
         .min(DUE_ENTRIES)
         .min(DUE_BYTES / std::mem::size_of::<(Digest32, Tracked)>());
@@ -358,7 +360,7 @@ impl Read<'_> {
         fence: [Fence; 2],
         limit: usize,
         cursor: RetentionCursor,
-    ) -> Result<(Vec<(Digest32, Tracked)>, bool, RetentionCursor)> {
+    ) -> Result<RetentionDue> {
         if self.directory.retention_stage != 2 {
             return Err(invalid("retention index not ready"));
         }

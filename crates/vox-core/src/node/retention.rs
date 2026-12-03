@@ -388,15 +388,12 @@ impl Fence {
     pub(crate) fn pending(&self) -> Option<Pair> {
         self.pending
     }
-    pub(crate) fn committed(mut self, root: u64) -> Self {
-        let pending = self
-            .pending
-            .take()
-            .expect("persisting a pending retention fence");
+    pub(crate) fn committed(mut self, root: u64, floor: u64) -> Self {
+        self.pending = None;
         self.indexed_reach = if self.root == 0 {
-            pending.floor
+            floor
         } else {
-            self.indexed_reach.max(pending.floor)
+            self.indexed_reach.max(floor)
         };
         self.root = root;
         self

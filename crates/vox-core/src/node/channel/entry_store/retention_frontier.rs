@@ -177,7 +177,7 @@ impl Write<'_, '_> {
             .fence_floor(root, pending.seen_by)?
             .is_some_and(|floor| floor >= pending.floor)
         {
-            return Ok(fence.committed(root));
+            return Ok(fence.committed(root, pending.floor));
         }
         for depth in 0..=64 {
             let key = prefix(depth, pending.seen_by);
@@ -192,6 +192,6 @@ impl Write<'_, '_> {
                 root = self.change_value(root, key, Some(Value::Number(pending.floor)))?;
             }
         }
-        Ok(fence.committed(root))
+        Ok(fence.committed(root, pending.floor))
     }
 }
