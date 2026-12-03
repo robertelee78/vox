@@ -174,7 +174,7 @@ pub fn run(args: &DaemonArgs) -> Result<(), AppError> {
         daemon_stop_requested()?
     });
     let named = named_node(args)?;
-    let managed = args.login_item || crate::update::restart::is_managed_daemon(std::process::id());
+    let managed = args.login_item || crate::update::restart::is_managed_daemon(std::process::id())?;
     // The new daemon, rather than the command that launched it, owns completion.
     let restart = if let Some(old_pid) = args.replace_pid {
         let file = crate::daemon_client::restart_lock(&account)?;

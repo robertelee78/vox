@@ -165,7 +165,7 @@ fn unit_text_at(account: &Account, exe: &Path) -> Result<String, AppError> {
     ))
 }
 
-async fn systemctl(args: &[&str]) -> Result<String, AppError> {
+async fn systemctl_output(args: &[&str]) -> Result<std::process::Output, AppError> {
     let output = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::process::Command::new("systemctl")
@@ -189,7 +189,12 @@ async fn systemctl(args: &[&str]) -> Result<String, AppError> {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    String::from_utf8(output.stdout).map_err(|_| usage("systemd returned invalid text"))
+    Ok(output)
+}
+
+async fn systemctl(args: &[&str]) -> Result<String, AppError> {
+    String::from_utf8(systemctl_output(args).await?.stdout)
+        .map_err(|_| usage("systemd returned invalid text"))
 }
 
 struct Manager {
@@ -204,11 +209,27 @@ struct Manager {
     enabled: String,
 }
 
+enum ManagerQuery {
+    Available(Manager),
+    Unavailable(AppError),
+}
+
 async fn manager() -> Result<Manager, AppError> {
-    let output = systemctl(&[
+    match query_manager().await? {
+        ManagerQuery::Available(state) => Ok(state),
+        ManagerQuery::Unavailable(error) => Err(error),
+    }
+}
+
+async fn query_manager() -> Result<ManagerQuery, AppError> {
+    let output = match systemctl_output(&[
         "show", "--all", UNIT,
         "--property=LoadState,ActiveState,SubState,Result,MainPID,FragmentPath,DropInPaths,NeedDaemonReload,UnitFileState",
-    ]).await?;
+    ]).await {
+        Ok(output) => String::from_utf8(output.stdout)
+            .map_err(|_| usage("systemd returned invalid text"))?,
+        Err(error) => return Ok(ManagerQuery::Unavailable(error)),
+    };
     let value = |name: &str| {
         output
             .lines()
@@ -216,7 +237,7 @@ async fn manager() -> Result<Manager, AppError> {
             .map(str::to_owned)
             .ok_or_else(|| usage(format!("systemd omitted {name}; ownership is unknown")))
     };
-    Ok(Manager {
+    Ok(ManagerQuery::Available(Manager {
         load: value("LoadState")?,
         active: value("ActiveState")?,
         sub: value("SubState")?,
@@ -228,12 +249,12 @@ async fn manager() -> Result<Manager, AppError> {
         dropins: value("DropInPaths")?,
         reload: value("NeedDaemonReload")?,
         enabled: value("UnitFileState")?,
-    })
+    }))
 }
 
 // systemctl enable/disable also touches this path. Never let it replace a foreign link or
 // traverse a writable/symlinked wants directory, even when the unit fragment itself is ours.
-fn check_enable_link(unit: &Path) -> Result<(), AppError> {
+fn check_enable_link(unit: &Path) -> Result<bool, AppError> {
     let parent = unit.parent().ok_or_else(|| usage("invalid unit path"))?;
     let wants = parent.join("default.target.wants");
     safe_ancestors(&wants)?;
@@ -244,13 +265,13 @@ fn check_enable_link(unit: &Path) -> Result<(), AppError> {
                 && meta.uid() == vox_core::node::paths::my_uid()
                 && std::fs::read_link(&link)? == unit =>
         {
-            Ok(())
+            Ok(true)
         }
         Ok(_) => Err(usage(format!(
             "{} is a foreign enablement path; it was preserved",
             link.display()
         ))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
@@ -262,10 +283,28 @@ fn owned_file(account: &Account) -> Result<Option<PathBuf>, AppError> {
 fn owned_file_at(account: &Account, helper: Option<&Path>) -> Result<Option<PathBuf>, AppError> {
     let path = unit_path()?;
     safe_ancestors(path.parent().ok_or_else(|| usage("invalid unit path"))?)?;
-    check_enable_link(&path)?;
+    let enabled_link = check_enable_link(&path)?;
+    let dropins = path.with_file_name(format!("{UNIT}.d"));
+    match std::fs::symlink_metadata(&dropins) {
+        Ok(_) => {
+            return Err(usage(format!(
+                "{} is an unmanaged drop-in path; it was preserved",
+                dropins.display()
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if enabled_link {
+                return Err(usage(
+                    "Vox service enablement exists without its owned unit; ownership is unknown and no daemon was started",
+                ));
+            }
+            return Ok(None);
+        }
         Err(e) => return Err(e.into()),
     };
     if !meta.is_file() || meta.uid() != vox_core::node::paths::my_uid() || meta.mode() & 0o077 != 0
@@ -288,17 +327,8 @@ fn owned_file_at(account: &Account, helper: Option<&Path>) -> Result<Option<Path
     Ok(Some(path))
 }
 
-async fn checked_manager(account: &Account) -> Result<(Option<PathBuf>, Manager), AppError> {
-    checked_manager_at(account, None).await
-}
-
-async fn checked_manager_at(
-    account: &Account,
-    helper: Option<&Path>,
-) -> Result<(Option<PathBuf>, Manager), AppError> {
-    let file = owned_file_at(account, helper)?;
-    let state = manager().await?;
-    match &file {
+fn require_manager_owner(file: Option<&Path>, state: &Manager) -> Result<(), AppError> {
+    match file {
         None if state.load == "not-found" && state.fragment.is_empty() && state.dropins.is_empty() => {}
         Some(path) if state.load == "loaded"
             && state.fragment == path.to_string_lossy() && state.dropins.is_empty()
@@ -312,7 +342,77 @@ async fn checked_manager_at(
             "systemd unit ownership is foreign or uncertain; it was preserved; no detached daemon was started",
         )),
     }
+    Ok(())
+}
+
+async fn checked_manager(account: &Account) -> Result<(Option<PathBuf>, Manager), AppError> {
+    checked_manager_at(account, None).await
+}
+
+async fn checked_manager_at(
+    account: &Account,
+    helper: Option<&Path>,
+) -> Result<(Option<PathBuf>, Manager), AppError> {
+    let file = owned_file_at(account, helper)?;
+    let state = manager().await?;
+    require_manager_owner(file.as_deref(), &state)?;
     Ok((file, state))
+}
+
+/// Connection-only authority for an already authenticated, held, unmanaged daemon. This never
+/// returns Unenrolled or grants permission to start/restart anything when a manager is unavailable.
+pub(crate) async fn permits_existing_connection(account: &Account) -> Result<bool, AppError> {
+    let Some(_admission) = crate::daemon_client::try_startup_admission(
+        account,
+        crate::daemon_client::StartupAccess::Shared,
+    )?
+    else {
+        return Ok(false);
+    };
+    // Check local ownership before probing IPC: an enrolled pending service must retain its
+    // manager path even when its control socket is not yet ready to greet.
+    if owned_file(account)?.is_some() {
+        return Ok(false);
+    }
+    let socket = account.socket();
+    let greeting = DaemonClient::observe_held(&socket);
+    tokio::pin!(greeting);
+    let answered =
+        match tokio::time::timeout(vox_core::node::profile::LOCK_PATIENCE, &mut greeting).await {
+            Ok(answered) => answered,
+            Err(_) => {
+                crate::client::say_daemon_waiting();
+                greeting.await
+            }
+        };
+    let daemon = match answered {
+        Ok(daemon) => daemon,
+        Err(vox_core::error::Error::Ipc(vox_core::error::IpcHandshake::Unreachable { .. })) => {
+            return Ok(false)
+        }
+        Err(error) => return Err(AppError::Core(error)),
+    };
+    if daemon.protocol != vox_core::node::ipc::PROTOCOL_VERSION {
+        return Err(AppError::Core(vox_core::error::Error::Ipc(
+            vox_core::error::IpcHandshake::Protocol {
+                mine: vox_core::node::ipc::PROTOCOL_VERSION,
+                theirs: daemon.protocol,
+            },
+        )));
+    }
+    if !matches!(
+        crate::update::restart::user_unit_membership(daemon.pid)?,
+        crate::update::restart::UserUnitMembership::Unmanaged
+    ) {
+        return Ok(false);
+    }
+    match query_manager().await? {
+        ManagerQuery::Available(state) => require_manager_owner(None, &state)?,
+        // Missing manager/bus is not proof of unenrollment. The held peer and positive cgroup
+        // observation authorize only using this existing connection, not a detached fallback.
+        ManagerQuery::Unavailable(_) => {}
+    }
+    Ok(true)
 }
 
 /// Active requires both actual manager authority and the authenticated IPC greeting.
@@ -372,7 +472,7 @@ async fn observe_loaded(
             let pid = state.pid;
             let unit = tokio::task::spawn_blocking(move || crate::update::restart::user_unit(pid))
                 .await
-                .map_err(|e| usage(format!("cannot inspect service ownership: {e}")))?;
+                .map_err(|e| usage(format!("cannot inspect service ownership: {e}")))??;
             if unit.as_deref() != Some(UNIT) {
                 return Err(usage(
                     "the daemon is not the systemd unit's confirmed main process",

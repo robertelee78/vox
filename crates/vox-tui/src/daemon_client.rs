@@ -196,6 +196,10 @@ pub async fn ensure_daemon(
     anchors: &[String],
 ) -> Result<Daemon, AppError> {
     #[cfg(target_os = "linux")]
+    if crate::daemon_service::permits_existing_connection(account).await? {
+        return Ok(Daemon::Running);
+    }
+    #[cfg(target_os = "linux")]
     let service_pid = wait_for_service(account).await?;
     let socket = account.socket();
     match DaemonClient::open_noting(&socket, Some(crate::client::say_daemon_waiting)).await {
@@ -280,9 +284,26 @@ pub async fn ensure_daemon_for_hook(
     let began = Instant::now();
     let socket = account.socket();
     #[cfg(target_os = "linux")]
+    match tokio::time::timeout(
+        HOOK_WITHIN,
+        crate::daemon_service::permits_existing_connection(account),
+    )
+    .await
+    {
+        Ok(Ok(true)) => return Ok(HookDaemon::Ready),
+        Ok(Ok(false)) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Ok(HookDaemon::Unanswered),
+    }
+    #[cfg(target_os = "linux")]
     let service_pid = {
         use crate::daemon_service::ServiceObservation as Service;
-        match tokio::time::timeout(HOOK_WITHIN, crate::daemon_service::observe(account)).await {
+        match tokio::time::timeout(
+            HOOK_WITHIN.saturating_sub(began.elapsed()),
+            crate::daemon_service::observe(account),
+        )
+        .await
+        {
             Ok(Ok(Service::Unenrolled)) => None,
             Ok(Ok(Service::Active { main_pid })) => Some(main_pid),
             Ok(Ok(Service::Pending)) => return Ok(HookDaemon::Restarting),
@@ -300,7 +321,7 @@ pub async fn ensure_daemon_for_hook(
         return Ok(HookDaemon::Restarting);
     }
     let greeted = tokio::time::timeout(
-        HOOK_WITHIN,
+        HOOK_WITHIN.saturating_sub(began.elapsed()),
         DaemonClient::open_noting(&socket, Some(crate::client::say_daemon_waiting)),
     )
     .await;

@@ -2067,13 +2067,13 @@ async fn gone_within(pid: u32, bound: Duration) -> bool {
 }
 
 /// Only a systemd unit needs an ownership probe; macOS login items identify themselves.
-pub(crate) fn is_managed_daemon(pid: u32) -> bool {
+pub(crate) fn is_managed_daemon(pid: u32) -> Result<bool, crate::app::AppError> {
     #[cfg(target_os = "linux")]
-    return user_unit(pid).is_some();
+    return user_unit(pid).map(|unit| unit.is_some());
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
-        false
+        Ok(false)
     }
 }
 
@@ -2503,7 +2503,7 @@ fn how_started(pid: u32) -> Result<Started, crate::app::AppError> {
         }
     }
     #[cfg(target_os = "linux")]
-    if let Some(unit) = user_unit(pid) {
+    if let Some(unit) = user_unit(pid)? {
         return Ok(Started::UserUnit(unit));
     }
     let words = arguments(pid);
@@ -2547,43 +2547,100 @@ fn arguments(pid: u32) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The systemd user unit `pid` is the main process of, if it is: a `.service` in the user
-/// manager's tree (`…/user@<uid>.service/…/<unit>.service`), whose `MainPID` is `pid`. A daemon
-/// started from a terminal is in a session's or an app's `.scope`, and is not.
+/// Kernel membership, not manager MainPID authority. Only a successfully read systemd hierarchy
+/// outside a user service proves Unmanaged; unknown or unreadable membership is an error.
 #[cfg(target_os = "linux")]
-pub(crate) fn user_unit(pid: u32) -> Option<String> {
-    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    // Unified cgroup v2 and the legacy named systemd hierarchy carry the same manager
-    // ownership boundary. CPU/memory controller paths alone do not establish ownership.
+pub(crate) enum UserUnitMembership {
+    Unmanaged,
+    Service(String),
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn user_unit_membership(pid: u32) -> Result<UserUnitMembership, crate::app::AppError> {
+    let unknown = || {
+        crate::app::AppError::Usage(
+            "cannot establish the daemon's systemd cgroup membership".into(),
+        )
+    };
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
     let uid = vox_core::node::paths::my_uid();
     let manager = format!("/user@{uid}.service/");
     let user_slice = format!("/user-{uid}.slice");
-    let unit = cgroup.lines().find_map(|line| {
+    let mut saw_hierarchy = false;
+    let mut service: Option<String> = None;
+    for line in cgroup.lines() {
         let mut fields = line.splitn(3, ':');
-        let hierarchy = fields.next()?;
-        let controllers = fields.next()?;
-        let path = fields.next()?;
-        if !((hierarchy == "0" && controllers.is_empty())
+        let hierarchy = fields.next().ok_or_else(unknown)?;
+        let controllers = fields.next().ok_or_else(unknown)?;
+        let path = fields.next().ok_or_else(unknown)?;
+        let hierarchy_id = hierarchy.parse::<u32>().map_err(|error| {
+            crate::app::AppError::Usage(format!("invalid daemon cgroup hierarchy: {error}"))
+        })?;
+        if !path.starts_with('/') || (hierarchy_id == 0) != controllers.is_empty() {
+            return Err(unknown());
+        }
+        if !((hierarchy_id == 0 && controllers.is_empty())
             || controllers.split(',').any(|name| name == "name=systemd"))
         {
-            return None;
+            continue;
         }
-        let (outside, inside) = path.split_once(manager.as_str())?;
+        saw_hierarchy = true;
+        let Some((outside, inside)) = path.split_once(manager.as_str()) else {
+            // SSH/session scopes and system-parent services are not user-manager services.
+            // A different or unrecognizable user-manager ancestry is uncertain, not unmanaged.
+            if path
+                .split('/')
+                .any(|part| part.starts_with("user@") && part.ends_with(".service"))
+            {
+                return Err(unknown());
+            }
+            continue;
+        };
         if !outside.ends_with(user_slice.as_str()) {
-            return None;
+            return Err(unknown());
         }
-        inside
-            .rsplit('/')
-            .next()
-            .filter(|unit| unit.ends_with(".service") && !unit.starts_with("user@"))
-            .map(str::to_owned)
-    })?;
+        // A nested delegated cgroup is still inside its containing service.
+        if let Some(unit) = inside.rsplit('/').find(|part| part.ends_with(".service")) {
+            if unit.starts_with("user@") || service.as_deref().is_some_and(|seen| seen != unit) {
+                return Err(unknown());
+            }
+            if service.is_none() {
+                service = Some(unit.to_owned());
+            }
+        }
+    }
+    if !saw_hierarchy {
+        return Err(unknown());
+    }
+    Ok(match service {
+        Some(unit) => UserUnitMembership::Service(unit),
+        None => UserUnitMembership::Unmanaged,
+    })
+}
+
+/// Confirm actual user-manager MainPID authority using the same typed kernel observation.
+#[cfg(target_os = "linux")]
+pub(crate) fn user_unit(pid: u32) -> Result<Option<String>, crate::app::AppError> {
+    let unit = match user_unit_membership(pid)? {
+        UserUnitMembership::Unmanaged => return Ok(None),
+        UserUnitMembership::Service(unit) => unit,
+    };
     let main = Command::new("systemctl")
         .args(["--user", "show", "--property=MainPID", "--value", &unit])
-        .bounded_output()
-        .ok()?;
-    (main.status.success() && String::from_utf8_lossy(&main.stdout).trim() == pid.to_string())
-        .then_some(unit)
+        .bounded_output()?;
+    if !main.status.success() {
+        return Err(crate::app::AppError::Usage(format!(
+            "cannot confirm systemd MainPID ownership: {}",
+            String::from_utf8_lossy(&main.stderr).trim(),
+        )));
+    }
+    let text = std::str::from_utf8(&main.stdout).map_err(|error| {
+        crate::app::AppError::Usage(format!("systemd returned invalid MainPID text: {error}"))
+    })?;
+    let main_pid = text.trim().parse::<u32>().map_err(|error| {
+        crate::app::AppError::Usage(format!("systemd returned an invalid MainPID: {error}"))
+    })?;
+    Ok((main_pid == pid).then_some(unit))
 }
 
 /// OS service managers and process inspection are bounded too: a stalled helper cannot leave
