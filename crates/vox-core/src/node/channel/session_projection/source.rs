@@ -31,6 +31,9 @@ pub(super) fn retained(read: &Read<'_>, scope: &Eligibility<'_>, source: Source)
     let snapshot = scope.view.snapshot();
     let room = scope.room;
     let sek = scope.view.key();
+    let retention_now = scope
+        .now
+        .max(super::super::retention_clock::read_snapshot(snapshot, sek, room)?.observed_ms);
     if source.position.private {
         let mut key = [0; 64];
         key[..32].copy_from_slice(&source.position.hash);
@@ -75,8 +78,10 @@ pub(super) fn retained(read: &Read<'_>, scope: &Eligibility<'_>, source: Source)
             kind,
             saved.first_seen.min(claimed),
             saved.first_seen,
-            scope.now,
-        ));
+            saved.arrival,
+            retention_now,
+            scope.view,
+        )?);
     }
     let Some(fact) = scope.view.fact(&source.position.hash)? else {
         return Ok(false);
@@ -131,8 +136,10 @@ pub(super) fn retained(read: &Read<'_>, scope: &Eligibility<'_>, source: Source)
         usize::from(tracked.steps),
         tracked.base(),
         tracked.first_seen_ms,
-        scope.now,
-    ))
+        tracked.arrival,
+        retention_now,
+        scope.view,
+    )?)
 }
 
 fn invalid(why: &'static str) -> Error {

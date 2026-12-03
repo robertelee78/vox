@@ -442,7 +442,14 @@ impl ChannelState {
                 _ => false,
             },
             next_log_id: self.next_log_id,
-            now: now.get(),
+            now: now.get().max(
+                super::super::retention_clock::read_snapshot(
+                    &store.snapshot()?,
+                    &self.sek,
+                    &self.channel_id,
+                )?
+                .observed_ms,
+            ),
             finish_initial,
             work,
             retention: self.expiry(),
@@ -717,12 +724,20 @@ impl PendingUpgrade {
                         (SessionAdvance::Waiting, None)
                     }
                     Work::Cached { hash, at } => {
+                        let snapshot = store.snapshot()?;
                         cached = Some(
-                            match private_index::find(&store.snapshot()?, sek, &self.room, &hash)? {
-                                Some(id) => match self.at(store, sek, id)? {
+                            match private_index::find(&snapshot, sek, &self.room, &hash)? {
+                                Some(id) => match self.at_in(&snapshot, sek, id)? {
                                     Some(saved) => {
                                         saved.row.is_some()
-                                            && !expired(&saved, at, self.retention)
+                                            && !expired(
+                                                &saved,
+                                                at.max(self.now),
+                                                self.retention,
+                                                &entry_store::fence_snapshot(
+                                                    &snapshot, sek, &self.room,
+                                                ),
+                                            )?
                                             && self.permitted(store, sek, &saved.record)?
                                     }
                                     None => false,
@@ -1424,6 +1439,14 @@ impl PendingUpgrade {
             self.current_drive(store, sek, &author)?
         };
         let mut batch = store.batch()?;
+        if !super::super::retention_clock::matches_policy(
+            &batch,
+            sek,
+            &self.room,
+            self.retention.generation,
+        )? {
+            return Err(Error::StreamRefused(floor_index::REFRESHING));
+        }
         let tracked = self
             .index
             .view(Transaction::Batch(&batch), sek, &self.room)?
@@ -1466,6 +1489,7 @@ impl PendingUpgrade {
                     row: cached,
                     opener: None,
                     first_seen: tracked.first_seen_ms,
+                    arrival: tracked.arrival,
                     attention_after: None,
                 };
                 // What a lengthening keeps expired here is not stored again as a private item,
@@ -1476,8 +1500,10 @@ impl PendingUpgrade {
                     crate::node::retention::Expiry {
                         ttl: [0; 2],
                         fence: self.retention.fence,
+                        generation: self.retention.generation,
                     },
-                );
+                    &entry_store::fence_batch(&batch, sek, &self.room),
+                )?;
                 if !fenced {
                     let id = next;
                     next = id
@@ -1502,7 +1528,7 @@ impl PendingUpgrade {
             sek,
             SegmentKind::Index,
             tracked.log_id,
-            &first_seen_bytes(tracked.first_seen_ms, true),
+            &first_seen_bytes(tracked.first_seen_ms, true, tracked.arrival),
         )?;
         batch.put_segment(&self.room, SegmentKind::Index, tracked.log_id, &age)?;
         if let Some(cache) = tracked.cache_id {
@@ -1587,25 +1613,15 @@ impl PendingUpgrade {
             session_id: content.session_id,
             body: content.body,
         };
-        let saved = Stored {
-            record,
-            row: Some(row),
-            opener: Some(opener),
-            first_seen: known.as_ref().map_or(self.now, |saved| saved.first_seen),
-            attention_after: None,
-        };
-        if expired(&saved, self.now, self.retention) {
-            return Ok(hash);
-        }
-        let id = id.unwrap_or(self.progress.next.max(1));
-        let next = id
-            .checked_add(1)
-            .ok_or(Error::SizeLimitExceeded("private Session records"))?;
-        self.receive_persisting = true;
-        let drive = self.drive.state_with_receiver(Some((slot, &next_receiver)));
-        let segment = seal_segment(sek, SegmentKind::PrivateSession, id, &saved.bytes())?;
-        let drive_segment = seal_segment(sek, SegmentKind::KeyMaterial, SEG_DRIVE, &drive)?;
         let mut batch = store.batch()?;
+        if !super::super::retention_clock::matches_policy(
+            &batch,
+            sek,
+            &self.room,
+            self.retention.generation,
+        )? {
+            return Err(Error::StreamRefused(floor_index::REFRESHING));
+        }
         governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
         batch.ruled();
         if let Some(expected) = authority {
@@ -1616,6 +1632,45 @@ impl PendingUpgrade {
                 return Err(Error::StreamRefused(TRUST_CHANGED));
             }
         }
+        self.now = self
+            .now
+            .max(super::super::retention_clock::read_batch(&batch, sek, &self.room)?.observed_ms);
+        let arrival = match &known {
+            Some(saved) => super::super::retention_clock::Arrival {
+                first_seen_ms: saved.first_seen,
+                sequence: saved.arrival,
+            },
+            None => super::super::retention_clock::arrive(&mut batch, sek, &self.room, self.now)?,
+        };
+        let saved = Stored {
+            record,
+            row: Some(row),
+            opener: Some(opener),
+            first_seen: arrival.first_seen_ms,
+            arrival: arrival.sequence,
+            attention_after: None,
+        };
+        if expired(
+            &saved,
+            self.now,
+            self.retention,
+            &entry_store::fence_batch(&batch, sek, &self.room),
+        )? {
+            self.receive_persisting = true;
+            super::super::retention_clock::observe(&mut batch, sek, &self.room, self.now)?;
+            batch.commit()?;
+            self.receive_persisting = false;
+            return Ok(hash);
+        }
+        let id = id.unwrap_or(self.progress.next.max(1));
+        let next = id
+            .checked_add(1)
+            .ok_or(Error::SizeLimitExceeded("private Session records"))?;
+        self.receive_persisting = true;
+        let drive = self.drive.state_with_receiver(Some((slot, &next_receiver)));
+        let segment = seal_segment(sek, SegmentKind::PrivateSession, id, &saved.bytes())?;
+        let drive_segment = seal_segment(sek, SegmentKind::KeyMaterial, SEG_DRIVE, &drive)?;
+
         if let Some(old) = batch.get_segment(&self.room, SegmentKind::PrivateSession, id)? {
             let old = self.read_private(sek, id, &old)?;
             private_index::remove(&mut batch, sek, &self.room, id, &old)?;

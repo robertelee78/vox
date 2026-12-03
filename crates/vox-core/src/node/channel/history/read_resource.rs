@@ -168,6 +168,54 @@ impl Publication {
             None => self.entries.render_view(store, sek, &self.facts.channel),
         }
     }
+    fn expiry_observation(
+        &self,
+        store: &Store,
+        sek: &Sek,
+        requested: u64,
+        clock: retention_clock::Clock,
+    ) -> Result<(u64, bool)> {
+        let expiry = self.facts.lifetimes.at();
+        if clock.generation != expiry.generation {
+            return Err(Error::StreamRefused(CHANGED));
+        }
+        let now = requested.max(self.facts.now_hint).max(clock.observed_ms);
+        if now <= clock.observed_ms {
+            return Ok((now, false));
+        }
+        let view = self.render(store, sek)?;
+        if view.directory_revision() != self.directory_revision {
+            return Err(Error::StreamRefused(CHANGED));
+        }
+        if !view.read_index().retention_ready() {
+            // An incomplete age index cannot prove this boundary redundant.
+            return Ok((now, true));
+        }
+        let owed = view
+            .read_index()
+            .next_owed_expiry_after(clock.observed_ms)?;
+        let crossed = if self.cache_only {
+            owed.is_some_and(|at| at <= now) || expiry.ttl.iter().any(|ttl| *ttl != 0)
+        } else {
+            let public = view
+                .read_index()
+                .next_retention_expiry(clock.observed_ms, expiry.ttl)?;
+            let private = session_projection::private_index::next_expiry_after(
+                view.snapshot(),
+                sek,
+                &self.facts.channel,
+                clock.observed_ms,
+                expiry.ttl,
+            )?;
+            public
+                .into_iter()
+                .chain(private)
+                .chain(owed)
+                .min()
+                .is_some_and(|at| at <= now)
+        };
+        Ok((now, crossed))
+    }
 }
 
 /// One open-room incarnation. Readers have weak SEK/Store access; closing or locking the
@@ -429,29 +477,93 @@ impl ReadResource {
         })
     }
 
+    /// Examine first under the publication lock. Only a real new expiry crossing takes a
+    /// writer, acquired after dropping that lock and before reacquiring it. The callback and
+    /// its expiry decision remain inside the same publication fence as the durable crossing.
+    fn with_expiry_publication<T>(
+        &self,
+        requested: u64,
+        read: impl FnOnce(&Publication, &Store, &Sek, u64) -> Result<T>,
+    ) -> Result<T> {
+        let store = self.store.upgrade().ok_or(Error::AtRestLocked)?;
+        {
+            let mut current = self
+                .publication
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let publication = current.as_mut().ok_or(Error::AtRestLocked)?;
+            let (now, crossed) = self.sek.with(|sek| {
+                let clock = retention_clock::read_snapshot(
+                    &store.snapshot()?,
+                    sek,
+                    &publication.facts.channel,
+                )?;
+                publication.expiry_observation(&store, sek, requested, clock)
+            })?;
+            if !crossed {
+                publication.facts.now_hint = now;
+                return self.sek.with(|sek| {
+                    let answer = read(publication, &store, sek, now)?;
+                    sek.key_bytes()?;
+                    Ok(answer)
+                });
+            }
+        }
+        let mut batch = store.batch()?;
+        let mut current = self
+            .publication
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let publication = current.as_mut().ok_or(Error::AtRestLocked)?;
+        self.sek.with(|sek| {
+            let clock = retention_clock::read_batch(&batch, sek, &publication.facts.channel)?;
+            let (now, crossed) = publication.expiry_observation(&store, sek, requested, clock)?;
+            if crossed {
+                retention_clock::observe(&mut batch, sek, &publication.facts.channel, now)?;
+                batch.ruled();
+                batch.commit()?;
+            } else {
+                drop(batch);
+            }
+            publication.facts.now_hint = now;
+            let answer = read(publication, &store, sek, now)?;
+            sek.key_bytes()?;
+            Ok(answer)
+        })
+    }
+
+    pub(crate) fn observe_retention(&self, now: u64) -> Result<u64> {
+        self.with_expiry_publication(now, |_, _, _, at| Ok(at))
+    }
+
+    pub(crate) fn with_snapshot_at<T>(
+        &self,
+        now: u64,
+        read: impl FnOnce(&Sek, &entry_store::RenderView<'_>, Lifetimes, u64) -> Result<T>,
+    ) -> Result<T> {
+        self.with_expiry_publication(now, |publication, store, sek, at| {
+            let rendered = publication.render(store, sek)?;
+            if rendered.directory_revision() != publication.directory_revision {
+                return Err(Error::StreamRefused(CHANGED));
+            }
+            read(sek, &rendered, publication.facts.lifetimes(), at)
+        })
+    }
+
     pub(crate) fn query(
         &self,
         query: Query,
         bytes: usize,
         now_ms: u64,
     ) -> std::result::Result<Reply, String> {
-        let mut publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
-        let publication = publication
-            .as_mut()
-            .ok_or_else(|| "the room is locked".to_owned())?;
-        let store = self
-            .store
-            .upgrade()
-            .ok_or_else(|| "the node has stopped".to_owned())?;
-        publication.facts.now_hint = publication.facts.now_hint.max(now_ms);
-        let result = self.sek.with(|sek| {
+        let result = self.with_expiry_publication(now_ms, |publication, store, sek, _| {
             #[cfg(feature = "test-knobs")]
             if std::env::var_os("VOX_TEST_HOLD_GOVERNANCE_READ_FILE")
                 .is_some_and(|path| std::path::Path::new(&path).exists())
             {
                 publication.facts.require_governance_display(now_ms)?;
             }
-            let rendered = publication.render(&store, sek)?;
+            let rendered = publication.render(store, sek)?;
             if rendered.directory_revision() != publication.directory_revision {
                 return Err(Error::StreamRefused(CHANGED));
             }
@@ -478,6 +590,68 @@ impl ReadResource {
 }
 
 impl ChannelState {
+    /// Observe before taking the history publication mutex or a Store writer. A retained
+    /// Computer publication lease is the native write boundary and may already be held.
+    /// Native preparation uses the room's current committed index, which may be ahead of its
+    /// last reader publication. Only an admitted save's explicit MVCC pin selects that view.
+    pub(crate) fn observe_retention_now(&mut self, store: &Store, requested: u64) -> Result<u64> {
+        if let Some(resource) = self
+            .history_read
+            .as_ref()
+            .filter(|resource| resource.has_pending_snapshot())
+        {
+            self.now_hint = resource.observe_retention(requested.max(self.now_hint))?;
+            return Ok(self.now_hint);
+        }
+        let snapshot = store.snapshot()?;
+        let clock = retention_clock::read_snapshot(&snapshot, &self.sek, &self.channel_id)?;
+        let now = requested.max(self.now_hint).max(clock.observed_ms);
+        let read = self.entries.read(store, &self.sek, &self.channel_id)?;
+        if read.publication_busy() {
+            return Err(Error::StreamRefused(crate::node::api::HISTORY_REFRESHING));
+        }
+        let crossed = if read.retention_ready() {
+            let ttl = self.lifetimes_in_force();
+            let public = read.next_retention_expiry(clock.observed_ms, ttl)?;
+            let owed = read.next_owed_expiry_after(clock.observed_ms)?;
+            let private = session_projection::private_index::next_expiry_after(
+                &snapshot,
+                &self.sek,
+                &self.channel_id,
+                clock.observed_ms,
+                ttl,
+            )?;
+            public
+                .into_iter()
+                .chain(private)
+                .chain(owed)
+                .min()
+                .is_some_and(|at| at <= now)
+        } else {
+            now > clock.observed_ms
+        };
+        if !crossed {
+            self.now_hint = now;
+            return Ok(now);
+        }
+        drop(read);
+        drop(snapshot);
+        let mut batch = store.batch()?;
+        if !retention_clock::matches_policy(
+            &batch,
+            &self.sek,
+            &self.channel_id,
+            self.projection_state.generation,
+        )? {
+            return Err(Error::StreamRefused(crate::node::api::HISTORY_REFRESHING));
+        }
+        let clock = retention_clock::observe(&mut batch, &self.sek, &self.channel_id, now)?;
+        batch.ruled();
+        batch.commit()?;
+        self.now_hint = now.max(clock.observed_ms);
+        Ok(self.now_hint)
+    }
+
     /// Publish only after the committed mutation has been applied to this room. A pending
     /// authored transaction leaves the preceding publication untouched.
     pub(crate) fn publish_history_read(&mut self, store: Arc<Store>) -> Result<Arc<ReadResource>> {
@@ -496,6 +670,10 @@ impl ChannelState {
         trusted: Option<&BTreeSet<Digest32>>,
         retain_snapshot: bool,
     ) -> Result<Arc<ReadResource>> {
+        self.now_hint = self.now_hint.max(
+            retention_clock::read_snapshot(&store.snapshot()?, &self.sek, &self.channel_id)?
+                .observed_ms,
+        );
         self.publish_room_snapshot(&store);
         if self.poisoned.get() {
             // A definitive failed write cannot certify whatever roots redb exposes after

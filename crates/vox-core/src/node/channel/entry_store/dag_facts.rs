@@ -894,7 +894,7 @@ impl Write<'_, '_> {
                     .get_segment(self.channel, SegmentKind::Index, at.log)?
                     .map(|segment| {
                         let bytes = open_segment(self.sek, SegmentKind::Index, at.log, &segment)?;
-                        super::super::parse_first_seen(&bytes).map(|(seen, _)| seen)
+                        super::super::parse_first_seen(&bytes).map(|(seen, _, _)| seen)
                     })
                     .transpose()?;
                 let tracked = self.retention(&hash)?.map(|t| t.first_seen_ms);

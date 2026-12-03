@@ -462,7 +462,14 @@ impl ChannelState {
             refresh_wait,
             refresh_finished,
             release_ready,
-            now: now.get(),
+            now: now.get().max(
+                super::super::retention_clock::read_snapshot(
+                    &store.snapshot()?,
+                    &self.sek,
+                    &self.channel_id,
+                )?
+                .observed_ms,
+            ),
             write: Some(write),
             committed_drive: None,
             committed_change_unsaid: None,
@@ -1192,30 +1199,50 @@ impl PendingSession {
             session_id: content.session_id,
             body: content.body,
         };
+        if let Some(controls) = &self.controls {
+            controls.require_trust_withdrawn(store, signer)?;
+        }
+        let id = private_index::find(&store.snapshot()?, sek, &self.room, &hash)?
+            .unwrap_or(self.next.max(1));
+        let mut batch = store.batch()?;
+        let old = batch
+            .get_segment(&self.room, SegmentKind::PrivateSession, id)?
+            .map(|segment| {
+                Stored::read(&open_segment(
+                    sek,
+                    SegmentKind::PrivateSession,
+                    id,
+                    &segment,
+                )?)
+            })
+            .transpose()?;
+        let arrival = match &old {
+            Some(saved) => super::super::retention_clock::Arrival {
+                first_seen_ms: saved.first_seen,
+                sequence: saved.arrival,
+            },
+            None => super::super::retention_clock::arrive(&mut batch, sek, &self.room, self.now)?,
+        };
         let saved = Stored {
             record,
             row: Some(row),
             opener: Some(opener),
-            first_seen: self.now,
+            first_seen: arrival.first_seen_ms,
+            arrival: arrival.sequence,
             attention_after,
         };
-        let id = private_index::find(&store.snapshot()?, sek, &self.room, &hash)?
-            .unwrap_or(self.next.max(1));
+
         let next = id
             .checked_add(1)
             .ok_or(Error::SizeLimitExceeded("private Session records"))?;
         let segment = seal_segment(sek, SegmentKind::PrivateSession, id, &saved.bytes())?;
         let state = self.drive.to_state();
         let drive = seal_segment(sek, SegmentKind::KeyMaterial, SEG_DRIVE, &state)?;
-        let mut batch = store.batch()?;
-        if let Some(controls) = &self.controls {
-            controls.require_trust_withdrawn(store, signer)?;
-        }
+
         governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
         // Unchanged ruled durability; inbox receipt, record, index and advanced ratchet are atomic.
         batch.ruled();
-        if let Some(old) = batch.get_segment(&self.room, SegmentKind::PrivateSession, id)? {
-            let old = Stored::read(&open_segment(sek, SegmentKind::PrivateSession, id, &old)?)?;
+        if let Some(old) = old {
             private_index::remove(&mut batch, sek, &self.room, id, &old)?;
         }
         batch.put_segment(&self.room, SegmentKind::PrivateSession, id, &segment)?;
@@ -1278,8 +1305,13 @@ impl PendingSession {
         Ok(hash.finalize().into())
     }
 
-    fn expired(&self, saved: &Stored) -> bool {
-        private_session::expired(saved, self.now, self.expiry)
+    fn expired(&self, store: &Store, sek: &Sek, saved: &Stored) -> Result<bool> {
+        private_session::expired(
+            saved,
+            self.now,
+            self.expiry,
+            &entry_store::fence_snapshot(&store.snapshot()?, sek, &self.room),
+        )
     }
 
     fn private_at(&self, store: &Store, sek: &Sek, id: u64) -> Result<Stored> {
@@ -1383,7 +1415,7 @@ impl PendingSession {
             }
             attention_after = saved.attention_after;
             identity = saved.record.hash();
-            if !self.expired(&saved) {
+            if !self.expired(store, sek, &saved)? {
                 let mut all = true;
                 for peer in owed {
                     if !self.permitted(store, sek, &saved.record, peer)? {
@@ -1475,17 +1507,20 @@ impl PendingSession {
                         walked.1 += usize::from(row.author != self.me);
                     }
                     if row.author == self.me && crate::node::sessions::is_record(&row.text) {
-                        let tracked = self
-                            .entries
-                            .read(store, sek, &self.room)?
+                        let read = self.entries.read(store, sek, &self.room)?;
+                        let tracked = read
                             .retention(&row.entry_hash)?
                             .ok_or(Error::MalformedAtRest("Session refresh retention missing"))?;
-                        if !self.expiry.expired(
+                        let expired = self.expiry.expired(
                             0,
                             tracked.first_seen_ms.min(row.created_millis),
                             tracked.first_seen_ms,
+                            tracked.arrival,
                             self.now,
-                        ) {
+                            &read,
+                        )?;
+                        drop(read);
+                        if !expired {
                             let env = vox_agentcomms::envelope::Envelope::parse(&row.text)
                                 .map_err(|_| {
                                     Error::MalformedAtRest("classified Session envelope changed")
@@ -1532,7 +1567,7 @@ impl PendingSession {
                             walked.1 +=
                                 usize::from(saved.record.message.header.author_id != self.me);
                         }
-                        if !self.expired(&saved) {
+                        if !self.expired(store, sek, &saved)? {
                             if let Some(row) = saved.row.filter(|row| {
                                 row.author == self.me && crate::node::sessions::is_record(&row.body)
                             }) {

@@ -349,10 +349,14 @@ impl View<'_> {
     }
 
     /// A body-less place's `(kind, first sight)`, as `place_age_in` reads it, from this view.
-    fn place_age(&self, entry: &Entry) -> Result<(usize, u64)> {
+    fn place_age(&self, entry: &Entry) -> Result<(usize, u64, u64)> {
         let hash = entry.entry_hash();
         if let Some(tracked) = self.rendered.retention(&hash)? {
-            return Ok((usize::from(tracked.steps), tracked.first_seen_ms));
+            return Ok((
+                usize::from(tracked.steps),
+                tracked.first_seen_ms,
+                tracked.arrival,
+            ));
         }
         let log = self
             .rendered
@@ -364,13 +368,13 @@ impl View<'_> {
             .snapshot()
             .get_segment(self.ch.channel_id(), SegmentKind::Index, log)?
             .ok_or(Error::MalformedAtRest("place age missing"))?;
-        let (first_seen, steps) = parse_first_seen(&open_segment(
+        let (first_seen, steps, arrival) = parse_first_seen(&open_segment(
             self.rendered.key(),
             SegmentKind::Index,
             log,
             &segment,
         )?)?;
-        Ok((usize::from(steps), first_seen))
+        Ok((usize::from(steps), first_seen, arrival))
     }
 
     fn entry_expiry(&self, entry: &Entry) -> Result<Option<u64>> {
@@ -388,7 +392,12 @@ impl View<'_> {
         };
         // Made due by a shorter lifetime that a later, longer one replaced: expired already.
         let fence = self.ch.retention_fence()[usize::from(tracked.steps)];
-        if let Some(floor) = fence.covering(tracked.base(), tracked.first_seen_ms) {
+        if let Some(floor) = fence.covering(
+            tracked.base(),
+            tracked.first_seen_ms,
+            tracked.arrival,
+            &self.rendered,
+        )? {
             return Ok(Some(floor));
         }
         if ttl == 0 {
@@ -457,8 +466,12 @@ impl View<'_> {
             };
             if (ttl == 0
                 || self.ch.now_hint < tracked.base().saturating_add(ttl.saturating_mul(1_000)))
-                && !self.ch.retention_fence()[usize::from(tracked.steps)]
-                    .covers(tracked.base(), tracked.first_seen_ms)
+                && !self.ch.retention_fence()[usize::from(tracked.steps)].covers(
+                    tracked.base(),
+                    tracked.first_seen_ms,
+                    tracked.arrival,
+                    &self.rendered,
+                )?
             {
                 out.push(key.1);
             }
@@ -639,7 +652,8 @@ impl View<'_> {
                 self.ch.now_hint,
                 self.ch.lifetimes().at(),
                 self.place_age(&entry)?,
-            )
+                &self.rendered,
+            )?
             .is_none()
             || self.legacy_is_session_current(hash)?
         {
@@ -2099,6 +2113,10 @@ pub(super) struct State {
     /// `0`: it did not stop cleanly, or the projection has run since. A lengthening first
     /// projected at the next start fences from here, not from that start.
     pub(super) stopped: u64,
+    pub(super) generation: u64,
+    /// Receipt sequence at the last policy/stop boundary, independent of wall time.
+    pub(super) seen_by: u64,
+    pub(super) walk_after: entry_store::RetentionCursor,
     /// Not saved: no stored row of either kind is covered by `fence` (`[public rows, private
     /// Session items]`). Set by a cleanup pass that walked the whole due band and removed what
     /// the fences cover; cleared when the fences change, at every open, and (public) when an
@@ -2120,19 +2138,18 @@ impl Default for State {
             cleanup_cursor: None,
             fence: [Fence::default(); 2],
             stopped: 0,
+            generation: 0,
+            seen_by: 0,
+            walk_after: [None; 2],
             clean: [false; 2],
         }
     }
 }
 impl State {
-    /// Persist only bounded progress; incarnation remains new for every live room. Eight
-    /// elements: the seventh is the fences, one list of `[floor, seen_by]` pairs per kind
-    /// (`retention::Fence`), the eighth the stop instant. v0.4.30 wrote six (no fence); a 0.4.31
-    /// build before the fences knew first sight wrote seven, `[floor; 2]`, which fenced every row
-    /// aged by its floor whenever it arrived, and still does.
-    pub(super) fn to_bytes(&self) -> Vec<u8> {
+    /// Constant-size restart metadata; exact new fences live in sealed index pages.
+    pub(super) fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut e = crate::cbor::Encoder::new();
-        e.array(8).uint(1);
+        e.array(11).uint(2);
         match self.policy {
             Some(policy) => {
                 e.array(3);
@@ -2157,18 +2174,29 @@ impl State {
         }
         e.array(2);
         for fence in self.fence {
-            e.array(fence.pairs().len());
-            for pair in fence.pairs() {
-                e.array(2).uint(pair.floor).uint(pair.seen_by);
+            fence.write(&mut e)?;
+        }
+        e.uint(self.stopped)
+            .uint(self.generation)
+            .uint(self.seen_by);
+        e.array(2);
+        for cursor in self.walk_after {
+            match cursor {
+                Some((base, hash)) => {
+                    e.array(2).uint(base).bytes(&hash);
+                }
+                None => {
+                    e.array(0);
+                }
             }
         }
-        e.uint(self.stopped);
-        e.finish()
+        Ok(e.finish())
     }
     pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut d = crate::cbor::Decoder::new(bytes);
         let arity = d.array()?;
-        if !matches!(arity, 6..=8) || d.uint()? != 1 {
+        let version = d.uint()?;
+        if !((matches!(arity, 6..=8) && version == 1) || (arity == 11 && version == 2)) {
             return Err(Error::MalformedAtRest("projection restart format"));
         }
         let policy = match d.array()? {
@@ -2195,15 +2223,25 @@ impl State {
             };
         }
         let fence = match arity {
+            11 => {
+                if d.array()? != 2 {
+                    return Err(Error::MalformedAtRest("projection restart fences"));
+                }
+                [Fence::read(&mut d)?, Fence::read(&mut d)?]
+            }
             6 => [Fence::default(); 2],
             7 => match d.array()? {
                 2 => {
                     let mut fence = [Fence::default(); 2];
                     for fence in &mut fence {
-                        fence.add(Pair {
-                            floor: d.uint()?,
-                            seen_by: u64::MAX,
-                        });
+                        let floor = d.uint()?;
+                        if floor != 0 {
+                            *fence = Fence::from_pairs(&[Pair {
+                                floor,
+                                seen_by: u64::MAX,
+                            }])
+                            .ok_or(Error::MalformedAtRest("projection restart floor"))?;
+                        }
                     }
                     fence
                 }
@@ -2235,7 +2273,27 @@ impl State {
                 fence
             }
         };
-        let stopped = if arity == 8 { d.uint()? } else { 0 };
+        let stopped = if arity >= 8 { d.uint()? } else { 0 };
+        let generation = if arity == 11 { d.uint()? } else { 0 };
+        let seen_by = if arity == 11 { d.uint()? } else { 0 };
+        let mut walk_after = [None; 2];
+        if arity == 11 {
+            if d.array()? != 2 {
+                return Err(Error::MalformedAtRest("retention walk cursors"));
+            }
+            for cursor in &mut walk_after {
+                *cursor = match d.array()? {
+                    0 => None,
+                    2 => Some((
+                        d.uint()?,
+                        d.bytes()?
+                            .try_into()
+                            .map_err(|_| Error::MalformedAtRest("retention walk hash"))?,
+                    )),
+                    _ => return Err(Error::MalformedAtRest("retention walk cursor")),
+                };
+            }
+        }
         d.finish()?;
         Ok(Self {
             policy,
@@ -2245,6 +2303,9 @@ impl State {
             cleanup_cursor: positions[2],
             fence,
             stopped,
+            generation,
+            seen_by,
+            walk_after,
             ..Self::default()
         })
     }
@@ -2253,7 +2314,12 @@ impl State {
     /// lifetime, or else until `boundary`: the switch's instant, no earlier than any clock a
     /// reader, an arrival or a cleanup of this room applied the shorter lifetime at
     /// (`ChannelState::switch_lifetimes`).
-    pub(super) fn fence_in_force(&self, current: [u64; 2], boundary: u64) -> [Fence; 2] {
+    pub(super) fn fence_in_force(
+        &self,
+        current: [u64; 2],
+        boundary: u64,
+        seen_by: u64,
+    ) -> [Fence; 2] {
         let until = if self.stopped != 0
             && !crate::node::retention::edge_mutant(crate::node::retention::EdgeMutant::Stopped)
         {
@@ -2261,14 +2327,25 @@ impl State {
         } else {
             boundary
         };
-        crate::node::retention::lengthened(self.fence, self.policy, current, until)
+        let seen_by = if self.stopped != 0 {
+            self.seen_by
+        } else {
+            seen_by
+        };
+        crate::node::retention::lengthened(self.fence, self.policy, current, until, seen_by)
     }
     /// What a restart must find exactly as it was last in force: the lifetimes projected, the
     /// fences and the stop instant. A save that changes it is flushed, never left to ride with a
     /// later commit: after a kill, an older copy fences too little (an earlier stop's instant,
     /// or a longer lifetime than the one this node last hid rows by).
-    pub(super) fn retention(&self) -> (Option<[u64; 3]>, [Fence; 2], u64) {
-        (self.policy, self.fence, self.stopped)
+    pub(super) fn retention(&self) -> (Option<[u64; 3]>, [Fence; 2], u64, u64, u64) {
+        (
+            self.policy,
+            self.fence,
+            self.stopped,
+            self.generation,
+            self.seen_by,
+        )
     }
 }
 /// The lifetimes in force and their saved fences, captured with a read's publication. Two are
@@ -2277,6 +2354,7 @@ impl State {
 pub(crate) struct Lifetimes {
     ttl: [u64; 2],
     fence: [Fence; 2],
+    generation: u64,
     /// The fences a due walk of public rows still needs (`State::clean`).
     walk: [Fence; 2],
 }
@@ -2286,6 +2364,7 @@ impl Lifetimes {
         Expiry {
             ttl: self.ttl,
             fence: self.fence,
+            generation: self.generation,
         }
     }
     /// The fences a walk for due public rows applies: none once no stored row is covered.
@@ -2295,7 +2374,7 @@ impl Lifetimes {
 }
 impl PartialEq for Lifetimes {
     fn eq(&self, other: &Self) -> bool {
-        self.ttl == other.ttl && self.fence == other.fence
+        self.ttl == other.ttl && self.fence == other.fence && self.generation == other.generation
     }
 }
 impl Eq for Lifetimes {}
@@ -2313,9 +2392,11 @@ impl ChannelState {
     pub(super) fn retention_fence(&self) -> [Fence; 2] {
         if self.opening_after_stop() {
             let stopped = self.projection_state.stopped;
-            return self
-                .projection_state
-                .fence_in_force(self.configured_lifetimes(), stopped);
+            return self.projection_state.fence_in_force(
+                self.configured_lifetimes(),
+                stopped,
+                self.projection_state.seen_by,
+            );
         }
         self.projection_state.fence
     }
@@ -2332,6 +2413,7 @@ impl ChannelState {
         Expiry {
             ttl: self.lifetimes_in_force(),
             fence: self.retention_fence(),
+            generation: self.projection_state.generation,
         }
     }
     /// [`Self::expiry`] for a walk of `store` for what is due (0 public rows, 1 private Session
@@ -2340,6 +2422,7 @@ impl ChannelState {
         Expiry {
             ttl: self.lifetimes_in_force(),
             fence: self.walk_fence(store),
+            generation: self.projection_state.generation,
         }
     }
     /// What a read of this room needs to apply expiry at its own time.
@@ -2348,6 +2431,7 @@ impl ChannelState {
             ttl: self.lifetimes_in_force(),
             fence: self.retention_fence(),
             walk: self.walk_fence(0),
+            generation: self.projection_state.generation,
         }
     }
     /// A cleanup pass of `store` walked everything due and removed it: no stored item of it is
@@ -2360,6 +2444,7 @@ impl ChannelState {
     /// fences again, and removes it.
     pub(super) fn note_covered(&mut self) {
         self.projection_state.clean[0] = false;
+        self.projection_state.walk_after = [None; 2];
     }
 }
 impl ChannelState {
@@ -2377,7 +2462,8 @@ impl ChannelState {
         }
         let snapshot = store.snapshot()?;
         let age = self.place_age_in(Transaction::Snapshot(&snapshot), entry)?;
-        Ok(owed_window(entry, now, self.expiry(), age))
+        let read = entry_store::fence_snapshot(&snapshot, &self.sek, &self.channel_id);
+        owed_window(entry, now.max(self.now_hint), self.expiry(), age, &read)
     }
 
     /// The row to write for a body-less signed message as its effect lands: `(created, expires,
@@ -2496,12 +2582,13 @@ pub(super) fn owed_window(
     entry: &Entry,
     now: u64,
     expiry: Expiry,
-    (kind, first_seen): (usize, u64),
-) -> Option<(u64, u64)> {
+    (kind, first_seen, arrival): (usize, u64, u64),
+    read: &impl crate::node::retention::FenceRead,
+) -> Result<Option<(u64, u64)>> {
     let created = entry.skeleton.claimed_ms;
     let base = created.min(first_seen);
-    if expiry.expired(kind, base, first_seen, now) {
-        return None;
+    if expiry.expired(kind, base, first_seen, arrival, now, read)? {
+        return Ok(None);
     }
     let ttl = expiry.ttl[kind];
     let expires = if ttl == 0 {
@@ -2509,7 +2596,7 @@ pub(super) fn owed_window(
     } else {
         base.saturating_add(ttl.saturating_mul(1_000))
     };
-    Some((created, expires))
+    Ok(Some((created, expires)))
 }
 
 /// `VOX_TEST_OWED_ROW=unwritten` (ADR-008 LS-33, proofs only): a signed message whose body has

@@ -18,6 +18,8 @@
 
 use std::path::Path;
 
+use crate::cbor::{Decoder, Encoder};
+use crate::error::{Error, Result};
 use crate::hash::Digest32;
 
 /// One hour, one week and one month, in seconds — the durations the product offers by name.
@@ -221,6 +223,8 @@ pub(crate) struct Tracked {
     pub log_id: u64,
     /// When this node first saw it, milliseconds since the Unix epoch.
     pub first_seen_ms: u64,
+    /// Monotonic local first-receipt sequence; zero is a fact predating sequencing.
+    pub arrival: u64,
     /// The author's claimed time in milliseconds, once this node has read it.
     pub claimed_ms: Option<u64>,
     /// Its plaintext cache row, once rendered.
@@ -242,118 +246,169 @@ impl Tracked {
     }
 }
 
-/// What one lengthening keeps expired at this node, for one kind (messages or Session steps).
-///
-/// When a longer lifetime replaces a shorter one, what the shorter one had made due here stays
-/// due: a row aged from at or before `floor` (the instant the shorter lifetime last reached) that
-/// this node had first seen by `seen_by` (the instant the shorter lifetime stopped being in force
-/// here). A row that first reaches this node later was never hidden here, and the longer lifetime
-/// keeps it.
+/// One retention rectangle: ages through `floor`, first receipts through `seen_by`.
+/// Legacy rectangles use wall first-sight milliseconds; new rectangles use arrival sequences.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Pair {
     pub floor: u64,
     pub seen_by: u64,
 }
 
-impl Pair {
-    fn covers(self, base: u64, first_seen: u64) -> bool {
-        base <= self.floor && (first_seen <= self.seen_by || edge_mutant(EdgeMutant::Seen))
-    }
-    /// Whether this pair keeps expired everything `other` does.
-    fn dominates(self, other: Self) -> bool {
-        self.floor >= other.floor && self.seen_by >= other.seen_by
-    }
-}
-
-/// How many lengthenings one kind's fence holds apart; past it, the two oldest are merged.
+/// The legacy descriptor's format bound, not a limit on new lengthenings.
 pub(crate) const FENCE_PAIRS: usize = 8;
 
-/// What all lengthenings here keep expired, for one kind: a row stays expired if any of its pairs
-/// covers it. Pairs no other pair dominates, oldest (`seen_by`) first; none: nothing fenced.
+/// Reads an exact sequence frontier from the caller's pinned storage generation.
+pub(crate) trait FenceRead {
+    fn fence_floor(&self, root: u64, arrival: u64) -> Result<Option<u64>>;
+}
+
+/// A committed exact frontier and, during a lengthening, its one uncommitted rectangle.
+/// Old wall-time rectangles apply only to legacy sequence-zero facts, never new receipts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Fence {
     pairs: [Pair; FENCE_PAIRS],
     len: u8,
+    root: u64,
+    indexed_reach: u64,
+    pending: Option<Pair>,
 }
 
 impl Fence {
-    pub fn pairs(&self) -> &[Pair] {
+    fn pairs(&self) -> &[Pair] {
         &self.pairs[..usize::from(self.len)]
     }
-    /// A saved fence, refused unless it is what [`Self::add`] keeps: at most [`FENCE_PAIRS`]
-    /// pairs, each reaching some age, oldest first, none dominating another.
+    /// Decode only the old conservative wall-time representation.
     pub fn from_pairs(pairs: &[Pair]) -> Option<Self> {
-        let kept = pairs.len() <= FENCE_PAIRS
-            && pairs.iter().all(|pair| pair.floor != 0)
-            && pairs
+        if pairs.len() > FENCE_PAIRS
+            || pairs.iter().any(|pair| pair.floor == 0)
+            || !pairs
                 .windows(2)
-                .all(|w| w[0].seen_by < w[1].seen_by && w[0].floor > w[1].floor);
+                .all(|w| w[0].seen_by < w[1].seen_by && w[0].floor > w[1].floor)
+        {
+            return None;
+        }
         let mut fence = Self::default();
-        fence.pairs[..pairs.len().min(FENCE_PAIRS)]
-            .copy_from_slice(&pairs[..pairs.len().min(FENCE_PAIRS)]);
-        fence.len = pairs.len().min(FENCE_PAIRS) as u8;
-        kept.then_some(fence)
+        fence.pairs[..pairs.len()].copy_from_slice(pairs);
+        fence.len = pairs.len() as u8;
+        Some(fence)
     }
-    /// Whether a row aged from `base` and first seen here at `first_seen` stays expired.
-    pub fn covers(&self, base: u64, first_seen: u64) -> bool {
-        self.covering(base, first_seen).is_some()
+    /// A bounded, versioned committed descriptor. Pending writes cannot escape into saved state.
+    pub fn write(&self, e: &mut Encoder) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(Error::MalformedAtRest("uncommitted retention frontier"));
+        }
+        e.array(4)
+            .uint(1)
+            .uint(self.root)
+            .uint(self.indexed_reach)
+            .array(usize::from(self.len));
+        for pair in self.pairs() {
+            e.array(2).uint(pair.floor).uint(pair.seen_by);
+        }
+        Ok(())
     }
-    /// The floor of a pair that keeps the row expired.
-    pub fn covering(&self, base: u64, first_seen: u64) -> Option<u64> {
+    pub fn read(d: &mut Decoder<'_>) -> Result<Self> {
+        if d.array()? != 4 || d.uint()? != 1 {
+            return Err(Error::MalformedAtRest("retention frontier format"));
+        }
+        let root = d.uint()?;
+        let indexed_reach = d.uint()?;
+        if root == 0 && indexed_reach != 0 {
+            return Err(Error::MalformedAtRest("retention frontier root"));
+        }
+        let len = d.array()?;
+        if len > FENCE_PAIRS {
+            return Err(Error::MalformedAtRest("retention legacy fence bound"));
+        }
+        let mut pairs = [Pair::default(); FENCE_PAIRS];
+        for pair in &mut pairs[..len] {
+            if d.array()? != 2 {
+                return Err(Error::MalformedAtRest("retention legacy pair arity"));
+            }
+            *pair = Pair {
+                floor: d.uint()?,
+                seen_by: d.uint()?,
+            };
+        }
+        let mut fence = Self::from_pairs(&pairs[..len])
+            .ok_or(Error::MalformedAtRest("retention legacy fence"))?;
+        fence.root = root;
+        fence.indexed_reach = indexed_reach;
+        Ok(fence)
+    }
+    pub fn covers(
+        &self,
+        base: u64,
+        first_seen_ms: u64,
+        arrival: u64,
+        read: &impl FenceRead,
+    ) -> Result<bool> {
+        Ok(self.covering(base, first_seen_ms, arrival, read)?.is_some())
+    }
+    /// The greatest covered floor, taking the exact union of old and new semantics.
+    pub fn covering(
+        &self,
+        base: u64,
+        first_seen_ms: u64,
+        arrival: u64,
+        read: &impl FenceRead,
+    ) -> Result<Option<u64>> {
+        let ignore_seen = edge_mutant(EdgeMutant::Seen);
+        let legacy = self
+            .pairs()
+            .iter()
+            .filter(|pair| ignore_seen || (arrival == 0 && first_seen_ms <= pair.seen_by))
+            .map(|pair| pair.floor)
+            .max();
+        let pending = self
+            .pending
+            .filter(|pair| arrival <= pair.seen_by || ignore_seen)
+            .map(|pair| pair.floor);
+        let indexed = if self.root == 0 {
+            None
+        } else {
+            read.fence_floor(self.root, if ignore_seen { 0 } else { arrival })?
+        };
+        Ok(legacy
+            .max(pending)
+            .max(indexed)
+            .filter(|floor| base <= *floor))
+    }
+    pub fn reach(&self) -> Option<u64> {
         self.pairs()
             .iter()
-            .find(|pair| pair.covers(base, first_seen))
             .map(|pair| pair.floor)
+            .max()
+            .max((self.root != 0).then_some(self.indexed_reach))
+            .max(self.pending.map(|pair| pair.floor))
     }
-    /// The newest age any pair reaches.
-    pub fn reach(&self) -> Option<u64> {
-        self.pairs().iter().map(|pair| pair.floor).max()
+    pub(crate) fn root(&self) -> u64 {
+        self.root
     }
-    /// Keep `new` expired too. A pair another dominates is dropped; past [`FENCE_PAIRS`], the two
-    /// oldest become one that covers both (and may cover a late arrival neither did).
-    pub fn add(&mut self, new: Pair) {
-        if new.floor == 0 {
-            return;
-        }
-        let mut pairs: Vec<Pair> = self.pairs().to_vec();
-        if edge_mutant(EdgeMutant::Merged) {
-            pairs = vec![pairs.iter().fold(new, |a, b| Pair {
-                floor: a.floor.max(b.floor),
-                seen_by: a.seen_by.max(b.seen_by),
-            })];
-        } else if !pairs.iter().any(|pair| pair.dominates(new)) {
-            pairs.retain(|pair| !new.dominates(*pair));
-            pairs.push(new);
-            pairs.sort_by_key(|pair| (pair.seen_by, pair.floor));
-            while pairs.len() > FENCE_PAIRS {
-                let merged = Pair {
-                    floor: pairs[0].floor.max(pairs[1].floor),
-                    seen_by: pairs[0].seen_by.max(pairs[1].seen_by),
-                };
-                pairs.drain(..2);
-                pairs.retain(|pair| !merged.dominates(*pair));
-                pairs.insert(0, merged);
-                pairs.sort_by_key(|pair| (pair.seen_by, pair.floor));
-            }
-        }
-        *self = Self::default();
-        for (slot, pair) in self.pairs.iter_mut().zip(&pairs) {
-            *slot = *pair;
-        }
-        self.len = pairs.len() as u8;
+    pub(crate) fn pending(&self) -> Option<Pair> {
+        self.pending
+    }
+    pub(crate) fn committed(mut self, root: u64, floor: u64) -> Self {
+        self.pending = None;
+        self.indexed_reach = if self.root == 0 {
+            floor
+        } else {
+            self.indexed_reach.max(floor)
+        };
+        self.root = root;
+        self
     }
 }
 
-/// The fences in force, `[messages, Session steps]`, when the lifetimes last projected here were
-/// `projected` (with the fences `fence` they kept) and the lifetimes now in force are `current`.
-/// The shorter lifetime was in force here until `until`: the switch's instant, or, for a node
-/// that stopped under it, the instant it stopped. A kind whose lifetime grew (or became
-/// unlimited) gets the pair `floor = until − shorter`, `seen_by = until`.
+/// Add the shorter lifetime's exact arrival-bounded rectangle. The previous descriptor must
+/// be committed before another lengthening; storage persists this pending interval atomically
+/// with the projection state.
 pub(crate) fn lengthened(
     fence: [Fence; 2],
     projected: Option<[u64; 3]>,
     current: [u64; 2],
-    until: u64,
+    until_ms: u64,
+    seen_by_sequence: u64,
 ) -> [Fence; 2] {
     let Some(old) = projected else {
         return fence;
@@ -361,9 +416,18 @@ pub(crate) fn lengthened(
     let mut fence = fence;
     for ((fence, was), now) in fence.iter_mut().zip(old).zip(current) {
         if longer(was, now) {
-            fence.add(Pair {
-                floor: until.saturating_sub(was.saturating_mul(1_000)),
-                seen_by: until,
+            assert!(
+                fence.pending.is_none(),
+                "lengthening an uncommitted retention fence"
+            );
+            let floor = until_ms.saturating_sub(was.saturating_mul(1_000));
+            fence.pending = Some(Pair {
+                floor: if edge_mutant(EdgeMutant::Merged) {
+                    fence.reach().map_or(floor, |reach| reach.max(floor))
+                } else {
+                    floor
+                },
+                seen_by: seen_by_sequence,
             });
         }
     }
@@ -380,16 +444,29 @@ pub(crate) fn longer(was: u64, now: u64) -> bool {
 pub(crate) struct Expiry {
     pub ttl: [u64; 2],
     pub fence: [Fence; 2],
+    /// Committed policy/fence revision captured with these lifetimes.
+    pub generation: u64,
 }
 
 impl Expiry {
-    /// Whether something of `kind` (0 messages and Session records, 1 Session steps), aged from
-    /// `base` and first seen here at `first_seen`, has expired by `now`.
-    pub fn expired(&self, kind: usize, base: u64, first_seen: u64, now: u64) -> bool {
+    /// Whether a row of `kind` (0 messages and Session records, 1 Session steps) is expired.
+    pub fn expired(
+        &self,
+        kind: usize,
+        base: u64,
+        first_seen_ms: u64,
+        arrival: u64,
+        now: u64,
+        read: &impl FenceRead,
+    ) -> Result<bool> {
         let ttl = self.ttl[kind];
-        (ttl != 0 && base <= now.saturating_sub(ttl.saturating_mul(1_000)))
-            || (self.fence[kind].covers(base, first_seen)
-                && !edge_mutant(EdgeMutant::PrivateUnfenced))
+        if ttl != 0 && base <= now.saturating_sub(ttl.saturating_mul(1_000)) {
+            return Ok(true);
+        }
+        if edge_mutant(EdgeMutant::PrivateUnfenced) {
+            return Ok(false);
+        }
+        self.fence[kind].covers(base, first_seen_ms, arrival, read)
     }
 }
 

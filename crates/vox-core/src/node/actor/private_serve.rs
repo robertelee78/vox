@@ -25,6 +25,7 @@ pub(crate) struct PrivateServing {
     incarnation: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
     secret_work: Arc<tokio::sync::RwLock<()>>,
     authority: computer::ComputerAuthority,
+    clock: crate::time::MillisClock,
 }
 
 impl Node {
@@ -43,6 +44,7 @@ impl Node {
                     incarnation: self.trust_incarnation,
                     secret_work: Arc::clone(&self.secret_work),
                     authority,
+                    clock: Arc::clone(&self.millis_clock),
                 })
             });
         self.serving.set_private(private);
@@ -357,6 +359,7 @@ async fn native(
         private.incarnation,
         private.authority.clone(),
     );
+    let clock = Arc::clone(&private.clock);
     let worker = Arc::clone(&store);
     let ran = tokio::task::spawn_blocking(move || -> crate::error::Result<Ran> {
         let (_lease, _publication, _charge, _job) = (lease, publication, charge, job);
@@ -379,6 +382,7 @@ async fn native(
         let owner = Arc::new(());
         let pending = {
             let mut room = shared.blocking_lock();
+            room.observe_retention_now(&store, clock())?;
             if looks {
                 // Looking takes no publication ownership: nothing to wait for, nothing held.
                 let Native::Discover { before, floor, .. } = work else {

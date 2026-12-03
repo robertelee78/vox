@@ -261,6 +261,7 @@ pub(crate) struct SemanticProjection {
     /// covered is expired on arrival when it is read here; one that cannot be read is stored and
     /// clears the room's "clean" mark (`covered`), so cleanup removes it.
     fence: [crate::node::retention::Fence; 2],
+    retention_generation: u64,
     governance_current: bool,
     held: BTreeMap<Digest32, (u64, u64)>,
     now: u64,
@@ -303,6 +304,7 @@ impl SemanticProjection {
                 channel.effective_step_retention(),
             ),
             fence: channel.retention_fence(),
+            retention_generation: channel.projection_state.generation,
             held: channel
                 .authors
                 .keys()
@@ -319,7 +321,14 @@ impl SemanticProjection {
                 })
                 .collect(),
             governance_current: channel.governance_display_current(now),
-            now,
+            now: now.max(
+                retention_clock::read_snapshot(
+                    &store.snapshot()?,
+                    &channel.sek,
+                    &channel.channel_id,
+                )?
+                .observed_ms,
+            ),
             maintenance_now: channel.now_hint,
             unheld: BTreeSet::new(),
             rows: Vec::new(),
@@ -692,7 +701,12 @@ impl SemanticProjection {
         let base = created.min(first_seen);
         // What a lengthening keeps expired here stays so however its body comes back. This
         // node's own fact, not the room's policy: it needs no current governance.
-        if self.fence[usize::from(steps)].covers(base, first_seen) {
+        if self.fence[usize::from(steps)].covers(
+            base,
+            first_seen,
+            tracked.map_or(u64::MAX, |tracked| tracked.arrival),
+            &self.entries.in_batch(batch, sek, &self.room)?,
+        )? {
             return Ok(true);
         }
         if !self.governance_current {
@@ -716,6 +730,8 @@ impl SemanticProjection {
         if !self.expired(batch, sek, entry, created)? {
             return Ok(false);
         }
+        retention_clock::observe(batch, sek, &self.room, self.now)?;
+        batch.ruled();
         let hash = entry.entry_hash();
         self.retention_rendered(batch, sek, &hash, created, None)?;
         self.expired.extend(
@@ -741,7 +757,7 @@ impl SemanticProjection {
         let saved = batch
             .get_segment(&self.room, SegmentKind::Index, log)?
             .ok_or(Error::MalformedAtRest("sparse Content age missing"))?;
-        let (source_seen, source_steps) =
+        let (source_seen, source_steps, source_arrival) =
             parse_first_seen(&open_segment(sek, SegmentKind::Index, log, &saved)?)?;
         let previous = self
             .entries
@@ -768,6 +784,7 @@ impl SemanticProjection {
             log_id: log,
             steps,
             first_seen_ms,
+            arrival: previous.map_or(source_arrival, |tracked| tracked.arrival),
             claimed_ms: previous
                 .and_then(|tracked| tracked.claimed_ms)
                 .or_else(|| steps.then_some(entry.skeleton.claimed_ms)),
@@ -775,12 +792,17 @@ impl SemanticProjection {
             returned: previous.is_some_and(|tracked| tracked.returned),
         };
         // The same test the cleanup walk applies to this stored fact (`next_due`).
-        self.covered |= self.fence[usize::from(steps)].covers(tracked.base(), first_seen_ms);
+        self.covered |= self.fence[usize::from(steps)].covers(
+            tracked.base(),
+            first_seen_ms,
+            tracked.arrival,
+            &self.entries.in_batch(batch, sek, &self.room)?,
+        )?;
         let age = seal_segment(
             sek,
             SegmentKind::Index,
             log,
-            &first_seen_bytes(first_seen_ms, steps),
+            &first_seen_bytes(first_seen_ms, steps, tracked.arrival),
         )?;
         batch.put_segment(&self.room, SegmentKind::Index, log, &age)?;
         let mut index = self.entries.write(batch, sek, &self.room)?;
@@ -807,11 +829,12 @@ impl SemanticProjection {
         if steps {
             self.step_bodies.push(hash);
         }
+        let arrival = retention_clock::arrive_for_log(batch, sek, &self.room, log, self.now)?;
         let age = seal_segment(
             sek,
             SegmentKind::Index,
             log,
-            &first_seen_bytes(self.now, steps),
+            &first_seen_bytes(arrival.first_seen_ms, steps, arrival.sequence),
         )?;
         batch.put_segment(&self.room, SegmentKind::Index, log, &age)?;
         let mut index = self.entries.write(batch, sek, &self.room)?;
@@ -820,7 +843,8 @@ impl SemanticProjection {
             Some(Tracked {
                 log_id: log,
                 steps,
-                first_seen_ms: self.now,
+                first_seen_ms: arrival.first_seen_ms,
+                arrival: arrival.sequence,
                 claimed_ms: steps.then_some(entry.skeleton.claimed_ms),
                 cache_id: None,
                 returned: false,
@@ -882,6 +906,10 @@ impl SemanticProjection {
             let mut batch = store.batch()?;
             batch.derived();
             SelectedReceiverInput::check(&batch)?;
+            if !retention_clock::matches_policy(&batch, sek, &self.room, self.retention_generation)?
+            {
+                return Err(Error::StreamRefused(crate::node::api::HISTORY_REFRESHING));
+            }
             let mut pruned = 0;
             let mut display_changed = false;
             for (hash, tracked) in &self.expired {
@@ -923,7 +951,7 @@ impl SemanticProjection {
                     sek,
                     SegmentKind::Index,
                     tracked.log_id,
-                    &first_seen_bytes(tracked.first_seen_ms, tracked.steps),
+                    &first_seen_bytes(tracked.first_seen_ms, tracked.steps, tracked.arrival),
                 )?;
                 batch.put_segment(&self.room, SegmentKind::Index, tracked.log_id, &age)?;
                 if let Some(cache) = tracked.cache_id {

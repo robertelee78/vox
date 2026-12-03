@@ -616,6 +616,9 @@ impl ChannelState {
         max_bytes: usize,
         now: u64,
     ) -> Answer<Reply> {
+        let now = self
+            .observe_retention_now(store, now)
+            .map_err(Failure::Storage)?;
         let resource = self.history_read_resource();
         if self.poisoned.get()
             && !resource
@@ -626,9 +629,9 @@ impl ChannelState {
         }
         let result = match resource {
             Some(resource) => resource
-                .with_snapshot(
-                    |_, view, _| Ok(self.session_query_view(view, query, max_bytes, now)),
-                )
+                .with_snapshot_at(now, |_, view, _, at| {
+                    Ok(self.session_query_view(view, query, max_bytes, at))
+                })
                 .map_err(Failure::Storage)
                 .and_then(|answer| answer),
             None => self

@@ -1275,6 +1275,8 @@ impl PendingText {
                     index.seal()?;
                 }
             }
+            let arrival =
+                retention_clock::arrive_for_log(&mut batch, sek, &self.room, id, self.now_millis)?;
             if keep_log {
                 let log = seal_segment(sek, SegmentKind::LogDb, id, &entry.to_wire())?;
                 batch.put_segment(&self.room, SegmentKind::LogDb, id, &log)?;
@@ -1291,7 +1293,7 @@ impl PendingText {
                     sek,
                     SegmentKind::Index,
                     id,
-                    &first_seen_bytes(self.now_millis, false),
+                    &first_seen_bytes(arrival.first_seen_ms, false, arrival.sequence),
                 )?;
                 batch.put_segment(&self.room, SegmentKind::LogDb, id, &log)?;
                 batch.put_segment(&self.room, SegmentKind::KeyMaterial, SEG_SENDER, &sender)?;
@@ -1301,7 +1303,8 @@ impl PendingText {
                     entry.entry_hash(),
                     Some(Tracked {
                         log_id: id,
-                        first_seen_ms: self.now_millis,
+                        first_seen_ms: arrival.first_seen_ms,
+                        arrival: arrival.sequence,
                         steps: false,
                         claimed_ms: Some(self.now_millis),
                         cache_id: None,
@@ -1335,7 +1338,7 @@ impl PendingText {
                     sek,
                     SegmentKind::Index,
                     id,
-                    &first_seen_bytes(self.now_millis, false),
+                    &first_seen_bytes(arrival.first_seen_ms, false, arrival.sequence),
                 )?;
                 batch.put_segment(&self.room, SegmentKind::LogDb, id, &log)?;
                 batch.put_segment(&self.room, SegmentKind::PlaintextCache, id, &cache)?;
@@ -1347,7 +1350,8 @@ impl PendingText {
                     entry.entry_hash(),
                     Some(Tracked {
                         log_id: id,
-                        first_seen_ms: self.now_millis,
+                        first_seen_ms: arrival.first_seen_ms,
+                        arrival: arrival.sequence,
                         steps: false,
                         claimed_ms: Some(self.now_millis),
                         cache_id: Some(id),

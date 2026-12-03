@@ -418,6 +418,9 @@ impl ChannelState {
         query: Query,
         now: u64,
     ) -> std::result::Result<Reply, String> {
+        let now = self
+            .observe_retention_now(store, now)
+            .map_err(|error| error.to_string())?;
         let resource = self.history_read_resource();
         if self.poisoned.get()
             && !resource
@@ -427,8 +430,8 @@ impl ChannelState {
             return Err(self.save_failure().to_string());
         }
         let result = match resource {
-            Some(resource) => resource.with_snapshot(|_, view, retention| {
-                self.session_activity_query_view(view, query, now, retention)
+            Some(resource) => resource.with_snapshot_at(now, |_, view, retention, at| {
+                self.session_activity_query_view(view, query, at, retention)
             }),
             None => self
                 .entries
@@ -584,7 +587,16 @@ impl ChannelState {
                         )?
                         .ok_or_else(bad)?;
                     let saved = self.read_private(arrival, &sealed)?;
-                    if super::super::private_session::expired(&saved, now, retention.at()) {
+                    if super::super::private_session::expired(
+                        &saved,
+                        now,
+                        retention.at(),
+                        &super::super::entry_store::fence_snapshot(
+                            snapshot,
+                            view.key(),
+                            &self.channel_id,
+                        ),
+                    )? {
                         return Err(Error::StreamRefused(REFRESHING));
                     }
                     let row = saved.row.ok_or_else(bad)?;

@@ -9,6 +9,11 @@ pub(crate) const DUE_ENTRIES: usize = 64;
 pub(crate) const DUE_PAYLOAD_BYTES: usize = 1024 * 1024;
 const DUE_BYTES: usize = 16 * 1024;
 
+/// Last inspected `(age base, hash)` per fence kind, scoped by the saved policy generation.
+pub(crate) type RetentionCursor = [Option<(u64, Digest32)>; 2];
+/// Selected due rows, remaining work, and the next bounded scan cursor.
+type RetentionDue = (Vec<(Digest32, Tracked)>, bool, RetentionCursor);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Roots {
     hash: u64,
@@ -52,28 +57,28 @@ fn read_option(d: &mut Decoder<'_>) -> Result<Option<u64>> {
         _ => Err(invalid("retention optional id")),
     }
 }
-/// Six fields; a message that came back carries a seventh, `1` (ADR-053 MP-11). A fact written
-/// before that, or of any other message, has six and reads as not returned.
+/// New facts have eight fields, including the explicit returned flag and arrival sequence.
+/// Legacy six/seven-field facts retain their original meaning and sequence zero.
 pub(super) fn write_fact(t: Tracked, e: &mut Encoder) {
-    e.array(if t.returned { 7 } else { 6 })
-        .uint(5)
-        .uint(t.log_id)
-        .uint(t.first_seen_ms);
+    e.array(8).uint(5).uint(t.log_id).uint(t.first_seen_ms);
     option(e, t.claimed_ms);
     option(e, t.cache_id);
-    e.uint(u64::from(t.steps));
-    if t.returned {
-        e.uint(1);
-    }
+    e.uint(u64::from(t.steps))
+        .uint(u64::from(t.returned))
+        .uint(t.arrival);
 }
 pub(super) fn read_fact(d: &mut Decoder<'_>, arity: usize) -> Result<Tracked> {
+    if !matches!(arity, 6..=8) {
+        return Err(invalid("retention fact arity"));
+    }
     let t = Tracked {
         log_id: d.uint()?,
         first_seen_ms: d.uint()?,
         claimed_ms: read_option(d)?,
         cache_id: read_option(d)?,
         steps: flag(d)?,
-        returned: arity == 7 && flag(d)?,
+        returned: arity >= 7 && flag(d)?,
+        arrival: if arity == 8 { d.uint()? } else { 0 },
     };
     if t.log_id == 0 || t.cache_id == Some(0) {
         return Err(invalid("retention zero location"));
@@ -118,48 +123,34 @@ fn get(
         .map(fact)
         .transpose()
 }
-/// The first row after `after` due by lifetime (aged at or before `cutoff`) or kept expired by
-/// `fence`. A row the fence reaches by age but first seen here after it was set arrived late and
-/// is walked past: the longer lifetime keeps it.
-fn next_due(
+/// One age-index head, with no walk over first-sight exceptions.
+fn next_age(
     source: &Source<'_>,
     sek: &Sek,
     room: &Digest32,
     root: u64,
     after: Option<Key>,
-    cutoff: Option<u64>,
-    fence: Fence,
+    reach: Option<u64>,
 ) -> Result<Option<(Key, Tracked)>> {
-    let Some(reach) = cutoff.max(fence.reach()) else {
+    let Some(reach) = reach else {
         return Ok(None);
     };
-    let mut key = match after {
-        Some(k) => match successor(k) {
-            Some(k) => k,
+    let key = match after {
+        Some(key) => match successor(key) {
+            Some(key) => key,
             None => return Ok(None),
         },
         None => [0; 64],
     };
-    loop {
-        let Some((found, value)) = source.first(sek, room, root, &key, 0)? else {
-            return Ok(None);
-        };
-        let (base, _) = age_parts(found)?;
-        let t = fact(value)?;
-        if base != t.base() {
-            return Err(invalid("retention age differs"));
-        }
-        if base > reach {
-            return Ok(None);
-        }
-        if cutoff.is_some_and(|cutoff| base <= cutoff) || fence.covers(base, t.first_seen_ms) {
-            return Ok(Some((found, t)));
-        }
-        key = match successor(found) {
-            Some(k) => k,
-            None => return Ok(None),
-        };
+    let Some((key, value)) = source.first(sek, room, root, &key, 0)? else {
+        return Ok(None);
+    };
+    let (base, _) = age_parts(key)?;
+    let tracked = fact(value)?;
+    if base != tracked.base() {
+        return Err(invalid("retention age differs"));
     }
+    Ok((base <= reach).then_some((key, tracked)))
 }
 /// The newest due age by lifetime.
 fn cutoff(now: u64, ttl: u64) -> Option<u64> {
@@ -176,49 +167,67 @@ fn due(
     step_ttl: u64,
     fence: [Fence; 2],
     limit: usize,
-) -> Result<(Vec<(Digest32, Tracked)>, bool)> {
-    let mut after = None;
+    mut cursor: RetentionCursor,
+) -> Result<RetentionDue> {
     let limit = limit
         .min(DUE_ENTRIES)
         .min(DUE_BYTES / std::mem::size_of::<(Digest32, Tracked)>());
     let mut rows = Vec::new();
+    // TTL selection always starts at the current heads. A fence cursor must never hide
+    // rows newly made due by an advancing clock.
+    let mut after = None;
     loop {
-        let regular = next_due(
-            source,
-            sek,
-            room,
-            roots.age,
-            after,
-            cutoff(now, ttl),
-            fence[0],
-        )?;
-        let steps = next_due(
-            source,
-            sek,
-            room,
-            roots.steps,
-            after,
-            cutoff(now, step_ttl),
-            fence[1],
-        )?;
+        let regular = next_age(source, sek, room, roots.age, after, cutoff(now, ttl))?;
+        let steps = next_age(source, sek, room, roots.steps, after, cutoff(now, step_ttl))?;
         let next = match (regular, steps) {
             (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
             (a, None) => a,
             (None, b) => b,
         };
-        let Some((key, t)) = next else {
-            return Ok((rows, false));
+        let Some((key, tracked)) = next else {
+            break;
         };
-        if rows.len() >= limit {
-            return Ok((rows, true));
+        if rows.len() == limit {
+            return Ok((rows, true, cursor));
         }
         let (_, hash) = age_parts(key)?;
-        if get(source, sek, room, roots, &hash)? != Some(t) {
+        if get(source, sek, room, roots, &hash)? != Some(tracked) {
             return Err(invalid("retention age locator differs"));
         }
-        rows.push((hash, t));
+        rows.push((hash, tracked));
         after = Some(key);
     }
+    let read = retention_frontier::Reader::new(source, sek, room);
+    let mut more = false;
+    for (kind, root) in [roots.age, roots.steps].into_iter().enumerate() {
+        let mut exhausted = false;
+        for _ in 0..DUE_ENTRIES {
+            let after = cursor[kind].map(|(base, hash)| age_key(base, hash));
+            let Some((key, tracked)) =
+                next_age(source, sek, room, root, after, fence[kind].reach())?
+            else {
+                exhausted = true;
+                break;
+            };
+            let (base, hash) = age_parts(key)?;
+            if fence[kind].covers(base, tracked.first_seen_ms, tracked.arrival, &read)?
+                && !rows.iter().any(|(selected, _)| *selected == hash)
+            {
+                // Never advance over a covered row the caller has not received.
+                if rows.len() == limit {
+                    break;
+                }
+                if get(source, sek, room, roots, &hash)? != Some(tracked) {
+                    return Err(invalid("retention age locator differs"));
+                }
+                rows.push((hash, tracked));
+            }
+            cursor[kind] = Some((base, hash));
+        }
+        more |= !exhausted;
+    }
+    rows.sort_unstable_by_key(|(hash, tracked)| (tracked.base(), *hash));
+    Ok((rows, more, cursor))
 }
 
 impl Write<'_, '_> {
@@ -242,6 +251,36 @@ impl Write<'_, '_> {
         )?;
         if old == value {
             return Ok(());
+        }
+        // A refill can reveal an older base behind a durable fence-walk cursor. Reset it
+        // in this same batch, but not for cache-only updates or ordinary uncovered arrivals.
+        if let Some(new) = value.filter(|new| {
+            old.is_none_or(|old| {
+                old.base() != new.base()
+                    || old.first_seen_ms != new.first_seen_ms
+                    || old.arrival != new.arrival
+                    || old.steps != new.steps
+            })
+        }) {
+            if let Some(saved) = self
+                .directory
+                .restart
+                .as_ref()
+                .and_then(|restart| restart.projection.as_deref())
+            {
+                let mut state = super::super::history::State::from_bytes(saved)?;
+                if state.walk_after != [None; 2]
+                    && state.fence[usize::from(new.steps)].covers(
+                        new.base(),
+                        new.first_seen_ms,
+                        new.arrival,
+                        self,
+                    )?
+                {
+                    state.walk_after = [None; 2];
+                    self.note_projection(state.to_bytes()?)?;
+                }
+            }
         }
         if let Some(old) = old {
             let key = age_key(old.base(), hash);
@@ -298,6 +337,9 @@ impl View<'_, '_> {
     }
 }
 impl Read<'_> {
+    pub(crate) fn retention_ready(&self) -> bool {
+        self.directory.retention_stage == 2
+    }
     pub(crate) fn retention(&self, hash: &Digest32) -> Result<Option<Tracked>> {
         if self.directory.retention_stage != 2 {
             return Err(invalid("retention index not ready"));
@@ -317,7 +359,8 @@ impl Read<'_> {
         step_ttl: u64,
         fence: [Fence; 2],
         limit: usize,
-    ) -> Result<(Vec<(Digest32, Tracked)>, bool)> {
+        cursor: RetentionCursor,
+    ) -> Result<RetentionDue> {
         if self.directory.retention_stage != 2 {
             return Err(invalid("retention index not ready"));
         }
@@ -331,11 +374,60 @@ impl Read<'_> {
             step_ttl,
             fence,
             limit,
+            cursor,
         )
     }
 }
 impl RenderView<'_> {
     pub(crate) fn retention(&self, hash: &Digest32) -> Result<Option<Tracked>> {
         self.order.read.retention(hash)
+    }
+}
+
+impl Read<'_> {
+    /// The next TTL crossing strictly after an already durable observation. Two age-index
+    /// seeks suffice; fences may make a crossing redundant, but never require a row scan.
+    pub(crate) fn next_retention_expiry(
+        &self,
+        after_ms: u64,
+        ttl: [u64; 2],
+    ) -> Result<Option<u64>> {
+        if self.directory.retention_stage != 2 {
+            return Err(invalid("retention index not ready"));
+        }
+        if after_ms == u64::MAX {
+            return Ok(None);
+        }
+        let roots = self.directory.active.retained;
+        let source = self.source();
+        let mut next: Option<u64> = None;
+        for (root, ttl) in [(roots.age, ttl[0]), (roots.steps, ttl[1])] {
+            if ttl == 0 {
+                continue;
+            }
+            let lifetime = ttl.saturating_mul(1_000);
+            // Skip every hash at the last crossed age, not merely the first such row.
+            // Before one lifetime has elapsed, age zero still has a future crossing.
+            let base = if after_ms < lifetime {
+                0
+            } else {
+                after_ms - lifetime + 1
+            };
+            let Some((key, value)) =
+                source.first(self.sek, self.channel, root, &age_key(base, [0; 32]), 0)?
+            else {
+                continue;
+            };
+            let (base, hash) = age_parts(key)?;
+            let tracked = fact(value)?;
+            if base != tracked.base()
+                || get(&source, self.sek, self.channel, roots, &hash)? != Some(tracked)
+            {
+                return Err(invalid("retention age locator differs"));
+            }
+            let expires = base.saturating_add(lifetime);
+            next = Some(next.map_or(expires, |next| next.min(expires)));
+        }
+        Ok(next)
     }
 }

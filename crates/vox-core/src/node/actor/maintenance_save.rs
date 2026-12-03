@@ -274,6 +274,13 @@ impl Work {
         now: crate::time::Ms,
         fresh: crate::time::Ms,
     ) -> crate::error::Result<Prepared> {
+        if matches!(
+            &self,
+            Self::Session(_) | Self::DirectSession(_) | Self::Private(_) | Self::Read(_)
+        ) && !channel.history_publication_busy(store)?
+        {
+            channel.observe_retention_now(store, fresh.get())?;
+        }
         Ok(match self {
             Self::Projection(work) => Prepared::Projection(Box::new(
                 channel.prepare_pending_projection(store, owner, work, now)?,
