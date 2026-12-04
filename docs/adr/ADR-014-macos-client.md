@@ -297,36 +297,44 @@ F-9–F-11; RR-1, RR-3, RR-4 (RR-2 is the daemon's); D-3; L-1–L-10; W-1–W-6;
     newer marker at startup (ADR-026 F-3), so a plain swap would also have left him with a Vox
     that does not start. Data-root formats by the release that introduced them: 1 at v0.4.1,
     2 at v0.4.4, 3 at v0.4.5, 4 at v0.4.6, 5 at v0.4.37.
+  - *What the decider wants from a rollback.* "the biggest thing that I care about with a
+    rollback is new messages from that point forward working again"; "I don't really care
+    about historical data for the most part at least not right now"; "If we can retain prior
+    data safely and still use it safely great if not as long as the new works that is the
+    higher priority". A rollback MUST leave the kept version running with its nodes Ready, in
+    its rooms, posting and receiving.
   - *Never refused for compatibility.* `vox update --rollback` MUST swap to the kept version.
-    It MAY refuse only when no version was kept, or when an earlier update or handoff is still
-    unfinished. In that case it says which, and `vox update` repairs it.
-  - *The data the kept version is given works in it.* When the kept version reads the data's
-    format, the data is left as it is. When it does not, the updater, which is the newer
-    binary and reads both formats, MUST first rewrite the data down to the newest format the
-    kept version reads. The decider ranks this above keeping old data: "I'm most concerned
-    about new data working than old data being retained." Identities, keyrings, rooms and
-    messages written since the update MUST survive the rewrite. The rewrite MUST finish before
-    the swap, so a power loss leaves either the old pair (new binary and new data) or the new
-    pair (old binary and old-format data), never a mix. The rollback first says what it will
-    do: "Vox 0.4.36 reads data format 4; this data is format 5 (written by 0.4.37). Converting
-    it to format 4, then rolling back." Afterwards it reports what it did.
-  - *Each format raise ships its way back.* A release that raises the data-root format MUST
-    ship the down-converter to the previous format in the same release. A real rollback
-    across that raise, from the new release to the previous one with saved rooms still
-    readable and postable, is a release-blocking proof. Format 5 changed one thing: an entry
-    whose body expired may refer to a shared immutable header (#1551). The format-5 → 4
-    down-converter MUST give each such entry back the format-4 shape that 0.4.36 reads.
-  - *Which format a version reads* is fixed history. The updater carries it as a table from
-    release to the newest data-root format that release reads, and a format raise extends
-    the table.
+    It MAY refuse only when no version was kept, when an earlier update, handoff or rollback
+    is still unfinished, or when M-29a/M-29c's integrity and identity checks fail. A refusal
+    names its reason and leaves the installation and the data unchanged.
+  - *A copy of the data, taken at update time.* Every update MUST copy the data root once
+    the old daemon has stopped and before the new version opens the data. The copy is a clone
+    where the filesystem supports one (APFS `clonefile`, a reflink on Linux) and a plain copy
+    otherwise. The copy belongs to the kept version, and the next update replaces it. If it
+    cannot be made, for example for lack of space, the update still proceeds and says that a
+    rollback will keep the current data.
+  - *Which data the kept version gets.* The copy's `.daemon/format` marker records the format
+    the kept version was using. If the current data has the same format, the rollback keeps
+    the current data, with everything received since the update. If the current format is
+    newer, the kept version cannot open the current data (ADR-026 F-3), so the rollback moves
+    the current data aside, keeping it rather than deleting it, and puts the copy in its
+    place. Identities, keyrings and room memberships as of the update come back with the
+    copy, and the rooms then resync from their members. Only state held on this machine alone
+    and changed after the update is lost from use: trust changes, claims and Session records.
+    The rollback says beforehand which case applies, and afterwards what it did.
+  - *No conversion.* Data is never rewritten into an older format: the 2026-12-04 design
+    review found seven record kinds changed by 0.4.37, and retention state with no lossless
+    older form. Format changes are not constrained by rollback.
+  - *Order and recovery.* The rollback stops the daemon and holds the installation lock. It
+    publishes the data, then the binary or bundle, journals each step durably, and only then
+    starts the kept version. An interrupted rollback is finished by the next `vox update` or
+    `vox update --rollback` from the journal, so a person is never left with a binary and data
+    that do not match.
   - *Reach.* A version already published cannot be changed. v0.4.37's and v0.4.38's own
-    rollback still refuse, so the first release that can roll back is v0.4.39. From v0.4.39,
-    rolling back to 0.4.38 or 0.4.37 needs no conversion, because both are format 5.
-    Rolling back to 0.4.36 uses the 5 → 4 converter. That happens on an installation that
-    went from 0.4.36 straight to v0.4.39 and so kept 0.4.36. No converters are built below
-    format 4, since no installation keeps a version older than v0.4.6 ("we have no users
-    yet"). If one ever does, the rollback still swaps, after a warning that the kept version
-    will not open this data.
+    rollback still refuse. The first copy is taken by the v0.4.39 updater, because the target
+    version's updater runs the update (M-29b), so the first rollback that works is from
+    v0.4.39 to the version it replaced. A rollback with no copy and a newer current format
+    still swaps, after warning that the kept version will not open this data.
 
 ### 6. Proof
 
@@ -378,7 +386,7 @@ in one line and name swictation for dictation that stays on the Mac.
 | ADR-015 17.10 | The installer's marker sits beside the binary in place | On macOS the marker belongs to the installed bundle; `~/.local/bin/vox` is its link (M-28) |
 | ADR-015 17.15 | Targets include `x86_64-apple-darwin`; macOS floor 11.0 | Targets are `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`; macOS floor 13.0 (M-26a) |
 | ADR-015 17.16–17.19 | Signing, notarization and receipts per macOS target | Also for `Vox.app`; one macOS target (M-27) |
-| ADR-026 F-4 | "Replacing only a binary MUST NOT be described as a safe rollback after newer-format data has been written" | A rollback rewrites newer-format data down to the kept version's format before it swaps, and is then a working rollback (M-29d) |
+| ADR-026 F-4 | "Replacing only a binary MUST NOT be described as a safe rollback after newer-format data has been written" | A rollback gives the kept version data in a format it opens: the current data when the format is unchanged, otherwise the copy taken at update time (M-29d). It is never refused for compatibility |
 
 ## Consequences
 
