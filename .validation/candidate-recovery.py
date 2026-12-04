@@ -72,10 +72,16 @@ def snapshot(args):
     # Credential directories, keychains, environment and unfiltered filesystem trees are excluded.
     with zipfile.ZipFile(archive) as contents:
         names = contents.namelist()
-        prefix = 'Vox.app/' if package == 'app' else 'vox-aarch64-apple-darwin'
-        require(names and all(not name.startswith('/') and '..' not in Path(name).parts
-                              and (name == prefix.rstrip('/') or (package == 'app' and name.startswith(prefix))) for name in names),
-                'submission archive is not confined to the signed product')
+        if package == 'cli':
+            root = archive.parent.name
+            signed = root + '/vox-aarch64-apple-darwin'
+            allowed = {root + '/', signed, root + '/._vox-aarch64-apple-darwin'}
+            confined = signed in names and set(names) <= allowed
+        else:
+            confined = all(name == 'Vox.app' or name.startswith('Vox.app/') for name in names)
+        require(names and confined
+                and all(not name.startswith('/') and '..' not in Path(name).parts for name in names),
+                'submission archive is not confined to the signed product: ' + repr(names[:8]))
     recovery = out / 'recovery'
     recovery.mkdir(mode=0o700)
     shutil.copy2(archive, recovery / 'notary-input.zip')
@@ -88,6 +94,7 @@ def snapshot(args):
     put_json(recovery / 'manifest.json', {
         'kind': 'vox.nonshipping.incomplete-notary-recovery', 'install_eligible': False,
         'package': package, 'version': version, 'target': target, 'minimum_macos': minimum,
+        'archive_root': archive.parent.name if package == 'cli' else None,
         'identifier': identifier, 'cli_identifier': cli_identifier, 'team_id': team,
         'cdhash': cdhash, 'helper_sha256': helper_sha, 'helper_cdhash': helper_cdhash,
         'unsigned_input_sha256': input_sha,
@@ -105,6 +112,10 @@ def resume(source, recovery, output):
             and manifest.get('install_eligible') is False, 'invalid recovery package')
     package = manifest['package']
     require(package in ('app', 'cli'), 'unknown recovery package')
+    archive_root = manifest.get('archive_root')
+    require(package != 'cli' or (isinstance(archive_root, str)
+            and re.fullmatch(r'vox-apple-release-secrets\.[A-Za-z0-9]+', archive_root)),
+            'invalid original CLI archive root')
     filename = 'sign_notarize_app.sh' if package == 'app' else 'sign_notarize_release.sh'
     original = source / 'scripts' / filename
     require(digest(original) == manifest['original_signer_sha256'], 'immutable product signer differs')
@@ -148,7 +159,7 @@ def resume(source, recovery, output):
             'notary_log': str(work / 'notary-log.json'), 'codesign_log': str(work / 'codesign.txt'),
             'helper_log': str(work / 'helper-codesign.txt'), 'staple_log': str(work / 'staple.txt'),
             'notarization_check_log': str(work / 'notarization-check.txt'),
-            'candidate': str(work / ('Vox.app' if package == 'app' else 'vox-aarch64-apple-darwin')),
+            'candidate': str(work / 'Vox.app') if package == 'app' else str(work / archive_root / 'vox-aarch64-apple-darwin'),
         }
         for name in ('codesign.txt', 'helper-codesign.txt'):
             if (recovery / name).exists():

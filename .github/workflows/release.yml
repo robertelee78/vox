@@ -21,6 +21,10 @@ on:
         description: Require a bounded Apple network precondition before native builds (not product proof)
         type: boolean
         default: true
+      retained_sign_only:
+        description: Sign the exact retained fixed-source defaults without rebuilding
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -86,6 +90,7 @@ jobs:
   # a candidate's source itself, so it needs no preflight: a job that `needs` the preflight is
   # counted as having a skipped ancestor on a tag run, and `publish` would then be skipped too.
   build-linux-x64:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.candidate_only || !inputs.retained_sign_only }}
     runs-on: ubuntu-latest
     container: quay.io/pypa/manylinux_2_28_x86_64@sha256:d086f64cddcace250ef0f0073583c51b8298159303290a730c9f59bd91edfd2c
     timeout-minutes: 45
@@ -251,6 +256,7 @@ jobs:
     environment: apple-release
     permissions:
       contents: read
+      actions: read
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
@@ -290,13 +296,20 @@ jobs:
             2??|3??|4??) echo "APPARATUS connectivity precondition only: HTTP $status; not notarization or product proof" ;;
             *) echo "APPARATUS / NO RESULT: Apple notary network returned HTTP $status; no native build started"; exit 1 ;;
           esac
+      - name: Restore exact retained fixed-source build inputs
+        if: ${{ inputs.retained_sign_only }}
+        env:
+          EXPECTED_SHA: ${{ inputs.candidate_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .validation/restore-default-builds.py
       - name: Build isolated candidate and fixture sources
+        if: ${{ !inputs.retained_sign_only }}
         env:
           EXPECTED_SHA: ${{ inputs.candidate_sha }}
           NEXT_SOURCE_SHA: ${{ inputs.forward_source_sha }}
         run: bash .validation/build-default-candidates.sh build
       - name: Retain clearly ineligible raw default build inputs
-        if: ${{ always() }}
+        if: ${{ always() && !inputs.retained_sign_only }}
         uses: actions/upload-artifact@v4
         with:
           name: vox-INELIGIBLE-raw-default-builds-aarch64-apple-darwin

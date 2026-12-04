@@ -8,7 +8,7 @@ git cat-file -e "$NEXT_SOURCE_SHA^{commit}"
 base=46370dff37850893a881122c111d4b86dc0c3374
 [[ $NEXT_SOURCE_SHA == 208d7a127e48c9bc2f4c83be1bef556d585f21d4 ]] || { echo 'APPARATUS: forward fixture is not the explicitly approved immutable source' >&2; exit 1; }
 [[ $(git rev-parse "$NEXT_SOURCE_SHA^") == "$base" ]] || { echo 'APPARATUS: fixtures do not share the selected product base' >&2; exit 1; }
-[[ $(git diff --name-only "$base" "$EXPECTED_SHA" | LC_ALL=C sort) == $'.github/workflows/release.yml\n.validation/build-default-candidates.sh\n.validation/candidate-recovery.py' ]] || { echo 'APPARATUS: validation branch changes product source' >&2; exit 1; }
+[[ $(git diff --name-only "$base" "$EXPECTED_SHA" | LC_ALL=C sort) == $'.github/workflows/release.yml\n.validation/build-default-candidates.sh\n.validation/candidate-recovery.py\n.validation/restore-default-builds.py' ]] || { echo 'APPARATUS: validation branch changes product source' >&2; exit 1; }
 [[ $(git diff --name-only "$base" "$NEXT_SOURCE_SHA" | LC_ALL=C sort) == $'Cargo.lock\nCargo.toml' ]] || { echo 'APPARATUS: forward fixture changes more than version files' >&2; exit 1; }
 BASE_SOURCE_SHA="$base" NEXT_SOURCE_SHA="$NEXT_SOURCE_SHA" python3 - <<'PY'
 import os, subprocess
