@@ -373,7 +373,7 @@ in one line and name swictation for dictation that stays on the Mac.
 | ADR-015 17.10 | The installer's marker sits beside the binary in place | On macOS the marker belongs to the installed bundle; `~/.local/bin/vox` is its link (M-28) |
 | ADR-015 17.15 | Targets include `x86_64-apple-darwin`; macOS floor 11.0 | Targets are `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`; macOS floor 13.0 (M-26a) |
 | ADR-015 17.16–17.19 | Signing, notarization and receipts per macOS target | Also for `Vox.app`; one macOS target (M-27) |
-| ADR-026 F-4 | "Replacing only a binary MUST NOT be described as a safe rollback after newer-format data has been written" | A rollback gives the kept version data in a format it opens: the current data when the format is unchanged, otherwise the copy taken at update time (M-29d). It is never refused for compatibility |
+| ADR-026 F-4 | "Replacing only a binary MUST NOT be described as a safe rollback after newer-format data has been written" | Each release writes only data the previous release opens, so a rollback by one release swaps the binary and keeps the current data (M-29d). Data written by 0.4.37 or later cannot reach 0.4.36 or older |
 
 ## Consequences
 
