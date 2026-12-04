@@ -1136,7 +1136,9 @@ pub(super) fn rollback(apps: &Path, exe: &Path) -> Result<(), AppError> {
     let mut repaired = recover(apps, RecoveryMode::Repair)?;
     if let Some(outcome) = repaired.handoff_pending.take() {
         outcome.report();
-        return Ok(());
+        return Err(usage(
+            "rollback not performed: an earlier daemon handoff is not complete; current installation and data unchanged",
+        ));
     }
     if !repaired.is_empty() && !repaired.legacy_migrated {
         if !repaired.handoff_done {
@@ -1145,7 +1147,9 @@ pub(super) fn rollback(apps: &Path, exe: &Path) -> Result<(), AppError> {
             let outcome = journaled_refresh(apps, &active, &now)?;
             outcome.report();
             if !matches!(outcome, Handoff::Completed(())) {
-                return Ok(());
+                return Err(usage(
+                    "rollback not performed: an earlier daemon handoff is not complete; current installation and data unchanged",
+                ));
             }
         }
         shell_setup_from(apps, exe)?;

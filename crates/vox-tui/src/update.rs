@@ -1575,7 +1575,9 @@ fn do_rollback(install_dir: &Path) -> Result<(), AppError> {
     if let Some(outcome) = restart::repair_pending(&active)? {
         outcome.report();
         if !matches!(outcome, restart::Handoff::Completed(_)) {
-            return Ok(());
+            return Err(usage(
+                "rollback not performed: an earlier daemon handoff is not complete; current installation and data unchanged",
+            ));
         }
     }
     // **A rollback a power loss interrupted is finished, not refused** (#242, verifier). The steps

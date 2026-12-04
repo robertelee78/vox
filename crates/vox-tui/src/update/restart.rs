@@ -556,6 +556,7 @@ async fn restart_observed(
     let mut fresh = retained.is_none();
     if let Some(record) = retained.as_ref() {
         let receipt = receipt_path(account, record)?;
+        let mut terminal_failure = None;
         let request = match read_start_receipt(&receipt)? {
             StartReceipt::Started(identity) if !identity.is_current()? => {
                 let why = format!(
@@ -624,6 +625,9 @@ async fn restart_observed(
                 #[cfg(not(target_os = "linux"))]
                 return Err(crate::app::AppError::Usage("invalid deferred manager authority".into()));
             }
+            StartReceipt::Failed(why) | StartReceipt::Exited { why, .. } => {
+                terminal_failure = Some(why);
+            }
             _ => { observed_child(Some(&receipt))?; }
         }
         if !fresh {
@@ -645,9 +649,15 @@ async fn restart_observed(
                 record.previous,
                 &kept,
                 Some(&record.owner),
-                Some(&receipt),
+                terminal_failure.is_none().then_some(receipt.as_path()),
             )
-            .await?
+            .await
+            .map_err(|error| match terminal_failure.as_deref() {
+                Some(why) => crate::app::AppError::Usage(format!(
+                    "{why}; current replacement could not be confirmed: {error}; run `vox daemon --restart` for a fresh verified attempt"
+                )),
+                None => error,
+            })?
             .map(|daemon| {
                 attached
                     .into_iter()
@@ -661,6 +671,10 @@ async fn restart_observed(
             });
             if matches!(answer, Handoff::Completed(_)) {
                 clear_handoff(account, helper)?;
+            } else if let Some(why) = terminal_failure {
+                return Err(crate::app::AppError::Usage(format!(
+                    "{why}; run `vox daemon --restart` for a fresh verified attempt"
+                )));
             }
             return Ok(answer);
         }
