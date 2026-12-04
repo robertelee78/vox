@@ -398,11 +398,7 @@ pub(crate) async fn admit_request(account: &Account, daemon: &DaemonClient) -> R
 
 /// Active requires both actual manager authority and the authenticated IPC greeting.
 pub(crate) async fn observe(account: &Account) -> Result<ServiceObservation, AppError> {
-    let (file, state) = checked_manager(account).await?;
-    if file.is_none() {
-        return Ok(ServiceObservation::Unenrolled);
-    }
-    observe_loaded(account, &state, None).await
+    observe_at(account, None).await
 }
 
 /// Observe the same enrolled authority while an authenticated update engine executes outside
@@ -411,7 +407,25 @@ pub(crate) async fn observe_for_install(
     account: &Account,
     installed_helper: &Path,
 ) -> Result<ServiceObservation, AppError> {
-    let (file, state) = checked_manager_at(account, Some(installed_helper)).await?;
+    observe_at(account, Some(installed_helper)).await
+}
+
+async fn observe_at(
+    account: &Account,
+    helper: Option<&Path>,
+) -> Result<ServiceObservation, AppError> {
+    let file = owned_file_at(account, helper)?;
+    let state = match query_manager().await? {
+        ManagerQuery::Available(state) => state,
+        ManagerQuery::Unavailable(error) => {
+            if file.is_none() && matches!(Path::new("/run/systemd/system").try_exists(), Ok(false))
+            {
+                return Ok(ServiceObservation::Unenrolled);
+            }
+            return Err(error);
+        }
+    };
+    require_manager_owner(file.as_deref(), &state)?;
     if file.is_none() {
         return Ok(ServiceObservation::Unenrolled);
     }
