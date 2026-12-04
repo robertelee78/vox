@@ -216,7 +216,7 @@ pub(super) enum Deferred {
         attachment: u64,
         attempt: Option<Arc<JoinAttempt>>,
         instance: Option<SharedChannel>,
-        initial_settlement: Option<InitialSettlementWait>,
+        initial_settlement: Option<Box<InitialSettlementWait>>,
     },
     Purge {
         room: Digest32,
@@ -237,7 +237,7 @@ impl Deferred {
             initial_settlement: node
                 .join_attempts
                 .contains_key(&room)
-                .then(InitialSettlementWait::new),
+                .then(|| Box::new(InitialSettlementWait::new())),
         }
     }
     fn take_authored_wait(&self) -> Option<crate::node::channel::pending_text::AuthoredWait> {
