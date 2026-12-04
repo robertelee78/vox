@@ -18,6 +18,7 @@ pub(super) struct JoinAttempt {
     pub(super) attachment: u64,
     settled: std::sync::Mutex<Option<JoinSettlement>>,
     worker_failed: std::sync::atomic::AtomicBool,
+    initial_settlement_failure: std::sync::Mutex<Option<Fault>>,
 }
 
 impl JoinAttempt {
@@ -26,6 +27,7 @@ impl JoinAttempt {
             attachment,
             settled: std::sync::Mutex::new(None),
             worker_failed: std::sync::atomic::AtomicBool::new(false),
+            initial_settlement_failure: std::sync::Mutex::new(None),
         }
     }
 
@@ -82,12 +84,76 @@ impl Drop for CapacityWait {
     }
 }
 
+/// Only a Leave accepted during a join needs this release edge. Waiting for the
+/// first durable settlement owns neither the room nor any secret/save admission.
+pub(super) struct InitialSettlementWait {
+    completion: Arc<std::sync::Mutex<post_save::Completion<()>>>,
+    room_lock_wake: std::sync::Mutex<Option<post_save::PendingRoomLockWake>>,
+}
+
+impl InitialSettlementWait {
+    fn new() -> Self {
+        Self {
+            completion: Arc::new(std::sync::Mutex::new(post_save::Completion::new())),
+            room_lock_wake: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn ready(&self, node: &Node, room: Digest32, attempt: &JoinAttempt) -> bool {
+        if attempt
+            .initial_settlement_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return true;
+        }
+        let settled = attempt
+            .settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(JoinSettlement::Installed(expected)) = settled.as_ref() else {
+            return true;
+        };
+        let Some(instance) = expected.upgrade().filter(|instance| {
+            node.channels
+                .get(&room)
+                .is_some_and(|current| Arc::ptr_eq(current, instance))
+        }) else {
+            return true;
+        };
+        drop(settled);
+        let channel = match instance.try_lock() {
+            Ok(channel) => channel,
+            Err(_) => {
+                post_save::PendingRoomLockWake::arm(
+                    &mut self
+                        .room_lock_wake
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    &self.completion,
+                    &instance,
+                    &node.post_save_wake,
+                );
+                return false;
+            }
+        };
+        // Settlement is an eligibility gate, not a permission to weaken any other
+        // write fence. Existing Leave still reports real history/storage failures.
+        channel.is_settled()
+            || channel.own_history_behind()
+            || channel.is_poisoned()
+            || channel.ended(node.now_ms().get()).is_some()
+    }
+}
+
 pub(super) enum Deferred {
     Leave {
         room: Digest32,
         attachment: u64,
         attempt: Option<Arc<JoinAttempt>>,
         instance: Option<SharedChannel>,
+        initial_settlement: Option<InitialSettlementWait>,
     },
     Purge {
         room: Digest32,
@@ -105,6 +171,10 @@ impl Deferred {
             attachment: node.delivery_epoch,
             attempt: node.join_attempts.get(&room).cloned(),
             instance: node.channels.get(&room).cloned(),
+            initial_settlement: node
+                .join_attempts
+                .contains_key(&room)
+                .then(InitialSettlementWait::new),
         }
     }
 
@@ -140,14 +210,19 @@ impl Deferred {
                 room,
                 attachment,
                 attempt,
+                initial_settlement,
                 ..
             } => {
                 *attachment != node.delivery_epoch
-                    || (attempt.as_ref().is_none_or(|attempt| {
-                        node.join_attempts
-                            .get(room)
-                            .is_none_or(|active| !Arc::ptr_eq(active, attempt))
-                    }) && !node.own_key_leave_pending.contains_key(room)
+                    || (attempt
+                        .as_ref()
+                        .is_none_or(|attempt| match node.join_attempts.get(room) {
+                            Some(active) => !Arc::ptr_eq(active, attempt),
+                            None => initial_settlement
+                                .as_ref()
+                                .is_none_or(|wait| wait.ready(node, *room, attempt)),
+                        })
+                        && !node.own_key_leave_pending.contains_key(room)
                         && !node.own_key_ended_pending.contains_key(room))
             }
             Self::Purge {
@@ -554,6 +629,65 @@ pub(super) fn retire_detached(
 }
 
 impl Node {
+    pub(super) fn fail_deferred_join_leave_settlement(
+        &self,
+        room: Digest32,
+        instance: &SharedChannel,
+        fault: Fault,
+    ) {
+        if !self
+            .channels
+            .get(&room)
+            .is_some_and(|current| Arc::ptr_eq(current, instance))
+        {
+            return;
+        }
+        // Later key delivery/recovery failures do not retroactively invalidate an
+        // initial settlement that already installed. Leave has its own safety checks.
+        if instance
+            .try_lock()
+            .is_ok_and(|channel| channel.is_settled())
+        {
+            return;
+        }
+        for deferred in &self.deferred_commands {
+            let Some(Deferred::Leave {
+                room: pending_room,
+                attachment,
+                attempt: Some(attempt),
+                ..
+            }) = &deferred.leave
+            else {
+                continue;
+            };
+            if *pending_room != room || *attachment != self.delivery_epoch {
+                continue;
+            }
+            let settled = attempt
+                .settled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let matching = match settled.as_ref() {
+                Some(JoinSettlement::Installed(expected)) => expected
+                    .upgrade()
+                    .is_some_and(|expected| Arc::ptr_eq(&expected, instance)),
+                None => self
+                    .join_attempts
+                    .get(&room)
+                    .is_some_and(|current| Arc::ptr_eq(current, attempt)),
+                _ => false,
+            };
+            if matching {
+                let mut failed = attempt
+                    .initial_settlement_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                failed.get_or_insert(fault);
+                self.post_save_wake.notify_one();
+            }
+        }
+    }
+
     pub(super) fn complete_failed_join_workers(&mut self) {
         if self.store_save_pending() {
             return;
@@ -585,6 +719,7 @@ impl Node {
                 attachment,
                 attempt,
                 instance,
+                ..
             } => {
                 let Some((_, reply)) = command else { return };
                 if reply.is_closed() {
@@ -647,6 +782,16 @@ impl Node {
                         {
                             let _ = reply.send(Outcome::Failed(Fault::RoomChangePending));
                         } else {
+                            let failed = attempt.as_ref().and_then(|attempt| {
+                                *attempt
+                                    .initial_settlement_failure
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            });
+                            if let Some(fault) = failed {
+                                let _ = reply.send(Outcome::Failed(fault));
+                                return;
+                            }
                             self.begin_own_key_leave(room, reply, credit.take()).await;
                         }
                     }

@@ -220,6 +220,20 @@ impl Node {
         reply: Option<oneshot::Sender<Outcome>>,
     ) {
         if continuation.attached(self, &room) {
+            if !ChannelState::receiver_release_cleanup_waiting(&error)
+                && !ChannelState::governance_refreshing(&error)
+                && !matches!(
+                    error,
+                    Error::Profile("room publication is busy; retry this operation")
+                        | Error::RoomNotSynced
+                )
+            {
+                self.fail_deferred_join_leave_settlement(
+                    room,
+                    &continuation.instance,
+                    fault_of(&error),
+                );
+            }
             if matches!(
                 error,
                 Error::AtRestLocked
@@ -370,6 +384,13 @@ impl Node {
                                     .unwrap_or(false)
                         })
                     };
+                    if !busy && !self.closed_under(&continuation) {
+                        self.fail_deferred_join_leave_settlement(
+                            room,
+                            &continuation.instance,
+                            fault_of(&error),
+                        );
+                    }
                     if !retried && !self.closed_under(&continuation) {
                         let _ = self.event_tx.send(NodeEvent::NodeNote { note: format!(
                             "room {} settlement did not start a new sender key: {error}; check vox status and the daemon log before reopening this room", crate::node::network::short_id(room)) });
@@ -402,6 +423,7 @@ impl Node {
                 // `RoomNotSynced`) goes on from this commit.
                 if changed {
                     self.ingress_room_progress(room, session_save::IngressProgress::Room);
+                    self.post_save_wake.notify_one();
                 }
                 if !eligible {
                     self.finish_settlement_offer(room, &mut continuation);
@@ -452,6 +474,7 @@ impl Node {
                 // it): what waited for either (`OwnHistoryBehind`, `RoomNotSynced`) goes on.
                 if completed {
                     self.ingress_room_progress(room, session_save::IngressProgress::Room);
+                    self.post_save_wake.notify_one();
                 }
                 Stage::Inspect
             }
