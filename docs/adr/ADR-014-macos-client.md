@@ -303,38 +303,25 @@ F-9–F-11; RR-1, RR-3, RR-4 (RR-2 is the daemon's); D-3; L-1–L-10; W-1–W-6;
     data safely and still use it safely great if not as long as the new works that is the
     higher priority". A rollback MUST leave the kept version running with its nodes Ready, in
     its rooms, posting and receiving.
-  - *Never refused for compatibility.* `vox update --rollback` MUST swap to the kept version.
-    It MAY refuse only when no version was kept, when an earlier update, handoff or rollback
-    is still unfinished, or when M-29a/M-29c's integrity and identity checks fail. A refusal
-    names its reason and leaves the installation and the data unchanged.
-  - *A copy of the data, taken at update time.* Every update MUST copy the data root once
-    the old daemon has stopped and before the new version opens the data. The copy is a clone
-    where the filesystem supports one (APFS `clonefile`, a reflink on Linux) and a plain copy
-    otherwise. The copy belongs to the kept version, and the next update replaces it. If it
-    cannot be made, for example for lack of space, the update still proceeds and says that a
-    rollback will keep the current data.
-  - *Which data the kept version gets.* The copy's `.daemon/format` marker records the format
-    the kept version was using. If the current data has the same format, the rollback keeps
-    the current data, with everything received since the update. If the current format is
-    newer, the kept version cannot open the current data (ADR-026 F-3), so the rollback moves
-    the current data aside, keeping it rather than deleting it, and puts the copy in its
-    place. Identities, keyrings and room memberships as of the update come back with the
-    copy, and the rooms then resync from their members. Only state held on this machine alone
-    and changed after the update is lost from use: trust changes, claims and Session records.
-    The rollback says beforehand which case applies, and afterwards what it did.
-  - *No conversion.* Data is never rewritten into an older format: the 2026-12-04 design
-    review found seven record kinds changed by 0.4.37, and retention state with no lossless
-    older form. Format changes are not constrained by rollback.
-  - *Order and recovery.* The rollback stops the daemon and holds the installation lock. It
-    publishes the data, then the binary or bundle, journals each step durably, and only then
-    starts the kept version. An interrupted rollback is finished by the next `vox update` or
-    `vox update --rollback` from the journal, so a person is never left with a binary and data
-    that do not match.
-  - *Reach.* A version already published cannot be changed. v0.4.37's and v0.4.38's own
-    rollback still refuse. The first copy is taken by the v0.4.39 updater, because the target
-    version's updater runs the update (M-29b), so the first rollback that works is from
-    v0.4.39 to the version it replaced. A rollback with no copy and a newer current format
-    still swaps, after warning that the kept version will not open this data.
+  - *A rollback swaps the binary and keeps the current data.* `vox update --rollback` MUST
+    swap to the kept version and start it on the current data, with everything received since
+    the update. Nothing is copied back, converted or rewound. Restoring older data would also
+    rewind each room's encryption state, and the old version would then reuse message keys
+    and nonces it had already used (design review, 2026-12-04). It MAY refuse only when no
+    version was kept, when an earlier update, handoff or rollback is unfinished, or when
+    M-29a/M-29c's integrity and identity checks fail. A refusal names its reason and changes
+    nothing.
+  - *Each release writes only what the release before it opens.* A change to the data's shape
+    MUST be made in two releases. The first reads and safely ignores the new shape, and the
+    second writes it. The data-root format marker MUST NOT be raised past the format the
+    previous release opens. A rollback by one release therefore always meets data the kept
+    version opens. Each release's proof includes a real rollback to the previous release on
+    data the new release wrote, ending with a post that lands and a post that arrives.
+  - *What cannot be covered.* Releases already published cannot change. 0.4.36 and older
+    cannot open data written by 0.4.37 or later (format 5), and v0.4.37's and v0.4.38's own
+    rollback refuses. An update from 0.4.36 or older to v0.4.39 MUST say beforehand that it
+    leaves no way back to that version. A later rollback to it MUST refuse with that reason,
+    because swapping would leave a Vox that does not start.
 
 ### 6. Proof
 
