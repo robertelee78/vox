@@ -5455,4 +5455,3 @@ fn a_sibling_room_post_is_accepted_after_policy_installation() {
 fn a_linked_worktree_gets_its_repository_offer_and_names_map_authority() {
     rg4_journey("riders");
 }
-

@@ -10289,10 +10289,12 @@ async fn open_as_attached(
 async fn use_daemon_attached(
     daemon: crate::node::daemonipc::DaemonClient,
     at: &NodeSocket,
-) -> Result<std::result::Result<
-    (UnixStream, Option<Digest32>, Digest32, Vec<String>),
-    crate::node::daemonipc::Refusal,
->> {
+) -> Result<
+    std::result::Result<
+        (UnixStream, Option<Digest32>, Digest32, Vec<String>),
+        crate::node::daemonipc::Refusal,
+    >,
+> {
     use crate::node::daemonipc::{DaemonClient, DaemonFrame, Opening};
     let DaemonClient { mut stream, .. } = daemon;
     // Wiped once sent: it may carry the identity passphrase (C-6).
@@ -10546,18 +10548,20 @@ impl IpcClient {
         at: &NodeSocket,
         connector: Option<std::sync::Arc<dyn NodeConnector>>,
     ) -> Result<std::result::Result<Self, crate::node::daemonipc::Refusal>> {
-        Ok(use_daemon_attached(daemon, at).await?.map(|(stream, me, attachment, notes)| Self {
-            stream,
-            me,
-            attachment: Some(attachment),
-            path: at.path.clone(),
-            node: Some(at.using.node.clone()),
-            notes,
-            broken: false,
-            answer_within: None,
-            session_gap_supported: None,
-            connector,
-        }))
+        Ok(use_daemon_attached(daemon, at)
+            .await?
+            .map(|(stream, me, attachment, notes)| Self {
+                stream,
+                me,
+                attachment: Some(attachment),
+                path: at.path.clone(),
+                node: Some(at.using.node.clone()),
+                notes,
+                broken: false,
+                answer_within: None,
+                session_gap_supported: None,
+                connector,
+            }))
     }
 
     /// What attaching the node said, when this connection's `Use` attached it: for a verb that
@@ -10616,7 +10620,13 @@ impl IpcClient {
             };
             Frame::from_bytes(&body)
         };
-        let answering = while_answering(path, node.as_ref(), *attachment, connector.as_ref(), exchange);
+        let answering = while_answering(
+            path,
+            node.as_ref(),
+            *attachment,
+            connector.as_ref(),
+            exchange,
+        );
         let out = match answer_within {
             Some(within) => {
                 tokio::time::timeout(within, answering)
@@ -10670,7 +10680,13 @@ impl IpcClient {
                 None => Err(hung_up(path).await),
             }
         };
-        let answering = while_answering(path, node.as_ref(), *attachment, connector.as_ref(), exchange);
+        let answering = while_answering(
+            path,
+            node.as_ref(),
+            *attachment,
+            connector.as_ref(),
+            exchange,
+        );
         let out = match answer_within {
             Some(within) => {
                 tokio::time::timeout(within, answering)

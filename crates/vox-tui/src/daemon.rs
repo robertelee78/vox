@@ -1108,8 +1108,8 @@ fn already_running(
             ..vox_core::node::ipc::NodeSocket::one_shot(socket.clone(), node.clone())
         };
         let client = crate::account_client::AccountClient::open_node(account, &at)
-        .await
-        .map_err(|e| AppError::Usage(e.to_string()))?;
+            .await
+            .map_err(|e| AppError::Usage(e.to_string()))?;
         let mut client = match client {
             Ok(client) => client,
             Err(r) if stopping(&r) => return Ok(None),

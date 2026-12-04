@@ -36,8 +36,13 @@ pub async fn run(
     };
     // SessionShare reaches core Shares/AppendSession directly; the host does not reacquire
     // this inode. Keep this one guard through the actual share/publication acknowledgement.
-    let _identity = native.as_ref()
-        .map(|native| native.guard_registered(&paths, &session).map_err(crate::omp_identity::guard_error))
+    let _identity = native
+        .as_ref()
+        .map(|native| {
+            native
+                .guard_registered(&paths, &session)
+                .map_err(crate::omp_identity::guard_error)
+        })
         .transpose()?;
     let label: String = session.chars().take(8).collect();
     let room = crate::wake::registration(&paths, &session)

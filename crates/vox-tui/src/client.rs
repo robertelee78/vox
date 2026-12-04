@@ -23,16 +23,15 @@ use vox_core::error::Error;
 use vox_core::hash::Digest32;
 use vox_core::nat::bootstrap::BootstrapSet;
 use vox_core::node::daemonipc::{
-    AttachMode, DaemonFrame, DaemonRequest, KeepSource, NodeInfo, NodeState, Refusal,
-    UseNode,
+    AttachMode, DaemonFrame, DaemonRequest, KeepSource, NodeInfo, NodeState, Refusal, UseNode,
 };
 use vox_core::node::ipc::{Frame, IpcClient, NodeSocket};
 use vox_core::node::link::{merge_anchor_spec, merge_machine_anchors};
 use vox_core::node::paths::{Account, NodeName, Paths, DEFAULT_PROFILE};
 use zeroize::Zeroizing;
 
-use crate::app::AppError;
 use crate::account_client::AccountClient;
+use crate::app::AppError;
 
 /// The default bind address: every interface, kernel-chosen port. The bound address is not what
 /// peers are told to dial (see [`NodeArgs::listen`]), so binding broadly is right.
@@ -430,10 +429,14 @@ pub async fn open(at: &NodeSocket, _account: &Account) -> Result<IpcClient, AppE
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
-        return AccountClient::open_at(_account, at).await.map_err(|e| said(at, e));
+        return AccountClient::open_at(_account, at)
+            .await
+            .map_err(|e| said(at, e));
     }
     #[cfg(not(target_os = "macos"))]
-    AccountClient::open_at(_account, at).await.map_err(|e| said(at, e))
+    AccountClient::open_at(_account, at)
+        .await
+        .map_err(|e| said(at, e))
 }
 
 /// A failure to reach the node `at` names, for a person.
@@ -1609,15 +1612,16 @@ pub async fn node_signout(args: &NodeArgs, name: &str) -> Result<(), AppError> {
 pub async fn node_list(args: &NodeArgs) -> Result<(), AppError> {
     let account = args.account()?;
     ensure_daemon(&account, args.listen, &args.anchor_specs()).await?;
-    let running: Vec<NodeInfo> = match crate::account_client::AccountClient::open(&account, None).await {
-        Ok(mut d) => match d.request(DaemonRequest::Nodes).await {
-            Ok(DaemonFrame::Nodes(n)) => n,
-            Ok(DaemonFrame::Refused(r)) => return Err(AppError::Usage(r.to_string())),
-            Ok(other) => return Err(unexpected_daemon(&other)),
+    let running: Vec<NodeInfo> =
+        match crate::account_client::AccountClient::open(&account, None).await {
+            Ok(mut d) => match d.request(DaemonRequest::Nodes).await {
+                Ok(DaemonFrame::Nodes(n)) => n,
+                Ok(DaemonFrame::Refused(r)) => return Err(AppError::Usage(r.to_string())),
+                Ok(other) => return Err(unexpected_daemon(&other)),
+                Err(e) => return Err(AppError::Usage(e.to_string())),
+            },
             Err(e) => return Err(AppError::Usage(e.to_string())),
-        },
-        Err(e) => return Err(AppError::Usage(e.to_string())),
-    };
+        };
     let mut names: Vec<NodeName> = running.iter().map(|n| n.name.clone()).collect();
     names.sort();
     if names.is_empty() {
@@ -1651,12 +1655,14 @@ pub(crate) const START_DAEMON: &str = if cfg!(target_os = "macos") {
 
 /// The daemon, or why there is none.
 async fn daemon(account: &Account) -> Result<AccountClient, AppError> {
-    crate::account_client::AccountClient::open(account, None).await.map_err(|e| {
-        AppError::Usage(format!(
-            "no vox daemon answers at {} ({e}); to start one, {START_DAEMON}",
-            account.socket().display()
-        ))
-    })
+    crate::account_client::AccountClient::open(account, None)
+        .await
+        .map_err(|e| {
+            AppError::Usage(format!(
+                "no vox daemon answers at {} ({e}); to start one, {START_DAEMON}",
+                account.socket().display()
+            ))
+        })
 }
 
 /// How a node stays attached, as `vox node` lists it.

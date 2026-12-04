@@ -32,11 +32,10 @@ impl DeferredCommand {
         // commands may deliberately drop that receiver and await a typed inner reply.
         self.command.as_ref().is_some_and(|(command, reply)| {
             matches!(command, NodeCommand::LeaveRoom { .. }) && reply.is_closed()
-        })
-            || self
-                .leave
-                .as_ref()
-                .is_some_and(leave_save::Deferred::cancelled)
+        }) || self
+            .leave
+            .as_ref()
+            .is_some_and(leave_save::Deferred::cancelled)
     }
 
     pub(super) fn fail(self, fault: Fault) {

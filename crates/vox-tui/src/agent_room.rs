@@ -40,8 +40,13 @@ pub async fn run(
         Some(native) => native.session.clone(),
         None => crate::coord::require_session(session_flag)?,
     };
-    let identity = native.as_ref()
-        .map(|native| native.guard_registered(&paths, &session).map_err(crate::omp_identity::guard_error))
+    let identity = native
+        .as_ref()
+        .map(|native| {
+            native
+                .guard_registered(&paths, &session)
+                .map_err(crate::omp_identity::guard_error)
+        })
         .transpose()?;
     // The room, as the node holds it: an id, a unique start of one, or its name.
     let mut client = crate::room_cli::attach(&paths).await?;
@@ -80,10 +85,15 @@ pub async fn run(
         .map_err(|e| AppError::Usage(e.to_string()))?;
     let request = match native {
         Some(native) => DaemonRequest::SessionRoomNative {
-            node: node.clone(), session: session.clone(), room: room_b32.clone(), native: native.encode()?,
+            node: node.clone(),
+            session: session.clone(),
+            room: room_b32.clone(),
+            native: native.encode()?,
         },
         None => DaemonRequest::SessionRoom {
-            node: node.clone(), session: session.clone(), room: room_b32.clone(),
+            node: node.clone(),
+            session: session.clone(),
+            room: room_b32.clone(),
         },
     };
     match d
@@ -134,8 +144,13 @@ pub fn decline(
         Some(native) => native.session.clone(),
         None => crate::coord::require_session(session_flag)?,
     };
-    let _identity = native.as_ref()
-        .map(|native| native.guard_registered(&paths, &session).map_err(crate::omp_identity::guard_error))
+    let _identity = native
+        .as_ref()
+        .map(|native| {
+            native
+                .guard_registered(&paths, &session)
+                .map_err(crate::omp_identity::guard_error)
+        })
         .transpose()?;
     let start = crate::wake::registration(&paths, &session)
         .and_then(|r| r.start)
@@ -241,7 +256,11 @@ async fn offer_save(
         "room {room}'s passphrase (Enter if it has none)"
     ))?);
     let _identity = crate::omp_identity::NativeAuthority::from_environment(paths, Some(session))?
-        .map(|native| native.guard_registered(paths, session).map_err(crate::omp_identity::guard_error))
+        .map(|native| {
+            native
+                .guard_registered(paths, session)
+                .map_err(crate::omp_identity::guard_error)
+        })
         .transpose()?;
     crate::room_map::add(&account.data_root, &start, &link, &passphrase)?;
     println!(

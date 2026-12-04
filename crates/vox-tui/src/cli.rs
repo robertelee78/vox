@@ -3412,16 +3412,27 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        Cmd::Agent(AgentCmd::Session(AgentSessionCmd::Bind { profile, session, fingerprint })) => {
+        Cmd::Agent(AgentCmd::Session(AgentSessionCmd::Bind {
+            profile,
+            session,
+            fingerprint,
+        })) => {
             let result = vox_core::node::paths::Account::of(
-                profile.data_dir.as_deref(), profile.config_dir.as_deref(),
-            ).map_err(|error| error.to_string()).and_then(|account| {
-                vox_core::node::layout::refuse_old_layout(&account).map_err(|error| error.to_string())?;
+                profile.data_dir.as_deref(),
+                profile.config_dir.as_deref(),
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|account| {
+                vox_core::node::layout::refuse_old_layout(&account)
+                    .map_err(|error| error.to_string())?;
                 crate::omp_identity::bind(&account, &session, &fingerprint)
             });
             match result {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(error) => { eprintln!("vox: {error}"); ExitCode::FAILURE }
+                Err(error) => {
+                    eprintln!("vox: {error}");
+                    ExitCode::FAILURE
+                }
             }
         }
         Cmd::Agent(AgentCmd::OmpWatch(args)) => {

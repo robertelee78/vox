@@ -1193,9 +1193,11 @@ pub async fn announce(
         ..Draft::default()
     };
     let op = new_op()?;
-    Ok(post_once(paths, client, channel_id, &hello, session, &op, snap)
-        .await?
-        .after)
+    Ok(
+        post_once(paths, client, channel_id, &hello, session, &op, snap)
+            .await?
+            .after,
+    )
 }
 
 /// Whether a draft or raw text is a claim-protocol operation, which only the

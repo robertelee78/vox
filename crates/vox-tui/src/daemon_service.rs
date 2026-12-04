@@ -361,7 +361,10 @@ async fn checked_manager_at(
 
 /// Admit the actual authenticated request peer. The caller retains Shared admission through
 /// the first request/Use acknowledgment; no reconnect may reuse this decision.
-pub(crate) async fn admit_request(account: &Account, daemon: &DaemonClient) -> Result<(), AppError> {
+pub(crate) async fn admit_request(
+    account: &Account,
+    daemon: &DaemonClient,
+) -> Result<(), AppError> {
     use crate::update::restart::{user_unit_membership, UserUnitMembership};
     let file = owned_file(account)?;
     match query_manager().await? {
@@ -370,9 +373,15 @@ pub(crate) async fn admit_request(account: &Account, daemon: &DaemonClient) -> R
             if file.is_some() {
                 return match observe_loaded(account, &state, Some(daemon.pid)).await? {
                     ServiceObservation::Active { .. } => Ok(()),
-                    ServiceObservation::Inactive => Err(usage("the enrolled service is inactive; no request sent")),
-                    ServiceObservation::Failed => Err(usage("the enrolled service failed; no request sent")),
-                    ServiceObservation::Pending => Err(usage("the enrolled service is preparing; no request sent")),
+                    ServiceObservation::Inactive => {
+                        Err(usage("the enrolled service is inactive; no request sent"))
+                    }
+                    ServiceObservation::Failed => {
+                        Err(usage("the enrolled service failed; no request sent"))
+                    }
+                    ServiceObservation::Pending => {
+                        Err(usage("the enrolled service is preparing; no request sent"))
+                    }
                     ServiceObservation::Unenrolled => unreachable!("an owned unit was checked"),
                 };
             }
@@ -380,7 +389,9 @@ pub(crate) async fn admit_request(account: &Account, daemon: &DaemonClient) -> R
                 user_unit_membership(daemon.pid)?,
                 UserUnitMembership::Service(_)
             ) {
-                return Err(usage("the peer belongs to a foreign user service; no request sent"));
+                return Err(usage(
+                    "the peer belongs to a foreign user service; no request sent",
+                ));
             }
             Ok(())
         }
@@ -447,15 +458,20 @@ async fn observe_loaded(
                 None => match tokio::time::timeout(
                     crate::daemon_client::NODE_WAIT_POLL,
                     DaemonClient::observe(&account.socket()),
-                ).await {
+                )
+                .await
+                {
                     Ok(Ok(greeting)) => greeting.pid,
-                    Err(_) | Ok(Err(vox_core::error::Error::Ipc(
+                    Err(_)
+                    | Ok(Err(vox_core::error::Error::Ipc(
                         vox_core::error::IpcHandshake::Unreachable { .. }
                         | vox_core::error::IpcHandshake::Silent { .. },
                     ))) => return Ok(ServiceObservation::Pending),
-                    Ok(Err(error)) => return Err(usage(format!(
-                        "cannot authenticate the service daemon: {error}"
-                    ))),
+                    Ok(Err(error)) => {
+                        return Err(usage(format!(
+                            "cannot authenticate the service daemon: {error}"
+                        )))
+                    }
                 },
             };
             if greeting_pid != state.pid {
@@ -586,7 +602,8 @@ pub(crate) async fn run(account: &Account, command: DaemonServiceCommand) -> Res
             match observe_loaded(account, &state, None).await? {
                 ServiceObservation::Active { main_pid } => {
                     let mut daemon = DaemonClient::observe_held(&account.socket())
-                        .await?.into_client()
+                        .await?
+                        .into_client()
                         .map_err(|e| usage(format!("daemon greeting unavailable: {e}")))?;
                     if daemon.pid != main_pid {
                         return Err(usage("daemon changed while reading status; retry"));

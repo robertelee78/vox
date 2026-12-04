@@ -149,7 +149,12 @@ async fn open(account: &Account) -> Result<crate::account_client::AccountClient,
         }))) => return Err(ProbeError::Mismatch),
         _ => return Err(ProbeError::Unavailable),
     }
-    match tokio::time::timeout(DEADLINE, crate::account_client::AccountClient::open(account, None)).await {
+    match tokio::time::timeout(
+        DEADLINE,
+        crate::account_client::AccountClient::open(account, None),
+    )
+    .await
+    {
         Ok(Ok(client)) => Ok(client),
         Ok(Err(vox_core::error::Error::Ipc(vox_core::error::IpcHandshake::Protocol {
             ..
@@ -280,8 +285,12 @@ pub(crate) async fn run(
             Err(_) => return 1,
         }
     };
-    let Ok((account_id, config_id)) = account_identity(&account) else { return 1; };
-    if !output(serde_json::json!({"type":"owner","instance":owner.instance_id,"account":account_id,"config":config_id})) {
+    let Ok((account_id, config_id)) = account_identity(&account) else {
+        return 1;
+    };
+    if !output(
+        serde_json::json!({"type":"owner","instance":owner.instance_id,"account":account_id,"config":config_id}),
+    ) {
         return 1;
     }
     let mut mismatch_consumed = successor;

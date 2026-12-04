@@ -1032,7 +1032,9 @@ fn text(d: &mut Decoder<'_>, what: &'static str) -> Result<String> {
 }
 
 fn native_proof(d: &mut Decoder<'_>) -> Result<String> {
-    let proof = d.text().map_err(malformed("ipc native session authority"))?;
+    let proof = d
+        .text()
+        .map_err(malformed("ipc native session authority"))?;
     if proof.is_empty() || proof.len() > MAX_NATIVE_SESSION_PROOF_BYTES {
         return Err(Error::MalformedIpc("ipc native session authority bound"));
     }
@@ -1400,9 +1402,18 @@ impl Opening {
                         .text(session)
                         .text(reason);
                 }
-                DaemonRequest::SessionEndNative { node, session, reason, native } => {
-                    e.array(5).uint(T_REQ_SESSION_END_NATIVE)
-                        .text(node.as_str()).text(session).text(reason).text(native);
+                DaemonRequest::SessionEndNative {
+                    node,
+                    session,
+                    reason,
+                    native,
+                } => {
+                    e.array(5)
+                        .uint(T_REQ_SESSION_END_NATIVE)
+                        .text(node.as_str())
+                        .text(session)
+                        .text(reason)
+                        .text(native);
                 }
                 DaemonRequest::SessionRoom {
                     node,
@@ -1415,9 +1426,18 @@ impl Opening {
                         .text(session)
                         .text(room);
                 }
-                DaemonRequest::SessionRoomNative { node, session, room, native } => {
-                    e.array(5).uint(T_REQ_SESSION_ROOM_NATIVE)
-                        .text(node.as_str()).text(session).text(room).text(native);
+                DaemonRequest::SessionRoomNative {
+                    node,
+                    session,
+                    room,
+                    native,
+                } => {
+                    e.array(5)
+                        .uint(T_REQ_SESSION_ROOM_NATIVE)
+                        .text(node.as_str())
+                        .text(session)
+                        .text(room)
+                        .text(native);
                 }
                 DaemonRequest::SessionRegister {
                     node,
@@ -1697,8 +1717,13 @@ impl Opening {
                 let session = text(&mut d, "ipc native session room session")?;
                 let room = text(&mut d, "ipc native session room room")?;
                 let native = native_proof(&mut d)?;
-                Opening::Daemon(DaemonRequest::SessionRoomNative { node, session, room, native })
-            },
+                Opening::Daemon(DaemonRequest::SessionRoomNative {
+                    node,
+                    session,
+                    room,
+                    native,
+                })
+            }
             (T_REQ_SESSION_REGISTER, 6) => {
                 let node = name(&mut d, "ipc session register node")?;
                 let session = text(&mut d, "ipc session register session")?;

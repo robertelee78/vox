@@ -417,12 +417,14 @@ async fn node_status(
         account.config_dir.as_deref(),
     )?;
     vox_core::node::layout::refuse_old_layout(&root)?;
-    let mut client = crate::account_client::AccountClient::open(&root, None).await.map_err(|_| {
-        AppError::Usage(
-            "Node status unconfirmed: the daemon is unavailable; observation does not start it"
-                .into(),
-        )
-    })?;
+    let mut client = crate::account_client::AccountClient::open(&root, None)
+        .await
+        .map_err(|_| {
+            AppError::Usage(
+                "Node status unconfirmed: the daemon is unavailable; observation does not start it"
+                    .into(),
+            )
+        })?;
     let status = match client
         .request(DaemonRequest::ComputerNodeStatus { computer, target })
         .await

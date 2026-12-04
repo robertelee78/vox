@@ -33,8 +33,7 @@ use secrecy::{ExposeSecret, SecretString};
 use vox_core::hash::Digest32;
 use vox_core::node::api::{Fault, HistoryCursor, MessageRow, NodeEvent};
 use vox_core::node::daemonipc::{
-    AttachMode, DaemonEvent, DaemonFrame, DaemonRequest, DetachCause, Refusal,
-    UseNode,
+    AttachMode, DaemonEvent, DaemonFrame, DaemonRequest, DetachCause, Refusal, UseNode,
 };
 use vox_core::node::ipc::{Frame, IpcClient, Request};
 use vox_core::node::link::b32_decode;
@@ -733,7 +732,8 @@ impl DaemonCore {
                 } else {
                     vox_core::node::daemonipc::KeepSource::Keychain(String::new())
                 };
-                let mut daemon = crate::account_client::AccountClient::open(&self.account, None).await?;
+                let mut daemon =
+                    crate::account_client::AccountClient::open(&self.account, None).await?;
                 match daemon
                     .request(DaemonRequest::Attach {
                         node: self.node.clone(),
@@ -764,11 +764,12 @@ impl DaemonCore {
                 using: first,
                 ..vox_core::node::ipc::NodeSocket::one_shot(socket.clone(), self.node.clone())
             };
-            let client = match crate::account_client::AccountClient::open_node(&self.account, &at).await {
-                Ok(Ok(c)) => c,
-                Ok(Err(refusal)) => return Ok(Err(refusal)),
-                Err(e) => return Err(e),
-            };
+            let client =
+                match crate::account_client::AccountClient::open_node(&self.account, &at).await {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(refusal)) => return Ok(Err(refusal)),
+                    Err(e) => return Err(e),
+                };
             let Some(attachment) = client.attachment() else {
                 return Ok(Err(Refusal::Failed {
                     node: self.node.clone(),
@@ -779,10 +780,13 @@ impl DaemonCore {
             let events_at =
                 vox_core::node::ipc::NodeSocket::one_shot(socket.clone(), self.node.clone())
                     .for_attachment(attachment, false);
-            let mut events = match crate::account_client::AccountClient::open_node(&self.account, &events_at).await? {
-                Ok(c) => c,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
+            let mut events =
+                match crate::account_client::AccountClient::open_node(&self.account, &events_at)
+                    .await?
+                {
+                    Ok(c) => c,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
             events.subscribe().await?;
             let task = tokio::spawn(async move {
                 loop {
@@ -1462,7 +1466,8 @@ impl DaemonCore {
         }
         self.asked = Some(Instant::now());
         let listed = until_stopped(&self.rt, &self.stop, async {
-            let mut daemon = crate::account_client::AccountClient::open(&self.account, None).await?;
+            let mut daemon =
+                crate::account_client::AccountClient::open(&self.account, None).await?;
             daemon.request(DaemonRequest::Nodes).await
         });
         match listed {

@@ -5956,7 +5956,8 @@ async fn repo_decision(paths: &Paths, dir: &std::path::Path) -> Result<String, A
 async fn cancel_repo_decision(paths: &Paths, token: Option<&str>) {
     use vox_core::node::daemonipc::DaemonRequest;
     let Some(token) = token else { return };
-    if let Ok(mut daemon) = crate::account_client::AccountClient::open(&paths.account(), None).await {
+    if let Ok(mut daemon) = crate::account_client::AccountClient::open(&paths.account(), None).await
+    {
         let _ = daemon
             .request(DaemonRequest::RoomDecisionCancel {
                 token: token.to_owned(),

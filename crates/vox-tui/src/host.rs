@@ -607,7 +607,9 @@ impl Router {
                     .omp
                     .media_current(&check_node, &check_registration, branch, &check_id)
         });
-        let setup_identity = self.registration_after_release(&node, Arc::new(registration.clone())).await
+        let setup_identity = self
+            .registration_after_release(&node, Arc::new(registration.clone()))
+            .await
             .map_err(|_| "the original OMP image identity is no longer valid".to_owned())?;
         if !current() {
             return Err("the OMP image is no longer current".into());
@@ -619,8 +621,11 @@ impl Router {
         let peer_router = Arc::downgrade(&self.inner);
         let guard: vox_core::node::shares::media::Guard = Arc::new(move |peer| {
             peer_current()
-                && peer_router.upgrade().is_some_and(|inner|
-                    (Router { inner }).registration_fence(&peer_node, &peer_registration, None).is_ok())
+                && peer_router.upgrade().is_some_and(|inner| {
+                    (Router { inner })
+                        .registration_fence(&peer_node, &peer_registration, None)
+                        .is_ok()
+                })
                 && peer_handle.view().open_channels.iter().any(|channel| {
                     channel.channel_id == room
                         && channel.history_instance == instance
@@ -680,10 +685,18 @@ impl Router {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 if current() {
-                    let Some(inner) = reap_router.upgrade() else { break; };
-                    match (Router { inner }).registration_fence(&reap_node, &reap_registration, None) {
-                        Ok(_) | Err(Refusal::RegistrationRetryable {
-                            reason: vox_core::node::daemonipc::RegistrationRetryReason::LockBusy, ..
+                    let Some(inner) = reap_router.upgrade() else {
+                        break;
+                    };
+                    match (Router { inner }).registration_fence(
+                        &reap_node,
+                        &reap_registration,
+                        None,
+                    ) {
+                        Ok(_)
+                        | Err(Refusal::RegistrationRetryable {
+                            reason: vox_core::node::daemonipc::RegistrationRetryReason::LockBusy,
+                            ..
                         }) => continue,
                         Err(_) => {}
                     }
@@ -1884,10 +1897,18 @@ impl Router {
         })
     }
     async fn registration_after_release(
-        &self, node: &NodeName, session: Arc<crate::wake::Session>,
+        &self,
+        node: &NodeName,
+        session: Arc<crate::wake::Session>,
     ) -> Result<Option<crate::omp_fence::MutationGuard>, Refusal> {
-        native_admission_fence(self.inner.account.clone(), node.clone(), Some(session), None)
-            .await.map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })
+        native_admission_fence(
+            self.inner.account.clone(),
+            node.clone(),
+            Some(session),
+            None,
+        )
+        .await
+        .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })
     }
     fn registration_store_refusal(node: &NodeName, why: String) -> Refusal {
         Refusal::Failed {
@@ -2375,17 +2396,26 @@ impl Router {
         }
         paths.verify_profile().map_err(|e| failed(e.to_string()))?;
         let registration = crate::wake::pause_registration(paths, session)
-            .map_err(failed)?.ok_or_else(|| failed(format!("no session {session} is registered")))?;
+            .map_err(failed)?
+            .ok_or_else(|| failed(format!("no session {session} is registered")))?;
         let _identity = match native {
             Some(text) => {
                 let proof = crate::omp_identity::NativeAuthority::decode(text)
                     .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })?;
-                Some(proof.guard_registered(paths, session).map_err(|error| match error {
-                    crate::omp_fence::FenceError::Busy => Refusal::RegistrationRetryable {
-                        node: node.clone(), reason: vox_core::node::daemonipc::RegistrationRetryReason::LockBusy,
-                    },
-                    crate::omp_fence::FenceError::Invalid => Refusal::RegistrationInvalid { node: node.clone() },
-                })?)
+                Some(
+                    proof
+                        .guard_registered(paths, session)
+                        .map_err(|error| match error {
+                            crate::omp_fence::FenceError::Busy => Refusal::RegistrationRetryable {
+                                node: node.clone(),
+                                reason:
+                                    vox_core::node::daemonipc::RegistrationRetryReason::LockBusy,
+                            },
+                            crate::omp_fence::FenceError::Invalid => {
+                                Refusal::RegistrationInvalid { node: node.clone() }
+                            }
+                        })?,
+                )
             }
             None => self.registration_fence(node, &registration, None)?,
         };
@@ -3882,7 +3912,10 @@ impl Router {
     ) {
         let lifecycle = self.session_lifecycle(node, &expected.session);
         let _guard = lifecycle.lock().await;
-        let _identity = match self.registration_after_release(node, Arc::new(expected.clone())).await {
+        let _identity = match self
+            .registration_after_release(node, Arc::new(expected.clone()))
+            .await
+        {
             Ok(guard) => guard,
             Err(_) => return,
         };
@@ -4141,7 +4174,10 @@ impl Router {
             );
         };
         let mut held = self.inner.posting.lock().await;
-        if expected.as_ref().is_some_and(|registration| !self.current_omp_registration(node, registration)) {
+        if expected
+            .as_ref()
+            .is_some_and(|registration| !self.current_omp_registration(node, registration))
+        {
             return SessionAdmission::Refused(
                 "the OMP registration changed; this batch was not retained".into(),
             );
@@ -4483,9 +4519,15 @@ impl Router {
     }
 
     async fn session_end_scoped(
-        &self, node: &NodeName, session: &str, reason: &str, native: Option<&str>,
+        &self,
+        node: &NodeName,
+        session: &str,
+        reason: &str,
+        native: Option<&str>,
     ) -> Result<(bool, bool), Refusal> {
-        let native = native.map(crate::omp_identity::NativeAuthority::decode).transpose()
+        let native = native
+            .map(crate::omp_identity::NativeAuthority::decode)
+            .transpose()
             .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })?;
         // **A resume is not an end** (ADR-029 SE-4): the session goes on, registered, its Session
         // open.
@@ -4497,21 +4539,31 @@ impl Router {
         self.settle_session_head(node, session).await;
         // Prior admitted activity can need this same mutation inode. Settle it before
         // taking exactly one guard for the original native tuple and the end effect.
-        let paths = self.inner.account.node_paths(node)
+        let paths = self
+            .inner
+            .account
+            .node_paths(node)
             .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })?;
-        let _identity = match native.as_ref() {
-            Some(native) => Some(native.guard_registered(&paths, session).map_err(|error| match error {
-                crate::omp_fence::FenceError::Busy => Refusal::RegistrationRetryable {
-                    node: node.clone(), reason: vox_core::node::daemonipc::RegistrationRetryReason::LockBusy,
+        let _identity =
+            match native.as_ref() {
+                Some(native) => Some(native.guard_registered(&paths, session).map_err(
+                    |error| match error {
+                        crate::omp_fence::FenceError::Busy => Refusal::RegistrationRetryable {
+                            node: node.clone(),
+                            reason: vox_core::node::daemonipc::RegistrationRetryReason::LockBusy,
+                        },
+                        crate::omp_fence::FenceError::Invalid => {
+                            Refusal::RegistrationInvalid { node: node.clone() }
+                        }
+                    },
+                )?),
+                None => match crate::wake::pause_registration(&paths, session)
+                    .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })?
+                {
+                    Some(saved) => self.registration_fence(node, &saved, None)?,
+                    None => None,
                 },
-                crate::omp_fence::FenceError::Invalid => Refusal::RegistrationInvalid { node: node.clone() },
-            })?),
-            None => match crate::wake::pause_registration(&paths, session)
-                .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })? {
-                Some(saved) => self.registration_fence(node, &saved, None)?,
-                None => None,
-            },
-        };
+            };
         self.inner
             .posting
             .lock()
@@ -6017,8 +6069,16 @@ impl Dispatch for Router {
                 Ok(frame) => frame,
                 Err(r) => refused(r),
             },
-            DaemonRequest::SessionRoomNative { node, session, room, native } => {
-                match self.session_room(&node, &session, &room, Some(&native)).await {
+            DaemonRequest::SessionRoomNative {
+                node,
+                session,
+                room,
+                native,
+            } => {
+                match self
+                    .session_room(&node, &session, &room, Some(&native))
+                    .await
+                {
                     Ok(frame) => frame,
                     Err(reason) => refused(reason),
                 }
@@ -6034,9 +6094,20 @@ impl Dispatch for Router {
                 },
                 Err(why) => refused(why),
             },
-            DaemonRequest::SessionEndNative { node, session, reason, native } => {
-                match self.session_end_scoped(&node, &session, &reason, Some(&native)).await {
-                    Ok((was_registered, detached)) => DaemonFrame::SessionEnded { was_registered, detached },
+            DaemonRequest::SessionEndNative {
+                node,
+                session,
+                reason,
+                native,
+            } => {
+                match self
+                    .session_end_scoped(&node, &session, &reason, Some(&native))
+                    .await
+                {
+                    Ok((was_registered, detached)) => DaemonFrame::SessionEnded {
+                        was_registered,
+                        detached,
+                    },
                     Err(reason) => refused(reason),
                 }
             }
@@ -6166,25 +6237,51 @@ fn held_item_charge(item: &HeldItem) -> usize {
             .effects
             .as_ref()
             .map_or(0, crate::session_sink::SourceEffects::charge)
-        + item.native.as_ref().map_or(0, |native| native_registration_charge(native))
+        + item
+            .native
+            .as_ref()
+            .map_or(0, |native| native_registration_charge(native))
 }
 
 // Charge the complete snapshot conservatively for each retained coordinate even though its
 // allocation is shared. Native contention cannot create an uncharged activity metadata tail.
 fn native_registration_charge(session: &crate::wake::Session) -> usize {
     let mut bytes = std::mem::size_of::<crate::wake::Session>();
-    for text in [&session.session, &session.harness, &session.endpoint, &session.token,
-        &session.state, &session.transcript, &session.codex_home, &session.mirror] {
+    for text in [
+        &session.session,
+        &session.harness,
+        &session.endpoint,
+        &session.token,
+        &session.state,
+        &session.transcript,
+        &session.codex_home,
+        &session.mirror,
+    ] {
         bytes += text.capacity();
     }
-    for text in [&session.room, &session.start, &session.name, &session.tmux_why].into_iter().flatten() {
+    for text in [
+        &session.room,
+        &session.start,
+        &session.name,
+        &session.tmux_why,
+    ]
+    .into_iter()
+    .flatten()
+    {
         bytes += text.capacity();
     }
-    if let Some(route) = &session.attention { bytes += route.endpoint.capacity() + route.token.capacity(); }
-    if let Some(reference) = &session.omp_fence { bytes += reference.instance_id.capacity() + reference.generation.capacity(); }
+    if let Some(route) = &session.attention {
+        bytes += route.endpoint.capacity() + route.token.capacity();
+    }
+    if let Some(reference) = &session.omp_fence {
+        bytes += reference.instance_id.capacity() + reference.generation.capacity();
+    }
     if let Some(pane) = &session.tmux {
-        bytes += pane.socket.capacity() + pane.pane.capacity() + pane.bin.capacity()
-            + pane.process_start.capacity() + pane.process_name.capacity();
+        bytes += pane.socket.capacity()
+            + pane.pane.capacity()
+            + pane.bin.capacity()
+            + pane.process_start.capacity()
+            + pane.process_name.capacity();
     }
     if let Some(claim) = &session.tmux_claim {
         bytes += claim.socket.capacity() + claim.pane.capacity() + claim.bin.capacity();
@@ -6276,7 +6373,10 @@ fn start_session_hold(
         return false;
     };
     let front_room = front.room;
-    let expected = held.loss.as_ref().map_or_else(|| front.native.clone(), |loss| loss.native.clone());
+    let expected = held
+        .loss
+        .as_ref()
+        .map_or_else(|| front.native.clone(), |loss| loss.native.clone());
     let front_effects = front.effects.is_some();
     let room = held.loss.as_ref().map_or(front_room, |loss| loss.room);
     let notice = held.loss.as_ref().map(|loss| serde_json::json!({
@@ -6321,18 +6421,29 @@ fn start_session_hold(
     #[cfg(feature = "test-knobs")]
     let termination = handle.termination();
     let native = match expected.as_ref() {
-        Some(registration) if !router.current_omp_registration(&key.0, registration) =>
-            Err(crate::omp_fence::FenceError::Invalid),
-        Some(registration) => router.registration_fence(&key.0, registration, None)
+        Some(registration) if !router.current_omp_registration(&key.0, registration) => {
+            Err(crate::omp_fence::FenceError::Invalid)
+        }
+        Some(registration) => router
+            .registration_fence(&key.0, registration, None)
             .map_err(|error| match error {
-                Refusal::RegistrationRetryable { reason: vox_core::node::daemonipc::RegistrationRetryReason::LockBusy, .. } =>
-                    crate::omp_fence::FenceError::Busy,
+                Refusal::RegistrationRetryable {
+                    reason: vox_core::node::daemonipc::RegistrationRetryReason::LockBusy,
+                    ..
+                } => crate::omp_fence::FenceError::Busy,
                 _ => crate::omp_fence::FenceError::Invalid,
             }),
         None => Ok(None),
     };
     let (initial, native) = match native {
-        Ok(guard) => (Some(handle.try_enqueue_session_batch(room, key.1.clone(), std::mem::take(&mut bodies))), Ok(guard)),
+        Ok(guard) => (
+            Some(handle.try_enqueue_session_batch(
+                room,
+                key.1.clone(),
+                std::mem::take(&mut bodies),
+            )),
+            Ok(guard),
+        ),
         Err(error) => (None, Err(error)),
     };
     let account = router.inner.account.clone();
@@ -6346,8 +6457,13 @@ fn start_session_hold(
     let future = async move {
         let native = match native {
             Ok(guard) => guard,
-            Err(crate::omp_fence::FenceError::Invalid) => return (future_key, future_owner,
-                SessionReceipt::AuthorityRetired(expected)),
+            Err(crate::omp_fence::FenceError::Invalid) => {
+                return (
+                    future_key,
+                    future_owner,
+                    SessionReceipt::AuthorityRetired(expected),
+                )
+            }
             Err(crate::omp_fence::FenceError::Busy) => {
                 let result = tokio::select! {
                     result = native_admission_fence(account, future_key.0.clone(), expected.clone(), Some(waiting_permit)) => result,
@@ -6356,8 +6472,13 @@ fn start_session_hold(
                 };
                 match result {
                     Ok(guard) => guard,
-                    Err(_) => return (future_key, future_owner,
-                        SessionReceipt::AuthorityRetired(expected)),
+                    Err(_) => {
+                        return (
+                            future_key,
+                            future_owner,
+                            SessionReceipt::AuthorityRetired(expected),
+                        )
+                    }
                 }
             }
         };
@@ -6365,18 +6486,41 @@ fn start_session_hold(
             Some(initial) => initial,
             None => {
                 let Some(inner) = weak.upgrade() else {
-                    return (future_key, future_owner, SessionReceipt::NotEnqueued("the daemon stopped".into(), bodies));
+                    return (
+                        future_key,
+                        future_owner,
+                        SessionReceipt::NotEnqueued("the daemon stopped".into(), bodies),
+                    );
                 };
                 let router = Router { inner };
                 let holds = router.inner.posting.lock().await;
-                if expected.as_ref().is_some_and(|registration|
-                    !router.current_omp_registration(&future_key.0, registration)) {
-                    return (future_key, future_owner, SessionReceipt::AuthorityRetired(expected));
+                if expected.as_ref().is_some_and(|registration| {
+                    !router.current_omp_registration(&future_key.0, registration)
+                }) {
+                    return (
+                        future_key,
+                        future_owner,
+                        SessionReceipt::AuthorityRetired(expected),
+                    );
                 }
-                if !session_admission_current(&router, &holds, &future_key, &future_owner,
-                    generation, room, require_current_destination, expected.as_deref()) {
-                    return (future_key, future_owner,
-                        SessionReceipt::NotEnqueued("the original Session route or actor changed".into(), bodies));
+                if !session_admission_current(
+                    &router,
+                    &holds,
+                    &future_key,
+                    &future_owner,
+                    generation,
+                    room,
+                    require_current_destination,
+                    expected.as_deref(),
+                ) {
+                    return (
+                        future_key,
+                        future_owner,
+                        SessionReceipt::NotEnqueued(
+                            "the original Session route or actor changed".into(),
+                            bodies,
+                        ),
+                    );
                 }
                 handle.try_enqueue_session_batch(room, future_key.1.clone(), bodies)
             }
@@ -6394,15 +6538,32 @@ fn start_session_hold(
                 if let (Some(slot), Some(inner)) = (slot, weak.upgrade()) {
                     let router = Router { inner };
                     let holds = router.inner.posting.lock().await;
-                    if expected.as_ref().is_some_and(|registration|
-                        !router.current_omp_registration(&future_key.0, registration)) {
-                        return (future_key, future_owner, SessionReceipt::AuthorityRetired(expected));
+                    if expected.as_ref().is_some_and(|registration| {
+                        !router.current_omp_registration(&future_key.0, registration)
+                    }) {
+                        return (
+                            future_key,
+                            future_owner,
+                            SessionReceipt::AuthorityRetired(expected),
+                        );
                     }
-                    if session_admission_current(&router, &holds, &future_key, &future_owner,
-                        generation, room, require_current_destination, expected.as_deref()) {
+                    if session_admission_current(
+                        &router,
+                        &holds,
+                        &future_key,
+                        &future_owner,
+                        generation,
+                        room,
+                        require_current_destination,
+                        expected.as_deref(),
+                    ) {
                         Ok(slot.send(room, future_key.1.clone(), bodies))
-                    } else { Err(bodies) }
-                } else { Err(bodies) }
+                    } else {
+                        Err(bodies)
+                    }
+                } else {
+                    Err(bodies)
+                }
             }
         };
         // A receipt observer must not keep an old handle's resource graph alive through
@@ -6445,33 +6606,61 @@ fn start_session_hold(
 }
 
 async fn native_admission_fence(
-    account: Account, node: NodeName, expected: Option<Arc<crate::wake::Session>>,
+    account: Account,
+    node: NodeName,
+    expected: Option<Arc<crate::wake::Session>>,
     permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 ) -> Result<Option<crate::omp_fence::MutationGuard>, crate::omp_fence::FenceError> {
-    let Some(expected) = expected else { return Ok(None); };
+    let Some(expected) = expected else {
+        return Ok(None);
+    };
     tokio::task::spawn_blocking(move || {
         // A cancelled observer cannot cancel a kernel flock wait. Keep its existing
         // admission slot until the worker exits, so cancellation cannot create unbounded
         // detached waiters. This worker retains no actor/router graph and no replacement.
         let _permit = permit;
         use crate::omp_fence::FenceError;
-        if expected.harness != "omp" { return Err(FenceError::Invalid); }
+        if expected.harness != "omp" {
+            return Err(FenceError::Invalid);
+        }
         let reference = expected.omp_fence.as_ref().ok_or(FenceError::Invalid)?;
         let route = expected.attention.as_ref().ok_or(FenceError::Invalid)?;
-        let fingerprint = account.node_paths_as_they_are(&node).shown_fingerprint()
-            .map(|fp| vox_core::node::link::b32_encode(&fp)).ok_or(FenceError::Invalid)?;
-        crate::omp_fence::validate_after_release(&account, reference, &fingerprint, &expected.session, route).map(Some)
-    }).await.map_err(|_| crate::omp_fence::FenceError::Invalid)?
+        let fingerprint = account
+            .node_paths_as_they_are(&node)
+            .shown_fingerprint()
+            .map(|fp| vox_core::node::link::b32_encode(&fp))
+            .ok_or(FenceError::Invalid)?;
+        crate::omp_fence::validate_after_release(
+            &account,
+            reference,
+            &fingerprint,
+            &expected.session,
+            route,
+        )
+        .map(Some)
+    })
+    .await
+    .map_err(|_| crate::omp_fence::FenceError::Invalid)?
 }
 
 #[allow(clippy::too_many_arguments)] // Revalidate one original admitted Session and destination.
 fn session_admission_current(
-    router: &Router, holds: &SessionHolds, key: &SessionKey, owner: &Arc<()>,
-    generation: u64, room: Digest32, require_destination: bool, expected: Option<&crate::wake::Session>,
+    router: &Router,
+    holds: &SessionHolds,
+    key: &SessionKey,
+    owner: &Arc<()>,
+    generation: u64,
+    room: Digest32,
+    require_destination: bool,
+    expected: Option<&crate::wake::Session>,
 ) -> bool {
-    holds.sessions.get(key).and_then(|held| held.inflight.as_ref())
-        .is_some_and(|flight| Arc::ptr_eq(&flight.owner, owner)
-            && flight.generation == generation && !flight.retiring)
+    holds
+        .sessions
+        .get(key)
+        .and_then(|held| held.inflight.as_ref())
+        .is_some_and(|flight| {
+            Arc::ptr_eq(&flight.owner, owner) && flight.generation == generation && !flight.retiring
+        })
         && !holds.blocked_nodes.contains_key(&key.0)
         && matches!(lock(&router.inner.slots).get(&key.0),
             Some(Slot::Attached(attached)) if attached.generation == generation && !*attached.detached.borrow())
@@ -6638,7 +6827,8 @@ fn complete_session_hold(
             }
             held.items.shrink_to_fit();
             progressed = true;
-            held.why = "the original native identity, registration or generation was retired".into();
+            held.why =
+                "the original native identity, registration or generation was retired".into();
             SessionAdmission::Refused(held.why.clone())
         }
         SessionReceipt::NotEnqueued(why, bodies) => {
@@ -6753,7 +6943,9 @@ impl SessionHolds {
     ) -> bool {
         let added = bodies.iter().map(held_charge).sum::<usize>()
             + effects.map_or(0, crate::session_sink::SourceEffects::charge)
-            + native.map_or(0, |native| native_registration_charge(native) * bodies.len());
+            + native.map_or(0, |native| {
+                native_registration_charge(native) * bodies.len()
+            });
         (self.sessions.contains_key(key) || self.sessions.len() < HELD_SESSIONS)
             && added <= HELD_BYTES
             && bodies.len() <= HELD_ITEMS
@@ -6794,7 +6986,9 @@ impl SessionHolds {
             + effects
                 .as_ref()
                 .map_or(0, crate::session_sink::SourceEffects::charge)
-            + native.as_ref().map_or(0, |native| native_registration_charge(native) * bodies.len());
+            + native.as_ref().map_or(0, |native| {
+                native_registration_charge(native) * bodies.len()
+            });
         if let Some(held) = self.sessions.get(&key) {
             if held.inflight.is_some()
                 && (held.bytes + added > HELD_BYTES || held.items.len() + bodies.len() > HELD_ITEMS)
@@ -6845,7 +7039,8 @@ impl SessionHolds {
                     );
                 }
                 if loss_room.is_some_and(|old| old != item.room)
-                    || loss_native.is_some_and(|old| old != item.native.as_ref()) {
+                    || loss_native.is_some_and(|old| old != item.native.as_ref())
+                {
                     return SessionAdmission::Refused("unsaved activity from an earlier room or registration fills the volatile hold; this batch was not retained".into());
                 }
                 loss_room = Some(item.room);

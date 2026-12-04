@@ -286,12 +286,7 @@ pub async fn ensure_daemon_for_hook(
     let began = Instant::now();
     let socket = account.socket();
     #[cfg(target_os = "linux")]
-    match tokio::time::timeout(
-        HOOK_WITHIN,
-        AccountClient::try_existing(account),
-    )
-    .await
-    {
+    match tokio::time::timeout(HOOK_WITHIN, AccountClient::try_existing(account)).await {
         Ok(Ok(Some(_))) => return Ok(HookDaemon::Ready),
         Ok(Ok(None)) => {}
         Ok(Err(error)) => return Err(error),

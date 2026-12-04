@@ -10,13 +10,13 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
+use super::restart::Handoff;
 use super::{
     apple_required, codesign_ok, download_asset, fetch_app_record_at, fetch_record,
     run_shell_setup, signing_identity, sync_dir, target_triple, usage, InstallLock, Validated,
     IO_BUFFER_BYTES, MAX_VERSION_OUTPUT_BYTES,
 };
 use crate::app::AppError;
-use super::restart::Handoff;
 
 /// The bundle's name in its folder.
 const BUNDLE: &str = "Vox.app";

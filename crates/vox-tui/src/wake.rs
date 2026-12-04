@@ -1612,7 +1612,9 @@ pub(crate) async fn attention_on_route(
                 Ok(guard) => Some(guard),
                 Err(error) => return Outcome::NotSent(error.to_string()),
             }
-        } else { None };
+        } else {
+            None
+        };
         written = true;
         if let Err(error) = stream.write_all(payload.as_bytes()).await {
             return Outcome::Unknown(format!(

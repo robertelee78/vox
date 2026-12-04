@@ -25,7 +25,9 @@ use vox_core::node::daemonipc::{DaemonClient, DaemonObservation, NodeState};
 use vox_core::node::paths::{Account, NodeName};
 
 pub(crate) use crate::daemon_client::Handoff;
-use crate::daemon_client::{read_start_receipt, write_start_receipt, ProcessIdentity, StartReceipt};
+use crate::daemon_client::{
+    read_start_receipt, write_start_receipt, ProcessIdentity, StartReceipt,
+};
 
 macro_rules! completed {
     ($observation:expr) => {
@@ -1722,19 +1724,17 @@ async fn start_selected(
             command.args(["--user", "restart", unit]);
             request_manager_restart(command, receipt)
         }
-        Started::ByClient | Started::ByHand => {
-            crate::daemon_client::start_for_handoff(
-                helper,
-                account,
-                listen,
-                anchors,
-                expected_version,
-                admission,
-                receipt,
-            )
-            .await
-            .map(|answer| answer.map(|_| ()))
-        }
+        Started::ByClient | Started::ByHand => crate::daemon_client::start_for_handoff(
+            helper,
+            account,
+            listen,
+            anchors,
+            expected_version,
+            admission,
+            receipt,
+        )
+        .await
+        .map(|answer| answer.map(|_| ())),
     }
 }
 
