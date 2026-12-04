@@ -504,9 +504,58 @@ Code at main `516c08746`, under `crates/vox-tui/src/`. Nothing was built or run 
   workspace checks with 0 warnings (`Transients.md`).
 - **Landed**: merge commit `516c08746` of #1424 on main.
 
+## Amendment 2 (2026-12-04): an OMP conversation posts without a manual bind, and OMP's own side requests do not make its context uncertain
+
+*(Added 2026-12-04, amendment 2, for v0.4.38.)* The decider, 2026-12-04, on v0.4.37: "my nodes
+can't post in their rooms". Asked how to fix it, he chose to pin automatically on first sight
+("#1 sounds right"). This amends RG-10 item 4 and replaces the operator answer
+`legacy_binding=explicit_unknown` recorded on #1443.
+
+- **What was found.** Reproduced with real OMP 19.4.3, driven in a terminal on a scratch profile
+  with the shipped v0.4.37 extension and binary, and read from both of the operator's daemon
+  logs (this Mac and beast). Each finding below is a PRODUCT defect.
+  1. v0.4.37 registered no OMP conversation that lacked a native `vox-identity` pin, and that
+     includes every new conversation and every conversation from before v0.4.37. The extension
+     put up a bootstrap, asked the person to run `vox agent session bind <session>
+     --fingerprint <fp>` in another terminal, and registered nothing in the meantime. Every
+     `vox room post` from such a conversation failed with "sending session … is not registered
+     on this node; nothing was posted" (`omp-extension.ts` `prepareIdentity` at v0.4.37).
+  2. Before each model request the extension asks the watcher to verify the pin. The watcher
+     took the mutation lock without waiting, so a hook that had just published its context
+     envelope and still held the lock made verification fail as `busy`. The extension then
+     aborted the turn and marked the conversation "delivery uncertain" (`Owner::verify`).
+  3. OMP 19.4.3 sends its session-title request, a side-channel model request, through
+     `before_provider_request` while the first step is still running. That request does not
+     carry Vox's context marker. The extension counted it as a second delivery of the context,
+     found the step ambiguous, and marked the conversation "delivery uncertain" on its first
+     turn.
+  4. A native tool's command, such as `vox room post`, also took the mutation lock without
+     waiting. A post made right after the first step met the prepare hook committing that
+     step's context decision and failed with "Vox OMP mutation is busy" (exit 75).
+- **Decided.**
+  1. A conversation with no pin and no fork ancestry is pinned to the node that serves it when
+     the extension first sees it (`provenance: first-seen`), and it then registers and posts.
+     RG-10 item 4 holds unchanged: an existing pin is never replaced, a conversation pinned to
+     one identity and resumed under a rebuilt node of the same name is refused, and a fork
+     inherits its parent's verified pin or is refused. Pins written by v0.4.37
+     (`explicit-unknown`) stay valid.
+  2. `vox agent session bind`, the extension's bind bootstrap and the watcher's `bootstrap` and
+     `retire-bootstrap` operations are removed: nothing needs them any more. An instance
+     directory from v0.4.37 may still hold a `bootstrap` file, and cleanup removes it.
+  3. Pin verification before a model request, and a native tool's command, wait for the
+     mutation lock to be released instead of failing as busy.
+  4. A model request that does not carry this step's context marker cannot deliver that
+     context, so it is not counted toward the step's delivery. Two requests that carry the
+     marker still make the delivery ambiguous, as before.
+- **Proof.** This is a spike, run and reported, not committed (ADR-018). It uses real OMP 19.4.3
+  in a terminal and a scratch profile with one room. The red: with v0.4.37 the post is refused.
+  The green on the fixed build, in each of two conversations (a fresh one, and one created
+  before the fix and then resumed): a `first-seen` pin is written, the step's context is
+  accepted, and `vox room post` lands in the room, read back with `vox room read`.
+
 ## Links
 
-- ADR-007 (G-22, G-28), ADR-018, ADR-043 (CJ-11, CJ-12, CJ-17), ADR-051.
+- ADR-007 (G-22, G-28), ADR-018, ADR-029 (P420-OR-3, P420-OR-4), ADR-043 (CJ-11, CJ-12, CJ-17), ADR-051.
 - `docs/release/v0.4.31.md` (the 85 tasks; its Coverage A maps fix-list items 1 to 100 to
   them).
 - In the release's evidence archive, outside this repository: `regroup/report.md`,
