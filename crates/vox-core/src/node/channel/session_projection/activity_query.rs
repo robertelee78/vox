@@ -591,6 +591,25 @@ impl ChannelState {
                     | Query::Validate { .. } => Err(Error::StreamRefused(CHANGED)),
                 };
             };
+            if !read.header.activity.ready
+                && match &query {
+                    Query::Resolve { visible, .. } => *visible,
+                    Query::Select { which, .. } => {
+                        matches!(
+                            which,
+                            SessionFilter::Session(_) | SessionFilter::Entries { .. }
+                        )
+                    }
+                    Query::Companions { plan, .. }
+                    | Query::Row { plan, .. }
+                    | Query::Validate { plan } => plan.visible,
+                }
+            {
+                // A retained legacy grouping is not an empty or complete logical
+                // page while the bounded replacement is being built. Raw access
+                // remains available; canonical gap state and its fences are intact.
+                return Err(Error::StreamRefused(REFRESHING));
+            }
             let check = |revision: &Revision| -> Result<()> {
                 check_basis(revision)?;
                 if let Some((membership, resolved)) = revision.pending {

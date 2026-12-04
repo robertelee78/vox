@@ -75,6 +75,36 @@ pub(super) fn omp_current_key(group: &Digest32) -> Digest32 {
     sha256_concat(&[b"vox/omp-current-snapshot/v1", group])
 }
 
+/// Ingress numbers every retained part, including an idempotently retried source,
+/// before publication. Its sequence span identifies one occurrence without relying
+/// on receipt order. A zero sequence is the older, unnumbered hook format.
+fn multipart_scope(f: &Fact, group: Digest32) -> Option<(Digest32, bool)> {
+    let (number, total) = f.part?;
+    if number == 0
+        || total == 0
+        || number > total
+        || total > crate::node::session_ingress::MAX_BATCH_ITEMS as u64
+    {
+        return None;
+    }
+    if f.sequence == 0 {
+        return Some((group, false));
+    }
+    let first = f
+        .sequence
+        .checked_sub(number - 1)
+        .filter(|first| *first != 0)?;
+    first.checked_add(total - 1)?;
+    Some((
+        sha256_concat(&[
+            b"vox/session-activity/numbered-parts/v1",
+            &group,
+            &first.to_be_bytes(),
+        ]),
+        true,
+    ))
+}
+
 pub(super) fn visible(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
     let group = f.group();
     let rank = rank_plus(index, T::RawCount, &group)?;
@@ -168,9 +198,11 @@ pub(super) fn visible(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
     {
         return Ok(());
     }
-    if let Some((i, n)) = f.part {
-        if i > 1 {
-            if let Some(origin) = index.activity_find(T::OpenParts, &hash_key(&part_group))? {
+    if let Some((scope, numbered)) = multipart_scope(f, part_group) {
+        let (i, n) = f.part.ok_or_else(bad)?;
+        let key = hash_key(&scope);
+        if numbered || i > 1 {
+            if let Some(origin) = index.activity_find(T::OpenParts, &key)? {
                 let original = fact(index, origin)?;
                 index.activity_set(
                     T::Parts,
@@ -184,14 +216,19 @@ pub(super) fn visible(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
                     member_key(&original.hash, f.arrival),
                     Some(bytes),
                 )?;
-                if i >= n {
-                    index.activity_set(T::OpenParts, hash_key(&part_group), None)?;
+                if !numbered && i >= n {
+                    index.activity_set(T::OpenParts, key, None)?;
                 }
                 return Ok(());
             }
         }
-        if i < n {
-            index.activity_set(T::OpenParts, hash_key(&part_group), Some(f.arrival))?;
+        if numbered || i < n {
+            // The earliest arrival remains the rank/cursor owner. Keep numbered
+            // occurrences discoverable even if their final part arrived first;
+            // a later first/middle part attaches without changing published ranks.
+            // These roots belong to retained facts and are retired with their
+            // derived generation, including after multipart expiry/removal.
+            index.activity_set(T::OpenParts, key, Some(f.arrival))?;
         }
     }
     let visible_group = super::activity_index::visible_group(f);
@@ -333,7 +370,7 @@ pub(super) fn removed(index: &mut Write<'_, '_>, f: &Fact) -> Result<bool> {
         return Ok(true);
     }
     if f.latest_only
-        || f.part.is_some_and(|(i, n)| (i, n) != (1, 1))
+        || f.part.is_some()
         || !matches!(
             f.kind,
             Kind::Other

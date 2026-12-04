@@ -88,7 +88,7 @@ impl ActivityState {
         Ok(())
     }
     pub fn put(&self, e: &mut Encoder) {
-        e.array(6).array(ACTIVITY_TREES);
+        e.array(7).uint(2).array(ACTIVITY_TREES);
         for root in self.roots {
             e.uint(root);
         }
@@ -113,9 +113,11 @@ impl ActivityState {
     }
     pub fn read(d: &mut Decoder<'_>, next: u64) -> Result<Self> {
         let invalid = || Error::MalformedAtRest("Session activity publication state");
-        if d.array()? != 6 {
-            return Err(invalid());
-        }
+        let legacy = match d.array()? {
+            6 => true,
+            7 if d.uint()? == 2 => false,
+            _ => return Err(invalid()),
+        };
         let roots = |d: &mut Decoder<'_>| -> Result<[u64; ACTIVITY_TREES]> {
             if d.array()? != ACTIVITY_TREES {
                 return Err(invalid());
@@ -168,13 +170,21 @@ impl ActivityState {
             _ => return Err(invalid()),
         };
         let waiting = super::waiting::State::read(d, next)?;
-        Ok(Self {
+        let mut state = Self {
             roots: active,
             applied,
             invalidated,
             ready,
             work,
             waiting,
-        })
+        };
+        if legacy {
+            // Only the arrival-dependent derived grouping is obsolete. Retained
+            // facts and physical records are unchanged. Normal Session upkeep
+            // rebuilds in its existing 32-fact turns and atomically publishes the
+            // replacement; an older in-flight generation is retired normally.
+            state.invalidate()?;
+        }
+        Ok(state)
     }
 }
