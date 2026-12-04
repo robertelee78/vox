@@ -1881,7 +1881,7 @@ fn a_systemd_user_unit_recovers_foreign_signals_and_honors_product_stop() {
         loop {
             let state = properties();
             assert!(
-                !state.get("ActiveState").is_some_and(|s| s == "failed"),
+                state.get("ActiveState").is_none_or(|s| s != "failed"),
                 "PRODUCT: enrolled service failed: {state:?}\n{}",
                 a.log()
             );
