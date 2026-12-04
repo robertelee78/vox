@@ -75,9 +75,10 @@ pub(super) fn omp_current_key(group: &Digest32) -> Digest32 {
     sha256_concat(&[b"vox/omp-current-snapshot/v1", group])
 }
 
-/// Ingress numbers every retained part, including an idempotently retried source,
-/// before publication. Its sequence span identifies one occurrence without relying
-/// on receipt order. A zero sequence is the older, unnumbered hook format.
+/// Only one-shot native observations have an existing occurrence identity shared
+/// by every signed part: the native reference and snapshot branch. Ingress may
+/// interleave sequence numbers between admission batches; neither sequence spans
+/// nor timestamps identify a multipart occurrence.
 fn multipart_scope(f: &Fact, group: Digest32) -> Option<(Digest32, bool)> {
     let (number, total) = f.part?;
     if number == 0
@@ -87,19 +88,18 @@ fn multipart_scope(f: &Fact, group: Digest32) -> Option<(Digest32, bool)> {
     {
         return None;
     }
-    if f.sequence == 0 {
+    let Some(branch) = f
+        .omp_branch
+        .filter(|_| matches!(f.kind, Kind::OmpTool | Kind::OmpDisclosure) && f.reference.is_some())
+    else {
+        // Generic/legacy reused references retain their existing strict behavior.
         return Some((group, false));
-    }
-    let first = f
-        .sequence
-        .checked_sub(number - 1)
-        .filter(|first| *first != 0)?;
-    first.checked_add(total - 1)?;
+    };
     Some((
         sha256_concat(&[
-            b"vox/session-activity/numbered-parts/v1",
+            b"vox/session-activity/native-once-parts/v1",
             &group,
-            &first.to_be_bytes(),
+            &branch,
         ]),
         true,
     ))
@@ -198,10 +198,10 @@ pub(super) fn visible(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
     {
         return Ok(());
     }
-    if let Some((scope, numbered)) = multipart_scope(f, part_group) {
+    if let Some((scope, stable)) = multipart_scope(f, part_group) {
         let (i, n) = f.part.ok_or_else(bad)?;
         let key = hash_key(&scope);
-        if numbered || i > 1 {
+        if stable || i > 1 {
             if let Some(origin) = index.activity_find(T::OpenParts, &key)? {
                 let original = fact(index, origin)?;
                 index.activity_set(
@@ -216,14 +216,14 @@ pub(super) fn visible(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
                     member_key(&original.hash, f.arrival),
                     Some(bytes),
                 )?;
-                if !numbered && i >= n {
+                if !stable && i >= n {
                     index.activity_set(T::OpenParts, key, None)?;
                 }
                 return Ok(());
             }
         }
-        if numbered || i < n {
-            // The earliest arrival remains the rank/cursor owner. Keep numbered
+        if stable || i < n {
+            // The earliest arrival remains the rank/cursor owner. Keep native
             // occurrences discoverable even if their final part arrived first;
             // a later first/middle part attaches without changing published ranks.
             // These roots belong to retained facts and are retired with their
@@ -374,6 +374,7 @@ pub(super) fn removed(index: &mut Write<'_, '_>, f: &Fact) -> Result<bool> {
         || !matches!(
             f.kind,
             Kind::Other
+                | Kind::OmpTool
                 | Kind::ToolDone
                 | Kind::DriveResult
                 | Kind::OmpMessage
@@ -548,6 +549,9 @@ pub(super) fn advance_owned(
                     phase(&mut index, 2)?;
                     break;
                 }
+                let f = super::activity_index::classify_retained_native_tool(
+                    &snapshot, sek, room, &mut index, descriptor, f,
+                )?;
                 visible(&mut index, &f)?;
                 cursor = Some(key);
             }

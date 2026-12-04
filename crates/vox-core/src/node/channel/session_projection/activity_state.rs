@@ -88,7 +88,7 @@ impl ActivityState {
         Ok(())
     }
     pub fn put(&self, e: &mut Encoder) {
-        e.array(7).uint(2).array(ACTIVITY_TREES);
+        e.array(7).uint(3).array(ACTIVITY_TREES);
         for root in self.roots {
             e.uint(root);
         }
@@ -115,7 +115,11 @@ impl ActivityState {
         let invalid = || Error::MalformedAtRest("Session activity publication state");
         let legacy = match d.array()? {
             6 => true,
-            7 if d.uint()? == 2 => false,
+            7 => match d.uint()? {
+                2 => true,
+                3 => false,
+                _ => return Err(invalid()),
+            },
             _ => return Err(invalid()),
         };
         let roots = |d: &mut Decoder<'_>| -> Result<[u64; ACTIVITY_TREES]> {

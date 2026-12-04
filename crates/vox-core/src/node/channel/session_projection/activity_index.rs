@@ -23,9 +23,10 @@ pub(super) enum Kind {
     OmpReset,
     OmpMedia,
     OmpDisclosure,
+    OmpTool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Fact {
     pub arrival: u64,
     pub hash: Digest32,
@@ -202,6 +203,14 @@ impl Fact {
                 "resolved" => Kind::Resolved,
                 "tool-done" => Kind::ToolDone,
                 "drive" => Kind::Drive,
+                "tool"
+                    if object
+                        .and_then(|b| b.get("omp"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true) =>
+                {
+                    Kind::OmpTool
+                }
                 "user" | "reply"
                     if object
                         .and_then(|b| b.get("omp"))
@@ -272,7 +281,7 @@ impl Fact {
     fn bytes(&self) -> Vec<u8> {
         let mut e = Encoder::new();
         e.array(19)
-            .uint(5)
+            .uint(6)
             .uint(self.arrival)
             .bytes(&self.hash)
             .bytes(&self.author)
@@ -300,7 +309,10 @@ impl Fact {
         let mut d = Decoder::new(bytes);
         let arity = d.array()?;
         let version = d.uint()?;
-        if !matches!((arity, version), (16, 2) | (17, 3) | (18, 4) | (19, 5)) {
+        if !matches!(
+            (arity, version),
+            (16, 2) | (17, 3) | (18, 4) | (19, 5) | (19, 6)
+        ) {
             return Err(Error::MalformedAtRest("Session activity fact format"));
         }
         let arrival = d.uint()?;
@@ -331,6 +343,7 @@ impl Fact {
             9 => Kind::OmpReset,
             10 => Kind::OmpMedia,
             11 => Kind::OmpDisclosure,
+            12 if version >= 6 => Kind::OmpTool,
             _ => return Err(Error::MalformedAtRest("Session activity kind")),
         };
         let optional = |d: &mut Decoder<'_>| -> Result<Option<Digest32>> {
@@ -405,6 +418,48 @@ impl Fact {
             omp_branch,
         })
     }
+}
+
+/// Reclassify an older erased native tool kind from its exact retained signed
+/// body, one bounded record at a time during the normal derived-index rebuild.
+/// No physical row, arrival, sequence or other fact field is changed.
+pub(super) fn classify_retained_native_tool(
+    snapshot: &crate::node::store::Snapshot,
+    sek: &crate::atrest::sek::Sek,
+    room: &Digest32,
+    index: &mut Write<'_, '_>,
+    descriptor: u64,
+    mut fact: Fact,
+) -> Result<Fact> {
+    if fact.kind != Kind::Other || fact.omp_branch.is_none() {
+        return Ok(fact);
+    }
+    use crate::atrest::store::{open_segment, SegmentKind};
+    let invalid = || Error::MalformedAtRest("Session native tool fact binding");
+    let sealed = snapshot
+        .get_segment_bounded(
+            room,
+            SegmentKind::PrivateSession,
+            fact.arrival,
+            2 * crate::node::sessionstream::MAX_RECORD,
+        )?
+        .ok_or_else(invalid)?;
+    let saved = super::super::private_session::Stored::read(&open_segment(
+        sek,
+        SegmentKind::PrivateSession,
+        fact.arrival,
+        &sealed,
+    )?)?;
+    let row = saved.row.as_ref().ok_or_else(invalid)?;
+    let classified = Fact::of(row, fact.arrival);
+    if classified.kind == Kind::OmpTool {
+        fact.kind = Kind::OmpTool;
+        if classified != fact {
+            return Err(invalid());
+        }
+        index.replace_descriptor(descriptor, &fact.bytes())?;
+    }
+    Ok(fact)
 }
 
 pub(super) fn fact(read: &Read<'_>, id: u64) -> Result<Fact> {

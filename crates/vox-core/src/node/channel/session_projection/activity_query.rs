@@ -157,7 +157,7 @@ fn outcome_authors<'a>(origin: &'a Fact, authors: &'a [Digest32]) -> &'a [Digest
 /// tool calls; their tool-done records are folded into the call, never standalone lines.
 fn outcome_kind(origin: Kind) -> Option<Kind> {
     match origin {
-        Kind::Other => Some(Kind::ToolDone),
+        Kind::Other | Kind::OmpTool => Some(Kind::ToolDone),
         Kind::Approval | Kind::Question => Some(Kind::Resolved),
         Kind::Drive => Some(Kind::DriveResult),
         Kind::OmpMessage => Some(Kind::OmpMessageUpdate),
