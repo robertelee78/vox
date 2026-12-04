@@ -5,7 +5,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 **Status**: Accepted for v0.4.0 (the decider, 2026-10-05); M-15, M-20 and M-21 amended to remove
 the lanes view (the decider, 2026-10-06); M-29b added for v0.4.11 (the decider, 2026-10-30)
 and amended for target-version updater ownership, intact signed-bundle replacement with
-archive rollback, and separate plan/result review (the decider, 2026-10-31).
+archive rollback, and separate plan/result review (the decider, 2026-10-31); M-29d added for
+v0.4.39: a rollback always reaches a working version (the decider, 2026-12-04).
 Nothing in this ADR is built unless a requirement says so.
 **Date**: 2026-10-05
 **Deciders**: Robert E. Lee
@@ -280,7 +281,52 @@ F-9–F-11; RR-1, RR-3, RR-4 (RR-2 is the daemon's); D-3; L-1–L-10; W-1–W-6;
   operation/path diagnostics without duplicated repair instructions.
   Daemon endpoint cleanup MUST be fenced to the endpoint identity owned by that process:
   a predecessor's shutdown MUST NOT unlink a successor's socket at the same pathname.
-
+- **M-29d. A rollback always reaches a working version** (the decider, 2026-12-04, for v0.4.39).
+  The decider, after v0.4.37 left him unable to post and unable to roll back: "the goal of the
+  rollback is to get back to a working version in case we fucked something up like this last
+  release -- I've been dead in the water for an hour with no recovery path". This amends
+  M-29, M-29a and ADR-026 F-4. It governs both the app-bundle path and the shared updater's
+  standalone (Linux) path.
+  - *What was found.* v0.4.37's `vox update --rollback` refused every rollback that had a kept
+    version, on both paths (`update/bundle.rs` `rollback`, `update.rs` `do_rollback`). It
+    printed "rollback compatibility cannot be established; current installation and data
+    unchanged". #1475 asked it to refuse when compatibility was unknown, but its constraints
+    forbade a compatibility check, so compatibility was always unknown. On the decider's Mac the
+    kept version was 0.4.36 (`/Applications/.Vox.app.rollback.json`), and the data had been
+    marked format 5 by 0.4.37 (`.daemon/format`). 0.4.36 reads formats up to 4 and refuses a
+    newer marker at startup (ADR-026 F-3), so a plain swap would also have left him with a Vox
+    that does not start. Data-root formats by the release that introduced them: 1 at v0.4.1,
+    2 at v0.4.4, 3 at v0.4.5, 4 at v0.4.6, 5 at v0.4.37.
+  - *Never refused for compatibility.* `vox update --rollback` MUST swap to the kept version.
+    It MAY refuse only when no version was kept, or when an earlier update or handoff is still
+    unfinished. In that case it says which, and `vox update` repairs it.
+  - *The data the kept version is given works in it.* When the kept version reads the data's
+    format, the data is left as it is. When it does not, the updater, which is the newer
+    binary and reads both formats, MUST first rewrite the data down to the newest format the
+    kept version reads. The decider ranks this above keeping old data: "I'm most concerned
+    about new data working than old data being retained." Identities, keyrings, rooms and
+    messages written since the update MUST survive the rewrite. The rewrite MUST finish before
+    the swap, so a power loss leaves either the old pair (new binary and new data) or the new
+    pair (old binary and old-format data), never a mix. The rollback first says what it will
+    do: "Vox 0.4.36 reads data format 4; this data is format 5 (written by 0.4.37). Converting
+    it to format 4, then rolling back." Afterwards it reports what it did.
+  - *Each format raise ships its way back.* A release that raises the data-root format MUST
+    ship the down-converter to the previous format in the same release. A real rollback
+    across that raise, from the new release to the previous one with saved rooms still
+    readable and postable, is a release-blocking proof. Format 5 changed one thing: an entry
+    whose body expired may refer to a shared immutable header (#1551). The format-5 → 4
+    down-converter MUST give each such entry back the format-4 shape that 0.4.36 reads.
+  - *Which format a version reads* is fixed history. The updater carries it as a table from
+    release to the newest data-root format that release reads, and a format raise extends
+    the table.
+  - *Reach.* A version already published cannot be changed. v0.4.37's and v0.4.38's own
+    rollback still refuse, so the first release that can roll back is v0.4.39. From v0.4.39,
+    rolling back to 0.4.38 or 0.4.37 needs no conversion, because both are format 5.
+    Rolling back to 0.4.36 uses the 5 → 4 converter. That happens on an installation that
+    went from 0.4.36 straight to v0.4.39 and so kept 0.4.36. No converters are built below
+    format 4, since no installation keeps a version older than v0.4.6 ("we have no users
+    yet"). If one ever does, the rollback still swaps, after a warning that the kept version
+    will not open this data.
 
 ### 6. Proof
 
@@ -332,6 +378,7 @@ in one line and name swictation for dictation that stays on the Mac.
 | ADR-015 17.10 | The installer's marker sits beside the binary in place | On macOS the marker belongs to the installed bundle; `~/.local/bin/vox` is its link (M-28) |
 | ADR-015 17.15 | Targets include `x86_64-apple-darwin`; macOS floor 11.0 | Targets are `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`; macOS floor 13.0 (M-26a) |
 | ADR-015 17.16–17.19 | Signing, notarization and receipts per macOS target | Also for `Vox.app`; one macOS target (M-27) |
+| ADR-026 F-4 | "Replacing only a binary MUST NOT be described as a safe rollback after newer-format data has been written" | A rollback rewrites newer-format data down to the kept version's format before it swaps, and is then a working rollback (M-29d) |
 
 ## Consequences
 
