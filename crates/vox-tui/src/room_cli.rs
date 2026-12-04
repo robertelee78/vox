@@ -7650,8 +7650,8 @@ pub fn print_identity(
 /// If the node cannot be reached, or the room is unknown or closed.
 pub async fn leave(paths: &Paths, room: &str) -> Result<(), AppError> {
     let mut client = attach(paths).await?;
-    let (channel_id, pending_only) = match room_of(&mut client, room).await {
-        Ok(id) => (id, false),
+    let channel_id = match room_of(&mut client, room).await {
+        Ok(id) => id,
         Err(error) => match b32_decode(room, "room") {
             // A room this version cannot open cannot be left either (a leave is signed in the
             // room): its reason is the answer, not an attempt to cancel a pending admission.
@@ -7662,7 +7662,7 @@ pub async fn leave(paths: &Paths, room: &str) -> Result<(), AppError> {
             {
                 return Err(error)
             }
-            Ok(id) => (id, true),
+            Ok(id) => id,
             Err(_) => return Err(error),
         },
     };
@@ -7696,18 +7696,7 @@ pub async fn leave(paths: &Paths, room: &str) -> Result<(), AppError> {
     }
     match client.request(&Request::Leave { channel_id }).await {
         Ok(Frame::Ok) => {
-            if pending_only {
-                println!("vox: cancelled the pending admission for {which}; its member withdrawal is queued");
-            } else if ended {
-                println!(
-                    "vox: left {which}; it had already ended, and this node's copy is deleted"
-                );
-            } else {
-                println!(
-                    "vox: left {which}; members are told as they are reached, and its member \
-                     withdrawal is queued"
-                );
-            }
+            println!("vox: left {which}; any required membership notices are queued for peers");
             if !services.is_empty() {
                 println!(
                     "     your services there are no longer offered: {}",
