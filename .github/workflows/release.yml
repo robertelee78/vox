@@ -237,7 +237,7 @@ jobs:
 
   candidate-darwin-arm64:
     needs: [candidate-preflight]
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_only }}
+    if: ${{ false }}
     runs-on: macos-26
     timeout-minutes: 360
     environment: apple-release
