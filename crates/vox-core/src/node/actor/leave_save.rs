@@ -83,12 +83,24 @@ impl Drop for CapacityWait {
         self.task.abort();
     }
 }
+struct PublicationWake {
+    task: tokio::task::JoinHandle<()>,
+    completed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for PublicationWake {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 /// Only a Leave accepted during a join needs this release edge. Waiting for the
 /// first durable settlement owns neither the room nor any secret/save admission.
 pub(super) struct InitialSettlementWait {
     completion: Arc<std::sync::Mutex<post_save::Completion<()>>>,
     room_lock_wake: std::sync::Mutex<Option<post_save::PendingRoomLockWake>>,
+    publication_wake: std::sync::Mutex<Option<PublicationWake>>,
+    authored_wait: std::sync::Mutex<Option<crate::node::channel::pending_text::AuthoredWait>>,
 }
 
 impl InitialSettlementWait {
@@ -96,6 +108,8 @@ impl InitialSettlementWait {
         Self {
             completion: Arc::new(std::sync::Mutex::new(post_save::Completion::new())),
             room_lock_wake: std::sync::Mutex::new(None),
+            publication_wake: std::sync::Mutex::new(None),
+            authored_wait: std::sync::Mutex::new(None),
         }
     }
 
@@ -139,7 +153,53 @@ impl InitialSettlementWait {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if channel.is_settled() {
             *failed = None;
-            return true;
+            let Some(profile) = node.profile.as_ref() else {
+                return true;
+            };
+            // Capacity-draining effects also need the shared publication owner.
+            // Subscribe before checking, but take priority only once the complete
+            // eligibility/capacity predicate succeeds under this same room lock.
+            let wake = channel.history_publication_wake();
+            return match channel.leave_publication_busy(profile.store(), node.now_ms()) {
+                Ok(false) => {
+                    self.authored_wait
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_or_insert_with(|| channel.authored_save_waiting());
+                    true
+                }
+                Err(error) => {
+                    *failed = Some(fault_of(&error));
+                    true
+                }
+                Ok(true) => {
+                    drop(
+                        self.authored_wait
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take(),
+                    );
+                    let mut pending = self
+                        .publication_wake
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if pending.as_ref().is_none_or(|pending| {
+                        pending.completed.load(std::sync::atomic::Ordering::Acquire)
+                    }) {
+                        let advance = Arc::clone(&node.post_save_wake);
+                        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let finished = Arc::clone(&completed);
+                        let task = tokio::spawn(async move {
+                            wake.await;
+                            // Publish the release edge before the actor can run again.
+                            finished.store(true, std::sync::atomic::Ordering::Release);
+                            advance.notify_one();
+                        });
+                        *pending = Some(PublicationWake { task, completed });
+                    }
+                    false
+                }
+            };
         }
         // Settlement is an eligibility gate, not a permission to weaken any other
         // write fence. Existing Leave still reports real history/storage failures.
@@ -178,6 +238,19 @@ impl Deferred {
                 .join_attempts
                 .contains_key(&room)
                 .then(InitialSettlementWait::new),
+        }
+    }
+    fn take_authored_wait(&self) -> Option<crate::node::channel::pending_text::AuthoredWait> {
+        match self {
+            Self::Leave {
+                initial_settlement: Some(wait),
+                ..
+            } => wait
+                .authored_wait
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+            _ => None,
         }
     }
 
@@ -284,6 +357,7 @@ pub(super) struct Continuation {
     secret: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
     credit: CommandCredit,
     lifetime: Option<Arc<maintenance_save::Lifetime>>,
+    deferred: Option<Deferred>,
 }
 impl Continuation {
     pub(super) fn instance(&self) -> &SharedChannel {
@@ -301,6 +375,14 @@ impl Continuation {
     pub(super) fn is_preparation(&self) -> bool {
         false
     }
+    pub(super) fn take_authored_wait(
+        &self,
+    ) -> Option<crate::node::channel::pending_text::AuthoredWait> {
+        self.deferred
+            .as_ref()
+            .and_then(Deferred::take_authored_wait)
+    }
+
     fn attached(&self, node: &Node, room: &Digest32) -> bool {
         self.attachment == node.delivery_epoch
             && node
@@ -632,6 +714,45 @@ pub(super) fn retire_detached(
 }
 
 impl Node {
+    pub(super) fn defer_owned_leave_preparation(
+        &mut self,
+        room: Digest32,
+        next: Continuation,
+        reply: Reply,
+    ) {
+        let Continuation {
+            instance,
+            attachment,
+            authority,
+            secret,
+            credit,
+            lifetime,
+            deferred,
+        } = next;
+        let deferred = deferred.unwrap_or_else(|| Deferred::Leave {
+            room,
+            attachment,
+            attempt: None,
+            instance: Some(instance),
+            initial_settlement: None,
+        });
+        drop(deferred.take_authored_wait());
+        // No worker was admitted: release every old lifecycle/publication lease
+        // before this original request waits for the existing native owner.
+        drop(lifetime);
+        drop(secret);
+        drop(authority);
+        let Some(reply) = reply.filter(|reply| !reply.is_closed()) else {
+            return;
+        };
+        self.deferred_commands
+            .push_front(post_save::DeferredCommand {
+                command: Some((NodeCommand::LeaveRoom { channel_id: room }, reply)),
+                leave: Some(deferred),
+                _permit: credit,
+            });
+    }
+
     pub(super) fn fail_deferred_join_leave_settlement(
         &self,
         room: Digest32,
@@ -717,7 +838,7 @@ impl Node {
                 attachment,
                 attempt,
                 instance,
-                ..
+                initial_settlement,
             } => {
                 let Some((_, reply)) = command else { return };
                 if reply.is_closed() {
@@ -790,15 +911,23 @@ impl Node {
                                 let _ = reply.send(Outcome::Failed(fault));
                                 return;
                             }
-                            self.begin_own_key_leave(room, reply, credit.take()).await;
+                            let deferred = Deferred::Leave {
+                                room,
+                                attachment,
+                                attempt,
+                                instance,
+                                initial_settlement,
+                            };
+                            self.begin_own_key_leave(room, reply, credit.take(), Some(deferred))
+                                .await;
                         }
                     }
                     None => {
-                        let current = match instance {
+                        let current = match &instance {
                             Some(expected) => self
                                 .channels
                                 .get(&room)
-                                .is_some_and(|current| Arc::ptr_eq(current, &expected)),
+                                .is_some_and(|current| Arc::ptr_eq(current, expected)),
                             None => {
                                 !self.channels.contains_key(&room)
                                     && !self.join_attempts.contains_key(&room)
@@ -811,7 +940,15 @@ impl Node {
                         {
                             self.begin_metadata_cancel_accepted(room, reply);
                         } else {
-                            self.begin_own_key_leave(room, reply, credit.take()).await;
+                            let deferred = Deferred::Leave {
+                                room,
+                                attachment,
+                                attempt,
+                                instance,
+                                initial_settlement,
+                            };
+                            self.begin_own_key_leave(room, reply, credit.take(), Some(deferred))
+                                .await;
                         }
                     }
                 }
@@ -968,6 +1105,7 @@ impl Node {
         original_secret: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
         original_lifetime: Option<Arc<maintenance_save::Lifetime>>,
         credit: CommandCredit,
+        deferred: Option<Deferred>,
     ) {
         self.history_demand.retire_room(room);
         let Some(instance) = self.channels.get(&room).cloned() else {
@@ -1024,6 +1162,7 @@ impl Node {
             secret,
             lifetime: original_lifetime,
             credit,
+            deferred,
         };
         self.begin_pending_maintenance(
             room,
@@ -1875,6 +2014,7 @@ pub(super) enum Ready {
         retired: Option<admission::RetiredRoom>,
         reply: oneshot::Sender<Outcome>,
         credit: CommandCredit,
+        deferred: Option<Deferred>,
     },
     Close {
         _secret: SecretLease,
@@ -2003,6 +2143,7 @@ impl Node {
                 retired,
                 reply,
                 credit,
+                deferred,
             } => {
                 if let Some(retired) = retired {
                     if let Err(error) = self.finish_bounded_room_retirement(retired, admitted) {
@@ -2051,6 +2192,7 @@ impl Node {
                                             Some(_secret),
                                             Some(lifetime),
                                             credit,
+                                            deferred,
                                         )
                                         .await;
                                     } else {

@@ -8635,7 +8635,7 @@ impl Node {
                             self.begin_metadata_cancel_accepted(channel_id, reply);
                         } else {
                             let credit = self.command_sender.upgrade().and_then(|sender| sender.try_reserve_owned().ok());
-                            self.begin_own_key_leave(channel_id, reply, credit).await;
+                            self.begin_own_key_leave(channel_id, reply, credit, None).await;
                         }
                         self.note_if_stalled(name, started);
                         self.publish().await;
@@ -20107,9 +20107,11 @@ impl Node {
         room: Digest32,
         reply: oneshot::Sender<Outcome>,
         credit: leave_save::CommandCredit,
+        deferred: Option<leave_save::Deferred>,
     ) {
         let Some(instance) = self.channels.get(&room).cloned() else {
-            self.begin_leave(room, reply, None, None, credit).await;
+            self.begin_leave(room, reply, None, None, credit, deferred)
+                .await;
             return;
         };
         if instance.lock().await.ended(self.now_ms().get()).is_some() {
@@ -20178,6 +20180,7 @@ impl Node {
                 owner,
                 reply,
                 credit,
+                deferred,
                 admitted: false,
                 retired: None,
                 lifetime: Err(Fault::Internal),

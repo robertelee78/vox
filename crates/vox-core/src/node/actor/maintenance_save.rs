@@ -522,9 +522,19 @@ pub(super) struct Pending {
     room_lock_wake: Option<post_save::PendingRoomLockWake>,
     continuation: Continuation,
     reply: Option<oneshot::Sender<Outcome>>,
+    leave_reply: Option<Arc<std::sync::Mutex<Option<oneshot::Sender<Outcome>>>>>,
 }
 
 impl Pending {
+    fn restore_leave_reply(&mut self) {
+        if let Some(reply) = &self.leave_reply {
+            self.reply = reply
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+        }
+    }
+
     fn changes_roster(&self) -> bool {
         let mut next = &self.continuation;
         while let Continuation::AfterMigration(migration) = next {
@@ -566,6 +576,7 @@ impl Pending {
     pub(super) async fn retire(mut self) {
         self.room_lock_wake = None;
         let _ = self.task.await;
+        self.restore_leave_reply();
         let returned = self
             .result
             .lock()
@@ -698,9 +709,13 @@ impl Node {
         room: Digest32,
         work: Work,
         continuation: Continuation,
-        reply: Option<oneshot::Sender<Outcome>>,
+        mut reply: Option<oneshot::Sender<Outcome>>,
     ) -> bool {
         if self.pending_posts.contains_key(&room) {
+            if let Continuation::Leave(next) = continuation {
+                self.defer_owned_leave_preparation(room, next, reply);
+                return false;
+            }
             // **A key a member sent waits for its room's save to end** and is then taken
             // (`resume_parked_keys`), as a consent a person waits for does: refused, its sender
             // backed it off for seconds. One per room and sender; a second is refused as before.
@@ -800,6 +815,21 @@ impl Node {
             );
             return false;
         }
+        let leave_work = matches!(&work, Work::Leave(_));
+        if leave_work && reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            return false;
+        }
+        let original_waiting = match &continuation {
+            Continuation::Leave(next) => next.take_authored_wait(),
+            _ => None,
+        };
+        let cancellation = leave_work.then(|| watch::channel(false));
+        let mut leave_cancelled = cancellation.as_ref().map(|(_, changed)| changed.clone());
+        let leave_cancel = cancellation.map(|(cancel, _)| cancel);
+        let original_leave_reply = if leave_work { reply.take() } else { None };
+        let leave_reply = leave_work.then(|| Arc::new(std::sync::Mutex::new(None)));
+        let completed_leave_reply = leave_reply.as_ref().map(Arc::clone);
+        let mut leave_room_cancel = leave_work.then(|| self.own_key_room_watch(room));
         let owner = Arc::new(());
         let result = Arc::new(std::sync::Mutex::new(post_save::Completion::new()));
         let worker_result = Arc::clone(&result);
@@ -814,7 +844,7 @@ impl Node {
         };
         let holders = self.drive_holders();
         let epoch = self.delivery_epoch;
-        let attachment = self.pairwise_epoch.subscribe();
+        let mut attachment = self.pairwise_epoch.subscribe();
         #[cfg(feature = "test-knobs")]
         let proof_hold = if std::env::var_os("VOX_TEST_HOLD_FX61_GOVERNANCE").is_some()
             && matches!(&work, Work::Consent(consent_save::Work::ReceiverCleanup))
@@ -829,7 +859,7 @@ impl Node {
         } else {
             None
         };
-        let worker = tokio::spawn(async move {
+        let mut worker = tokio::spawn(async move {
             #[cfg(feature = "test-knobs")]
             if let Some((arm, engaged, release)) = proof_hold {
                 if let Ok(listener) = tokio::net::UnixListener::bind(&release) {
@@ -899,11 +929,16 @@ impl Node {
                 // stands aside (`history_stream::source`); and they wait for an unfinished
                 // history publication to end, whose own step goes on meanwhile, rather than
                 // being refused by it.
-                let waiting = matches!(
-                    &work,
-                    Work::Trust(_) | Work::Consent(_) | Work::Session(_) | Work::DirectSession(_)
-                )
-                .then(|| worker_instance.blocking_lock().authored_save_waiting());
+                let mut waiting = original_waiting.or_else(|| {
+                    matches!(
+                        &work,
+                        Work::Trust(_)
+                            | Work::Consent(_)
+                            | Work::Session(_)
+                            | Work::DirectSession(_)
+                    )
+                    .then(|| worker_instance.blocking_lock().authored_save_waiting())
+                });
                 let (prepared, input_epoch, input_instance) = loop {
                     let mut channel = worker_instance.blocking_lock();
                     if held.publication.is_some()
@@ -912,12 +947,35 @@ impl Node {
                     {
                         return Err(Error::ComputerPolicySuperseded);
                     }
+                    if leave_work
+                        && (leave_room_cancel
+                            .as_ref()
+                            .is_some_and(|cancelled| *cancelled.borrow())
+                            || channel.key_wiped())
+                    {
+                        return Err(Error::AtRestLocked);
+                    }
+                    if leave_cancelled
+                        .as_ref()
+                        .is_some_and(|cancelled| *cancelled.borrow())
+                    {
+                        return Err(Error::Profile("Leave caller closed before save admission"));
+                    }
                     if *attachment.borrow() != epoch {
                         return Err(Error::AtRestLocked);
                     }
+                    let changed = channel.history_publication_wake();
                     if !channel.post_pending()
-                        && (waiting.is_none() || !channel.history_publication_busy(&held.store)?)
+                        && (if leave_work {
+                            !channel
+                                .leave_publication_busy(&held.store, crate::time::Ms(clock()))?
+                        } else {
+                            waiting.is_none() || !channel.history_publication_busy(&held.store)?
+                        })
                     {
+                        if leave_work && waiting.is_none() {
+                            waiting = Some(channel.authored_save_waiting());
+                        }
                         let input_epoch = channel.epoch();
                         let input_instance = channel.generation();
                         let fresh = crate::time::Ms(clock());
@@ -935,9 +993,33 @@ impl Node {
                     }
                     // Another native owner may win between causal stages. Keep the selected
                     // work intact and subscribe before releasing its room guard.
-                    let changed = channel.history_publication_wake();
+                    if leave_work {
+                        // Do not block effect/refill writes that discharge the very
+                        // obligations whose capacity this request is waiting for.
+                        drop(waiting.take());
+                    }
                     drop(channel);
-                    tokio::runtime::Handle::current().block_on(changed);
+                    tokio::runtime::Handle::current().block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = attachment.changed() => {},
+                            _ = async {
+                                if let Some(cancelled) = &mut leave_room_cancel {
+                                    let _ = cancelled.changed().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {},
+                            _ = async {
+                                if let Some(cancelled) = &mut leave_cancelled {
+                                    let _ = cancelled.changed().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {},
+                            _ = changed => {},
+                        }
+                    });
                 };
                 let input_room = Arc::clone(&worker_instance);
                 let input_attachment = attachment.clone();
@@ -1000,9 +1082,27 @@ impl Node {
             )
         });
         let task = tokio::spawn(async move {
-            let returned = worker
-                .await
-                .unwrap_or_else(|_| (None, Err(Error::Profile("native save owner stopped"))));
+            let returned = if let Some(mut reply) = original_leave_reply {
+                let returned = tokio::select! {
+                    biased;
+                    _ = reply.closed() => {
+                        if let Some(cancel) = &leave_cancel {
+                            cancel.send_replace(true);
+                        }
+                        worker.await
+                    },
+                    returned = &mut worker => returned,
+                };
+                if let Some(completed) = completed_leave_reply {
+                    *completed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reply);
+                }
+                returned
+            } else {
+                worker.await
+            }
+            .unwrap_or_else(|_| (None, Err(Error::Profile("native save owner stopped"))));
             worker_result
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1024,6 +1124,7 @@ impl Node {
                 room_lock_wake: None,
                 continuation,
                 reply,
+                leave_reply,
             })),
         );
         true
@@ -1075,6 +1176,7 @@ impl Node {
         else {
             return;
         };
+        pending.restore_leave_reply();
         let mut held = None;
         let installable = current
             && returned

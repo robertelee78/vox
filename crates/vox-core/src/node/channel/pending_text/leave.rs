@@ -36,6 +36,23 @@ pub(crate) enum Completed {
 }
 
 impl ChannelState {
+    /// The exact shared-publication/capacity owner that can refuse Leave before
+    /// any departure is prepared. Other eligibility errors are not busy states.
+    pub(crate) fn leave_publication_busy(
+        &self,
+        store: &Store,
+        now: crate::time::Ms,
+    ) -> Result<bool> {
+        if self.has_left(&self.me()) || self.ended(now.get()).is_some() {
+            return self.history_publication_busy(store);
+        }
+        match self.ensure_local_append_available_mode(store, false, false) {
+            Ok(()) => Ok(false),
+            Err(Error::Profile("room publication is busy; retry this operation")) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn prepare_pending_leave(
         &mut self,
         store: &Arc<Store>,
