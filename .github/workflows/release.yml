@@ -13,6 +13,14 @@ on:
         description: Full immutable SHA of the selected branch checkout (candidate mode only)
         type: string
         required: false
+      forward_source_sha:
+        description: Immutable version-only default fixture SHA, sharing the candidate product base
+        type: string
+        required: false
+      notary_connectivity_smoke:
+        description: Require a bounded Apple network precondition before native builds (not product proof)
+        type: boolean
+        default: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -266,13 +274,46 @@ jobs:
              "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$EXPECTED_SHA" == "$EVENT_SHA" && \
              "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]] || {
             echo "::error::candidate repository, owner, branch or checkout mismatch"; exit 1; }
+      - name: Check Apple connectivity apparatus precondition
+        if: ${{ inputs.notary_connectivity_smoke }}
+        run: |
+          set -euo pipefail
+          # No credentials, submit, retry or notarization claim. A live route now cannot
+          # guarantee a later route; recovery upload remains necessary.
+          if ! status=$(curl --silent --show-error --head --output /dev/null \
+            --write-out '%{http_code}' --connect-timeout 5 --max-time 15 \
+            https://appstoreconnect.apple.com/notary/v2/submissions); then
+            echo 'APPARATUS / NO RESULT: Apple notary network route unavailable; no native build started'
+            exit 1
+          fi
+          case "$status" in
+            2??|3??|4??) echo "APPARATUS connectivity precondition only: HTTP $status; not notarization or product proof" ;;
+            *) echo "APPARATUS / NO RESULT: Apple notary network returned HTTP $status; no native build started"; exit 1 ;;
+          esac
       - name: Build isolated candidate and fixture sources
         env:
           EXPECTED_SHA: ${{ inputs.candidate_sha }}
-        run: bash scripts/build-signed-candidates.sh build
+          NEXT_SOURCE_SHA: ${{ inputs.forward_source_sha }}
+        run: bash .validation/build-default-candidates.sh build
+      - name: Retain clearly ineligible raw default build inputs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vox-INELIGIBLE-raw-default-builds-aarch64-apple-darwin
+          path: |
+            ${{ runner.temp }}/vox-candidates/raw/normal/source.json
+            ${{ runner.temp }}/vox-candidates/raw/normal/ineligible.json
+            ${{ runner.temp }}/vox-candidates/raw/normal/unsigned-vox-aarch64-apple-darwin
+            ${{ runner.temp }}/vox-candidates/raw/normal/unsigned-Vox.app.zip
+            ${{ runner.temp }}/vox-candidates/raw/forward-default/source.json
+            ${{ runner.temp }}/vox-candidates/raw/forward-default/ineligible.json
+            ${{ runner.temp }}/vox-candidates/raw/forward-default/unsigned-vox-aarch64-apple-darwin
+            ${{ runner.temp }}/vox-candidates/raw/forward-default/unsigned-Vox.app.zip
+          if-no-files-found: warn
       - name: Sign, notarize and assemble candidate artifacts
         env:
           EXPECTED_SHA: ${{ inputs.candidate_sha }}
+          NEXT_SOURCE_SHA: ${{ inputs.forward_source_sha }}
           APPLE_DEVELOPER_ID_APPLICATION: ${{ vars.APPLE_DEVELOPER_ID_APPLICATION }}
           APPLE_DEVELOPER_ID_APPLICATION_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_P12_BASE64 }}
           APPLE_DEVELOPER_ID_APPLICATION_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_P12_PASSWORD }}
@@ -281,21 +322,65 @@ jobs:
           APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_CODESIGN_IDENTIFIER: ${{ vars.APPLE_CODESIGN_IDENTIFIER }}
-        run: bash scripts/build-signed-candidates.sh sign
+        run: bash .validation/build-default-candidates.sh sign
+      - name: Retain only public signed recovery inputs and request observations
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vox-INELIGIBLE-notary-recovery-aarch64-apple-darwin
+          path: |
+            ${{ runner.temp }}/vox-candidates/output/*/source.json
+            ${{ runner.temp }}/vox-candidates/output/*/compiled-version.txt
+            ${{ runner.temp }}/vox-candidates/output/*/cli/vox-aarch64-apple-darwin
+            ${{ runner.temp }}/vox-candidates/output/*/cli/apple-proof-aarch64-apple-darwin.json
+            ${{ runner.temp }}/vox-candidates/output/*/cli/notary-submission.json
+            ${{ runner.temp }}/vox-candidates/output/*/cli/notary-wait.json
+            ${{ runner.temp }}/vox-candidates/output/*/cli/notary-log.json
+            ${{ runner.temp }}/vox-candidates/output/*/cli/codesign.txt
+            ${{ runner.temp }}/vox-candidates/output/*/cli/notarization-check.txt
+            ${{ runner.temp }}/vox-candidates/output/*/cli/recovery/notary-input.zip
+            ${{ runner.temp }}/vox-candidates/output/*/cli/recovery/codesign.txt
+            ${{ runner.temp }}/vox-candidates/output/*/cli/recovery/manifest.json
+            ${{ runner.temp }}/vox-candidates/output/*/app/apple-proof-app-aarch64-apple-darwin.json
+            ${{ runner.temp }}/vox-candidates/output/*/app/notary-submission.json
+            ${{ runner.temp }}/vox-candidates/output/*/app/notary-wait.json
+            ${{ runner.temp }}/vox-candidates/output/*/app/notary-log.json
+            ${{ runner.temp }}/vox-candidates/output/*/app/codesign.txt
+            ${{ runner.temp }}/vox-candidates/output/*/app/helper-codesign.txt
+            ${{ runner.temp }}/vox-candidates/output/*/app/notarization-check.txt
+            ${{ runner.temp }}/vox-candidates/output/*/app/staple.txt
+            ${{ runner.temp }}/vox-candidates/output/*/app/recovery/notary-input.zip
+            ${{ runner.temp }}/vox-candidates/output/*/app/recovery/codesign.txt
+            ${{ runner.temp }}/vox-candidates/output/*/app/recovery/helper-codesign.txt
+            ${{ runner.temp }}/vox-candidates/output/*/app/recovery/manifest.json
+            ${{ runner.temp }}/vox-candidates/signers/*/sign_notarize_app.sh.patch
+            ${{ runner.temp }}/vox-candidates/signers/*/sign_notarize_app.sh.provenance.json
+            ${{ runner.temp }}/vox-candidates/signers/*/sign_notarize_release.sh.patch
+            ${{ runner.temp }}/vox-candidates/signers/*/sign_notarize_release.sh.provenance.json
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: vox-candidate-normal-aarch64-apple-darwin
-          path: ${{ runner.temp }}/vox-candidates/output/normal/
+          path: |
+            ${{ runner.temp }}/vox-candidates/output/normal/source.json
+            ${{ runner.temp }}/vox-candidates/output/normal/compiled-version.txt
+            ${{ runner.temp }}/vox-candidates/output/normal/SHA256SUMS
+            ${{ runner.temp }}/vox-candidates/output/normal/cli/vox-aarch64-apple-darwin
+            ${{ runner.temp }}/vox-candidates/output/normal/cli/apple-proof-aarch64-apple-darwin.json
+            ${{ runner.temp }}/vox-candidates/output/normal/app/Vox-0.4.37-aarch64-apple-darwin.zip
+            ${{ runner.temp }}/vox-candidates/output/normal/app/apple-proof-app-aarch64-apple-darwin.json
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: vox-nonshipping-lower-version-test-knobs-aarch64-apple-darwin
-          path: ${{ runner.temp }}/vox-candidates/output/lower-version-test-knobs/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vox-nonshipping-current-source-test-knobs-aarch64-apple-darwin
-          path: ${{ runner.temp }}/vox-candidates/output/current-test-knobs/
+          name: vox-nonshipping-forward-default-aarch64-apple-darwin
+          path: |
+            ${{ runner.temp }}/vox-candidates/output/forward-default/source.json
+            ${{ runner.temp }}/vox-candidates/output/forward-default/compiled-version.txt
+            ${{ runner.temp }}/vox-candidates/output/forward-default/SHA256SUMS
+            ${{ runner.temp }}/vox-candidates/output/forward-default/cli/vox-aarch64-apple-darwin
+            ${{ runner.temp }}/vox-candidates/output/forward-default/cli/apple-proof-aarch64-apple-darwin.json
+            ${{ runner.temp }}/vox-candidates/output/forward-default/app/Vox-0.4.38-aarch64-apple-darwin.zip
+            ${{ runner.temp }}/vox-candidates/output/forward-default/app/apple-proof-app-aarch64-apple-darwin.json
           if-no-files-found: error
 
   publish:
