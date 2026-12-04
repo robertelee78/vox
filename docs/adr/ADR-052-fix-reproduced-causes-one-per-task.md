@@ -614,7 +614,14 @@ that did not meet the conditions of real use. This amendment records the cause a
   `vox room post` as the tool, 3 of 3, each post read back with `vox room read`; two tools in
   one step (`echo` and `vox agent status`) and a post in the next turn, 2 of 2; two
   conversations v0.4.38 had marked uncertain, resumed, each posted twice, and no permit was
-  left behind.
+  left behind. On the final build with the shipped extension: a fresh conversation, a tool
+  that ends at once and then a post in the next turn; a fresh conversation with the post as
+  its tool; a conversation v0.4.38 had marked uncertain, a post and then a background job
+  that posted after its tool call had returned. Every post read back, and no permit was left.
+- **Review.** Independent, of another model family (GPT-6.1-Sol; source and the traces): the
+  cause is supported at each step; no cycle on the lock, and no daemon runtime thread waits
+  on it; one finding, that a background job's permit must outlive its tool call in a
+  conversation mirroring does not track, which is built and in the proof above.
 
 ## Links
 
