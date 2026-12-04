@@ -1,6 +1,6 @@
 //! Daemon availability observation and OMP lifetime ownership.
 use crate::omp_fence::{FenceError, Owner};
-use crate::omp_identity::{account_identity, Bootstrap, NativePin};
+use crate::omp_identity::NativePin;
 use crate::wake::AttentionRoute;
 use std::io::{BufRead, Read, Write};
 use std::sync::{
@@ -36,7 +36,6 @@ struct Command {
     token: Option<String>,
     route: Option<String>,
     pin: Option<NativePin>,
-    binding: Option<Bootstrap>,
     tool: Option<String>,
 }
 
@@ -285,12 +284,7 @@ pub(crate) async fn run(
             Err(_) => return 1,
         }
     };
-    let Ok((account_id, config_id)) = account_identity(&account) else {
-        return 1;
-    };
-    if !output(
-        serde_json::json!({"type":"owner","instance":owner.instance_id,"account":account_id,"config":config_id}),
-    ) {
+    if !output(serde_json::json!({"type":"owner","instance":owner.instance_id})) {
         return 1;
     }
     let mut mismatch_consumed = successor;
@@ -320,17 +314,11 @@ pub(crate) async fn run(
                 last_command = sequence;
                 match command.op.as_str() {
                     "revoke" => if !ack(&command.id, owner.revoke().map_err(reason)) { return 1; },
-                    "retire-bootstrap" => if !ack(&command.id, owner.retire_bootstrap().map_err(reason)) { return 1; },
                     "identity" => {
                         match owner.inspect(&account, node.as_str()) {
                             Ok(fp) => if !output(serde_json::json!({"type":"ack","id":command.id,"ok":true,"fingerprint":fp})) { return 1; },
                             Err(error) => if !ack(&command.id, Err(reason(error))) { return 1; },
                         }
-                    }
-                    "bootstrap" => {
-                        let result = command.binding.as_ref().ok_or("invalid")
-                            .and_then(|binding| owner.bootstrap(&account, node.as_str(), binding).map_err(reason));
-                        if !ack(&command.id, result) { return 1; }
                     }
                     "verify" => {
                         let result = match (command.session.as_deref(), command.pin.as_ref()) {

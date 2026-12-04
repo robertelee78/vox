@@ -1,10 +1,8 @@
-//! Native OMP identity proof and the content-free, explicit first-binding client.
+//! Native OMP identity proof: the pin a conversation carries in its own native file.
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::Duration;
 use vox_core::node::paths::Account;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -14,21 +12,6 @@ pub(crate) struct NativePin {
     pub entry: String,
     pub proposal: String,
     pub fingerprint: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Bootstrap {
-    pub account: String,
-    pub config: String,
-    pub session: String,
-    pub fingerprint: String,
-    pub instance: String,
-    pub endpoint: String,
-    pub token: String,
-    pub route: String,
-    pub transition: u64,
-    pub challenge: String,
 }
 
 pub(crate) fn account_identity(account: &Account) -> Result<(String, String), String> {
@@ -219,7 +202,8 @@ pub(crate) fn verify_native(pin: &NativePin, session: &str) -> Result<(), String
             return Err("duplicate native identity record".into());
         }
         let provenance = &data["provenance"];
-        let valid_origin = provenance["kind"] == "explicit-unknown"
+        let valid_origin = provenance["kind"] == "first-seen"
+            || provenance["kind"] == "explicit-unknown"
             || (provenance["kind"] == "inherited"
                 && provenance["session"]
                     .as_str()
@@ -254,74 +238,6 @@ pub(crate) fn verify_native(pin: &NativePin, session: &str) -> Result<(), String
     if !header || exact != 1 || proposal != 1 || exact_ids != 1 {
         return Err("the exact native identity was not persisted uniquely".into());
     }
-    Ok(())
-}
-
-/// This endpoint only persists the explicitly named binding. It has no registration or room API.
-pub(crate) fn bind(account: &Account, session: &str, fingerprint: &str) -> Result<(), String> {
-    if std::env::var_os("PI_SESSION_ID").is_some()
-        || std::env::var("VOX_HARNESS").as_deref() == Ok("omp")
-    {
-        return Err("first binding requires the person's explicit command in a separate terminal, not an agent tool".into());
-    }
-    if session.is_empty() || session.len() > 4096 || !full_fingerprint(fingerprint) {
-        return Err("provide the exact native session ID and full lowercase fingerprint".into());
-    }
-    let record = crate::omp_fence::discover_binding(account, session)
-        .map_err(|_| "no unique secure live OMP binding request for this account/session")?;
-    if record.fingerprint != fingerprint {
-        return Err(format!(
-            "fingerprint differs: expected {}, requested {}; nothing was bound",
-            record.fingerprint, fingerprint
-        ));
-    }
-    let socket =
-        std::fs::symlink_metadata(&record.endpoint).map_err(|_| "binding socket is unavailable")?;
-    let parent = Path::new(&record.endpoint)
-        .parent()
-        .ok_or("invalid binding socket")?;
-    let directory =
-        std::fs::symlink_metadata(parent).map_err(|_| "binding socket directory is unavailable")?;
-    let uid = rustix::process::geteuid().as_raw();
-    if !socket.file_type().is_socket()
-        || socket.uid() != uid
-        || socket.permissions().mode() & 0o7777 != 0o600
-        || !directory.is_dir()
-        || directory.uid() != uid
-        || directory.permissions().mode() & 0o7777 != 0o700
-    {
-        return Err("binding socket is not private to this account".into());
-    }
-    let mut stream =
-        UnixStream::connect(&record.endpoint).map_err(|_| "binding socket is unavailable")?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(|_| "cannot bound binding read")?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(30)))
-        .map_err(|_| "cannot bound binding write")?;
-    let auth = serde_json::json!({"type":"auth", "token":record.token});
-    let request = serde_json::json!({"type":"bind-bootstrap", "binding":record, "explicit":true});
-    for value in [auth, request] {
-        serde_json::to_writer(&mut stream, &value).map_err(|_| "binding write failed")?;
-        stream
-            .write_all(b"\n")
-            .map_err(|_| "binding write failed")?;
-    }
-    let mut response = String::new();
-    BufReader::new(stream).take(65537).read_line(&mut response).map_err(|_| "binding acknowledgement lost; retry only this exact command while the same conversation remains open")?;
-    if response.len() > 65536 {
-        return Err("invalid binding response".into());
-    }
-    let value: serde_json::Value = serde_json::from_str(&response)
-        .map_err(|_| "binding acknowledgement lost; retry the same exact command")?;
-    if value["status"] != "bound" || value["fingerprint"] != fingerprint {
-        return Err(value["error"]
-            .as_str()
-            .unwrap_or("binding refused; nothing was authorized")
-            .to_owned());
-    }
-    println!("Vox: conversation {session} bound to {fingerprint}. Prior identity and ancestry are unknown unless verified native fork provenance was retained; this does not establish historical continuity.");
     Ok(())
 }
 
@@ -362,7 +278,7 @@ pub(crate) fn environment_guard(
     NativeAuthority::from_environment(paths, None)?
         .map(|native| {
             native
-                .guard_registered(paths, &native.session)
+                .guard_registered_waiting(paths, &native.session)
                 .map_err(guard_error)
         })
         .transpose()
@@ -505,6 +421,18 @@ impl NativeAuthority {
         paths: &vox_core::node::paths::Paths,
         session: &str,
     ) -> Result<crate::omp_fence::MutationGuard, crate::omp_fence::FenceError> {
+        self.owner_guard(paths, session, false)
+    }
+
+    /// `wait` is for a command the agent's own tool runs, outside the daemon. It may wait for
+    /// a hook that holds the mutation inode for a moment. A daemon handler never waits: a
+    /// blocked runtime worker could not answer the holder's own request.
+    fn owner_guard(
+        &self,
+        paths: &vox_core::node::paths::Paths,
+        session: &str,
+        wait: bool,
+    ) -> Result<crate::omp_fence::MutationGuard, crate::omp_fence::FenceError> {
         use crate::omp_fence::FenceError;
         let account = paths.account();
         let identity = account_identity(&account).map_err(|_| FenceError::Invalid)?;
@@ -538,6 +466,7 @@ impl NativeAuthority {
                 session,
                 &route,
                 tool,
+                wait,
             ),
             None => crate::omp_fence::validate(
                 &account,
@@ -570,5 +499,20 @@ impl NativeAuthority {
     ) -> Result<crate::omp_fence::MutationGuard, crate::omp_fence::FenceError> {
         self.checked_registration(paths, session)
             .map(|(_, guard)| guard)
+    }
+
+    /// [`Self::guard_registered`] for a command the agent's own tool runs: it waits for the
+    /// mutation inode instead of answering busy.
+    pub(crate) fn guard_registered_waiting(
+        &self,
+        paths: &vox_core::node::paths::Paths,
+        session: &str,
+    ) -> Result<crate::omp_fence::MutationGuard, crate::omp_fence::FenceError> {
+        let guard = self.owner_guard(paths, session, true)?;
+        crate::wake::pause_registration(paths, session)
+            .map_err(|_| crate::omp_fence::FenceError::Invalid)?
+            .filter(|saved| self.matches(saved))
+            .ok_or(crate::omp_fence::FenceError::Invalid)?;
+        Ok(guard)
     }
 }

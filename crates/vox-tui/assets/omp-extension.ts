@@ -47,8 +47,7 @@ export default function vox(pi) {
   const poisonedSessions = new Set()
   let poisonOverflow = false
   let operation = null, providerActive = 0, transitionFence = null
-  let identityPin = null, watcherFingerprint = null, accountIdentity = null, configIdentity = null
-  let bootstrap = null, bootstrapConsumed = false, bootstrapWork = null, proposedIdentity = null
+  let identityPin = null, watcherFingerprint = null
   let forkParent = null
   const activeToolPermits = new Map()
   let observedToolSlots = 0
@@ -141,7 +140,7 @@ export default function vox(pi) {
       if (typeof entry.id !== "string" || !entry.id || ids.has(entry.id)
         || data?.version !== 1 || !/^[a-z2-7]{51}[aq]$/.test(data.fingerprint)
         || !/^[0-9a-f]{64}$/.test(data.proposal) || proposals.has(data.proposal)
-        || !(origin?.kind === "explicit-unknown" || (origin?.kind === "inherited"
+        || !(origin?.kind === "first-seen" || origin?.kind === "explicit-unknown" || (origin?.kind === "inherited"
           && typeof origin.session === "string" && origin.session
           && typeof origin.entry === "string" && origin.entry
           && typeof origin.file === "string" && isAbsolute(origin.file)))) {
@@ -223,17 +222,6 @@ export default function vox(pi) {
     return !!identityPin && identityPin.fingerprint === watcherFingerprint && current()
       && ctx.sessionManager.getSessionFile() === identityPin.file
   }
-  function invalidateBootstrap() {
-    bootstrap = null; bootstrapConsumed = false; proposedIdentity = null
-    // In-memory invalidation is immediate; the helper serializes private-file retirement
-    // with every other ownership mutation. A queued old request cannot cross this boundary.
-    if (watcher) void watcherCommand({ op: "retire-bootstrap" }).catch(() => {})
-  }
-  function liveBinding(tuple) {
-    return !!tuple && bootstrap === tuple && current() && tuple.session === session
-      && tuple.transition === generation && tuple.route === route && tuple.instance === instance
-      && tuple.account === accountIdentity && tuple.config === configIdentity
-  }
   async function checkedFingerprint(stamp, serial, owner) {
     const value = await watcherCommand({ op: "identity" }).catch(error => {
       if (error.reason === "invalid") error.temporary = true
@@ -298,52 +286,14 @@ export default function vox(pi) {
       entry ??= appendIdentity(fp, { kind: "inherited", session: parent.session,
         file: parent.pin.file, entry: parent.pin.entry })
     }
-    if (entry) {
-      identityPin = await persistIdentity(entry, stamp, serial, owner)
-      return true
+    if (!entry) {
+      if (native.header.parentSession || native.header.inheritedThroughEntryId)
+        throw new Error("known native fork ancestry is unpinned; Vox refuses a new identity binding")
+      // No pin and no fork ancestry: the node serving this conversation now is its identity.
+      // A later resume under a different node is refused against this pin.
+      entry = appendIdentity(fp, { kind: "first-seen" })
     }
-    if (native.header.parentSession || native.header.inheritedThroughEntryId)
-      throw new Error("known native fork ancestry is unpinned; Vox refuses a new identity binding")
-    const tuple = { account: accountIdentity, config: configIdentity, session: id, fingerprint: fp,
-      instance: owner, endpoint: socketPath, token, route, transition: stamp, challenge: randomBytes(32).toString("hex") }
-    await watcherCommand({ op: "bootstrap", binding: tuple })
-    if (!current() || reconcileSerial !== serial || generation !== stamp || instance !== owner)
-      throw new Error("native conversation changed during binding discovery")
-    bootstrap = tuple
-    report(`prior identity and ancestry are unknown; no historical continuity is claimed. To explicitly bind this conversation once, run: vox agent session bind '${id.replace(/'/g, "'\\''")}' --fingerprint ${fp}`)
-    return false
-  }
-  async function bindBootstrap(message) {
-    const tuple = bootstrap, supplied = message.binding
-    const keys = ["account", "config", "session", "fingerprint", "instance", "endpoint", "token", "route", "transition", "challenge"]
-    if (message.explicit !== true || !liveBinding(tuple) || !supplied
-      || Object.keys(supplied).length !== keys.length || keys.some(key => supplied[key] !== tuple[key]))
-      throw new Error("binding challenge is stale or does not match the exact live tuple")
-    if (bootstrapWork) return bootstrapWork
-    const serial = reconcileSerial, stamp = generation, owner = instance
-    const work = (async () => {
-      const fp = await checkedFingerprint(stamp, serial, owner)
-      if (!liveBinding(tuple) || fp !== tuple.fingerprint) throw new Error("node identity or binding transition changed")
-      const existing = identityRecord(ctx.sessionManager.getEntries())
-      if (bootstrapConsumed) {
-        if (!identityPin || !existing || identityPin.fingerprint !== fp) throw new Error("binding retry no longer matches")
-        exactNative(identityPin, session)
-        await watcherCommand({ op: "verify", session, pin: identityPin })
-      } else {
-        if (existing && (!proposedIdentity || existing.id !== proposedIdentity.id
-          || existing.data.proposal !== proposedIdentity.data.proposal))
-          throw new Error("an existing native identity cannot be replaced")
-        proposedIdentity ??= appendIdentity(fp, { kind: "explicit-unknown" })
-        const pin = await persistIdentity(proposedIdentity, stamp, serial, owner)
-        if (!liveBinding(tuple)) throw new Error("binding transition changed after persistence")
-        identityPin = pin
-        bootstrapConsumed = true
-      }
-      if (!liveBinding(tuple)) throw new Error("binding acknowledgement belongs to a retired transition")
-      return { status: "bound", fingerprint: fp }
-    })()
-    bootstrapWork = work
-    try { return await work } finally { if (bootstrapWork === work) bootstrapWork = null }
+    identityPin = await persistIdentity(entry, stamp, serial, owner)
   }
   function neutral(record) {
     pi.sendMessage({ customType: WAKE_TYPE, content: WAKE_PREFIX + record.id,
@@ -656,9 +606,7 @@ export default function vox(pi) {
         let frame
         try { frame = JSON.parse(line) } catch { failWatcher("availability helper returned an invalid frame"); return }
         if (frame?.type === "owner" && !owned && /^[0-9a-f]{64}$/.test(frame.instance)) {
-          if (typeof frame.account !== "string" || typeof frame.config !== "string") return failWatcher("availability helper omitted canonical account identity")
-          clearTimeout(ownerDeadline); owned = true; instance = frame.instance
-          accountIdentity = frame.account; configIdentity = frame.config; started.resolve()
+          clearTimeout(ownerDeadline); owned = true; instance = frame.instance; started.resolve()
         } else if (frame?.type === "ack" && typeof frame.id === "string") {
           const command = commands.get(frame.id)
           if (!command) continue
@@ -705,7 +653,6 @@ export default function vox(pi) {
       const ownerSerial = reconcileSerial, ownerGeneration = generation, ownerSession = session, ownerRoute = route
       if (succession) {
         clearTools()
-        invalidateBootstrap()
         generationRef = null; installPending = null; confirmed = false; readyNode = false; availabilityEpoch++
         cancelRetry()
         if (operation) finish(operation, operation.injected ? null : "cancel")
@@ -745,8 +692,8 @@ export default function vox(pi) {
           void started.then(async () => {
             successor.resolve()
             if (ownerSerial !== reconcileSerial || ownerGeneration !== generation || session !== ownerSession || route !== ownerRoute || !current()) return
-            if (await prepareIdentity(ownerSerial, ownerGeneration, null))
-              await bindOwnership(ownerSerial, ownerGeneration, ownerSession, ownerRoute)
+            await prepareIdentity(ownerSerial, ownerGeneration, null)
+            await bindOwnership(ownerSerial, ownerGeneration, ownerSession, ownerRoute)
           }).catch(error => {
             successor.reject(error); report("Vox availability helper could not recover")
           })
@@ -1258,7 +1205,6 @@ export default function vox(pi) {
     }
     clearTools()
     generation++
-    invalidateBootstrap()
     identityPin = null
     activeToolPermits.clear()
     installed = false
@@ -1330,7 +1276,7 @@ export default function vox(pi) {
       if (!watcher && !successorPending) await startWatcher()
       else await watcherReady
       if (serial !== reconcileSerial || stamp !== generation || !current()) return
-      if (!await prepareIdentity(serial, stamp, parent)) return
+      await prepareIdentity(serial, stamp, parent)
       if (serial !== reconcileSerial || stamp !== generation || !current()) return
       await bindOwnership(serial, stamp, id, nextRoute)
     })().catch(error => {
@@ -1468,15 +1414,6 @@ export default function vox(pi) {
           continue
         }
         if (handled) return sock.destroy()
-        if (msg?.type === "bind-bootstrap") {
-          handled = true
-          // Authentication is complete, but registration/confirmed gates deliberately are not.
-          // This route can only persist the exact one-shot tuple; no content or normal operation.
-          void bindBootstrap(msg).then(value => { reply(value); sock.end() }, error => {
-            reply({ status: "refused", error: error.message }); sock.end()
-          })
-          return
-        }
         if (msg?.type === "route") {
           handled = true
           // A probe observes this exact route; it must not retire it or perform queue admission.
@@ -1528,11 +1465,11 @@ export default function vox(pi) {
   })
   const { promise: ready, resolve: listeningResult } = Promise.withResolvers()
   server.on("error", () => {
-    listening = false; invalidateBootstrap(); listeningResult(false)
+    listening = false; listeningResult(false)
     if (!stopped) failWatcher("the private native OMP endpoint failed; Vox has stopped")
   })
   server.on("close", () => {
-    listening = false; invalidateBootstrap()
+    listening = false
     if (!stopped) failWatcher("the private native OMP endpoint closed; Vox has stopped")
   })
   server.listen(socketPath, () => {
@@ -1553,7 +1490,7 @@ export default function vox(pi) {
     forkParent = null
     if (forks) {
       try {
-        if (!identityReady()) throw new Error("a fork requires its parent's verified durable Vox identity; bind the parent first")
+        if (!identityReady()) throw new Error("a fork requires its parent's verified durable Vox identity")
         const parent = { session, pin: identityPin }
         exactNative(parent.pin, parent.session)
         await watcherCommand({ op: "verify", session: parent.session, pin: parent.pin })
@@ -1808,8 +1745,12 @@ export default function vox(pi) {
     }
   })
   pi.on("before_provider_request", async event => {
-    providerActive++
     const op = operation
+    const count = op?.injected ? markerCount(event.payload, op.marker) : 0
+    // OMP's side-channel requests (its session-title request) carry none of this context,
+    // so they cannot deliver it and do not make its delivery ambiguous.
+    if (op?.injected && count === 0) return
+    providerActive++
     if (op?.injected && !fenced(op.fence)) {
       finish(op, null)
       ctx?.abort()
@@ -1826,7 +1767,6 @@ export default function vox(pi) {
       return
     }
     if (providerActive !== 1 || op.matched) op.ambiguous = true
-    const count = markerCount(event.payload, op.marker)
     if (count === 1 && !op.matched) op.matched = true
     else op.ambiguous = true
   })

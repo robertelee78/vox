@@ -1,5 +1,5 @@
 //! Private, process-lifetime ownership for OMP registration writes.
-use crate::omp_identity::{account_identity, verify_native, Bootstrap, NativePin};
+use crate::omp_identity::{verify_native, NativePin};
 use crate::wake::AttentionRoute;
 use rustix::fs::{flock, mkdirat, open, openat, unlinkat, AtFlags, FlockOperation, Mode, OFlags};
 use std::fs::File;
@@ -204,83 +204,6 @@ fn current_identity(account: &Account, node: &str) -> Result<String, FenceError>
         .ok_or(FenceError::Invalid)
 }
 
-fn clear_bootstrap(dir: &File) -> Result<(), FenceError> {
-    private_file(dir, "bootstrap", false)?
-        .set_len(0)
-        .map_err(|_| FenceError::Invalid)
-}
-
-/// Discovery is account-private and independent of registration. Stale challenges cannot confer
-/// authority: require the live lifetime lock, and retire at most 32 dead records per invocation.
-pub(crate) fn discover_binding(account: &Account, session: &str) -> Result<Bootstrap, FenceError> {
-    let root = root(account, false)?;
-    let (identity, config) = account_identity(account).map_err(|_| FenceError::Invalid)?;
-    let entries = std::fs::read_dir(account.data_root.join(".daemon/omp-instances"))
-        .map_err(|_| FenceError::Invalid)?;
-    let mut found = None;
-    let mut cleaned = 0;
-    for (index, entry) in entries.enumerate() {
-        if index >= 4096 {
-            return Err(FenceError::Invalid);
-        }
-        let entry = entry.map_err(|_| FenceError::Invalid)?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| FenceError::Invalid)?;
-        if !opaque(&name) {
-            return Err(FenceError::Invalid);
-        }
-        let dir = directory(&root, &name, false)?;
-        let mutation = private_file(&dir, "mutation", false)?;
-        lock(&mutation, true)?;
-        let lifetime = private_file(&dir, "lifetime", false)?;
-        match lock(&lifetime, true) {
-            Ok(()) => {
-                if cleaned < 32 {
-                    // Earlier owners did not expose bootstrap. Do not remove their fence inodes.
-                    if let Ok(file) = private_file(&dir, "bootstrap", false) {
-                        if file.metadata().map_err(|_| FenceError::Invalid)?.len() != 0 {
-                            file.set_len(0).map_err(|_| FenceError::Invalid)?;
-                            cleaned += 1;
-                        }
-                    }
-                }
-                continue;
-            }
-            Err(FenceError::Busy) => (),
-            Err(error) => return Err(error),
-        }
-        let fd = match openat(&dir, "bootstrap", flags(false), Mode::empty()) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => continue,
-            Err(_) => return Err(FenceError::Invalid),
-        };
-        let file = checked(File::from(fd), false, true)?;
-        let mut bytes = Vec::new();
-        file.take(65537)
-            .read_to_end(&mut bytes)
-            .map_err(|_| FenceError::Invalid)?;
-        if bytes.is_empty() {
-            continue;
-        }
-        if bytes.len() > 65536 {
-            return Err(FenceError::Invalid);
-        }
-        let record: Bootstrap = serde_json::from_slice(&bytes).map_err(|_| FenceError::Invalid)?;
-        if record.account != identity || record.config != config || record.instance != name {
-            return Err(FenceError::Invalid);
-        }
-        if record.session != session {
-            continue;
-        }
-        if found.replace(record).is_some() {
-            return Err(FenceError::Invalid);
-        }
-    }
-    found.ok_or(FenceError::Invalid)
-}
-
 /// Holds the stable mutation inode locked until the registration write finishes.
 pub struct MutationGuard {
     _lock: File,
@@ -347,6 +270,8 @@ fn validate_locked(
 }
 
 /// A native tool can use only the generation stamped before that exact tool invocation.
+/// `wait` is for a command the tool runs outside the daemon: it runs right after the step whose
+/// context decision the prepare hook is still committing, and that short hold is not a refusal.
 pub(crate) fn validate_tool(
     account: &Account,
     reference: &OmpFenceRef,
@@ -354,8 +279,9 @@ pub(crate) fn validate_tool(
     session: &str,
     route: &AttentionRoute,
     tool: &str,
+    wait: bool,
 ) -> Result<MutationGuard, FenceError> {
-    let guard = validate(account, reference, node, session, route)?;
+    let guard = validate_locked(account, reference, node, session, route, !wait)?;
     let dir = directory(&root(account, false)?, &reference.instance_id, false)?;
     if tool.is_empty() || !tool_permitted(&dir, tool, &reference.generation)? {
         return Err(FenceError::Invalid);
@@ -379,7 +305,6 @@ pub(crate) fn cleanup(account: &Account, id: &str) -> Result<(), FenceError> {
         "identity",
         "generations",
         "compatibility",
-        "bootstrap",
         "tools",
     ] {
         drop(private_file(&dir, name, false)?);
@@ -387,12 +312,16 @@ pub(crate) fn cleanup(account: &Account, id: &str) -> Result<(), FenceError> {
     write_binding(&dir, None)?;
     drop(lifetime);
     drop(mutation);
+    // An instance made by v0.4.37 also holds a `bootstrap` file; it carries no authority.
+    match unlinkat(&dir, "bootstrap", AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => (),
+        Err(_) => return Err(FenceError::Invalid),
+    }
     for name in [
         "binding",
         "identity",
         "generations",
         "compatibility",
-        "bootstrap",
         "tools",
         "lifetime",
         "mutation",
@@ -429,7 +358,6 @@ impl Owner {
                 "identity",
                 "generations",
                 "compatibility",
-                "bootstrap",
                 "tools",
             ] {
                 private_file(&dir, name, true)?;
@@ -443,7 +371,6 @@ impl Owner {
         let compatibility = private_file(&dir, "compatibility", false)?;
         compatibility.set_len(0).map_err(|_| FenceError::Invalid)?;
         write_binding(&dir, None)?;
-        clear_bootstrap(&dir)?;
         private_file(&dir, "tools", false)?
             .set_len(0)
             .map_err(|_| FenceError::Invalid)?;
@@ -481,46 +408,10 @@ impl Owner {
         }
         Ok(())
     }
-    pub(crate) fn retire_bootstrap(&self) -> Result<(), FenceError> {
-        let mutation = private_file(&self.dir, "mutation", false)?;
-        lock(&mutation, true)?;
-        clear_bootstrap(&self.dir)
-    }
     pub(crate) fn inspect(&self, account: &Account, node: &str) -> Result<String, FenceError> {
         let mutation = private_file(&self.dir, "mutation", false)?;
         lock(&mutation, true)?;
         current_identity(account, node)
-    }
-    pub(crate) fn bootstrap(
-        &self,
-        account: &Account,
-        node: &str,
-        record: &Bootstrap,
-    ) -> Result<(), FenceError> {
-        let mutation = private_file(&self.dir, "mutation", false)?;
-        lock(&mutation, true)?;
-        let (identity, config) = account_identity(account).map_err(|_| FenceError::Invalid)?;
-        if record.account != identity
-            || record.config != config
-            || record.instance != self.instance_id
-            || record.session.is_empty()
-            || record.session.len() > 4096
-            || record.endpoint.is_empty()
-            || !opaque(&record.token)
-            || !opaque(&record.route)
-            || !opaque(&record.challenge)
-            || current_identity(account, node)? != record.fingerprint
-        {
-            return Err(FenceError::Invalid);
-        }
-        let mut file = private_file(&self.dir, "bootstrap", false)?;
-        let bytes = serde_json::to_vec(record).map_err(|_| FenceError::Invalid)?;
-        if bytes.len() > 65536 {
-            return Err(FenceError::Invalid);
-        }
-        file.set_len(0).map_err(|_| FenceError::Invalid)?;
-        file.write_all(&bytes).map_err(|_| FenceError::Invalid)?;
-        file.sync_data().map_err(|_| FenceError::Invalid)
     }
     pub(crate) fn verify(
         &self,
@@ -530,7 +421,9 @@ impl Owner {
         pin: &NativePin,
     ) -> Result<(), FenceError> {
         let mutation = private_file(&self.dir, "mutation", false)?;
-        lock(&mutation, true)?;
+        // A hook that just published its envelope still holds the inode for a moment; the
+        // provider request this verifies must wait for it, not abort the turn as uncertain.
+        lock(&mutation, false)?;
         if current_identity(account, node)? != pin.fingerprint
             || verify_native(pin, session).is_err()
         {
