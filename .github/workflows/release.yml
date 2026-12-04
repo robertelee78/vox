@@ -13,6 +13,10 @@ on:
         description: Full immutable SHA of the selected branch checkout (candidate mode only)
         type: string
         required: false
+      forward_source_sha:
+        description: Immutable version-only default fixture SHA, sharing the candidate product base
+        type: string
+        required: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -269,10 +273,12 @@ jobs:
       - name: Build isolated candidate and fixture sources
         env:
           EXPECTED_SHA: ${{ inputs.candidate_sha }}
-        run: bash scripts/build-signed-candidates.sh build
+          NEXT_SOURCE_SHA: ${{ inputs.forward_source_sha }}
+        run: bash .validation/build-default-candidates.sh build
       - name: Sign, notarize and assemble candidate artifacts
         env:
           EXPECTED_SHA: ${{ inputs.candidate_sha }}
+          NEXT_SOURCE_SHA: ${{ inputs.forward_source_sha }}
           APPLE_DEVELOPER_ID_APPLICATION: ${{ vars.APPLE_DEVELOPER_ID_APPLICATION }}
           APPLE_DEVELOPER_ID_APPLICATION_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_P12_BASE64 }}
           APPLE_DEVELOPER_ID_APPLICATION_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_P12_PASSWORD }}
@@ -281,7 +287,7 @@ jobs:
           APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_CODESIGN_IDENTIFIER: ${{ vars.APPLE_CODESIGN_IDENTIFIER }}
-        run: bash scripts/build-signed-candidates.sh sign
+        run: bash .validation/build-default-candidates.sh sign
       - uses: actions/upload-artifact@v4
         with:
           name: vox-candidate-normal-aarch64-apple-darwin
@@ -289,13 +295,8 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: vox-nonshipping-lower-version-test-knobs-aarch64-apple-darwin
-          path: ${{ runner.temp }}/vox-candidates/output/lower-version-test-knobs/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vox-nonshipping-current-source-test-knobs-aarch64-apple-darwin
-          path: ${{ runner.temp }}/vox-candidates/output/current-test-knobs/
+          name: vox-nonshipping-forward-default-aarch64-apple-darwin
+          path: ${{ runner.temp }}/vox-candidates/output/forward-default/
           if-no-files-found: error
 
   publish:
