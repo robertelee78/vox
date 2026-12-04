@@ -137,6 +137,7 @@ def resume(source, recovery, output):
         values = {
             'work': str(work), 'output_directory': str(output), 'version': manifest['version'],
             'target': manifest['target'], 'expected_min_macos': manifest['minimum_macos'],
+            'minimum_macos': manifest['minimum_macos'],
             'team_id': manifest['team_id'], 'cdhash': manifest['cdhash'],
             'app_identifier': manifest['identifier'], 'cli_identifier': manifest['cli_identifier'],
             'identifier': manifest['identifier'], 'helper_sha': manifest['helper_sha256'],
