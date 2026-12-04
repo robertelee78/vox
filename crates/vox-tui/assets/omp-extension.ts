@@ -85,13 +85,13 @@ export default function vox(pi) {
   function isPoisoned() { return poisonOverflow || poisonedSessions.has(session) }
   function poisonSession(id) {
     if (typeof id !== "string" || !id || (!poisonedSessions.has(id) && poisonedSessions.size >= MAX_POISONED_SESSIONS)) {
-      if (!poisonOverflow) report("delivery is uncertain; start a new native OMP conversation to use Vox. Restarting or resuming cannot confirm earlier delivery")
+      if (!poisonOverflow) report("room news delivery is uncertain and has stopped; this conversation's own Vox commands still work. Start a new native OMP conversation to get room news again; restarting or resuming cannot confirm earlier delivery")
       poisonOverflow = true
       return
     }
     if (poisonedSessions.has(id)) return
     poisonedSessions.add(id)
-    report("delivery in this conversation is uncertain; start a new native OMP conversation to use Vox. Restarting or resuming cannot confirm earlier delivery")
+    report("room news delivery in this conversation is uncertain and has stopped; its own Vox commands, such as posting, still work. Start a new native OMP conversation to get room news again; restarting or resuming cannot confirm earlier delivery")
   }
   const env = () => {
     const e = { ...process.env, VOX_NODE, VOX_HARNESS: "omp", VOX_SESSION: session,
@@ -1529,7 +1529,10 @@ export default function vox(pi) {
   pi.on("session_branch", (event, context) => activate(context, event))
   pi.on("session_tree", (event, context) => activate(context, event))
   pi.on("tool_call", async (event, context) => {
-    if (!beginTool(event, context)) return
+    // Activity mirroring needs a confirmed registration; the agent's own commands do not. An
+    // uncertain context delivery stops context, never the conversation's own posts.
+    beginTool(event, context)
+    if (!identityReady() || !generationRef || !watcher) return
     if (activeToolPermits.size >= MAX_TOOL_PERMITS) {
       report("native tool authority capacity is full; Vox commands will refuse for this tool")
       return
@@ -1858,7 +1861,20 @@ export default function vox(pi) {
   })
   pi.on("tool_execution_end", async event => {
     const tool = tools.get(event.toolCallId)
-    if (!tool || tool.finished || !ownsTool(event.toolCallId, tool)) return
+    if (!tool) {
+      // A tool mirroring never tracked still holds the permit its command used. A background
+      // job goes on using it, so its permit is retired when the original jobs settle.
+      const permit = activeToolPermits.get(event.toolCallId), async = event.result?.details?.async
+      const manager = AsyncJobManager.instance()
+      const sources = !async ? [] : async.type === "task" ? event.result.details.progress : [{ id: async.jobId }]
+      const jobs = permit && manager && Array.isArray(sources)
+        ? sources.map(source => manager.getJob(source?.id)).filter(job => typeof job?.promise?.then === "function") : []
+      if (!jobs.length) return retireToolPermit(event.toolCallId)
+      permit.jobs = jobs.map(job => job.id)
+      void Promise.allSettled(jobs.map(job => job.promise)).then(() => retireToolPermit(event.toolCallId))
+      return
+    }
+    if (tool.finished || !ownsTool(event.toolCallId, tool)) return
     // The wrapper's canonical result already owns completion. Only a genuine
     // pre-execution/approval/abort failure can end without that result.
     if (tool.resultSeen) return tool.finishing

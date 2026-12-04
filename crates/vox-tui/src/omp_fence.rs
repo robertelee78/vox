@@ -219,8 +219,9 @@ pub fn validate(
     validate_locked(account, reference, node, session, route, true)
 }
 
-/// Called only by an existing bounded admission's blocking worker. The kernel wakes it when
-/// the current mutation releases its inode; no polling or replacement authority is involved.
+/// Waits for the current mutation to release its inode. Never called on a daemon runtime
+/// worker except through a bounded admission's blocking worker; the kernel wakes it, and no
+/// polling or replacement authority is involved.
 pub(crate) fn validate_after_release(
     account: &Account,
     reference: &OmpFenceRef,

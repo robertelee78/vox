@@ -2398,14 +2398,13 @@ impl Router {
         let registration = crate::wake::pause_registration(paths, session)
             .map_err(failed)?
             .ok_or_else(|| failed(format!("no session {session} is registered")))?;
-        let _identity = match native {
-            Some(text) => {
-                let proof = crate::omp_identity::NativeAuthority::decode(text)
-                    .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })?;
-                Some(
-                    proof
-                        .guard_registered(paths, session)
-                        .map_err(|error| match error {
+        let _identity =
+            match native {
+                Some(text) => {
+                    let proof = crate::omp_identity::NativeAuthority::decode(text)
+                        .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })?;
+                    Some(proof.guard_registered_now(paths, session).map_err(
+                        |error| match error {
                             crate::omp_fence::FenceError::Busy => Refusal::RegistrationRetryable {
                                 node: node.clone(),
                                 reason:
@@ -2414,11 +2413,11 @@ impl Router {
                             crate::omp_fence::FenceError::Invalid => {
                                 Refusal::RegistrationInvalid { node: node.clone() }
                             }
-                        })?,
-                )
-            }
-            None => self.registration_fence(node, &registration, None)?,
-        };
+                        },
+                    )?)
+                }
+                None => self.registration_fence(node, &registration, None)?,
+            };
         let before = crate::wake::store_room(paths, session, room)
             .ok_or_else(|| failed(format!("no session {session} is registered")))?;
         if let Some(old) = before.filter(|old| old != room) {
@@ -4544,26 +4543,25 @@ impl Router {
             .account
             .node_paths(node)
             .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })?;
-        let _identity =
-            match native.as_ref() {
-                Some(native) => Some(native.guard_registered(&paths, session).map_err(
-                    |error| match error {
-                        crate::omp_fence::FenceError::Busy => Refusal::RegistrationRetryable {
-                            node: node.clone(),
-                            reason: vox_core::node::daemonipc::RegistrationRetryReason::LockBusy,
-                        },
-                        crate::omp_fence::FenceError::Invalid => {
-                            Refusal::RegistrationInvalid { node: node.clone() }
-                        }
+        let _identity = match native.as_ref() {
+            Some(native) => Some(native.guard_registered_now(&paths, session).map_err(
+                |error| match error {
+                    crate::omp_fence::FenceError::Busy => Refusal::RegistrationRetryable {
+                        node: node.clone(),
+                        reason: vox_core::node::daemonipc::RegistrationRetryReason::LockBusy,
                     },
-                )?),
-                None => match crate::wake::pause_registration(&paths, session)
-                    .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })?
-                {
-                    Some(saved) => self.registration_fence(node, &saved, None)?,
-                    None => None,
+                    crate::omp_fence::FenceError::Invalid => {
+                        Refusal::RegistrationInvalid { node: node.clone() }
+                    }
                 },
-            };
+            )?),
+            None => match crate::wake::pause_registration(&paths, session)
+                .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })?
+            {
+                Some(saved) => self.registration_fence(node, &saved, None)?,
+                None => None,
+            },
+        };
         self.inner
             .posting
             .lock()

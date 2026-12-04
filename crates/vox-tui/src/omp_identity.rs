@@ -278,7 +278,7 @@ pub(crate) fn environment_guard(
     NativeAuthority::from_environment(paths, None)?
         .map(|native| {
             native
-                .guard_registered_waiting(paths, &native.session)
+                .guard_registered(paths, &native.session)
                 .map_err(guard_error)
         })
         .transpose()
@@ -416,17 +416,18 @@ impl NativeAuthority {
             })
     }
 
+    /// Every guard here waits for the mutation inode: a hook, the watcher and the agent's own
+    /// commands each hold it only for a moment, and a busy answer lost the context decision a
+    /// hook was saving (v0.4.38). Only the daemon uses [`Self::guard_registered_now`]: a
+    /// blocked runtime worker could not answer the holder's own request.
     pub(crate) fn guard_owner(
         &self,
         paths: &vox_core::node::paths::Paths,
         session: &str,
     ) -> Result<crate::omp_fence::MutationGuard, crate::omp_fence::FenceError> {
-        self.owner_guard(paths, session, false)
+        self.owner_guard(paths, session, true)
     }
 
-    /// `wait` is for a command the agent's own tool runs, outside the daemon. It may wait for
-    /// a hook that holds the mutation inode for a moment. A daemon handler never waits: a
-    /// blocked runtime worker could not answer the holder's own request.
     fn owner_guard(
         &self,
         paths: &vox_core::node::paths::Paths,
@@ -468,6 +469,13 @@ impl NativeAuthority {
                 tool,
                 wait,
             ),
+            None if wait => crate::omp_fence::validate_after_release(
+                &account,
+                &self.reference,
+                &self.fingerprint,
+                session,
+                &route,
+            ),
             None => crate::omp_fence::validate(
                 &account,
                 &self.reference,
@@ -484,7 +492,17 @@ impl NativeAuthority {
         session: &str,
     ) -> Result<(crate::wake::Session, crate::omp_fence::MutationGuard), crate::omp_fence::FenceError>
     {
-        let guard = self.guard_owner(paths, session)?;
+        self.registered(paths, session, true)
+    }
+
+    fn registered(
+        &self,
+        paths: &vox_core::node::paths::Paths,
+        session: &str,
+        wait: bool,
+    ) -> Result<(crate::wake::Session, crate::omp_fence::MutationGuard), crate::omp_fence::FenceError>
+    {
+        let guard = self.owner_guard(paths, session, wait)?;
         let saved = crate::wake::pause_registration(paths, session)
             .map_err(|_| crate::omp_fence::FenceError::Invalid)?
             .filter(|saved| self.matches(saved))
@@ -497,22 +515,17 @@ impl NativeAuthority {
         paths: &vox_core::node::paths::Paths,
         session: &str,
     ) -> Result<crate::omp_fence::MutationGuard, crate::omp_fence::FenceError> {
-        self.checked_registration(paths, session)
+        self.registered(paths, session, true)
             .map(|(_, guard)| guard)
     }
 
-    /// [`Self::guard_registered`] for a command the agent's own tool runs: it waits for the
-    /// mutation inode instead of answering busy.
-    pub(crate) fn guard_registered_waiting(
+    /// [`Self::guard_registered`] for a daemon handler: busy instead of waiting.
+    pub(crate) fn guard_registered_now(
         &self,
         paths: &vox_core::node::paths::Paths,
         session: &str,
     ) -> Result<crate::omp_fence::MutationGuard, crate::omp_fence::FenceError> {
-        let guard = self.owner_guard(paths, session, true)?;
-        crate::wake::pause_registration(paths, session)
-            .map_err(|_| crate::omp_fence::FenceError::Invalid)?
-            .filter(|saved| self.matches(saved))
-            .ok_or(crate::omp_fence::FenceError::Invalid)?;
-        Ok(guard)
+        self.registered(paths, session, false)
+            .map(|(_, guard)| guard)
     }
 }
