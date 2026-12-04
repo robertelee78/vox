@@ -6,7 +6,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 the lanes view (the decider, 2026-10-06); M-29b added for v0.4.11 (the decider, 2026-10-30)
 and amended for target-version updater ownership, intact signed-bundle replacement with
 archive rollback, and separate plan/result review (the decider, 2026-10-31); M-29d added for
-v0.4.39: a rollback always reaches a working version (the decider, 2026-12-04).
+v0.4.40: a rollback always reaches a working version (the decider, 2026-12-04).
 Nothing in this ADR is built unless a requirement says so.
 **Date**: 2026-10-05
 **Deciders**: Robert E. Lee
@@ -281,7 +281,9 @@ F-9–F-11; RR-1, RR-3, RR-4 (RR-2 is the daemon's); D-3; L-1–L-10; W-1–W-6;
   operation/path diagnostics without duplicated repair instructions.
   Daemon endpoint cleanup MUST be fenced to the endpoint identity owned by that process:
   a predecessor's shutdown MUST NOT unlink a successor's socket at the same pathname.
-- **M-29d. A rollback always reaches a working version** (the decider, 2026-12-04, for v0.4.39).
+- **M-29d. A rollback always reaches a working version** (the decider, 2026-12-04; moved from
+  v0.4.39 to v0.4.40 the same day: "I don't care at all about rollback right now -- I only
+  care about getting vox working again", so v0.4.39 carries only ADR-052 amendment 3).
   The decider, after v0.4.37 left him unable to post and unable to roll back: "the goal of the
   rollback is to get back to a working version in case we fucked something up like this last
   release -- I've been dead in the water for an hour with no recovery path". This amends
@@ -322,9 +324,9 @@ F-9–F-11; RR-1, RR-3, RR-4 (RR-2 is the daemon's); D-3; L-1–L-10; W-1–W-6;
     can be older than the previous release. When the installed version is older than the
     target's "oldest release that opens its data", the update MUST say beforehand that it
     leaves no way back to the installed version, and a later rollback to it MUST refuse with
-    that reason, because swapping would leave a Vox that does not start. For v0.4.39 that
+    that reason, because swapping would leave a Vox that does not start. For v0.4.40 that
     version is 0.4.37: 0.4.36 and older cannot open format 5. Releases already published
-    cannot change, so v0.4.37's and v0.4.38's own rollback still refuses.
+    cannot change, so the rollback of v0.4.37, v0.4.38 and v0.4.39 still refuses.
   - *Proof.* Each release's proof includes a real rollback to the previous release on data
     the new release wrote, and an update that skips a release followed by its rollback, each
     ending with a post that lands and a post that arrives. Where the skipped-release rollback

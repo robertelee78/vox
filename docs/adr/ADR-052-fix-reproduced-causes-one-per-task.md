@@ -553,6 +553,69 @@ can't post in their rooms". Asked how to fix it, he chose to pin automatically o
   before the fix and then resumed): a `first-seen` pin is written, the step's context is
   accepted, and `vox room post` lands in the room, read back with `vox room read`.
 
+## Amendment 3 (2026-12-04): a context decision is saved by waiting for the lock, and an uncertain delivery never stops a conversation's own posts
+
+*(Added 2026-12-04, amendment 3, for v0.4.39.)* The decider, on v0.4.38: "Room posting still
+fails on Vox 0.4.38 with the retired identity error, though reads work"; "do the RCA -- no more
+guessing"; "I only care about getting vox working again". Amendment 2 was released on a spike
+that did not meet the conditions of real use. This amendment records the cause as measured.
+
+- **How it was measured.** Real OMP 19.4.3 in a terminal, on a scratch profile with one room.
+  The shipped v0.4.38 extension was run with added trace lines only: each helper's exit code and
+  standard error (which the extension discards), each watcher command and its answer. The
+  v0.4.38 source was built with added trace lines only, in `omp_fence.rs` `lock`, on the
+  guard's drop and on the watcher's answer, so that every taker of a conversation's mutation
+  lock named itself with a time. Read without change from the decider's Mac: the two failed
+  conversations' native files and their records under `cursors/omp-uncertain`.
+- **What was found.** Each finding is a PRODUCT defect.
+  1. When a step that carried room context ends, the extension tells the waiting prepare
+     helper `commit`. The helper then takes the conversation's mutation lock five times in a
+     row, about 50 ms in all, each time without waiting, and exits 75 ("Vox OMP mutation is
+     busy") the first time the lock is held (`agent_hook.rs` `native_hook_guard`,
+     `omp_save_decision`, `omp_finish_decision`).
+  2. Three other takers want the same lock in the same 50 ms, each because of the tool call
+     that ended the step: the watcher, granting and then retiring the tool's permit; the
+     daemon, admitting the tool's mirrored activity (held 5 to 12 ms each time); and the
+     agent's own `vox` command. The watcher and the daemon wait for the lock, so they take it
+     in the gap between two of the helper's holds, and the helper's next try fails.
+  3. Measured on v0.4.38: with a tool that ends at once (`echo`), 4 of 4 conversations lost
+     the helper (the watcher's retire was the holder in two, the daemon in two); with
+     `vox room post` as the tool, 3 of 3 (the post was the holder in the two that were
+     traced to the end); with a tool that runs for a second, 0 of 10. In both real failures
+     the step's tools ended within 50 ms of the commit: one ran `awk`, the other ran `read`
+     and `vox agent status` together.
+  4. When the helper is lost before it saves the decision, the record under
+     `cursors/omp-uncertain` is left with no decision. The next
+     `vox agent hook --omp-check-uncertainty` exits 78, and the extension marks the
+     conversation "delivery … uncertain" for good (5 of the 7 lost helpers; the other two
+     had saved it and recovered). Both real records have no decision.
+  5. A conversation so marked is no longer `confirmed`, and the extension grants a tool
+     permit only to a confirmed conversation (`semanticBoundary`). Every later
+     `vox room post` is refused: "the exact native OMP identity, Session or tool permit is
+     unavailable or retired". Reads need no permit.
+  6. v0.4.37 holds the same helper, watcher and daemon code: `agent_hook.rs` and `host.rs`
+     do not differ between the two tags. v0.4.38 added one more taker that waits, the agent's
+     own command (amendment 2, decided 3), which is why a `vox` command as the tool now loses
+     the helper where before the command itself was refused as busy.
+- **Decided.**
+  1. Outside the daemon, every taker of the mutation lock waits for it: the helpers, the
+     agent's own commands and the watcher. Each hold measured was under 35 ms. A holder MUST
+     NOT wait, while it holds the lock, on anything that needs the same lock. A daemon
+     handler still answers busy and never waits, so that a runtime worker is never blocked
+     on a lock whose holder awaits the daemon.
+  2. An uncertain context delivery stops context delivery only. A conversation whose identity
+     and registration stand is granted its tool permits, and its own posts go through,
+     whether or not its context delivery is confirmed. A conversation v0.4.38 marked
+     uncertain posts again once resumed under this release; its room news does not resume,
+     and a new conversation gets news as before. The notice says so.
+- **Proof.** A spike, run and reported, not committed (ADR-018); no harness drives real OMP.
+  The reds are the measurements above. The greens, on the fixed build, same steps, same
+  profile: the tool that ends at once, 4 of 4 helpers exit 0 and the context is accepted;
+  `vox room post` as the tool, 3 of 3, each post read back with `vox room read`; two tools in
+  one step (`echo` and `vox agent status`) and a post in the next turn, 2 of 2; two
+  conversations v0.4.38 had marked uncertain, resumed, each posted twice, and no permit was
+  left behind.
+
 ## Links
 
 - ADR-007 (G-22, G-28), ADR-018, ADR-029 (P420-OR-3, P420-OR-4), ADR-043 (CJ-11, CJ-12, CJ-17), ADR-051.
