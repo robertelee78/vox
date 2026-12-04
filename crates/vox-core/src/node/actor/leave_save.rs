@@ -100,14 +100,6 @@ impl InitialSettlementWait {
     }
 
     fn ready(&self, node: &Node, room: Digest32, attempt: &JoinAttempt) -> bool {
-        if attempt
-            .initial_settlement_failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-        {
-            return true;
-        }
         let settled = attempt
             .settled
             .lock()
@@ -138,9 +130,20 @@ impl InitialSettlementWait {
                 return false;
             }
         };
+        // A producer's failure is only an initial-settlement failure after the
+        // matching room is actually observed unsettled. Contention is unknown;
+        // the existing lock-release wake above retains the fault until we know.
+        let mut failed = attempt
+            .initial_settlement_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if channel.is_settled() {
+            *failed = None;
+            return true;
+        }
         // Settlement is an eligibility gate, not a permission to weaken any other
         // write fence. Existing Leave still reports real history/storage failures.
-        channel.is_settled()
+        failed.is_some()
             || channel.own_history_behind()
             || channel.is_poisoned()
             || channel.ended(node.now_ms().get()).is_some()
@@ -642,14 +645,6 @@ impl Node {
         {
             return;
         }
-        // Later key delivery/recovery failures do not retroactively invalidate an
-        // initial settlement that already installed. Leave has its own safety checks.
-        if instance
-            .try_lock()
-            .is_ok_and(|channel| channel.is_settled())
-        {
-            return;
-        }
         for deferred in &self.deferred_commands {
             let Some(Deferred::Leave {
                 room: pending_room,
@@ -677,6 +672,9 @@ impl Node {
                     .is_some_and(|current| Arc::ptr_eq(current, attempt)),
                 _ => false,
             };
+            // Retain the real producer failure, not an inference that a busy
+            // room is unsettled. InitialSettlementWait classifies it under
+            // this exact installed instance's lock before releasing Leave.
             if matching {
                 let mut failed = attempt
                     .initial_settlement_failure
