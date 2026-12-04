@@ -308,20 +308,27 @@ F-9–F-11; RR-1, RR-3, RR-4 (RR-2 is the daemon's); D-3; L-1–L-10; W-1–W-6;
     the update. Nothing is copied back, converted or rewound. Restoring older data would also
     rewind each room's encryption state, and the old version would then reuse message keys
     and nonces it had already used (design review, 2026-12-04). It MAY refuse only when no
-    version was kept, when an earlier update, handoff or rollback is unfinished, or when
-    M-29a/M-29c's integrity and identity checks fail. A refusal names its reason and changes
-    nothing.
-  - *Each release writes only what the release before it opens.* A change to the data's shape
-    MUST be made in two releases. The first reads and safely ignores the new shape, and the
-    second writes it. The data-root format marker MUST NOT be raised past the format the
-    previous release opens. A rollback by one release therefore always meets data the kept
-    version opens. Each release's proof includes a real rollback to the previous release on
-    data the new release wrote, ending with a post that lands and a post that arrives.
-  - *What cannot be covered.* Releases already published cannot change. 0.4.36 and older
-    cannot open data written by 0.4.37 or later (format 5), and v0.4.37's and v0.4.38's own
-    rollback refuses. An update from 0.4.36 or older to v0.4.39 MUST say beforehand that it
-    leaves no way back to that version. A later rollback to it MUST refuse with that reason,
-    because swapping would leave a Vox that does not start.
+    version was kept, when an earlier update, handoff or rollback is unfinished, when
+    M-29a/M-29c's integrity and identity checks fail, or when the kept version is older than
+    the oldest release that opens the current data (below). A refusal names its reason and
+    changes nothing.
+  - *Each release writes only what the release before it opens and modifies.* A change to the
+    data's shape MUST be made in two releases. The first reads, safely ignores and preserves
+    the new shape, and the second writes it. "Safely ignores" never waives trust, revocation,
+    retention or unsupported-format protections. A rollback by one release therefore always
+    meets data the kept version opens.
+  - *Each release states the oldest release that opens its data.* The updater carries this
+    version. An update skips releases (`vox update` installs the newest), so the kept version
+    can be older than the previous release. When the installed version is older than the
+    target's "oldest release that opens its data", the update MUST say beforehand that it
+    leaves no way back to the installed version, and a later rollback to it MUST refuse with
+    that reason, because swapping would leave a Vox that does not start. For v0.4.39 that
+    version is 0.4.37: 0.4.36 and older cannot open format 5. Releases already published
+    cannot change, so v0.4.37's and v0.4.38's own rollback still refuses.
+  - *Proof.* Each release's proof includes a real rollback to the previous release on data
+    the new release wrote, and an update that skips a release followed by its rollback, each
+    ending with a post that lands and a post that arrives. Where the skipped-release rollback
+    must refuse, the proof shows the warning before the update and the named refusal.
 
 ### 6. Proof
 
