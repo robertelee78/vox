@@ -575,7 +575,7 @@ impl Pending {
     /// Retirement cannot abort a native commit or turn its real result into an unsent claim.
     pub(super) async fn retire(mut self) {
         self.room_lock_wake = None;
-        let _ = self.task.await;
+        let _ = (&mut self.task).await;
         self.restore_leave_reply();
         let returned = self
             .result
