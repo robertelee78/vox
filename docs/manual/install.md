@@ -94,6 +94,12 @@ nodes that were already Locked are not listed as a new interruption. Unlocking d
 that a passphrase will be remembered for another restart. A daemon started in a terminal ends;
 its replacement runs detached on the same configured address and anchors.
 
+An installed version is not the same as a completed handoff. If the daemon is still preparing or
+its current state cannot be confirmed, Vox reports that and retains the repair record instead of
+claiming the update completed. Run `vox update` for local repair once the obstruction is resolved;
+a later matching, healthy daemon can complete that repair even if the original replacement has
+since exited. Do not delete the repair record to dismiss the message.
+
 On Linux, a typed unlock keeps the secret only in the kernel keyring, so daemon restarts and
 crashes do not ask again. A reboot clears that keyring: the node is Locked and
 `vox status` names its unlock command. To recover without typing after a reboot, choose your
@@ -139,8 +145,10 @@ Agents that coordinate work must run the same version of Vox. Update them togeth
 vox update --rollback
 ```
 
-This restores the binary the last update replaced. It does not restore your data: your nodes and
-rooms stay as the newer binary left them, and the older binary may not read them.
+An ordinary rollback refuses unproven compatibility before swapping binaries or changing saved
+data. Vox can still finish a rollback that was already committed before an interruption. An
+unfinished daemon handoff also refuses a new rollback; run `vox update` to repair the current
+installation first. Do not open the retained older binary directly on the current data.
 
 ## Run Vox in a container
 
