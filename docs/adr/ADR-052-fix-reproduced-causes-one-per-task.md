@@ -206,7 +206,8 @@ Each requirement gives the rule, why, the change, and its proof. "Carries" names
   1. *The agent turn.* Once the turn's decision is read, the hook MUST save it and finish from
      what it already read. A refusal or a stopped daemon after that MUST NOT make the
      conversation uncertain: the next hook finishes it (`agent_hook.rs:3596-3601`;
-     `omp-extension.ts:259-265`). A turn with no decision is unchanged (rows 36, 79).
+     `omp-extension.ts:259-265`). A turn with no decision is unchanged (rows 36, 79); amendment
+     4 replaces that for v0.4.40: its room news is shown again.
   2. *Session registration.* A write that finds the registration lock held MUST wait for it; a
      rename or a room move is acknowledged only once saved (`wake.rs:769-815`, `:930-955`).
   3. *A sibling node starting.* The daemon-wide gate MUST be held only while policy is
@@ -622,6 +623,108 @@ that did not meet the conditions of real use. This amendment records the cause a
   cause is supported at each step; no cycle on the lock, and no daemon runtime thread waits
   on it; one finding, that a background job's permit must outlive its tool call in a
   conversation mirroring does not track, which is built and in the proof above.
+
+## Amendment 4 (2026-12-04): room news from a turn that did not finish is shown again, and a member is reported unreachable only after a minute
+
+*(Added 2026-12-04, amendment 4, for v0.4.40.)* The decider, with v0.4.39 posting again: "go
+much much deeper". This amendment records what was found by reading every stopped conversation
+and both daemons' logs, his ruling on it, and what v0.4.40 builds.
+
+- **How it was measured.** Read without change, from the decider's Mac and from beast: every
+  record under `cursors/omp-uncertain` (36 with no decision, the oldest of 2026-11-11), each
+  matched to the step of its native conversation file that carried the room news; and both
+  daemons' logs for 2026-12-04. On the published v0.4.39, real OMP 19.4.3 in a terminal on a
+  scratch profile with one room, the shipped extension with added trace lines only.
+- **What was found.**
+  1. Thirty-six conversations get no room news, for good (24 on the Mac, 12 on beast). By what
+     the native file shows at the step that carried the news: 15 ended normally and the
+     extension did not accept the delivery (v0.4.38 removed OMP's own title request as one
+     cause; which cause each had is not established); 8 ended in a provider error (a 429,
+     flagged content, a Codex error); 7 were accepted and the helper was then lost (amendment
+     3's cause was measured for the two of 2026-12-04; the five older ones were not
+     measured); 6 were stopped by the person with Esc, or by OMP closing.
+  2. Reproduced on v0.4.39: Esc during a step that carried room news. The step ends
+     `aborted`, the extension gives the helper no decision, the record keeps none, the next
+     `vox agent hook --omp-check-uncertainty` exits 78, and the conversation gets no room news
+     again. A provider error takes the same path. This is rows 36 and 79 working as decided on
+     2026-11-13, not a defect in the code: an ordinary Esc or one 429 costs a conversation its
+     room news for the rest of its life.
+  3. A PRODUCT defect in what a person is told. `status.rs:547-570` reports a trusted member
+     "unreachable; last seen 0s ago" the moment it is not connected, and the daemon samples
+     that every 5 s (`notify.rs`), so a connection that is replaced raises an alert and, 5 s
+     later, "recovered". The daemon log keeps one line per repeated message with a count; the
+     lines last written on 2026-12-04 total 124 occurrences on the Mac and 472 on beast (the
+     totals of those lines, not one day's events). Each is handed to the desktop notifier,
+     and beast's dropped some ("4 … still waiting"). The same instant makes the node count as
+     needing a bridge, which would explain an anchor reported "unreachable for 825s" and
+     "recovered" 5 s later (`status.rs:574-600`); that is an inference: the log shows the
+     line raised and cleared, not which condition changed.
+  4. The extension discards each helper's exit code and standard error. Every cause in
+     amendments 2, 3 and 4 was found only by adding trace lines.
+- **The decider's ruling (2026-12-04).** Asked: "After an interrupted or failed turn, what
+  should happen to that turn's room news?" Chosen: **"Show it again next turn, with a line
+  saying 'your last turn was interrupted; some of this may be a repeat'. The conversation
+  keeps getting news. All 36 stuck conversations would recover after the update. A private
+  Drive request is still never replayed."** Not chosen: "Keep today's rule: never show it
+  again; that conversation gets no more room news." For room news this replaces his answers
+  Q3 (row 36) and Q8 (row 79) of 2026-11-13 (ADR-050), RG-4 item 1's last sentence, and the
+  words "never cleared or replayed" of ADR-029 P420-OR-4 and P420-OR-6. His concern then, an
+  instruction acted on twice, is met by the line the agent reads first. ADR-029 P420-OD-2
+  stands: a Drive request is not replayed.
+- **Decided.**
+  1. *A delivery with no saved decision is settled as not confirmed.* When a helper finds a
+     record with no decision, and no other helper holds that conversation's preparation lock,
+     it MUST cancel the record's reservations as a `cancel` does, remove the record and go
+     on. It MUST NOT refuse, and no code exits 78. What the hook had already written before it
+     stopped stays written; only what was not yet marked read is shown again. The helper that
+     waits for a decision holds that lock until it exits, so a record is never settled under
+     it; the risk taken is a repeat, never news marked read that was not shown.
+  2. *The next news says it may repeat.* When the settled record's envelope carried room
+     news, the conversation's next delivery that carries room news MUST begin with one line of
+     Vox's own words: the previous turn was interrupted before Vox could confirm the news was
+     read, some of what follows may repeat it, and nothing already handled is to be done
+     twice. The line is dropped once a delivery is committed.
+  3. *No conversation is stopped.* The extension's "uncertain" state is removed: it marks no
+     conversation, and its report of an unconfirmed delivery says why (the turn was stopped,
+     the model request failed, more than one model request ran, the conversation changed) and
+     that the news is shown again. A record left by an earlier release is settled the same
+     way at the conversation's next registration, so each of the 36 gets room news again once
+     resumed under this release.
+  4. *Drive.* A Drive request whose step did not finish is not sent again. The hook's record
+     is removed without the line. The extension keeps its own record of the request as
+     unknown, the driver is given no acceptance, as today, and the person at the terminal is
+     told once that it could not be confirmed and is not sent again.
+  5. *Unreachable means a minute.* A trusted member is reported unreachable only once it has
+     been out of contact for 60 s, the time an anchor is already given, and a member out of
+     contact for less than that does not make the node count as needing a bridge.
+  6. *A failed helper says its exit code.* Each of the extension's reports of a helper that
+     did not finish carries the helper's exit code. Its standard error stays undisplayed: it
+     may hold private data.
+- **Not in this amendment** (the decider, 2026-12-04, chose the three items above for
+  v0.4.40). Rollback: ADR-014 M-29d, in v0.4.41. A proof in the repository that drives real
+  OMP: it needs a sandbox for OMP's credentials and his ruling that OMP with a paid model
+  joins the live-model list (`docs/release/optional-proofs.md`); until then the spike below
+  is run before each release that touches the extension or the hook. Traced, cause not
+  established, nothing changed (RG-0): registrations of conversations whose OMP has exited
+  are retried at each daemon start (RG-10 item 6 has no safe signal that OMP is gone: the
+  instance's lock is held by the watcher, not by OMP); a node that the boards record as
+  having left a room it still holds; a key that waits on a used one-time prekey.
+- **Proof.** A spike, run and reported, not committed (ADR-018). The reds are the
+  measurements above. The greens are to be obtained on the fixed build with real OMP on the
+  scratch profile: Esc during a step that carried a room message, then a next turn that shows
+  the message again under the line, then a turn with no line; a conversation v0.4.39 had
+  stopped, resumed, gets the room's news; a tool that ends at once and a post in the next
+  turn (amendment 3's case) still pass; and, for decided 5, two daemons, one stopped: no
+  alert before 60 s, one after, and `notify_proof.rs` run once.
+- **Review.** Independent, of another model family (GPT-6.1-Sol; this text and the source):
+  approved with required changes, each made. The lock that serializes preparation is held by
+  the waiting helper through its decision, so settling cannot run under it, and what the
+  design risks is a repeat, not lost news. A cancelled reservation is held by the daemon and
+  delivered at the next turn; it is not woken again by itself, so there is no wake loop. No
+  gate removed with the "uncertain" state was the one enforcing identity, session or fence.
+  Required: the report of a helper that ends after its envelope must carry the exit code,
+  which decided 6 covers; the counts, the seven accepted records, the anchor explanation and
+  the Drive wording above were stated more strongly than the evidence and are corrected here.
 
 ## Links
 
