@@ -6,10 +6,12 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 the start; no write waits for a view; and work that is waiting says for what, and is resumed by
 that.*
 
-- **Status**: Proposed (2026-12-05), awaiting the decider's acceptance. The independent design
-  review (four rounds) and the separate security review (four rounds), both by another model
-  family and both required by the decider before any code (rulings below), each ended APPROVED
-  on this text. Both read the source and ran nothing. Nothing in this record is built.
+- **Status**: Accepted (2026-12-05) for v0.4.43 by the decider: "I think we take the new design,
+  update ADRs, create tasks, assign tasks to new milestone, execute, publish, and test". The
+  independent design review (four rounds) and the separate security review (four rounds), both
+  by another model family and both required by the decider before any code (rulings below),
+  each ended APPROVED on the text before ruling 6. Both read the source and ran nothing.
+  Nothing in this record is built.
 - **Deciders**: the decider (product); the reviews named above (technical).
 - **Supersedes in part**: ADR-037 R4 correction (#1203), ADR-047 C-77 and SO-6(b), ADR-044 C-17
   and C-18, ADR-052 RG-13 and Amendment 7 decided 1 and 2, where they keep a view by rebuilding
@@ -72,10 +74,9 @@ The decider, 2026-12-05: "there has to be something fundamentally incorrect in o
    samples agree with it, and it was not reproduced. A registration waits for the durable
    receipt of its Session's ingress (`actor.rs:9062`), and three other waits lie on that path:
    the node-wide rule that commands wait while any room saves (`actor.rs:8455`), OMP admission
-   (`host.rs:6493`) and the lifecycle lock (`host.rs:467`). The first of this record's work is
-   to stage a history of the Mac's size on scratch and establish which wait it is (RG-0: "Where
-   a cause is unknown, trace it and change nothing until it is known"). D-1, D-2 and D-6 rest
-   on what was reproduced and do not wait for that; D-3 does.
+   (`host.rs:6493`) and the lifecycle lock (`host.rs:467`). By ruling 6 no history of the Mac's
+   size is staged to tell them apart: D-3 is built on this inference, and whether it ends the
+   refusals is found on the decider's Mac after the release.
 4. **Each change is dear.** One index write rewrites and seals a page of up to 4,013 bytes at
    every level of its tree, and a plain record takes about six. These commits are not flushed
    (`store.rs:2937`); the cost is the sealing and the page writes. A step commits once for each
@@ -125,6 +126,9 @@ no byte weight, so it is a pattern to reuse and not a finished part.
 4. **Every view that rewrites itself** is redesigned in this work.
 5. The design is reviewed by another model family, and the write-path change has **a separate
    security review**, before any code.
+6. No staged copy of the Mac's failure first: "I don't have time for you to do a fake
+   recreation". D-3 is built with the rest; the Mac after the release is its test. This is the
+   decider's exception to ADR-052 RG-0 for D-3.
 
 ## What is decided
 
@@ -378,11 +382,8 @@ generator died, a watchdog).
    after it stops, `vox room sessions` and the page are complete and unmarked. Mutants, each
    red on "the step was never shown while the Session ran": a multipart removal that rebuilds;
    a migration pass that restarts on a removal.
-2. **A second conversation opens while the first room is catching up.** On a history staged
-   large enough that one pass outlasts the registration bound, a new registration is accepted.
-   Mutant: upkeep keeps the room's write across steps; red on the refusal text. Whether such a
-   history can be staged inside a proof's time is to be found by the first task's spike; if
-   not, this claim rests on that spike, run and reported.
+2. **A second conversation opens while the first room is catching up.** By ruling 6 this is
+   not staged. It is found on the decider's Mac after the release, and reported.
 3. **Expired steps are not served.** After the deadline a read refuses, a peer that syncs the
    room is not sent the payload, a private page that was waiting is not written, and the step
    is absent from `vox room sessions` and the page, also after a restart. Mutants: the sync
