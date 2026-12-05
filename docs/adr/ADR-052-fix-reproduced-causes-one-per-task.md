@@ -747,6 +747,144 @@ and both daemons' logs, his ruling on it, and what v0.4.40 builds.
   closed the same request already passes unguarded, so the guard added no boundary in the
   closing interval, and a request that starts while a delivery is open keeps its checks.
 
+## Amendment 5 (2026-12-05): a proof in the repository drives real OMP
+
+*(Added 2026-12-05, amendment 5. It changes no shipped code and needs no release.)* Amendment 4
+left this open: "A proof in the repository that drives real OMP: it needs a sandbox for OMP's
+credentials and his ruling that OMP with a paid model joins the live-model list". Asked, the
+decider answered on 2026-12-04: **"yes, real omp proof"**.
+
+- **Why.** No proof in the repository drives real OMP. v0.4.38 was released on a hand-run
+  spike whose tool ran for a second, and lost the helper 4 of 4 times with a tool that ends at
+  once (amendment 3). v0.4.39's spike checked the post and not that the turn went on, and
+  missed a turn stopped after such a tool (amendment 4, found 5). Each was found by the
+  decider or by a later hand-run spike, not by a proof a person can run again.
+- **How it was measured.** Real OMP 19.4.4 on the published v0.4.40 binary, on a scratch
+  profile, started as the live-model proofs start their harnesses: under `sandbox-exec` with
+  `oc_sandbox::sandbox_profile`, a cleared environment, a throwaway `HOME`, and
+  `PI_CODING_AGENT_DIR` naming a new, empty agent directory.
+  1. With nothing else, OMP showed its six-step setup screen and took the prompt as a search
+     in it. With a `config.yml` in that directory holding `startup.setupWizard: false`, it
+     started at its prompt.
+  2. With the access token of the operator's OMP Anthropic sign-in alone, in
+     `ANTHROPIC_OAUTH_TOKEN`, OMP showed no sign-in screen and ran its turns. OMP keeps its
+     sign-ins in `agent.db` in its agent directory, one row per account, here unencrypted; a
+     row holds an access token, a refresh token and the access token's expiry. The login
+     keychain's `Claude Code-credentials` item, which `claude_live_proof` reads, holds no
+     token on this Mac.
+  3. In that confinement OMP loaded the extension `vox agent plugin omp` prints, ran a tool
+     that ended at once, went on to its answer, and posted in the next turn; the post was read
+     back. Its shell, asked to, could neither read `~/.omp/agent/config.yml` nor list the real
+     `HOME` ("Operation not permitted").
+  4. Found while building the proof, each as the product is meant to behave. A person's post
+     wakes an idle OMP conversation into a turn of its own, which carries the post; so the
+     step Esc stops in the journey is that turn's. A Session is listed only to a member its
+     node trusts with drive, so the proof reads the agent's own node to know the extension
+     registered. OMP runs `sleep 30` in the background and returns at once, so a tool does
+     not hold a turn busy.
+- **Decided.**
+  1. *One optional proof*, `omp_live_proof.rs`, behind `live-model-sandbox`: without that
+     feature it prints `OPTIONAL PROOF NOT RUN`. ADR-018 §10.3 stands: it runs only at the
+     decider's request, never in CI or a release gate, and it blocks nothing. His yes is the
+     request for the runs that accept it (below). A file of its own, because each harness's
+     live proof is one (`claude_live_proof`, `codex_live_proof`,
+     `opencode_live_session_proof`) and `agent_hook_proof`, the nearest journey, is a blocking
+     proof whose row says it never starts a model.
+  2. *The model* is `anthropic/claude-haiku-4-5`, the model every spike of amendments 3 and 4
+     ran; `VOX_PROOF_OMP_MODEL` names another Anthropic model. OMP with that model joins the
+     list in `docs/release/optional-proofs.md`. Never a free model.
+  3. *Confinement* is the live-model sandbox unchanged: `sandbox-exec`, a cleared
+     environment, a throwaway `HOME`, a canary in the real `HOME` probed before any turn and
+     looked for in everything the session showed. OMP gets a new agent directory holding only
+     the setup-screen setting. *The sign-in*: the proof itself, outside the sandbox, reads the
+     operator's OMP `agent.db` and hands OMP the access token alone, of the enabled Anthropic
+     account whose token lasts longest; the refresh token and every other provider's sign-in
+     never enter. It stops as CANNOT MEASURE when there is no such row, when the row is not
+     readable as OMP writes it, or when the token has under 15 minutes left. The sandbox is
+     shown unable to read that store before any turn. The token is not secret from the
+     model's shell, which can read its own environment, as with `claude_live_proof`'s, and
+     that shell can write wherever the sandbox lets it. So nothing the session produced is
+     quoted in a red without the token taken out, and each file kept for a person to read
+     (the terminal, the conversation file, the daemon's log) is read once after its writer has
+     stopped and kept only if the token is not in it, on a failure too; the run ends APPARATUS
+     if it reached the terminal, the conversation file or the room. Nothing is ever typed into
+     a sign-in, setup or trust screen: the proof checks that OMP is at its prompt, not on its
+     setup screen, before it types, else APPARATUS.
+  4. *The journey* is the one whose handoffs failed in v0.4.37 to v0.4.39. One daemon, two
+     nodes: a person's, whose room it is, and the agent's, which joins it; each trusts the
+     other; the agent's project directory is bound to the room. OMP runs in a terminal in
+     that directory with the printed extension. Five claims. A verdict comes from what the
+     person or the agent sees: how OMP recorded a step ending, what a command printed, what
+     the terminal showed, what the person read, and what the agent answers. What Vox's own
+     extension wrote in the conversation file (`vox-context-staged`, `vox-context-accepted`)
+     is never a verdict: it is used to stage a step and to say whose a wrong answer is. Each
+     PRODUCT red is asserted only after its staging is established:
+     - *The turn goes on after a tool that ends at once.* Established first: the one command
+       the turn ran is the `echo` asked for, and it printed; no key was sent to the terminal;
+       the provider refused no step; and Vox's is the only extension OMP loaded. Red: a step
+       of that turn ended stopped. A turn that ended any other way than with the model's
+       answer is CANNOT MEASURE.
+     - *Room news reaches the model.* Established first: the person's post is in the agent
+       node's copy of the room; its codeword is in no prompt and the turn's one command did
+       not print it. Green: the agent answers with the codeword. Red: it does not, and the
+       extension recorded staging no context holding the message. Not answered although the
+       extension recorded staging it: CANNOT MEASURE.
+     - *The conversation's post lands.* Established first: the turn is recorded in the
+       conversation the run began, and the one command it ran is exactly the `vox room post`
+       asked for. Red: its `EXIT=` line is not `EXIT=0`; or it is, and a minute later the
+       person's `vox room read` does not show the post.
+     - *An interrupted turn's news is shown again, and the conversation is not stopped.*
+       Established first: the person's second post has woken a turn; the extension recorded
+       that turn's step as carrying it; Esc is sent and OMP records that step, the turn's
+       only one, as stopped. Red: in what the terminal drew since then, it does not say the
+       news could not be confirmed and is shown again next turn. Then the agent is asked
+       whether its context holds Vox's notice of an interrupted turn, and for the newest
+       codeword. Green: it says yes and gives the second codeword, and the extension's
+       record holds the message under the line. Red: it gives no second codeword and the
+       record holds no such message; or it says no, and the record holds the message without
+       the line. Where the answer and the record disagree: CANNOT MEASURE.
+     - *The resumed conversation posts.* OMP is closed and started again on the same
+       conversation. Red: as for the post above. That the turn is recorded in that
+       conversation is established first, from OMP's own file; a failed registration is not
+       staging, it is the red.
+     A model that does not run the command it was asked to, a provider that refuses, a turn
+     that ends before Esc reaches it, and a conversation OMP did not resume are CANNOT
+     MEASURE, never a product red. A wait names its bound and what it waited for.
+  5. *What a green shows*: that journey, once, on one OMP version, which the proof prints.
+     It does not show that every interleaving of the helper, the watcher and the daemon is
+     safe.
+- **Proof.** The proof run once green on the candidate, and one mutant per claim, each run
+  once, counted only if it is red on that claim's own PRODUCT assertion with every earlier
+  claim green (ADR-018 §10.10); a mutant that ends green or CANNOT MEASURE is reported as not
+  shown. Run 2026-12-05 on main at `0fe22c862` (v0.4.40's code), OMP 19.4.4, on the proof as
+  it stands after the code review below:
+  - the proof: green, 50 s, six model turns;
+  - *the turn goes on*: the extension made to stop the request after an accepted tool step:
+    red, "nobody stopped the first turn … steps ending [toolUse, aborted]". The line of
+    amendment 4 decided 7 removed: green twice, once with OMP's title request on. The race
+    of amendment 4 found 5 was not reached in this setup, why was not measured, so **this
+    proof does not show that race absent**; it shows a stopped turn is seen;
+  - *room news reaches the model*: the room part left out of the delivered context: red, the
+    agent answered "none";
+  - *the post lands*: no tool permit granted: red, "the exact native OMP identity, Session or
+    tool permit is unavailable or retired", the words of v0.4.37 to v0.4.39;
+  - *an interrupted turn's news is shown again*: the repeat marker never written: red, the
+    agent answered "NOTICE-NO" and the second codeword;
+  - *the resumed conversation posts*: the identity of a conversation that already has one
+    refused: red at the resumed post, "sending session … is not registered on this node".
+- **Review.** Independent, of another model family (GPT-6.1-Sol; this text, the three live
+  proofs and the sandbox): approved with required changes, each made above. Handing the
+  access token in the environment matches `claude_live_proof` and is no weaker than the three
+  live proofs' confinement. Required: the token checked before anything is printed or kept;
+  the extension's own entries not used as a verdict; each PRODUCT red made conditional on its
+  staging; the mutants scoped and the race said to be one; the setup screen rejected before
+  typing. The proof as built, two rounds: eight required changes, each made (every kept file
+  read once after its writer stops and kept only without the token; a staged but unaccepted
+  delivery not taken for "nothing given"; the exact commands required; an output-limit ending
+  not called a stop; the terminal's notice looked for only since the interruption; the
+  resumed conversation established before its post is judged), then approved with nothing
+  left blocking.
+
 ## Links
 
 - ADR-007 (G-22, G-28), ADR-018, ADR-029 (P420-OR-3, P420-OR-4), ADR-043 (CJ-11, CJ-12, CJ-17), ADR-051.
