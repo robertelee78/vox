@@ -15,7 +15,6 @@ const MAX_OUTPUT = 4 << 20
 const MAX_CONNECTIONS = 8
 const REQUEST_WITHIN_MS = 30000
 const MAX_NOTICES = 128
-const MAX_POISONED_SESSIONS = 128
 const MAX_TOOL_PERMITS = 256
 const WAKE_TYPE = "vox-neutral-wake"
 const WAKE_PREFIX = "vox-wake:"
@@ -44,8 +43,6 @@ export default function vox(pi) {
   const token = randomBytes(32).toString("hex")
   const expected = Buffer.from(token)
   const notices = new Map(), materializations = new Map()
-  const poisonedSessions = new Set()
-  let poisonOverflow = false
   let operation = null, providerActive = 0, transitionFence = null
   let identityPin = null, watcherFingerprint = null
   let forkParent = null
@@ -82,17 +79,6 @@ export default function vox(pi) {
     && installed
     && ctx?.sessionManager.getSessionId() === session && !!session
     && !!transitionFence && branchMatches(ctx.sessionManager, transitionFence)
-  function isPoisoned() { return poisonOverflow || poisonedSessions.has(session) }
-  function poisonSession(id) {
-    if (typeof id !== "string" || !id || (!poisonedSessions.has(id) && poisonedSessions.size >= MAX_POISONED_SESSIONS)) {
-      if (!poisonOverflow) report("room news delivery is uncertain and has stopped; this conversation's own Vox commands still work. Start a new native OMP conversation to get room news again; restarting or resuming cannot confirm earlier delivery")
-      poisonOverflow = true
-      return
-    }
-    if (poisonedSessions.has(id)) return
-    poisonedSessions.add(id)
-    report("room news delivery in this conversation is uncertain and has stopped; its own Vox commands, such as posting, still work. Start a new native OMP conversation to get room news again; restarting or resuming cannot confirm earlier delivery")
-  }
   const env = () => {
     const e = { ...process.env, VOX_NODE, VOX_HARNESS: "omp", VOX_SESSION: session,
       VOX_OPENCODE_WAKE_SOCKET: socketPath, VOX_OPENCODE_WAKE_TOKEN: token,
@@ -360,7 +346,9 @@ export default function vox(pi) {
     try { neutral(record) } catch { record.state = "unknown" }
     return true
   }
-  function finish(op, command) {
+  // No command: the step did not finish. The hook settles it as not delivered and shows its
+  // room news again (ADR-052 amendment 4); a Drive request is never sent again.
+  function finish(op, command, why = "the turn did not finish") {
     if (!op || op.done) return
     op.done = true
     op.decision = command
@@ -375,8 +363,11 @@ export default function vox(pi) {
       if (command) op.child.stdin.end(command + "\n")
       else op.child.stdin.end()
     }
-    if (op.record) op.record.state = command === "commit" ? (op.child ? "committing" : "committed") : command === "cancel" ? "cancelled" : "unknown"
-    if (!command) poisonSession(op.fence?.session)
+    const drive = op.record?.source === "drive"
+    if (op.record) op.record.state = command === "commit" ? (op.child ? "committing" : "committed") : command === "cancel" || !drive ? "cancelled" : "unknown"
+    if (!command) report(drive
+      ? "a private Drive request could not be confirmed delivered (" + why + "); it is not sent again"
+      : "this turn's room news could not be confirmed (" + why + "); it is shown again next turn and may repeat")
     // Keep ownership until the hook confirms either decision and exits.
     if (!op.child && operation === op) operation = null
   }
@@ -421,11 +412,9 @@ export default function vox(pi) {
     child.once("error", fail)
     child.once("close", code => {
       clearTimeout(deadline)
-      if (!enveloped && code === 78) {
-        poisonSession(op.fence?.session)
-      } else if (!enveloped && fenced(op.fence)) {
+      if (!enveloped && fenced(op.fence)) {
         confirmed = false
-        if (scheduleRetry()) report(code === 75 ? "Session registration is no longer present; reacquiring it" : "context preparation unavailable; reacquiring registration")
+        if (scheduleRetry()) report((code === 75 ? "Session registration is no longer present; reacquiring it" : "context preparation unavailable; reacquiring registration") + exited(code))
       }
       if (!settled) fail(new Error("Vox prepare ended before its envelope"))
       if (op.decision === "commit" || op.decision === "cancel") {
@@ -434,14 +423,14 @@ export default function vox(pi) {
         if (op.record) op.record.state = op.decision === "commit" ? "committed" : "cancelled"
         if (!acknowledged && enveloped && refusal !== "permanent") {
           confirmed = false
-          if (scheduleRetry()) report("finishing the saved context decision; reacquiring registration")
+          if (scheduleRetry()) report("finishing the saved context decision; reacquiring registration" + exited(code))
         }
       } else if (!op.done) {
         if (!enveloped) {
           confirmed = false
           op.done = true
           if (op.record) op.record.state = "cancelled"
-        } else finish(op, null)
+        } else finish(op, null, "the Vox helper ended" + exited(code))
       }
       if (operation === op) operation = null
       closed.resolve()
@@ -489,6 +478,8 @@ export default function vox(pi) {
   function report(reason) {
     try { ctx?.ui?.notify?.("Vox: " + reason, "warning") } catch {}
   }
+  // A helper's standard error may hold private data and is never shown; its exit code is.
+  const exited = code => " (helper " + (Number.isInteger(code) ? "exit " + code : "killed") + ")"
   function hook(args, input = null) {
     const snapshot = generation
     const { promise, resolve, reject } = Promise.withResolvers()
@@ -513,9 +504,8 @@ export default function vox(pi) {
     child.once("close", code => {
       clearTimeout(deadline); children.delete(child)
       if (failed || code !== 0) cleanupCertain = false
-      if (code === 78) return reject(Object.assign(new Error("Vox delivery is uncertain"), { uncertain: true }))
-      if (failed || snapshot !== generation || !current()) return reject(Object.assign(new Error("Vox hook unavailable or session changed"), { temporary: true }))
-      if (code !== 0) return reject(Object.assign(new Error("Vox registration failed"), { temporary: code === 75 }))
+      if (failed || snapshot !== generation || !current()) return reject(Object.assign(new Error("Vox hook unavailable or session changed"), { temporary: true, code }))
+      if (code !== 0) return reject(Object.assign(new Error("Vox registration failed"), { temporary: code === 75, code }))
       resolve(Buffer.concat(output).toString("utf8"))
     })
     return promise
@@ -716,15 +706,10 @@ export default function vox(pi) {
         publishToolTerminals()
       }
     }).catch(error => {
-      if (error.uncertain) {
-        poisonSession(id)
-        if (stamp === generation && reference === generationRef) { confirmed = false; refusal = "permanent" }
-        return
-      }
       if (stamp !== generation || reference !== generationRef || observation !== availabilityEpoch || !current() || refusal === "mismatch") return
       confirmed = false
       refusal = error.temporary ? "temporary" : "permanent"
-      report(error.temporary ? "registration temporarily unavailable; retrying when the node is ready" : "registration refused; check node identity, permissions and Vox version")
+      report((error.temporary ? "registration temporarily unavailable; retrying when the node is ready" : "registration refused; check node identity, permissions and Vox version") + ("code" in error ? exited(error.code) : ""))
       if (error.temporary) scheduleRetry()
     }).finally(() => {
       if (registration === attempt) registration = null
@@ -1403,7 +1388,7 @@ export default function vox(pi) {
           try {
             if (action?.type === "prompt") {
               const valid = typeof action.id === "string" && /^[0-9a-f]{32}$/.test(action.id)
-              const accepted = valid && !isPoisoned() && queue(action.id, "drive", "")
+              const accepted = valid && queue(action.id, "drive", "")
               reply({ type: "result", id: msg.id, ok: accepted,
                 ...(accepted ? { value: "Private Drive request queued by Vox; native delivery is not confirmed" } : { code: "not-queued", error: "Vox bridge is unavailable or full" }) })
             } else if (action?.type === "abort") {
@@ -1418,7 +1403,7 @@ export default function vox(pi) {
           handled = true
           // A probe observes this exact route; it must not retire it or perform queue admission.
           // Temporary native work is not an ended conversation. Notice admission stays separate.
-          reply(identityReady() && generationRef && readyNode && confirmed && msg.session === session && !isPoisoned()
+          reply(identityReady() && generationRef && readyNode && confirmed && msg.session === session
             ? { outcome: "available", session, route, client: route, admission: admissionAvailable() } : { outcome: "unavailable" })
           sock.end(); return
         }
@@ -1428,7 +1413,7 @@ export default function vox(pi) {
           const id = session, stamp = generation, reference = generationRef
           const admit = () => {
             if (sock.destroyed || !identityReady() || session !== id || generation !== stamp
-              || generationRef !== reference || !readyNode || !confirmed || isPoisoned() || !semanticBoundary()) return sock.destroy()
+              || generationRef !== reference || !readyNode || !confirmed || !semanticBoundary()) return sock.destroy()
             subscribed = true; clearTimeout(timer); followers.add(sock); semanticFollowers.set(sock, { cursor: 0 })
             reply({ type: "subscribed", session })
             reply({ type: "event", event: { type: "state", busy: !ctx.isIdle() } })
@@ -1452,7 +1437,7 @@ export default function vox(pi) {
         const answer = (outcome, error) => { reply({ id: valid ? msg.id : null, outcome, ...(error ? { error } : {}) }); sock.end() }
         if (msg?.type !== "attention" || !valid || typeof msg.text !== "string" || !msg.text.trim()
           || Buffer.byteLength(msg.text) > MAX_FRAME / 2) return answer("rejected", "Invalid attention frame")
-        if (!identityReady() || !generationRef || !readyNode || !confirmed || msg.session !== session || msg.route !== route || isPoisoned()) return answer("unavailable", "The exact Session route is unavailable")
+        if (!identityReady() || !generationRef || !readyNode || !confirmed || msg.session !== session || msg.route !== route) return answer("unavailable", "The exact Session route is unavailable")
         const digest = createHash("sha256").update(msg.text).digest("hex")
         const prior = notices.get(msg.id)
         if (prior) return prior.digest !== digest ? answer("rejected", "Attention ID already used")
@@ -1529,8 +1514,7 @@ export default function vox(pi) {
   pi.on("session_branch", (event, context) => activate(context, event))
   pi.on("session_tree", (event, context) => activate(context, event))
   pi.on("tool_call", async (event, context) => {
-    // Activity mirroring needs a confirmed registration; the agent's own commands do not. An
-    // uncertain context delivery stops context, never the conversation's own posts.
+    // Activity mirroring needs a confirmed registration; the agent's own commands do not.
     beginTool(event, context)
     if (!identityReady() || !generationRef || !watcher) return
     if (activeToolPermits.size >= MAX_TOOL_PERMITS) {
@@ -1608,7 +1592,7 @@ export default function vox(pi) {
   pi.on("before_agent_start", async event => {
     if (event.reason !== "prompt") return
     if (!current() && ctx?.mode === "tui" && ctx?.agent.kind === "main") await reconcileManager()
-    if (!current() || isPoisoned()) return
+    if (!current()) return
     await ownership
     if (!current()) return
     await register()
@@ -1628,7 +1612,7 @@ export default function vox(pi) {
     if (operation || [...notices.values()].some(record => record.state === "queued")) return
     const snapshot = fence()
     if (!snapshot) return
-    if (!confirmed || !fenced(snapshot) || operation || isPoisoned() || queueBusy()) return
+    if (!confirmed || !fenced(snapshot) || operation || queueBusy()) return
     const id = randomBytes(16).toString("hex")
     notices.set(id, { id, source: "ordinary", text: "", fence: snapshot, state: "queued" })
     return { message: { customType: WAKE_TYPE, content: WAKE_PREFIX + id, display: false, attribution: "agent" } }
@@ -1698,14 +1682,14 @@ export default function vox(pi) {
         }
       } else messages.push(message)
     }
-    if (!sawWake || !current() || operation || isPoisoned() || matched.length !== 1) return { messages }
+    if (!sawWake || !current() || operation || matched.length !== 1) return { messages }
     const { record, index } = matched[0]
     const snapshot = record?.fence || fence()
     if (!snapshot || !fenced(snapshot)) return { messages }
     await ownership
-    if (!fenced(snapshot) || isPoisoned()) return { messages }
+    if (!fenced(snapshot)) return { messages }
     await register()
-    if (!confirmed || !identityReady() || !fenced(snapshot) || operation || isPoisoned()) return { messages }
+    if (!confirmed || !identityReady() || !fenced(snapshot) || operation) return { messages }
     // Only requests belonging to this new native step can acknowledge its marker.
     providerActive = 0
     const op = { fence: snapshot, record, child: null, injected: false, done: false,
@@ -1753,9 +1737,12 @@ export default function vox(pi) {
     // OMP's side-channel requests (its session-title request) carry none of this context,
     // so they cannot deliver it and do not make its delivery ambiguous.
     if (op?.injected && count === 0) return
+    // A decided delivery owns `operation` until its helper closes. A later request of the same
+    // turn carries the accepted context as history; it is not a second delivery to guard.
+    if (op?.done) return
     providerActive++
     if (op?.injected && !fenced(op.fence)) {
-      finish(op, null)
+      finish(op, null, "the conversation changed")
       ctx?.abort()
       return
     }
@@ -1765,7 +1752,7 @@ export default function vox(pi) {
       await watcherCommand({ op: "verify", session, pin: identityPin })
       if (op.done || !identityReady() || !fenced(op.fence)) throw new Error("native identity or route changed")
     } catch {
-      finish(op, null)
+      finish(op, null, "the native identity could not be verified")
       ctx?.abort()
       return
     }
@@ -1784,7 +1771,7 @@ export default function vox(pi) {
     if (m?.role === "assistant") {
       if (op?.injected && op.matched) {
         // HTTP headers are not a completion signal for every transport (Codex uses WebSocket).
-        // Unknown stop reasons remain uncertain rather than acknowledging an unproved delivery.
+        // An unknown stop reason is not accepted: the news is shown again, never acknowledged unproved.
         let commit = providerActive === 1 && !op.ambiguous && fenced(op.fence)
           && !m.errorMessage && ["stop", "toolUse", "length"].includes(m.stopReason)
         const response = Array.isArray(m.content)
@@ -1800,7 +1787,12 @@ export default function vox(pi) {
         }
         if (commit && op.record?.source === "drive")
           publish({ type: "drive-accepted", id: op.record.id, response: bounded })
-        finish(op, commit ? "commit" : null)
+        const why = m.stopReason === "aborted" ? "the turn was stopped"
+          : m.errorMessage || m.stopReason === "error" ? "the model request failed"
+          : providerActive !== 1 || op.ambiguous ? "more than one model request ran"
+          : !fenced(op.fence) ? "the conversation changed"
+          : "the step ended " + String(m.stopReason).slice(0, 32)
+        finish(op, commit ? "commit" : null, why)
       }
       providerActive = 0
     }

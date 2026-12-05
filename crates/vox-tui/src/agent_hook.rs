@@ -352,14 +352,23 @@ async fn check_omp_opening(
     Ok(())
 }
 
-const OMP_UNCERTAIN: &str = "Vox delivery in this conversation is uncertain; start a new native OMP conversation to use Vox. Restarting or resuming this conversation cannot confirm the earlier delivery.";
+/// The first line of the news that follows a delivery nobody decided (ADR-052 amendment 4).
+const OMP_MAY_REPEAT: &str = "Your previous turn here was interrupted before Vox could confirm \
+you had read its room news. Some of what follows may repeat it: do not do again anything you \
+have already done.\n";
+
+/// Present while the conversation's next news must begin with [`OMP_MAY_REPEAT`].
+fn omp_repeat_file(paths: &Paths, session: &str) -> std::path::PathBuf {
+    under_cursors(paths, "omp", session, "omp-repeat")
+}
 
 fn omp_uncertainty_file(paths: &Paths, session: &str) -> std::path::PathBuf {
     under_cursors(paths, "omp", session, "omp-uncertain")
 }
 
-/// Serialize preparation for one exact node and native Session. An undecided envelope
-/// remains uncertain; a saved decision retries only its outstanding receipt.
+/// Serialize preparation for one exact node and native Session. An envelope nobody decided is
+/// settled as not delivered, so its news is shown again; a saved decision retries only its
+/// outstanding receipt.
 pub(crate) async fn omp_uncertainty_lock(
     paths: &Paths,
     session: &str,
@@ -423,6 +432,7 @@ fn omp_uncertainty_begin(
         Vec<Digest32>,
         [u8; 16],
     )],
+    news: bool,
 ) -> Result<(), AppError> {
     let entries = serde_json::to_value(receipts).map_err(|e| AppError::Usage(e.to_string()))?;
     let body = serde_json::json!({
@@ -430,6 +440,7 @@ fn omp_uncertainty_begin(
         "node": owner.map(|id| b32_encode(&id)),
         "room": room.map(|id| b32_encode(&id)),
         "notice": input.native_notice.as_ref().map(|n| n.notice_id),
+        "news": news,
         "receipts": entries,
     });
     vox_core::node::paths::write_private_file_unique(
@@ -440,7 +451,7 @@ fn omp_uncertainty_begin(
 }
 
 // Local cursor writes finish before the decision is saved. Neither step asks the daemon.
-// An undecided marker still means exactly what it did before: no delivery may be guessed.
+// A record left with no decision is settled as not delivered by the next helper.
 fn omp_save_decision(paths: &Paths, session: &str, commit: bool) -> Result<(), AppError> {
     let native = crate::omp_identity::NativeAuthority::from_environment(paths, Some(session))?
         .ok_or_else(|| AppError::Usage("native OMP decision authority is unavailable".into()))?;
@@ -460,12 +471,9 @@ async fn omp_finish_decision(paths: &Paths, session: &str) -> Result<(), AppErro
     let mut saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(omp_uncertainty_file(paths, session))?)
             .map_err(|e| AppError::Usage(e.to_string()))?;
-    let commit = saved["decision"]
-        .as_bool()
-        .ok_or_else(|| AppError::Refused {
-            code: 78,
-            message: OMP_UNCERTAIN.into(),
-        })?;
+    // No decision: the step was stopped, failed, or its helper died. Not delivered.
+    let decision = saved["decision"].as_bool();
+    let commit = decision.unwrap_or(false);
     let receipts: Vec<(Recipient, Vec<Digest32>, [u8; 16])> =
         serde_json::from_value(saved["receipts"].take())
             .map_err(|e| AppError::Usage(e.to_string()))?;
@@ -532,6 +540,14 @@ async fn omp_finish_decision(paths: &Paths, session: &str) -> Result<(), AppErro
             }
         }
     }
+    // A record of an earlier release does not say what it carried: news, to be safe.
+    if decision.is_none() && saved["news"].as_bool() != Some(false) {
+        let marker = omp_repeat_file(paths, session);
+        let dir = paths.cursor_dir().join("omp-repeat");
+        vox_core::node::paths::create_private_dir(&dir)
+            .and_then(|()| vox_core::node::paths::write_private_file_unique(&marker, b""))
+            .map_err(|e| AppError::Usage(format!("could not record the OMP repeat line: {e}")))?;
+    }
     omp_uncertainty_resolved(paths, session)
 }
 
@@ -582,7 +598,7 @@ async fn omp_prepare(
     if std::env::var("VOX_OMP_DRIVE").as_deref() == Ok("1") {
         let identity = native_hook_guard(paths, &saved)?;
         input.omp_registration = Some(saved.clone());
-        omp_uncertainty_begin(paths, &input, None, None, &[])?;
+        omp_uncertainty_begin(paths, &input, None, None, &[], false)?;
         emit_receipts(format, "", &input.event, "", "", &[]);
         turn.published.set(true);
         std::io::Write::flush(&mut std::io::stdout())
@@ -745,7 +761,7 @@ async fn omp_restart_deferral(
     let identity = native_hook_guard(paths, &saved)?;
     input.omp_registration = Some(saved);
     let words = turn.late(&input, daemon);
-    omp_uncertainty_begin(paths, &input, None, None, &[])?;
+    omp_uncertainty_begin(paths, &input, None, None, &[], false)?;
     emit_receipts(format, "", &input.event, &format!("{words}\n"), "", &[]);
     std::io::Write::flush(&mut std::io::stdout())
         .map_err(|e| AppError::Usage(format!("OMP output is unconfirmed: {e}")))?;
@@ -4076,7 +4092,7 @@ async fn drain(
                 .as_ref()
                 .map(|saved| native_hook_guard(paths, saved))
                 .transpose()?;
-            omp_uncertainty_begin(paths, input, me, selected_room, &[])?;
+            omp_uncertainty_begin(paths, input, me, selected_room, &[], false)?;
             emit_receipts(format, raw_input, &input.event, "", "", &[]);
             if let Some(turn) = turn {
                 turn.published.set(true);
@@ -4098,6 +4114,7 @@ async fn drain(
             for d in &drains {
                 d.commit(paths, &input.session_id, 0, true)?;
             }
+            let _ = std::fs::remove_file(omp_repeat_file(paths, &input.session_id));
             drop(identity);
             omp_save_decision(paths, &input.session_id, true)?;
             omp_finish_decision(paths, &input.session_id).await?;
@@ -4121,7 +4138,15 @@ async fn drain(
     // A word about this session's room (ADR-029 RB-5): before anything else, in the one emit.
     // Vox's own words, with no byte a room member chose, apart from what the rooms said, which
     // names rooms, members and sessions as they chose them (`Format::OpenCode`).
-    let mut vox = note.map(|n| format!("{n}\n")).unwrap_or_default();
+    let repeat = input.omp_transaction && omp_repeat_file(paths, &input.session_id).exists();
+    let mut vox = String::new();
+    if repeat {
+        vox.push_str(OMP_MAY_REPEAT);
+    }
+    if let Some(n) = note {
+        vox.push_str(&n);
+        vox.push('\n');
+    }
     vox.push_str(ROOM_AND_ISSUE);
     let mut context: String = joined.iter().map(|(_, said)| said.as_str()).collect();
     context.push_str(&unread.concat());
@@ -4396,7 +4421,7 @@ async fn drain(
         .transpose()?;
     if input.omp_transaction {
         if let Err(error) =
-            omp_uncertainty_begin(paths, input, me, selected_room, &attention_receipts)
+            omp_uncertainty_begin(paths, input, me, selected_room, &attention_receipts, true)
         {
             drop(publication);
             drop(native_identity);
@@ -4450,6 +4475,9 @@ async fn drain(
         vox_core::node::paths::create_private_dir(&dir)
             .and_then(|()| vox_core::node::paths::write_private_file_unique(marker, b""))
             .map_err(|e| AppError::Usage(format!("could not record OMP room notice: {e}")))?;
+    }
+    if repeat {
+        let _ = std::fs::remove_file(omp_repeat_file(paths, &input.session_id));
     }
     offered.commit(paths, &input.session_id, input.omp_transaction)?;
 

@@ -16,12 +16,14 @@
 //! - a connected member missing at least twenty live entries with no observed walk progress
 //!   for [`NOT_RECEIVING_AFTER`] milliseconds. A newer head of the member's feed is not receipt
 //!   progress; an entry of it admitted here is.
-//! - a **trusted** member of an open room this node was connected to and no longer is;
+//! - a **trusted** member of an open room this node was connected to and has not been for
+//!   [`PEER_UNREACHABLE_MS`];
 //! - an **anchor** this node keeps that it has not reached for [`ANCHOR_UNREACHABLE_MS`], while
 //!   this node needs one. An anchor only bridges hosts that cannot otherwise find each other
 //!   (ADR-012), so an anchor this node does not need alarms no one: the line is raised only while
 //!   an open room has a trusted member this node does not hold a direct connection to (one it
-//!   reaches over a relay, or not at all). Every member reached directly, or no member at all,
+//!   reaches over a relay, or not at all for [`PEER_UNREACHABLE_MS`]). Every member reached
+//!   directly, or no member at all,
 //!   and a lost anchor costs nothing now. The line says what it costs and what it does not.
 //!
 //! An untrusted member that is offline is not flagged: nothing this node does depends on
@@ -82,6 +84,12 @@ fn stale_words(ms: u64) -> String {
 /// enough that an anchor restarting, which members are back from within seconds (V210-86), never
 /// interrupts anyone.
 pub const ANCHOR_UNREACHABLE_MS: u64 = 60_000;
+
+/// A trusted member this node was connected to is flagged once it has been out of contact for
+/// this long, and only then counts as a member an anchor would have to bridge. A connection
+/// that is replaced is back within seconds: flagged at once, it raised an alert and its
+/// "recovered" five seconds apart, hundreds of times a day (ADR-052 amendment 4).
+pub const PEER_UNREACHABLE_MS: u64 = 60_000;
 
 /// The ledgers this module keeps beside the node's own state. Every time here is unix
 /// milliseconds.
@@ -548,7 +556,10 @@ impl StatusReport {
                 if m.me || !m.trusted || m.connected {
                     continue;
                 }
-                if let Some(seen) = m.last_seen {
+                if let Some(seen) = m
+                    .last_seen
+                    .filter(|seen| self.now.saturating_sub(*seen) > PEER_UNREACHABLE_MS)
+                {
                     out.push(Unhealthy {
                         key: format!(
                             "peer-unreachable:{}:{}",
@@ -572,12 +583,18 @@ impl StatusReport {
             }
         }
         // Whether this node needs an anchor now (ADR-012: an anchor only bridges): some open room
-        // has a trusted member it holds no direct connection to.
+        // has a trusted member it holds no direct connection to. A member whose connection
+        // dropped less than [`PEER_UNREACHABLE_MS`] ago is not yet one.
         let direct = |id: &Digest32| self.peers.iter().any(|p| p.id == *id && p.path == "direct");
+        let briefly_away = |m: &MemberStatus| {
+            !m.connected
+                && m.last_seen
+                    .is_some_and(|seen| self.now.saturating_sub(seen) <= PEER_UNREACHABLE_MS)
+        };
         let needs_a_bridge = self.rooms.iter().any(|room| {
             room.members
                 .iter()
-                .any(|m| !m.me && m.trusted && !direct(&m.id))
+                .any(|m| !m.me && m.trusted && !direct(&m.id) && !briefly_away(m))
         });
         if self.networked && needs_a_bridge {
             for a in &self.anchors {
