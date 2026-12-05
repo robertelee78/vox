@@ -661,6 +661,19 @@ and both daemons' logs, his ruling on it, and what v0.4.40 builds.
      line raised and cleared, not which condition changed.
   4. The extension discards each helper's exit code and standard error. Every cause in
      amendments 2, 3 and 4 was found only by adding trace lines.
+  5. A PRODUCT defect, found while running this amendment's spike and reproduced on the
+     published v0.4.39 (the shipped extension with added trace lines only). When a step that
+     carried room news is accepted and its tool ends at once, the turn's next model request
+     starts before the helper that saves the decision has closed (81 ms after the step's end;
+     the helper closed at 89 ms). The extension still holds that delivery as its open
+     operation, finds it already decided, takes that for a changed identity and stops the
+     turn: the person sees "Interrupted by user" and the agent stops after its first tool
+     (`omp-extension.ts`, `before_provider_request`). In the scratch setup, OMP with no other
+     extension and one tool, 18 of that day's 33 accepted steps whose tool ended within
+     150 ms were stopped this way, among them the runs of amendment 3's proof, which checked
+     the post and the helper and not that the turn went on. In the Mac's real conversations
+     it has not happened: of 235 such steps, none was followed by a stop within a second
+     (the four stops that followed came 4 to 97 s later).
 - **The decider's ruling (2026-12-04).** Asked: "After an interrupted or failed turn, what
   should happen to that turn's room news?" Chosen: **"Show it again next turn, with a line
   saying 'your last turn was interrupted; some of this may be a repeat'. The conversation
@@ -700,6 +713,9 @@ and both daemons' logs, his ruling on it, and what v0.4.40 builds.
   6. *A failed helper says its exit code.* Each of the extension's reports of a helper that
      did not finish carries the helper's exit code. Its standard error stays undisplayed: it
      may hold private data.
+  7. *A decided delivery does not stop the turn's next request.* A model request that starts
+     while an already decided delivery's helper is still closing MUST pass unchanged. A
+     request is stopped only for a delivery that is still open.
 - **Not in this amendment** (the decider, 2026-12-04, chose the three items above for
   v0.4.40). Rollback: ADR-014 M-29d, in v0.4.41. A proof in the repository that drives real
   OMP: it needs a sandbox for OMP's credentials and his ruling that OMP with a paid model
@@ -714,8 +730,9 @@ and both daemons' logs, his ruling on it, and what v0.4.40 builds.
   scratch profile: Esc during a step that carried a room message, then a next turn that shows
   the message again under the line, then a turn with no line; a conversation v0.4.39 had
   stopped, resumed, gets the room's news; a tool that ends at once and a post in the next
-  turn (amendment 3's case) still pass; and, for decided 5, two daemons, one stopped: no
-  alert before 60 s, one after, and `notify_proof.rs` run once.
+  turn (amendment 3's case) still pass, and the turn after the tool goes on to its answer
+  with no stop (found 5); and, for decided 5, two daemons, one stopped: no alert before
+  60 s, one after, and `notify_proof.rs` run once.
 - **Review.** Independent, of another model family (GPT-6.1-Sol; this text and the source):
   approved with required changes, each made. The lock that serializes preparation is held by
   the waiting helper through its decision, so settling cannot run under it, and what the
@@ -725,6 +742,10 @@ and both daemons' logs, his ruling on it, and what v0.4.40 builds.
   Required: the report of a helper that ends after its envelope must carry the exit code,
   which decided 6 covers; the counts, the seven accepted records, the anchor explanation and
   the Drive wording above were stated more strongly than the evidence and are corrected here.
+  Second round, on found 5 and decided 7: approved, nothing required. A request that starts
+  after its delivery was decided carries history, not a new delivery; once the helper has
+  closed the same request already passes unguarded, so the guard added no boundary in the
+  closing interval, and a request that starts while a delivery is open keeps its checks.
 
 ## Links
 
