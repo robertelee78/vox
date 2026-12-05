@@ -240,10 +240,12 @@ they are not a defence against one that lies.
     text is indented with `  | `, whatever the line break (`\n`, `\r`, U+2028 …); an envelope is
     rendered as its `body`;
   - one turn injects at most 50 messages (`MAX_INJECTED_MESSAGES`), 16 KiB in all and 2 KiB of any
-    one message; what does not fit is counted in a closing line and delivered on a later turn;
+    one message; what does not fit is counted in a closing line and delivered on a later turn.
+    *Amended by ADR-052 amendment 6:* the newest that fit are shown, what is earlier is passed
+    over and counted in one line, and it is not delivered on a later turn;
   - the cursor is per session, written after emitting, and moves only past what was shown;
   - a cursor the node no longer holds restarts from the room's first message and the injection MUST
-    say so;
+    say so (*amended by ADR-052 amendment 6:* it then shows the room's newest that fit);
   - a message whose body has not arrived ("not received yet") is not injected and is never a cursor;
   - coordination traffic not for this session (`status`, `hello`, `bye`, `working`, `blocked`,
     `result`, `failed`, `accept`, `decline`, `ack`, the claim protocol, `ping`, `pong`) MUST be
@@ -257,7 +259,9 @@ they are not a defence against one that lies.
   wait, from whom (names from this node's keyring), in which room, and that it comes from Vox, not
   from the person the agent works for. It MUST NOT carry any byte of any message or anything else an
   author chose. The messages arrive once, through the drain of the turn the notice starts, the
-  urgent addressed rows and 6.9's replies first. In addition:
+  urgent addressed rows and 6.9's replies first. *Amended by ADR-052 amendment 6:* what the node
+  holds queued for the conversation goes first as well, and nothing is read past the page.
+  In addition:
   - what a bounded drain shows ahead of the cursor MUST be remembered as delivered and not shown
     or announced again; the cursor and that set are one file, written whole;
   - the daemon MUST recount the unread urgent addressed rows just before it sends, and send nothing

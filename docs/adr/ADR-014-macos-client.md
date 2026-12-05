@@ -6,7 +6,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 the lanes view (the decider, 2026-10-06); M-29b added for v0.4.11 (the decider, 2026-10-30)
 and amended for target-version updater ownership, intact signed-bundle replacement with
 archive rollback, and separate plan/result review (the decider, 2026-10-31); M-29d added for
-v0.4.41: a rollback always reaches a working version (the decider, 2026-12-04).
+v0.4.41: a rollback always reaches a working version (the decider, 2026-12-04), and set aside,
+not to be built (the decider, 2026-12-05).
 Nothing in this ADR is built unless a requirement says so.
 **Date**: 2026-10-05
 **Deciders**: Robert E. Lee
@@ -281,7 +282,10 @@ F-9–F-11; RR-1, RR-3, RR-4 (RR-2 is the daemon's); D-3; L-1–L-10; W-1–W-6;
   operation/path diagnostics without duplicated repair instructions.
   Daemon endpoint cleanup MUST be fenced to the endpoint identity owned by that process:
   a predecessor's shutdown MUST NOT unlink a successor's socket at the same pathname.
-- **M-29d. A rollback always reaches a working version** (the decider, 2026-12-04; moved from
+- **M-29d. A rollback always reaches a working version.** *Set aside, not to be built* (the
+  decider, 2026-12-05: "let's move all the rollback to not do"). Nothing of M-29d is built,
+  its stories are to be closed as not planned, and what it found of v0.4.37's rollback stands
+  as found. The text below is kept as it was decided (the decider, 2026-12-04; moved from
   v0.4.39 the same day: "I don't care at all about rollback right now -- I only care about
   getting vox working again", so v0.4.39 carries only ADR-052 amendment 3; and left out of
   v0.4.40 by his choice of that release's content, so it is to ship in v0.4.41, a release of
