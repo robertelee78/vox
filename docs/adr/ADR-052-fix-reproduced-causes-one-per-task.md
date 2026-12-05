@@ -1091,6 +1091,217 @@ is not great", then "I need you to fully root cause why", and, with the cause re
   unmoved; saved shown-ahead entries are handled in bounded batches; the oversized claim
   tells the newest from the oldest.
 
+## Amendment 7 (2026-12-05): a node at rest stops working its rooms, a registration is always answered, and an ended room and a dead conversation are let go
+
+*(Added 2026-12-05, amendment 7, for v0.4.42.)* The decider, with Vox on his Mac refusing
+every agent conversation ("registration temporarily unavailable … (helper exit 75)", over and
+over): "we need this RCA'd and plan to fix", and, on a computer of his group that is reachable
+only over a VPN: "we need to not peg cpu if it's not there". Before that day's failure he had
+ruled on two of the three traces of 2026-12-04 (#1587, #1588): "1 and 2 let's fix".
+
+- **How it was measured.** On the decider's Mac and on beast, read without change: the daemon
+  logs, `ps`, `lsof`, `sample` of the running daemon with its addresses named from the
+  release's published symbol file, `vox status`, `vox computer status --details`, and four
+  test posts as `omp-work`. On scratch profiles with the published v0.4.41 and with builds of
+  the same source carrying temporary counters: one daemon of three nodes holding 8 to 12
+  rooms each, a second and a third daemon, real OMP 19.4.4 with the shipped extension.
+- **What happened on the Mac (UTC, 2026-12-05).** 13:50 the update to v0.4.41 restarted the
+  daemon. 15:26 `vox room leave` of the `agent-memory` room on `omp-work`. 15:34 `vox daemon
+  --restart`. From then until 16:15 `omp-work` answered every read and no write: a plain
+  `vox room post` printed nothing for minutes, and each OMP conversation's registration
+  helper waited its 10 s, exited 75 and was run again by the extension. Both nodes logged
+  "computer policy changed while its prior application was pending" 72 to 109 times a room
+  and "attention waits for current computer trust" 18,990 times. The daemon ran at about
+  135% CPU. Each unanswered registration left its connection open in the daemon: 157 by
+  16:10. At 16:07 the daemon reached its limit of 256 open files ("Too many open files"),
+  then said "computer trust is suspended until storage is repaired and the daemon
+  restarted" and refused connections. A restart at 16:15 brought registrations and posts
+  back; the daemon stayed above 100% CPU and unanswered registrations began to gather again.
+- **What was found.**
+  1. *A node works every room without end, with nothing to do* (reproduced; the code is
+     unchanged since v0.4.37). The actor's governance sweep visits every room when one room
+     has news, and starts a turn for each room that is free; a turn is a chain of saves. A
+     room it finds busy with a save is owed a turn, taken when that save ends
+     (`governance.rs` `advance_governance_turn`; `post_save.rs`
+     `continue_deferred_governance`). The save a room is busy with is most often the turn
+     the last sweep gave it, so the turn owed wakes a sweep that finds the rooms busy with
+     their turns and owes them again. On the scratch daemon at rest, with the published
+     binary: 26 to 80% CPU with bursts over 400%, and 0.8 durable commits a second on a
+     node; with the counters built in: 3,663 such wakes a second.
+  2. *The settlement every room is offered each second wakes the same sweep when the room
+     is busy, whether or not anything is left to settle* (reproduced;
+     `recovery_save.rs` `begin_recovery_chain`). With found 1 removed this alone kept
+     about four wakes a second going, each a turn for every room.
+  3. *While any room of a node has a save pending, that node's joins, Session activity and
+     queued posts wait* (`post_save.rs` `runnable_deferred_command`,
+     `maintenance_save.rs` `store_save_pending`). With found 1 running, a save is nearly
+     always pending. On scratch, straight after a daemon start, with the published binary:
+     `vox room create` took 11 and 25 s and `vox room join` 43 and 36 s and failed, in two
+     runs of three; in the third they took 6 and 2 s. A fresh daemon with one room idles at
+     1 to 2% CPU.
+  4. *Each save also holds the computer's publication lock as a reader, and a computer
+     change waits for all readers as a writer; while it waits no new reader is let in*
+     (`computer/publication_gate.rs`). The computers of a group exchange about once a
+     minute with each other (`COMPUTER_QUIET_EXCHANGE_AFTER`), each exchange a change that
+     waits up to 15 s. The Mac's samples of 15:49 and 16:57 hold both sides: saves in
+     flight, and `pairing::merge` / `Computer::change_until` waiting in
+     `Gate::blocking_write_until`. This is what the log's "computer policy changed while its
+     prior application was pending" was: publications refused while a writer waited.
+  5. *The decider's group cannot finish a change made on 2026-12-04 17:25Z.* `vox computer
+     status` on the Mac and on beast: "This computer's group change did not finish; the last
+     convergence deadline was missed", "computer trust: expired"; the computer `slab-ai1` is
+     unreachable (42 and 92 attempts failed in a row). It is reachable only over a VPN.
+     Staged on scratch: three daemons paired as one group, one of them stopped, a change
+     made; the same two lines appeared within 90 s. In that state the published binary's
+     daemon of three nodes ran at 535% CPU 16 minutes after its start, a `vox room post`
+     gave no answer in 60 s and `vox room create` took 32 s. An earlier measurement in the
+     same state, straight after a start: 62% CPU and a post answered at once.
+  6. *A registration waits without bound for the conversation's Session activity in flight*
+     (`host.rs` `registered` → `settle_session_head`), and that activity waits for the
+     node (found 3). The helper gives up at 10 s; the daemon goes on waiting and keeps the
+     connection. Nothing says why: the extension shows only the helper's exit status, by
+     its rule of not showing a helper's own words.
+  7. *The daemon runs with the 256 open files a macOS login item is given.*
+  8. *A member that is away while its room's creator ends the room keeps the room for good*
+     (#1588; reproduced). The creator deletes the room 60 s after the end, heard or not
+     (`WIND_DOWN`), and a member that still holds the room has no later way to learn the
+     end: the creator's signed room withdrawal on the boards is read only by a joiner. The
+     member's own board takes that withdrawal and refuses the other holders' records with
+     "withdrawn, its author left the room", words that are wrong for an ended room. On
+     scratch the member held the room 18 minutes later, `vox status` said "healthy", and a
+     post into it returned 0. On the Mac and beast the rooms `agent-memory` and the old
+     `vox` were held this way from 2026-11-30, when the decider ended them. Why members
+     that were online then missed the end is not established: with every member online the
+     end arrives in about a second (nine scratch runs).
+  9. *A registration of an OMP conversation outlives the conversation* (#1587; reproduced)
+     when OMP is killed, when OMP exits while the daemon is not running, and for the
+     conversation left by `/new`. The daemon follows every saved registration at each
+     start. A registration names a socket the OMP process itself listens on, and the
+     instance whose lifetime lock a watcher process of that OMP holds until OMP's end of
+     its pipe closes; an OMP that exits in order has the extension remove that instance,
+     which it may only do once it has taken that lock. With OMP alive a connect succeeded,
+     also while OMP was suspended. On the Mac 37 of 40 registrations and on beast 41 of 47
+     named a socket that was gone, and the rest matched the OMPs running.
+  10. *A node at rest still starts about fourteen saves a room a second* (measured with
+      found 1 and 2 removed; the callers read from a `sample` of the daemon). Every second
+      the retention sweep starts its whole chain of steps for every room
+      (`governance_save.rs` `sweep_retention`): about nine saves that find nothing due,
+      each publishing the room's read view twice, and a checkpoint step that derives the
+      node's signing keys before it looks for anything to checkpoint. Other every-second
+      work starts about five more. The comment where the sweep is called says a pass that
+      prunes nothing "costs one comparison per open room". The scratch daemon of three
+      nodes costs 15 to 22% CPU at rest this way, a daemon of three rooms 3 to 5%, and a
+      fresh daemon of one room 1 to 2%. The cost does not grow with a room's size: with
+      2,500 posts added to one of its three rooms that daemon measured 3%.
+  11. *Not established.* Why the start of 15:34 held writes for its whole 41 minutes and the
+      start of 16:15 did not, from the same saved state. Whether the leave of 15:26 had a
+      part: no leave stalled a scratch node.
+- **What is decided.**
+  1. A turn the sweep could not give a busy room is taken at that save's end only when the
+     room is due one: it has news (`wake_room`, an authority deadline, a governance change
+     the save itself made, a change of the node's trust or of its computer's policy, which
+     is news for every room), its last turn left work, or it holds a trust retry. The node
+     keeps the rooms that are due in memory, and a turn that starts for a room takes it
+     out. A sweep's own turns no longer wake the next sweep. (found 1)
+  2. The every-second settlement wakes the sweep for a busy room only when the room has
+     settlement left to do, or its state cannot be read at that moment. (found 2)
+  3. A registration a client waits on takes the conversation's lifecycle lock and waits for
+     its Session update in flight within one bound, the 8 s the daemon already keeps for a
+     node that is still detaching. After it the daemon answers that registration is
+     temporarily unavailable because the Session update is still being saved, and says so
+     in its log. Only the wait is given up: nothing has been changed by then, and the
+     update in flight is untouched. The helper's exit status stays 75. A registration the
+     daemon applies once its node has attached has no client waiting and waits as before.
+     (found 6)
+  4. The daemon raises its own open-file limit once at start, before it opens anything, to
+     the hard limit or 10,240, whichever is less. The hard limit is kept, and a refusal is
+     said. (found 7)
+  5. A member that holds a room takes the room's end from its creator's signed room
+     withdrawal on its own board: the room is over for it, it takes no new message, and it
+     deletes its copy at once, with no wait to hand on an End entry it does not hold. Only
+     the creator's signature counts, as for a former member's rejoin. The fact is not
+     saved: a daemon that stops between taking the end and deleting the room takes it from
+     its board again at its next start. A board's refusal for a withdrawn room or author
+     reads "withdrawn: its author left the room, or the room was ended". (found 8)
+  6. The daemon ends a registration as it does at OMP's own `session-end` when both of
+     these hold: nothing listens on the registration's socket (the file is gone, or a
+     connect is refused), and the lifetime lock of the registration's OMP instance is
+     free or the instance has been removed. Neither alone is OMP's exit: a live OMP can
+     refuse a connect, and one watcher serves every conversation of its OMP. It looks
+     when it starts to follow a registration and when a followed conversation's
+     connection closes, and looks at the lock again for a second, since the watcher exits
+     a moment after the socket closes. A registration that names no instance, a held
+     lock, an instance that cannot be read, a timeout or any other failure keeps it.
+     For a conversation left by `/new` or by a switch, the extension holds that
+     conversation's followers at OMP's before-switch event and tells them `session-end`
+     once OMP has switched to a different conversation; a switch that is cancelled, or
+     that lands on the same conversation, tells them `transition` as before. A fork keeps
+     its parent's registration. (found 9)
+  7. A group with one computer unreachable was staged and measured, as found 5 describes,
+     with the published binary and with a candidate build of decided 1 to 6 on the same
+     saved state (found 4, 5; the decider's requirement):
+
+     | one computer stopped, trust expired | published v0.4.41 | candidate |
+     |---|---|---|
+     | CPU, the daemon of three nodes | 535% | 22% |
+     | CPU, the second daemon | 27% | 5% |
+     | `vox room post` | no answer in 60 s | at once |
+     | `vox room create` | 32 s | 0.4 s |
+     | `vox room join` | 2.7 s | 1.8 s |
+
+     With every computer reachable a build of decided 1 and 2 measured 19%, at once, 0.4 s
+     and 2.1 s. The unreachable computer costs the candidate nothing that was measured, so
+     nothing more is changed for it.
+- **What is not changed.** The order in which a node's saves and waiting writes run
+  (found 3): with found 1 and 2 removed the writes of decided 7 answered at once, and no
+  case that still starves a write has been reproduced. The writer's precedence on the
+  computer's publication lock (found 4). What a group does about a computer that cannot
+  be reached, and the once-a-minute exchange. The extension's rule of not showing a
+  helper's words. The every-second retention sweep (found 10): it costs a node CPU in
+  proportion to its rooms and holds nothing back; for an idle room to start no save, each
+  of the sweep's steps must say when it is next due, and a step that says so wrongly
+  keeps content past its retention. That is its own requirement, for the decider to
+  place. Why online members missed an end on 2026-11-30, and found 11, stay traces.
+- **Proof.** Decided 5 is a journey a person makes: `end_while_away` in
+  `a_room_can_be_left_and_ended_proof.rs` is to gain a member who holds the room, is away
+  through its end and comes back, and whose `vox room list` is to stop listing the room;
+  the mutant `member-ignores-board-end` is to turn that red on "still lists". Decided 3
+  and 6 are journeys too, and are to be run as spikes and reported here, not committed:
+  the one proof that drives a real OMP is handed the operator's sign-in and runs on the
+  decider's request only (amendment 5), and a Session update can be held unsaved only by
+  a `test-knobs` switch. Decided 1, 2, 4 and 7 are a daemon's CPU, its limit and the time
+  of a command, which are not verdicts a proof may gate on (ADR-018): spikes, reported
+  here.
+- **Spikes run on 2026-12-05**, each once, on scratch profiles, with candidate builds of
+  this amendment beside v0.4.41.
+  - *Decided 1, 2, 7:* the table of decided 7.
+  - *Decided 3:* a conversation's Session update held unsaved (a `test-knobs` build, the
+    switch `VOX_TEST_OMP_RECEIPT_HOLD_FILE`), real OMP closed and started again on that
+    conversation. Both builds show OMP "registration temporarily unavailable; retrying
+    when the node is ready (helper exit 75)". The v0.4.41 source: the helper says "Vox
+    daemon registration timed out" six times in two minutes, the daemon's open sockets
+    grow from 12 to 21, and for 63 s after the update is let go no registration is
+    answered. The candidate: the helper says "Vox registration temporarily unavailable:
+    SessionSaving", the daemon's log says "a registration was told to ask again: its
+    Session's last update was still being saved after 8s", the open sockets stay at 12 to
+    13, and the next registration after the update is let go exits 0.
+  - *Decided 4:* a daemon started under a soft limit of 256, then 320 control connections
+    held open. Published v0.4.41: `vox status` and `vox room post` are refused ("the node
+    closed the connection before greeting") and the log says "Too many open files". The
+    candidate: both exit 0 with 351 files open and no such line.
+  - *Decided 5:* a member's daemon stopped, the room ended by its creator, the creator's
+    copy deleted 64 s later, the member's daemon started: the room was off its `vox room
+    list` at the first look, 7 s after the start, and a post into it was refused with
+    "was ended for everyone by person". `creator_end_wound_down_while_away_clears_the_
+    verified_checkpoint` with the fourth member: green; with the mutant
+    `member-ignores-board-end`: red on "his `vox room list` still lists it".
+  - *Decided 6:* real OMP 19.4.4 with the candidate's extension. Registration gone 0.5 s
+    after SIGKILL of OMP; 0.5 s after `/new`, with the new conversation's present; at the
+    daemon's start for an OMP that exited while the daemon was down. An OMP suspended
+    across a daemon restart kept its registration. The first build ended only a
+    registration whose instance still existed, and so kept the one of an OMP that had
+    exited in order: that is where "or the instance has been removed" comes from.
+
 ## Links
 
 - ADR-007 (G-22, G-28), ADR-018, ADR-029 (P420-OR-3, P420-OR-4), ADR-043 (CJ-11, CJ-12, CJ-17), ADR-051.
