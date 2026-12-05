@@ -1131,7 +1131,10 @@ ruled on two of the three traces of 2026-12-04 (#1587, #1588): "1 and 2 let's fi
   2. *The settlement every room is offered each second wakes the same sweep when the room
      is busy, whether or not anything is left to settle* (reproduced;
      `recovery_save.rs` `begin_recovery_chain`). With found 1 removed this alone kept
-     about four wakes a second going, each a turn for every room.
+     about four wakes a second going, each a turn for every room. These wakes and the
+     endless turns of found 1 are also the only thing that retries work with no wake of
+     its own: a queued admin removal says in its source "the regular tick retries a busy
+     room".
   3. *While any room of a node has a save pending, that node's joins, Session activity and
      queued posts wait* (`post_save.rs` `runnable_deferred_command`,
      `maintenance_save.rs` `store_save_pending`). With found 1 running, a save is nearly
@@ -1189,22 +1192,47 @@ ruled on two of the three traces of 2026-12-04 (#1587, #1588): "1 and 2 let's fi
       each publishing the room's read view twice, and a checkpoint step that derives the
       node's signing keys before it looks for anything to checkpoint. Other every-second
       work starts about five more. The comment where the sweep is called says a pass that
-      prunes nothing "costs one comparison per open room". The scratch daemon of three
-      nodes costs 15 to 22% CPU at rest this way, a daemon of three rooms 3 to 5%, and a
-      fresh daemon of one room 1 to 2%. The cost does not grow with a room's size: with
-      2,500 posts added to one of its three rooms that daemon measured 3%.
+      prunes nothing "costs one comparison per open room". A build that started nothing
+      else at rest measured 15 to 22% CPU for the scratch daemon of three nodes, a daemon
+      of three rooms 3 to 5%, and a fresh daemon of one room 1 to 2%. The cost does not
+      grow with a room's size: with 2,500 posts added to one of its three rooms that
+      daemon measured 3%.
   11. *Not established.* Why the start of 15:34 held writes for its whole 41 minutes and the
       start of 16:15 did not, from the same saved state. Whether the leave of 15:26 had a
       part: no leave stalled a scratch node.
+  12. *Parsing a public key expands its ML-DSA half every time, and two callers parse
+      keys without end* (the Mac's daemon sampled twice on 2026-12-05, at 111% CPU and
+      again 90 s after a restart at 251%; not reproduced at that size). In the first
+      sample about 85% of the daemon's on-CPU samples are that expansion (`keccak`,
+      `ml_dsa::sampling::rej_ntt_poly`) under `CompositePublicKey::from_bytes`: about 65%
+      of them from the computer group's `Control::event`, which every scan of the group's
+      history calls for every record (`pairing::enrolled`, `State::heads`,
+      `State::fold_history`, `pairing::merge`, `pairing::exchange`,
+      `Management::status_snapshot`), and about 25% from `ReceiverChain::from_state`,
+      which the private Session upkeep of each room runs every second. Neither checks a
+      signature with the key on that path. The Mac's group state is 7.8 MB at policy
+      revision 925, three computers exchange with it about once a minute each, one is
+      retried, and `vox computer status --details` takes 1.18 s there. After the restart
+      23% more went to checking the saved registrations of found 9. The room saves of
+      found 1 were mostly waiting on the computer's policy lock in these samples.
 - **What is decided.**
   1. A turn the sweep could not give a busy room is taken at that save's end only when the
      room is due one: it has news (`wake_room`, an authority deadline, a governance change
      the save itself made, a change of the node's trust or of its computer's policy, which
      is news for every room), its last turn left work, or it holds a trust retry. The node
      keeps the rooms that are due in memory, and a turn that starts for a room takes it
-     out. A sweep's own turns no longer wake the next sweep. (found 1)
-  2. The every-second settlement wakes the sweep for a busy room only when the room has
-     settlement left to do, or its state cannot be read at that moment. (found 2)
+     out. A turn owed to a room that is not due one is not dropped: such turns are let go
+     together at the next one-second tick, where each started the next round at once. A
+     room that is due can still start a sweep at once. The same tick runs the sweep again
+     while a removal of an admin is queued, a sweep was asked for after the last one
+     ended, or a room is due a turn: nothing else is certain to. (found 1)
+  2. The every-second settlement wake is not changed (found 2). A first candidate dropped
+     the turns owed to rooms that were not due and woke the sweep at the tick only for a
+     room with settlement left; it measured 22% CPU in the table of decided 7, and on it
+     `vox room admin remove` waited without end
+     (`an_end_by_an_admin_revoked_meanwhile_does_not_stand_proof`, stopped after 30
+     minutes): nothing else retried the queued removal. With the wake kept, the owed
+     turns let go at the tick and the retained work retried by it, that proof is green.
   3. A registration a client waits on takes the conversation's lifecycle lock and waits for
      its Session update in flight within one bound, the 8 s the daemon already keeps for a
      node that is still detaching. After it the daemon answers that registration is
@@ -1243,25 +1271,36 @@ ruled on two of the three traces of 2026-12-04 (#1587, #1588): "1 and 2 let's fi
 
      | one computer stopped, trust expired | published v0.4.41 | candidate |
      |---|---|---|
-     | CPU, the daemon of three nodes | 535% | 22% |
-     | CPU, the second daemon | 27% | 5% |
+     | CPU, the daemon of three nodes | 535% | 31 to 34% |
+     | CPU, the second daemon | 27% | 6% |
      | `vox room post` | no answer in 60 s | at once |
      | `vox room create` | 32 s | 0.4 s |
-     | `vox room join` | 2.7 s | 1.8 s |
+     | `vox room join` | 2.7 s | 1.9 s |
 
-     With every computer reachable a build of decided 1 and 2 measured 19%, at once, 0.4 s
-     and 2.1 s. The unreachable computer costs the candidate nothing that was measured, so
-     nothing more is changed for it.
+     The unreachable computer costs the candidate nothing that was measured beyond what a
+     node costs at rest (found 10, and one round of turns a second) on this scratch group,
+     whose history is short. It does not show what found 12 costs.
+  8. A public key's ML-DSA half is expanded when a signature is first checked with it, not
+     when the key is parsed (`identity/composite.rs`). The same bytes are accepted and
+     written: decoding that half cannot fail and re-encodes to its input, as
+     `fingerprint_of` already relies on. On a scratch group grown to 7.7 MB with one
+     computer stopped, a `vox computer status --details` cost the daemon 103 ms of CPU
+     on the published v0.4.41 and 41 ms on the candidate, and the expansion is gone from
+     its sample outside `verify`. What this does for the Mac is to be read from a sample
+     of its daemon once it runs v0.4.42. (found 12)
 - **What is not changed.** The order in which a node's saves and waiting writes run
-  (found 3): with found 1 and 2 removed the writes of decided 7 answered at once, and no
-  case that still starves a write has been reproduced. The writer's precedence on the
+  (found 3): with decided 1 the writes of decided 7 answered at once, and no case that
+  still starves a write has been reproduced. The writer's precedence on the
   computer's publication lock (found 4). What a group does about a computer that cannot
   be reached, and the once-a-minute exchange. The extension's rule of not showing a
   helper's words. The every-second retention sweep (found 10): it costs a node CPU in
   proportion to its rooms and holds nothing back; for an idle room to start no save, each
   of the sweep's steps must say when it is next due, and a step that says so wrongly
   keeps content past its retention. That is its own requirement, for the decider to
-  place. Why online members missed an end on 2026-11-30, and found 11, stay traces.
+  place. That every scan of a computer group's history decodes the whole history again
+  (found 12): decided 8 makes each record cheaper, and keeping what was decoded is its
+  own requirement. Why online members missed an end on 2026-11-30, and found 11, stay
+  traces.
 - **Proof.** Decided 5 is a journey a person makes: `end_while_away` in
   `a_room_can_be_left_and_ended_proof.rs` is to gain a member who holds the room, is away
   through its end and comes back, and whose `vox room list` is to stop listing the room;
@@ -1269,9 +1308,9 @@ ruled on two of the three traces of 2026-12-04 (#1587, #1588): "1 and 2 let's fi
   and 6 are journeys too, and are to be run as spikes and reported here, not committed:
   the one proof that drives a real OMP is handed the operator's sign-in and runs on the
   decider's request only (amendment 5), and a Session update can be held unsaved only by
-  a `test-knobs` switch. Decided 1, 2, 4 and 7 are a daemon's CPU, its limit and the time
-  of a command, which are not verdicts a proof may gate on (ADR-018): spikes, reported
-  here.
+  a `test-knobs` switch. Decided 1, 2, 4, 7 and 8 are a daemon's CPU, its limit and the
+  time of a command, which are not verdicts a proof may gate on (ADR-018): spikes,
+  reported here.
 - **Spikes run on 2026-12-05**, each once, on scratch profiles, with candidate builds of
   this amendment beside v0.4.41.
   - *Decided 1, 2, 7:* the table of decided 7.
@@ -1292,15 +1331,41 @@ ruled on two of the three traces of 2026-12-04 (#1587, #1588): "1 and 2 let's fi
   - *Decided 5:* a member's daemon stopped, the room ended by its creator, the creator's
     copy deleted 64 s later, the member's daemon started: the room was off its `vox room
     list` at the first look, 7 s after the start, and a post into it was refused with
-    "was ended for everyone by person". `creator_end_wound_down_while_away_clears_the_
-    verified_checkpoint` with the fourth member: green; with the mutant
-    `member-ignores-board-end`: red on "his `vox room list` still lists it".
+    "was ended for everyone by person". The extended proof
+    (`creator_end_wound_down_while_away_clears_the_verified_checkpoint`, with the fourth
+    member): green; with the mutant `member-ignores-board-end`: red on "his `vox room
+    list` still lists it".
   - *Decided 6:* real OMP 19.4.4 with the candidate's extension. Registration gone 0.5 s
     after SIGKILL of OMP; 0.5 s after `/new`, with the new conversation's present; at the
     daemon's start for an OMP that exited while the daemon was down. An OMP suspended
     across a daemon restart kept its registration. The first build ended only a
     registration whose instance still existed, and so kept the one of an OMP that had
     exited in order: that is where "or the instance has been removed" comes from.
+  - *Decided 8:* the measurement in decided 8. On that grown state with one computer
+    stopped the published v0.4.41 measured 490% CPU for the daemon of three nodes, 22%
+    for the second daemon, and 18.7 s for a `vox room post`; the candidate 39%, 6%, and a
+    post at once.
+- **Existing proofs run on the final source**, each once, in release with `test-knobs`
+  (the three marked optional with `optional-proofs` too), all green: in
+  `a_room_can_be_left_and_ended_proof` the seven tests
+  `creator_end_wound_down_while_away_clears_the_verified_checkpoint`,
+  `creator_end_while_away_clears_the_verified_checkpoint`,
+  `delegated_end_while_away_gets_creator_endorsement`,
+  `creator_withdrawals_for_another_room_or_future_do_not_erase`,
+  `an_admin_the_creator_named_ends_a_room_and_then_it_takes_no_new_message`,
+  `an_admin_removes_one_member_and_the_creator_readmits_it_forward_only` and
+  `a_chosen_idle_end_ends_a_quiet_room_and_only_that_room`; in `agent_hook_proof`
+  `a_session_opens_with_its_hook_and_ends_only_on_a_real_end`,
+  `a_session_works_in_the_room_its_start_directory_is_mapped_to` and (optional)
+  `nine_restarted_sessions_wait_for_registration`;
+  `an_end_by_an_admin_revoked_meanwhile_does_not_stand_proof` (2);
+  `a_member_trusted_while_unreachable_proof`; `a_member_that_restarts_finds_its_room_proof`
+  (2); in `nodes_of_one_daemon_proof` (optional)
+  `computer_removal_keeps_rooms_without_offering_removed_nodes` and
+  `two_paired_computers_that_are_idle_exchange_nothing`. A first run of
+  `a_session_opens_with_its_hook_and_ends_only_on_a_real_end` on the first candidate was
+  red ("bob still lists the Session as \"\""); its cause was not established, and it was
+  green on each of the three later runs.
 
 ## Links
 
