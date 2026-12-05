@@ -485,7 +485,7 @@ impl Node {
                     ..
                 }),
             ) => {
-                self.governance_work.again |= pending;
+                self.governance_work.leave_more(room, pending);
                 let Some(mut attempt) = continuation.attempt.take() else {
                     self.reject_owned_packages(
                         room,

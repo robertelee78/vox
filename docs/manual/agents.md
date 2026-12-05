@@ -243,10 +243,15 @@ confirmed native delivery, a provider response is not proof of understanding, an
 reply is not a posted room answer.
 
 If the daemon is stopping, registration is temporarily unavailable, not a permanent refusal.
+The same holds while a conversation's last Session update is still being saved: the daemon
+answers within about eight seconds, and its log says `a registration was told to ask again`.
 An existing OMP conversation retries when its node becomes Ready; no new conversation or
 authentication is needed for that temporary shutdown. Other harnesses retry at their normal
 hook boundary; Codex still waits for its next normal turn. Identity, version and ownership
 refusals remain permanent.
+
+An OMP conversation's registration ends when OMP exits, however it exits, and when you leave
+the conversation with `/new` or by switching to another one. A fork keeps its parent's.
 
 OMP confirms provider-bound room context from its native completed assistant response, including a
 response that calls a tool, rather than relying on HTTP-response headers. Accepted context stays

@@ -34,6 +34,9 @@
 //!   are the read cursors each member's agent session (`vox agent hook`) kept for it, with no forget.
 //!   carol joins again with its address and passphrase: she is told the room has ended, not that
 //!   her passphrase is probably wrong.
+//!   A member that still holds the room and was away until every other member had closed it
+//!   (dave, ADR-052 amendment 7) no longer lists it once he is back: he takes the end from the
+//!   creator's signed withdrawal on the boards.
 //! - **Idle end.** Alice makes a room with `vox room create --idle-end` [`IDLE`]. A message said
 //!   before the idle time runs out keeps it going past [`IDLE`] from its creation; once nothing is
 //!   said for [`IDLE`], it is gone from both members. The room `support::room` made without an
@@ -66,7 +69,8 @@
 //!
 //! **Mutations that must turn it red:** a leave that keeps the room (leave, nothing left); a
 //! member that left still synced with (leave); an end that leaves the members' copies (end, idle
-//! end, TUI), or their agent cursor files (end); a post taken after the end, an admin's end ignored, or a join to an ended room
+//! end, TUI), or their agent cursor files (end); a member back after the end that keeps the room
+//! listed (`VOX_MUTANT_FX28=member-ignores-board-end`); a post taken after the end, an admin's end ignored, or a join to an ended room
 //! refused as a wrong passphrase (end); the TUI's `:leave` acting with no confirmation, or saying
 //! "done" in place of what it did (TUI); the CLI's before-sentence dropped (leave); a readmission
 //! that outlives the departure it undid (rejoin: alice's second leave never leaves bob's roster);
@@ -5259,12 +5263,18 @@ fn rejoin_ended_with_status(worker: &Worker, link: &str) -> Out {
 }
 
 /// `through_end`: she stays away until both members have closed the ended room, so no member
-/// is left that could take her departure when she comes back and joins.
+/// is left that could take her departure when she comes back and joins. A fourth member,
+/// dave, who has not left, is away for as long: no member is left to hand him the End entry.
 fn end_while_away(delegated: bool, through_end: bool) {
     watchdog::arm();
     let rt = runtime();
     let tmp = support::diagnostic_tempdir();
-    let mut room = room_of(&rt, tmp.path(), &["alice", "bob", "carol"]);
+    let names: &[&str] = if through_end {
+        &["alice", "bob", "carol", "dave"]
+    } else {
+        &["alice", "bob", "carol"]
+    };
+    let mut room = room_of(&rt, tmp.path(), names);
     let id = room.id.clone();
     let link = setup(&room.workers[0], &["room", "link", &id])
         .stdout
@@ -5290,6 +5300,9 @@ fn end_while_away(delegated: bool, through_end: bool) {
     let marker = vox_core::hash::sha256(&input);
     setup(&room.workers[2], &["room", "leave", &id]);
     room.workers[2].stop_daemon();
+    if through_end {
+        room.workers[3].stop_daemon();
+    }
     let checkpoint = |worker: &Worker| {
         let store = vox_core::node::store::Store::open(&worker.paths.store_file()).unwrap();
         store
@@ -5383,6 +5396,32 @@ fn end_while_away(delegated: bool, through_end: bool) {
             &mut room.workers[2],
             &tmp.path().join("carol-after-end.err"),
         );
+        // temp_home strips inherited knobs: the runner's mutant reaches dave's daemon only here.
+        let dave_log = tmp.path().join("dave-after-end.err");
+        #[cfg(feature = "test-knobs")]
+        room.workers[3].restart_daemon_as(
+            support::VOX,
+            &[(
+                "VOX_TEST_FX28_MUTANT",
+                &std::env::var("VOX_MUTANT_FX28").unwrap_or_default(),
+            )],
+            &dave_log,
+        );
+        #[cfg(not(feature = "test-knobs"))]
+        room.workers[3].restart_daemon(&dave_log);
+        let (gone, o) = poll(&room.workers[3], &["room", "list"], GONE, |o| {
+            o.ok && !o.stdout.lines().any(|l| l.starts_with(&id[..12]))
+        });
+        assert!(
+            gone || o.ok,
+            "PRODUCT (staging): dave's `vox room list` failed after he came back: {o:?}"
+        );
+        assert!(
+            gone,
+            "PRODUCT: dave held the room, was away until its creator had ended it and every \
+             other member had closed it, and {GONE:?} after he came back his `vox room list` \
+             still lists it: {o:?}"
+        );
     }
     let deadline = Instant::now() + GONE;
     loop {
@@ -5439,7 +5478,8 @@ fn delegated_end_while_away_gets_creator_endorsement() {
 
 /// A node that left and was away while the creator ended the room, until both members had
 /// closed it, is told at its rejoin that the room has ended, and its checkpoint is cleared
-/// by the creator's verified End: no member is left to take its departure.
+/// by the creator's verified End: no member is left to take its departure. A member that
+/// held the room and was away as long no longer lists it once he is back.
 #[test]
 #[ignore = "real daemons and anchor; run on demand in release"]
 fn creator_end_wound_down_while_away_clears_the_verified_checkpoint() {

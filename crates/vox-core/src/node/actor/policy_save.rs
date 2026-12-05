@@ -648,8 +648,8 @@ impl Node {
         self.computer_revision
             .store(revision, std::sync::atomic::Ordering::Release);
         self.publish_computer_trust_projection();
-        self.governance_work.pending = true;
-        self.governance_work.again = true;
+        self.governance_work
+            .wake_every(self.channels.keys().copied());
         self.redeliver_now = true;
         self.governance_work.resume_after_computer_policy();
         self.resume_interrupted_governance();

@@ -1041,7 +1041,10 @@ impl Node {
             {
                 #[cfg(feature = "test-knobs")]
                 let rotated = completed.rotated;
-                governance_owed |= completed.governance_changed();
+                if completed.governance_changed() {
+                    governance_owed = true;
+                    self.governance_work.due.insert(room);
+                }
                 let pin = completed.take_history_pin();
                 let result = channel.finish_pending_text(&pending.store, completed);
                 if channel
@@ -1117,6 +1120,7 @@ impl Node {
                     }
                     if matches!(pending.kind, ReplyKind::AddAdmin) {
                         self.governance_work.admin_rosters.insert(room);
+                        self.governance_work.due.insert(room);
                         self.governance_work.pending = true;
                         self.governance_work.again = true;
                     }
@@ -1212,6 +1216,11 @@ impl Node {
 
     /// Carry a skipped governance turn across native successors without making an occupied
     /// writer runnable. Lock and room replacement discard only the old attachment's debt.
+    ///
+    /// **The turn is taken at once only for a room that is due one** (ADR-052 amendment 7): a
+    /// sweep owes a turn to every room it finds busy, and waking the sweep for a room with no
+    /// news, no work its last turn left and no retained trust retry gave every other room a
+    /// turn too, each a save that ended here again. Such a room's turn waits for the tick.
     pub(super) fn continue_deferred_governance(
         &mut self,
         room: Digest32,
@@ -1228,8 +1237,16 @@ impl Node {
         }
         if let Some(successor) = self.pending_posts.get_mut(&room) {
             successor.owe_governance(instance, attachment);
-        } else {
+        } else if self.governance_work.due.contains(&room)
+            || self
+                .governance_work
+                .trust_waiting
+                .get(&room)
+                .is_some_and(Option::is_some)
+        {
             self.governance_work.wake_room(room);
+        } else {
+            self.governance_work.owed.insert(room);
         }
     }
 

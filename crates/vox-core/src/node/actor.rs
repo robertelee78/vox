@@ -8793,6 +8793,9 @@ impl Node {
                     self.expire_retiring_joins();
                     self.advance_metadata_join_replies().await;
                     self.reach_lost_members();
+                    // Before the Store wait below: governance turns are per room, and another
+                    // room's save must not hold back a free room's retry (ADR-052 amendment 7).
+                    self.governance_work.rearm();
                     if self.store_save_pending() {
                         // Only Store-dependent maintenance waits. Connection liveness,
                         // ordinary transport policy and independent presentation pulls keep
@@ -20746,9 +20749,21 @@ impl Node {
             .map(|(c, s)| (*c, Arc::clone(s)))
             .collect();
         for (cid, shared) in rooms {
-            let Ok(ch) = shared.try_lock() else {
+            let Ok(mut ch) = shared.try_lock() else {
                 continue; // a session holds it; the next tick tends it
             };
+            // A member that never took the End entry (its daemon was not running, or the
+            // creator deleted the room first) learns the end from the creator's signed room
+            // withdrawal on this node's own board, where a peer's board or the creator put it.
+            if ch.ended(now_ms).is_none() {
+                #[cfg(feature = "test-knobs")]
+                let board_end = !crate::node::computer::fx28_mutant("member-ignores-board-end");
+                #[cfg(not(feature = "test-knobs"))]
+                let board_end = true;
+                if let Some(net) = self.net.as_ref().filter(|_| board_end) {
+                    net.room_end_on_board(&cid, |wire| ch.take_creator_end(wire, now_ms));
+                }
+            }
             let me = ch.me();
             let departed: Vec<Digest32> = ch
                 .author_fingerprints()
@@ -20768,6 +20783,7 @@ impl Node {
             // lifecycle tending never scans a room-wide refusal table.
             let ended_here = ch.ended(now_ms).is_some();
             let over = ch.ended(now_ms).is_some();
+            let told_by_board = ch.ended_by_board();
             // The creator endorses a valid End it observes, including a delegated End,
             // using the same durable room withdrawal used for idle expiry.
             let creator_ended_here = me == ch.genesis().creator_pubkey().fingerprint()
@@ -20848,17 +20864,22 @@ impl Node {
             });
             let (want, since) = (winding.gen, winding.since);
             let mut handed = 0usize;
-            for m in &members {
-                if self.ensure_port(&cid, m).await
-                    && self
-                        .ports
-                        .get(&(cid, *m))
-                        .is_some_and(|p| p.done_gen >= want)
-                {
-                    handed += 1;
+            // An end taken from a board has no End entry to hand on: nothing to wait for.
+            if !told_by_board {
+                for m in &members {
+                    if self.ensure_port(&cid, m).await
+                        && self
+                            .ports
+                            .get(&(cid, *m))
+                            .is_some_and(|p| p.done_gen >= want)
+                    {
+                        handed += 1;
+                    }
                 }
             }
-            if retrying_endorsement || (handed < members.len() && since.elapsed() < WIND_DOWN) {
+            if retrying_endorsement
+                || (!told_by_board && handed < members.len() && since.elapsed() < WIND_DOWN)
+            {
                 continue;
             }
             // A successful local end/idle-policy change still owes its checked

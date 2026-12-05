@@ -268,7 +268,9 @@ impl RejectReason {
             Self::Capacity => "rejected: capacity",
             Self::UnknownKind => "rejected: unknown record kind",
             Self::Stale => "rejected: the board holds a newer record from that author",
-            Self::Withdrawn => "rejected: withdrawn, its author left the room",
+            Self::Withdrawn => {
+                "rejected: withdrawn: its author left the room, or the room was ended"
+            }
             Self::Clock => "rejected: timestamp is outside the board's accepted clock window",
             Self::RoomAuthorization => "rejected: room authorization is removed or refreshing",
         }

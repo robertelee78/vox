@@ -333,6 +333,27 @@ pub(crate) fn cleanup(account: &Account, id: &str) -> Result<(), FenceError> {
     unlinkat(&root, id, AtFlags::REMOVEDIR).map_err(|_| FenceError::Invalid)
 }
 
+/// Whether the OMP process that owned instance `id` is gone: the lifetime lock its watcher
+/// holds for as long as that process lives is free, or the instance has been removed, which
+/// only [`cleanup`] does and only once it has taken that lock. `false` whenever neither can
+/// be told, so a fence that cannot be read is never an exit. The lock is held only for this
+/// call.
+pub(crate) fn owner_gone(account: &Account, id: &str) -> bool {
+    if !opaque(id) {
+        return false;
+    }
+    let Ok(root) = root(account, false) else {
+        return false;
+    };
+    match openat(&root, id, flags(true), Mode::empty()) {
+        Err(rustix::io::Errno::NOENT) => true,
+        Err(_) => false,
+        Ok(fd) => checked(File::from(fd), true, true)
+            .and_then(|dir| private_file(&dir, "lifetime", false))
+            .is_ok_and(|lifetime| lock(&lifetime, true).is_ok()),
+    }
+}
+
 /// Lifetime owner; lock inodes are retained unless the extension proves cleanup is safe.
 pub(crate) struct Owner {
     pub instance_id: String,

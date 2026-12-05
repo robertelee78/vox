@@ -47,6 +47,13 @@ use crate::hash::{
 use crate::identity::rng::fill_random;
 use crate::suite::algo;
 
+/// The ML-DSA-65 half of a public key: its 1,952 encoded bytes, and the verifier expanded
+/// from them when a signature is first checked.
+struct MlDsaHalf {
+    bytes: [u8; ML_DSA_65_PUB_LEN],
+    key: std::sync::OnceLock<DsaVerifyingKey<MlDsa65>>,
+}
+
 /// The composite (Ed25519 + ML-DSA-65) root **public key**.
 ///
 /// Stores both component public keys and exposes the canonical fixed-order byte
@@ -56,7 +63,14 @@ pub struct CompositePublicKey {
     ed: EdVerifyingKey,
     /// Shared: a clone of the key (every room's author map, each admission's facts) copies a
     /// pointer, not the expanded ML-DSA key.
-    ml_dsa: std::sync::Arc<DsaVerifyingKey<MlDsa65>>,
+    ///
+    /// **Expanded on first use, not when parsed** (ADR-052 amendment 7). Expanding is the
+    /// costly part of an ML-DSA key (its matrix is derived by hashing), and most parsed keys
+    /// are only named or compared: a computer group's history parsed every record's key on
+    /// every scan, and a room's receiver chains were parsed every second. Decoding is total
+    /// and re-encodes to its input ([`Self::fingerprint_of`]), so what is accepted and what
+    /// is serialized are unchanged.
+    ml_dsa: std::sync::Arc<MlDsaHalf>,
     /// [`Self::fingerprint`], worked out once (V030-09). It re-encoded the 1,952-byte ML-DSA key
     /// and hashed it on every call, and a node asks for every room's creator and every member's
     /// fingerprint each time it rebuilds its view and its peer policy — after every command and
@@ -80,10 +94,7 @@ impl CompositePublicKey {
     /// The ML-DSA-65 component public key (1952 raw bytes).
     #[must_use]
     pub fn ml_dsa_bytes(&self) -> [u8; ML_DSA_65_PUB_LEN] {
-        let enc = self.ml_dsa.encode();
-        let mut out = [0u8; ML_DSA_65_PUB_LEN];
-        out.copy_from_slice(enc.as_slice());
-        out
+        self.ml_dsa.bytes
     }
 
     /// Serialize to the canonical fixed-order layout
@@ -98,9 +109,10 @@ impl CompositePublicKey {
 
     /// Parse a composite public key from the canonical fixed-order layout.
     ///
-    /// Both component keys are validated by their respective libraries; an
-    /// Ed25519 point that is not a valid public key, or ML-DSA bytes that do not
-    /// decode, is rejected with [`Error::InvalidKeyEncoding`].
+    /// The Ed25519 point is validated here: one that is not a valid public key is rejected
+    /// with [`Error::InvalidKeyEncoding`]. Every 1,952-byte string is an ML-DSA-65 public-key
+    /// encoding, so that half is stored as given and expanded when a signature is first
+    /// verified with this key.
     pub fn from_bytes(bytes: &[u8; COMPOSITE_PUB_LEN]) -> Result<Self> {
         let mut ed_arr = [0u8; ED25519_PUB_LEN];
         ed_arr.copy_from_slice(&bytes[..ED25519_PUB_LEN]);
@@ -110,12 +122,13 @@ impl CompositePublicKey {
 
         let mut ml_arr = [0u8; ML_DSA_65_PUB_LEN];
         ml_arr.copy_from_slice(&bytes[ED25519_PUB_LEN..]);
-        let ml_enc: ml_dsa::EncodedVerifyingKey<MlDsa65> = ml_arr.into();
-        let ml_dsa = DsaVerifyingKey::<MlDsa65>::decode(&ml_enc);
 
         Ok(Self {
             ed,
-            ml_dsa: std::sync::Arc::new(ml_dsa),
+            ml_dsa: std::sync::Arc::new(MlDsaHalf {
+                bytes: ml_arr,
+                key: std::sync::OnceLock::new(),
+            }),
             fp: std::sync::OnceLock::new(),
         })
     }
@@ -156,8 +169,12 @@ impl CompositePublicKey {
     /// so the verification cost does not depend on *which* half is wrong.
     pub fn verify(&self, msg: &[u8], sig: &CompositeSignature) -> Result<()> {
         let ed_ok = self.ed.verify(msg, &sig.ed).is_ok();
+        let ml_key = self.ml_dsa.key.get_or_init(|| {
+            let enc: ml_dsa::EncodedVerifyingKey<MlDsa65> = self.ml_dsa.bytes.into();
+            DsaVerifyingKey::<MlDsa65>::decode(&enc)
+        });
         // ML-DSA verification with an empty context (domain separation is in `msg`).
-        let ml_ok = self.ml_dsa.verify_with_context(msg, b"", &sig.ml_dsa);
+        let ml_ok = ml_key.verify_with_context(msg, b"", &sig.ml_dsa);
         if ed_ok & ml_ok {
             Ok(())
         } else {
@@ -268,9 +285,15 @@ struct CompositeSecret {
 impl CompositeSecret {
     /// The composite public key.
     fn public(&self) -> CompositePublicKey {
+        let ml_key = self.ml_dsa.verifying_key();
+        let mut bytes = [0u8; ML_DSA_65_PUB_LEN];
+        bytes.copy_from_slice(ml_key.encode().as_slice());
         CompositePublicKey {
             ed: self.ed.verifying_key(),
-            ml_dsa: std::sync::Arc::new(self.ml_dsa.verifying_key()),
+            ml_dsa: std::sync::Arc::new(MlDsaHalf {
+                bytes,
+                key: std::sync::OnceLock::from(ml_key),
+            }),
             fp: std::sync::OnceLock::new(),
         }
     }

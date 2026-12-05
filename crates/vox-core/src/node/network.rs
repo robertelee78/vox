@@ -2856,6 +2856,19 @@ impl NodeNet {
             .withdraw_room(channel_id, None);
     }
 
+    /// Whether `take` accepts the signed room withdrawal **this node's own** board holds for a
+    /// room that ended: its creator's, or one a peer's board handed over and this board
+    /// verified. `false` when the board holds none.
+    pub fn room_end_on_board(
+        &self,
+        channel_id: &Digest32,
+        take: impl FnOnce(&[u8]) -> bool,
+    ) -> bool {
+        let store = self.service.store();
+        let store = store.lock().unwrap_or_else(PoisonError::into_inner);
+        store.room_ended(channel_id).is_some_and(take)
+    }
+
     /// Put a framed record on **this node's own** board, without a network round
     /// trip. A node is its own first anchor, and it would be absurd to dial itself;
     /// the record still goes through the service's full policy, so a local publish

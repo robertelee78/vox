@@ -11,6 +11,18 @@ pub(super) struct Maintenance {
     /// and re-evaluate the same sealed facts; an exact governance input or authority deadline
     /// removes only its room from this set.
     pub(super) settled: BTreeSet<Digest32>,
+    /// Rooms with a reason for a turn that no turn has yet begun on: news for the room
+    /// (`wake_room`, an authority deadline, a governance change an append made) or work the
+    /// room's last turn left (`leave_more`). A turn the sweep could not give a busy room is
+    /// taken at that save's end only for a room in this set (ADR-052 amendment 7): the sweep
+    /// visits every room for one room's news, each turn it starts is itself a save, and a turn
+    /// owed to every room found busy woke the next sweep at each save's end, which found the
+    /// rooms busy with those turns and owed them again, without end and with nothing to do.
+    pub(super) due: BTreeSet<Digest32>,
+    /// Rooms owed a turn that were not `due` one when their save ended. Their turn is taken
+    /// at the next one-second tick (`rearm`), not dropped: work that has no wake of its own
+    /// was retried by the endless turns, and is retried by these.
+    pub(super) owed: BTreeSet<Digest32>,
     pub(super) consent_after: BTreeMap<Digest32, Digest32>,
     pub(super) trust_waiting: BTreeMap<Digest32, Option<governance_save::TrustRetry>>,
     pub(super) deadlines: BTreeMap<Digest32, u64>,
@@ -66,6 +78,7 @@ impl Maintenance {
             if deadline > now {
                 break;
             }
+            self.due.insert(room);
             self.deadline_order.remove(&(deadline, room));
             self.deadlines.remove(&room);
             self.settled.remove(&room);
@@ -99,6 +112,7 @@ impl Maintenance {
     /// `pending`: render, sparse-history and key-package continuations need actor maintenance but
     /// do not invalidate an already checked governance fold.
     pub(super) fn wake_room(&mut self, room: Digest32) {
+        self.due.insert(room);
         self.settled.remove(&room);
         if self.trust_waiting.get(&room).is_some_and(Option::is_none) {
             self.trust_waiting.remove(&room);
@@ -109,6 +123,34 @@ impl Maintenance {
             self.again = true;
         }
         self.pending = true;
+    }
+
+    /// A turn left work for `room` that a later sweep is to take up (`more`): the sweep runs
+    /// again, and a turn it cannot give the room while it is busy is still owed.
+    pub(super) fn leave_more(&mut self, room: Digest32, more: bool) {
+        if more {
+            self.again = true;
+            self.due.insert(room);
+        }
+    }
+
+    /// The one-second tick: the turns owed to rooms that were not due one are taken now, and
+    /// work this state still retains (a queued admin removal, a sweep asked for after the last
+    /// one ended, a room due a turn) runs the sweep again. Nothing else is certain to: each
+    /// of these was carried by the endless turns before (ADR-052 amendment 7).
+    pub(super) fn rearm(&mut self) {
+        for room in std::mem::take(&mut self.owed) {
+            self.wake_room(room);
+        }
+        self.pending |= self.removal.is_some() || self.again || !self.due.is_empty();
+    }
+
+    /// News for every room (the node's trust, or its computer's policy, changed): each is due
+    /// a turn, also one the sweep finds busy on both of its passes.
+    pub(super) fn wake_every(&mut self, rooms: impl Iterator<Item = Digest32>) {
+        self.due.extend(rooms);
+        self.pending = true;
+        self.again = true;
     }
 }
 
@@ -170,6 +212,9 @@ impl Node {
             done: false,
             reply,
         });
+        // The removal runs from the sweep and waits while its room is busy: the room is due
+        // the turn that takes it up at that save's end.
+        self.governance_work.due.insert(room);
         self.governance_work.pending = true;
     }
 
@@ -285,6 +330,9 @@ impl Node {
             self.governance_work
                 .admin_rosters
                 .retain(|room| self.channels.contains_key(room));
+            self.governance_work
+                .due
+                .retain(|room| self.channels.contains_key(room));
             let rooms = self.channels.keys().copied().collect();
             self.governance_work.retain_deadlines(&rooms);
             self.governance_work.pending = std::mem::take(&mut self.governance_work.again);
@@ -292,7 +340,8 @@ impl Node {
         };
         self.governance_work.after = Some(room);
         // Retain this exact skipped turn on the matching native owner. Its completion, not a
-        // physical writer wait, releases the wake for another bounded sweep.
+        // physical writer wait, releases the wake for another bounded sweep, and only for a
+        // room that is then due one (`continue_deferred_governance`).
         if let Some(pending) = self.pending_posts.get_mut(&room) {
             pending.owe_governance(&shared, self.delivery_epoch);
             return;
@@ -307,6 +356,7 @@ impl Node {
             let Some(Some(retry)) = self.governance_work.trust_waiting.remove(&room) else {
                 unreachable!();
             };
+            self.governance_work.due.remove(&room);
             self.begin_pending_maintenance(
                 room,
                 maintenance_save::Work::Projection(
@@ -326,6 +376,8 @@ impl Node {
         if channel.is_poisoned() {
             return;
         }
+        // The turn begun below takes up everything this room was due.
+        self.governance_work.due.remove(&room);
         if !self.governance_work.trust_waiting.contains_key(&room)
             && !channel.trust_reconciled(generation)
             && self.profile.as_ref().is_some_and(|profile| {

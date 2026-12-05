@@ -488,6 +488,16 @@ struct Follow {
     ended: bool,
 }
 
+/// Whether a connect to a registration's socket failed because nothing listens there: the file
+/// is gone, or no process holds it. That alone is not OMP's exit (a full accept queue refuses
+/// too, and a cleaner can remove the file); see [`Follow::omp_exited`].
+fn nothing_listens(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
 impl Follow {
     async fn run(
         mut self,
@@ -500,6 +510,7 @@ impl Follow {
             _ = stop.notified() => return,
             result = tokio::time::timeout(CALL_WITHIN, tokio::net::UnixStream::connect(endpoint)) => match result {
                 Ok(Ok(stream)) => stream,
+                Ok(Err(error)) if nothing_listens(&error) && self.omp_exited(endpoint).await => { self.omp_gone().await; return; }
                 _ => { self.fail("the native bridge connection could not be opened").await; return; }
             }
         };
@@ -589,7 +600,15 @@ impl Follow {
                 },
                 n = async { (&mut lines).take(remaining).read_until(b'\n', &mut line).await } => {
                     match n {
-                        Ok(0) | Err(_) => { self.fail("the native bridge connection closed; pending control outcomes are unknown").await; break; }
+                        Ok(0) | Err(_) => {
+                            // Closed with no `session-end`: OMP was killed, or it closed this epoch.
+                            if self.omp_exited(endpoint).await {
+                                self.omp_gone().await;
+                            } else {
+                                self.fail("the native bridge connection closed; pending control outcomes are unknown").await;
+                            }
+                            break;
+                        }
                         Ok(_) if line.len() > MAX_LINE => { self.fail("an OMP event exceeds the 4 MiB line bound").await; break; }
                         Ok(_) if !line.ends_with(b"\n") => { self.fail("the native bridge closed with an incomplete frame").await; break; }
                         Ok(_) => {
@@ -625,6 +644,35 @@ impl Follow {
             let _ = call.reply.send(Err(OmpControlError::Unconfirmed(
                 "the OMP connection closed; the control outcome is unknown, do not assume it is safe to repeat".into())));
         }
+    }
+
+    /// Whether the OMP process behind this registration is gone: its watcher no longer holds
+    /// the instance's lifetime lock **and** nothing listens on its socket. Neither alone says
+    /// so: a live OMP can refuse a connect, and one watcher serves every conversation of its
+    /// OMP process. The watcher exits when OMP's end of its pipe closes, a moment after the
+    /// socket does, so the lock is looked at again shortly before the answer is no.
+    async fn omp_exited(&self, endpoint: &str) -> bool {
+        let Some(fence) = self.registration.omp_fence.as_ref() else {
+            return false;
+        };
+        let account = self.paths.account();
+        for wait_ms in [0, 200, 800] {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            if crate::omp_fence::owner_gone(&account, &fence.instance_id) {
+                return matches!(
+                    tokio::time::timeout(CALL_WITHIN, tokio::net::UnixStream::connect(endpoint)).await,
+                    Ok(Err(error)) if nothing_listens(&error)
+                );
+            }
+        }
+        false
+    }
+
+    /// The OMP process that made this registration is gone: the registration ends as it does
+    /// at OMP's own `session-end` (ADR-052 amendment 7).
+    async fn omp_gone(&mut self) {
+        (self.session_end)(self.node.clone(), self.registration.clone()).await;
+        self.failed = true;
     }
 
     async fn write(write: &Arc<tokio::net::unix::OwnedWriteHalf>, line: &str) -> bool {

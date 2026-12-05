@@ -356,7 +356,7 @@ impl Node {
                             Error::Profile("room publication is busy; retry this operation")
                         )
                     {
-                        self.governance_work.again = true;
+                        self.governance_work.leave_more(room, true);
                     }
                 }
                 After::Admin(work) => {
@@ -492,7 +492,7 @@ impl Node {
                         ..
                     }) => {
                         if ChannelState::legacy_classification_refreshing(&error) {
-                            self.governance_work.again = true;
+                            self.governance_work.leave_more(room, true);
                         } else {
                             continuation.instance.lock().await.poison(&error);
                         }
@@ -577,7 +577,7 @@ impl Node {
                     return;
                 }
                 if !state.matches_trust(&self.trust.trusted()) {
-                    self.governance_work.again = true;
+                    self.governance_work.leave_more(room, true);
                     return;
                 }
                 let action = {
@@ -680,7 +680,7 @@ impl Node {
                             own_retry_ready,
                         }),
                     ) => {
-                        self.governance_work.again |= more;
+                        self.governance_work.leave_more(room, more);
                         if own_retry_ready {
                             self.governance_work.wake_room(room);
                             turn.stage = TurnStage::CleanupRecovery;
@@ -701,7 +701,7 @@ impl Node {
                     ) => {
                         turn.ready = progress.ready;
                         turn.changed = progress.changed;
-                        self.governance_work.again |= progress.pending;
+                        self.governance_work.leave_more(room, progress.pending);
                         // A ready fold with queued pages left is local work the room's next turn
                         // takes at once. The sweep that began this turn ended while it saved, so
                         // `again` alone waited for an unrelated wake: after 2000 posted Sessions,
@@ -799,14 +799,14 @@ impl Node {
                             .await;
                             return;
                         }
-                        self.governance_work.again |= pending;
+                        self.governance_work.leave_more(room, pending);
                     }
                     (TurnStage::Contiguous, Result::Governance(Saved::Contiguous { pending })) => {
-                        self.governance_work.again |= pending
+                        self.governance_work.leave_more(room, pending)
                     }
-                    (TurnStage::KeyDebt, Result::Retention(installed)) => {
-                        self.governance_work.again |= installed.more_key_debt
-                    }
+                    (TurnStage::KeyDebt, Result::Retention(installed)) => self
+                        .governance_work
+                        .leave_more(room, installed.more_key_debt),
                     (TurnStage::KeyDebt, Result::Unavailable) => {}
                     (TurnStage::Projection, Result::Retention(installed)) => {
                         if !installed.projection_ready {
@@ -824,14 +824,14 @@ impl Node {
                         TurnStage::Legacy,
                         Result::Governance(Saved::Legacy { advanced, pending }),
                     ) => {
-                        self.governance_work.again |= pending;
+                        self.governance_work.leave_more(room, pending);
                         turn.legacy_finished = advanced;
                     }
                     (
                         TurnStage::Views,
                         Result::Projection(ProjectionProgress::RoomViews { more, finished }),
                     ) => {
-                        self.governance_work.again |= more;
+                        self.governance_work.leave_more(room, more);
                         turn.views_finished = finished;
                     }
                     (
@@ -898,7 +898,7 @@ impl Node {
                             self.governance_work.wake_room(room);
                         }
                         self.governance_work.consent_after.insert(room, target);
-                        self.governance_work.again = true;
+                        self.governance_work.leave_more(room, true);
                         self.finish_governance_publication(room, continuation, reply)
                             .await;
                         return;
@@ -906,7 +906,7 @@ impl Node {
                     (_, Result::Unavailable) => {
                         // No prepared work is not a native readiness result. Retain this room's
                         // original turn for the existing causal scheduler, not a fabricated fold.
-                        self.governance_work.again = true;
+                        self.governance_work.leave_more(room, true);
                         return;
                     }
                     _ => {
@@ -1055,7 +1055,7 @@ impl Node {
                 TurnStage::RoomRotation | TurnStage::RoomDriveRotation
             )
         {
-            self.governance_work.again = true;
+            self.governance_work.leave_more(room, true);
             turn.stage = TurnStage::RoomDriveRotation;
         }
         if turn.ready
@@ -1310,7 +1310,7 @@ impl Node {
             }
             if let Some(next) = page.next {
                 self.governance_work.consent_after.insert(room, next);
-                self.governance_work.again = true;
+                self.governance_work.leave_more(room, true);
             } else {
                 self.governance_work.consent_after.remove(&room);
             }
@@ -1343,7 +1343,8 @@ impl Node {
                 }
                 Err(fault) => {
                     self.governance_work.admin_rosters.insert(room);
-                    self.governance_work.again |= matches!(fault, Fault::GovernanceRefreshing);
+                    self.governance_work
+                        .leave_more(room, matches!(fault, Fault::GovernanceRefreshing));
                 }
             }
         }

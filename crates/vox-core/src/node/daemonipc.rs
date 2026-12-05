@@ -609,6 +609,8 @@ pub enum RegistrationRetryReason {
     LockBusy,
     /// The same Session is still ending.
     SessionEnding,
+    /// The Session's last update was still being saved after [`DETACHING_PATIENCE`].
+    SessionSaving,
 }
 
 /// Why the daemon would not do what a `Use` or a [`DaemonRequest`] asked. Each says what to do; none
@@ -711,6 +713,7 @@ impl std::fmt::Display for Refusal {
                 match reason {
                     RegistrationRetryReason::LockBusy => "registration lock busy",
                     RegistrationRetryReason::SessionEnding => "Session ending",
+                    RegistrationRetryReason::SessionSaving => "Session update still being saved",
                 }
             ),
             Self::RegistrationInvalid { node } => write!(
@@ -1239,6 +1242,7 @@ fn put_refusal(e: &mut Encoder, r: &Refusal) {
                 .uint(match reason {
                     RegistrationRetryReason::LockBusy => 0,
                     RegistrationRetryReason::SessionEnding => 1,
+                    RegistrationRetryReason::SessionSaving => 2,
                 });
         }
         Refusal::RegistrationInvalid { node } => {
@@ -1277,6 +1281,7 @@ fn refusal(d: &mut Decoder<'_>) -> Result<Refusal> {
             {
                 0 => RegistrationRetryReason::LockBusy,
                 1 => RegistrationRetryReason::SessionEnding,
+                2 => RegistrationRetryReason::SessionSaving,
                 _ => return Err(Error::MalformedIpc("ipc registration retry reason")),
             };
             Refusal::RegistrationRetryable { node, reason }

@@ -38,6 +38,29 @@ const IDLE_LINGER: Duration = Duration::from_secs(1);
 /// started it, slow to connect on a loaded machine, still finds it there.
 const START_GRACE: Duration = Duration::from_secs(10);
 
+/// Raise this daemon's open-file limit to what the system lets it have, at most 10,240 (the
+/// most macOS gives a process). **macOS starts a login item with 256.** A daemon holds a file
+/// for every control connection, peer and room; at the limit it could not open its own store,
+/// and then stopped trusting its computer group until it was restarted (ADR-052 amendment 7).
+/// The hard limit is kept. A refusal is said, and the daemon runs with the limit it has.
+fn raise_open_files() {
+    use rustix::process::{getrlimit, setrlimit, Resource};
+    const WANTED: u64 = 10_240;
+    let mut limit = getrlimit(Resource::Nofile);
+    let want = limit.maximum.map_or(WANTED, |hard| hard.min(WANTED));
+    // `None` is no limit at all.
+    if limit.current.is_some_and(|now| now < want) {
+        let had = limit.current;
+        limit.current = Some(want);
+        if let Err(e) = setrlimit(Resource::Nofile, limit) {
+            eprintln!(
+                "vox daemon: the open-file limit stays at {}: raising it to {want} was refused: {e}",
+                had.unwrap_or_default()
+            );
+        }
+    }
+}
+
 /// Run this profile's node **without a terminal**, so agent sessions can attach
 /// (ADR-020 §12).
 ///
@@ -111,6 +134,7 @@ pub fn run(args: &DaemonArgs) -> Result<(), AppError> {
             ),
         );
     }
+    raise_open_files();
     // Refused before anything is read or unlocked: a metrics endpoint the network can
     // reach names every peer and room this node talks to (PRD-001 R38).
     if let Some(addr) = args.metrics {

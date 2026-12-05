@@ -662,8 +662,8 @@ impl Node {
             self.note_capability(target, had_drive);
         }
         self.governance_work.trust_waiting.clear();
-        self.governance_work.pending = true;
-        self.governance_work.again = true;
+        self.governance_work
+            .wake_every(self.channels.keys().copied());
     }
 }
 

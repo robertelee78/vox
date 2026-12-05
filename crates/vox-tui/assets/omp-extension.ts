@@ -1176,7 +1176,22 @@ export default function vox(pi) {
   }, 1000)
   jobsTimer.unref?.()
 
-  function retire(intentional = false) {
+  // Followers of the conversation a switch is leaving, held until the switch has happened: OMP
+  // can still cancel it, and only a conversation that was left is over for Vox, as it is when
+  // OMP exits. `left` tells them `session-end`; otherwise `transition`, as for any planned
+  // change within one conversation.
+  let leaving = null
+  function release(left) {
+    const frame = JSON.stringify({ type: "event", event: { type: left ? "session-end" : "transition" } }) + "\n"
+    for (const follower of leaving.followers) {
+      if (follower.destroyed) continue
+      if (follower.writableLength + Buffer.byteLength(frame) <= MAX_OUTPUT) follower.end(frame)
+      else follower.destroy()
+    }
+    leaving = null
+  }
+  // `hold`: a switch to another conversation is about to be tried; see `leaving`.
+  function retire(intentional = false, hold = false) {
     // Observers are told this epoch ended by plan only for a deliberate transition with no
     // Vox delivery outcome open; failures and open outcomes keep the bare close, which
     // reports observation stopped and outcomes unknown.
@@ -1202,10 +1217,15 @@ export default function vox(pi) {
     if (operation) finish(operation, operation.injected ? null : "cancel")
     notices.clear()
     lastName = null
-    const transition = JSON.stringify({ type: "event", event: { type: "transition" } }) + "\n"
-    for (const follower of followers) {
-      if (planned && follower.writableLength + Buffer.byteLength(transition) <= MAX_OUTPUT) follower.end(transition)
-      else follower.destroy()
+    if (planned && hold) {
+      leaving ??= { session, followers: [] }
+      leaving.followers.push(...followers)
+    } else {
+      const transition = JSON.stringify({ type: "event", event: { type: "transition" } }) + "\n"
+      for (const follower of followers) {
+        if (planned && follower.writableLength + Buffer.byteLength(transition) <= MAX_OUTPUT) follower.end(transition)
+        else follower.destroy()
+      }
     }
     followers.clear()
     for (const child of children) child.kill()
@@ -1244,6 +1264,7 @@ export default function vox(pi) {
     return install()
   }
   function reconcileManager(parent = null) {
+    if (leaving) release(ctx?.sessionManager.getSessionId() !== leaving.session)
     if (stopped || !ctx || ctx.mode !== "tui" || ctx.agent.kind !== "main") return Promise.resolve()
     const manager = ctx.sessionManager
     const id = manager.getSessionId(), leaf = manager.getLeafId(), branch = manager.getBranch()
@@ -1487,7 +1508,7 @@ export default function vox(pi) {
       } catch (error) { report(error.message); return { cancel: true } }
     }
     const serial = ++reconcileSerial
-    retire(true)
+    retire(true, !forks && event.type === "session_before_switch")
     const owner = watcher
     if (owner) {
       let running = false
@@ -1576,6 +1597,7 @@ export default function vox(pi) {
       }
       followers.clear()
     }
+    if (leaving) release(true)
     stopped = true; retire()
     if (watcher) {
       const child = watcher

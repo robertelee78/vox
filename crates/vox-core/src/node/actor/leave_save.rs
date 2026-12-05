@@ -2413,7 +2413,10 @@ impl Node {
                                                 )
                                             })
                                             .count();
+                                        // An end taken from a board has no End entry to
+                                        // hand on: nothing to wait for (`tend_lifecycle`).
                                         if handed >= members.len()
+                                            || channel.ended_by_board()
                                             || winding.since.elapsed() >= WIND_DOWN
                                         {
                                             self.own_key_ended_pending.remove(&room);

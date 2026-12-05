@@ -320,8 +320,10 @@ vox room end family --node robertgpt
 ```
 
 Only the creator or an admin may end a room. Every member's node stops taking messages in it,
-deletes it, and stops the services shared in it. An ended room cannot be joined again. Warn the
-members first: copies they made stay with them.
+deletes it, and stops the services shared in it. A member whose node was not running when the
+room was ended deletes it once its node is back and has read the creator's signed end from a
+board. An ended room cannot be joined again. Warn the members first: copies they made stay
+with them.
 
 ## Use the terminal interface
 

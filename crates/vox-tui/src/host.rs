@@ -450,6 +450,38 @@ impl Router {
         }
     }
 
+    /// Take `session`'s lifecycle fence and let its head settle, for a registration a client
+    /// waits on: both within one bound ([`vox_core::node::daemonipc::DETACHING_PATIENCE`]).
+    /// Each waits on the Session update in flight, which waits on its room's save and has no
+    /// bound of its own; the registering hook gives up at about ten seconds and asks again, and
+    /// a request left waiting here stayed open in the daemon with its connection, one more per
+    /// retry (ADR-052 amendment 7). Only the wait is dropped at the bound: nothing has been
+    /// changed yet, and the update in flight is untouched.
+    async fn registration_turn(
+        &self,
+        node: &NodeName,
+        session: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, Refusal> {
+        let lifecycle = self.session_lifecycle(node, session);
+        let turn = async {
+            let fence = lifecycle.lock_owned().await;
+            self.settle_session_head(node, session).await;
+            fence
+        };
+        let patience = vox_core::node::daemonipc::DETACHING_PATIENCE;
+        tokio::time::timeout(patience, turn).await.map_err(|_| {
+            eprintln!(
+                "vox daemon: {node}: a registration was told to ask again: its Session's last \
+                 update was still being saved after {}s",
+                patience.as_secs()
+            );
+            Refusal::RegistrationRetryable {
+                node: node.clone(),
+                reason: vox_core::node::daemonipc::RegistrationRetryReason::SessionSaving,
+            }
+        })
+    }
+
     /// Drain the ordered end and any preceding healthy tail before implicit shutdown.
     /// A known failure leaves the bounded tail volatile; it is not retried in this transition.
     async fn finish_end_head(&self, node: &NodeName, session: &str, generation: Option<u64>) {
@@ -1969,9 +2001,7 @@ impl Router {
         // (#666): the hook, inside a model's turn, is answered at once with the node as attaching,
         // and the Session exists from this first turn.
         if let Some(info) = self.attaching(node) {
-            let lifecycle = self.session_lifecycle(node, &session.session);
-            let _lifecycle = lifecycle.lock().await;
-            self.settle_session_head(node, &session.session).await;
+            let _lifecycle = self.registration_turn(node, &session.session).await?;
             // Attachment may be pending, but the registration is saved before its reply.
             let paths = self
                 .inner
@@ -2006,8 +2036,14 @@ impl Router {
             self.inner.rt.spawn(async move {
                 router.started(&queued).await;
                 let session_id = id.clone();
+                // No client waits on this one: it takes its turn however long that is.
+                let lifecycle = router
+                    .session_lifecycle(&queued, &session_id)
+                    .lock_owned()
+                    .await;
+                router.settle_session_head(&queued, &session_id).await;
                 if let Err(r) = router
-                    .registered(&queued, session, id, asked, known, join)
+                    .registered(&queued, session, id, asked, known, join, lifecycle)
                     .await
                 {
                     eprintln!(
@@ -2023,7 +2059,9 @@ impl Router {
                 joining: None,
             });
         }
-        self.registered(node, session, id, asked, known, join).await
+        let lifecycle = self.registration_turn(node, &id).await?;
+        self.registered(node, session, id, asked, known, join, lifecycle)
+            .await
     }
 
     /// The node's info, as attaching, when the daemon is attaching it (its start's kept nodes, or
@@ -2044,7 +2082,9 @@ impl Router {
     }
 
     /// The rest of [`Self::session_register`], for a node attached or about to be: the session
-    /// holds the node, its room is resolved, its Session opened.
+    /// holds the node, its room is resolved, its Session opened. `_lifecycle` is the Session's
+    /// lifecycle fence, taken with its head settled.
+    #[allow(clippy::too_many_arguments)]
     async fn registered(
         &self,
         node: &NodeName,
@@ -2053,10 +2093,8 @@ impl Router {
         asked: Option<String>,
         known: bool,
         join: Option<(String, Zeroizing<String>)>,
+        _lifecycle: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<DaemonFrame, Refusal> {
-        let lifecycle = self.session_lifecycle(node, &id);
-        let _lifecycle = lifecycle.lock().await;
-        self.settle_session_head(node, &id).await;
         let previous = self
             .inner
             .account

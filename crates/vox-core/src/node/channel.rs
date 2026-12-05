@@ -1129,6 +1129,10 @@ pub struct ChannelState {
     /// irreversible authority decisions still require the sealed checked view.
     governance_display: governance::Display,
     governance_ready: bool,
+    /// When this room's creator ended it, by the creator's signed room withdrawal a board
+    /// handed this node ([`Self::take_creator_end`]). A member that missed the End entry while
+    /// the creator still held the room has no other way to learn it (ADR-052 amendment 7).
+    creator_end: Option<u64>,
     /// Completed semantic governance facts in memory (ADR-038 FX-22). Native bounded index
     /// turns rebuild this projection without retaining store snapshots or source rows.
     governance_semantic: std::sync::Mutex<governance::SemanticState>,
@@ -2393,6 +2397,7 @@ impl ChannelState {
             forks_kept: 0,
             governance_display,
             governance_ready: false,
+            creator_end: None,
             governance_semantic: std::sync::Mutex::new(governance::SemanticState::default()),
             own_behind: false,
             own_recovery: own_history::Recovery::UnknownBehind,
@@ -3075,6 +3080,7 @@ impl ChannelState {
             forks_kept,
             governance_display,
             governance_ready: false,
+            creator_end: None,
             governance_semantic: std::sync::Mutex::new(governance::SemanticState::default()),
             own_behind,
             own_recovery,
@@ -3584,6 +3590,7 @@ impl ChannelState {
             forks_kept: 0,
             governance_display,
             governance_ready: false,
+            creator_end: None,
             governance_semantic: std::sync::Mutex::new(governance::SemanticState::default()),
             own_behind: recovery.is_some(),
             own_recovery: recovery.unwrap_or(own_history::Recovery::UnknownBehind),
@@ -7674,6 +7681,9 @@ impl ChannelState {
     /// creator chose has run out — no entry for that long, by the room's own clock, at `now_ms`.
     #[must_use]
     pub fn ended(&self, now_ms: u64) -> Option<RoomEnd> {
+        if self.creator_end.is_some() {
+            return Some(RoomEnd::ByCreator);
+        }
         if !self.governance_display_current(now_ms) {
             return None;
         }
@@ -7696,7 +7706,10 @@ impl ChannelState {
     pub fn end_record(&self, store: &Store, now_ms: u64) -> Option<(Option<Digest32>, u64)> {
         match self.ended(now_ms)? {
             RoomEnd::ByCreator => {
-                let hash = self.governance_display.lifecycle.ended_by?;
+                let Some(hash) = self.governance_display.lifecycle.ended_by else {
+                    let creator = self.genesis.creator_pubkey().fingerprint();
+                    return self.creator_end.map(|at| (Some(creator), at));
+                };
                 let read = self.entries.read(store, &self.sek, &self.channel_id).ok()?;
                 let by = read.locate(&hash).ok().flatten().map(|(author, _)| author);
                 let at = read.clock(&hash).ok().flatten().unwrap_or(now_ms);
@@ -7707,6 +7720,36 @@ impl ChannelState {
                 Some((None, last.saturating_add(idle_secs.saturating_mul(1_000))))
             }
         }
+    }
+
+    /// Take the room's end from its creator's signed room withdrawal, as a board holds it: the
+    /// room is over for this node from now, and it deletes its copy
+    /// ([`Self::ended_by_board`]). Only the creator's own signature counts, as for a former
+    /// member's rejoin (`confirm_creator_end`). Whether `wire` is that. The fact is held in
+    /// memory only: a daemon that stops before the deletion takes it from its board again.
+    pub fn take_creator_end(&mut self, wire: &[u8], now_ms: u64) -> bool {
+        use crate::nat::withdraw::{BoardWithdraw, WithdrawScope};
+        let creator = self.genesis.creator_pubkey();
+        let Ok(withdrawal) = BoardWithdraw::from_wire(wire) else {
+            return false;
+        };
+        if withdrawal.channel_id != self.channel_id
+            || withdrawal.scope != WithdrawScope::Room
+            || withdrawal.author_id != creator.fingerprint()
+            || withdrawal.timestamp_ms > now_ms.saturating_add(crate::nat::store::MAX_CLOCK_SKEW_MS)
+            || withdrawal.verify(creator).is_err()
+        {
+            return false;
+        }
+        self.creator_end = Some(withdrawal.timestamp_ms);
+        true
+    }
+
+    /// Whether this room is over by its creator's withdrawal on a board and not by an End
+    /// entry in its log: there is no entry to hand on to other members before it is deleted.
+    #[must_use]
+    pub fn ended_by_board(&self) -> bool {
+        self.creator_end.is_some() && self.governance_display.lifecycle.ended_by.is_none()
     }
 
     /// The idle end this room's creator chose, in seconds, if any (V030-08).
