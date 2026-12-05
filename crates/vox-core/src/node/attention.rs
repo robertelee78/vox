@@ -244,9 +244,12 @@ pub struct Attempt {
     pub route: Digest32,
     /// Number of queued source records covered by this notice.
     pub count: u64,
-    /// Last covered ordinal; a later arrival is not retrospectively dispatched.
+    /// The newest record the ledger held when the notice was made, announced or not: only what
+    /// is queued after it can start another notice (ADR-052 amendment 6). A notice of an
+    /// earlier release holds its own last covered ordinal.
     pub through: u64,
-    /// Exact bounded source set; later rows and held sources are never included retroactively.
+    /// Exact bounded source set: what was selected, and what an earlier accepted notice still
+    /// held when this one replaced it. Rows queued later are never included retroactively.
     pub sources: Vec<Digest32>,
 }
 
@@ -296,6 +299,16 @@ pub enum Operation {
         /// Complete registered Session identity.
         session: String,
     },
+    /// Close what the conversation's saved read position has passed without showing, and say
+    /// which of `page` the node still holds queued for it (ADR-052 amendment 6).
+    Passed {
+        /// Complete registered Session identity.
+        session: String,
+        /// The saved room and the arrival in it the conversation has read to; absent only asks.
+        position: Option<([u8; 16], u64)>,
+        /// The sources asked about; at most one page.
+        page: Vec<Digest32>,
+    },
     /// Read one exact selected page under current drive authority.
     Page(Query),
     /// Reserve one notice over selected queued sources before any external write.
@@ -306,6 +319,10 @@ pub enum Operation {
         route: Digest32,
         /// Bounded exact source set; Prepare accepts six and other operations at most 64.
         sources: Vec<Digest32>,
+        /// The client has just said it can take a notice (ADR-052 amendment 6): a message
+        /// queued after a notice it accepted may then start a new one.
+        #[serde(default)]
+        renew: bool,
     },
     /// Record the exact attempt's adapter outcome; acceptance is not delivery.
     Dispatch {
@@ -369,7 +386,9 @@ impl Operation {
     pub(crate) fn session(&self) -> &str {
         match self {
             Self::Maintain | Self::Recipients { .. } => "",
-            Self::Resolve { session } | Self::Replied { session, .. } => session,
+            Self::Resolve { session }
+            | Self::Passed { session, .. }
+            | Self::Replied { session, .. } => session,
             Self::Page(query) => &query.session,
             Self::Scan { recipient, .. }
             | Self::Pending { recipient }
@@ -427,6 +446,14 @@ pub enum Reply {
     Attempt(Option<Attempt>),
     /// Exact newly or resumably reserved sources; excludes already-bound other inputs.
     Prepared(Vec<Digest32>),
+    /// Of the sources asked about, those still queued that no helper holds reserved; and the
+    /// sources this request closed as passed over.
+    Passed {
+        /// Queued and unreserved, among the sources asked about.
+        queued: Vec<Digest32>,
+        /// Closed by this request.
+        closed: Vec<Digest32>,
+    },
     /// Mutation sealed, including an idempotent no-op.
     Done,
 }

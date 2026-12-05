@@ -3357,8 +3357,8 @@ fn mp11n_returned(
 ///   and nothing of them again (`MP11 once`);
 /// - a cursor file the previous build wrote (a message id) is read once and saved as a
 ///   position: one naming carol's first post gives H and M once each; one naming M says M came
-///   back and starts again from the room's first message, bounded like any turn (`MP11 old
-///   cursor`);
+///   back and reads the room again, bounded like any turn: all of this small room, the newest
+///   of a longer one (`MP11 old cursor`);
 /// - the script's hash of M is refused in plain words, no rows (`MP11 script hash`); the
 ///   position it was printed gives H and M once each (`MP11 script position`);
 /// - a post after the restart is given once, and M not again (`MP11 allocator`).
@@ -3805,8 +3805,8 @@ fn a_message_that_comes_back_arrives_again_and_no_reader_skips_what_came_meanwhi
     );
     // A cursor file the previous build wrote holds a message id. One naming carol's first post
     // (never taken away) is read once by hash and saved as a position: the turn gives what came
-    // after it, H and M. One naming M, which came back, says so and starts again from the room's
-    // first message, bounded like any turn.
+    // after it, H and M. One naming M, which came back, says so and reads the room again,
+    // bounded like any turn: this room is shorter than a turn, so from its first message.
     let room_key = vox_core::node::link::b32_encode(&cid);
     let legacy = |session: &str, hash: &str| {
         let file = dave.paths.cursor_file(&room_key, session);
@@ -3838,18 +3838,18 @@ fn a_message_that_comes_back_arrives_again_and_no_reader_skips_what_came_meanwhi
         .and_then(|l| back.find(l));
     assert!(
         matches!((said, first_row), (Some(s), Some(r)) if s < r)
-            && back.contains("so this starts again from the room's first message.)")
+            && back.contains("so this shows the room's newest messages.)")
             && back.contains("harness: ready")
             && back.matches(meanwhile).count() == 1
             && back.matches(gone).count() == 1
             && back_saved.starts_with('@'),
         "PRODUCT [MP11 old cursor]: a previous build's cursor naming M, which came back, must say \
-         so before the room's first message and start from there, H and M once each, and be \
-         saved as a position: {back_saved:?} {back}"
+         so before the first message it shows and read the room again, H and M once each, and \
+         be saved as a position: {back_saved:?} {back}"
     );
     println!(
         "[proof] previous build's cursors: carol's first post read once by hash, saved as {}; \
-         M's said it came back and started again from the room's first message, saved as {}:\n{back}",
+         M's said it came back and read the room again, saved as {}:\n{back}",
         kept_saved.lines().next().unwrap_or_default(),
         back_saved.lines().next().unwrap_or_default()
     );

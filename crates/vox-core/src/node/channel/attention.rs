@@ -330,6 +330,35 @@ impl ChannelState {
         }
         let paused = self.room_pause().paused;
         let cutoff = self.pause_resume_after();
+        // **A passed-over message is closed, not announced** (ADR-052 amendment 6). A position
+        // of another saved room says nothing of this one's arrivals. The ledger's recorded
+        // arrival is only where the search starts: each candidate's arrival is read again
+        // here, since a message that was removed and came back arrives anew.
+        let passed = if let Operation::Passed { position, page, .. } = &operation {
+            if page.len() > PAGE_SIZE {
+                return Err("attention operation exceeds one page".into());
+            }
+            let at = position
+                .filter(|(room, _)| *room == instance)
+                .map(|(_, arrival)| arrival);
+            let mut current = Vec::new();
+            if let Some(at) = at {
+                let candidates = {
+                    let snapshot = store.snapshot().map_err(|e| e.to_string())?;
+                    Ledger::snapshot(&snapshot, &self.sek, self.channel_id, instance)
+                        .and_then(|ledger| ledger.passed_candidates(&recipient, page, at))
+                        .map_err(|e| e.to_string())?
+                };
+                for source in candidates {
+                    if let Some(row) = self.attention_row(store, source, now)? {
+                        current.push((source, row.arrival));
+                    }
+                }
+            }
+            at.map(|at| (at, current))
+        } else {
+            None
+        };
         let apply = move |ledger: &mut Ledger<'_, '_>| -> Result<Reply> {
             Ok(match operation {
                 Operation::Resolve { .. } => {
@@ -339,6 +368,16 @@ impl ChannelState {
                         notice_pending: ledger.notice_pending(&recipient)?,
                         woke: ledger.woke(&recipient)?,
                         recipient: recipient.clone(),
+                    }
+                }
+                Operation::Passed { page, .. } => {
+                    let closed = match &passed {
+                        Some((at, current)) => ledger.pass(&recipient, current, *at, now)?,
+                        None => Vec::new(),
+                    };
+                    Reply::Passed {
+                        queued: ledger.queued_of(&recipient, &page)?,
+                        closed,
                     }
                 }
                 Operation::Pending { .. } => {
@@ -360,13 +399,13 @@ impl ChannelState {
                 | Operation::Page(_) => {
                     return Err(Error::Profile("unexpected attention operation"))
                 }
-                Operation::Begin { route, .. } => {
+                Operation::Begin { route, renew, .. } => {
                     let eligible: Vec<_> = readable
                         .iter()
                         .filter(|(_, arrival, urgent)| !paused && (*urgent || *arrival > cutoff))
                         .map(|(hash, _, _)| *hash)
                         .collect();
-                    Reply::Attempt(ledger.begin(&recipient, route, &eligible)?)
+                    Reply::Attempt(ledger.begin(&recipient, route, &eligible, renew)?)
                 }
                 Operation::Dispatch { attempt, outcome } => {
                     ledger.dispatch(&attempt, outcome)?;

@@ -90,9 +90,10 @@
 //!     the session's question is never announced, and a real answer after them counts one.
 //!
 //! (8) of the first test: sixty older messages and one urgent, more than one turn's 50: the turn
-//! the wake starts shows the urgent one first and 49 others, a second urgent wake counts only the
-//! new one (the first was shown ahead of the cursor), and over three turns every message is shown
-//! exactly once.
+//! the wake starts shows the urgent one first and the 49 newest of the others, and says the
+//! eleven older ones are passed over (ADR-052 amendment 6); a second urgent wake counts only
+//! the new one; and over three turns what was shown is shown exactly once and what was passed
+//! over is not shown at all.
 //!
 //! `two_sessions_answering_each_other_stop_being_told_at_the_hop_budget` (ADR-020 §9): a session
 //! on each node answers every answer it is told of. Each answer spends a hop, and an answer with
@@ -108,8 +109,9 @@
 //! than the cursor (V030-15 (7), V030-20 (6)); no outstanding-notice rule (V030-15 (6)); no idle
 //! gate (V030-20 (1)); no generation, so a fresh reply is not announced (V030-20 (5)); the
 //! series held in memory (V030-20 (4)); a reply announced with no hops left (the exchange runs to
-//! its bound of twenty rounds); and the delivered-ahead record never written, ignored by the
-//! drain, ignored by the count, or a cursor moved past rows not shown ((8)). An urgent broadcast let wake
+//! its bound of twenty rounds); and, for (8), the turn reading the page after its cursor rather
+//! than the room's last, the urgent message not put first, the cursor left where it was, or a
+//! passed-over message shown on a later turn. An urgent broadcast let wake
 //! goes red at (10): the rule is held in three places, so the mutant drops all three (the empty-`to`
 //! checks in `node_tasks::may_wake` and `judge`, and `Envelope::may_interrupt` taking a broadcast as
 //! addressed); dropping it from `may_wake` alone stays green, as `judge` still refuses. The pre-F15 loop — the daemon judging only `NewEntry` —
@@ -877,9 +879,10 @@ fn an_urgent_message_from_another_node_interrupts_its_addressee() {
         ),
     );
 
-    // ---- (8) a bounded read shows the urgent message first, and loses nothing behind it ----
+    // ---- (8) a bounded read shows the urgent message first, then the room's newest ----
     // Sixty older messages and one urgent: more than one turn's 50. The turn the wake starts
-    // shows the urgent one first and 49 of the others; the next shows the rest. Each once.
+    // shows the urgent one first and the 49 newest of the others, and says in one line that the
+    // older ones are not shown and do not follow (ADR-052 amendment 6). No later turn shows them.
     let _ = turn("catch up");
     let _ = collect(&inbox, Duration::from_secs(3), |_| false);
     // Alice's session posts them: a person's bare posts would each be offered (RA-1).
@@ -915,24 +918,28 @@ fn an_urgent_message_from_another_node_interrupts_its_addressee() {
             .count()
     };
     let first_row = turn1.lines().find(|l| l.starts_with('[')).unwrap_or("");
+    let passed_over =
+        "older unread message(s) in this room are not shown and will not be shown later";
     println!(
-        "[proof] (8) turn 1: the urgent message first {}, older messages {}, said the rest \
-         follow {}",
+        "[proof] (8) turn 1: the urgent message first {}, other messages {}, said the older \
+         ones are passed over {}",
         first_row.contains("CANARY-AHEAD-1"),
         bulk(&turn1),
-        turn1.contains("more unread message(s) in this room not shown")
+        turn1.contains(passed_over)
     );
     assert!(
-        turn1.contains("more unread message(s) in this room not shown"),
-        "PRODUCT (staging) (8): the first read must be bounded, or nothing is shown ahead of the cursor: \
+        turn1.contains(passed_over),
+        "PRODUCT (staging) (8): the first read must be bounded and say what it passes over: \
          {turn1}"
     );
+    // The 49 others it shows are the newest: BULK-11 to BULK-59.
+    let newest = (11..60).all(|i| turn1.contains(&format!("BULK-{i:02}-ROW")));
     check(
         &mut failures,
-        first_row.contains("CANARY-AHEAD-1") && bulk(&turn1) == 49,
+        first_row.contains("CANARY-AHEAD-1") && bulk(&turn1) == 49 && newest,
         format!(
-            "PRODUCT (8): a bounded read must show the urgent message first, then 49 older ones: \
-             {turn1}"
+            "PRODUCT (8): a bounded read must show the urgent message first, then the 49 newest \
+             of the others: {turn1}"
         ),
     );
     // A second urgent message: the first was already shown, so the wake counts one.
@@ -958,27 +965,33 @@ fn an_urgent_message_from_another_node_interrupts_its_addressee() {
     let turn2 = turn(w2.first().map_or("go on", String::as_str));
     let turn3 = turn("and again");
     let all3 = format!("{turn1}\n{turn2}\n{turn3}");
-    let once: Vec<String> = (0..60)
+    let once: Vec<String> = (11..60)
         .map(|i| format!("BULK-{i:02}-ROW"))
         .chain(["CANARY-AHEAD-1".to_owned(), "CANARY-AHEAD-2".to_owned()])
         .filter(|m| all3.matches(m.as_str()).count() != 1)
         .collect();
+    let followed: Vec<String> = (0..11)
+        .map(|i| format!("BULK-{i:02}-ROW"))
+        .filter(|m| all3.contains(m.as_str()))
+        .collect();
     println!(
-        "[proof] (8) over three turns: turn 2 older {}, turn 3 older {}; messages not shown \
-         exactly once: {once:?}",
+        "[proof] (8) over three turns: turn 2 others {}, turn 3 others {}; shown messages not \
+         shown exactly once: {once:?}; passed-over messages shown after all: {followed:?}",
         bulk(&turn2),
         bulk(&turn3)
     );
     check(
         &mut failures,
         once.is_empty()
+            && followed.is_empty()
             && turn2
                 .lines()
                 .find(|l| l.starts_with('['))
                 .is_some_and(|l| l.contains("CANARY-AHEAD-2")),
         format!(
-            "PRODUCT (8): every message must be shown exactly once over the turns, the new \
-             urgent one first; not once: {once:?}; turn 2: {turn2}; turn 3: {turn3}"
+            "PRODUCT (8): what a turn shows must be shown exactly once over the turns, the new \
+             urgent one first, and what it passed over must not follow; not once: {once:?}; \
+             followed: {followed:?}; turn 2: {turn2}; turn 3: {turn3}"
         ),
     );
 

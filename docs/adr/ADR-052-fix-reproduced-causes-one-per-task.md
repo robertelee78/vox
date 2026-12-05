@@ -911,21 +911,29 @@ is not great", then "I need you to fully root cause why", and, with the cause re
      backlog messages 49 to 98, and two further posts wake nothing. On the Mac, deliveries
      with no prompt numbered 81 on 2026-12-02, each while 11 or fewer were unread, and none on
      12-03, 12-04 or 12-05; beast shows the same.
-  3. *A wake whose turn ends without delivering is followed by no wake.* Reproduced on the
-     published v0.4.40: a conversation level with the room is woken by a post, Esc ends that
-     turn, and a second post 30 s later wakes nothing in 45 s. The next prompt shows both
-     posts under amendment 4's line, and the post after that wakes at once. On the Mac, a
-     wake at 2026-12-02 09:06:02Z ran a turn that carried no room news, and the conversation
-     was not woken again before its next prompt at 15:18Z, by when 86 were unread; which
-     fault left that turn without news is not established.
+  3. *A wake whose turn delivers nothing is followed by no wake.* Reproduced on the
+     published v0.4.40, two ways, each on a conversation level with the room.
+     (a) The helper that prepares the turn's news fails before it prints anything (staged:
+     it exits 1). The woken turn runs with no room news, and a second post 30 s later wakes
+     nothing in 60 s. On the Mac, a wake at 2026-12-02 09:06:02Z ran such a turn, and the
+     conversation was not woken again before its next prompt at 15:18Z, by when 86 were
+     unread; which fault left that turn without news is not established.
+     (b) Esc ends the woken turn, and a second post wakes nothing in 45 s; the next prompt
+     shows both posts under amendment 4's line. Two things hold it. OMP itself starts no
+     turn for a wake after a turn the person stopped, until the person types: its documented
+     rule ("user-interrupt auto-resume suppression"), which Vox does not override. And the
+     stopped turn's helper, given no decision, leaves its reservation in the node until the
+     conversation's next helper settles it (amendment 4, decided 1), which is the next
+     prompt: the attention report reads "hook context publication receipt is unconfirmed",
+     and a failed model request leaves the same.
   4. *One rule is under 2 and 3.* The node keeps a queue, per conversation, of the messages
      that deserve its attention (a person's post, an `ask` or `assign` addressed to it, an
      urgent addressed message, an answer to its own post), and announces them with a notice.
      A notice is cleared only when the conversation's hook reports each announced message
-     as shown; until then no other notice is sent, with no limit of time
-     (`attention/ledger.rs` `begin`, `reconcile_attempt`). The hook chooses what to show from
-     its read position, not from what was announced, and reads past its page only for urgent
-     messages and replies (`wake.rs` `wakes`).
+     as shown; until then, and while any helper's reservation stands, no other notice is
+     sent, with no limit of time (`attention/ledger.rs` `begin`, `reconcile_attempt`). The
+     hook chooses what to show from its read position, not from what was announced, and
+     reads past its page only for urgent messages and replies (`wake.rs` `wakes`).
   5. *Every state in which a conversation is sent no automatic news*, from the code, with
      what was seen of each:
 
@@ -933,10 +941,12 @@ is not great", then "I need you to fully root cause why", and, with the cause re
      |---|---|---|---|
      | The conversation is behind | found 1 | measured, both machines | decided 1 to 3 |
      | A notice's messages were not shown | found 2 | reproduced, two versions | decided 1, 2, 4 |
-     | A notice's turn delivered nothing | found 3: Esc, a failed model request, a helper that failed | reproduced (Esc) | decided 6 |
+     | A notice's turn delivered nothing | found 3 (a): a helper that failed | reproduced (staged) | decided 6 |
+     | A turn ended with no decision | found 3 (b): the turn was stopped, or its model request failed; the reservation waits for the next helper | reproduced (Esc) | decided 7 |
+     | The person stopped the turn | OMP starts no turn for a wake until the person types | reproduced (Esc) | OMP's rule; unchanged |
      | More was announced than one turn holds | the rest stay announced until the next turn | not seen | decided 2, 6 |
      | A queued message the hook counts rather than shows | the node and the hook disagree on one row | not seen | decided 4 |
-     | A helper reserved messages and never reported | killed between its reservation and its receipt | not seen; amendment 4 settles it at the next helper | unchanged |
+     | A helper reserved messages and was killed | killed between its reservation and its receipt | not seen; amendment 4 settles it at the next helper | unchanged |
      | The client refused a notice, or was not reached | held until the client's route changes | not seen | unchanged |
      | The client cannot take a notice now | it holds one already, or is not registered; clears by itself | not seen to last | unchanged |
      | A notice whose acceptance is unknown | every Claude Code notice until its hook runs; a lost acknowledgment | not measured | unchanged |
@@ -977,13 +987,16 @@ is not great", then "I need you to fully root cause why", and, with the cause re
      than a page has arrived by then, that turn takes the last page like any other, and
      what it passes over is passed over: the newest page wins over an older message, queued
      or not. The hook learns what is queued from the node, for the rows of its page, in one
-     request.
+     request; when the node cannot say, the turn shows no room news and its position does
+     not move, rather than take a queued message for an ordinary one.
   3. *One line says what was passed over.* Before the room's messages, in Vox's own words:
      how many unread messages are not shown, and the exact `vox room read` command that
      reads them from the position the conversation had. The count is of every message
      after that position that the turn passes over, wherever it sits among those shown. It
      includes the conversation's own posts among them, and leaves out what an earlier turn
-     had already shown ahead of the position and the room still holds.
+     had already shown ahead of the position and the room still holds. When the node cannot
+     give the count, the turn shows no room news and its position does not move. When
+     nothing in the page read is news to the conversation, the line is said by itself.
   4. *A passed-over message is closed, not announced.* A queued message whose arrival in
      the saved room is at or before the conversation's saved position, and which no helper
      holds reserved, will not be shown by a later turn. The node MUST close it as not shown
@@ -1009,15 +1022,23 @@ is not great", then "I need you to fully root cause why", and, with the cause re
      another message is queued past that mark, and otherwise by the next one. A notice
      whose acceptance is unknown holds everything back, as today, and so does every notice
      to a client that does not say (OpenCode, Claude Code).
-  7. *Removed.* The read past the page for urgent messages and replies, the reading on
+  7. *A turn that ends with no decision is settled at once.* The helper that waited for the
+     turn's decision and is given none (the turn was stopped, its model request failed)
+     MUST settle the delivery itself, as amendment 4's decided 1 has the next helper do: it
+     holds the preparation lock that helper would take, so it cancels the reservations,
+     removes the record and leaves the line for the next news. A helper that cannot settle
+     leaves the record for the next one, as before. After a turn the person stopped, OMP
+     still starts no turn until the person types.
+  8. *Removed.* The read past the page for urgent messages and replies, the reading on
      through pages of the conversation's own posts, and the line "Urgent delivery is waiting
      for the ordinary backlog": decided 1 leaves nothing unread past the page.
-  8. *Conversations stopped today.* No record is rewritten. An OMP conversation held by an
+  9. *Conversations stopped today.* No record is rewritten. An OMP conversation held by an
      accepted notice is woken as decided 6 says; any conversation reads at its next prompt.
      Either turn shows the newest (decided 1), and what it passed over is closed (decided
      4).
 - **Not in this amendment.** The rollback of ADR-014 M-29d: the decider, 2026-12-05, "let's
-  move all the rollback to not do". Claude Code and OpenCode under decided 6: a Claude Code
+  move all the rollback to not do". Waking a conversation after the person stopped its turn:
+  OMP's rule, and the person's Esc. Claude Code and OpenCode under decided 6: a Claude Code
   notice has no acceptance receipt, and OpenCode's client does not say whether it can take
   a notice now, so a second notice could meet the first in the client; what a failed turn
   leaves in either was not measured, and both stay as they are. A notice that is over once
@@ -1025,19 +1046,50 @@ is not great", then "I need you to fully root cause why", and, with the cause re
   notice: elapsed time is not a verdict (ADR-018). Starting a
   turn again after it was stopped or failed, with no new message: it would repeat a failing
   turn without end. Saying how many of the passed-over messages were addressed to the
-  conversation: the line names the command that reads them. The three unchanged states of
-  found 5 that were not seen (a reservation never reported, a refused or unreached client, a
+  conversation: the line names the command that reads them. The unchanged states of found 5
+  that were not seen (a helper killed with a reservation, a refused or unreached client, a
   refused history read): traced, nothing changed (RG-0).
-- **Proof.** A spike, run and reported, not committed (ADR-018), with real OMP on the scratch
-  profile. The reds are found 2 and 3 on the published v0.4.40. The greens are to be obtained
-  on the fixed build: a new conversation in a room of 250 messages is shown the newest and
-  the line on its first turn; a post then wakes it and is shown, and a second post wakes it
-  again; Esc during a woken turn, then a post, wakes it, and that turn shows both posts under
-  amendment 4's line; a conversation the published v0.4.40 left held is woken under the
-  fixed build; and the attention report shows a passed-over message closed with its reason,
-  with no notice sent for it. In the repository, the proofs that read the
-  old closing line are to assert the new one, each run once, and amendment 5's OMP proof is
-  to be run once, since this changes the hook.
+- **Proof.** A spike, run and reported, not committed (ADR-018): real OMP 19.4.4 on the
+  scratch profile, the shipped extension (unchanged by this amendment), the candidate `vox`
+  0.4.41. The reds are found 2 and 3 on the published v0.4.40. The greens, each run once on
+  the candidate:
+  1. A new conversation in a room of 345 messages: its first turn shows the newest 50 under
+     "295 older unread message(s) in this room are not shown and will not be shown later",
+     with the `vox room read` command.
+  2. A post then wakes it in under a second and is shown alone; a second post the same.
+  3. A conversation the published v0.4.40 left held (woken once, shown backlog, a second
+     post unannounced), its daemon then replaced by the candidate while OMP stays open, no
+     prompt and no post: woken by itself 7 s after the new daemon starts, shown the two held
+     posts first and then the newest, under "199 older unread". A conversation that was
+     closed and resumed instead is a new Session, as before: it reads at its next prompt.
+  4. A woken turn whose helper fails (found 3 (a)): no turn starts by itself in the next
+     30 s; a second post wakes the conversation in under a second and that turn shows both.
+  5. Esc during a woken turn (found 3 (b)): the attention report then reads plain "Queued",
+     no longer "receipt is unconfirmed"; a second post is announced and OMP starts no turn
+     for it; the next prompt shows both posts under amendment 4's line.
+  6. Sixty posts during one 40 s tool: at the step's end the turn shows the newest 50 and
+     "10 older unread"; afterwards the report holds no queued message and no turn starts by
+     itself in 25 s. A closed message is removed from the report by the ledger's ordinary
+     cleanup, so its reason was not read there.
+  In the repository, `agent_hook_proof.rs`, `remote_interrupt_proof.rs` and
+  `a_room_can_be_left_and_ended_proof.rs` assert the new line and the new order where they
+  read the old, each run once and green. Mutants, each red on its own claim: the turn reads
+  the page after its position instead of the room's last (`agent_hook_proof` (2): 1 older
+  said, not 70); the newest give way instead of the oldest (`agent_hook_proof` (3):
+  OVERSIZE-00 to 05 shown, not 04 to 09); nothing goes first (`remote_interrupt_proof` (8)
+  and (5): the urgent message is not the first row).
+- **Review.** Independent, of another model family (GPT-6.1-Sol; this text and the source;
+  it ran nothing). The design, four rounds, twelve required changes, each made, then
+  approved: a notice records the newest record of its time and not its own last; the last
+  page is found by rows with bounded reads; the newest page wins over an older queued
+  message; a message's arrival is read again before it is closed; shown-ahead entries
+  behind a new position are dropped and only the retained ones leave the count; a merged
+  notice names all its senders; the renewed notice is for OMP only. The code, three rounds,
+  six required changes, each made, then approved: a turn that passes messages over with
+  nothing in its page being news says the line by itself, on a turn a notice started too;
+  a failure to learn what is queued, or to count, stops the turn's news with its position
+  unmoved; saved shown-ahead entries are handled in bounded batches; the oversized claim
+  tells the newest from the oldest.
 
 ## Links
 

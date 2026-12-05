@@ -242,18 +242,48 @@ async fn watch_for_interrupts(node: NodeHandle, paths: Paths) {
                     Ok(Reply::Page(page)) => page,
                     _ => continue,
                 };
-                let sources: Vec<_> = page
+                let mut sources: Vec<_> = page
                     .rows
                     .iter()
                     .filter(|row| {
                         row.state == State::Queued
                             && matches!(row.wait, None | Some(Wait::AdapterUnavailable))
                     })
-                    .map(|row| row.source)
+                    .map(|row| (row.source, row.arrival))
                     .collect();
                 if sources.is_empty() {
                     continue;
                 }
+                // **A passed-over message is closed, not announced** (ADR-052 amendment 6):
+                // what the conversation's saved position has passed is not shown by a later
+                // turn, so a notice for it would start a turn with nothing to show.
+                if let Some(at) =
+                    crate::agent_hook::saved_position(&paths, &room_text, &recipient.session)
+                        .filter(|at| {
+                            at.instance == recipient.instance
+                                && sources.iter().any(|(_, arrival)| *arrival <= at.arrival)
+                        })
+                {
+                    if let Ok(Reply::Passed { closed, .. }) = node
+                        .attention(
+                            room,
+                            owner,
+                            Some(recipient.instance),
+                            Operation::Passed {
+                                session: recipient.session.clone(),
+                                position: Some((at.instance, at.arrival)),
+                                page: sources.iter().map(|(source, _)| *source).collect(),
+                            },
+                        )
+                        .await
+                    {
+                        sources.retain(|(source, _)| !closed.contains(source));
+                    }
+                    if sources.is_empty() {
+                        continue;
+                    }
+                }
+                let sources: Vec<_> = sources.into_iter().map(|(source, _)| source).collect();
                 let (node, paths, history, expected_pause) =
                     (node.clone(), paths.clone(), history.clone(), detail.pause);
                 // A freed adapter slot goes first to the next room. A slow client lookup
@@ -303,11 +333,21 @@ async fn watch_for_interrupts(node: NodeHandle, paths: Paths) {
                         }
                     }
                     let sources = authors.iter().map(|(source, _)| *source).collect();
+                    // OMP's client says, when asked, whether it can take a notice now; only
+                    // then may a newer message start a notice past one it accepted.
                     let attempt = match node.attention(room, owner, Some(recipient.instance),
-                        Operation::Begin { recipient: recipient.clone(), route: route.route, sources }).await {
+                        Operation::Begin { recipient: recipient.clone(), route: route.route, sources, renew: session.harness == "omp" }).await {
                         Ok(Reply::Attempt(Some(attempt))) => attempt,
                         _ => return,
                     };
+                    // A notice that took an earlier one's messages with it names their senders too.
+                    for source in &attempt.sources {
+                        if authors.iter().all(|(known, _)| known != source) {
+                            if let Ok(Some(row)) = history.notice_exact(room, *source).await {
+                                authors.push((*source, row.row.author));
+                            }
+                        }
+                    }
                     let text = {
                         let view = node.view();
                         let senders: std::collections::BTreeSet<_> = authors.iter()

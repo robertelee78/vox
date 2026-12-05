@@ -785,36 +785,109 @@ fn omp_decision() -> Result<bool, AppError> {
     }
 }
 
-/// A sealed attention notice, rather than a timeout, selects the existing urgent-ahead path.
-async fn notice_pending(
+/// Which of `page` the node holds queued for this conversation, having closed what `position`
+/// has passed without showing (ADR-052 amendment 6): no later turn shows that, so no notice is
+/// to announce it.
+///
+/// Nothing is queued for a manual or headless hook (it has no Session here) or an opening not
+/// yet folded: the turn takes its room news regardless. Any other failure is an error, not an
+/// empty answer: a queued message taken for an ordinary one could be passed over for room.
+async fn queued_here(
     paths: &Paths,
     room: Digest32,
     owner: Option<Digest32>,
     session: &str,
-) -> Result<bool, AppError> {
-    let Some(owner) = owner else {
-        return Ok(false);
-    };
+    position: Option<HistoryCursor>,
+    page: Vec<Digest32>,
+) -> Result<Vec<Digest32>, AppError> {
     use vox_core::node::attention::{local, Operation, Reply};
+    let Some(owner) = owner else {
+        return Ok(Vec::new());
+    };
     let at = crate::client::one_shot(paths)?;
     match local(
         &at,
         owner,
         room,
         None,
-        Operation::Resolve {
+        Operation::Passed {
             session: session.into(),
+            position: position.map(|at| (at.instance, at.arrival)),
+            page,
         },
     )
     .await
     {
-        Ok(Reply::Resolved { notice_pending, .. }) => Ok(notice_pending),
-        // Manual/headless hooks have no private Session obligation, but still read room news.
-        Err(reason) if not_a_recipient(&reason) => Ok(false),
+        Ok(Reply::Passed { queued, .. }) => Ok(queued),
+        Err(reason) if not_a_recipient(&reason) => Ok(Vec::new()),
         Err(reason) => Err(AppError::Usage(reason)),
-        _ => Err(AppError::Usage(
-            "unexpected attention reservation answer".into(),
-        )),
+        _ => Err(AppError::Usage("unexpected attention answer".into())),
+    }
+}
+
+/// The last `want` rows the room holds after `floor`, which more than `want` rows follow
+/// (ADR-052 amendment 6).
+///
+/// Arrival numbers have gaps, so the page is found by rows, never by subtracting arrivals, and
+/// with reads of at most `want` rows each, never the backlog: the fewer rows follow a start
+/// the later it is, so the latest start that `want` rows still follow is backed off to from
+/// the room's newest arrival and then bisected. One read when nothing near the head is gone.
+async fn last_page(
+    client: &mut IpcClient,
+    channel_id: Digest32,
+    floor: HistoryCursor,
+    want: usize,
+) -> Result<Vec<vox_core::node::api::MessageRow>, AppError> {
+    let head = match client
+        .request(&Request::ArrivalHead { channel_id })
+        .await
+        .map_err(|e| AppError::Usage(e.to_string()))?
+    {
+        Frame::ArrivalHead { head } => head,
+        other => return Err(crate::client::unexpected(&other)),
+    };
+    if head.instance != floor.instance {
+        return Err(AppError::Usage(
+            "the saved room changed while selecting hook news; retry".into(),
+        ));
+    }
+    let at = |arrival| HistoryCursor {
+        instance: floor.instance,
+        arrival,
+    };
+    // `want` rows follow `lo`; fewer follow `hi`. `found` is the page read at `lo`.
+    let (mut lo, mut hi) = (floor.arrival, head.arrival);
+    let mut found = None;
+    let mut step = want as u64;
+    while found.is_none() {
+        let start = head.arrival.saturating_sub(step);
+        if start <= lo {
+            break;
+        }
+        let rows = next_arrivals(client, channel_id, at(start), want)
+            .await?
+            .rows;
+        if rows.len() >= want {
+            lo = start;
+            found = Some(rows);
+        } else {
+            hi = start;
+            step = step.saturating_mul(2);
+        }
+    }
+    while hi.saturating_sub(lo) > 1 {
+        let mid = lo + (hi - lo) / 2;
+        let rows = next_arrivals(client, channel_id, at(mid), want).await?.rows;
+        if rows.len() >= want {
+            lo = mid;
+            found = Some(rows);
+        } else {
+            hi = mid;
+        }
+    }
+    match found {
+        Some(rows) => Ok(rows),
+        None => Ok(next_arrivals(client, channel_id, at(lo), want).await?.rows),
     }
 }
 
@@ -836,6 +909,14 @@ pub(crate) fn load_cursor(paths: &Paths, room: &str, session: &str) -> Option<Si
     SavedHashes::open(&paths.cursor_file(room, session), true, false)
         .ok()?
         .cursor
+}
+
+/// Where this session's hook has read to in `room`, when it is saved as a position.
+pub(crate) fn saved_position(paths: &Paths, room: &str, session: &str) -> Option<HistoryCursor> {
+    match load_cursor(paths, room, session)? {
+        Since::At(at) => Some(at),
+        Since::Message(_) => None,
+    }
 }
 
 /// A pinned view of the existing fixed-width hash lines on disk. Atomic replacement keeps
@@ -993,12 +1074,14 @@ impl SavedHashes {
 
     /// Merge a bounded change into the existing sorted file with fixed I/O buffers. No
     /// unexamined ID is discarded. Only a complete synced replacement advances durable state.
+    /// With `keep`, an existing ID stays only if it is in that bounded set.
     fn merge(
         &self,
         path: &std::path::Path,
         cursor: Option<Since>,
         add: &std::collections::BTreeSet<Digest32>,
         remove: &std::collections::BTreeSet<Digest32>,
+        keep: Option<&std::collections::BTreeSet<Digest32>>,
     ) -> std::io::Result<()> {
         use std::io::{BufReader, BufWriter, Seek as _, SeekFrom, Write as _};
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -1019,7 +1102,7 @@ impl SavedHashes {
                 "saved hook state changed while selecting; retry",
             ));
         }
-        if self.cursor == cursor && add.is_empty() && remove.is_empty() {
+        if self.cursor == cursor && add.is_empty() && remove.is_empty() && keep.is_none() {
             return Ok(());
         }
         let mut next = tempfile::NamedTempFile::new_in(parent)?;
@@ -1063,7 +1146,7 @@ impl SavedHashes {
                     if additions.peek() == Some(&hash) {
                         additions.next();
                     }
-                    if remove.contains(&hash) {
+                    if remove.contains(&hash) || keep.is_some_and(|keep| !keep.contains(&hash)) {
                         changed = true;
                     } else {
                         out.write_all(&line)?;
@@ -1105,6 +1188,7 @@ pub(crate) fn delivered_ahead(
 }
 
 /// Cursor and exact ahead changes share one atomic file replacement, after output.
+#[allow(clippy::too_many_arguments)]
 fn save_read(
     paths: &Paths,
     room: &str,
@@ -1113,8 +1197,9 @@ fn save_read(
     ahead: &SavedHashes,
     add: &std::collections::BTreeSet<Digest32>,
     remove: &std::collections::BTreeSet<Digest32>,
+    keep: Option<&std::collections::BTreeSet<Digest32>>,
 ) -> std::io::Result<()> {
-    ahead.merge(&paths.cursor_file(room, session), cursor, add, remove)
+    ahead.merge(&paths.cursor_file(room, session), cursor, add, remove, keep)
 }
 
 /// Where a session records the claims it held at its last drain (ADR-021 M21.9): under
@@ -1898,6 +1983,7 @@ const SKIPPED_RESERVE: usize = 512;
 /// How much of a turn's bound (PRD-001 D9) is left, shared between the rooms with news.
 ///
 /// The bound is on everything injected, headings and notes included, not only the messages.
+#[derive(Clone)]
 struct Budget {
     /// Messages still allowed this turn, of [`MAX_INJECTED_MESSAGES`].
     messages: usize,
@@ -1953,10 +2039,12 @@ impl Budget {
 /// With claude-haiku-4-5: 0 refusals either way, unasked posts 1 → 0.
 ///
 /// **Bounded, in the order given, and never silent about the rest.** At most
-/// [`MAX_INJECTED_MESSAGES`] messages and [`MAX_INJECTED_BYTES`] of text go in; what
-/// does not fit is counted in a closing line ([`rest_line`]) and delivered on the next turn,
-/// because the cursor advances only past what was shown. The caller orders `rows`: what is owed
-/// to this session first, then the rest oldest first.
+/// [`MAX_INJECTED_MESSAGES`] messages and [`MAX_INJECTED_BYTES`] of text go in. The caller
+/// orders `rows`, what is owed to this session first and then the rest oldest first, and
+/// has already let the oldest of the rest give way until they fit (ADR-052 amendment 6): what
+/// gave way is `earlier`, said in one line and not shown later. Only when what is owed does
+/// not fit by itself is anything left for the next turn, counted in a closing line
+/// ([`rest_line`]), the cursor then advancing only past what was shown.
 ///
 /// **Every room the node holds, each under its own heading** (V210-163). The bound is for the
 /// whole turn, not per room: each room with news gets a fair share of it, and a room whose first
@@ -1973,7 +2061,8 @@ impl Budget {
 ///
 /// Returns the room's section and how many of `rows` it carries, shown or counted, which may be
 /// none.
-/// `beyond` is how many rows wait past those read, counted by the node: they are new too.
+/// `earlier` is how many unread messages this turn passes over (ADR-052 amendment 6), said in
+/// one line with the command that reads them from `since`, the position the session had.
 /// `cursor_after` is where the session's cursor stands once the first `n` of `rows` are shown,
 /// for the closing line's `--since`: `rows` are not in the room's order when some are owed.
 #[allow(clippy::too_many_arguments)]
@@ -1982,7 +2071,8 @@ fn render(
     room_label: &str,
     node: &str,
     rows: &[vox_core::node::api::MessageRow],
-    beyond: usize,
+    earlier: usize,
+    since: Option<HistoryCursor>,
     notice: Option<&str>,
     me: Option<&Digest32>,
     reader: &Reader,
@@ -1990,7 +2080,10 @@ fn render(
     budget: &mut Budget,
     cursor_after: &dyn Fn(usize) -> Option<HistoryCursor>,
 ) -> (String, usize) {
-    let mut out = format!("\nIn room {room}, {} new:\n", rows.len() + beyond);
+    let mut out = format!("\nIn room {room}, {} new:\n", rows.len() + earlier);
+    if earlier > 0 {
+        out.push_str(&earlier_line(earlier, room_label, node, since));
+    }
     if let Some(n) = notice {
         out.push_str(n);
         out.push('\n');
@@ -2071,7 +2164,7 @@ fn render(
             "{other_threads} reply(s) in other threads, not shown; `{read}` has them\n"
         ));
     }
-    let rest = rows.len() - shown + beyond;
+    let rest = rows.len() - shown;
     if rest > 0 {
         out.push_str(&rest_line(room_label, node, rest, cursor_after(shown)));
     }
@@ -2080,10 +2173,36 @@ fn render(
     (out, shown)
 }
 
-/// The closing line for `rest` messages a bounded drain had no room for: they follow on the next
-/// turn, and `vox room read` has them now, from the session's position `since`.
+/// The closing line for `rest` messages a bounded drain had no room for, when what is for this
+/// session did not fit by itself: they follow on the next turn, and `vox room read` has them
+/// now, from the session's position `since`.
 fn rest_line(room_label: &str, node: &str, rest: usize, since: Option<HistoryCursor>) -> String {
-    let read = match since {
+    format!(
+        "-- {rest} more unread message(s) in this room not shown; they follow on the next turn \
+         (`{}` has them now) --\n",
+        read_from(room_label, node, since)
+    )
+}
+
+/// The line for `earlier` unread messages a turn passes over (ADR-052 amendment 6): not shown
+/// now, nor on a later turn, and `vox room read` has them, from the position `since` the
+/// session had.
+fn earlier_line(
+    earlier: usize,
+    room_label: &str,
+    node: &str,
+    since: Option<HistoryCursor>,
+) -> String {
+    format!(
+        "-- {earlier} older unread message(s) in this room are not shown and will not be shown \
+         later; `{}` has them --\n",
+        read_from(room_label, node, since)
+    )
+}
+
+/// The command that reads a room from the position `since`, or all of it with none.
+fn read_from(room_label: &str, node: &str, since: Option<HistoryCursor>) -> String {
+    match since {
         Some(c) => vox_text::shell::node_command(
             &[
                 "vox",
@@ -2096,11 +2215,7 @@ fn rest_line(room_label: &str, node: &str, rest: usize, since: Option<HistoryCur
             node,
         ),
         None => vox_text::shell::node_command(&["vox", "room", "read", room_label], node),
-    };
-    format!(
-        "-- {rest} more unread message(s) in this room not shown; they follow on the next turn \
-         (`{read}` has them now) --\n"
-    )
+    }
 }
 
 /// The one line naming the rooms with news that did not fit this turn, as `(heading, count)`,
@@ -3504,8 +3619,12 @@ impl Daemon {
 
 /// How many of a room's plumbing rows (a ping, a pong, a Session's opening or end) arrived after
 /// `arrival`: rows a turn never shows, so never counted among what waits past its page either. Read
-/// from the node's index of structured posts; `0` when the node does not say.
-async fn plumbing_after(client: &mut IpcClient, channel_id: Digest32, arrival: u64) -> usize {
+/// from the node's index of structured posts.
+async fn plumbing_after(
+    client: &mut IpcClient,
+    channel_id: Digest32,
+    arrival: u64,
+) -> Result<usize, AppError> {
     use vox_agentcomms::envelope::{PING, PONG, SESSION, SESSION_END};
     match client
         .request(&vox_core::node::ipc::Request::Structured {
@@ -3519,9 +3638,10 @@ async fn plumbing_after(client: &mut IpcClient, channel_id: Digest32, arrival: u
             resume: None,
         })
         .await
+        .map_err(|e| AppError::Usage(e.to_string()))?
     {
-        Ok(Frame::Rows { rows, .. }) => rows.iter().filter(|r| r.arrival > arrival).count(),
-        _ => 0,
+        Frame::Rows { rows, .. } => Ok(rows.iter().filter(|r| r.arrival > arrival).count()),
+        other => Err(crate::client::unexpected(&other)),
     }
 }
 
@@ -3663,6 +3783,7 @@ impl Pulling {
             None,
             add,
             &self.remove,
+            None,
         )?;
         let file = under_cursors(paths, room, session, PULLING_SCAN_DIR);
         let scan = SavedHashes::open(&file, true, false)?;
@@ -3671,6 +3792,7 @@ impl Pulling {
             self.next.map(Since::Message),
             &Default::default(),
             &Default::default(),
+            None,
         )
     }
 }
@@ -3696,8 +3818,11 @@ struct RoomDrain {
     fresh: Vec<vox_core::node::api::MessageRow>,
     /// How many of `fresh`, from its start, it is owed: urgent to this node, or replies.
     owed: usize,
-    /// How many more wait past the page.
-    beyond: usize,
+    /// How many unread messages this turn passes over: not shown now, nor on a later turn
+    /// (ADR-052 amendment 6).
+    earlier: usize,
+    /// Whether more than a page waited, and the room's last page was read instead.
+    jumped: bool,
     /// Cursor recovery or speculative-delivery capacity, said explicitly.
     notice: Option<String>,
     /// The entries an earlier drain already showed ahead of the cursor (V030-15).
@@ -3725,6 +3850,7 @@ impl RoomDrain {
     /// Whether this room has anything to say this turn.
     fn has_news(&self) -> bool {
         !self.fresh.is_empty()
+            || self.earlier > 0
             || self.notice.is_some()
             || self.refused.is_some()
             || !self.lost.is_empty()
@@ -3799,6 +3925,20 @@ impl RoomDrain {
             };
         }
         let (cursor, add, remove) = self.read_to(shown);
+        // A turn that took the room's last page leaves behind it the entries an earlier turn
+        // showed ahead: only those after the new position still say anything (ADR-052
+        // amendment 6). Left in the file they would hold places nothing can free. The file may
+        // be large, of an older build: it is filtered as it is rewritten, against this page.
+        let keep: Option<std::collections::BTreeSet<Digest32>> = match (self.jumped, cursor) {
+            (true, Some(at)) => Some(
+                self.rows
+                    .iter()
+                    .filter(|r| r.arrival > at.arrival)
+                    .map(|r| r.entry_hash)
+                    .collect(),
+            ),
+            _ => None,
+        };
         let mut saved = cursor.or(self.since).map(Since::At);
         if vox_core::node::mp11_mutant(
             "VOX_MUTANT_MP11_HASH_CURSOR",
@@ -3810,7 +3950,16 @@ impl RoomDrain {
                 saved = Some(Since::Message(row.entry_hash));
             }
         }
-        if let Err(e) = save_read(paths, &self.key, session, saved, &self.ahead, &add, &remove) {
+        if let Err(e) = save_read(
+            paths,
+            &self.key,
+            session,
+            saved,
+            &self.ahead,
+            &add,
+            &remove,
+            keep.as_ref(),
+        ) {
             eprintln!("vox agent hook: could not record the cursor: {e}");
             if strict {
                 return Err(AppError::Usage(e.to_string()));
@@ -4066,7 +4215,11 @@ async fn drain(
     // session to accept it. Only that typed command accepts it (K-13): the hook shows, never acts.
     let offered = new_offers(paths, &mut client, &input.session_id).await;
     let news: Vec<&RoomDrain> = drains.iter().filter(|d| d.has_news()).collect();
-    if input.native_notice.is_some() && drains.iter().all(|d| d.fresh.is_empty()) {
+    // A turn a notice started says what it passed over even when nothing in the page is news
+    // (ADR-052 amendment 6): its position then moves and what it passed is closed, where a
+    // refusal here would leave the notice's messages announced and never shown.
+    let passed_over = drains.iter().any(|d| d.earlier > 0);
+    if input.native_notice.is_some() && !passed_over && drains.iter().all(|d| d.fresh.is_empty()) {
         return Err(AppError::Usage(
             "Vox attention has no readable room context".into(),
         ));
@@ -4188,10 +4341,12 @@ async fn drain(
         }
         context.push('\n');
     }
-    // Bounded (PRD-001 D9) for the whole turn, and shared between the rooms with news: what
-    // did not fit is delivered next turn, so a room's cursor moves only as far as the last
-    // message shown — or past everything when all of it was, or not at all when none was.
-    let total: usize = news.iter().map(|d| d.fresh.len() + d.beyond).sum();
+    // Bounded (PRD-001 D9) for the whole turn, and shared between the rooms with news. Of a
+    // room's news the newest that fit are shown and what gives way is passed over (ADR-052
+    // amendment 6), so its cursor moves past all of it; it moves only as far as the last
+    // message shown when what is for this session did not fit by itself, and not at all when
+    // none of the room's news was shown.
+    let total: usize = news.iter().map(|d| d.fresh.len() + d.earlier).sum();
     if news.iter().any(|d| !d.fresh.is_empty()) {
         context.push_str(&render_header(total));
     }
@@ -4218,30 +4373,55 @@ async fn drain(
     // How many of each room's news were shown: none, for a room whose news did not fit.
     let mut shown_in: Vec<usize> = vec![0; drains.len()];
     let mut skipped: Vec<(String, usize)> = Vec::new();
+    let node = crate::client::name_of(paths)?;
     for &i in &order {
-        let d = &drains[i];
+        let d = &mut drains[i];
         if d.fresh.is_empty() {
+            // Nothing in the page is news to this session (its own posts, or what it was
+            // shown before), yet older messages are passed over: said, so they do not vanish.
+            if d.earlier > 0 {
+                context.push_str(&format!(
+                    "Room {}: {}",
+                    d.heading,
+                    earlier_line(d.earlier, &d.label, node.as_str(), d.since)
+                ));
+            }
             if let Some(notice) = &d.notice {
                 context.push_str(&format!("Room {}: {notice}\n", d.heading));
             }
             continue;
         }
-        let (text, shown) = render(
-            &d.heading,
-            &d.label,
-            crate::client::name_of(paths)?.as_str(),
-            &d.fresh,
-            d.beyond,
-            d.notice.as_deref(),
-            me.as_ref(),
-            &d.reader,
-            &d.parents,
-            &mut budget,
-            &|n| d.read_to(n).0.or(d.since),
-        );
+        // **The newest that fit** (ADR-052 amendment 6): what is for this session leads, and
+        // of the rest the oldest give way until the remainder fits. Nothing gives way when
+        // what is for this session does not fit by itself, or when the room is not heard this
+        // turn at all: those rows stay unread, for the next turn.
+        let (text, shown) = loop {
+            let mut trial = budget.clone();
+            let (text, shown) = render(
+                &d.heading,
+                &d.label,
+                node.as_str(),
+                &d.fresh,
+                d.earlier,
+                d.since,
+                d.notice.as_deref(),
+                me.as_ref(),
+                &d.reader,
+                &d.parents,
+                &mut trial,
+                &|n| d.read_to(n).0.or(d.since),
+            );
+            let left = d.fresh.len() - shown;
+            if left == 0 || shown == 0 || shown < d.owed {
+                budget = trial;
+                break (text, shown);
+            }
+            d.fresh.drain(d.owed..d.owed + left);
+            d.earlier += left;
+        };
         context.push_str(&text);
         if shown == 0 {
-            skipped.push((d.heading.clone(), d.fresh.len() + d.beyond));
+            skipped.push((d.heading.clone(), d.fresh.len() + d.earlier));
         }
         shown_in[i] = shown;
     }
@@ -4376,7 +4556,7 @@ async fn drain(
             }
         }
     }
-    if input.native_notice.is_some() && !prepared_source {
+    if input.native_notice.is_some() && !prepared_source && !passed_over {
         if let Some(owner) = me {
             cancel_attention_receipts(paths, input, owner, &attention_receipts).await;
         }
@@ -4456,7 +4636,20 @@ async fn drain(
     drop(native_identity);
     let publication = if input.omp_transaction {
         drop(publication);
-        if !omp_decision()? {
+        let decision = match omp_decision() {
+            Ok(decision) => decision,
+            // **No decision: the step was stopped or failed, and this helper settles it**
+            // (ADR-052 amendments 4 and 6). It holds the preparation lock the next helper
+            // would take, so it does now what that helper would do: the reservations are
+            // cancelled, the record removed, and the news shown again under its line. Left
+            // for the next helper, the reservations held back every wake until a person
+            // typed. A helper that cannot settle leaves the record, as before.
+            Err(error) => {
+                omp_finish_decision(paths, &input.session_id).await?;
+                return Err(error);
+            }
+        };
+        if !decision {
             omp_save_decision(paths, &input.session_id, false)?;
             omp_finish_decision(paths, &input.session_id).await?;
             return Ok(());
@@ -4529,6 +4722,31 @@ async fn drain(
                 // The one output is already public. Reporting its receipt failure must
                 // not append another JSON envelope or repeat the context.
                 eprintln!("vox agent hook: attributed context was emitted, but its receipt is unconfirmed: {reason}");
+            }
+        }
+    }
+    // What this turn's new position has passed is closed now, not at the next turn: until
+    // then a notice that announced it would hold back every other (ADR-052 amendment 6). The
+    // output is already public and the position saved: a failure here is repaired by the
+    // next turn, which asks again with that position.
+    for (d, shown) in drains.iter().zip(&shown_in) {
+        if let Some(at) = d.read_to(*shown).0.filter(|_| d.earlier > 0) {
+            let _identity = input
+                .omp_registration
+                .as_ref()
+                .map(|saved| native_hook_guard(paths, saved))
+                .transpose()?;
+            if let Err(error) = queued_here(
+                paths,
+                d.channel_id,
+                me,
+                &input.session_id,
+                Some(at),
+                Vec::new(),
+            )
+            .await
+            {
+                eprintln!("vox agent hook: passed-over messages were not closed: {error}");
             }
         }
     }
@@ -4741,15 +4959,12 @@ async fn read_room(
     let room_key = b32_encode(&channel_id);
     let label: String = room_key.chars().take(12).collect();
 
-    let attention_pending = notice_pending(paths, channel_id, me, &input.session_id).await?;
     let ahead = delivered_ahead(paths, &room_key, &input.session_id)?;
     let mut since = None;
-    let ahead_slots = AHEAD_WINDOW.saturating_sub(usize::try_from(ahead.len).unwrap_or(usize::MAX));
     let mut notice = None;
     // **Only what a turn can show** (V210-120): a drain injects at most
-    // `MAX_INJECTED_MESSAGES`, and moves its cursor no further than the last it showed, so it
-    // reads a page of that size past its cursor rather than everything after it. A session
-    // behind by a long history read all of it on every turn while it caught up.
+    // `MAX_INJECTED_MESSAGES`, so it reads a page of that size, never everything after its
+    // cursor. A session behind by a long history read all of it on every turn.
     //
     // The cursor is a position, an arrival of the saved room, never a message's hash: a message
     // that comes back after a removal took it away arrives again (ADR-053 MP-11), and a hash
@@ -4768,111 +4983,100 @@ async fn read_room(
         },
         None => Ok(first_arrivals(client, channel_id, page).await?),
     };
-    let mut feed = match initial {
+    let feed = match initial {
         Ok(feed) => feed,
         // A cursor the node no longer holds — the room was re-opened, or the log
-        // was pruned. Start from the beginning rather than failing: the agent
-        // seeing a message twice is recoverable, an agent stuck forever is not.
-        // **But say so**, in the injection itself: this used to re-read the whole
-        // history silently, and on *any* error, so an agent could not tell a backlog
-        // from a replay (PRD-001 D9).
+        // was pruned. Read on rather than fail: the agent seeing a message twice is
+        // recoverable, an agent stuck forever is not. **But say so**, in the injection
+        // itself, so an agent can tell a lost position from a backlog (PRD-001 D9).
         Err(reason) => {
             notice = Some(format!(
-                "(Your read position in this room was not found — {reason} — so this starts \
-                 again from the room's first message.)"
+                "(Your read position in this room was not found — {reason} — so this shows \
+                 the room's newest messages.)"
             ));
             first_arrivals(client, channel_id, page).await?
         }
     };
-    // A page that is all this session's own posts is no news, but news may follow it: read on,
-    // a page at a time, rather than make the agent wait a turn per page of its own posts.
-    while feed.rows.len() >= page && feed.rows.iter().all(|r| is_own(r, me, &input.session_id)) {
-        let Some(from) = feed.rows.last().map(|r| feed.after(r)) else {
-            break;
-        };
-        feed = next_arrivals(client, channel_id, from, page).await?;
-        since = Some(from);
-    }
     let instance = feed.instance;
     let mut rows = feed.rows;
-    let contiguous = rows.len();
-    // What waits past the page read, counted by the node rather than read: said in the header
-    // as before, so an agent still learns how far behind it is.
-    let beyond = match rows.last() {
-        Some(last) if rows.len() >= page => match client
+    // **The newest that fit** (ADR-052 amendment 6). A conversation read the room oldest
+    // first, a page a turn: one that started 2,285 messages behind was shown week-old traffic
+    // and never reached the present, and a wake showed it the next oldest page instead of what
+    // the wake announced. When more than a page waits, the turn reads the room's last page
+    // instead; what lies before it is passed over, counted in one line, and not shown later.
+    let mut earlier = 0usize;
+    let mut ahead_here = usize::try_from(ahead.len).unwrap_or(usize::MAX);
+    let jumped = rows.len() >= page;
+    if let Some((last, last_arrival)) = rows
+        .last()
+        .filter(|_| jumped)
+        .map(|r| (r.entry_hash, r.arrival))
+    {
+        // Every message after the position, by the node's count past this page: the
+        // conversation's own posts too. A count the node could not give is an error, not
+        // zero: the position is about to move past what is counted.
+        let beyond = match client
             .request(&vox_core::node::ipc::Request::Count {
                 channel_id,
-                since: Some(last.entry_hash),
+                since: Some(last),
             })
             .await
+            .map_err(|e| AppError::Usage(e.to_string()))?
         {
-            Ok(Frame::Count { n, .. }) => usize::try_from(n)
-                .unwrap_or(usize::MAX)
-                .saturating_sub(plumbing_after(client, channel_id, last.arrival).await),
-            _ => 0,
-        },
-        _ => 0,
-    };
-    // **What a wake announced is shown first even when it lies past the page** (V030-15 with
-    // V210-120): the page holds the oldest unread rows, and an urgent message behind 50 older
-    // ones was announced and then not shown. While a notice to this session is recent (within
-    // the wake hold), the rows past the page are read for the ones that may be owed: urgent and
-    // addressed to this node, or answering something. Only those join the rows (they are later
-    // in the room's order, so the cursor rules hold); the rest stay counted in `beyond`. Outside
-    // that window a session behind by a long history still reads one page a turn. At most
-    // one extra page is retained, and the exact saved shown-ahead window admits 128 IDs.
-    // Each room row is already limited to 64 KiB by the public IPC contract.
-    let mut beyond = beyond;
-    if beyond > 0 && attention_pending && ahead_slots > 0 {
-        let me_fp = me.map(|m| b32_encode(&m));
-        let mut from = rows.last().map(|r| HistoryCursor {
-            instance,
-            arrival: r.arrival,
-        });
-        let held: std::collections::HashSet<Digest32> = rows.iter().map(|r| r.entry_hash).collect();
-        let mut extra = Vec::new();
-        while let Some(at) = from {
-            let more = next_arrivals(client, channel_id, at, page).await?;
-            // Progress belongs to the raw source page. Removing already selected rows
-            // must not make a full source page look exhausted.
-            from = if more.rows.len() >= page {
-                more.rows.last().map(|r| more.after(r))
+            Frame::Count { n, .. } => usize::try_from(n).unwrap_or(usize::MAX),
+            Frame::Error { reason } => return Err(AppError::Usage(reason)),
+            other => return Err(crate::client::unexpected(&other)),
+        };
+        let waiting = rows.iter().filter(|r| !is_plumbing(r)).count()
+            + beyond.saturating_sub(plumbing_after(client, channel_id, last_arrival).await?);
+        // Less what an earlier turn showed ahead of the position, of what the room still
+        // holds: a saved entry whose message is gone is in no count. Looked up a bounded
+        // batch at a time, each dropped once counted: the saved file may be a large one.
+        let mut shown_ahead = 0usize;
+        let mut at = 0;
+        while at < ahead.len {
+            let end = ahead.len.min(at + vox_core::node::ipc::MAX_FIND as u64);
+            let batch = (at..end)
+                .map(|index| ahead.entry(index))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            shown_ahead += crate::coord::find(client, channel_id, &batch)
+                .await?
+                .iter()
+                .filter(|r| r.arrival > feed.start.arrival)
+                .count();
+            at = end;
+        }
+        rows = last_page(client, channel_id, feed.start, MAX_INJECTED_MESSAGES).await?;
+        // The entries shown ahead that lie before this page are behind the position now: only
+        // those in it still hold a place, for what this turn may show first and what it saves.
+        let mut kept = 0usize;
+        ahead_here = 0;
+        for r in rows.iter().filter(|r| !is_plumbing(r)) {
+            if ahead.contains(&r.entry_hash)? {
+                ahead_here += 1;
             } else {
-                None
-            };
-            for r in more
-                .rows
-                .into_iter()
-                .filter(|r| !held.contains(&r.entry_hash))
-            {
-                if !r.owed
-                    && !ahead.contains(&r.entry_hash)?
-                    && !extra
-                        .iter()
-                        .any(|old: &vox_core::node::api::MessageRow| old.entry_hash == r.entry_hash)
-                    && vox_agentcomms::envelope::Envelope::parse(&r.text).is_ok_and(|e| {
-                        e.re.is_some()
-                            || me_fp
-                                .as_deref()
-                                .is_some_and(|fp| crate::wake::wakes(&e, fp, &input.session_id))
-                    })
-                {
-                    extra.push(r);
-                    if extra.len() >= page.min(ahead_slots) {
-                        break;
-                    }
-                }
-            }
-            if extra.len() >= page.min(ahead_slots) {
-                break;
-            }
-            if from == Some(at) {
-                return Err(AppError::Usage("ipc rows page did not advance".into()));
+                kept += 1;
             }
         }
-        beyond = beyond.saturating_sub(extra.len());
-        rows.extend(extra);
+        earlier = waiting.saturating_sub(shown_ahead).saturating_sub(kept);
     }
+    let ahead_slots = AHEAD_WINDOW.saturating_sub(ahead_here);
+    let contiguous = rows.len();
+    // **What is for this conversation goes first** (ADR-052 amendment 6): the node says which
+    // of these rows it holds queued for it, and closes what the position this turn started
+    // from has passed, which no later turn shows.
+    let queued = queued_here(
+        paths,
+        channel_id,
+        me,
+        &input.session_id,
+        since,
+        rows.iter()
+            .filter(|r| !is_own(r, me, &input.session_id) && !is_plumbing(r))
+            .map(|r| r.entry_hash)
+            .collect(),
+    )
+    .await?;
 
     // **This session's own messages are not news to it** (ADR-021 F8) — but only when
     // BOTH the author and the session match. The author alone would drop every other
@@ -4882,10 +5086,6 @@ async fn read_room(
     //
     // **Nor is one an earlier drain already showed ahead of the cursor** (V030-15). A wake
     // carries no message, so nothing a wake said is shown twice either.
-    if beyond > 0 && ahead_slots == 0 && attention_pending {
-        let waiting = "(Urgent delivery is waiting for the ordinary backlog to retire the saved shown-ahead window.)";
-        notice = Some(notice.map_or_else(|| waiting.to_owned(), |old| format!("{old}\n{waiting}")));
-    }
     let mut fresh = Vec::new();
     for r in &rows {
         if !r.owed
@@ -4923,9 +5123,9 @@ async fn read_room(
     };
 
     // **What is owed to this session goes first** (V030-15, V030-20): the urgent messages
-    // addressed to its node (V210-161), and the replies to its posts — what a wake announced. A
-    // bounded drain then never leaves them for a later turn behind older chatter. The rest
-    // follow, oldest first.
+    // addressed to its node (V210-161), the replies to its posts, and what the node holds
+    // queued for it — what a wake announced (ADR-052 amendment 6). A bounded drain then never
+    // passes them over for room. The rest follow, oldest first.
     let me_fp = me.map(|m| b32_encode(&m));
     // What this session asked, among the posts the fresh rows answer: looked up by hash, so a
     // reply to a post behind the cursor still counts, without reading the room (V210-120).
@@ -4960,7 +5160,7 @@ async fn read_room(
     let mut priority = Vec::new();
     let mut rest = Vec::new();
     for row in fresh {
-        if priority.len() < ahead_slots && owed(&row) {
+        if priority.len() < ahead_slots && (queued.contains(&row.entry_hash) || owed(&row)) {
             priority.push(row);
         } else {
             rest.push(row);
@@ -5105,7 +5305,8 @@ async fn read_room(
         rows,
         fresh,
         owed,
-        beyond,
+        earlier,
+        jumped,
         notice,
         ahead,
         lost,

@@ -630,10 +630,18 @@ impl<'a, 's> Ledger<'a, 's> {
         recipient: &Recipient,
         route: Digest32,
         sources: &[Digest32],
+        renew: bool,
     ) -> Result<Option<Attempt>> {
         let (id, mut s) = self.session(recipient)?;
-        if s.attempt.is_some()
-            || s.queued == 0
+        // **A newer message still wakes** (ADR-052 amendment 6). A notice the client accepted,
+        // whose turn showed none of its messages, held back every later notice for good. It
+        // now holds back only what was queued when it was made: a message queued after it
+        // starts a new notice, which takes the earlier one's messages with it. Nothing newer,
+        // nothing sent, so a turn that keeps failing is not started again by itself.
+        if s.attempt.is_some() && (!renew || s.uncertain) {
+            return Ok(None);
+        }
+        if s.queued == 0
             || s.outputs_pending != 0
             || s.blocked_route == Some(route)
             || s.wait.is_some()
@@ -667,12 +675,23 @@ impl<'a, 's> Ledger<'a, 's> {
         if selected.is_empty() {
             return Ok(None);
         }
+        if let Some(held) = s.attempt.take() {
+            if through <= held.through {
+                s.attempt = Some(held);
+                return Ok(None);
+            }
+            for source in held.sources {
+                if selected.len() < PAGE_SIZE && !selected.contains(&source) {
+                    selected.push(source);
+                }
+            }
+        }
         let a = Attempt {
             recipient: recipient.clone(),
             notice_id: crate::identity::rng::random_array()?,
             route,
             count: selected.len() as u64,
-            through,
+            through: self.header.next.saturating_sub(1),
             sources: selected,
         };
         // A crash after this seal must not turn a possibly accepted write into a fresh turn.
@@ -1005,6 +1024,114 @@ impl<'a, 's> Ledger<'a, 's> {
                 session.reason = None;
             }
         }
+    }
+    /// The queued rows a conversation that has read to `position` will not be shown: among
+    /// `page`, and among its oldest queued rows, at most a page of each (ADR-052 amendment 6).
+    /// Their recorded arrival is not yet proof: the caller reads each one's arrival again.
+    pub(crate) fn passed_candidates(
+        &self,
+        recipient: &Recipient,
+        page: &[Digest32],
+        position: u64,
+    ) -> Result<Vec<Digest32>> {
+        let rkey = recipient.key();
+        let passed = |r: &Record| {
+            r.row.state == State::Queued
+                && r.audience.is_none()
+                && r.output_pending.is_none()
+                && r.row.arrival <= position
+        };
+        let mut found = Vec::new();
+        for source in page {
+            if let Some(id) = self.tree().find(self.header.exact, &key(&rkey, source))? {
+                if passed(&self.get(id)?) && !found.contains(source) {
+                    found.push(*source);
+                }
+            }
+        }
+        let mut after = ordered(&rkey, 0);
+        for _ in 0..PAGE_SIZE {
+            let Some((next, id)) = self.tree().first_after(self.header.queued, Some(after))? else {
+                break;
+            };
+            if next[..32] != rkey {
+                break;
+            }
+            after = next;
+            let r: Record = self.get(id)?;
+            if passed(&r) && !found.contains(&r.row.source) {
+                found.push(r.row.source);
+            }
+        }
+        Ok(found)
+    }
+    /// Close each of `current`, a source and the arrival it has now, that the conversation's
+    /// `position` has passed: no later turn shows it, so no notice is to announce it. One that
+    /// was removed and came back after the position stays queued, at its new arrival.
+    pub(crate) fn pass(
+        &mut self,
+        recipient: &Recipient,
+        current: &[(Digest32, u64)],
+        position: u64,
+        now: u64,
+    ) -> Result<Vec<Digest32>> {
+        let (sid, mut session) = self.session(recipient)?;
+        let rkey = recipient.key();
+        let mut closed = Vec::new();
+        let mut changed_any = false;
+        for (source, arrival) in current {
+            let Some(id) = self.tree().find(self.header.exact, &key(&rkey, source))? else {
+                continue;
+            };
+            let mut r: Record = self.get(id)?;
+            if r.row.state != State::Queued || r.audience.is_some() || r.output_pending.is_some() {
+                continue;
+            }
+            if *arrival > position {
+                if r.row.arrival != *arrival {
+                    r.row.arrival = *arrival;
+                    self.put(id, &r)?;
+                    changed_any = true;
+                }
+                continue;
+            }
+            session.queued = session.queued.checked_sub(1).ok_or_else(bad)?;
+            self.header.queued = self.set(self.header.queued, ordered(&rkey, r.ordinal), None)?;
+            r.row.state = State::Unavailable;
+            r.row.wait = None;
+            r.row.reason = Some("the conversation moved on to newer room messages".into());
+            r.row.at_millis = now;
+            self.put(id, &r)?;
+            Self::reconcile_attempt(&mut session, &[*source]);
+            closed.push(*source);
+            changed_any = true;
+        }
+        if changed_any {
+            self.save_session(sid, session)?;
+        }
+        Ok(closed)
+    }
+    /// Of `sources`, those queued for this recipient that no helper holds reserved.
+    pub(crate) fn queued_of(
+        &self,
+        recipient: &Recipient,
+        sources: &[Digest32],
+    ) -> Result<Vec<Digest32>> {
+        let rkey = recipient.key();
+        let mut queued = Vec::new();
+        for source in sources {
+            if let Some(id) = self.tree().find(self.header.exact, &key(&rkey, source))? {
+                let r: Record = self.get(id)?;
+                if r.row.state == State::Queued
+                    && r.audience.is_none()
+                    && r.output_pending.is_none()
+                    && !queued.contains(source)
+                {
+                    queued.push(*source);
+                }
+            }
+        }
+        Ok(queued)
     }
     pub(crate) fn page(&self, recipient: &Recipient, after: Option<Cursor>) -> Result<Page> {
         let (_, s) = self.session(recipient)?;

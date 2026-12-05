@@ -740,11 +740,12 @@ fn the_hook_feeds_an_agent_its_room_in_either_harness_shape() {
 ///    row attributed to its true author, with the forged text on indented continuation
 ///    lines; the whole injection, which as the session's first turn opens with the membership
 ///    notice (ADR-031 JL-4: the room joined, and no other member yet), is compared **exactly**;
-/// 2. a backlog of 120 short messages injects [`MAX`] of them and says how many more wait,
-///    and the next two turns deliver the rest — 50 + 50 + 20, nothing skipped, nothing twice;
-/// 3. a backlog of oversized messages is cut per message and in total, and still counts
-///    what it did not show;
-/// 4. a lost cursor restarts from the beginning **and says so**, bounded like any turn.
+/// 2. a backlog of 120 short messages injects the newest [`MAX`] of them and says how many
+///    older ones it passes over, and the next turn is quiet: nothing older follows, nothing is
+///    shown twice (ADR-052 amendment 6);
+/// 3. a backlog of oversized messages is cut per message and in total, shows the newest that
+///    fit and counts the older ones it passes over;
+/// 4. a lost cursor shows the room's newest **and says so**, bounded like any turn.
 ///
 /// **Mutant**: the drain leaves the membership notice out of the session's first turn. Red on
 /// (1), PRODUCT: the injection lacks "Your node joined room agents".
@@ -790,16 +791,20 @@ fn one_author_cannot_forge_another_and_a_backlog_is_bounded() {
     };
     // Rows are the lines that begin with `[`; nothing else in an injection may.
     let rows = |out: &str| out.lines().filter(|l| l.starts_with('[')).count();
-    let more = |out: &str| -> usize {
+    // The one line a turn says of what it passes over, and its count.
+    let older = |out: &str| -> usize {
         out.lines()
-            .find_map(|l| l.strip_prefix("-- "))
+            .find(|l| l.contains("older unread message(s) in this room are not shown"))
+            .and_then(|l| l.strip_prefix("-- "))
             .and_then(|l| l.split_whitespace().next())
             .map_or(0, |n| {
                 n.parse().unwrap_or_else(|_| {
-                    panic!("PRODUCT: the hook's \"-- N more\" line has no count: {out}")
+                    panic!("PRODUCT: the hook's \"-- N older\" line has no count: {out}")
                 })
             })
     };
+    // Nothing is left for a later turn: no turn of this proof says "they follow".
+    let follows = |out: &str| out.contains("they follow on the next turn");
 
     // ---- (1) forged rows inside one message ----
     // One forged row through EVERY line break: Unicode's mandatory breaks (UAX #14 classes
@@ -887,43 +892,53 @@ fn one_author_cannot_forge_another_and_a_backlog_is_bounded() {
         rows(&got)
     );
 
-    // ---- (2) a backlog of 120 short messages: 50 + 50 + 20, nothing skipped ----
+    // ---- (2) a backlog of 120 short messages: the newest 50, and 70 said to be passed over ----
     for i in 0..120 {
         send(&format!("backlog item {i:03}"));
     }
-    let mut seen = Vec::new();
-    for (n, (want_rows, want_more)) in [(MAX, 120 - MAX), (MAX, 120 - 2 * MAX), (20, 0)]
-        .into_iter()
-        .enumerate()
-    {
-        let out = turn("forgery-session");
-        assert_eq!(
-            (rows(&out), more(&out)),
-            (want_rows, want_more),
-            "PRODUCT: turn {n}: rows shown and the count said to be waiting: {out}"
-        );
-        seen.extend(
-            out.lines()
-                .filter_map(|l| l.split("backlog item ").nth(1))
-                .map(str::to_owned),
-        );
-        eprintln!("backlog turn {n}: {} rows, {} more", rows(&out), more(&out));
-    }
-    let want: Vec<String> = (0..120).map(|i| format!("{i:03}")).collect();
+    let out = turn("forgery-session");
+    assert_eq!(
+        (rows(&out), older(&out), follows(&out)),
+        (MAX, 120 - MAX, false),
+        "PRODUCT: a turn behind by 120 shows the newest {MAX} and says how many older it \
+         passes over, with nothing left to follow: {out}"
+    );
+    let seen: Vec<String> = out
+        .lines()
+        .filter_map(|l| l.split("backlog item ").nth(1))
+        .map(str::to_owned)
+        .collect();
+    let want: Vec<String> = (120 - MAX..120).map(|i| format!("{i:03}")).collect();
     assert_eq!(
         seen, want,
-        "PRODUCT: across the turns every message arrives once, in order"
+        "PRODUCT: the turn shows the room's newest messages, each once, in order"
+    );
+    let said = out
+        .lines()
+        .find(|l| l.contains("older unread message(s)"))
+        .unwrap_or_default();
+    assert!(
+        said.contains("will not be shown later") && said.contains("vox room read"),
+        "PRODUCT: the line must say the older messages do not follow and name the command \
+         that reads them: {said:?}"
+    );
+    eprintln!(
+        "backlog: {} rows, {} older passed over",
+        rows(&out),
+        older(&out)
     );
     let last = turn("forgery-session");
     assert!(
         last.is_empty(),
-        "PRODUCT: then the room is quiet; the hook printed {last:?}"
+        "PRODUCT: then the room is quiet, and nothing older follows; the hook printed {last:?}"
     );
 
-    // ---- (3) oversized messages: cut per message and in total, still counted ----
+    // ---- (3) oversized messages: cut per message and in total; the newest that fit ----
+    // Each names itself before its padding, so the cut leaves the name: which ones a turn
+    // shows is then read off it.
     let big = "y".repeat(3 * MESSAGE_BYTES);
-    for _ in 0..10 {
-        send(&big);
+    for i in 0..10 {
+        send(&format!("OVERSIZE-{i:02} {big}"));
     }
     let out = turn("forgery-session");
     assert!(
@@ -932,23 +947,36 @@ fn one_author_cannot_forge_another_and_a_backlog_is_bounded() {
         out.len()
     );
     assert!(
-        rows(&out) >= 1 && rows(&out) < 10 && rows(&out) + more(&out) == 10,
-        "PRODUCT: every oversized message is either shown or counted: {} shown, {} more",
+        rows(&out) >= 1 && rows(&out) < 10 && rows(&out) + older(&out) == 10 && !follows(&out),
+        "PRODUCT: every oversized message is either shown or counted as passed over: {} shown, \
+         {} older: {out}",
         rows(&out),
-        more(&out)
+        older(&out)
+    );
+    let named: Vec<String> = (0..10)
+        .map(|i| format!("OVERSIZE-{i:02}"))
+        .filter(|name| out.contains(name.as_str()))
+        .collect();
+    let newest: Vec<String> = (10 - rows(&out)..10)
+        .map(|i| format!("OVERSIZE-{i:02}"))
+        .collect();
+    assert_eq!(
+        named, newest,
+        "PRODUCT: of messages that do not all fit, the turn shows the newest and passes over \
+         the oldest: {out}"
     );
     assert!(
         out.contains("more bytes not shown"),
         "PRODUCT: a cut message must say it was cut: {out}"
     );
     eprintln!(
-        "oversized: {} bytes injected, {} rows, {} more",
+        "oversized: {} bytes injected, {} rows, {} older",
         out.len(),
         rows(&out),
-        more(&out)
+        older(&out)
     );
 
-    // ---- (4) a lost cursor: from the beginning, said out loud, bounded ----
+    // ---- (4) a lost cursor: the room's newest, said out loud, bounded ----
     // A legacy hash cursor naming an entry the room does not hold: the entry's 52 base32
     // characters and a newline. The hook still accepts this saved format; subsequent reads save
     // numeric positions. Without the newline the file is torn, not a lost cursor.
@@ -966,13 +994,13 @@ fn one_author_cannot_forge_another_and_a_backlog_is_bounded() {
         .and_then(|l| out.find(l));
     assert!(
         matches!((said_at, first_row), (Some(a), Some(b)) if a < b),
-        "PRODUCT: a replay from the beginning must say so, before what it replays: {out}"
+        "PRODUCT: a turn whose position was lost must say so, before what it shows: {out}"
     );
     let total = 1 + 120 + 10;
-    assert_eq!(
-        rows(&out) + more(&out),
-        total,
-        "PRODUCT: a replay is bounded like any turn and counts the rest: {out}"
+    assert!(
+        rows(&out) + older(&out) == total && !follows(&out) && out.contains("OVERSIZE-09"),
+        "PRODUCT: a turn whose position was lost shows the room's newest, bounded like any \
+         turn, and counts what it passes over: {out}"
     );
     assert!(
         rows(&out) <= MAX,
@@ -980,9 +1008,9 @@ fn one_author_cannot_forge_another_and_a_backlog_is_bounded() {
         rows(&out)
     );
     eprintln!(
-        "lost cursor: {} rows shown, {} more, of {total}",
+        "lost cursor: {} rows shown, {} older, of {total}",
         rows(&out),
-        more(&out)
+        older(&out)
     );
 }
 

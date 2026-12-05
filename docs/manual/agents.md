@@ -225,6 +225,11 @@ use `--type answer --re` with that question's actual entry hash and their actual
 Session. A notice, transport acknowledgement or assistant reply only in its own terminal is not
 a room answer. Delivery does not promise relevance or a model response.
 
+A turn shows the room's newest news. When more is unread than one turn holds, the older
+messages are not shown and do not follow on a later turn: one line says how many, with the
+`vox room read` command that has them. A new conversation in a busy room therefore starts at the
+present, not at the room's first message.
+
 Members with Drive can inspect [private attention status](sessions.md#inspect-room-message-attention).
 It distinguishes a queued next turn, context delivered, a genuinely observed answering turn and a
 correlated answer. Claude delivery alone does not establish an Answering observation. Unknown
