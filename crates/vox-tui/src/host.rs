@@ -6498,7 +6498,12 @@ struct HeldItem {
     ordinal: u64,
     effects: Option<crate::session_sink::SourceEffects>,
     native: Option<Arc<crate::wake::Session>>,
+    /// Its split's token and `part: [i, n]`, taken off the body (`session_sink::mark_splits`).
+    split: Option<SplitPart>,
 }
+
+/// A split's token and one part's `part: [i, n]`.
+type SplitPart = (String, (u64, u64));
 
 /// Install exactly one physical head while admission ordering is held. The returned receiver
 /// is already enqueued, or the original bodies are owned by the bounded capacity continuation.
@@ -6739,6 +6744,10 @@ fn start_session_hold(
         (future_key, future_owner, result)
     };
     holds.notice_bytes += notice_charge;
+    if let Some(loss) = held.loss.as_mut().filter(|_| notice_only) {
+        loss.reported = loss.count;
+        loss.later = None;
+    }
     held.inflight = Some(InFlight {
         owner,
         generation,
@@ -6904,7 +6913,19 @@ fn complete_session_hold(
             progressed = true;
             is_fresh = saved.fresh;
             if flight.notice {
-                held.loss = None;
+                // The notice said `reported` losses; any after it began wait for another.
+                let later = held
+                    .loss
+                    .as_ref()
+                    .is_some_and(|loss| loss.reported > 0 && loss.count > loss.reported);
+                if !later {
+                    held.loss = None;
+                }
+                if let Some(loss) = held.loss.as_mut() {
+                    loss.count -= loss.reported;
+                    loss.first = loss.later.take().unwrap_or_else(|| loss.last.clone());
+                    loss.reported = 0;
+                }
             } else {
                 for _ in 0..flight.count {
                     if let Some(mut item) = held.items.pop_front() {
@@ -7026,43 +7047,46 @@ struct HeldLoss {
     /// The split entries this loss cut and whose later parts are lost with them, the oldest
     /// first; at most [`LOST_SPLITS`].
     rest: std::collections::VecDeque<LostRest>,
+    /// How many of `count` the loss notice being written reports (0: none being written), and
+    /// the first entry lost after it began: a notice retires only what it said.
+    reported: u64,
+    later: Option<String>,
 }
 
 /// How many cut split entries one loss follows at once (parallel hooks each cut one). Past it
 /// the oldest is forgotten, and its later parts are kept.
 const LOST_SPLITS: usize = 64;
 
-/// What continues a split entry a hold lost: the entry (every field its parts share, digested),
+/// What continues a split entry a hold lost: that split's token (`session_sink::mark_splits`),
 /// its room and registration, and the part that comes next. A part continues it only when all
-/// of these match; another entry's part with the same numbers is not it.
+/// of these match; another entry's part, the same fields and numbers or not, is not it.
 struct LostRest {
     room: vox_core::hash::Digest32,
     native: Option<Arc<crate::wake::Session>>,
-    entry: vox_core::hash::Digest32,
+    split: String,
     next: (u64, u64),
 }
 
 impl HeldLoss {
     /// Whether `item` is the next part of a split entry this loss cut.
     fn continues(&self, item: &HeldItem) -> bool {
-        !self.rest.is_empty()
-            && split_part(&item.body).is_some_and(|(entry, part)| {
-                self.rest.iter().any(|rest| {
-                    rest.room == item.room
-                        && rest.native == item.native
-                        && rest.entry == entry
-                        && rest.next == part
-                })
+        item.split.as_ref().is_some_and(|(split, part)| {
+            self.rest.iter().any(|rest| {
+                rest.room == item.room
+                    && rest.native == item.native
+                    && rest.split == *split
+                    && rest.next == *part
             })
+        })
     }
 
     /// Follow the split entry `lost` was a part of: its next part is lost too, until its last.
     fn cut(&mut self, lost: &HeldItem) {
-        let Some((entry, (i, n))) = split_part(&lost.body) else {
+        let Some((split, (i, n))) = &lost.split else {
             return;
         };
         self.rest.retain(|rest| {
-            !(rest.room == lost.room && rest.native == lost.native && rest.entry == entry)
+            !(rest.room == lost.room && rest.native == lost.native && rest.split == *split)
         });
         if i < n {
             if self.rest.len() == LOST_SPLITS {
@@ -7071,35 +7095,38 @@ impl HeldLoss {
             self.rest.push_back(LostRest {
                 room: lost.room,
                 native: lost.native.clone(),
-                entry,
-                next: (i + 1, n),
+                split: split.clone(),
+                next: (i + 1, *n),
             });
         }
     }
 }
 
-/// A split entry's part (`activity::split`): the digest of the fields every part of its entry
-/// carries alike (all but the cut field and `part`), and its `part: [i, n]`. `None` for a whole
-/// entry.
-fn split_part(body: &str) -> Option<(vox_core::hash::Digest32, (u64, u64))> {
-    let serde_json::Value::Object(mut fields) = serde_json::from_str(body).ok()? else {
-        return None;
+/// `body` without its split token, and that token with the part's `part: [i, n]`; the body as
+/// it came, and `None`, when it carries none (a whole entry, or activity no splitter marked).
+fn take_split(body: String) -> (String, Option<SplitPart>) {
+    use crate::session_sink::SPLIT_TOKEN;
+    if !body.contains(SPLIT_TOKEN) {
+        return (body, None);
+    }
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(&body) else {
+        return (body, None);
     };
-    let part = match fields.remove("part")?.as_array()?.as_slice() {
-        [i, n] => (i.as_u64()?, n.as_u64()?),
-        _ => return None,
+    let part = fields
+        .get("part")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|part| match part.as_slice() {
+            [i, n] => Some((i.as_u64()?, n.as_u64()?)),
+            _ => None,
+        });
+    let Some(split) = fields.remove(SPLIT_TOKEN) else {
+        return (body, None);
     };
-    let kind = fields
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    fields.remove(vox_agentcomms::activity::big_field(&kind));
-    let shared = fields.iter().collect::<BTreeMap<_, _>>();
-    Some((
-        vox_core::hash::sha256(&serde_json::to_vec(&shared).ok()?),
-        part,
-    ))
+    let body = serde_json::Value::Object(fields).to_string();
+    match (split, part) {
+        (serde_json::Value::String(split), Some(part)) => (body, Some((split, part))),
+        _ => (body, None),
+    }
 }
 
 impl SessionHolds {
@@ -7282,7 +7309,9 @@ impl SessionHolds {
         held.why = why.clone();
         for body in bodies {
             held.ordinal = held.ordinal.saturating_add(1);
+            // Charged as it came, the token included.
             let body_charge = held_charge(&body);
+            let (body, split) = take_split(body);
             let item = HeldItem {
                 room,
                 body_charge,
@@ -7290,6 +7319,7 @@ impl SessionHolds {
                 ordinal: held.ordinal,
                 effects: effects.take(),
                 native: native.clone(),
+                split,
             };
             held.bytes += held_item_charge(&item);
             self.bytes += held_item_charge(&item);
@@ -7342,8 +7372,13 @@ impl SessionHolds {
                 why: why.clone(),
                 native: old.native.clone(),
                 rest: std::collections::VecDeque::new(),
+                reported: 0,
+                later: None,
             });
             loss.count += 1;
+            if loss.reported > 0 && loss.later.is_none() {
+                loss.later = Some(named.clone());
+            }
             loss.last = named;
             loss.cut(&old);
             eprintln!("vox daemon: {}: session {}: lost {} held entries, from {} through {}; its bounded hold filled while {}", key.0, key.1, loss.count, loss.first, loss.last, loss.why);

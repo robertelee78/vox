@@ -408,10 +408,12 @@ pub async fn hook(daemon: &crate::agent_hook::Daemon, ev: &Event, session: &str)
             }
         };
     }
-    let bodies = ev.entries(session, now);
+    let mut bodies = ev.entries(session, now);
     if bodies.is_empty() {
         return None;
     }
+    // Each split entry's parts carry one token across the frames below (`mark_splits`).
+    crate::session_sink::mark_splits(&mut bodies);
     // In frames the daemon takes, in order: a long output is several entries, and may be more
     // than one frame holds.
     let mut batches: Vec<Vec<String>> = vec![Vec::new()];
