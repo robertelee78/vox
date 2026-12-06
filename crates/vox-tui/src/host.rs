@@ -6067,7 +6067,7 @@ pub(crate) fn move_node_folder(
         if e == rustix::io::Errno::EXIST {
             format!("there is a node {new} already; give another name")
         } else {
-            format!("its folder could not be moved to {}: {e}", to.display())
+            format!("its directory could not be renamed to {new}: {e}")
         }
     })
 }

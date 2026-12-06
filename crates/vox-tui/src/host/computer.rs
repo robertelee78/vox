@@ -131,17 +131,14 @@ impl Router {
                         }
                         continue;
                     }
-                    event = nodes.recv() => {
-                        match event {
-                            Ok(DaemonEvent::Attached { .. } | DaemonEvent::Detached { .. })
-                            | Err(broadcast::error::RecvError::Lagged(_)) => {
-                                // Unlock owns a new attachment's startup boundary. Updating the
-                                // roster must not renew an older attached node's policy deadline;
-                                // any actual roster policy change arrives through `policy` above.
-                                change
-                            }
-                            Err(broadcast::error::RecvError::Closed) => return,
+                    event = roster_event(&mut nodes) => {
+                        if event.is_err() {
+                            return;
                         }
+                        // Unlock owns a new attachment's startup boundary. Updating the roster
+                        // must not renew an older attached node's policy deadline; any actual
+                        // roster policy change arrives through `policy` above.
+                        change
                     }
                 };
             }
@@ -585,6 +582,23 @@ impl Router {
                 Err(e) => DaemonFrame::ComputerFailed(e.to_string()),
             },
             Err(e) => DaemonFrame::ComputerFailed(e.to_string()),
+        }
+    }
+}
+
+/// The next attach or stop the roster follows; `Err` once the daemon's events end. A rename's
+/// stop is not one: the daemon moves the node's folder at once, and a pass then would find it
+/// gone and retire the node's binding, which the attach under its new name renames in place
+/// instead; that attach's own event follows.
+async fn roster_event(nodes: &mut broadcast::Receiver<DaemonEvent>) -> Result<(), ()> {
+    loop {
+        match nodes.recv().await {
+            Ok(DaemonEvent::Detached {
+                cause: DetachCause::Rename,
+                ..
+            }) => {}
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => return Ok(()),
+            Err(broadcast::error::RecvError::Closed) => return Err(()),
         }
     }
 }
