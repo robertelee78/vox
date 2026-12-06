@@ -1728,7 +1728,7 @@ async fn entry(
             // Its bytes are written after this answer is assembled, when the asker's flow
             // control lets them go: each write checks it (`Source::unexpired`).
             if let Some(until) = until {
-                source.bind_until(until.clone());
+                source.bind_until(until.clone())?;
             }
             Some(bytes)
         }

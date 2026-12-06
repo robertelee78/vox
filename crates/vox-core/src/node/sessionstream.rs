@@ -497,11 +497,20 @@ pub(crate) struct Expiring {
 }
 
 impl Expiring {
-    /// The earlier of two deadlines reckoned under one generation.
-    pub(crate) fn earliest(self, other: Option<Self>) -> Self {
-        match other {
-            Some(other) if other.until < self.until => other,
-            _ => self,
+    /// Join this bound to an output already bound to `first`: the output keeps `first`'s
+    /// generation, and its deadline is the earlier of the two. A bound reckoned under another
+    /// generation is refused, so the output is never assembled across a retention change: a
+    /// later bound must not stand in for an earlier body whose basis it does not share.
+    pub(crate) fn join(self, first: Option<Self>) -> Result<Self> {
+        match first {
+            None => Ok(self),
+            Some(first) if first.generation != self.generation => {
+                Err(Error::StreamRefused("retention changed"))
+            }
+            Some(first) => Ok(Self {
+                until: first.until.min(self.until),
+                ..first
+            }),
         }
     }
 
