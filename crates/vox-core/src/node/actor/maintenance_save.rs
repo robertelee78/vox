@@ -19,7 +19,7 @@ fn fx61_governance_hold(node: &Node) -> Option<(String, String, String)> {
         || !node.key_package_rooms.is_empty()
         || node.governance_work.again
         || !node.governance_work.admin_rosters.is_empty()
-        || node.governance_work.removal.is_some()
+        || !node.governance_work.removals.is_empty()
         || node.pending_policy.is_some()
         || !node.preparing_rooms.is_empty()
         || node.metadata_save_pending()

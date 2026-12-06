@@ -711,7 +711,9 @@ impl Node {
             let _ = reply.send(Outcome::Failed(Fault::RoomChangePending));
             return;
         }
-        if matches!(kind, ReplyKind::AddAdmin) && self.governance_work.removal.is_some() {
+        if matches!(kind, ReplyKind::AddAdmin)
+            && self.governance_work.removals.contains_key(&channel_id)
+        {
             let _ = reply.send(Outcome::Failed(Fault::AdminChangePending));
             return;
         }
@@ -979,6 +981,15 @@ impl Node {
             // The event that frees the room for a pass a person waits for (`vox trust add`).
             self.resume_parked_consents(room).await;
             self.resume_parked_keys(room).await;
+            // After the keys, as they were taken before this wait was named: the room's admin
+            // removal and settlement, each parked on this save's end (ADR-056 D-6.1).
+            if !self.pending_posts.contains_key(&room) {
+                self.resume_admin_removal(room, governance::Wait::Save)
+                    .await;
+            }
+            if !self.pending_posts.contains_key(&room) && self.settle_parked.remove(&room) {
+                self.settle_room(&room).await;
+            }
         }
     }
 
@@ -1217,10 +1228,9 @@ impl Node {
     /// Carry a skipped governance turn across native successors without making an occupied
     /// writer runnable. Lock and room replacement discard only the old attachment's debt.
     ///
-    /// **The turn is taken at once only for a room that is due one** (ADR-052 amendment 7): a
-    /// sweep owes a turn to every room it finds busy, and waking the sweep for a room with no
-    /// news, no work its last turn left and no retained trust retry gave every other room a
-    /// turn too, each a save that ended here again. Such a room's turn waits for the tick.
+    /// **The turn is taken only for a room that is due one** (ADR-052 amendment 7, ADR-056
+    /// D-6.5): the sweep visits only due rooms, and a room the sweep owed a turn to and that is
+    /// no longer due (its news was taken by another turn) has nothing to do.
     pub(super) fn continue_deferred_governance(
         &mut self,
         room: Digest32,
@@ -1245,8 +1255,6 @@ impl Node {
                 .is_some_and(Option::is_some)
         {
             self.governance_work.wake_room(room);
-        } else {
-            self.governance_work.owed.insert(room);
         }
     }
 

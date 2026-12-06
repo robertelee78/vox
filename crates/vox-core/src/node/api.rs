@@ -1797,7 +1797,7 @@ pub enum Fault {
     TrustRemovalIncomplete,
     /// This node already has its bounded number of posts waiting to enter the actor.
     PostBusy,
-    /// One admin removal is already being applied over bounded actor turns.
+    /// An admin removal is already being applied in this room.
     AdminChangePending,
     /// A previous hosted room deletion is still awaiting its bounded daemon handoff.
     SessionCleanupBusy,
@@ -2082,7 +2082,7 @@ impl Fault {
                 "this node already has too many posts waiting; this message was not posted\n       wait for those posts to finish, then try again"
             }
             Fault::AdminChangePending => {
-                "an admin change is already being applied on this node\n       wait for its answer before making another admin change"
+                "an admin change is already being applied in this room\n       wait for its answer before making another admin change there"
             }
             Fault::SessionCleanupBusy => {
                 "an earlier room's Session cleanup is still pending\n       try again after that cleanup finishes"
