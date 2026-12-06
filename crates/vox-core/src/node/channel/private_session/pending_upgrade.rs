@@ -2565,7 +2565,17 @@ pub(super) fn control_ready(
     }
     .through;
     let floor = floor_index::author(transaction, sek, room, author)?.through;
-    Ok(verified >= target && control >= target && floor >= target)
+    // In sparse history the committed head is the target, and the author's feed here stops
+    // below a position whose body this node never holds: one its author expired before
+    // serving it (`BodyNotHeld`). Requiring that feed to reach the head waited for a body that
+    // never comes, and after a restart no Session of the room was shown again.
+    let fed = (read.sparse_enabled()
+        && !crate::node::mp11_mutant(
+            "VOX_MUTANT_CONTROL_WAITS_FOR_BODY",
+            "Session controls wait for the author's feed to pass a body never served",
+        ))
+        || verified >= target;
+    Ok(fed && control >= target && floor >= target)
 }
 
 impl ChannelState {
