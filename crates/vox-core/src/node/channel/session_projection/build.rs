@@ -684,6 +684,7 @@ pub(super) fn advance_owned(
         )?;
     }
     let mut cursor = state.cursor;
+    let mut followed = None;
     match state.phase {
         1 => {
             for _ in 0..WORK_ROWS {
@@ -839,6 +840,7 @@ pub(super) fn advance_owned(
             let working = Read::open(snapshot, sek, room)?
                 .with_source_policy(policy, dag, &view, now)
                 .work()?;
+            let groups = published.root(Tree::Groups)?;
             super::locality::publish(
                 &mut index,
                 state
@@ -847,7 +849,9 @@ pub(super) fn advance_owned(
                 &published,
                 &working,
                 current,
+                groups,
             )?;
+            followed = Some(groups);
         }
         6 => {
             index.set(
@@ -884,6 +888,13 @@ pub(super) fn advance_owned(
         }
     }
     index.seal()?;
+    if let Some(groups) = followed {
+        // The waiting count was kept in step Session by Session (`waiting::opened`): it now
+        // stands for the published groups, so it is not counted again.
+        let mut published = Write::open(&mut batch, sek, room)?;
+        super::waiting::follow(&mut published, groups)?;
+        published.seal()?;
+    }
     batch.commit()?;
     #[cfg(feature = "test-knobs")]
     if !header.locality && state.phase == 6 && state.target.is_none() {

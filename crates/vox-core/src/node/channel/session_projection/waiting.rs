@@ -164,6 +164,61 @@ pub(super) fn changed(index: &mut Write<'_, '_>, f: &Fact, old: u64, new: u64) -
     }
     Ok(())
 }
+/// One Session's open state changed in a targeted Session-view publication
+/// (`locality::publish_group`), counted against Session groups whose root was `groups`: its
+/// pending requests join or leave its author's waiting count in the same transaction. With
+/// [`follow`] after it, only a whole Session-view publication makes the count start again.
+pub(super) fn opened(
+    index: &mut Write<'_, '_>,
+    row: &Descriptor,
+    open: bool,
+    groups: u64,
+) -> Result<()> {
+    let key = hash_key(&super::activity_index::group(&row.id, &row.node));
+    let count = index
+        .activity_find(ActivityTree::PendingCount, &key)?
+        .unwrap_or(0);
+    if count == 0 {
+        return Ok(());
+    }
+    let (old, new) = if open { (0, count) } else { (count, 0) };
+    let state = index.header.activity.waiting.clone();
+    if state.ready && state.metadata == groups {
+        index.header.activity.waiting.root = adjust(index, state.root, row.node, old, new)?;
+    }
+    if let Some(work) = state.work {
+        if !work.cleanup
+            && work.metadata == groups
+            && work.cursor.is_some_and(|cursor| key <= cursor)
+        {
+            let root = adjust(index, work.root, row.node, old, new)?;
+            index
+                .header
+                .activity
+                .waiting
+                .work
+                .as_mut()
+                .ok_or_else(bad)?
+                .root = root;
+        }
+    }
+    Ok(())
+}
+/// After a targeted publication moved the Session groups from root `groups`, a count kept in
+/// step by [`opened`] stands for the new groups. `index` must be a published-roots writer.
+pub(super) fn follow(index: &mut Write<'_, '_>, groups: u64) -> Result<()> {
+    let now = index.root(Tree::Groups)?;
+    let waiting = &mut index.header.activity.waiting;
+    if waiting.ready && waiting.metadata == groups {
+        waiting.metadata = now;
+    }
+    if let Some(work) = &mut waiting.work {
+        if !work.cleanup && work.metadata == groups {
+            work.metadata = now;
+        }
+    }
+    Ok(())
+}
 pub(super) fn advance_owned(
     store: &Store,
     sek: &crate::atrest::sek::Sek,

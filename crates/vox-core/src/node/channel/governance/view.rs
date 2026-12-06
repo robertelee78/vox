@@ -285,16 +285,21 @@ impl Drop for SemanticFacts {
 pub(in crate::node::channel) struct SemanticState {
     source: Option<(u64, u64)>,
     /// What the installed facts were read from (`semantic_inputs`).
-    inputs: Option<Digest32>,
+    inputs: Option<(Digest32, Digest32)>,
     ready: bool,
     facts: SemanticFacts,
     building: Option<SemanticBuild>,
     serial: u64,
+    /// A worker holds the build (`take_work`); consent inputs mirrored meanwhile wait here
+    /// for it (`install`).
+    out: bool,
+    missed: Vec<(Digest32, u64, GovBody)>,
 }
 
 struct SemanticBuild {
     source: (u64, u64),
-    inputs: Digest32,
+    /// What it reads (`semantic_inputs`): the part no mirrored input changes, and the whole.
+    inputs: (Digest32, Digest32),
     phase: usize,
     after: Option<[u8; 64]>,
     facts: SemanticFacts,
@@ -305,7 +310,7 @@ struct SemanticBuild {
 pub(in crate::node::channel) struct SemanticWork {
     serial: u64,
     source: Option<(u64, u64)>,
-    inputs: Option<Digest32>,
+    inputs: Option<(Digest32, Digest32)>,
     building: Option<SemanticBuild>,
     ready: bool,
     completed: bool,
@@ -317,22 +322,23 @@ pub(in crate::node::channel) struct SemanticWork {
 /// Everything the semantic facts read: the rows of their tables and of the fork boundaries,
 /// and the authority generation the current-authority rows are stamped with. A table's root
 /// is new whenever its rows change. Entries are named by their log locators and never change.
-fn semantic_inputs(view: &View<'_>) -> Digest32 {
+/// Returned as the part no mirrored input changes (authority, shares, fork boundaries) and
+/// the whole. Every write to the consent tables is a committed current input, which
+/// `observe_consent` applies to the facts and to the build as `facts::Write::current_input`
+/// applies it to the rows: latest sequence wins.
+fn semantic_inputs(view: &View<'_>) -> (Digest32, Digest32) {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(b"vox/governance-semantic-inputs/v1");
     hash.update(view.facts.authority_generation().to_be_bytes());
-    for table in [
-        Table::CurrentAuthority,
-        Table::Shares,
-        Table::Consent,
-        Table::ConsentReset,
-        Table::EverRevoked,
-        Table::ForkBoundary,
-    ] {
+    for table in [Table::CurrentAuthority, Table::Shares, Table::ForkBoundary] {
         hash.update(view.facts.root(table).to_be_bytes());
     }
-    hash.finalize().into()
+    let authority: Digest32 = hash.clone().finalize().into();
+    for table in [Table::Consent, Table::ConsentReset, Table::EverRevoked] {
+        hash.update(view.facts.root(table).to_be_bytes());
+    }
+    (authority, hash.finalize().into())
 }
 
 impl SemanticState {
@@ -346,10 +352,11 @@ impl SemanticState {
 
     /// Withdraw public authority but retain the last completed basis for comparison after
     /// canonical work settles. Sequence-only receipts fence workers without retiring it.
+    /// The build in hand is kept (ADR-056 D-2): a consent change is mirrored into it, and a
+    /// change to anything else it read discards it at its next turn (`SemanticWork::advance`).
     pub(in crate::node::channel) fn retire(&mut self) -> Result<()> {
         self.invalidate()?;
         self.ready = false;
-        self.building = None;
         Ok(())
     }
 
@@ -372,6 +379,8 @@ impl SemanticState {
         std::sync::Arc::make_mut(&mut self.facts.consent).observe(author, seq, body);
         if let Some(build) = &mut self.building {
             std::sync::Arc::make_mut(&mut build.facts.consent).observe(author, seq, body);
+        } else if self.out {
+            self.missed.push((author, seq, body.clone()));
         }
         Ok(())
     }
@@ -389,11 +398,14 @@ impl SemanticState {
     }
 
     pub(in crate::node::channel) fn take_work(&mut self) -> SemanticWork {
+        let building = self.building.take();
+        self.out = building.is_some();
+        self.missed.clear();
         SemanticWork {
             serial: self.serial,
             source: self.source,
             inputs: self.inputs,
-            building: self.building.take(),
+            building,
             ready: false,
             completed: false,
             restamped: false,
@@ -406,7 +418,20 @@ impl SemanticState {
     }
 
     pub(in crate::node::channel) fn install(&mut self, mut work: SemanticWork) -> bool {
+        let out = std::mem::take(&mut self.out);
+        let missed = std::mem::take(&mut self.missed);
         if !self.matches(&work) {
+            // An input arrived while a worker held the build: the build comes back with the
+            // consent inputs mirrored meanwhile, and its next turn judges the rest.
+            if out && self.building.is_none() {
+                if let Some(mut build) = work.building.take() {
+                    for (author, seq, body) in &missed {
+                        std::sync::Arc::make_mut(&mut build.facts.consent)
+                            .observe(*author, *seq, body);
+                    }
+                    self.building = Some(build);
+                }
+            }
             return false;
         }
         if work.completed {
@@ -456,10 +481,13 @@ impl SemanticWork {
         let inputs = semantic_inputs(view);
         self.admin_clock = Some(view.admin_clock());
         if self.source == Some(source) {
-            // The display did not move: a current-input change that moved a table root without
-            // changing a semantic value (an equal consent grant again) was mirrored into these
-            // facts as it committed (`observe_consent`); they stand for the new inputs.
-            if self.inputs != Some(inputs) {
+            // The display did not move: a consent change that moved a table root without
+            // changing a semantic value (an equal grant again) was mirrored into these facts as
+            // it committed (`observe_consent`); they stand for the new inputs.
+            if self
+                .inputs
+                .is_some_and(|held| held.0 == inputs.0 && held.1 != inputs.1)
+            {
                 self.inputs = Some(inputs);
                 self.restamped = true;
             }
@@ -475,11 +503,12 @@ impl SemanticWork {
             return Ok(true);
         }
         match &mut self.building {
-            // The work in hand is kept when its display basis or its inputs are unchanged: a
-            // display move with the same inputs, or a mirrored current-input update with the
-            // same display (`observe_consent` applied it to this build too). Either way the
-            // build now stands for both.
-            Some(build) if build.inputs == inputs || build.source == source => {
+            // The work in hand is kept while nothing it read changed but the consent tables:
+            // every consent change was mirrored into it as it committed (`observe_consent`,
+            // or `install` for one met while a worker held it), so the build now stands for
+            // the new display and inputs. A change to authority, shares or fork boundaries
+            // starts the build again.
+            Some(build) if build.inputs.0 == inputs.0 => {
                 build.source = source;
                 build.inputs = inputs;
             }

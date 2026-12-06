@@ -506,7 +506,12 @@ fn publish_group(
     published: &Read<'_>,
     working: &Read<'_>,
     target: u64,
+    groups: u64,
 ) -> Result<()> {
+    let was = index
+        .canonical_find(Tree::Groups, &group)?
+        .map(|id| descriptor(index, id))
+        .transpose()?;
     let events = index
         .canonical_find(Tree::MetadataEvents, &group)?
         .unwrap_or(0);
@@ -567,6 +572,14 @@ fn publish_group(
         index.set(Tree::Openings, key, None)?;
     }
     index.canonical_set(Tree::Groups, group, latest_id)?;
+    // The Session's open state as the waiting count reads it (its latest row) moved here.
+    let now = latest_id.map(|id| descriptor(index, id)).transpose()?;
+    let open = |row: &Option<Descriptor>| row.as_ref().is_some_and(|row| row.ended.is_none());
+    if open(&was) != open(&now) {
+        if let Some(row) = now.as_ref().or(was.as_ref()) {
+            super::waiting::opened(index, row, open(&now), groups)?;
+        }
+    }
     index.canonical_set(
         Tree::MetadataOpenings,
         group,
@@ -618,6 +631,7 @@ pub(super) fn publish(
     published: &Read<'_>,
     working: &Read<'_>,
     current: (u64, u64),
+    groups: u64,
 ) -> Result<()> {
     let (unit_id, mut value) = load(index, &target, true)?.ok_or_else(bad)?;
     while let Some((key, _)) = index.nested_next(value.events, None)? {
@@ -669,7 +683,7 @@ pub(super) fn publish(
         store(index, target, Some(unit_id), &value, true)?;
     }
     while let Some((group, _)) = index.next(Tree::MetadataDirty, None)? {
-        publish_group(index, group, published, working, unit_id)?;
+        publish_group(index, group, published, working, unit_id, groups)?;
         index.set(Tree::MetadataDirty, group, None)?;
     }
     // A change to the target while it was folded marked it changed again: it keeps that
