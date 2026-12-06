@@ -34,17 +34,11 @@
 //! 3. After its join returns, the read lands **within [`READ_BOUND`]**.
 //! 4. Meanwhile the newcomer's own `vox room post`, once a second, **each return within
 //!    [`POST_BOUND`]**: the room's lock is not held for the fold.
-//! 5. **A crash while catching up costs only time** (ADR-054 Amendment 5: a join's catch-up does
-//!    not flush each entry to disk). A second newcomer joins, the host posts, and the second
-//!    newcomer's daemon is killed (SIGKILL) while it has not yet read that post; started again,
-//!    it reads the host's post within [`READ_CAP`] and posts.
 //!
 //! **Mutation that must turn it red.** Rebuild the evaluator from scratch for every synced
 //! governance entry, with the cubic closure and every signature checked again (revert this fix's
 //! `evaluator.rs` and `channel.rs`): the newcomer's first sync then takes tens of seconds to
-//! minutes, and its read and its posts wait behind it. Claim 5 has no mutant that a person could
-//! see: a crash returns the store to its last flush, and what was lost is fetched again; it rests
-//! on review (ADR-054 Amendment 5).
+//! minutes, and its read and its posts wait behind it.
 
 #![cfg(unix)]
 
@@ -438,71 +432,6 @@ fn a_room_with_hundreds_of_consents_is_joined_promptly() {
          its join returned; {} posts meanwhile, slowest {slowest:?}",
         posts.len()
     );
-
-    // ---- a second newcomer, killed while it catches up, then started again --------------
-    // A join's catch-up saves its history without flushing every entry to disk (ADR-054
-    // Amendment 5). A crash then loses only what was not flushed, which the node fetches again.
-    let second_dir = dir("second");
-    let second_fp = fingerprint(&second_dir);
-    assert!(
-        trust(&host_dir, "add", &second_fp, "second"),
-        "PRODUCT (staging): the host could not trust the second newcomer"
-    );
-    assert!(
-        trust(&second_dir, "add", &host_fp, "host"),
-        "PRODUCT (staging): the second newcomer could not trust the host"
-    );
-    let second = daemon("second", &second_dir, &spec, &pass_file);
-    assert!(
-        attempts(&second_dir, "second").is_some(),
-        "PRODUCT (staging): the second newcomer could not join"
-    );
-    let marker2 = "posted by the host before the second newcomer's crash";
-    let (ok, _, err) = vox_once(&host_dir, &args(&["room", "post", &room, marker2]));
-    assert!(ok, "PRODUCT (staging): the host's post for the second newcomer: {err}");
-    // Let its catch-up save some of the history, then kill it before it has all of it.
-    std::thread::sleep(Duration::from_secs(3));
-    let (_, _, before) = vox_timed(&second_dir, &["room", "read", &room], VERB_CAP);
-    assert!(
-        !before.contains(marker2),
-        "APPARATUS (staging not achieved): the second newcomer had caught up before it could \
-         be killed while catching up"
-    );
-    drop(second); // SIGKILL by its PID, and reaped
-    let _second = daemon("second", &second_dir, &spec, &pass_file);
-    let restarted = Instant::now();
-    let shown = loop {
-        let (ok, _, read) = vox_timed(&second_dir, &["room", "read", &room], VERB_CAP);
-        if ok && read.contains(marker2) {
-            break None;
-        }
-        if restarted.elapsed() >= READ_CAP {
-            break Some(read);
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    };
-    assert!(
-        shown.is_none(),
-        "PRODUCT: killed while catching up and started again, the second newcomer never read \
-         the host's post in {READ_CAP:?}; its last read: {}",
-        shown.unwrap_or_default()
-    );
-    let (ok, _, said) = vox_timed(
-        &second_dir,
-        &["room", "post", &room, "back after a crash"],
-        VERB_CAP,
-    );
-    assert!(
-        ok,
-        "PRODUCT: killed while catching up and started again, the second newcomer could not \
-         post: {said}"
-    );
-    println!(
-        "[proof] the second newcomer, killed while catching up, read the host's post {:?} \
-         after it was started again, and posted",
-        restarted.elapsed()
-    );
-
     assert!(
         work < JOIN_BOUND,
         "PRODUCT: the newcomer's join and first sync took {work:?} of work (bound {JOIN_BOUND:?}; \

@@ -2154,21 +2154,27 @@ still hold, and the node fetches it again when it reconnects.
 
 ### (e) Proof and measurement
 
-`a_governance_heavy_room_is_joined_promptly_proof.rs`: the join's work bound is 10 s, and a
-second newcomer's daemon is killed (SIGKILL) while it catches up and started again; it must then
-read the host's post and post. No mutant of this record turns that claim red on what a person
-sees: a crash returns the store to its last flush and the node fetches the rest again. It rests
-on review.
+`a_governance_heavy_room_is_joined_promptly_proof.rs` keeps its claims, with the join's work bound
+lifted to 10 s. The crash consequence in (d) is not a committed proof: no mutant of this record
+turns it red on what a person sees, since a crash returns the store to its last flush and the
+node fetches the rest again. It rests on review and on the spike below.
+
+**Spike (run and reported, not committed).** In five runs of that proof with an extra arm, a
+second newcomer joined the same room of 281 to 292 trust changes and the host posted; about 3 s
+after the join returned, while the second newcomer's `vox room read` did not yet show that post,
+its daemon was killed (SIGKILL) and started again on the same data. Each time it then read the
+host's post, 14.8, 12.0, 15.3, 11.6 and 9.3 s after the restart, and `vox room post` succeeded.
+The spike did not establish that unflushed catch-up commits were standing at the moment of each
+kill: the trace counted them for the first newcomer only (up to 42 at a time during its catch-up).
 
 In two traced runs (a build with a trace, not committed) that held back only the consent and
 presence sources, one join's newcomer left 371 of them unflushed and still flushed 155 other
 governance effects alone. With both saves held back, one join's newcomer flushed about 110
 commits: 28 consent and presence sources (the latest of each author, or past the bound), 16
 governance effects, 23 saves of its own posts and 19 flushes before telling a peer what it held.
-Join work with this amendment: 11.8 s (load 26 to 34) and 12.5 s
-(load 14 to 20), against 16.0 to 37.9 s before. Both runs are above the 10 s bound; what is left
-is the per-entry admission itself. The second newcomer read the host's post 9.3 and 11.6 s after
-it was started again.
+Join work with this amendment: 11.8 s (load 26 to 34) and 12.5 s (load 14 to 20), against 16.0
+to 37.9 s before. Both runs are above the 10 s bound; what is left is the per-entry admission
+itself.
 
 ## Counts, by reading (the diff decides)
 
