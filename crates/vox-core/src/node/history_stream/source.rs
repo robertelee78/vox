@@ -179,6 +179,17 @@ impl Source {
     /// The access a served read requires, decided on the room's published snapshot; the
     /// peer's applied removal is read in the store, as the room-locked check read it.
     fn snapshot_access(&self, snapshot: &RoomSnapshot) -> Result<()> {
+        if !self.snapshot_admits(snapshot)
+            || snapshot.peer_removal_applied(&self.store, &self.peer)?
+        {
+            return Err(Error::Unreachable("history room access changed"));
+        }
+        Ok(())
+    }
+
+    /// Whether `snapshot`, in memory, still serves the peer: the same epoch, and a standing this
+    /// answer serves.
+    fn snapshot_admits(&self, snapshot: &RoomSnapshot) -> bool {
         let peer = &self.peer;
         let allowed = self.serves(snapshot.standing(peer));
         #[cfg(feature = "test-knobs")]
@@ -186,13 +197,7 @@ impl Source {
             crate::node::computer::fx28_mutant("sync-departed-peer") && snapshot.has_left(peer);
         #[cfg(not(feature = "test-knobs"))]
         let mutant = false;
-        if snapshot.epoch() != self.epoch
-            || (!mutant && !allowed)
-            || snapshot.peer_removal_applied(&self.store, peer)?
-        {
-            return Err(Error::Unreachable("history room access changed"));
-        }
-        Ok(())
+        snapshot.epoch() == self.epoch && (mutant || allowed)
     }
 
     /// One served read: through the room's published snapshot when answering a peer, through
@@ -1059,11 +1064,41 @@ impl Source {
         Ok(())
     }
 
+    /// The room's committed removal generation, taken before [`Self::still_authorized`] admits
+    /// a frame: what [`Self::still_admitted`] holds that frame's writes to.
+    pub(super) fn removal_generation(&self) -> Result<u64> {
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .and_then(|cell| cell.current())
+            .ok_or(Error::Unreachable("history room access changed"))?;
+        crate::node::channel::governance::removal_generation(&self.store, &snapshot.room())
+    }
+
     /// What every physical write of this answer checks, at its every poll under the store's
-    /// emission fence (`sessionstream::write_checked`): no body it carries is past its deadline
-    /// or its retention basis (`sessionstream::Expiring::check`), so a write the peer's flow
-    /// control held is checked again when it resumes.
-    pub(super) fn unexpired(&self, now: u64) -> Result<()> {
+    /// emission fence (`sessionstream::write_checked`), so a write the peer's flow control held
+    /// is checked again when it resumes:
+    /// - the peer's access, as [`Self::still_authorized`] checks it, without its key-locked
+    ///   read: the room's published snapshot still serves the peer, and no removal committed
+    ///   since `removal` (each one advances the generation in its commit, which the fence
+    ///   orders before or after this whole check and poll);
+    /// - no body it carries is past its deadline or its retention basis
+    ///   (`sessionstream::Expiring::check`).
+    ///
+    /// Nothing here takes the room key's lock, which a committer may hold while it waits for the
+    /// fence.
+    pub(super) fn still_admitted(&self, removal: u64, now: u64) -> Result<()> {
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .and_then(|cell| cell.current())
+            .ok_or(Error::Unreachable("history room access changed"))?;
+        if !self.snapshot_admits(&snapshot)
+            || crate::node::channel::governance::removal_generation(&self.store, &snapshot.room())?
+                != removal
+        {
+            return Err(Error::Unreachable("history room access changed"));
+        }
         match &*self.until.lock().unwrap_or_else(|e| e.into_inner()) {
             Some(until) => until.check(now),
             None => Ok(()),

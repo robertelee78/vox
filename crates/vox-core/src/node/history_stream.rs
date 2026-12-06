@@ -208,16 +208,24 @@ pub(crate) async fn serve(
             for frame in &frames {
                 // Each frame is authorized again before it goes, as each was before it was
                 // written when answers streamed: a revoked snapshot (poisoned, locked or closed
-                // room) or a peer's lost access ends the answer here.
-                if let Err(error) = served.still_authorized().await {
-                    hand.abort(abort_code(&error));
-                    return Err(error);
-                }
-                // A body it carries is checked at the write's every poll (ADR-056 D-5): a
-                // write the asker's flow control holds past the body's deadline, or past a
-                // change of the room's retention, stops there.
+                // room) or a peer's lost access ends the answer here. The removal generation is
+                // taken first, so a removal committed after it is caught below if not here.
+                let authorized = match served.removal_generation() {
+                    Ok(removal) => served.still_authorized().await.map(|()| removal),
+                    Err(error) => Err(error),
+                };
+                let removal = match authorized {
+                    Ok(removal) => removal,
+                    Err(error) => {
+                        hand.abort(abort_code(&error));
+                        return Err(error);
+                    }
+                };
+                // And at the write's every poll (ADR-056 D-5): a write the asker's flow control
+                // holds past a removal, a body's deadline or a change of the room's retention
+                // stops there.
                 hand.write_checked(frame, served.store.emission(), || {
-                    served.unexpired(clock())
+                    served.still_admitted(removal, clock())
                 })
                 .await?;
             }

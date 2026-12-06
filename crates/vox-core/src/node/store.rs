@@ -3013,12 +3013,22 @@ impl Batch<'_> {
             // and poll ([`Store::emission`]) come wholly before it or wholly after it and what
             // it publishes.
             let _visible = store.emission.write().unwrap_or_else(PoisonError::into_inner);
-            txn.commit().map_err(storage("commit"))?;
+            let committed = txn.commit();
             if let Some((to, generation)) = retention {
+                // A commit can fail after redb made it visible (its reclamation runs after the
+                // new root is published): whether the new generation holds is then unknown, and
+                // nothing checked against the room's retention passes until a later commit
+                // publishes one.
+                let published = if committed.is_ok() {
+                    generation
+                } else {
+                    crate::node::sessionstream::RETENTION_UNKNOWN
+                };
                 let _ = to.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                    (current != crate::node::sessionstream::RETENTION_CLOSED).then_some(generation)
+                    (current != crate::node::sessionstream::RETENTION_CLOSED).then_some(published)
                 });
             }
+            committed.map_err(storage("commit"))?;
         }
         if !history_touched.is_empty() {
             let mut sink = store

@@ -500,6 +500,10 @@ pub(crate) const RETENTION_UNPUBLISHED: u64 = u64::MAX;
 /// `ChannelState::retention_published` once its room instance closed: nothing checked against it
 /// passes, and no later commit or publication changes it.
 pub(crate) const RETENTION_CLOSED: u64 = u64::MAX - 1;
+/// `ChannelState::retention_published` after a commit of a retention change failed, which redb
+/// may still have made visible: nothing checked against it passes until a later retention
+/// commit publishes a generation.
+pub(crate) const RETENTION_UNKNOWN: u64 = u64::MAX - 2;
 
 /// What prepared output's bytes may not outlive (ADR-056 D-5): the earliest deadline of the
 /// records or bodies it carries (`u64::MAX`: kept forever), the retention generation that
