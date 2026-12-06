@@ -67,6 +67,8 @@ final class NodeModel: ObservableObject {
         /// Approvals and questions waiting on this node in Sessions it may drive here (ADR-029
         /// CL-2).
         var waiting = 0
+        /// The waiting count is catching up: what the node's view held so far (ADR-056 D-4).
+        var waitingCatchingUp = false
         /// Trust offers waiting on this node from members of this room (K-15): shown in the room,
         /// and they need the person.
         var offered = 0
@@ -87,7 +89,9 @@ final class NodeModel: ObservableObject {
             if preparing { return "preparing history" }
             var parts: [String] = []
             if addressed > 0 { parts.append("\(addressed) to you") }
-            if waiting > 0 { parts.append("waiting \(waiting)") }
+            if waiting > 0 || waitingCatchingUp {
+                parts.append(waitingCatchingUp ? "waiting \(waiting), catching up" : "waiting \(waiting)")
+            }
             if urgent > 0 { parts.append("\(urgent) urgent") }
             if new > 0 { parts.append("\(new) new") }
             if coordination > 0 { parts.append("\(coordination) coordination") }
@@ -4720,7 +4724,8 @@ extension NodeModel {
                 let entries = try await retainedSessionEntries(room: room, session: s,
                     instance: heldInstance, gapRevision: read.gapRevision, ids: heldIDs, current: current)
                 retained = FfiSessionRead(instance: heldInstance, entries: entries,
-                    note: nil, gapRevision: read.gapRevision, gapStatus: read.gapStatus, older: 0, before: nil)
+                    note: nil, gapRevision: read.gapRevision, gapStatus: read.gapStatus, older: 0, before: nil,
+                    catchingUp: read.catchingUp)
             }
             guard current() else { return }
             var pages = sessionPages
@@ -4746,7 +4751,12 @@ extension NodeModel {
                 sessionNote = "Some held activity is no longer available. Reload newest activity."
             } else {
                 if reloadNewest { sessionReloadNeeded = false }
-                if read.note != sessionNote { sessionNote = read.note }
+                // What is indexed so far is shown, and said to be so (ADR-056 D-4).
+                let note = read.catchingUp
+                    ? [read.note, "This Session's activity is catching up; it shows what is indexed so far."]
+                        .compactMap { $0 }.joined(separator: " ")
+                    : read.note
+                if note != sessionNote { sessionNote = note }
             }
             sessionLoading = false
             scheduleSessionPauseRead()
@@ -4870,11 +4880,15 @@ extension NodeModel {
             do {
                 let count = try await client.sessionsWaiting(room: room.id)
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
-                guard let n = Int(exactly: count) else {
+                guard let n = Int(exactly: count.waiting) else {
                     throw VoxError.Failed(reason: "The node's waiting count cannot be displayed accurately.")
                 }
-                if let i = rooms.firstIndex(where: { $0.id == room.id && $0.open }),
-                   rooms[i].waiting != n { rooms[i].waiting = n }
+                if let i = rooms.firstIndex(where: { $0.id == room.id && $0.open }) {
+                    if rooms[i].waiting != n { rooms[i].waiting = n }
+                    if rooms[i].waitingCatchingUp != count.catchingUp {
+                        rooms[i].waitingCatchingUp = count.catchingUp
+                    }
+                }
             } catch {
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
                 reportBackground(error)
@@ -5017,8 +5031,9 @@ extension NodeModel {
         let epoch = nodeObservationEpoch
         let count = try? await client.sessionsWaiting(room: room)
         guard epoch == nodeObservationEpoch, !Task.isCancelled, ended == nil else { return }
-        if let count, let n = Int(exactly: count), let i = rooms.firstIndex(where: { $0.id == room }) {
+        if let count, let n = Int(exactly: count.waiting), let i = rooms.firstIndex(where: { $0.id == room }) {
             rooms[i].waiting = n
+            rooms[i].waitingCatchingUp = count.catchingUp
         }
         await noteWaiting()
         guard epoch == nodeObservationEpoch, !Task.isCancelled, roomOnScreen == room else { return }

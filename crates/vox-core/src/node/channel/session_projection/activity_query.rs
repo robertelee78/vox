@@ -130,8 +130,9 @@ pub(crate) enum Reply {
         arrivals: Vec<u64>,
         next: Option<Cursor>,
     },
-    /// None: the row is not there (ADR-056 D-4).
-    Row(Option<SessionRow>),
+    /// None: the row is not there (ADR-056 D-4). Beside it, the instant its body may no longer
+    /// be written out (D-5); none when it is kept forever.
+    Row(Option<(SessionRow, Option<u64>)>),
     Validated,
 }
 
@@ -329,9 +330,19 @@ fn legacy_bytes(read: &Read<'_>, slot: usize, group: &Digest32, boundary: u64) -
         .map_or(0, |(_, bytes)| bytes))
 }
 
+/// The key group of an origin's parts: its arrival, as `activity_fold` keeps them; under the
+/// stored-rank form, its entry hash.
+fn parts_group(read: &Read<'_>, origin: &Fact) -> Digest32 {
+    if read.activity_legacy() {
+        origin.hash
+    } else {
+        super::activity_fold::parts_of(origin.arrival)
+    }
+}
+
 /// An origin's parts up to `boundary`: how many and how many bytes.
 fn parts(read: &Read<'_>, origin: &Fact, boundary: u64) -> Result<Weight> {
-    let group = origin.hash;
+    let group = parts_group(read, origin);
     if read.activity_legacy() {
         return Ok(Weight {
             count: read
@@ -458,13 +469,13 @@ fn next_companion(
             Ok(Some(origin))
         }
         1 => {
-            let bound = cursor.after.map_or_else(
-                || hash_key(&original.hash),
-                |after| member_key(&original.hash, after),
-            );
+            let parts = parts_group(read, &original);
+            let bound = cursor
+                .after
+                .map_or_else(|| hash_key(&parts), |after| member_key(&parts, after));
             if let Some((key, _)) = read.activity_next(T::Parts, Some(bound))? {
                 let arrival = id(&key);
-                if key[..32] == original.hash && arrival <= plan.revision.boundary {
+                if key[..32] == parts && arrival <= plan.revision.boundary {
                     cursor.after = Some(arrival);
                     return Ok(Some(arrival));
                 }
@@ -564,7 +575,9 @@ impl ChannelState {
             // The published activity roots answer (ADR-037 R4, ADR-056 D-4). A pass in flight
             // keeps them published, read as they are and said to be catching up; its switch
             // moves the revision, so a page under way re-reads.
-            let provisional = read.as_ref().is_none_or(|read| !read.header.activity.ready())
+            let provisional = read
+                .as_ref()
+                .is_none_or(|read| !read.header.activity.caught_up())
                 || self.needs_session_upgrade();
             let pinned = match &query {
                 Query::Resolve { revision, .. } | Query::Select { revision, .. } => {
@@ -763,6 +776,7 @@ impl ChannelState {
                     )? {
                         return Ok(Reply::Row(None));
                     }
+                    let deadline = super::super::private_session::deadline(&saved, retention.at());
                     let row = saved.row.ok_or_else(bad)?;
                     if row.entry_hash != f.hash
                         || row.author != f.author
@@ -770,7 +784,7 @@ impl ChannelState {
                     {
                         return Err(bad());
                     }
-                    Ok(Reply::Row(Some(row)))
+                    Ok(Reply::Row(Some((row, deadline))))
                 }
                 Query::Resolve {
                     typed,

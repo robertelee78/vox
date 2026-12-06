@@ -117,7 +117,7 @@ async fn authorized(handle: &NodeHandle, selection: &Selection) -> Result<Offer,
     else {
         return Err("unexpected Session activity".into());
     };
-    let row = row.ok_or("the image activity is unavailable")?;
+    let (row, _) = row.ok_or("the image activity is unavailable")?;
     if row.entry_hash != selection.entry
         || row.author != selection.node
         || row.session_id != selection.session

@@ -316,6 +316,7 @@ impl ChannelState {
         let activity = &read.header.activity;
         if activity.pass.is_some()
             || activity.retired.is_some()
+            || activity.repairs_owed()
             || super::activity_fold::staging::repair(store, &self.channel_id, activity, false)
         {
             return Ok(true);

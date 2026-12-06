@@ -1388,6 +1388,7 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
     // The step texts a node's `vox room session` shows of `name`; nothing while it refuses.
     let steps = |dir: &Path, name: &str| {
         let (ok, out, _) = vox(dir, &["room", "session", &room, name, "--raw", "--json"], None);
+        let (ok, out, _) = vox(
         if !ok {
             return Vec::new();
         }
@@ -4068,9 +4069,11 @@ fn session_steps_expire_after_two_days_unless_the_admin_chose_otherwise() {
 /// and the older steps leave while the pass is held. The daemon is killed there (SIGKILL),
 /// started with the pass held at its switch, killed there, and started free. Then the room's
 /// waiting count is 0 and not catching up, the Session's page shows all 40 kept steps and none
-/// that expired, unmarked, and the room reads. Mutant `VOX_MUTANT_D56_COPY_SKIPS_REMOVALS` (the
+/// that expired, unmarked, and the room reads. Before the pass, with the expired steps still
+/// stored, the page reads the kept ones. Mutants: `VOX_MUTANT_D56_COPY_SKIPS_REMOVALS` (the
 /// pass's copy keeps a fact removed after it covered it): red on the removed approval still
-/// counted as waiting.
+/// counted as waiting; `VOX_MUTANT_D56_PAGE_MEETS_GONE_ROW` (a page sends again a row it found
+/// not there): red on the kept steps never shown.
 #[cfg(feature = "test-knobs")]
 #[test]
 #[ignore = "real daemon killed twice, test-knobs; run in release"]
@@ -4293,6 +4296,21 @@ fn a_removal_during_an_activity_pass_with_a_kill_loses_nothing() {
         append(serde_json::json!({"v":1,"session":"p4","kind":"reply","seq":100 + i,
             "text":format!("P4-KEPT-{i}")}));
     }
+    // A page with expired steps not yet removed shows the steps that are kept.
+    let began = Instant::now();
+    loop {
+        let (ok, out, err) = run(&["room", "session", &room, "p4"], None);
+        if ok && out.contains("P4-KEPT-39") {
+            println!("[proof] with expired steps still stored, the page reads the kept ones");
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "PRODUCT: with expired steps not yet removed, the Session's page never showed its \
+             kept steps: {out}{err}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
     // A pass held after its first step, which covers the approval.
     std::fs::write(&pass, "repair\nhold 1\n").unwrap();
     said("first", "activity pass held at position", 120, &|| {});
@@ -4328,7 +4346,7 @@ fn a_removal_during_an_activity_pass_with_a_kill_loses_nothing() {
         }
         assert!(
             began.elapsed() < Duration::from_secs(120),
-            "PRODUCT: 120 s after the restart the room's waiting count was still catching up \
+            "PRODUCT: 120 s after the restart the room's waiting count was still catching up \\
              ({count})"
         );
         std::thread::sleep(Duration::from_millis(100));

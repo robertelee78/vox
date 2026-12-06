@@ -24201,7 +24201,7 @@ impl HistoryReader {
         };
         let mut rows = Vec::new();
         for entry in entries {
-            let Reply::Exact(row) = self
+            let Reply::Exact(row, _) = self
                 .query(
                     room,
                     Query::Exact {
