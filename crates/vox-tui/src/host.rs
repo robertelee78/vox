@@ -7023,9 +7023,14 @@ struct HeldLoss {
     last: String,
     why: String,
     native: Option<Arc<crate::wake::Session>>,
-    /// The rest of a split entry this loss cut, lost with it; none when it cut none.
-    rest: Option<LostRest>,
+    /// The split entries this loss cut and whose later parts are lost with them, the oldest
+    /// first; at most [`LOST_SPLITS`].
+    rest: std::collections::VecDeque<LostRest>,
 }
+
+/// How many cut split entries one loss follows at once (parallel hooks each cut one). Past it
+/// the oldest is forgotten, and its later parts are kept.
+const LOST_SPLITS: usize = 64;
 
 /// What continues a split entry a hold lost: the entry (every field its parts share, digested),
 /// its room and registration, and the part that comes next. A part continues it only when all
@@ -7035,6 +7040,42 @@ struct LostRest {
     native: Option<Arc<crate::wake::Session>>,
     entry: vox_core::hash::Digest32,
     next: (u64, u64),
+}
+
+impl HeldLoss {
+    /// Whether `item` is the next part of a split entry this loss cut.
+    fn continues(&self, item: &HeldItem) -> bool {
+        !self.rest.is_empty()
+            && split_part(&item.body).is_some_and(|(entry, part)| {
+                self.rest.iter().any(|rest| {
+                    rest.room == item.room
+                        && rest.native == item.native
+                        && rest.entry == entry
+                        && rest.next == part
+                })
+            })
+    }
+
+    /// Follow the split entry `lost` was a part of: its next part is lost too, until its last.
+    fn cut(&mut self, lost: &HeldItem) {
+        let Some((entry, (i, n))) = split_part(&lost.body) else {
+            return;
+        };
+        self.rest.retain(|rest| {
+            !(rest.room == lost.room && rest.native == lost.native && rest.entry == entry)
+        });
+        if i < n {
+            if self.rest.len() == LOST_SPLITS {
+                self.rest.pop_front();
+            }
+            self.rest.push_back(LostRest {
+                room: lost.room,
+                native: lost.native.clone(),
+                entry,
+                next: (i + 1, n),
+            });
+        }
+    }
 }
 
 /// A split entry's part (`activity::split`): the digest of the fields every part of its entry
@@ -7256,34 +7297,35 @@ impl SessionHolds {
         }
         // A split entry whose earlier part was lost is lost whole: its later parts, held now or
         // in a later batch, are no readable entry, and a Session read refuses incomplete parts.
-        while held.bytes > HELD_BYTES
-            || held.items.len() > HELD_ITEMS
-            || held
-                .loss
-                .as_ref()
-                .and_then(|loss| loss.rest.as_ref())
-                .is_some_and(|rest| {
-                    held.items.front().is_some_and(|item| {
-                        item.room == rest.room
-                            && item.native == rest.native
-                            && split_part(&item.body) == Some((rest.entry, rest.next))
-                    })
-                })
-        {
-            let Some(old) = held.items.pop_front() else {
+        // The prefix a physical admission is writing is not touched.
+        let protected = held
+            .inflight
+            .as_ref()
+            .filter(|flight| !flight.notice)
+            .map_or(0, |flight| flight.count);
+        let mut scan = protected;
+        loop {
+            let index = if held.bytes > HELD_BYTES || held.items.len() > HELD_ITEMS {
+                scan = protected;
+                0
+            } else {
+                let Some(loss) = held.loss.as_ref() else {
+                    break;
+                };
+                match (scan..held.items.len()).find(|&at| loss.continues(&held.items[at])) {
+                    Some(at) => {
+                        scan = at;
+                        at
+                    }
+                    None => break,
+                }
+            };
+            let Some(old) = held.items.remove(index) else {
                 break;
             };
             held.bytes -= held_item_charge(&old);
             self.bytes -= held_item_charge(&old);
             let v = serde_json::from_str::<serde_json::Value>(&old.body).unwrap_or_default();
-            let rest = split_part(&old.body)
-                .filter(|(_, (i, n))| i < n)
-                .map(|(entry, (i, n))| LostRest {
-                    room: old.room,
-                    native: old.native.clone(),
-                    entry,
-                    next: (i + 1, n),
-                });
             let named = format!(
                 "{} at {} (uncommitted held item {})",
                 vox_agentcomms::envelope::shown(v["kind"].as_str().unwrap_or("entry"), 128),
@@ -7299,11 +7341,11 @@ impl SessionHolds {
                 last: String::new(),
                 why: why.clone(),
                 native: old.native.clone(),
-                rest: None,
+                rest: std::collections::VecDeque::new(),
             });
             loss.count += 1;
             loss.last = named;
-            loss.rest = rest;
+            loss.cut(&old);
             eprintln!("vox daemon: {}: session {}: lost {} held entries, from {} through {}; its bounded hold filled while {}", key.0, key.1, loss.count, loss.first, loss.last, loss.why);
         }
         held.items.shrink_to_fit();
