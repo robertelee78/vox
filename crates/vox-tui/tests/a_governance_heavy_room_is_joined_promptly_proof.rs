@@ -191,7 +191,11 @@ fn trust(data: &Path, verb: &str, fp: &str, name: &str) -> bool {
     if verb == "add" {
         argv.extend(["--name", name]);
     }
-    vox_once(data, &args(&argv)).0
+    let (ok, out, err) = vox_once(data, &args(&argv));
+    if !ok {
+        eprintln!("[proof] `vox trust {verb}` said: {} {}", out.trim(), err.trim());
+    }
+    ok
 }
 
 #[test]
@@ -427,8 +431,8 @@ fn a_room_with_hundreds_of_consents_is_joined_promptly() {
     assert!(
         work < JOIN_BOUND,
         "PRODUCT: the newcomer's join and first sync took {work:?} of work (bound {JOIN_BOUND:?}; \
-         {end_to_end:?} in all, less solve {solve:.2}s and seal {seal:.2}s) in a room of \
-         {entries} consents and revocations: it folds the governance too slowly"
+         {end_to_end:?} in all, less solve {solve:.2}s and seal {seal:.2}s) before it showed the \
+         host's post, in a room of {entries} consents and revocations"
     );
     println!(
         "[proof] {entries} governance entries: the newcomer read the host {read_at:?} after \
@@ -437,8 +441,8 @@ fn a_room_with_hundreds_of_consents_is_joined_promptly() {
     );
     assert!(
         read_at < READ_BOUND,
-        "PRODUCT: the newcomer read the host's post {read_at:?} after its join returned (bound {READ_BOUND:?}) in a room \
-         of {entries} consents and revocations: its first sync folds the governance too slowly"
+        "PRODUCT: the newcomer read the host's post {read_at:?} after its join returned (bound \
+         {READ_BOUND:?}) in a room of {entries} consents and revocations"
     );
     assert!(
         slowest < POST_BOUND,
