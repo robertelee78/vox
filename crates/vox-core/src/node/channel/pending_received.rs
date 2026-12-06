@@ -46,6 +46,8 @@ pub(crate) struct PendingReceived {
     content: Option<PreparedContent>,
     presence: Option<governance::Presence>,
     late: bool,
+    /// [`ChannelState::superseded`]: its governance effect is not flushed alone.
+    superseded: bool,
     refill_recipient: bool,
     /// A body-less signed message's "not received yet" row: `(created, expires, removal
     /// generation)` decided at preparation (ADR-008 LS-33).
@@ -389,6 +391,10 @@ impl ChannelState {
         } else {
             None
         };
+        let superseded = match &work {
+            Work::Effect { entry, .. } => self.superseded(entry),
+            _ => false,
+        };
         Ok(PendingReceived {
             room: self.channel_id,
             epoch: self.epoch,
@@ -407,6 +413,7 @@ impl ChannelState {
             content: None,
             presence: author.and_then(|author| self.presence.get(&author).copied()),
             late,
+            superseded,
             refill_recipient: false,
             owed: None,
             maintenance_now: crate::time::Ms(self.now_hint),
@@ -762,10 +769,15 @@ impl PendingReceived {
                         kind,
                         SignedEntryKind::Governance | SignedEntryKind::StepPolicy
                     ) {
+                        // ADR-054 Amendment 5: history being caught up on is flushed with the
+                        // next flushed commit, at the latest after `CATCH_UP_FLUSH_EVERY`.
                         if !matches!(
                             GovEntry::body_bound_to(entry),
                             Ok(GovBody::ConsentGrant(_) | GovBody::ConsentRevocation(_))
-                        ) {
+                        ) && !(self.superseded
+                            && batch.unflushed_transactions()
+                                < super::sparse_history::CATCH_UP_FLUSH_EVERY)
+                        {
                             batch.ruled();
                         }
                         let accepted = governance::accepted_into(

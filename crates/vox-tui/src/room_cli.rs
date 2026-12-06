@@ -7697,7 +7697,16 @@ pub async fn leave(paths: &Paths, room: &str) -> Result<(), AppError> {
     }
     match client.request(&Request::Leave { channel_id }).await {
         Ok(Frame::Ok) => {
-            println!("vox: left {which}; any required membership notices are queued for peers");
+            if ended {
+                // An end is final, so what the preflight read still holds.
+                println!(
+                    "vox: left {which}; it had already ended, and this node's copy is deleted"
+                );
+            } else {
+                println!(
+                    "vox: left {which}; any required membership notices are queued for peers"
+                );
+            }
             if !services.is_empty() {
                 println!(
                     "     your services there are no longer offered: {}",
