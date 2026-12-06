@@ -120,11 +120,11 @@ struct Inner {
     /// The kept nodes this daemon's start is attaching and has not finished with (#666): listed
     /// as attaching from the moment the daemon serves, so a hook asking then is told the truth.
     starting: Mutex<BTreeSet<NodeName>>,
-    /// Nodes a rename stopped, whose folder `vox node rename` is moving. Nothing attaches one
-    /// meanwhile (`want` refuses it under the slot table's lock, the one place every attach
-    /// passes), or the move would carry off a running node. Only the end of the rename's own
-    /// connection releases it (`Dispatch::rename_finished`): its completion, its rollback, or
-    /// its death; a daemon restart starts with none.
+    /// Nodes a rename is moving (`DaemonRequest::RenameNode`). Nothing attaches one meanwhile
+    /// (`want` refuses it under the slot table's lock, the one place every attach passes), or the
+    /// move would carry off a running node. The rename request itself reserves the name, stops
+    /// the node and moves its folder, and lets the name go on every outcome; a daemon that dies
+    /// meanwhile leaves no running node and no reservation behind.
     renaming: Mutex<BTreeSet<NodeName>>,
     /// Each node's joins of its sessions' rooms under way (ADR-029 RB-3).
     joins: Mutex<BTreeMap<NodeName, Arc<vox_core::node::room_join::Joins>>>,
@@ -1831,6 +1831,56 @@ impl Router {
                 why: format!("could not forget node {node}'s remembered state: {why}; correct the storage problem and retry"),
             })?;
         Ok(())
+    }
+
+    /// Rename `old` to `new` (`vox node rename`). The name is reserved before anything else, so
+    /// nothing attaches it from here on, whether it runs now or not; a running node is stopped,
+    /// and its folder moves while the name is still reserved. The reservation ends with this
+    /// request on every path.
+    ///
+    /// # Errors
+    /// The [`Refusal`] the client is told; nothing was moved then.
+    async fn rename_node(&self, old: &NodeName, new: &NodeName) -> Result<(), Refusal> {
+        if !lock(&self.inner.renaming).insert(old.clone()) {
+            return Err(Refusal::Failed {
+                node: old.clone(),
+                why: "it is being renamed already; wait for that rename to finish, then run \
+                      `vox node list`"
+                    .into(),
+            });
+        }
+        let moved = self.rename_reserved(old, new).await;
+        lock(&self.inner.renaming).remove(old);
+        moved
+    }
+
+    /// [`Self::rename_node`], with `old` reserved by the caller.
+    async fn rename_reserved(&self, old: &NodeName, new: &NodeName) -> Result<(), Refusal> {
+        let account = &self.inner.account;
+        if !account.nodes_on_disk().contains(old) {
+            return Err(Refusal::NoSuchNode { node: old.clone() });
+        }
+        let to = account.node_dir(new);
+        if to.exists() {
+            return Err(Refusal::Failed {
+                node: old.clone(),
+                why: format!("there is a node {new} already; give another name"),
+            });
+        }
+        // A node not attached needs no stop: the reservation alone keeps it from starting.
+        if lock(&self.inner.slots).contains_key(old) {
+            if let Err(refusal) = self.detach(old, DetachCause::Rename).await {
+                // A node that ended by itself meanwhile is stopped, which is all the move
+                // needs; a slot still held is a stop that did not finish.
+                if lock(&self.inner.slots).contains_key(old) {
+                    return Err(refusal);
+                }
+            }
+        }
+        std::fs::rename(account.node_dir(old), &to).map_err(|e| Refusal::Failed {
+            node: old.clone(),
+            why: format!("its folder could not be moved to {}: {e}", to.display()),
+        })
     }
 
     /// The Keychain account a kept node's passphrase is stored under: its directory.
@@ -6090,23 +6140,17 @@ impl Dispatch for Router {
                     Err(r) => refused(r),
                 }
             }
+            // A failed rename's restore suspending a node again; its credentials stay.
             DaemonRequest::DetachForRename { node } => {
-                // Reserved before the slot frees, so nothing attaches it in between; the
-                // account socket releases it when this request's connection closes.
-                if !lock(&self.inner.renaming).insert(node.clone()) {
-                    return refused(Refusal::Failed {
-                        node,
-                        why: "it is being renamed already".into(),
-                    });
-                }
                 match self.detach(&node, DetachCause::Rename).await {
                     Ok(()) => DaemonFrame::Ok,
-                    Err(r) => {
-                        lock(&self.inner.renaming).remove(&node);
-                        refused(r)
-                    }
+                    Err(r) => refused(r),
                 }
             }
+            DaemonRequest::RenameNode { old, new } => match self.rename_node(&old, &new).await {
+                Ok(()) => DaemonFrame::Ok,
+                Err(r) => refused(r),
+            },
             DaemonRequest::Unkeep { node } => match self.unkeep(&node).await {
                 Ok(()) => DaemonFrame::Ok,
                 Err(r) => refused(r),
@@ -6277,10 +6321,6 @@ impl Dispatch for Router {
 
     fn events(&self) -> broadcast::Receiver<DaemonEvent> {
         self.inner.events.subscribe()
-    }
-
-    fn rename_finished(&self, node: &NodeName) {
-        lock(&self.inner.renaming).remove(node);
     }
 
     fn connections(&self) -> Option<Arc<std::sync::atomic::AtomicUsize>> {

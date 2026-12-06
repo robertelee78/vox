@@ -7940,9 +7940,6 @@ pub trait Dispatch: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = crate::node::daemonipc::DaemonFrame> + Send;
     /// A new subscription to the daemon's events.
     fn events(&self) -> tokio::sync::broadcast::Receiver<crate::node::daemonipc::DaemonEvent>;
-    /// The connection that stopped `node` for its rename closed: the rename moved its folder,
-    /// rolled back, or died. Its name may be attached again.
-    fn rename_finished(&self, node: &crate::node::paths::NodeName);
     /// Where the socket counts its open connections, if the daemon wants them counted (an
     /// auto-started daemon exits once it has no node and no connection, ADR-026 L-8).
     fn connections(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
@@ -8095,23 +8092,6 @@ async fn serve_account<D: Dispatch>(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
-        }
-        // A rename's stop keeps its name from being attached while the renaming client holds
-        // this connection (it moves the folder meanwhile); its close, however the client ends,
-        // releases the name.
-        Ok(Opening::Daemon(DaemonRequest::DetachForRename { node })) => {
-            let answer = dispatch
-                .daemon(DaemonRequest::DetachForRename { node: node.clone() })
-                .await;
-            let reserved = matches!(answer, DaemonFrame::Ok);
-            let written = write_frame(&mut stream, &answer.to_bytes()).await;
-            if reserved {
-                if written.is_ok() {
-                    subscriber_gone(&stream).await;
-                }
-                dispatch.rename_finished(&node);
-            }
-            written
         }
         Ok(Opening::Daemon(request)) => {
             let answer = dispatch.daemon(request).await;

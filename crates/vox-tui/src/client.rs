@@ -1147,23 +1147,9 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
         }
         (None, false) => None,
     };
-    // ---- let go of it; `again` keeps the passphrase for restoring any failed move ----
-    // The daemon keeps the old name from being attached while this connection is held, so
-    // nothing can open the node again before its folder moves; it is let go once the move
-    // succeeded or failed (and by the daemon if this process dies).
-    let mut reserved = None;
-    if was_attached {
-        let mut d = daemon(&account).await?;
-        match d
-            .request(DaemonRequest::DetachForRename { node: old.clone() })
-            .await
-        {
-            Ok(DaemonFrame::Ok) => reserved = Some(d),
-            Ok(DaemonFrame::Refused(r)) => return Err(AppError::Usage(r.to_string())),
-            Ok(other) => return Err(crate::client::unexpected_daemon(&other)),
-            Err(e) => return Err(AppError::Usage(format!("the daemon did not answer: {e}"))),
-        }
-    }
+    // ---- remembered no more, before it moves: a Keychain item is named after the node's
+    // folder (`keychain_account`), still in place here; `again` keeps the passphrase for
+    // restoring any failed move ----
     if kept.is_some() {
         let forgotten = match crate::account_client::AccountClient::open(&account, None).await {
             Ok(mut d) => match d.request(DaemonRequest::Unkeep { node: old.clone() }).await {
@@ -1175,7 +1161,6 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
             Err(_) => forget_kept(&account, &old),
         };
         if let Err(e) = forgotten {
-            release_rename(reserved.take()).await;
             let restored = restore_rename_source(&account, args, &old, was_attached, &again).await;
             let recovery = match restored {
                 Ok(()) => "its previous node state and remembered state were restored".to_owned(),
@@ -1190,9 +1175,35 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
         }
     }
     // ---- its name on disk ----
-    let moved = std::fs::rename(account.node_dir(&old), account.node_dir(&new));
-    release_rename(reserved.take()).await;
-    if let Err(error) = moved {
+    // A running daemon moves the folder itself: it keeps the name from being attached, stops
+    // the node if it runs, and moves it, all in one request, so nothing can open the node
+    // between its stop and its move. With no daemon, nothing runs the node, and it moves here.
+    let moved = match crate::account_client::AccountClient::open(&account, None).await {
+        Ok(mut d) => match d
+            .request(DaemonRequest::RenameNode {
+                old: old.clone(),
+                new: new.clone(),
+            })
+            .await
+        {
+            Ok(DaemonFrame::Ok) => Ok(()),
+            Ok(DaemonFrame::Refused(Refusal::Failed { why, .. })) => Err(why),
+            Ok(DaemonFrame::Refused(r)) => Err(r.to_string()),
+            Ok(other) => return Err(crate::client::unexpected_daemon(&other)),
+            // Whether the daemon moved it before it stopped is not known here; moving or
+            // restoring anything now could act on a node that did move.
+            Err(_) => {
+                return Err(AppError::Usage(format!(
+                    "the daemon stopped during the rename; node {old} may or may not have \
+                     moved: run {}",
+                    command(&["node", "list"])
+                )))
+            }
+        },
+        Err(_) => std::fs::rename(account.node_dir(&old), account.node_dir(&new))
+            .map_err(|e| format!("its directory could not be renamed to {new}: {e}")),
+    };
+    if let Err(why) = moved {
         let restored = restore_rename_source(&account, args, &old, was_attached, &again).await;
         let recovery = match restored {
             Ok(()) => "its previous node state and remembered state were restored".to_owned(),
@@ -1201,7 +1212,9 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
                 command(&["node", "unlock", old.as_str()])
             ),
         };
-        return Err(AppError::Usage(format!("node {old}'s directory could not be renamed to {new}: {error}; its name is unchanged; {recovery}")));
+        return Err(AppError::Usage(format!(
+            "node {old} was not renamed to {new}: {why}; its name is unchanged; {recovery}"
+        )));
     }
     println!("vox: node {old} is now node {new}; its fingerprint is the same");
     // Finish independent places even if one cannot be written. The final refusal names only
@@ -1328,14 +1341,6 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
             "node {old} is now {new}, but these places still need attention:\n{}",
             unfinished.join("\n")
         )))
-    }
-}
-
-/// Let go of the old name a rename held (`DetachForRename`'s connection), waiting until the
-/// daemon has released it, so a restore that unlocks the old name is not refused by it.
-async fn release_rename(reserved: Option<crate::account_client::AccountClient>) {
-    if let Some(held) = reserved {
-        let _ = held.finish().await;
     }
 }
 
