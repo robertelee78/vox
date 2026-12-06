@@ -72,6 +72,14 @@ everywhere this machine holds it: the node's directory, its remembered passphras
 wired to it, and the app's choice of node. If a keyring on this machine names the node, the
 command prints the `vox trust rename` that updates it.
 
+When the daemon is running, it performs the move itself: it stops the node if it runs and moves
+it, and until the rename ends nothing can open the node under its old name (`it is being renamed;
+use its new name once the rename has finished`). A name another node has is refused:
+`there is a node robert-laptop already; give another name`. If the daemon stops during the
+rename, the command says `the daemon stopped during the rename; node robertgpt may or may not
+have moved` and prints the `vox node list` command to run; that list shows which name the node
+has.
+
 ## When the passphrase is asked for
 
 Vox asks for the identity passphrase in two cases only: when you unlock the node, and when you

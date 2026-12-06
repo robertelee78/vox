@@ -27,8 +27,9 @@ messages forever therefore does not keep Session steps forever.
 Set the step lifetime separately with `vox room retention family --steps 7d --node robertgpt`,
 or the **Session steps** control in Vox.app's **Retention** sheet. An admin sets the room rule; other members may
 choose a shorter lifetime for their own node. **Use room rule** removes that local choice.
-Shortening it deletes older steps immediately and leaves ordinary messages and shared files
-under their own retention. See [Session step retention](rooms.md#set-how-long-session-steps-stay).
+Shortening it takes older steps out of every read and every send at once, removes them from your
+node's store within a minute, and leaves ordinary messages and shared files under their own
+retention. See [Session step retention](rooms.md#set-how-long-session-steps-stay).
 
 The session's node decides who sees inside:
 
@@ -196,6 +197,29 @@ entries' whole joined input and output. `--raw` exposes unjoined records for ins
 still paged. `--json` prints one object per line, and continuation guidance remains on stderr.
 An empty current page or a retained page is not the whole history. A removed or expired cursor
 requires a fresh newest read; do not silently treat it as a complete empty Session.
+
+### When Session activity is catching up
+
+Your node keeps an index of each room's Session activity. When that index is behind, for example
+right after an update, while an existing room's Session history is brought over into the
+current release's form in the background, Vox shows what is indexed so far and says so:
+
+- `vox room session` prints, before its page,
+  `note: this Session's activity is catching up; it shows what is indexed so far.`
+- `vox room sessions` ends with `note: the room's Sessions may be incomplete or may have changed
+  during this read; this listing is provisional.`
+- With `--json` (or `--raw`), those notes go to stderr, so the output stays one object per line.
+- The terminal interface shows the same note when it reads such a Session, and its room list
+  says `waiting N, catching up` for the approvals and questions waiting on you there, `N` being
+  what is counted so far (it can be 0).
+- Vox.app's Session timeline says `This Session's activity is catching up; it shows what is
+  indexed so far.`, and the room's row says `waiting N, catching up` in its spoken label and in
+  the tooltip of its **@!** mark.
+
+Such a page or count is not yet complete: a step or a request missing from it is not proof that
+it is gone, and nothing is lost. Read again later for the rest. Agents keep working meanwhile.
+Showing is not deciding: driving a Session is still checked against its current state, and a
+waiting request still takes one answer, whatever a catching-up page showed.
 
 OMP activity shows native tool intent, progress, outcomes and background work rather than a
 protocol envelope. In Vox.app, **Load image** fetches an available Session image on demand;

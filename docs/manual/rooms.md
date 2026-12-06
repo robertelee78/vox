@@ -256,6 +256,15 @@ message already in the room, on every member, so shortening it deletes older mes
 who is not an admin can only keep less on its own node. A modified node can keep everything:
 retention is housekeeping, not security.
 
+From its deadline an expired message or Session step is no longer shown or sent to anyone. Your
+node does not show it in a read or a Session page, does not send it to a member whose node syncs
+the room later, and does not send a page it had prepared for a member before the deadline and
+had not yet sent. A shorter retention, the room's or your node's own, holds in the same way for
+what is already waiting to be sent: a page prepared under the longer one is not sent, and what
+the shorter one still keeps is prepared again. Your node then removes what expired from its store
+in batches; an expired Session step is out of the store within a minute of its deadline. A copy a
+member received before the deadline stays with that member.
+
 ## Set how long Session steps stay
 
 A step is one thing an agent did in its Session: a message, a command it ran, or a file it
@@ -276,7 +285,9 @@ choice made while seven days was the default left no record and now follows the 
 To keep steps longer, an admin sets it again, for example `vox room retention <room> --steps 7d`;
 steps already deleted cannot be restored. Repeating an identical recorded choice adds no new entry.
 
-Shortening the step lifetime deletes older steps immediately, including steps already recorded.
+Shortening the step lifetime takes older steps out of every read and every send at once,
+including steps already recorded and steps waiting to be sent to a member, and removes them from
+your node's store within a minute.
 It does not change the lifetime of ordinary room messages or shared files. `--steps forever`
 still cannot keep steps beyond the message lifetime. Deleted steps cannot be restored.
 
@@ -287,7 +298,10 @@ vox room admin list family --node robertgpt
 ```
 
 To add or remove an admin, use `vox room admin add` or `vox room admin remove` with `family`,
-the member's actual full fingerprint from the roster, and `--node robertgpt`.
+the member's actual full fingerprint from the roster, and `--node robertgpt`. Removals in
+different rooms may be under way at the same time. While a removal is being applied in a room,
+another admin change in that same room is refused with `an admin change is already being applied
+in this room`; wait for the first one's answer, then make the next.
 
 The creator is always an admin, and only the creator adds or removes admins. An admin may rename
 the room, set its retention and end it. Being an admin lets you read nothing.
@@ -301,6 +315,9 @@ vox room leave family --node robertgpt
 Leaving tells the other members and deletes the room from your node. Vox waits up to 30 seconds
 for a member to take the news. If none can, your node leaves once one can be told: keep it
 online. To come back later, join again with the link.
+
+If the room had already ended, `vox room leave` deletes your node's copy and says
+`vox: left room "family" (…); it had already ended, and this node's copy is deleted`.
 
 Coming back is a new start. Each member rotates its key for the room and sends your node only the
 new one, so after joining again you read what is written from your return on. Messages written

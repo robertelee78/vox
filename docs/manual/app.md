@@ -83,7 +83,9 @@ The window has a sidebar, the room on screen, the room's members beside it, and 
   row marks addressed news with **@**, and urgent addressed news or a waiting Session request
   with **@!**. The badge and time are brighter when something waits on you there: a message
   addressed to you, a Session waiting on you, or a trust offer. The second line then says what waits, such as
-  `a Session needs you` or `f7l2q44… joined — trust?`.
+  `a Session needs you` or `f7l2q44… joined — trust?`. While the node's Session index is behind,
+  the row's spoken label and the tooltip of its **@!** mark say `waiting N, catching up`
+  ([Sessions](sessions.md#when-session-activity-is-catching-up)).
 - **Keyring**, **Decision record** and **Services**.
 - At the foot, **ON THIS MACHINE**: every node on this Mac, **Ready** or **Locked**. A node that
   is Locked has **Unlock…**, which asks for its passphrase and remembers it. Right-click a

@@ -11,7 +11,32 @@ that.*
   independent design review (four rounds) and the separate security review (four rounds), both
   by another model family and both required by the decider before any code (rulings below),
   each ended APPROVED on the text before ruling 6. Both read the source and ran nothing.
-  Nothing in this record is built.
+  **Built for v0.4.43:**
+  - D-1: the Session activity index keeps a count beside each child link and removes every
+    kind of record exactly, in place; Session rows, recipient floors, the governance fold and
+    the Session refresh walk are changed by the change, and a change no longer restarts a
+    running fold.
+  - D-2: a whole pass is a migration built beside the published index and switched in one
+    transaction, never restarted; a room's stored-rank index is read as it was kept and
+    migrated in the background; the whole-room Session pass remains for migration and repair.
+  - D-3: upkeep takes one bounded step between a room's writes (D-3.1 as amended below); the
+    activity index and the waiting count left the Session update's chain (D-3.2). The
+    node-wide save gate of D-3.3 is unchanged; its measurement is not recorded here.
+  - D-4: the Session page, the Session listing, the waiting count and the pending list answer
+    while catching up and carry the mark; the CLI, the terminal interface and the macOS app
+    show it on the page, the listing and the count.
+  - D-5: every write of a retained body to a client or a peer is checked against its deadline
+    and its retention basis, also when a write held by flow control resumes and when an
+    answer was assembled across a retention change; expired private Session items leave the
+    store in batches, one transaction each.
+  - D-6: admin removal is parked by room and resumed by its room's save end, fold publication
+    or policy, checking authority again; the tick's general retry and the every-second
+    settlement of every room are removed; a turn goes only to a room that is due one.
+  - D-7: a Computer group's history is decoded and folded once per change.
+
+  The code then had three rounds of code review and five security rounds by another model
+  family; the rounds were held and their findings fixed. What the build found is recorded
+  under "What the build found".
 - **Deciders**: the decider (product); the reviews named above (technical).
 - **Supersedes in part**: ADR-037 R4 correction (#1203), ADR-047 C-77 and SO-6(b), ADR-044 C-17
   and C-18, ADR-052 RG-13 and Amendment 7 decided 1 and 2, where they keep a view by rebuilding
@@ -203,7 +228,7 @@ after damage. Such a pass:
   (`history/read_resource.rs`), the retention fences, and the check that the installer is the
   owner (`session_projection/pending.rs:74`). Then it releases, lets any write waiting for
   that room go first, reserves again and reads the room's state afresh. No new lock, lane or
-  scheduler is added. Amended (2026-11, v0.4.43): this is fairness, not priority. A waiting write
+  scheduler is added. Amended (2026-12-05, v0.4.43): this is fairness, not priority. A waiting write
   goes before the next step, and upkeep a room owes gets one bounded step between its writes:
   when a write for the room ends, one step of the Session view, the activity index (a pass,
   its repairs or a retired tree) and the waiting count runs before the next write is admitted.
@@ -504,6 +529,43 @@ generator died, a watchdog).
    governance turn. This is a count, which ADR-018 does not let a proof gate on: a spike, run
    and reported, with the daemon's CPU. Erasure of bytes on disk is likewise not a proof here.
 
+
+## What the build found
+
+- **D-3.1 amended to fairness.** Upkeep that only yielded to waiting writes starved under
+  steady writes; one bounded step now runs between a room's writes (D-3.1 as amended).
+- **Hidden dependents of the removed general wakes.** Four kinds of work had been moved only by
+  the wakes D-6 removed, and each was given its own trigger: admin removal (its room's save
+  end, fold publication, policy), recovery of a node's own history (its room's next turn), the
+  fold of queued content (marked due by the save or admission that queued it) and retention
+  checkpoints (they mark their room's fold as owed).
+- **Proof 2** (a second conversation while the first room catches up) is not staged, by ruling
+  6; it is to be found on the decider's Mac after the release.
+- **Proof 6** (a partly joined room finishes settling with no other traffic) could not be made
+  red by its mutant. Its claim rests on review.
+- **Proof 9** (a quiet node is quiet), a spike run and reported: retention and checkpoint saves
+  were measured at zero on an idle node, but the node still makes saves from loops this record
+  does not cover (consent, key pruning, private Session, projection, Session), about 17 a second
+  for three rooms.
+- **Defects of earlier releases fixed alongside:**
+  - leaving a room that had already ended says so again (`59fdfdee9`);
+  - a room closed and reopened in the TUI on a running daemon is heard by the peer refused
+    meanwhile, with no restart (`d5b49b2a1`);
+  - `vox node rename` is carried out by a running daemon, which keeps the node from being
+    attached until it ends, never replaces what stands at the new name, and no longer has a
+    renamed node's folder recreated or the node made Ready again (`8951befae`, `87e28a796`,
+    `a3a87265c`, `37e633146`); the exclusion while a rename runs and the message when the
+    daemon stops during one rest on review;
+  - a registered agent Session keeps working on a full disk, its held activity reported with
+    the disk's own error, and a split entry whose first part was lost drops only its own later
+    parts (`1601d37f8`, `7d01d85c5`); this rests on review;
+  - a record held back for its key is not reported as an unavailable Session scope
+    (`c1b7640a6`);
+  - a Session is prepared without waiting for a body its author expired (`a97727e0c`);
+  - history a newcomer is catching up on is flushed in groups (`986f14062`, ADR-054 Amendment
+    5);
+  - two optional proofs were corrected to what the product has done since v0.4.42
+    (`150d435c8`).
 
 ## Consequences
 

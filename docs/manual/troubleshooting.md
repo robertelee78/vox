@@ -136,7 +136,8 @@ terminal interface.
 **Fix:** open the terminal interface with `vox`, select the room, press Enter, and give its
 passphrase. Do not leave and join again.
 
-**Confirm:** `vox room read` works for that room.
+**Confirm:** `vox room read` works for that room. On a running daemon the reopened room receives
+members' messages again without a restart.
 
 ## The node is Ready but saved rooms do not reopen
 
@@ -282,6 +283,16 @@ the storage error instead of reporting that the message was posted.
 **Fix:** resolve the underlying storage problem. Vox recovers the room automatically when
 writes succeed again; do not erase the profile or its store to clear the error. Already-saved
 history remains available while the room recovers.
+
+An agent's Session registered before the failure keeps working while its room cannot save. Its
+new activity is held in the daemon's memory, up to 4 MiB or 4,096 entries a Session, and the
+daemon log names the storage error: `vox daemon: <node>: session <id>: some activity is held only
+in memory, not saved: <error>`, and, if the turn's registration could not be rewritten, `this
+turn's registration was not saved, the earlier one stands: <error>`. A daemon restart can lose
+what is held. If the hold fills, its oldest entries are dropped: the log says `lost N held
+entries, from … through …; its bounded hold filled while <error>`, and once saving works again
+the Session shows `N entries of this session were lost while held only in memory`. A new
+Session, and an Oh My Pi Session, is refused while its registration cannot be saved.
 
 **Confirm:** the room can save a new post again, and `vox room read` shows that post together
 with its previously saved messages.

@@ -363,7 +363,9 @@ On the room list:
 | `d`, `:decisions` | show the decision record |
 
 The list groups rooms under `needs you`, `active` and `quiet`. Trust offers and repositories
-waiting for a room come first under `needs you`.
+waiting for a room come first under `needs you`. A room's `waiting N` counts the approvals and
+questions waiting on you in its Sessions; `waiting N, catching up` is the count so far while
+the node's Session index is behind ([Sessions](sessions.md#when-session-activity-is-catching-up)).
 
 In a room, Tab moves among the horizontal Session tabs, timeline, composer, members and Shared
 regions. General holds room roots, threads show indented replies, and authorized Session tabs
