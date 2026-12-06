@@ -227,6 +227,8 @@ impl Publication {
 pub(crate) struct ReadResource {
     publication: Mutex<Option<Publication>>,
     sek: crate::atrest::sek::WeakSek,
+    /// The room's published committed retention generation (`ChannelState::retention_published`).
+    retention_published: Arc<std::sync::atomic::AtomicU64>,
     store: Weak<Store>,
 }
 impl std::fmt::Debug for ReadResource {
@@ -592,7 +594,7 @@ impl ReadResource {
                 Failure::Request(why) => Error::Profile(why),
                 Failure::Expired => Error::Profile(REMOVING_EXPIRED),
             })?;
-            let expiring = view.expiring(&answer, self.sek.clone())?;
+            let expiring = view.expiring(&answer, Arc::clone(&self.retention_published))?;
             sek.key_bytes()?;
             Ok((answer, expiring))
         });
@@ -730,6 +732,7 @@ impl ChannelState {
         let resource = Arc::new(ReadResource {
             publication: Mutex::new(Some(publication)),
             sek: self.sek.reader(),
+            retention_published: self.retention_published(),
             store: Arc::downgrade(&store),
         });
         self.history_read = Some(resource.clone());

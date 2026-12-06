@@ -1159,6 +1159,9 @@ pub struct ChannelState {
     key_debt_retention_pending: bool,
     /// When this room's last retention batch began (`pending_retention::RetentionBatch`).
     retention_batch: Option<pending_retention::RetentionBatch>,
+    /// The room's committed retention generation, published for the lock-free check of every
+    /// write of an expiring output (`sessionstream::Expiring`); `u64::MAX` before the first.
+    retention_published: Arc<std::sync::atomic::AtomicU64>,
     sender: SenderChain,
     /// The next `LogDb` / `PlaintextCache` segment id.
     next_log_id: u64,
@@ -2412,6 +2415,7 @@ impl ChannelState {
             sparse_contiguous_after: None,
             key_debt_retention_pending: false,
             retention_batch: None,
+            retention_published: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             sender,
             next_log_id: 1,
             read_mark_scan: None,
@@ -3096,6 +3100,7 @@ impl ChannelState {
             sparse_contiguous_after: None,
             key_debt_retention_pending: false,
             retention_batch: None,
+            retention_published: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             sender,
             next_log_id,
             read_mark_scan: None,
@@ -3607,6 +3612,7 @@ impl ChannelState {
             sparse_contiguous_after: None,
             key_debt_retention_pending: false,
             retention_batch: None,
+            retention_published: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             sender,
             next_log_id: 1,
             read_mark_scan: None,

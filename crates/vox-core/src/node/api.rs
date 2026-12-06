@@ -110,6 +110,12 @@ pub const NOT_RECEIVED_YET: &str = "(not received yet)";
 /// `vox room read` recognises them to wait for that projection turn.
 pub const HISTORY_REFRESHING: &str = "the room is refreshing saved history; retry";
 
+/// A read answered with this was not written: a body it carried passed its deadline, or its
+/// room's retention changed, between the read and the write (ADR-056 D-5). Asked again, the
+/// read no longer selects that body. The one copy of these words: the daemon answers with them,
+/// and [`crate::node::ipc::IpcClient::request`] asks again on them.
+pub const HISTORY_ASK_AGAIN: &str = "a body expired as this read was answered; ask again";
+
 /// What a keyring read answers while this node applies a new computer trust revision. Its
 /// effective keyring is fenced to nobody then ([`crate::node::actor::NodeHandle::view`]); that
 /// fence is not an empty keyring, so the read says the keyring is not known instead of listing

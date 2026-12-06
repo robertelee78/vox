@@ -34,6 +34,8 @@ pub(crate) struct RoomSnapshot {
     /// The lifetimes and fences in force at publication: a held body past them is answered as
     /// not held (ADR-056 D-5).
     expiry: crate::node::retention::Expiry,
+    /// The room's published committed retention generation (`ChannelState::retention_published`).
+    retention_published: Arc<std::sync::atomic::AtomicU64>,
     /// Whether the room syncs by bounded history requests at all.
     sparse: bool,
     /// What this node holds of each author's history, as the commits up to this publication
@@ -299,6 +301,7 @@ impl ChannelState {
     /// Publish what serving needs after a committed history write. A poisoned room publishes
     /// nothing (see [`Self::mark_poisoned`]).
     pub(crate) fn publish_room_snapshot(&self, store: &Store) {
+        self.publish_retention_generation();
         let snapshot = if !self.poisoned.get() {
             self.capture_room_snapshot(store).ok().map(Arc::new)
         } else if poison_keeps_snapshot(&self.channel_id, false) {
@@ -371,6 +374,7 @@ impl ChannelState {
             creator: self.genesis.creator_pubkey().fingerprint(),
             now_hint: self.now_hint,
             expiry: self.expiry(),
+            retention_published: self.retention_published(),
             sparse,
             history: sparse
                 .then(|| {
@@ -460,14 +464,14 @@ pub(crate) trait ServedRoom {
         entry: &Entry,
     ) -> Result<governance::ContentEligibility>;
     /// The lifetimes and fences a served body is judged by, the earliest instant it is judged
-    /// at (this node's own reckoning, as its reads use it), and the room key that reads the
-    /// generation in force at each write of it.
+    /// at (this node's own reckoning, as its reads use it), and the room's published committed
+    /// retention generation, which each write of it checks.
     fn served_expiry(
         &self,
     ) -> (
         crate::node::retention::Expiry,
         u64,
-        crate::atrest::sek::WeakSek,
+        Arc<std::sync::atomic::AtomicU64>,
     );
     /// An author frozen by a fork proof (MP-9a): its later history is refused, so nothing of it
     /// is fetched, and its unresolved head is not listed.
@@ -723,7 +727,7 @@ pub(crate) trait ServedRoom {
         let mut until = None;
         if read.retention_ready() && !retained_control(&payload) && !serves_expired() {
             if let Some(tracked) = read.retention(hash)? {
-                let (expiry, floor, sek) = self.served_expiry();
+                let (expiry, floor, current) = self.served_expiry();
                 let now = (crate::time::clock_with_test_skew())().max(floor);
                 let kind = usize::from(tracked.steps);
                 if expiry.expired(
@@ -744,7 +748,7 @@ pub(crate) trait ServedRoom {
                         tracked.base().saturating_add(ttl.saturating_mul(1_000))
                     },
                     generation: expiry.generation,
-                    sek,
+                    current,
                 });
             }
         }
@@ -826,9 +830,9 @@ impl ServedRoom for ChannelState {
     ) -> (
         crate::node::retention::Expiry,
         u64,
-        crate::atrest::sek::WeakSek,
+        Arc<std::sync::atomic::AtomicU64>,
     ) {
-        (self.expiry(), self.now_hint, self.sek.reader())
+        (self.expiry(), self.now_hint, self.retention_published())
     }
     fn history_author_frozen(&self, author: &Digest32) -> bool {
         self.dag.is_frozen(author)
@@ -908,12 +912,12 @@ impl ServedRoom for RoomView<'_> {
     ) -> (
         crate::node::retention::Expiry,
         u64,
-        crate::atrest::sek::WeakSek,
+        Arc<std::sync::atomic::AtomicU64>,
     ) {
         (
             self.snapshot.expiry,
             self.snapshot.now_hint,
-            self.room.sek().reader(),
+            Arc::clone(&self.snapshot.retention_published),
         )
     }
     fn history_author_frozen(&self, author: &Digest32) -> bool {

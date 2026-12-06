@@ -779,7 +779,7 @@ impl ChannelState {
                         until: super::super::private_session::deadline(&saved, retention.at())
                             .unwrap_or(u64::MAX),
                         generation: retention.at().generation,
-                        sek: self.sek.reader(),
+                        current: self.retention_published(),
                     };
                     let row = saved.row.ok_or_else(bad)?;
                     if row.entry_hash != f.hash

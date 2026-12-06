@@ -7046,7 +7046,6 @@ async fn write_sessions(
 #[derive(Clone)]
 pub(crate) struct Bound {
     pub(crate) store: std::sync::Weak<crate::node::store::Store>,
-    pub(crate) room: Digest32,
     pub(crate) expiring: crate::node::sessionstream::Expiring,
 }
 
@@ -7071,38 +7070,72 @@ async fn collecting<T>(prepare: impl Future<Output = T>) -> (T, Vec<Bound>) {
         .await
 }
 
-/// `write`, checked against `bounds` under the store's publication fence at every poll
-/// (`sessionstream::write_checked`): a write the reader held back with backpressure does not
-/// resume past a body's deadline or a change of its room's retention. Its output stops there,
-/// unfinished, and the connection ends.
+/// `write`, checked against `bounds` at every poll (`sessionstream::write_checked`): a write the
+/// reader held back with backpressure does not resume past a body's deadline or a change of its
+/// room's retention. Its output stops there, unfinished, and the connection ends. The check
+/// takes no store lock: this reply holds a read that a give-back pass holding the writer waits
+/// for.
 pub(crate) async fn write_bound<T>(
     bounds: &[Bound],
     write: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    let Some(first) = bounds.first() else {
+    if bounds.is_empty() {
         return write.await;
-    };
-    let store = first.store.upgrade().ok_or(Error::AtRestLocked)?;
+    }
     let clock = crate::time::millis_clock_with_test_skew();
+    // Nothing of this frame is written yet: a body that passed its deadline, or a retention
+    // that changed, since the read selected it is the reader's to ask for again
+    // ([`crate::node::api::HISTORY_ASK_AGAIN`]), not a failed read.
+    let now = clock();
+    if let Err(error) = bounds.iter().try_for_each(|bound| bound_at(bound, now)) {
+        return Err(match error {
+            Error::StreamRefused(_) if !expired_read_fails() => {
+                Error::StreamRefused(crate::node::api::HISTORY_ASK_AGAIN)
+            }
+            error => error,
+        });
+    }
     crate::node::sessionstream::write_checked(
-        &store,
         || {
             let now = clock();
-            bounds
-                .iter()
-                .try_for_each(|bound| bound.expiring.check(&store, &bound.room, now))
+            bounds.iter().try_for_each(|bound| bound_at(bound, now))
         },
         write,
     )
     .await
 }
 
+/// `VOX_MUTANT_EXPIRED_READ_FAILS` (test-knobs only): a read whose body expired as it was
+/// answered fails, as before: the node ends its connection unanswered and the client does not
+/// ask again; said once.
+pub fn expired_read_fails() -> bool {
+    #[cfg(feature = "test-knobs")]
+    if std::env::var_os("VOX_MUTANT_EXPIRED_READ_FAILS").is_some() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "vox: VOX_MUTANT_EXPIRED_READ_FAILS engaged: a read whose body expired as it was \
+                 answered fails"
+            );
+        }
+        return true;
+    }
+    false
+}
+
 /// Whether `bound`'s bodies may still be written now ([`write_bound`] checks the same at every
 /// write).
 pub(crate) fn bound_current(bound: &Bound) -> Result<()> {
-    let store = bound.store.upgrade().ok_or(Error::AtRestLocked)?;
-    let now = (crate::time::millis_clock_with_test_skew())();
-    store.with_publication_fence(|| bound.expiring.check(&store, &bound.room, now))
+    bound_at(bound, (crate::time::millis_clock_with_test_skew())())
+}
+
+/// `bound` at `now`: its store still open (a locked node ends the reply) and its bodies within
+/// their deadline and retention basis (`sessionstream::Expiring::check`). Lock-free.
+fn bound_at(bound: &Bound, now: u64) -> Result<()> {
+    if bound.store.strong_count() == 0 {
+        return Err(Error::AtRestLocked);
+    }
+    bound.expiring.check(now)
 }
 
 /// [`reply_part`] for bytes of bodies bounded by `bounds` ([`write_bound`]).
@@ -7115,8 +7148,22 @@ async fn reply_body_part(
     bounds: &[Bound],
 ) -> Result<()> {
     let page = reply_page(bytes, *offset, more);
-    write_bound(bounds, found_frame(stream, &page, writing)).await?;
+    if let Err(error) = write_bound(bounds, found_frame(stream, &page, writing)).await {
+        if asks_again(&error) {
+            // The client's reply ends with this error in place of the part (`read_reply`), and
+            // the connection stays in step for its next request.
+            let reason = crate::node::api::HISTORY_ASK_AGAIN.to_owned();
+            found_frame(stream, &Frame::Error { reason }.to_bytes(), writing).await?;
+        }
+        return Err(error);
+    }
     reply_next(stream, bytes.len(), offset, more).await
+}
+
+/// Whether a reply refused with `error` was answered with
+/// [`crate::node::api::HISTORY_ASK_AGAIN`] instead: none of it was written.
+fn asks_again(error: &Error) -> bool {
+    matches!(error, Error::StreamRefused(reason) if *reason == crate::node::api::HISTORY_ASK_AGAIN)
 }
 
 async fn reply_part(
@@ -7349,15 +7396,15 @@ async fn while_answering<T>(
     }
 }
 
-/// Whether the node at `path` greets a new connection and its actor answers a ping, or why not.
-/// On the daemon's socket the new connection requires the same attachment.
-async fn still_answering(
+/// A new connection to the node at `path`, as one already open there: on the daemon's socket,
+/// to the same attachment, holding nothing.
+async fn open_like(
     path: &Path,
     node: Option<&crate::node::paths::NodeName>,
     attachment: Option<Digest32>,
     connector: Option<&std::sync::Arc<dyn NodeConnector>>,
-) -> Result<()> {
-    let opened = match (node, attachment) {
+) -> Result<IpcClient> {
+    match (node, attachment) {
         (Some(node), Some(attachment)) => {
             let at = NodeSocket::one_shot(path.to_owned(), node.clone())
                 .for_attachment(attachment, false);
@@ -7367,9 +7414,19 @@ async fn still_answering(
             }
         }
         (None, None) => IpcClient::open(path).await,
-        _ => return Err(Error::MalformedIpc("ipc attachment missing")),
-    };
-    let mut probe = match opened {
+        _ => Err(Error::MalformedIpc("ipc attachment missing")),
+    }
+}
+
+/// Whether the node at `path` greets a new connection and its actor answers a ping, or why not.
+/// On the daemon's socket the new connection requires the same attachment.
+async fn still_answering(
+    path: &Path,
+    node: Option<&crate::node::paths::NodeName>,
+    attachment: Option<Digest32>,
+    connector: Option<&std::sync::Arc<dyn NodeConnector>>,
+) -> Result<()> {
+    let mut probe = match open_like(path, node, attachment, connector).await {
         Ok(c) => c,
         Err(Error::Ipc(IpcHandshake::Silent { secs })) => {
             return Err(Error::Ipc(IpcHandshake::StoppedAnswering { secs }))
@@ -7797,7 +7854,10 @@ async fn serve_requests(
             let writing = std::sync::atomic::AtomicBool::new(false);
             tokio::select! {
                 result = write_sessions(&mut stream, handle, room, after, whole, open_only, exact, lifecycle, &writing) => {
-                    if !result? { return Ok(()); }
+                    match result {
+                        Err(error) if asks_again(&error) => {}
+                        result => if !result? { return Ok(()); },
+                    }
                 },
                 () = node_detached(&mut watch) => {
                     if !writing.load(std::sync::atomic::Ordering::Relaxed) {
@@ -7828,8 +7888,9 @@ async fn serve_requests(
             let writing = std::sync::atomic::AtomicBool::new(false);
             tokio::select! {
                 result = write_found(&mut stream, handle, channel_id, selection, &writing) => {
-                    if !result? {
-                        return Ok(());
+                    match result {
+                        Err(error) if asks_again(&error) => {}
+                        result => if !result? { return Ok(()); },
                     }
                 }
                 () = node_detached(&mut watch) => {
@@ -7894,7 +7955,17 @@ async fn serve_requests(
                 | Frame::Decisions { .. }
                 | Frame::Offers { .. }
         ) {
-            write_bound(&bounds, write_reply(&mut stream, &reply.to_bytes())).await?;
+            // A collection is a read: one whose body expired before any of it was written is
+            // asked again by the client (`IpcClient::request`), never failed.
+            if let Err(error) =
+                write_bound(&bounds, write_reply(&mut stream, &reply.to_bytes())).await
+            {
+                if !asks_again(&error) {
+                    return Err(error);
+                }
+                let reason = crate::node::api::HISTORY_ASK_AGAIN.to_owned();
+                write_frame(&mut stream, &Frame::Error { reason }.to_bytes()).await?;
+            }
         } else {
             write_bound(&bounds, write_frame(&mut stream, &fitted(&reply, &what))).await?;
         }
@@ -10811,7 +10882,27 @@ impl IpcClient {
     /// the request fails, naming which, once it is not.
     ///
     /// Any failure leaves the connection [broken](Self::is_broken).
+    ///
+    /// **A read whose body expired as it was answered is asked again** (ADR-056 D-5): the node
+    /// wrote none of it ([`crate::node::api::HISTORY_ASK_AGAIN`]), and asked later it no longer
+    /// selects that body, so each try carries fewer. Past [`ANSWER_WITHIN`] of tries the answer
+    /// is returned as it is.
     pub async fn request(&mut self, req: &Request) -> Result<Frame> {
+        let began = std::time::Instant::now();
+        loop {
+            let frame = self.request_once(req).await?;
+            if !matches!(&frame, Frame::Error { reason }
+                if reason == crate::node::api::HISTORY_ASK_AGAIN)
+                || began.elapsed() >= ANSWER_WITHIN
+            {
+                return Ok(frame);
+            }
+            // The clock moves past the deadline that refused it before the read is asked again.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn request_once(&mut self, req: &Request) -> Result<Frame> {
         let answer_within = self.answer_within;
         if self.broken {
             return Err(Error::MalformedIpc(
@@ -10866,6 +10957,23 @@ impl IpcClient {
     #[must_use]
     pub fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    /// Another connection to the same node as this one, with the same bound on its exchanges:
+    /// for a client that asks a read again after this one broke. It holds nothing.
+    ///
+    /// # Errors
+    /// As the connection this one was opened with.
+    pub async fn reopen(&self) -> Result<Self> {
+        let mut client = open_like(
+            &self.path,
+            self.node.as_ref(),
+            self.attachment,
+            self.connector.as_ref(),
+        )
+        .await?;
+        client.answer_within = self.answer_within;
+        Ok(client)
     }
 
     /// Send one request body this module has no [`Request`] for — a status, a tunnel close, a

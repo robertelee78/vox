@@ -5763,7 +5763,6 @@ impl NodeHandle {
             .ok_or(crate::error::Error::StreamRefused("room not open"))?;
         Ok(crate::node::ipc::Bound {
             store,
-            room,
             expiring,
         })
     }
@@ -24303,7 +24302,6 @@ async fn saved_history_query(
     if let Some(expiring) = expiring {
         crate::node::ipc::note_bound(crate::node::ipc::Bound {
             store: resource.store(),
-            room,
             expiring,
         });
     }
