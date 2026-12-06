@@ -415,8 +415,9 @@ pub(crate) struct Authority {
 
 impl Authority {
     /// Drive `write` only while this authority still holds: at its every physical step, under
-    /// the store's commit fence (which every keyring and removal commit holds too), so no byte
-    /// is handed to the stream after either changed.
+    /// the store's emission fence, which every commit takes exclusive as it becomes visible
+    /// ([`write_checked`]), so no byte is handed to the stream after a removal or a keyring
+    /// change committed.
     pub(crate) async fn write<T>(
         self,
         store: &crate::node::store::Store,
@@ -437,9 +438,11 @@ impl Authority {
     ) -> Result<T> {
         let clock = crate::time::millis_clock_with_test_skew();
         write_checked(
+            store.emission(),
             || {
-                // Read transactions only: no writer lock, which a long store operation (a
-                // give-back pass waiting for reads to end) may hold.
+                // Both reads under one hold of the fence: no commit lands between them, nor
+                // between them and the poll. Read transactions take no writer, which a long
+                // store operation (a give-back pass waiting for reads to end) may hold.
                 if crate::node::channel::governance::removal_generation(store, room)?
                     != self.removal
                 {
@@ -466,26 +469,43 @@ impl Authority {
 /// `still` fails: a write blocked by the peer's flow control and resumed later is checked again
 /// when it resumes. The one way an output that may expire or lose its authority is written: a
 /// private page (`Authority`), a history answer to a peer (`history_stream::serve`) and a local
-/// reply (`ipc::write_bound`). `still` takes no store lock: the writer this write would wait
-/// for may be held by a pass that waits for the very read this write's reply holds.
+/// reply (`ipc::write_bound`).
+///
+/// `still` and the poll run under `emission` (`Store::emission`) shared, released as the poll
+/// returns: never across an await. A commit takes it exclusive as it becomes visible, so a check
+/// and the bytes it admits are both before a commit or both after it. It is not the store's
+/// writer, which a give-back pass holds while it waits for the reads this write's reply may hold.
 pub(crate) async fn write_checked<T>(
+    emission: &std::sync::RwLock<()>,
     mut still: impl FnMut() -> Result<()>,
     write: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     use std::task::Poll;
     let mut write = std::pin::pin!(write);
-    std::future::poll_fn(|cx| match still() {
-        Ok(()) => write.as_mut().poll(cx),
-        Err(error) => Poll::Ready(Err(error)),
+    std::future::poll_fn(|cx| {
+        let _emitting = emission
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match still() {
+            Ok(()) => write.as_mut().poll(cx),
+            Err(error) => Poll::Ready(Err(error)),
+        }
     })
     .await
 }
 
+/// `ChannelState::retention_published` before the room's first publication: nothing checked
+/// against it passes.
+pub(crate) const RETENTION_UNPUBLISHED: u64 = u64::MAX;
+/// `ChannelState::retention_published` once its room instance closed: nothing checked against it
+/// passes, and no later commit or publication changes it.
+pub(crate) const RETENTION_CLOSED: u64 = u64::MAX - 1;
+
 /// What prepared output's bytes may not outlive (ADR-056 D-5): the earliest deadline of the
 /// records or bodies it carries (`u64::MAX`: kept forever), the retention generation that
 /// deadline was reckoned under, and the room's committed retention generation as the room
-/// publishes it (`ChannelState::retention_published`), read at each write without a lock.
-/// Never on the wire.
+/// publishes it (`ChannelState::retention_published`), read at each write under the emission
+/// fence ([`write_checked`]). Never on the wire.
 #[derive(Clone)]
 pub(crate) struct Expiring {
     pub(crate) until: u64,
@@ -513,7 +533,8 @@ impl Expiring {
 
     /// Refuse once `now` reaches the deadline or the room's committed retention generation is
     /// no longer the one it was reckoned under (a lifetime shortened, a lengthening's fence
-    /// moved). Lock-free: run at every poll of a write ([`write_checked`]).
+    /// moved), or its room instance closed ([`RETENTION_CLOSED`]). Run at every poll of a write,
+    /// under the emission fence ([`write_checked`]).
     pub(crate) fn check(&self, now: u64) -> Result<()> {
         if now >= self.until && !writes_expired() {
             return Err(Error::StreamRefused("record expired"));

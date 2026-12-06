@@ -172,6 +172,9 @@ pub(crate) struct PendingRetention {
     expiry: Expiry,
     work: Work,
     pin: Option<history::PendingHistoryRead>,
+    /// The room's `ChannelState::retention_published`: a policy flush publishes to it as its
+    /// commit becomes visible.
+    retention_published: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -228,18 +231,34 @@ pub(crate) struct RetentionBatch {
 }
 
 impl ChannelState {
-    /// The room's committed retention generation as published for the lock-free check of
-    /// every write of an expiring output (`sessionstream::Expiring`).
+    /// The room's committed retention generation as published for the check of every write of
+    /// an expiring output (`sessionstream::Expiring`).
     pub(crate) fn retention_published(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.retention_published)
     }
 
-    /// Publish the retention generation this room's state now holds: at each install of a
-    /// committed lifetime change, and at each publication (which also covers a room just
-    /// opened). Every write of output reckoned under another generation stops at its next poll.
+    /// The room's first publication publishes the generation its state holds; each later change
+    /// is published as its commit becomes visible (`store::Batch::publish_retention`), so a
+    /// later publication of a state not yet installed never takes it back.
     pub(crate) fn publish_retention_generation(&self) {
-        self.retention_published.store(
+        let _ = self.retention_published.compare_exchange(
+            crate::node::sessionstream::RETENTION_UNPUBLISHED,
             self.projection_state.generation,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+
+    /// This instance closes (left, locked or dropped): every output still bound to it refuses
+    /// at its next poll, under the emission fence so no poll straddles the closing. Lock order
+    /// as a commit's: the store's writer, if held, then the fence.
+    pub(crate) fn revoke_retention(&self) {
+        let _closing = self
+            .emission
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.retention_published.store(
+            crate::node::sessionstream::RETENTION_CLOSED,
             std::sync::atomic::Ordering::Release,
         );
     }
@@ -750,6 +769,7 @@ impl ChannelState {
             expiry: self.expiry(),
             work,
             pin: Some(pin),
+            retention_published: self.retention_published(),
         }))
     }
 
@@ -831,10 +851,10 @@ impl ChannelState {
         }
         index.note_projection(state.to_bytes()?)?;
         index.seal()?;
+        batch.publish_retention(&self.retention_published, state.generation);
         batch.commit()?;
         self.entries.committed();
         self.projection_state = state;
-        self.publish_retention_generation();
         self.now_hint = self.now_hint.max(boundary);
         Ok(())
     }
@@ -1077,10 +1097,7 @@ impl ChannelState {
                     self.projection_state.cleanup_cursor = next;
                     self.owed_decided.page(turn, first, next.is_none());
                 }
-                Work::Projection { state, .. } => {
-                    self.projection_state = *state;
-                    self.publish_retention_generation();
-                }
+                Work::Projection { state, .. } => self.projection_state = *state,
                 Work::KeyDebt { more, .. } => {
                     self.key_debt_retention_pending = more;
                 }
@@ -1246,6 +1263,9 @@ impl PendingRetention {
                     if changed || *before != progress {
                         index.note_projection(progress)?;
                         index.seal()?;
+                        if *flush {
+                            batch.publish_retention(&self.retention_published, state.generation);
+                        }
                         batch.commit()?;
                         committed = true;
                         display_changed |= changed;

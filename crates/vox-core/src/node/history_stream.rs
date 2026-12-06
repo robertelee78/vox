@@ -216,8 +216,10 @@ pub(crate) async fn serve(
                 // A body it carries is checked at the write's every poll (ADR-056 D-5): a
                 // write the asker's flow control holds past the body's deadline, or past a
                 // change of the room's retention, stops there.
-                hand.write_checked(frame, || served.unexpired(clock()))
-                    .await?;
+                hand.write_checked(frame, served.store.emission(), || {
+                    served.unexpired(clock())
+                })
+                .await?;
             }
             hand.finish()?;
             Ok(status)

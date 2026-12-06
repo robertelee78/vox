@@ -61,12 +61,13 @@ impl Private {
         result
     }
 
-    /// [`Self::write`], running `still` before its every poll (`sessionstream::write_checked`):
-    /// a frame whose write the peer's flow control held is checked again when it resumes, and
-    /// no byte of it goes once `still` fails.
+    /// [`Self::write`], running `still` before its every poll under the store's `emission`
+    /// fence (`sessionstream::write_checked`): a frame whose write the peer's flow control held
+    /// is checked again when it resumes, and no byte of it goes once `still` fails.
     pub(super) async fn write_checked(
         &mut self,
         bytes: &[u8],
+        emission: &std::sync::RwLock<()>,
         still: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let fence = Arc::clone(&self.fence);
@@ -74,6 +75,7 @@ impl Private {
             biased;
             () = fence.retired() => Err(Error::Unreachable("history request cancelled")),
             result = crate::node::sessionstream::write_checked(
+                emission,
                 still,
                 write_frame(&mut self.send, bytes),
             ) => result,

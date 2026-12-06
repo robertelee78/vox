@@ -7072,9 +7072,10 @@ async fn collecting<T>(prepare: impl Future<Output = T>) -> (T, Vec<Bound>) {
 
 /// `write`, checked against `bounds` at every poll (`sessionstream::write_checked`): a write the
 /// reader held back with backpressure does not resume past a body's deadline or a change of its
-/// room's retention. Its output stops there, unfinished, and the connection ends. The check
-/// takes no store lock: this reply holds a read that a give-back pass holding the writer waits
-/// for.
+/// room's retention. Its output stops there, unfinished, and the connection ends. The check and
+/// each poll hold the store's emission fence shared, never its writer: this reply holds a read
+/// that a give-back pass holding the writer waits for. Every bound of a reply is of this node's
+/// one store, so the first's fence is theirs.
 pub(crate) async fn write_bound<T>(
     bounds: &[Bound],
     write: impl Future<Output = Result<T>>,
@@ -7095,7 +7096,14 @@ pub(crate) async fn write_bound<T>(
             error => error,
         });
     }
+    // The fence alone is kept, not the store: a node that locks drops its store, and the
+    // reply ends at its next poll (`bound_at`).
+    let emission = match bounds[0].store.upgrade() {
+        Some(store) => std::sync::Arc::clone(store.emission()),
+        None => return Err(Error::AtRestLocked),
+    };
     crate::node::sessionstream::write_checked(
+        &emission,
         || {
             let now = clock();
             bounds.iter().try_for_each(|bound| bound_at(bound, now))
@@ -7130,7 +7138,8 @@ pub(crate) fn bound_current(bound: &Bound) -> Result<()> {
 }
 
 /// `bound` at `now`: its store still open (a locked node ends the reply) and its bodies within
-/// their deadline and retention basis (`sessionstream::Expiring::check`). Lock-free.
+/// their deadline and retention basis (`sessionstream::Expiring::check`). It takes no lock;
+/// [`write_bound`] holds the emission fence around it.
 fn bound_at(bound: &Bound, now: u64) -> Result<()> {
     if bound.store.strong_count() == 0 {
         return Err(Error::AtRestLocked);

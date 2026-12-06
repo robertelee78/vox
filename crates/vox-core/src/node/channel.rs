@@ -1159,9 +1159,13 @@ pub struct ChannelState {
     key_debt_retention_pending: bool,
     /// When this room's last retention batch began (`pending_retention::RetentionBatch`).
     retention_batch: Option<pending_retention::RetentionBatch>,
-    /// The room's committed retention generation, published for the lock-free check of every
-    /// write of an expiring output (`sessionstream::Expiring`); `u64::MAX` before the first.
+    /// The room's committed retention generation, published for the check of every write of an
+    /// expiring output (`sessionstream::Expiring`): as each change's commit becomes visible
+    /// (`store::Batch::publish_retention`), `sessionstream::RETENTION_UNPUBLISHED` before the
+    /// first publication, `sessionstream::RETENTION_CLOSED` once this instance closed.
     retention_published: Arc<std::sync::atomic::AtomicU64>,
+    /// The store's emission fence (`Store::emission`), which closing this instance takes.
+    emission: Arc<std::sync::RwLock<()>>,
     sender: SenderChain,
     /// The next `LogDb` / `PlaintextCache` segment id.
     next_log_id: u64,
@@ -1365,6 +1369,7 @@ pub struct ChannelState {
 
 impl Drop for ChannelState {
     fn drop(&mut self) {
+        self.revoke_retention();
         if let Some(resource) = &self.history_read {
             resource.revoke();
         }
@@ -2415,7 +2420,10 @@ impl ChannelState {
             sparse_contiguous_after: None,
             key_debt_retention_pending: false,
             retention_batch: None,
-            retention_published: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            retention_published: Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::node::sessionstream::RETENTION_UNPUBLISHED,
+            )),
+            emission: Arc::clone(store.emission()),
             sender,
             next_log_id: 1,
             read_mark_scan: None,
@@ -3100,7 +3108,10 @@ impl ChannelState {
             sparse_contiguous_after: None,
             key_debt_retention_pending: false,
             retention_batch: None,
-            retention_published: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            retention_published: Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::node::sessionstream::RETENTION_UNPUBLISHED,
+            )),
+            emission: Arc::clone(store.emission()),
             sender,
             next_log_id,
             read_mark_scan: None,
@@ -3612,7 +3623,10 @@ impl ChannelState {
             sparse_contiguous_after: None,
             key_debt_retention_pending: false,
             retention_batch: None,
-            retention_published: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            retention_published: Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::node::sessionstream::RETENTION_UNPUBLISHED,
+            )),
+            emission: Arc::clone(store.emission()),
             sender,
             next_log_id: 1,
             read_mark_scan: None,
@@ -7956,6 +7970,7 @@ impl ChannelState {
     /// App-lock this channel: wipe the SEK now. The state should be dropped
     /// afterwards; any further seal/open fails with [`Error::AtRestLocked`].
     pub fn lock_now(&mut self) {
+        self.revoke_retention();
         if let Some(resource) = &self.history_read {
             resource.revoke();
         }

@@ -817,6 +817,16 @@ pub struct Store {
     /// Per room: what committed batches changed of its history since the room last took it,
     /// for the room's in-memory record of what it holds (`channel::held_history`).
     history_touched: Mutex<BTreeMap<Digest32, HistoryTouched>>,
+    /// The emission fence (ADR-056 D-5): an output that may expire or lose its authority takes
+    /// it shared around its check and one non-blocking write poll (`sessionstream::write_checked`),
+    /// and a batch takes it exclusive only around the instant its commit becomes visible with
+    /// what the commit publishes ([`Batch::publish_retention`]), so no poll straddles a commit:
+    /// a removal, a trust withdrawal or a retention change. A room's closing takes it exclusive
+    /// too (`ChannelState::revoke_retention`).
+    /// Not the writer: a long store operation (a give-back pass waiting for reads to end) never
+    /// takes it. Lock order: the writer, then this; an emitter takes this alone, never the
+    /// writer, and holds it across no await.
+    emission: Arc<RwLock<()>>,
 }
 
 /// What committed batches changed of one room's history: every author whose heads, coverage or
@@ -939,6 +949,7 @@ impl Store {
             profile_owner: None,
             give_back: Arc::default(),
             history_touched: Mutex::default(),
+            emission: Arc::default(),
         };
         store.init_schema()?;
         Ok(store)
@@ -972,6 +983,7 @@ impl Store {
             profile_owner: None,
             give_back: Arc::default(),
             history_touched: Mutex::default(),
+            emission: Arc::default(),
         };
         if store.schema_is_current()? {
             Ok(store)
@@ -1318,6 +1330,13 @@ impl Store {
         self.verify_location()?;
         self.finish_replacement(&mut epochs)?;
         Ok(epochs)
+    }
+
+    /// The emission fence: shared around an output's check and one write poll, exclusive
+    /// around a commit's visibility or a room's closing (see the field's account of its lock
+    /// order).
+    pub(crate) fn emission(&self) -> &Arc<RwLock<()>> {
+        &self.emission
     }
 
     /// Serialize one nonblocking irreversible publication step with commit.
@@ -1734,6 +1753,7 @@ impl Store {
             history_touched: BTreeMap::new(),
             segments_written: 0,
             epochs,
+            retention: None,
         })
     }
 
@@ -1763,6 +1783,7 @@ impl Store {
             history_touched: BTreeMap::new(),
             segments_written: 0,
             epochs,
+            retention: None,
         })
     }
 
@@ -2580,9 +2601,20 @@ pub struct Batch<'a> {
     small_schema_checked: bool,
     /// The store's writer, held from the batch's beginning to its commit's mark.
     epochs: MutexGuard<'a, Epochs>,
+    /// A room's committed retention generation this batch sets, published as its commit
+    /// becomes visible ([`Self::publish_retention`]).
+    retention: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl Batch<'_> {
+    /// Publish `generation` to `to` (a room's `ChannelState::retention_published`) in the same
+    /// instant this batch's commit becomes visible, under the emission fence: no write poll
+    /// sees the commit without it. A room closed since (`sessionstream::RETENTION_CLOSED`)
+    /// stays closed.
+    pub(crate) fn publish_retention(&mut self, to: &Arc<AtomicU64>, generation: u64) {
+        self.retention = Some((Arc::clone(to), generation));
+    }
+
     fn small_schema(&mut self) -> Result<()> {
         if self.small_schema_checked {
             return Ok(());
@@ -2955,6 +2987,7 @@ impl Batch<'_> {
             small_schema_checked: _,
             segments_written: _,
             mut epochs,
+            retention,
         } = self;
         let class = if !received_authors.is_empty() && matches!(class, Class::Derived) {
             Class::Received
@@ -2975,7 +3008,18 @@ impl Batch<'_> {
                 op: "commit",
                 detail: "store transaction identity exhausted".into(),
             })?;
-        txn.commit().map_err(storage("commit"))?;
+        {
+            // Exclusive only for the instant the commit becomes visible: an emitter's check
+            // and poll ([`Store::emission`]) come wholly before it or wholly after it and what
+            // it publishes.
+            let _visible = store.emission.write().unwrap_or_else(PoisonError::into_inner);
+            txn.commit().map_err(storage("commit"))?;
+            if let Some((to, generation)) = retention {
+                let _ = to.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    (current != crate::node::sessionstream::RETENTION_CLOSED).then_some(generation)
+                });
+            }
+        }
         if !history_touched.is_empty() {
             let mut sink = store
                 .history_touched
