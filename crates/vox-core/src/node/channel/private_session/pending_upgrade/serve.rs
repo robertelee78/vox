@@ -561,7 +561,7 @@ impl PendingUpgrade {
         crate::node::sessionstream::Expiring {
             until: deadline(saved, self.retention).unwrap_or(u64::MAX),
             generation: self.retention.generation,
-            sek: self.sek.clone(),
+            current: Arc::clone(&self.retention_published),
         }
     }
 }

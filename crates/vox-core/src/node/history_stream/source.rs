@@ -1059,13 +1059,13 @@ impl Source {
         Ok(())
     }
 
-    /// What every physical write of this answer checks, at its every poll under the store's
-    /// publication fence (`sessionstream::write_checked`): no body it carries is past its
-    /// deadline or its retention basis (`sessionstream::Expiring::check`), so a write the
-    /// peer's flow control held is checked again when it resumes.
-    pub(super) fn unexpired(&self, room: &Digest32, now: u64) -> Result<()> {
+    /// What every physical write of this answer checks, at its every poll and without a store
+    /// lock (`sessionstream::write_checked`): no body it carries is past its deadline or its
+    /// retention basis (`sessionstream::Expiring::check`), so a write the peer's flow control
+    /// held is checked again when it resumes.
+    pub(super) fn unexpired(&self, now: u64) -> Result<()> {
         match &*self.until.lock().unwrap_or_else(|e| e.into_inner()) {
-            Some(until) => until.check(&self.store, room, now),
+            Some(until) => until.check(now),
             None => Ok(()),
         }
     }

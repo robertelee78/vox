@@ -412,7 +412,7 @@ impl View<'_> {
     fn expiring(
         &self,
         answer: &Reply,
-        sek: crate::atrest::sek::WeakSek,
+        current: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Option<crate::node::sessionstream::Expiring>> {
         let mut until = None;
         for row in answer.rows() {
@@ -428,7 +428,7 @@ impl View<'_> {
         Ok(until.map(|until| crate::node::sessionstream::Expiring {
             until,
             generation: self.ch.retention_generation(),
-            sek,
+            current,
         }))
     }
 

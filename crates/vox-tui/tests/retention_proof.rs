@@ -685,6 +685,10 @@ fn shortening_a_rooms_retention_removes_older_messages_on_every_member() {
         "PRODUCT: a room holding pruned entries must reopen: {listed:?}\nalice's daemon said: {}",
         std::fs::read_to_string(alice.join("daemon-alice-2.err")).unwrap_or_default()
     );
+    // **A read made while the 60 pass their deadline shows fewer, and never fails** (ADR-056
+    // D-5): a body that expires between the read and its write is not written, and the read is
+    // asked again. `read` asserts every one of these reads answered
+    // (mutant: VOX_MUTANT_EXPIRED_READ_FAILS).
     until(
         &alice,
         &room,
@@ -1475,10 +1479,23 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
         );
     };
     set_steps("6");
+    // The six seconds are in force once a step written under them leaves alice's own page: the
+    // page below is then prepared under them, so its deadline is the step's six seconds.
+    append("expiring-session", 2, "SHORT-PROBE");
+    let probe = || {
+        steps(&a, "expiring-session")
+            .iter()
+            .any(|t| t == "SHORT-PROBE")
+    };
+    assert!(
+        within(5, probe) && within(30, || !probe()),
+        "PRODUCT (staging): alice's own six seconds did not take SHORT-PROBE from her page: {:?}",
+        steps(&a, "expiring-session")
+    );
     let held = a.join("hold-answer");
     std::fs::write(&held, b"held").expect("APPARATUS: private answer hold");
     let step_at = Instant::now();
-    append("expiring-session", 2, "EXPIRING-STEP");
+    append("expiring-session", 3, "EXPIRING-STEP");
     let engaged = held.with_extension("engaged");
     assert!(
         within(5, || engaged.exists()),

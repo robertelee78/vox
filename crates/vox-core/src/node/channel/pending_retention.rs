@@ -227,10 +227,22 @@ pub(crate) struct RetentionBatch {
     more: bool,
 }
 
-/// The room's committed retention generation (lifetimes and fences in force): what a prepared
-/// private page checks at each write against the one its deadlines were reckoned under.
-pub(crate) fn retention_generation(store: &Store, sek: &Sek, room: &Digest32) -> Result<u64> {
-    Ok(retention_clock::read_snapshot(&store.snapshot()?, sek, room)?.generation)
+impl ChannelState {
+    /// The room's committed retention generation as published for the lock-free check of
+    /// every write of an expiring output (`sessionstream::Expiring`).
+    pub(crate) fn retention_published(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.retention_published)
+    }
+
+    /// Publish the retention generation this room's state now holds: at each install of a
+    /// committed lifetime change, and at each publication (which also covers a room just
+    /// opened). Every write of output reckoned under another generation stops at its next poll.
+    pub(crate) fn publish_retention_generation(&self) {
+        self.retention_published.store(
+            self.projection_state.generation,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
 }
 
 impl ChannelState {
@@ -822,6 +834,7 @@ impl ChannelState {
         batch.commit()?;
         self.entries.committed();
         self.projection_state = state;
+        self.publish_retention_generation();
         self.now_hint = self.now_hint.max(boundary);
         Ok(())
     }
@@ -1064,7 +1077,10 @@ impl ChannelState {
                     self.projection_state.cleanup_cursor = next;
                     self.owed_decided.page(turn, first, next.is_none());
                 }
-                Work::Projection { state, .. } => self.projection_state = *state,
+                Work::Projection { state, .. } => {
+                    self.projection_state = *state;
+                    self.publish_retention_generation();
+                }
                 Work::KeyDebt { more, .. } => {
                     self.key_debt_retention_pending = more;
                 }

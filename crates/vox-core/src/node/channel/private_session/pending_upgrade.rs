@@ -137,6 +137,9 @@ pub(crate) struct PendingUpgrade {
     next_log_id: u64,
     now: u64,
     retention: crate::node::retention::Expiry,
+    /// The room's published committed retention generation, which each write of what this
+    /// serves checks (`sessionstream::Expiring`).
+    retention_published: Arc<std::sync::atomic::AtomicU64>,
     expiry_allowed: bool,
     finish_initial: bool,
     work: Work,
@@ -470,6 +473,7 @@ impl ChannelState {
             finish_initial,
             work,
             retention: self.expiry(),
+            retention_published: self.retention_published(),
             entries_changed: false,
             body_changes: 0,
             records: 0,
