@@ -333,6 +333,10 @@ pub(crate) struct Page {
     /// reckoned it when it prepared the page: no byte of it is written from then on. Never
     /// carried on the wire.
     pub until: Option<u64>,
+    /// The room key and the retention generation `until` was reckoned under: a page whose
+    /// expiry basis changed (a lifetime shortened or a lengthening's fence moved) before it is
+    /// written is refused, and the peer's next ask prepares it again. Never on the wire.
+    pub basis: Option<(crate::atrest::sek::WeakSek, u64)>,
     /// Keeps the daemon-wide reservation alive through durable application.
     pub charge: BufferCharge,
 }
@@ -423,16 +427,17 @@ impl Authority {
         room: &Digest32,
         write: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        self.write_until(store, room, None, write).await
+        self.write_until(store, room, (None, None), write).await
     }
 
     /// [`Self::write`], also stopping at `until`, the earliest deadline of what `write` carries
-    /// (`Page::until`): a page prepared before it is not written after it (ADR-056 D-5).
+    /// (`Page::until`), and once the room's retention generation is no longer `basis`'s: a
+    /// page prepared before either is not written after it (ADR-056 D-5).
     async fn write_until<T>(
         self,
         store: &crate::node::store::Store,
         room: &Digest32,
-        until: Option<u64>,
+        (until, basis): (Option<u64>, Option<(crate::atrest::sek::WeakSek, u64)>),
         write: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         use std::task::Poll;
@@ -456,6 +461,16 @@ impl Authority {
                         return Err(Error::StreamRefused("private Session record expired"));
                     }
                 }
+                if let Some((sek, generation)) = &basis {
+                    let current = sek.with(|sek| {
+                        crate::node::channel::pending_retention::retention_generation(
+                            store, sek, room,
+                        )
+                    })?;
+                    if current != *generation && !basis_unchecked() {
+                        return Err(Error::StreamRefused("private Session retention changed"));
+                    }
+                }
                 Ok(write.as_mut().poll(cx))
             }) {
                 Ok(result) => result,
@@ -464,6 +479,23 @@ impl Authority {
         })
         .await
     }
+}
+
+/// `VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED` (test-knobs only): a private page prepared under one
+/// retention policy is written under a shorter one, its old deadline kept; said once.
+fn basis_unchecked() -> bool {
+    #[cfg(feature = "test-knobs")]
+    if std::env::var_os("VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED").is_some() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "vox: VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED engaged: a page is written under a \
+                 changed retention"
+            );
+        }
+        return true;
+    }
+    false
 }
 
 /// `VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED` (test-knobs only): a private page prepared before a
@@ -541,7 +573,7 @@ pub(crate) async fn answer(
         .removal_generation
         .ok_or(Error::Profile("private Session authorization missing"))?;
     Authority { removal, trust }
-        .write_until(store, room, page.until, write_frame(send, &wire))
+        .write_until(store, room, (page.until, page.basis), write_frame(send, &wire))
         .await?;
     send.finish()
         .map_err(|_| Error::Unreachable("private Session answer closed"))
@@ -656,6 +688,7 @@ pub(crate) fn read_page(ask: Ask, bytes: &[u8], charge: BufferCharge) -> Result<
         positions,
         hints,
         until: None,
+        basis: None,
         charge,
     })
 }

@@ -1270,9 +1270,10 @@ fn a_member_who_joins_after_messages_expired_catches_up() {
     );
 }
 
-/// ADR-056 proof 3: **expired steps are not served.** Alice's node keeps messages a minute and
-/// Session steps six seconds (its own `retention` and `step-retention` files); the room keeps
-/// them, so bob, whom alice trusts with drive, would show anything of hers he is sent. Alice's
+/// ADR-056 proof 3: **expired steps are not served.** In bob's room, alice's node keeps messages
+/// a minute (its own `retention` file) and, for a while, Session steps six seconds (her own
+/// `vox room retention --steps`); the room keeps both longer, so bob, whom alice trusts with
+/// drive, would show anything of hers he is sent. Alice's
 /// removal of what expired is held (as a batch that has not run yet), so every byte stays in her
 /// store past its deadline. After a deadline:
 ///
@@ -1283,11 +1284,15 @@ fn a_member_who_joins_after_messages_expired_catches_up() {
 ///   though the next Session's step reaches him;
 /// - bob, down while a message was written and syncing the room only after its deadline, is not
 ///   sent its body: he never shows it, though he catches up past it;
+/// - a page alice prepared for bob under one step lifetime, and that waited while she shortened
+///   her own (`vox room retention --steps`, a member keeping less than the room) until the step
+///   is past the shorter one, is not written: bob never shows that step either;
 /// - the step is absent from `vox room sessions` and the Session's page on both nodes.
 ///
 /// Mutants, each red on its own claim: `VOX_MUTANT_SYNC_SERVES_EXPIRED` (the sync path without
-/// its deadline check: bob shows the message) and `VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED` (the
-/// private page without its: bob shows the step).
+/// its deadline check: bob shows the message), `VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED` (the
+/// private page without its: bob shows the step) and `VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED`
+/// (the page not checked against the retention in force: bob shows the shortened step).
 #[cfg(feature = "test-knobs")]
 #[test]
 #[ignore = "real vox daemons and real minutes (about four); CI runs it in release"]
@@ -1297,15 +1302,12 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
     watchdog::arm();
     let tmp = tempfile::tempdir().expect("APPARATUS: scratch roots");
     let (a, b) = pair(tmp.path());
-    // Messages a minute; Session steps six seconds, so that a page held across a step's deadline
-    // waits less than the eight seconds after which a connection that answers nothing is closed.
-    for (file, keep) in [
-        ("retention", "default 60\n"),
-        ("step-retention", "default 6\n"),
-    ] {
-        std::fs::write(a.join("cfg").join(file), keep)
-            .expect("APPARATUS: alice's node retention files");
-    }
+    // Alice's node keeps messages a minute. Her Session steps are shortened to six seconds by
+    // her own `vox room retention --steps` once bob has her first steps, so that a page held
+    // across a step's deadline waits less than the eight seconds after which a connection that
+    // answers nothing is closed.
+    std::fs::write(a.join("cfg").join("retention"), "default 60\n")
+        .expect("APPARATUS: alice's node retention file");
     let alice = daemon(&a, "alice", &format!("{IDENTITY}\n"));
     let mut bob = Some(daemon(&b, "bob", &format!("{IDENTITY}\n")));
     attached(&a, "alice");
@@ -1316,11 +1318,9 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
         &["trust", "add", bob_fp.trim(), "--name", "bob", "--drive"],
         None,
     );
-    assert!(
-        ok,
-        "PRODUCT (staging): alice's drive grant to bob: {out}{err}"
-    );
-    let room = room(&a, &b);
+    assert!(ok, "PRODUCT (staging): alice's drive grant to bob: {out}{err}");
+    // Bob creates the room, so that alice, a member, shortens only her own node's lifetimes.
+    let room = room(&b, &a);
     let bob_at = listening(&b);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1431,9 +1431,11 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
     });
     assert!(
         warm,
-        "PRODUCT (staging): bob never showed alice's WARM-STEP and WARM-MESSAGE: {:?} {:?}",
-        steps(&b, "warm-session"),
-        read(&b, &room)
+        "PRODUCT (staging): bob never showed alice's WARM-STEP and WARM-MESSAGE: bob's `vox \
+         room session` said {:?}; `vox room read` {:?}; alice's `vox room session` said {:?}",
+        vox(&b, &["room", "session", &room, "warm-session", "--raw", "--json"], None),
+        read(&b, &room),
+        vox(&a, &["room", "session", &room, "warm-session", "--raw", "--json"], None)
     );
 
     // ---- the step: a page alice prepares for bob before its deadline waits past it ----------
@@ -1447,6 +1449,14 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
         "PRODUCT (staging): bob never showed alice's OPEN-STEP within 120 s: {:?}",
         steps(&b, "expiring-session")
     );
+    let set_steps = |seconds: &str| {
+        let (ok, out, err) = vox(&a, &["room", "retention", &room, "--steps", seconds], None);
+        assert!(
+            ok && out.contains("set your own retention"),
+            "PRODUCT (staging): alice's own step retention {seconds}: {out}{err}"
+        );
+    };
+    set_steps("6");
     let held = a.join("hold-answer");
     std::fs::write(&held, b"held").expect("APPARATUS: private answer hold");
     let step_at = Instant::now();
@@ -1477,6 +1487,9 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
          across its six seconds within the connection's eight: staging not achieved",
         step_at.elapsed()
     );
+    // An hour again before the control, so that it is not raced by six seconds; what six
+    // seconds made due stays expired under the longer lifetime.
+    set_steps("3600");
     session("after-session", "AFTER-STEP");
     let mut step_seen = Vec::new();
     let caught_up = watch(120, || {
@@ -1501,6 +1514,62 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
         "PRODUCT (staging): bob never showed AFTER-STEP within 120 s, so his not showing \
          EXPIRING-STEP proves nothing: {:?}",
         steps(&b, "after-session")
+    );
+
+    // ---- a page prepared under one lifetime waits while alice shortens hers -------------------
+    set_steps("3600");
+    session("basis-session", "BASIS-OPEN");
+    assert!(
+        within(120, || steps(&b, "basis-session")
+            .iter()
+            .any(|t| t == "BASIS-OPEN")),
+        "PRODUCT (staging): bob never showed alice's BASIS-OPEN within 120 s: {:?}",
+        steps(&b, "basis-session")
+    );
+    let _ = std::fs::remove_file(&engaged);
+    std::fs::write(&held, b"held").expect("APPARATUS: private answer hold");
+    let basis_at = Instant::now();
+    append("basis-session", 2, "BASIS-STEP");
+    assert!(
+        within(5, || engaged.exists()),
+        "PRODUCT (staging): alice did not prepare bob a page with BASIS-STEP within 5 s"
+    );
+    // The page is reckoned under an hour; alice now keeps steps one second.
+    set_steps("1");
+    let shortened = within(5, || {
+        !steps(&a, "basis-session")
+            .iter()
+            .any(|t| t == "BASIS-STEP")
+    });
+    std::thread::sleep(Duration::from_millis(7_000).saturating_sub(basis_at.elapsed()));
+    std::fs::remove_file(&held).expect("APPARATUS: release the private answer hold");
+    assert!(
+        shortened && basis_at.elapsed() < Duration::from_secs(8),
+        "APPARATUS: alice's one-second lifetime did not take BASIS-STEP from her own page while \
+         bob's page waited ({:?} after the step): staging not achieved; her page shows {:?}",
+        basis_at.elapsed(),
+        steps(&a, "basis-session")
+    );
+    set_steps("3600");
+    append("basis-session", 3, "BASIS-AFTER");
+    let mut basis_seen = Vec::new();
+    let caught_up = watch(120, || {
+        let shown = steps(&b, "basis-session");
+        if shown.iter().any(|t| t == "BASIS-STEP") && basis_seen.is_empty() {
+            basis_seen = shown.clone();
+        }
+        shown.iter().any(|t| t == "BASIS-AFTER")
+    });
+    assert!(
+        basis_seen.is_empty(),
+        "PRODUCT: alice wrote bob a page she prepared under her hour after she kept steps one \
+         second: bob's `vox room session` shows {basis_seen:?}"
+    );
+    assert!(
+        caught_up,
+        "PRODUCT (staging): bob never showed BASIS-AFTER within 120 s, so his not showing \
+         BASIS-STEP proves nothing: {:?}",
+        steps(&b, "basis-session")
     );
 
     // ---- the message: written while bob is down; alice's removal is still held ------------
@@ -1576,6 +1645,10 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
         (
             "VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED",
             "VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED engaged",
+        ),
+        (
+            "VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED",
+            "VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED engaged",
         ),
     ] {
         if std::env::var_os(knob).is_some() {

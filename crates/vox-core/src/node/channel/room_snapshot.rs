@@ -110,6 +110,10 @@ impl RoomSnapshot {
     pub(crate) fn epoch(&self) -> u64 {
         self.admission.epoch
     }
+    /// The retention generation the published lifetimes and fences were captured at.
+    pub(crate) fn expiry_generation(&self) -> u64 {
+        self.expiry.generation
+    }
     pub(crate) fn sparse(&self) -> bool {
         self.sparse
     }
@@ -710,13 +714,16 @@ pub(crate) trait ServedRoom {
             ));
         }
         // ADR-056 D-5: from its deadline no byte of a body leaves this node, whether or not its
-        // removal has run yet. A resumed body is read here again, so its continuation stops too.
+        // removal has run yet. A resumed body is read here again, so its continuation stops too;
+        // the deadline goes with the body to every physical write of it (`Source::bind_until`).
+        let mut until = None;
         if read.retention_ready() && !retained_control(&payload) && !serves_expired() {
             if let Some(tracked) = read.retention(hash)? {
                 let (expiry, floor) = self.served_expiry();
                 let now = (crate::time::clock_with_test_skew())().max(floor);
+                let kind = usize::from(tracked.steps);
                 if expiry.expired(
-                    usize::from(tracked.steps),
+                    kind,
                     tracked.base(),
                     tracked.first_seen_ms,
                     tracked.arrival,
@@ -725,11 +732,21 @@ pub(crate) trait ServedRoom {
                 )? {
                     return Ok(HistoryPayload::BodyNotHeld { payload_len });
                 }
+                let ttl = expiry.ttl[kind];
+                until = Some((
+                    if ttl == 0 {
+                        u64::MAX
+                    } else {
+                        tracked.base().saturating_add(ttl.saturating_mul(1_000))
+                    },
+                    expiry.generation,
+                ));
             }
         }
         Ok(HistoryPayload::Held {
             payload_len,
             bytes: payload,
+            until,
         })
     }
 

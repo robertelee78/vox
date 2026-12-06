@@ -404,6 +404,7 @@ impl PendingUpgrade {
             positions: Vec::new(),
             hints: Vec::new(),
             until: None,
+            basis: None,
             charge,
         };
         let mut wire_bytes = PAGE_OVERHEAD;
@@ -546,6 +547,11 @@ impl PendingUpgrade {
                     page.records.push(wire);
                 }
             }
+        }
+        if !page.records.is_empty() {
+            // The retention generation its deadlines were reckoned under: its every write
+            // checks it is still the room's (`sessionstream::Authority`).
+            page.basis = Some((self.sek.clone(), self.retention.generation));
         }
         Ok(page)
     }
