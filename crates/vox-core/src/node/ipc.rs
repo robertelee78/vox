@@ -7045,7 +7045,9 @@ async fn write_sessions(
 }
 
 /// [`reply_part`] for bytes of a body that may not be written at or after `deadline`
-/// (ADR-056 D-5): its output stops unfinished there, at whichever part it has reached.
+/// (ADR-056 D-5). The deadline is checked at every poll of the write, so a write that a client
+/// held back with backpressure does not resume past it: the output stops there, unfinished,
+/// and the connection ends.
 async fn reply_body_part(
     stream: &mut UnixStream,
     bytes: &[u8],
@@ -7055,12 +7057,21 @@ async fn reply_body_part(
     deadline: Option<u64>,
     clock: &crate::time::MillisClock,
 ) -> Result<()> {
-    if deadline.is_some_and(|at| clock() >= at) {
-        return Err(Error::StreamRefused(
-            "a message or Session step expired while it was being written; read again",
-        ));
+    use std::task::Poll;
+    let page = reply_page(bytes, *offset, more);
+    {
+        let mut write = std::pin::pin!(found_frame(stream, &page, writing));
+        std::future::poll_fn(|cx| {
+            if deadline.is_some_and(|at| clock() >= at) {
+                return Poll::Ready(Err(Error::StreamRefused(
+                    "a message or Session step expired while it was being written; read again",
+                )));
+            }
+            write.as_mut().poll(cx)
+        })
+        .await?;
     }
-    reply_part(stream, bytes, offset, more, writing).await
+    reply_next(stream, bytes.len(), offset, more).await
 }
 
 async fn reply_part(
@@ -7070,16 +7081,31 @@ async fn reply_part(
     more: bool,
     writing: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
+    found_frame(stream, &reply_page(bytes, *offset, more), writing).await?;
+    reply_next(stream, bytes.len(), offset, more).await
+}
+
+fn reply_page(bytes: &[u8], offset: usize, more: bool) -> Vec<u8> {
     let mut encoded = Encoder::new();
     encoded
         .array(4)
         .uint(T_REPLY_PAGE)
-        .uint(*offset as u64)
+        .uint(offset as u64)
         .uint(u64::from(more))
         .bytes(bytes);
-    found_frame(stream, &encoded.finish(), writing).await?;
+    encoded.finish()
+}
+
+/// After a part of `len` bytes is written: the offset it reaches, and, when more follows, the
+/// client's request for it.
+async fn reply_next(
+    stream: &mut UnixStream,
+    len: usize,
+    offset: &mut usize,
+    more: bool,
+) -> Result<()> {
     *offset = offset
-        .checked_add(bytes.len())
+        .checked_add(len)
         .ok_or(Error::SizeLimitExceeded("ipc reply offset"))?;
     if more {
         let next = read_frame(stream)

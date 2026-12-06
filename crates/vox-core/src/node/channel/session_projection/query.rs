@@ -956,17 +956,23 @@ impl ChannelState {
                         })
                     },
                     // A Session ended or opened whose metadata is not published yet makes the
-                    // list behind too.
-                    catching_up: !read.header.activity.caught_up() || provisional,
+                    // list behind too, as does an author whose controls are refreshing: its
+                    // requests are withheld until it is decidable.
+                    catching_up: !read.header.activity.caught_up()
+                        || provisional
+                        || !refreshing.is_empty(),
                 })
             }
             Query::Waiting => {
                 // The published waiting root answers. While the activity index or the count
                 // is catching up the answer says so (ADR-056 D-4); its end changes the room's
                 // Session revision, so the count is read again then.
+                // An author whose controls are refreshing is not counted yet, so the count is
+                // behind until it is.
                 let waiting = &read.header.activity.waiting;
                 let catching_up = !read.header.activity.caught_up()
                     || provisional
+                    || !refreshing.is_empty()
                     || !waiting.ready
                     || waiting.metadata != read.root(Tree::Groups)?;
                 let mut total = 0u64;
