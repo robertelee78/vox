@@ -131,7 +131,7 @@ impl Node {
             }
             if result.is_ok() {
                 self.governance_work.resume_after_computer_policy();
-                self.resume_interrupted_governance();
+                self.resume_interrupted_governance().await;
                 self.resume_own_key_policy_waiting();
                 self.ready_parked_construction();
             }

@@ -6792,6 +6792,11 @@ pub struct Node {
     own_key_computer_flight: Option<OwnKeyPolicyFlight>,
     history_budget: Arc<crate::node::history_budget::Budget>,
     governance_work: governance::Maintenance,
+    /// Rooms with settlement still to do, each retried by the tick and no other room (ADR-056
+    /// D-6.1): a room enters when it opens, and leaves once an attempt finds nothing to do.
+    settling: BTreeSet<Digest32>,
+    /// Rooms whose settlement attempt found the room saving: that save's end takes it up.
+    settle_parked: BTreeSet<Digest32>,
     paths: Paths,
     store_recovery: BTreeMap<Digest32, recovery::Retry>,
     store_recovered: BTreeMap<Digest32, String>,
@@ -7769,6 +7774,8 @@ impl Node {
             withdrawn: BTreeMap::new(),
             join_cleanup: BTreeMap::new(),
             governance_work: governance::Maintenance::default(),
+            settling: BTreeSet::new(),
+            settle_parked: BTreeSet::new(),
             key_backoff: BTreeMap::new(),
             rekey_after: BTreeMap::new(),
             history_after: BTreeMap::new(),
@@ -8502,7 +8509,7 @@ impl Node {
                     self.publication_pending |= !self.publish_waiters.is_empty();
                     self.publication_again |= !self.publish_waiters.is_empty();
                     if let NodeCommand::SetAdmin { channel_id, member, admin: false } = command {
-                        self.begin_admin_removal(channel_id, member, reply);
+                        self.begin_admin_removal(channel_id, member, reply).await;
                         continue;
                     }
                     // **Answered off the actor.** Checking the identity passphrase is production
@@ -8793,9 +8800,11 @@ impl Node {
                     self.expire_retiring_joins();
                     self.advance_metadata_join_replies().await;
                     self.reach_lost_members();
-                    // Before the Store wait below: governance turns are per room, and another
-                    // room's save must not hold back a free room's retry (ADR-052 amendment 7).
-                    self.governance_work.rearm();
+                    // Before the Store wait below: another room's save must not hold back a
+                    // free room's retry. Only work a reader's brief lock held back is retried
+                    // here, each for itself (ADR-056 D-6.1, D-6.6).
+                    self.governance_work.retry_locked();
+                    self.retry_locked_admin_removals().await;
                     if self.store_save_pending() {
                         // Only Store-dependent maintenance waits. Connection liveness,
                         // ordinary transport policy and independent presentation pulls keep
@@ -8829,12 +8838,12 @@ impl Node {
                     read_priority = !read_priority;
                     self.publication_pending |= !self.publish_waiters.is_empty();
                     self.publication_again |= !self.publish_waiters.is_empty();
-                    // A joined sparse room that is not yet settled owes its settlement one
-                    // attempt every tick: nothing else reliably re-arms it. Sync session and
-                    // head-completion events call it too, but a room whose remaining piece
-                    // is its own feed's acknowledgement gets no further sync event until
-                    // the fetch that acknowledgement needs is itself driven — by this call.
-                    for room in self.channels.keys().copied().collect::<Vec<_>>() {
+                    // A room that still has settlement to do owes it one attempt every tick, and
+                    // only such a room (ADR-056 D-6.1): sync session and head-completion events
+                    // call it too, but a room whose remaining piece is its own feed's
+                    // acknowledgement gets no further sync event until the fetch that
+                    // acknowledgement needs is itself driven — by this call.
+                    for room in self.settling.iter().copied().collect::<Vec<_>>() {
                         // The FX-61b apparatus isolates the selected room from this unrelated
                         // periodic owner; the timer and all other rooms continue normally.
                         #[cfg(feature = "test-knobs")]
@@ -8845,6 +8854,12 @@ impl Node {
                             continue;
                         }
                         self.settle_room(&room).await;
+                    }
+                    // A room whose own history recovery is still pending (a return, a restored
+                    // backup) is tried again too, and only such a room: its last stage can wait
+                    // with no event of its own to resume it.
+                    for room in self.own_recovery_rooms.keys().copied().collect::<Vec<_>>() {
+                        self.advance_own_recovery(room).await;
                     }
                     // After settlement and the reads: a lagging Session control frontier's
                     // catch-up is maintenance a room can wait a tick for, and a room whose
@@ -9985,7 +10000,8 @@ impl Node {
         }
         self.publication_pending = true;
         self.publication_again = true;
-        self.governance_work.pending = true;
+        // The room published is due a turn, and no other room for it (ADR-056 D-6.5).
+        self.governance_work.leave_more(room, true);
     }
 
     async fn validate_room_publication(
@@ -17309,6 +17325,8 @@ impl Node {
             );
         }
         self.channels.insert(id, shared);
+        // Every room opened is tried for settlement until an attempt finds none to do.
+        self.settling.insert(id);
     }
 
     fn start_bounded_inbound(
@@ -18477,6 +18495,7 @@ impl Node {
         self.retire_parked_private_drives(Fault::Locked);
         self.retire_parked_consents();
         self.retire_parked_keys(None);
+        self.retire_admin_removals();
         self.retire_identity_startup();
         self.retire_pending_posts();
         if let Some(pending) = self.pending_policy.take() {

@@ -126,11 +126,22 @@ impl Node {
         {
             return;
         }
+        if settle {
+            // Tried by the tick until an attempt finds no settlement left (ADR-056 D-6.1).
+            self.settling.insert(room);
+        }
         if self.pending_posts.contains_key(&room) {
-            self.governance_work.wake_room(room);
+            // Settlement waits for this save's end; recovery is the room's next turn's.
+            if settle {
+                self.settle_parked.insert(room);
+            }
+            if recover {
+                self.governance_work.wake_room(room);
+            }
             return;
         }
         let Some(instance) = self.channels.get(&room).cloned() else {
+            self.settling.remove(&room);
             return;
         };
         let continuation = Continuation::new(
@@ -143,16 +154,26 @@ impl Node {
             self.now_ms(),
         );
         if settle && !recover {
-            let pending = {
+            let (pending, settled) = {
                 let channel = continuation.instance.lock().await;
                 let Some(profile) = self.profile.as_ref() else {
                     return;
                 };
-                channel.settlement_work_pending(profile.store(), continuation.now)
+                (
+                    channel.settlement_work_pending(profile.store(), continuation.now),
+                    channel.is_settled(),
+                )
             };
             match pending {
                 Ok(true) => {}
-                Ok(false) => return,
+                Ok(false) => {
+                    // A settled room with nothing left to say has no settlement to retry; an
+                    // unsettled one waits for its fetch, and the tick tries it again.
+                    if settled {
+                        self.settling.remove(&room);
+                    }
+                    return;
+                }
                 Err(error) => {
                     self.reject_owned_recovery(room, error, continuation, None);
                     return;

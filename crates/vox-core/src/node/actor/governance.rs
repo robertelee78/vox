@@ -13,16 +13,14 @@ pub(super) struct Maintenance {
     pub(super) settled: BTreeSet<Digest32>,
     /// Rooms with a reason for a turn that no turn has yet begun on: news for the room
     /// (`wake_room`, an authority deadline, a governance change an append made) or work the
-    /// room's last turn left (`leave_more`). A turn the sweep could not give a busy room is
-    /// taken at that save's end only for a room in this set (ADR-052 amendment 7): the sweep
-    /// visits every room for one room's news, each turn it starts is itself a save, and a turn
-    /// owed to every room found busy woke the next sweep at each save's end, which found the
-    /// rooms busy with those turns and owed them again, without end and with nothing to do.
+    /// room's last turn left (`leave_more`). The sweep visits only these (ADR-056 D-6.5): news
+    /// for one room gives that room a turn and no other, and news for every room (`wake_every`)
+    /// makes every room due. A turn the sweep could not give a busy room is taken at that
+    /// save's end (`continue_deferred_governance`), and the room stays due until it is taken.
     pub(super) due: BTreeSet<Digest32>,
-    /// Rooms owed a turn that were not `due` one when their save ended. Their turn is taken
-    /// at the next one-second tick (`rearm`), not dropped: work that has no wake of its own
-    /// was retried by the endless turns, and is retried by these.
-    pub(super) owed: BTreeSet<Digest32>,
+    /// Due rooms whose lock a reader held when the sweep came to them: the tick gives each its
+    /// turn again, and nothing else (ADR-056 D-6.1, the last row).
+    locked: BTreeSet<Digest32>,
     pub(super) consent_after: BTreeMap<Digest32, Digest32>,
     pub(super) trust_waiting: BTreeMap<Digest32, Option<governance_save::TrustRetry>>,
     pub(super) deadlines: BTreeMap<Digest32, u64>,
@@ -31,7 +29,8 @@ pub(super) struct Maintenance {
     /// successful projection.  A refresh or Computer-policy handoff is retryable, not a reason
     /// to report that the durable admin change failed.
     pub(super) admin_rosters: BTreeSet<Digest32>,
-    pub(super) removal: Option<Removal>,
+    /// Each room's admin removal, parked under what it waits for (ADR-056 D-6.4).
+    pub(super) removals: BTreeMap<Digest32, Removal>,
     /// Ordinary turns rejected by a superseding policy, fenced to their original attachment.
     pub(super) policy_interrupted:
         BTreeMap<Digest32, (std::sync::Weak<crate::node::channel::RoomLock>, u64)>,
@@ -41,19 +40,13 @@ impl Maintenance {
     /// Whether bounded governance maintenance is queued. This is current actor state for
     /// `vox status`, not an inference from a room's last published semantic revision.
     pub(super) fn pending(&self) -> bool {
-        self.pending || self.again || self.removal.is_some()
+        self.pending || self.again || !self.removals.is_empty()
     }
 
     /// A completed Computer-policy application releases only work which explicitly retained
     /// that authority handoff. Preserve wakes for rooms already passed by the current sweep.
     pub(super) fn resume_after_computer_policy(&mut self) {
-        let rooms: BTreeSet<_> = self
-            .admin_rosters
-            .iter()
-            .copied()
-            .chain(self.removal.as_ref().map(|removal| removal.room))
-            .collect();
-        for room in rooms {
+        for room in self.admin_rosters.clone() {
             self.wake_room(room);
         }
     }
@@ -125,24 +118,24 @@ impl Maintenance {
         self.pending = true;
     }
 
-    /// A turn left work for `room` that a later sweep is to take up (`more`): the sweep runs
-    /// again, and a turn it cannot give the room while it is busy is still owed.
+    /// A turn left work for `room` (`more`): the room is due a turn at once (ADR-056 D-6.1),
+    /// which a busy room takes at its save's end. Its checked fold stays current.
     pub(super) fn leave_more(&mut self, room: Digest32, more: bool) {
         if more {
-            self.again = true;
             self.due.insert(room);
+            if self.after.is_some_and(|after| room <= after) {
+                self.again = true;
+            }
+            self.pending = true;
         }
     }
 
-    /// The one-second tick: the turns owed to rooms that were not due one are taken now, and
-    /// work this state still retains (a queued admin removal, a sweep asked for after the last
-    /// one ended, a room due a turn) runs the sweep again. Nothing else is certain to: each
-    /// of these was carried by the endless turns before (ADR-052 amendment 7).
-    pub(super) fn rearm(&mut self) {
-        for room in std::mem::take(&mut self.owed) {
-            self.wake_room(room);
+    /// The one-second tick gives a turn again to each due room whose lock a reader held when
+    /// the sweep came to it, and to no other room (ADR-056 D-6.6).
+    pub(super) fn retry_locked(&mut self) {
+        for room in std::mem::take(&mut self.locked) {
+            self.leave_more(room, true);
         }
-        self.pending |= self.removal.is_some() || self.again || !self.due.is_empty();
     }
 
     /// News for every room (the node's trust, or its computer's policy, changed): each is due
@@ -155,17 +148,61 @@ impl Maintenance {
 }
 
 pub(super) struct Removal {
-    pub(super) room: Digest32,
     pub(super) member: Digest32,
     pub(super) instance: std::sync::Weak<crate::node::channel::RoomLock>,
+    pub(super) attachment: u64,
     pub(super) after: Option<Digest32>,
     pub(super) count: usize,
     pub(super) done: bool,
+    wait: Wait,
     pub(super) reply: oneshot::Sender<Outcome>,
 }
 
+/// What a parked admin removal waits for, and so what resumes it (ADR-056 D-6.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wait {
+    /// Its room's save: that save's end (`complete_pending_posts`).
+    Save,
+    /// Its room's fold applying the revocation: that fold's publication (`governance_save`).
+    Fold,
+    /// The Computer's policy: its application (`resume_interrupted_governance`).
+    Policy,
+    /// A lock a reader holds briefly: the tick, for this work alone.
+    Tick,
+}
+
+/// `VOX_MUTANT_D56_REMOVAL=<mutant>` (ADR-056 Proof 5, proofs only): `save-end` and `fold` drop
+/// that one resume of a parked admin removal; `unchecked` resumes it without checking again
+/// that its room is live and its node may still remove an admin there.
+#[cfg(feature = "test-knobs")]
+fn removal_mutant(mutant: &str) -> bool {
+    static MODE: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        let mode = std::env::var("VOX_MUTANT_D56_REMOVAL").ok();
+        if let Some(mode) = &mode {
+            eprintln!("vox: VOX_MUTANT_D56_REMOVAL={mode} engaged");
+        }
+        mode
+    });
+    MODE.as_deref() == Some(mutant)
+}
+
+/// `VOX_TEST_HOLD_ADMIN_REMOVAL_FILE` (proof apparatus): while the named file exists, an admin
+/// removal about to act stays parked as if a reader held its room's lock, and says so once.
+#[cfg(feature = "test-knobs")]
+fn removal_held() -> bool {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = std::env::var_os("VOX_TEST_HOLD_ADMIN_REMOVAL_FILE")
+        .is_some_and(|path| std::path::Path::new(&path).exists());
+    if held && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("vox: admin removal held");
+    }
+    held
+}
+
 impl Node {
-    pub(super) fn resume_interrupted_governance(&mut self) {
+    /// Ordinary turns rejected by a superseding policy, and admin removals that waited for the
+    /// policy, go on once it is applied.
+    pub(super) async fn resume_interrupted_governance(&mut self) {
         for (room, (instance, attachment)) in
             std::mem::take(&mut self.governance_work.policy_interrupted)
         {
@@ -179,9 +216,13 @@ impl Node {
                 self.governance_work.wake_room(room);
             }
         }
+        let rooms: Vec<_> = self.governance_work.removals.keys().copied().collect();
+        for room in rooms {
+            self.resume_admin_removal(room, Wait::Policy).await;
+        }
     }
 
-    pub(super) fn begin_admin_removal(
+    pub(super) async fn begin_admin_removal(
         &mut self,
         room: Digest32,
         member: Digest32,
@@ -189,7 +230,7 @@ impl Node {
     ) {
         let failure = if self.profile.is_none() {
             Some(Fault::NoIdentity)
-        } else if self.governance_work.removal.is_some() {
+        } else if self.governance_work.removals.contains_key(&room) {
             Some(Fault::AdminChangePending)
         } else if !self.channels.contains_key(&room) {
             Some(Fault::ChannelNotOpen)
@@ -203,50 +244,181 @@ impl Node {
         let Some(shared) = self.channels.get(&room) else {
             return;
         };
-        self.governance_work.removal = Some(Removal {
+        // Registered first, then taken up: it runs at once unless its room is saving, and then
+        // that save's end takes it up (ADR-056 D-6.2).
+        let instance = Arc::downgrade(shared);
+        self.governance_work.removals.insert(
             room,
-            member,
-            instance: Arc::downgrade(shared),
-            after: None,
-            count: 0,
-            done: false,
-            reply,
-        });
-        // The removal runs from the sweep and waits while its room is busy: the room is due
-        // the turn that takes it up at that save's end.
-        self.governance_work.due.insert(room);
-        self.governance_work.pending = true;
+            Removal {
+                member,
+                instance,
+                attachment: self.delivery_epoch,
+                after: None,
+                count: 0,
+                done: false,
+                wait: Wait::Save,
+                reply,
+            },
+        );
+        self.advance_admin_removal(room).await;
     }
 
-    /// At most one certificate is inspected and one revocation written. The weak room
-    /// reference fences close/reopen and retains no room secrets across lock.
-    async fn advance_admin_removal(&mut self) {
-        let Some(mut work) = self.governance_work.removal.take() else {
-            return;
+    /// Park `room`'s removal under `wait`. A removal waiting for its fold makes its room due a
+    /// turn, whose fold publication resumes it; every other wait has its own end.
+    pub(super) fn park_admin_removal(&mut self, room: Digest32, mut work: Removal, wait: Wait) {
+        work.wait = wait;
+        if wait == Wait::Fold {
+            self.governance_work.wake_room(room);
+        }
+        self.governance_work.removals.insert(room, work);
+    }
+
+    /// Park `room`'s removal under the wait a refused save names: a busy room's save, its
+    /// fold, or the Computer's policy.
+    pub(super) fn park_refused_admin_removal(
+        &mut self,
+        room: Digest32,
+        work: Removal,
+        error: &Error,
+    ) {
+        let wait = if ChannelState::governance_refreshing(error) {
+            Wait::Fold
+        } else if !matches!(
+            error,
+            Error::Profile("room publication is busy; retry this operation")
+        ) {
+            if self.pending_policy.is_none() && self.computer_authority_current() {
+                // The policy was applied before this refusal came back: no application is left
+                // to resume it.
+                Wait::Tick
+            } else {
+                Wait::Policy
+            }
+        } else if self.pending_posts.contains_key(&room) {
+            Wait::Save
+        } else {
+            // Busy without a save of this node's: a reader's brief hold of the room's
+            // publication.
+            Wait::Tick
         };
-        if self.pending_posts.contains_key(&work.room) {
-            self.governance_work.removal = Some(work);
+        self.park_admin_removal(room, work, wait);
+    }
+
+    /// `room`'s removal, if it waits for `wait`, goes on: that wait has ended.
+    pub(super) async fn resume_admin_removal(&mut self, room: Digest32, wait: Wait) {
+        #[cfg(feature = "test-knobs")]
+        if (wait == Wait::Save && removal_mutant("save-end"))
+            || (wait == Wait::Fold && removal_mutant("fold"))
+        {
             return;
         }
-        let Some(profile) = self.profile.as_ref() else {
+        if self
+            .governance_work
+            .removals
+            .get(&room)
+            .is_some_and(|work| work.wait == wait)
+        {
+            self.advance_admin_removal(room).await;
+        }
+    }
+
+    /// The tick: removals whose room's lock a reader held, and only those.
+    pub(super) async fn retry_locked_admin_removals(&mut self) {
+        let rooms: Vec<_> = self
+            .governance_work
+            .removals
+            .iter()
+            .filter(|(_, work)| work.wait == Wait::Tick)
+            .map(|(room, _)| *room)
+            .collect();
+        for room in rooms {
+            self.resume_admin_removal(room, Wait::Tick).await;
+        }
+    }
+
+    /// The node locked: each removal is refused as its node is.
+    pub(super) fn retire_admin_removals(&mut self) {
+        for (_, work) in std::mem::take(&mut self.governance_work.removals) {
+            let _ = work.reply.send(Outcome::Failed(Fault::Locked));
+        }
+    }
+
+    /// Whether this node may still remove an admin in `channel`, checked again on every resume
+    /// before anything is written (ADR-056 D-6.3): the room is live, this node has not left it,
+    /// and it is the room's creator, the only one who removes an admin.
+    fn admin_removal_standing(&self, channel: &ChannelState) -> Result<(), Fault> {
+        #[cfg(feature = "test-knobs")]
+        if removal_mutant("unchecked") {
+            return Ok(());
+        }
+        if channel.is_poisoned() {
+            return Err(Fault::Storage);
+        }
+        if channel.ended(self.now_ms().get()).is_some() {
+            return Err(Fault::RoomEnded);
+        }
+        if channel.has_left(&channel.me()) {
+            return Err(Fault::RoomLeft);
+        }
+        if channel.me() != channel.genesis().creator_pubkey().fingerprint() {
+            return Err(Fault::NotRoomCreator);
+        }
+        Ok(())
+    }
+
+    /// Take `room`'s removal one step on: at most one certificate is inspected and one
+    /// revocation written, or the current fold is asked whether the admin is gone. It acts only
+    /// on what holds now (ADR-056 D-6.3): the weak room reference and attachment fence a
+    /// close, reopen or lock, and no room secret is kept across a wait.
+    async fn advance_admin_removal(&mut self, room: Digest32) {
+        let Some(mut work) = self.governance_work.removals.remove(&room) else {
+            return;
+        };
+        if self.pending_posts.contains_key(&room) {
+            self.park_admin_removal(room, work, Wait::Save);
+            return;
+        }
+        #[cfg(feature = "test-knobs")]
+        if removal_held() {
+            self.park_admin_removal(room, work, Wait::Tick);
+            return;
+        }
+        let Some(profile) = self
+            .profile
+            .as_ref()
+            .filter(|profile| profile.is_unlocked())
+        else {
             let _ = work.reply.send(Outcome::Failed(Fault::Locked));
             return;
         };
-        let shared = match (self.channels.get(&work.room), work.instance.upgrade()) {
-            (Some(current), Some(old)) if Arc::ptr_eq(current, &old) => Arc::clone(current),
+        let shared = match (self.channels.get(&room), work.instance.upgrade()) {
+            (Some(current), Some(old))
+                if Arc::ptr_eq(current, &old) && work.attachment == self.delivery_epoch =>
+            {
+                Arc::clone(current)
+            }
             _ => {
                 let _ = work.reply.send(Outcome::Failed(Fault::ChannelNotOpen));
                 return;
             }
         };
+        if !self.computer_authority_current() {
+            self.park_admin_removal(room, work, Wait::Policy);
+            return;
+        }
         let Ok(channel) = shared.try_lock() else {
-            self.governance_work.removal = Some(work);
-            return; // The regular tick retries a busy room; do not spin on its mutex.
+            self.park_admin_removal(room, work, Wait::Tick);
+            return;
         };
+        if let Err(fault) = self.admin_removal_standing(&channel) {
+            let _ = work.reply.send(Outcome::Failed(fault));
+            return;
+        }
         if work.done {
             match channel.is_admin(profile.store(), &work.member, self.now_ms()) {
                 Err(error) if ChannelState::governance_refreshing(&error) => {
-                    self.governance_work.removal = Some(work);
+                    drop(channel);
+                    self.park_admin_removal(room, work, Wait::Fold);
                     return;
                 }
                 Err(error) => {
@@ -255,38 +427,39 @@ impl Node {
                 }
                 Ok(true) => {
                     // Another effective certificate may have arrived while the removal was
-                    // being folded. Finish only after the current authority says it is gone.
+                    // being folded. Finish only after the current authority says it is gone:
+                    // it is revoked from the first certificate again, now.
                     work.after = None;
                     work.done = false;
-                    self.governance_work.removal = Some(work);
-                    self.governance_work.again = true;
+                }
+                Ok(false) => {
+                    drop(channel);
+                    if let Err(fault) = self.publish_admin_roster(&room).await {
+                        // The certificate removal is already durable. Report that truthfully
+                        // and retain the board projection as owed work; a failed secondary
+                        // publication must not turn a successful removal into a false command
+                        // failure.
+                        self.governance_work.admin_rosters.insert(room);
+                        if matches!(fault, Fault::GovernanceRefreshing) {
+                            self.governance_work.leave_more(room, true);
+                        }
+                        eprintln!(
+                            "vox node: removed the room admin; its board roster remains pending: {}",
+                            fault.explain()
+                        );
+                    }
+                    self.publish().await;
+                    let _ = work.reply.send(Outcome::Done);
                     return;
                 }
-                Ok(false) => {}
             }
-            drop(channel);
-            if let Err(fault) = self.publish_admin_roster(&work.room).await {
-                // The certificate removal is already durable. Report that truthfully and retain
-                // the board projection as owed work; a failed secondary publication must not
-                // turn a successful removal into a false command failure.
-                self.governance_work.admin_rosters.insert(work.room);
-                self.governance_work.again |= matches!(fault, Fault::GovernanceRefreshing);
-                eprintln!(
-                    "vox node: removed the room admin; its board roster remains pending: {}",
-                    fault.explain()
-                );
-            }
-            self.publish().await;
-            let _ = work.reply.send(Outcome::Done);
-            return;
         }
         drop(channel);
-        let room = work.room;
         let native = governance_save::Work::AdminRemoval {
             member: work.member,
             after: work.after,
         };
-        let continuation = governance_save::Continuation::admin(shared, self.delivery_epoch, work);
+        let continuation = governance_save::Continuation::admin(shared, work.attachment, work);
         self.begin_pending_maintenance(
             room,
             maintenance_save::Work::Governance(native),
@@ -299,7 +472,6 @@ impl Node {
     /// One room's fixed-size disk work per selection. A cycle retains only its cursor and a
     /// retry bit; ordinary commands and network events remain eligible between turns.
     pub(super) async fn advance_governance_turn(&mut self) {
-        self.advance_admin_removal().await;
         if self.profile.is_none() {
             self.governance_work.pending = false;
             self.governance_work.after = None;
@@ -311,11 +483,16 @@ impl Node {
             return;
         }
         use std::ops::Bound::{Excluded, Unbounded};
+        // Only a room due a turn is given one (ADR-056 D-6.5).
         let next = match self.governance_work.after {
-            Some(after) => self.channels.range((Excluded(after), Unbounded)).next(),
-            None => self.channels.iter().next(),
+            Some(after) => self.governance_work.due.range((Excluded(after), Unbounded)),
+            None => self.governance_work.due.range::<Digest32, _>(..),
         }
-        .map(|(room, shared)| (*room, Arc::clone(shared)));
+        .find_map(|room| {
+            self.channels
+                .get(room)
+                .map(|shared| (*room, Arc::clone(shared)))
+        });
         let Some((room, shared)) = next else {
             self.governance_work.after = None;
             self.governance_work
@@ -369,7 +546,7 @@ impl Node {
             return;
         }
         let Ok(mut channel) = shared.try_lock() else {
-            self.governance_work.again = true;
+            self.governance_work.locked.insert(room);
             return;
         };
         let generation = self.trust_generation;

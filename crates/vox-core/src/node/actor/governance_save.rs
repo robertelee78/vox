@@ -368,7 +368,7 @@ impl Node {
                                 | Error::Profile("room publication is busy; retry this operation")
                         )
                     {
-                        self.governance_work.removal = Some(work);
+                        self.park_refused_admin_removal(room, work, &error);
                     } else {
                         let _ = work.reply.send(Outcome::Failed(fault_of(&error)));
                     }
@@ -627,7 +627,7 @@ impl Node {
                     }
                     #[cfg(feature = "test-knobs")]
                     Ok(trust_save::ReconcileAction::Progress) => {
-                        self.governance_work.again = true;
+                        self.governance_work.leave_more(room, true);
                         return;
                     }
                     Ok(trust_save::ReconcileAction::Complete) => {
@@ -714,6 +714,12 @@ impl Node {
                             if self.key_package_governance_wait.remove(&room) {
                                 self.key_package_rooms.entry(room).or_insert(false);
                             }
+                        }
+                        // The fold is published: an admin removal that waited for it asks it
+                        // now whether the admin is gone (ADR-056 D-6.1).
+                        if progress.ready {
+                            self.resume_admin_removal(room, governance::Wait::Fold)
+                                .await;
                         }
                     }
                     (
@@ -1444,22 +1450,21 @@ impl Node {
                 work.count = work.count.saturating_add(count);
                 if count > 0 {
                     self.note_local_governance_append(&room);
-                    self.governance_work.again = true;
                 }
+                // The next step waits for this save's end (ADR-056 D-6.1): the next
+                // certificate, or the fold's answer whether the admin is gone.
                 if let Some(next) = next {
                     work.after = Some(next);
-                    self.governance_work.removal = Some(work);
-                    self.governance_work.again = true;
+                    self.park_admin_removal(room, work, governance::Wait::Save);
                 } else if work.count == 0 {
                     let _ = work.reply.send(Outcome::Failed(Fault::NotAnAdmin));
                 } else {
                     work.done = true;
-                    self.governance_work.removal = Some(work);
-                    self.governance_work.again = true;
+                    self.park_admin_removal(room, work, governance::Wait::Save);
                 }
             }
             maintenance_save::Saved::Unavailable => {
-                self.governance_work.removal = Some(work);
+                self.park_admin_removal(room, work, governance::Wait::Save);
             }
             _ => {
                 let _ = work.reply.send(Outcome::Failed(Fault::Internal));

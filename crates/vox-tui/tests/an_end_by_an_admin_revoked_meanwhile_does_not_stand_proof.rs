@@ -40,11 +40,30 @@
 //! was an admin in the end's strict past, whatever revocation is concurrent with it — removal-wins
 //! not applied to an end; and the policy fold doing the same for a policy update (the core before
 //! #380's fixes).
+//!
+//! **An admin removal completes with no other traffic, and a resumed one acts only on what holds
+//! when it resumes** (ADR-056 D-6, Proof 5, invariants 7 and 8). The creator's `vox room admin
+//! remove` is parked by room under what it waits for and resumed by that wait's end: its room's
+//! save, and its room's fold applying the revocation.
+//! - `an_admin_removal_completes_on_a_quiet_node`: alice removes carol's admin with nothing else
+//!   happening; `vox room admin remove` answers that carol is no longer an admin, and no node lists
+//!   her. Mutants (`VOX_MUTANT_D56_REMOVAL`, read by every daemon of a `test-knobs` build):
+//!   `save-end` (no resume at the removal's room's save end) and `fold` (none at its fold's
+//!   publication), each red on `vox room admin remove` giving alice no answer.
+//! - `an_admin_removal_parked_across_the_rooms_end_does_not_stand`: alice's removal of carol is
+//!   held parked (`VOX_TEST_HOLD_ADMIN_REMOVAL_FILE`, apparatus: as a reader's brief hold of the
+//!   room's lock, which the tick retries), alice ends the room meanwhile, and the hold is let go.
+//!   The removal, resumed, finds the room ended and writes nothing: alice is told the room has
+//!   ended. (The ended room is then deleted on every node, so no listing can be read after.)
+//!   Mutant: `VOX_MUTANT_D56_REMOVAL=unchecked` (the resume does not check again); red on alice
+//!   told carol "is no longer an admin", a revocation written after the room's end.
 
 #![cfg(unix)]
 
 #[path = "support/room.rs"]
 mod support;
+#[path = "support/test_knobs.rs"]
+mod test_knobs;
 #[path = "../../vox-core/tests/support/watchdog.rs"]
 mod watchdog;
 
@@ -313,4 +332,205 @@ fn a_retention_set_by_an_admin_revoked_meanwhile_does_not_stand() {
         }
     }
     assert!(red.is_empty(), "{red:#?}");
+}
+
+/// `vox room admin remove <room> <member>` run by `w` as a person runs it, given up to `within` to
+/// answer: its output, or `None` when it gave no answer in that time (it is then killed).
+fn admin_remove(
+    w: &support::Worker,
+    room: &str,
+    member: &str,
+    within: Duration,
+) -> (Option<std::process::Output>, std::process::Child) {
+    let mut cmd = std::process::Command::new(&w.exe);
+    cmd.args(["room", "admin", "remove", room, member])
+        .env("VOX_DATA_DIR", &w.data)
+        .env("VOX_CONFIG_DIR", &w.cfg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    support::strip_harness_env(&mut cmd);
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("APPARATUS: could not spawn `vox room admin remove`: {e}"));
+    answer(child, within)
+}
+
+/// Wait up to `within` for `child` to exit: its output, or `None` with the child still running.
+fn answer(
+    mut child: std::process::Child,
+    within: Duration,
+) -> (Option<std::process::Output>, std::process::Child) {
+    let deadline = Instant::now() + within;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let mut out = std::process::Output {
+                    status: child.wait().expect("APPARATUS: reaping `vox`"),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                };
+                use std::io::Read as _;
+                if let Some(mut s) = child.stdout.take() {
+                    let _ = s.read_to_end(&mut out.stdout);
+                }
+                if let Some(mut s) = child.stderr.take() {
+                    let _ = s.read_to_end(&mut out.stderr);
+                }
+                return (Some(out), child);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => return (None, child),
+            Err(e) => panic!("APPARATUS: waiting for `vox room admin remove`: {e}"),
+        }
+    }
+}
+
+fn said(out: &std::process::Output) -> String {
+    format!(
+        "exit {:?}, stdout {:?}, stderr {:?}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+}
+
+/// alice names carol an admin, and alice's and bob's nodes list her.
+fn carol_an_admin(room: &support::Room) -> String {
+    let id = room.id.as_str();
+    let carol_fp = room.workers[2].b32();
+    let o = room.workers[0].vox(None, &["room", "admin", "add", id, &carol_fp]);
+    assert!(o.ok, "PRODUCT (staging): `vox room admin add` carol: {o:?}");
+    for w in &room.workers[..2] {
+        assert!(
+            until(WITHIN, || lists_admin(w, id, &carol_fp)),
+            "PRODUCT (staging): {}'s node never listed carol as an admin",
+            w.name
+        );
+    }
+    carol_fp
+}
+
+#[test]
+#[ignore = "real vox daemons and an anchor, about a minute"]
+fn an_admin_removal_completes_on_a_quiet_node() {
+    watchdog::arm();
+    let tmp = tempfile::tempdir().expect("APPARATUS: no temp dir");
+    let rt = tokio::runtime::Runtime::new().expect("APPARATUS: no runtime");
+    let room = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(support::room(tmp.path(), &["alice", "bob", "carol"]))
+    }))
+    .unwrap_or_else(|_| panic!("PRODUCT (staging): the room could not be set up"));
+    let id = room.id.as_str();
+
+    let carol_fp = carol_an_admin(&room);
+    let alice = &room.workers[0];
+    let (out, mut child) = admin_remove(alice, id, &carol_fp, WITHIN);
+    let Some(out) = out else {
+        let _ = child.kill();
+        panic!(
+            "PRODUCT: alice's `vox room admin remove` gave no answer within {WITHIN:?} on a node \
+             with no other traffic: the removal waited for its room's save or its fold and was \
+             never resumed (alice's node lists carol as an admin: {})",
+            lists_admin(alice, id, &carol_fp)
+        );
+    };
+    assert!(
+        out.status.success(),
+        "PRODUCT: alice's `vox room admin remove` carol refused: {}",
+        said(&out)
+    );
+    println!("[proof] alice's removal answered: {}", said(&out));
+    for w in &room.workers {
+        assert!(
+            until(WITHIN, || !lists_admin(w, id, &carol_fp)),
+            "PRODUCT: {}'s node still lists carol as an admin {WITHIN:?} after alice's removal \
+             answered",
+            w.name
+        );
+    }
+}
+
+#[test]
+#[ignore = "real vox daemons and an anchor, a held removal (test-knobs), about two minutes"]
+fn an_admin_removal_parked_across_the_rooms_end_does_not_stand() {
+    test_knobs::require(&["VOX_TEST_HOLD_ADMIN_REMOVAL_FILE"]);
+    watchdog::arm();
+    let tmp = tempfile::tempdir().expect("APPARATUS: no temp dir");
+    let rt = tokio::runtime::Runtime::new().expect("APPARATUS: no runtime");
+    let mut room = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(support::room(tmp.path(), &["alice", "bob", "carol"]))
+    }))
+    .unwrap_or_else(|_| panic!("PRODUCT (staging): the room could not be set up"));
+    let id = room.id.clone();
+    let id = id.as_str();
+    let carol_fp = carol_an_admin(&room);
+
+    // alice's daemon again, with the hold armed (apparatus): her removal parks at its first step.
+    let hold = tmp.path().join("hold-admin-removal");
+    let hold_s = hold
+        .to_str()
+        .expect("APPARATUS: a UTF-8 temp path")
+        .to_owned();
+    let err = tmp.path().join("alice.daemon.held.err");
+    let exe = room.workers[0].exe.clone();
+    room.workers[0].restart_daemon_as(
+        &exe,
+        &[("VOX_TEST_HOLD_ADMIN_REMOVAL_FILE", hold_s.as_str())],
+        &err,
+    );
+    let alice = &room.workers[0];
+    assert!(
+        until(WITHIN, || alice.vox(None, &["room", "read", id]).ok),
+        "PRODUCT (staging): alice's restarted daemon never reopened the room"
+    );
+    std::fs::write(&hold, b"").expect("APPARATUS: cannot write the hold file");
+    let (out, child) = admin_remove(alice, id, &carol_fp, Duration::ZERO);
+    assert!(
+        out.is_none(),
+        "APPARATUS: alice's removal answered before it could be held: {}",
+        out.as_ref().map(said).unwrap_or_default()
+    );
+    let held = until(WITHIN, || {
+        std::fs::read_to_string(&err).is_ok_and(|s| s.contains("vox: admin removal held"))
+    });
+    assert!(
+        held,
+        "APPARATUS: alice's daemon never said its admin removal was held: staging not reached"
+    );
+
+    // Meanwhile alice ends the room: her removal may no longer be written there.
+    let o = alice.vox(None, &["room", "end", id]);
+    assert!(
+        o.ok,
+        "PRODUCT (staging): alice's `vox room end` refused: {o:?}"
+    );
+    std::fs::remove_file(&hold).expect("APPARATUS: cannot remove the hold file");
+    println!("[proof] alice ended the room while her removal of carol was parked; hold let go");
+
+    let (out, mut child) = answer(child, WITHIN);
+    let Some(out) = out else {
+        let _ = child.kill();
+        panic!(
+            "PRODUCT: alice's parked `vox room admin remove` gave no answer within {WITHIN:?} \
+             after its hold was let go"
+        );
+    };
+    println!("[proof] alice's removal answered: {}", said(&out));
+    // The ended room is deleted from every node once each has its end (`WIND_DOWN`), so what
+    // alice is told is what shows whether the revocation was written after the end.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "PRODUCT: alice's removal of carol, parked across alice's end of the room, was applied \
+         after the end: {}",
+        said(&out)
+    );
+    assert!(
+        stderr.contains("this room has ended"),
+        "PRODUCT: alice's parked removal was refused, but not for the room's end: {}",
+        said(&out)
+    );
 }
