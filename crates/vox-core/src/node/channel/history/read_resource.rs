@@ -88,6 +88,10 @@ impl ReadFacts {
     pub(super) fn effective_retention(&self) -> u64 {
         self.retention
     }
+    /// The retention generation the lifetimes of this read were reckoned under.
+    pub(super) fn retention_generation(&self) -> u64 {
+        self.lifetimes.at().generation
+    }
     pub(super) fn effective_step_retention(&self) -> u64 {
         self.step_retention
     }
@@ -260,6 +264,10 @@ impl Drop for PendingHistoryRead {
 }
 
 impl ReadResource {
+    /// The store this room's reads come from.
+    pub(crate) fn store(&self) -> Weak<Store> {
+        Weak::clone(&self.store)
+    }
     /// Public board membership follows applied removals, not pending causal work.
     /// The publication and secret lifetime still fail closed; private egress uses
     /// the stricter authorization check below.
@@ -550,12 +558,14 @@ impl ReadResource {
         })
     }
 
+    /// The answer, and what the bodies it carries may not outlive once read (ADR-056 D-5):
+    /// whoever writes them out checks it at every write (`ipc::write_bound`).
     pub(crate) fn query(
         &self,
         query: Query,
         bytes: usize,
         now_ms: u64,
-    ) -> std::result::Result<Reply, String> {
+    ) -> std::result::Result<(Reply, Option<crate::node::sessionstream::Expiring>), String> {
         let result = self.with_expiry_publication(now_ms, |publication, store, sek, _| {
             #[cfg(feature = "test-knobs")]
             if std::env::var_os("VOX_TEST_HOLD_GOVERNANCE_READ_FILE")
@@ -567,7 +577,7 @@ impl ReadResource {
             if rendered.directory_revision() != publication.directory_revision {
                 return Err(Error::StreamRefused(CHANGED));
             }
-            let view = View {
+            let mut view = View {
                 ch: &publication.facts,
                 provisional: !publication.facts.governance_current(now_ms),
                 rendered,
@@ -582,8 +592,9 @@ impl ReadResource {
                 Failure::Request(why) => Error::Profile(why),
                 Failure::Expired => Error::Profile(REMOVING_EXPIRED),
             })?;
+            let expiring = view.expiring(&answer, self.sek.clone())?;
             sek.key_bytes()?;
-            Ok(answer)
+            Ok((answer, expiring))
         });
         result.map_err(|error| error.to_string())
     }

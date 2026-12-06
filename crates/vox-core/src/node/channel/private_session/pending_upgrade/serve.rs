@@ -193,25 +193,27 @@ impl PendingUpgrade {
     /// members, unexpired, drive holder, unchanged per-recipient `permitted_to`), plus the
     /// record's binding to the image. OMP media is only ever sealed as a private-proof record
     /// (`PendingSession` via `Record::new`); a legacy public entry is never this image's.
+    /// Admitted: what the record's image may not outlive once written to the peer (ADR-056
+    /// D-5), as the record itself.
     pub(super) fn admit(
         &self,
         store: &Store,
         sek: &Sek,
         admission: &MediaAdmission,
-    ) -> Result<bool> {
+    ) -> Result<Option<crate::node::sessionstream::Expiring>> {
         governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
         if !admission.holder
             || self.removed.contains(&admission.peer)
             || self.removed.contains(&self.me)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let snapshot = store.snapshot()?;
         let Some(id) = private_index::find(&snapshot, sek, &self.room, &admission.hash)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(saved) = self.at_in(&snapshot, sek, id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let bound = saved.record.hash() == admission.hash
             && saved.record.legacy_entry().is_none()
@@ -226,7 +228,10 @@ impl PendingUpgrade {
                 row.entry_hash == admission.hash
                     && admission.media.names(row, &self.me, &admission.tag)
             });
-        Ok(bound && self.permitted_to(store, sek, &saved.record, &admission.peer)?)
+        Ok(
+            (bound && self.permitted_to(store, sek, &saved.record, &admission.peer)?)
+                .then(|| self.expiring(&saved)),
+        )
     }
 
     /// The donor incarnation, created (and saved with the cursors) the first time it is needed:

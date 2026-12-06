@@ -152,7 +152,7 @@ enum After {
         charge: BufferCharge,
     },
     Admission {
-        answer: oneshot::Sender<bool>,
+        answer: oneshot::Sender<Option<crate::node::sessionstream::Expiring>>,
         guard: history_demand::CurrentPrivateGuard,
     },
 }
@@ -1454,7 +1454,7 @@ impl Node {
         instance: SharedChannel,
         admission: pending_upgrade::MediaAdmission,
         guard: history_demand::CurrentPrivateGuard,
-        answer: oneshot::Sender<bool>,
+        answer: oneshot::Sender<Option<crate::node::sessionstream::Expiring>>,
     ) -> bool {
         let work = Work::Admit {
             admission,
@@ -1646,7 +1646,7 @@ impl Node {
                 let _ = answer.send(Err(error.to_string()));
             }
             After::Admission { answer, .. } => {
-                let _ = answer.send(false);
+                let _ = answer.send(None);
             }
             After::Drive { .. } | After::SupportDiscovery(_) => {}
         }

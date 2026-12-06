@@ -185,9 +185,37 @@ pub(crate) enum Reply {
         entries: Vec<Digest32>,
         revision: Revision,
     },
-    /// The row, and the instant its body may no longer be written out (ADR-056 D-5): `None`
-    /// when it is kept forever.
-    Exact(MessageRow, Option<u64>),
+    Exact(MessageRow),
+}
+
+impl Reply {
+    /// Every row of the answer that may carry a body.
+    fn rows(&self) -> Vec<&MessageRow> {
+        match self {
+            Self::Rows(rows)
+            | Self::Older { rows, .. }
+            | Self::Page { rows, .. }
+            | Self::ThreadPage { rows, .. }
+            | Self::OperationPage { rows, .. } => rows.iter().collect(),
+            Self::MemberHellos(page) => page.rows.iter().collect(),
+            Self::CursorPage(page) => page.rows.iter().collect(),
+            Self::NoticePage(page) => page.rows.iter().map(|row| &row.row).collect(),
+            Self::NoticeExact(Some(row)) => vec![&row.row],
+            Self::Exact(row) => vec![row],
+            Self::Footers { .. }
+            | Self::Governance(_)
+            | Self::DisplayRevision(_)
+            | Self::ArrivalHead(_)
+            | Self::NoticeState(_)
+            | Self::NoticeExact(None)
+            | Self::ThreadSummary { .. }
+            | Self::Order { .. }
+            | Self::Agreement(_)
+            | Self::Count { .. }
+            | Self::UnreadSummary(_)
+            | Self::Located { .. } => Vec::new(),
+        }
+    }
 }
 
 /// A union or intersection of concrete sealed indexes. A page may finish its work
@@ -291,7 +319,7 @@ struct View<'a> {
 }
 
 impl View<'_> {
-    fn saved_answer(mut self, query: Query, bytes: usize) -> Answer<Reply> {
+    fn saved_answer(&mut self, query: Query, bytes: usize) -> Answer<Reply> {
         // One sweep's complete due set can be excluded exactly from the pinned projection.
         // A projection that is not current still refuses; independent body reads stay usable.
         if matches!(
@@ -377,6 +405,31 @@ impl View<'_> {
             &segment,
         )?)?;
         Ok((usize::from(steps), first_seen, arrival))
+    }
+
+    /// What the bodies `answer` carries may not outlive (ADR-056 D-5): the earliest deadline of
+    /// its rows, under the retention generation this read reckons with. None: it carries none.
+    fn expiring(
+        &self,
+        answer: &Reply,
+        sek: crate::atrest::sek::WeakSek,
+    ) -> Result<Option<crate::node::sessionstream::Expiring>> {
+        let mut until = None;
+        for row in answer.rows() {
+            if row.owed {
+                continue;
+            }
+            let at = match self.rendered.order().entry(&row.entry_hash)? {
+                Some(entry) => self.entry_expiry(&entry)?,
+                None => None,
+            };
+            until = Some(until.unwrap_or(u64::MAX).min(at.unwrap_or(u64::MAX)));
+        }
+        Ok(until.map(|until| crate::node::sessionstream::Expiring {
+            until,
+            generation: self.ch.retention_generation(),
+            sek,
+        }))
     }
 
     fn entry_expiry(&self, entry: &Entry) -> Result<Option<u64>> {
@@ -482,7 +535,7 @@ impl View<'_> {
         Ok(out)
     }
 
-    fn accepted_cache_answer(mut self, query: Query, bytes: usize) -> Answer<Reply> {
+    fn accepted_cache_answer(&mut self, query: Query, bytes: usize) -> Answer<Reply> {
         use super::legacy_provisional::LEGACY_HISTORY_REQUIRED;
         // Counts, agreement and operation/attention authority require the completed current
         // projection. Cached row selection and its stable cursors remain usable.
@@ -571,7 +624,7 @@ impl View<'_> {
                     check(&row.row)?;
                 }
             }
-            Reply::Exact(row, _) => check(row)?,
+            Reply::Exact(row) => check(row)?,
             Reply::DisplayRevision(_)
             | Reply::ArrivalHead(_)
             | Reply::NoticeState(_)
@@ -2025,12 +2078,9 @@ impl View<'_> {
                 if !revision.current(self.ch) {
                     return Err(Failure::Request(CHANGED));
                 }
-                let row = self.row(&entry)?.ok_or(Failure::Request(CHANGED))?;
-                let deadline = match self.rendered.order().entry(&entry)? {
-                    Some(stored) => self.entry_expiry(&stored)?,
-                    None => None,
-                };
-                Ok(Reply::Exact(row, deadline))
+                Ok(Reply::Exact(
+                    self.row(&entry)?.ok_or(Failure::Request(CHANGED))?,
+                ))
             }
         }
     }
@@ -2060,7 +2110,9 @@ impl ChannelState {
     ) -> std::result::Result<Reply, String> {
         if !matches!(&query, Query::Governance(_) | Query::Agreement { .. }) {
             if let Some(resource) = &self.history_read {
-                return resource.query(query, max_bytes, now_ms);
+                return resource
+                    .query(query, max_bytes, now_ms)
+                    .map(|(answer, _)| answer);
             }
         }
         let result = (|| -> Answer<Reply> {
@@ -2079,7 +2131,7 @@ impl ChannelState {
                 .entries
                 .render_view(store, &self.sek, &self.channel_id)?;
             let cache_only = rendered.legacy_cache_only();
-            let view = View {
+            let mut view = View {
                 ch: &facts,
                 rendered,
                 provisional: !facts.governance_current(now_ms),

@@ -182,7 +182,8 @@ pub(crate) struct Saved {
         crate::node::history_demand::PrivatePlan,
     )>,
     pub(crate) page: Option<Page>,
-    pub(crate) admitted: Option<bool>,
+    /// An image request's decision: what the admitted record's body may not outlive, or none.
+    pub(crate) admitted: Option<Option<crate::node::sessionstream::Expiring>>,
     /// One discovery quantum's outcome (`serve::Discovered`).
     pub(crate) discovered: Option<serve::Discovered>,
     /// An author's Session controls became current in this step (`Work::Controls` completed

@@ -56,7 +56,7 @@ pub(super) enum Saved {
     ExpiryUnavailable,
     Flow(Box<pending_upgrade::PageFlow>),
     PageFinished(pending_upgrade::PageResult),
-    Admitted(bool),
+    Admitted(Option<crate::node::sessionstream::Expiring>),
 }
 
 pub(super) enum NativeKind {

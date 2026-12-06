@@ -130,9 +130,9 @@ pub(crate) enum Reply {
         arrivals: Vec<u64>,
         next: Option<Cursor>,
     },
-    /// None: the row is not there (ADR-056 D-4). Beside it, the instant its body may no longer
-    /// be written out (D-5); none when it is kept forever.
-    Row(Option<(SessionRow, Option<u64>)>),
+    /// None: the row is not there (ADR-056 D-4). Beside it, what its body may not outlive once
+    /// written out (D-5).
+    Row(Option<(SessionRow, crate::node::sessionstream::Expiring)>),
     Validated,
 }
 
@@ -775,7 +775,12 @@ impl ChannelState {
                     )? {
                         return Ok(Reply::Row(None));
                     }
-                    let deadline = super::super::private_session::deadline(&saved, retention.at());
+                    let expiring = crate::node::sessionstream::Expiring {
+                        until: super::super::private_session::deadline(&saved, retention.at())
+                            .unwrap_or(u64::MAX),
+                        generation: retention.at().generation,
+                        sek: self.sek.reader(),
+                    };
                     let row = saved.row.ok_or_else(bad)?;
                     if row.entry_hash != f.hash
                         || row.author != f.author
@@ -783,7 +788,7 @@ impl ChannelState {
                     {
                         return Err(bad());
                     }
-                    Ok(Reply::Row(Some((row, deadline))))
+                    Ok(Reply::Row(Some((row, expiring))))
                 }
                 Query::Resolve {
                     typed,

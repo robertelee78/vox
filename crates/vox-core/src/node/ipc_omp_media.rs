@@ -38,6 +38,9 @@ struct Held {
     authority: u64,
     /// This node's own cheap room/instance/lock check, rechecked before every later page.
     current: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// What the activity's image may not outlive (ADR-056 D-5), as the activity row itself:
+    /// checked before every later page and at every write of one.
+    bound: super::Bound,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -55,7 +58,10 @@ fn token() -> Result<String, String> {
     Ok(result)
 }
 
-async fn authorized(handle: &NodeHandle, selection: &Selection) -> Result<Offer, String> {
+async fn authorized(
+    handle: &NodeHandle,
+    selection: &Selection,
+) -> Result<(Offer, crate::node::sessionstream::Expiring), String> {
     let Reply::Page { rows, revision, .. } = super::session_projection(
         handle,
         selection.room,
@@ -117,7 +123,7 @@ async fn authorized(handle: &NodeHandle, selection: &Selection) -> Result<Offer,
     else {
         return Err("unexpected Session activity".into());
     };
-    let (row, _) = row.ok_or("the image activity is unavailable")?;
+    let (row, expiring) = row.ok_or("the image activity is unavailable")?;
     if row.entry_hash != selection.entry
         || row.author != selection.node
         || row.session_id != selection.session
@@ -153,15 +159,16 @@ async fn authorized(handle: &NodeHandle, selection: &Selection) -> Result<Offer,
             .ok_or("media activity has no generation")?,
     };
     offer.descriptor.validate()?;
-    Ok(offer)
+    Ok((offer, expiring))
 }
 
 impl Cache {
+    /// The next page, and what its bytes may not outlive (`super::write_bound`).
     pub(super) async fn page(
         &mut self,
         handle: &NodeHandle,
         request: &Request,
-    ) -> Result<Frame, String> {
+    ) -> Result<(Frame, super::Bound), String> {
         let Request::OmpMedia {
             channel_id,
             node,
@@ -198,6 +205,10 @@ impl Cache {
                 self.0 = None;
                 return Err("the media cursor is stale".into());
             };
+            if super::bound_current(&held.bound).is_err() {
+                self.0 = None;
+                return Err("the image's activity has expired".into());
+            }
             if let Err(error) = media::probe(
                 handle,
                 selection.room,
@@ -213,7 +224,10 @@ impl Cache {
             }
         } else {
             self.0 = None;
-            let offer = authorized(handle, &selection).await?;
+            let (offer, expiring) = authorized(handle, &selection).await?;
+            let bound = handle
+                .bound(selection.room, expiring)
+                .map_err(|e| e.to_string())?;
             let slot = CACHED
                 .clone()
                 .try_acquire_owned()
@@ -261,7 +275,7 @@ impl Cache {
                 )
                 .await?
             };
-            if authorized(handle, &selection).await? != offer {
+            if authorized(handle, &selection).await?.0 != offer {
                 return Err("media activity changed".into());
             }
             self.0 = Some(Held {
@@ -272,6 +286,7 @@ impl Cache {
                 cursor: token()?,
                 authority,
                 current,
+                bound,
                 _slot: slot,
             });
         }
@@ -282,18 +297,25 @@ impl Cache {
             .min(held.bytes.len());
         let bytes = held.bytes[held.offset..end].to_vec();
         held.offset = end;
+        let bound = held.bound.clone();
         if end == held.bytes.len() {
             self.0 = None;
-            Ok(Frame::OmpMedia {
-                bytes,
-                cursor: None,
-            })
+            Ok((
+                Frame::OmpMedia {
+                    bytes,
+                    cursor: None,
+                },
+                bound,
+            ))
         } else {
             held.cursor = token()?;
-            Ok(Frame::OmpMedia {
-                bytes,
-                cursor: Some(held.cursor.clone()),
-            })
+            Ok((
+                Frame::OmpMedia {
+                    bytes,
+                    cursor: Some(held.cursor.clone()),
+                },
+                bound,
+            ))
         }
     }
 }

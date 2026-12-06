@@ -6316,22 +6316,21 @@ async fn write_found(
     }
     let mut offset = 0usize;
     reply_part(stream, &header.finish(), &mut offset, true, writing).await?;
-    let clock = crate::time::millis_clock_with_test_skew();
     for (i, entry) in entries.iter().enumerate() {
         // reply_part consumed the preceding ReplyNext before this actor wait. Client
         // cancellation must not race that cursor read or consume stream framing.
-        let exact = tokio::select! {
-            result = handle.room_history(
+        let (exact, bounds) = tokio::select! {
+            result = collecting(handle.room_history(
                 channel_id,
                 Query::Exact {
                     entry: *entry,
                     revision: revision.clone(),
                 },
-            ) => result,
+            )) => result,
             () = subscriber_gone(stream) => return Ok(false),
         };
-        let (row, deadline) = match exact {
-            Ok(Reply::Exact(row, deadline)) => (row, deadline),
+        let row = match exact {
+            Ok(Reply::Exact(row)) => row,
             Ok(_) => return Err(Error::MalformedIpc("unexpected room history answer")),
             Err(reason) => {
                 found_frame(stream, &Frame::Error { reason }.to_bytes(), writing).await?;
@@ -6352,8 +6351,7 @@ async fn write_found(
                 &mut offset,
                 more,
                 writing,
-                deadline,
-                &clock,
+                &bounds,
             )
             .await?;
             start = end;
@@ -6665,7 +6663,6 @@ async fn write_session_activity(
     started.store(true, std::sync::atomic::Ordering::Relaxed);
     reply_part(stream, &prefix.finish(), &mut offset, true, writing).await?;
     let mut sent = 0usize;
-    let clock = crate::time::millis_clock_with_test_skew();
     for arrival in accepted {
         let Reply::Row(row) = answer!(Query::Row {
             plan: plan.clone(),
@@ -6674,9 +6671,10 @@ async fn write_session_activity(
             return Err(Error::MalformedIpc("unexpected Session activity row"));
         };
         // Counted, then gone before it was sent: the page already said how many.
-        let Some((row, deadline)) = row else {
+        let Some((row, expiring)) = row else {
             return Err(Error::MalformedIpc("Session activity row count changed"));
         };
+        let bounds = [handle.bound(room, expiring)?];
         sent = sent
             .checked_add(1)
             .ok_or(Error::SizeLimitExceeded("Session activity row count"))?;
@@ -6693,7 +6691,7 @@ async fn write_session_activity(
         drop(row);
         let encoded = zeroize::Zeroizing::new(e.finish());
         for part in encoded.chunks(rows_budget()) {
-            reply_body_part(stream, part, &mut offset, true, writing, deadline, &clock).await?;
+            reply_body_part(stream, part, &mut offset, true, writing, &bounds).await?;
         }
     }
     if sent != count {
@@ -7044,33 +7042,80 @@ async fn write_sessions(
     Ok(true)
 }
 
-/// [`reply_part`] for bytes of a body that may not be written at or after `deadline`
-/// (ADR-056 D-5). The deadline is checked at every poll of the write, so a write that a client
-/// held back with backpressure does not resume past it: the output stops there, unfinished,
-/// and the connection ends.
+/// Bodies of one room in prepared output, and what they may not outlive (ADR-056 D-5).
+#[derive(Clone)]
+pub(crate) struct Bound {
+    pub(crate) store: std::sync::Weak<crate::node::store::Store>,
+    pub(crate) room: Digest32,
+    pub(crate) expiring: crate::node::sessionstream::Expiring,
+}
+
+tokio::task_local! {
+    /// What the bodies read for the reply being prepared on this connection may not outlive:
+    /// each history or Session activity read through the node's handle adds its own.
+    static BOUNDS: std::cell::RefCell<Vec<Bound>>;
+}
+
+/// `bound` goes with the reply being prepared, when one is (`collecting`).
+pub(crate) fn note_bound(bound: Bound) {
+    let _ = BOUNDS.try_with(|bounds| bounds.borrow_mut().push(bound));
+}
+
+/// `prepare`'s output, and the bounds of the bodies it read.
+async fn collecting<T>(prepare: impl Future<Output = T>) -> (T, Vec<Bound>) {
+    BOUNDS
+        .scope(std::cell::RefCell::new(Vec::new()), async {
+            let output = prepare.await;
+            (output, BOUNDS.with(std::cell::RefCell::take))
+        })
+        .await
+}
+
+/// `write`, checked against `bounds` under the store's publication fence at every poll
+/// (`sessionstream::write_checked`): a write the reader held back with backpressure does not
+/// resume past a body's deadline or a change of its room's retention. Its output stops there,
+/// unfinished, and the connection ends.
+pub(crate) async fn write_bound<T>(
+    bounds: &[Bound],
+    write: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(first) = bounds.first() else {
+        return write.await;
+    };
+    let store = first.store.upgrade().ok_or(Error::AtRestLocked)?;
+    let clock = crate::time::millis_clock_with_test_skew();
+    crate::node::sessionstream::write_checked(
+        &store,
+        || {
+            let now = clock();
+            bounds
+                .iter()
+                .try_for_each(|bound| bound.expiring.check(&store, &bound.room, now))
+        },
+        write,
+    )
+    .await
+}
+
+/// Whether `bound`'s bodies may still be written now ([`write_bound`] checks the same at every
+/// write).
+pub(crate) fn bound_current(bound: &Bound) -> Result<()> {
+    let store = bound.store.upgrade().ok_or(Error::AtRestLocked)?;
+    let now = (crate::time::millis_clock_with_test_skew())();
+    store.with_publication_fence(|| bound.expiring.check(&store, &bound.room, now))
+}
+
+/// [`reply_part`] for bytes of bodies bounded by `bounds` ([`write_bound`]).
 async fn reply_body_part(
     stream: &mut UnixStream,
     bytes: &[u8],
     offset: &mut usize,
     more: bool,
     writing: &std::sync::atomic::AtomicBool,
-    deadline: Option<u64>,
-    clock: &crate::time::MillisClock,
+    bounds: &[Bound],
 ) -> Result<()> {
-    use std::task::Poll;
     let page = reply_page(bytes, *offset, more);
-    {
-        let mut write = std::pin::pin!(found_frame(stream, &page, writing));
-        std::future::poll_fn(|cx| {
-            if deadline.is_some_and(|at| clock() >= at) {
-                return Poll::Ready(Err(Error::StreamRefused(
-                    "a message or Session step expired while it was being written; read again",
-                )));
-            }
-            write.as_mut().poll(cx)
-        })
-        .await?;
-    }
+    write_bound(bounds, found_frame(stream, &page, writing)).await?;
     reply_next(stream, bytes.len(), offset, more).await
 }
 
@@ -7614,13 +7659,24 @@ async fn serve_requests(
         };
         if matches!(request, Request::OmpMedia { .. }) {
             let reply = tokio::select! {
-                reply = media.page(handle, &request) => reply.unwrap_or_else(|reason| Frame::Error { reason }),
+                reply = media.page(handle, &request) => reply,
                 () = node_detached(&mut watch) => {
                     if let Some(body) = gone(&node) { let _ = write_frame(&mut stream, &body).await; }
                     return Ok(());
                 },
             };
-            write_frame(&mut stream, &reply.to_bytes()).await?;
+            match reply {
+                Ok((reply, bound)) => {
+                    write_bound(
+                        std::slice::from_ref(&bound),
+                        write_frame(&mut stream, &reply.to_bytes()),
+                    )
+                    .await?;
+                }
+                Err(reason) => {
+                    write_frame(&mut stream, &Frame::Error { reason }.to_bytes()).await?
+                }
+            }
             continue;
         }
         if matches!(request, Request::Subscribe) {
@@ -7650,7 +7706,7 @@ async fn serve_requests(
                     }
                     Ok(())
                 },
-                r = pump(&mut stream, events, &writing) => r,
+                r = pump(&mut stream, handle, events, &writing) => r,
             };
         }
         let activity = match &request {
@@ -7790,7 +7846,7 @@ async fn serve_requests(
         let intent = Held::intent(&request);
         let what = request_name(&request);
         let reply = tokio::select! {
-            reply = serve_request(handle, request) => reply,
+            reply = collecting(serve_request(handle, request)) => reply,
             // **A client that hangs up mid-request is noticed then, not when the request ends**
             // (ADR-026 L-3): a `vox connect` stopped during its join kept its connection — and the
             // hold it carries on its node — until the join finished, so an implicit node's detach,
@@ -7805,6 +7861,7 @@ async fn serve_requests(
                 return Ok(());
             }
         };
+        let (reply, bounds) = reply;
         held.note(intent, &reply);
         if matches!(
             reply,
@@ -7837,9 +7894,9 @@ async fn serve_requests(
                 | Frame::Decisions { .. }
                 | Frame::Offers { .. }
         ) {
-            write_reply(&mut stream, &reply.to_bytes()).await?;
+            write_bound(&bounds, write_reply(&mut stream, &reply.to_bytes())).await?;
         } else {
-            write_frame(&mut stream, &fitted(&reply, &what)).await?;
+            write_bound(&bounds, write_frame(&mut stream, &fitted(&reply, &what))).await?;
         }
     }
 }
@@ -10236,6 +10293,7 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
 /// that died mid-stream shows up as `BrokenPipe` here (measured).
 async fn pump(
     stream: &mut UnixStream,
+    handle: &NodeHandle,
     mut events: EventStream,
     writing: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
@@ -10251,16 +10309,63 @@ async fn pump(
         let Some(item) = item else {
             return Ok(());
         };
-        let frame = match item {
-            EventStreamItem::Event(ev) => Frame::Event(ev),
-            EventStreamItem::Lagged(missed) => Frame::Lagged { missed },
+        let (frame, bounds) = match item {
+            EventStreamItem::Event(NodeEvent::NewEntry { channel_id, row }) => {
+                match new_entry_bounds(handle, channel_id, row.entry_hash).await {
+                    Some(bounds) => (
+                        Frame::Event(NodeEvent::NewEntry { channel_id, row }),
+                        bounds,
+                    ),
+                    // Gone or past its deadline by now: the subscriber is told it missed an
+                    // event, and reads the room again.
+                    None => (Frame::Lagged { missed: 1 }, Vec::new()),
+                }
+            }
+            EventStreamItem::Event(ev) => (Frame::Event(ev), Vec::new()),
+            EventStreamItem::Lagged(missed) => (Frame::Lagged { missed }, Vec::new()),
         };
         writing.store(true, std::sync::atomic::Ordering::Relaxed);
-        if write_frame(stream, &frame.to_bytes()).await.is_err() {
+        if write_bound(&bounds, write_frame(stream, &frame.to_bytes()))
+            .await
+            .is_err()
+        {
             return Ok(());
         }
         writing.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// What a new row's body may not outlive (ADR-056 D-5), read again as an exact row is read for a
+/// page: none when the row is gone or expired by now.
+async fn new_entry_bounds(
+    handle: &NodeHandle,
+    room: Digest32,
+    entry: Digest32,
+) -> Option<Vec<Bound>> {
+    use crate::node::channel::history::{Query, Reply};
+    // A row posted meanwhile changes the room's revision; the exact read is tried again then.
+    for _ in 0..4 {
+        let Ok(Reply::Located { entries, revision }) = handle
+            .room_history(
+                room,
+                Query::Locate {
+                    entries: vec![entry],
+                },
+            )
+            .await
+        else {
+            return None;
+        };
+        if !entries.contains(&entry) {
+            return None;
+        }
+        let (exact, bounds) =
+            collecting(handle.room_history(room, Query::Exact { entry, revision })).await;
+        if let Ok(Reply::Exact(_)) = exact {
+            return Some(bounds);
+        }
+    }
+    None
 }
 
 /// Resolves once the client of a subscription has gone: its end of `stream` is closed or failed.

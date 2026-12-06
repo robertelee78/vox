@@ -321,14 +321,18 @@ impl MediaLease {
                         // this image's, and one the existing private Session serving gives that
                         // peer. The generation is monotonic, so unchanged before and after
                         // means the decision was made under the pinned incarnation.
-                        if !fenced()
-                            || !handle
-                                .session_media_admits(room, peer, entry, tag, binding)
-                                .await
-                            || !fenced()
-                        {
+                        if !fenced() {
                             return Err("media access withdrawn".into());
                         }
+                        // What the record's image may not outlive (ADR-056 D-5), checked at
+                        // every write of its bytes below.
+                        let Some(bound) = handle
+                            .session_media_admits(room, peer, entry, tag, binding)
+                            .await
+                            .filter(|_| fenced())
+                        else {
+                            return Err("media access withdrawn".into());
+                        };
                         let bytes = materialize().await?;
                         if !fenced() {
                             return Err("media access withdrawn".into());
@@ -354,7 +358,13 @@ impl MediaLease {
                             if !fenced() {
                                 return Err("media access withdrawn".into());
                             }
-                            socket.write_all(part).await.map_err(|e| e.to_string())?;
+                            crate::node::ipc::write_bound(std::slice::from_ref(&bound), async {
+                                socket.write_all(part).await.map_err(|_| {
+                                    crate::error::Error::Unreachable("media peer left")
+                                })
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?;
                         }
                         if !fenced() {
                             return Err("media access withdrawn".into());

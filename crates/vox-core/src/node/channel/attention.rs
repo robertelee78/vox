@@ -201,7 +201,7 @@ impl ChannelState {
                             64 * 1024,
                             now,
                         )?,
-                        history::Reply::NoticeExact(Some(_))
+                        (history::Reply::NoticeExact(Some(_)), _)
                     )
                 {
                     // Display-time expiry needs no writer. Ordinary maintenance seals the

@@ -1351,7 +1351,7 @@ enum NetEvent {
         entry: Digest32,
         tag: String,
         media: crate::node::shares::media::Binding,
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<Option<crate::node::sessionstream::Expiring>>,
     },
     SessionProjection {
         channel_id: Digest32,
@@ -5733,14 +5733,46 @@ impl NodeHandle {
             })
             .await
             .map_err(|_| "the node has stopped".to_owned())?;
-        rx.await
-            .map_err(|_| "the node stopped before answering".to_owned())?
+        let answer = rx
+            .await
+            .map_err(|_| "the node stopped before answering".to_owned())??;
+        // A row's body goes out with what it may not outlive (ADR-056 D-5).
+        if let crate::node::channel::session_projection::ActivityReply::Row(Some((_, expiring))) =
+            &answer
+        {
+            if let Ok(bound) = self.bound(channel_id, expiring.clone()) {
+                crate::node::ipc::note_bound(bound);
+            }
+        }
+        Ok(answer)
+    }
+
+    /// `expiring`, bound to `room`'s store for a write out of it (`ipc::write_bound`).
+    pub(crate) fn bound(
+        &self,
+        room: Digest32,
+        expiring: crate::node::sessionstream::Expiring,
+    ) -> crate::error::Result<crate::node::ipc::Bound> {
+        let store = self
+            .view_rx
+            .borrow()
+            .open_channels
+            .iter()
+            .find(|detail| detail.channel_id == room)
+            .and_then(|detail| detail.history_read.as_ref().map(|read| read.store()))
+            .ok_or(crate::error::Error::StreamRefused("room not open"))?;
+        Ok(crate::node::ipc::Bound {
+            store,
+            room,
+            expiring,
+        })
     }
 
     /// Whether `peer` may receive this node's own Session image `tag`, asked through its
     /// sealed activity record `entry`. The record is checked in this node's store against
     /// `media`, then the existing private Session serving permission decides (#1171).
-    /// Any refusal, transient refresh or stopped node is `false`.
+    /// Admitted: what the record's image may not outlive once written to the peer (ADR-056
+    /// D-5). Any refusal, transient refresh or stopped node is `None`.
     pub(crate) async fn session_media_admits(
         &self,
         channel_id: Digest32,
@@ -5748,7 +5780,7 @@ impl NodeHandle {
         entry: Digest32,
         tag: String,
         media: crate::node::shares::media::Binding,
-    ) -> bool {
+    ) -> Option<crate::node::ipc::Bound> {
         let (reply, rx) = oneshot::channel();
         if self
             .net_tx
@@ -5763,9 +5795,10 @@ impl NodeHandle {
             .await
             .is_err()
         {
-            return false;
+            return None;
         }
-        rx.await.unwrap_or(false)
+        let expiring = rx.await.ok().flatten()?;
+        self.bound(channel_id, expiring).ok()
     }
 
     pub(crate) async fn session_projection(
@@ -13230,13 +13263,13 @@ impl Node {
                 reply,
             } => {
                 let Some(shared) = self.channels.get(&channel_id).map(Arc::clone) else {
-                    let _ = reply.send(false);
+                    let _ = reply.send(None);
                     return;
                 };
                 // The same secret-work lease and trust nonce a private page serve holds; no page
                 // bytes are produced, so no history budget job is taken.
                 let Some((store, guard)) = self.current_private_context() else {
-                    let _ = reply.send(false);
+                    let _ = reply.send(None);
                     return;
                 };
                 drop(store);
@@ -24205,7 +24238,7 @@ impl HistoryReader {
         };
         let mut rows = Vec::new();
         for entry in entries {
-            let Reply::Exact(row, _) = self
+            let Reply::Exact(row) = self
                 .query(
                     room,
                     Query::Exact {
@@ -24261,11 +24294,19 @@ async fn saved_history_query(
         )
     };
     let selected = resource.clone();
-    let answer = tokio::task::spawn_blocking(move || {
+    let (answer, expiring) = tokio::task::spawn_blocking(move || {
         selected.query(query, crate::node::ipc::rows_budget(), now)
     })
     .await
     .map_err(|error| format!("saved history reader stopped: {error}"))??;
+    // The bodies read go out with what they may not outlive (ADR-056 D-5).
+    if let Some(expiring) = expiring {
+        crate::node::ipc::note_bound(crate::node::ipc::Bound {
+            store: resource.store(),
+            room,
+            expiring,
+        });
+    }
     let current = view_rx.borrow();
     if current.locked
         || current.locking
