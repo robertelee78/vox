@@ -249,6 +249,8 @@ pub(crate) struct PendingHistorySource {
     log: u64,
     request: [u8; 16],
     late: bool,
+    /// [`ChannelState::superseded`]: its consent or presence source is not flushed alone.
+    superseded: bool,
 }
 
 /// What one publication transaction reached. Nothing of the source is readable history until
@@ -363,11 +365,15 @@ impl PendingHistorySource {
         )?;
         // Preserve the source transaction's original promotion: current consent/presence
         // flushes here; other received facts remain owned by this Flow until settlement.
+        // ADR-054 Amendment 5: one its author's head already follows is history being caught
+        // up on, and goes unflushed like them, flushed at the latest every
+        // `CATCH_UP_FLUSH_EVERY` commits; every flushed commit carries it to disk before itself.
         if accepted.current_advanced
             && matches!(
                 GovEntry::body_bound_to(entry),
                 Ok(GovBody::ConsentGrant(_) | GovBody::ConsentRevocation(_) | GovBody::Presence(_))
             )
+            && !(self.superseded && batch.unflushed_transactions() < CATCH_UP_FLUSH_EVERY)
         {
             batch.ruled();
         }
@@ -921,6 +927,10 @@ impl ChannelState {
 /// Positions of one author a person's older-history request owes at most (one page).
 pub(crate) const OLDER_PAGE: u64 = 64;
 
+/// The most commits a catch-up's unflushed governance saves may leave behind the last flush
+/// (ADR-054 Amendment 5): the save that would pass it is flushed, carrying them.
+pub(super) const CATCH_UP_FLUSH_EVERY: u64 = 64;
+
 /// The lowest position of `row`'s unbroken run reaching down from the walk's floor: every
 /// position from it to the floor is held or its admission completed.
 fn run_lowest(row: &super::held_history::HeldAuthor) -> u64 {
@@ -1439,7 +1449,24 @@ impl ChannelState {
             log: self.next_log_id,
             request,
             late: read.child_after(&hash, None)?.is_some(),
+            superseded: self.superseded(entry),
         })
+    }
+
+    /// Whether `entry` is another member's that its author's committed head, held here, already
+    /// follows: history this node is catching up on (ADR-054 Amendment 5).
+    pub(super) fn superseded(&self, entry: &Entry) -> bool {
+        entry.skeleton.author_id != self.me()
+            && self
+                .room_snapshot
+                .current()
+                .and_then(|snapshot| snapshot.history().cloned())
+                .and_then(|history| {
+                    history
+                        .author(&entry.skeleton.author_id)
+                        .map(super::held_history::HeldAuthor::committed_size)
+                })
+                .is_some_and(|size| size > entry.skeleton.seq)
     }
 
     pub(crate) fn install_history_source(

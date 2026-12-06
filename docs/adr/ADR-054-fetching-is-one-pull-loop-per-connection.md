@@ -37,6 +37,9 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
   its key body already retired settles its root, and the body's debt is retired where its expiry
   is established (`exec/found-reds.md` entries 156 and 160); in the section "Amendment 4". Each
   amended place is marked.)*
+  *(Amended 2026-12-06, amendment 5: the decider's ruling on the durability trade; a received
+  governance entry that its author's held head already follows is saved without its own flush
+  while the node catches up, in the section "Amendment 5".)*
 - **Date**: 2026-11-24
 - **Deciders**: Robert E. Lee
 - **Tags**: sync, fetching, serving, admission, KISS, release
@@ -2090,6 +2093,82 @@ workspace checks clean (`DiskFull.md`, round 4 §5; `LateJoin.md`, "Review fix")
 ### Landed
 
 - Merge commit `516c08746` of #1424 on main.
+
+## Amendment 5 (2026-12-06): history being caught up on is not flushed entry by entry
+
+*(Added 2026-12-06, amendment 5, for v0.4.43.)* Amendment 3 recorded that saving several
+admitted entries together needs a separately measured decision. This is that decision, in its
+smallest form: the entries stay one per save; only the flush of each save to disk is given up
+while the node catches up.
+
+### (a) The ruling
+
+The decider, 2026-12-06, by the question form, on
+`a_room_with_hundreds_of_consents_is_joined_promptly`: take the durability trade, "saving to disk
+less often during a join; faster, small risk of redoing work after a crash", "and lifting the
+time from 4s to 10s".
+
+### (b) What was measured first
+
+On the integration branch at `59fdfdee9`, a newcomer joining a room of 290 trust changes must
+admit the room's whole governance history (about 440 entries) before the host's post after its
+join can be read: the post's causal history holds all of it. A trace showed the governance fold
+was not the cost: each of its 450 turns took one step of 6 to 10 µs, and it restarted twice, at
+the start. Each entry took 25 to 40 ms of admission. Under ADR-038 FX-30 a received consent,
+revocation or presence source and every other received governance effect were in the ruled set,
+so each was flushed to disk (`F_FULLFSYNC`) alone. Six runs measured 16.0 to 37.9 s of join work
+(load averages 14 to 54 on 18 cores).
+
+### (c) What changed
+
+A received entry is **history being caught up on** when it is another member's entry and its
+author's committed signed head, held here, already follows it
+(`channel/sparse_history.rs` `ChannelState::superseded`). Two saves of such an entry no longer
+ask for their own flush:
+
+1. its source publication, when it is a consent grant, a consent revocation or a presence
+   (`sparse_history.rs` `PendingHistorySource::publish_in`);
+2. its effect, when it is any other governance or step-policy entry
+   (`pending_received.rs` `PendingReceived::save`).
+
+Each commits as a received entry outside the ruled set already does (FX-30): without a flush,
+its debt owned by its receive flow. Each is still flushed when 64 or more commits stand since the
+last flush (`CATCH_UP_FLUSH_EVERY`), so a crash redoes at most that many. An author's latest
+entry is not caught up on and is flushed as before, so the end of each author's history reaches
+disk with every commit before it.
+
+Unchanged, and still flushed: this node's own entries and continuity records
+(`own_history.rs`), key material and key packages for this node (`pending_received.rs`,
+`pending_package.rs`), sender cuts and return cuts of a removal (`governance/facts.rs`), which
+set the flush in the same batch whatever this amendment says. Every
+receive debt of the room is flushed before this node tells a peer what it holds (`pull.rs`
+`durable`), every author's before an acknowledgement (`source.rs` `flush_authors_before_ack`).
+
+### (d) Why a crash loses only work
+
+redb writes an unflushed commit to disk with the next flushed one (`store.rs` `Store::flush`,
+measured 2026-10-21), so after a crash the store is the state at its last flush: a prefix of
+what it committed. Nothing flushed can rest on something lost, and nothing lost was acknowledged
+to a peer as held. What a crash loses is received history that its authors and other members
+still hold, and the node fetches it again when it reconnects.
+
+### (e) Proof and measurement
+
+`a_governance_heavy_room_is_joined_promptly_proof.rs`: the join's work bound is 10 s, and a
+second newcomer's daemon is killed (SIGKILL) while it catches up and started again; it must then
+read the host's post and post. No mutant of this record turns that claim red on what a person
+sees: a crash returns the store to its last flush and the node fetches the rest again. It rests
+on review.
+
+In two traced runs (a build with a trace, not committed) that held back only the consent and
+presence sources, one join's newcomer left 371 of them unflushed and still flushed 155 other
+governance effects alone. With both saves held back, one join's newcomer flushed about 110
+commits: 28 consent and presence sources (the latest of each author, or past the bound), 16
+governance effects, 23 saves of its own posts and 19 flushes before telling a peer what it held.
+Join work with this amendment: 11.8 s (load 26 to 34) and 12.5 s
+(load 14 to 20), against 16.0 to 37.9 s before. Both runs are above the 10 s bound; what is left
+is the per-entry admission itself. The second newcomer read the host's post 9.3 and 11.6 s after
+it was started again.
 
 ## Counts, by reading (the diff decides)
 

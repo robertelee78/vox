@@ -779,7 +779,8 @@ thread_local! {
 /// verifier contexts, held positions, sweeps) commits without a flush and is rebuilt after a
 /// crash from the entries, the proofs and the peers. Any other received entry commits without a
 /// flush too, and reaches disk with the next durable commit, before this node acknowledges
-/// holding it through the exact [`ReceivedDebt`] which created it.
+/// holding it through the exact [`ReceivedDebt`] which created it. So does received governance
+/// history this node is catching up on (ADR-054 Amendment 5), at most 64 commits at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     /// Nothing said: flushed, as every commit was before FX-30. The safe default.
@@ -2908,6 +2909,13 @@ impl Batch<'_> {
         }
         self.segments_written += 1;
         Ok(existed)
+    }
+
+    /// How many commits since the last one flushed to disk: what a crash now would lose.
+    pub(crate) fn unflushed_transactions(&self) -> u64 {
+        self.epochs
+            .next_transaction
+            .saturating_sub(self.epochs.durable_through)
     }
 
     /// How many segment puts and deletes this batch has queued: a caller that wrote only
