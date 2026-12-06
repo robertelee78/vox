@@ -2456,17 +2456,18 @@ fn a_full_room_recovers_and_keeps_its_session_entries() {
         // Fill the actual hold through Claude's hook while the filesystem still cannot save.
         // Hooks split long activity before queueing it; no internal queue counter is a verdict.
         prompt["prompt"] = ("x".repeat(6 * 1024 * 1024)).into();
-        w.hook_done(&room, &prompt);
+        let said = w.hook_done(&room, &prompt);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let log = std::fs::read_to_string(w.data.join(".daemon/log")).unwrap_or_default();
-            if log
-                .lines()
-                .any(|line| line.contains(SESSION) && line.contains("4 MiB hold filled"))
-            {
+            if log.lines().any(|line| {
+                line.contains(SESSION)
+                    && line.contains("held entries")
+                    && line.contains("hold filled")
+            }) {
                 break;
             }
-            assert!(Instant::now() < deadline, "PRODUCT: a full room received 6 MiB of hook activity but never reported its overflowing hold: {log}");
+            assert!(Instant::now() < deadline, "PRODUCT: a full room received 6 MiB of hook activity but never reported its overflowing hold; the hook answered {said}: {log}");
             std::thread::sleep(Duration::from_millis(100));
         }
         // A small final entry is within the retained tail. It must reach the Session together
@@ -2536,7 +2537,7 @@ fn a_full_room_recovers_and_keeps_its_session_entries() {
             .and_then(|n| n.parse::<u64>().ok())
             .unwrap_or(0);
         let sequences: Vec<u64> = loss
-            .split("(sequence ")
+            .split("(uncommitted held item ")
             .skip(1)
             .filter_map(|part| part.split(')').next()?.parse().ok())
             .collect();

@@ -59,6 +59,8 @@ mod watchdog;
 mod attach;
 #[path = "support/ports.rs"]
 mod ports;
+#[path = "../../vox-core/tests/support/raw_sync.rs"]
+mod raw_sync;
 #[path = "support/typed.rs"]
 mod typed;
 
@@ -5876,11 +5878,37 @@ fn private_session_steps_store_one_body_and_reopen_after_rotation() {
                 .block_on(endpoint.connect(victim_at, victim, now_ms()))
                 .expect("APPARATUS: connect author wire peer"),
         );
+        let (_, status, _) = vox(&b, &["status", "--json"], None);
+        let (_, epoch) = raw_sync::room_and_epoch(&status, &room)
+            .unwrap_or_else(|| panic!("APPARATUS: driver does not hold the room open: {status}"));
+        // A recipient asks a live page only up to the private tip its peer's Have told it on
+        // this connection (`Frame::PrivateHolding`): the wire peer tells the position it serves
+        // next, at the start and after each answer, as an author's node does.
+        let tell = move |conn: std::sync::Arc<vox_core::transport::quic::VoxConnection>,
+                         after: u64| async move {
+            let told =
+                raw_sync::exchange_history_telling(&conn, &id, epoch, Some((&[42; 32], after)))
+                    .await;
+            assert_eq!(
+                told,
+                Ok(0),
+                "APPARATUS: recipient did not take the private tip"
+            );
+        };
         let (asked, asks) = std::sync::mpsc::channel();
         let (responses, mut response_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
         let serving = attack_rt.spawn(async move {
+            tell(conn.clone(), 1).await;
             while let Ok((kind, send, mut recv)) = accept_typed(&conn).await {
-                if kind == StreamKind::Session {
+                if kind == StreamKind::Sync {
+                    tokio::spawn(async move {
+                        if let Err(why) = raw_sync::answer_have(send, recv).await {
+                            eprintln!(
+                                "APPARATUS: wire peer did not answer the recipient's Have: {why}"
+                            );
+                        }
+                    });
+                } else if kind == StreamKind::Session {
                     let bytes = read_frame(&mut recv, 4096).await.unwrap().unwrap();
                     let mut d = Decoder::new(&bytes);
                     assert_eq!(d.array().unwrap(), 6, "APPARATUS: Session ask");
@@ -5890,9 +5918,12 @@ fn private_session_steps_store_one_body_and_reopen_after_rotation() {
                     let incarnation = d.bytes().unwrap().to_vec();
                     let after = d.uint().unwrap();
                     // No archive fixture or invented cursor: every verdict is on
-                    // an ordinary live pull from this authenticated real member.
-                    assert_eq!(d.array().unwrap(), 1, "APPARATUS: live query");
+                    // an ordinary live pull from this authenticated real member, through
+                    // the tip it was told.
+                    assert_eq!(d.array().unwrap(), 3, "APPARATUS: live query");
                     assert_eq!(d.uint().unwrap(), 0, "APPARATUS: live query kind");
+                    d.bytes().unwrap();
+                    d.uint().unwrap();
                     d.finish().unwrap();
                     asked.send((incarnation, after)).unwrap();
                     let Some((position, wire)) = response_rx.recv().await else {
@@ -5912,6 +5943,7 @@ fn private_session_steps_store_one_body_and_reopen_after_rotation() {
                     let mut send = send;
                     write_frame(&mut send, &e.finish()).await.unwrap();
                     send.finish().unwrap();
+                    tell(conn.clone(), position + 1).await;
                 }
             }
         });

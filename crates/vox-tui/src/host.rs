@@ -2008,11 +2008,30 @@ impl Router {
         .await
         .map_err(|_| Refusal::RegistrationInvalid { node: node.clone() })
     }
-    fn registration_store_refusal(node: &NodeName, why: String) -> Refusal {
-        Refusal::Failed {
+    /// Save this turn's registration of `session`. A Session registered already keeps its saved
+    /// record when this rewrite cannot be written (a full disk): its activity is then held, not
+    /// dropped, while its room cannot save (ADR-034 SR-4). A new Session, and an OMP one (its
+    /// admissions are fenced on the saved record), is refused.
+    fn save_registration(
+        node: &NodeName,
+        paths: &Paths,
+        session: &crate::wake::Session,
+    ) -> Result<(), Refusal> {
+        let Err(why) = crate::wake::store_checked(paths, session) else {
+            return Ok(());
+        };
+        if session.harness != "omp" && paths.session_file(&session.session).is_file() {
+            eprintln!(
+                "vox daemon: {node}: session {}: this turn's registration was not saved, the \
+                 earlier one stands: {why}",
+                session.session
+            );
+            return Ok(());
+        }
+        Err(Refusal::Failed {
             node: node.clone(),
             why: format!("session was not registered: {why}"),
-        }
+        })
     }
 
     /// Register an agent session of `node` (ADR-020 6.10): store its record and count it as a
@@ -2092,8 +2111,7 @@ impl Router {
                 });
             }
             let _fence = self.registration_fence(node, &session, None)?;
-            crate::wake::store_checked(&paths, &session)
-                .map_err(|error| Self::registration_store_refusal(node, error))?;
+            Self::save_registration(node, &paths, &session)?;
             drop(ending);
             drop(ingress);
             let router = self.clone();
@@ -4307,15 +4325,10 @@ impl Router {
             );
         }
         let key = (node.clone(), session.to_owned());
-        if held.sessions.contains_key(&key) {
-            let result = held.hold(
-                key,
-                room,
-                bodies,
-                "earlier activity is held only in memory".into(),
-                effects,
-                expected,
-            );
+        // A batch behind held activity is held for the same cause: the storage failure keeps
+        // its operating system text through a loss at the bound (ADR-034 SR-4, SR-5).
+        if let Some(why) = held.sessions.get(&key).map(|earlier| earlier.why.clone()) {
+            let result = held.hold(key, room, bodies, why, effects, expected);
             self.inner.session_holds_wake.notify_one();
             return result;
         }
@@ -5281,8 +5294,7 @@ impl Router {
                     });
                 }
                 let _fence = self.registration_fence(node, &s, a.fingerprint)?;
-                crate::wake::store_checked(&a.paths, &s)
-                    .map_err(|error| Self::registration_store_refusal(node, error))?;
+                Self::save_registration(node, &a.paths, &s)?;
                 drop(ending);
                 self.watch_harness(node, &a.paths, &s);
                 a.sessions.insert(s.session.clone());
@@ -6986,6 +6998,8 @@ struct HeldLoss {
     last: String,
     why: String,
     native: Option<Arc<crate::wake::Session>>,
+    /// The `part` that continues an entry this loss cut, lost with it; null when none.
+    rest: serde_json::Value,
 }
 
 impl SessionHolds {
@@ -7181,13 +7195,30 @@ impl SessionHolds {
             self.bytes += held_item_charge(&item);
             held.items.push_back(item);
         }
-        while held.bytes > HELD_BYTES || held.items.len() > HELD_ITEMS {
+        // A split entry whose earlier part was lost is lost whole: its later parts, held now or
+        // in a later batch, are no readable entry, and a Session read refuses incomplete parts.
+        while held.bytes > HELD_BYTES
+            || held.items.len() > HELD_ITEMS
+            || held.loss.as_ref().is_some_and(|loss| {
+                !loss.rest.is_null()
+                    && held.items.front().is_some_and(|item| {
+                        serde_json::from_str::<serde_json::Value>(&item.body)
+                            .is_ok_and(|v| v["part"] == loss.rest)
+                    })
+            })
+        {
             let Some(old) = held.items.pop_front() else {
                 break;
             };
             held.bytes -= held_item_charge(&old);
             self.bytes -= held_item_charge(&old);
             let v = serde_json::from_str::<serde_json::Value>(&old.body).unwrap_or_default();
+            let rest = match v["part"].as_array().map(Vec::as_slice) {
+                Some([i, n]) if i.as_u64() < n.as_u64() => {
+                    serde_json::json!([i.as_u64().unwrap_or(0) + 1, n])
+                }
+                _ => serde_json::Value::Null,
+            };
             let named = format!(
                 "{} at {} (uncommitted held item {})",
                 vox_agentcomms::envelope::shown(v["kind"].as_str().unwrap_or("entry"), 128),
@@ -7203,9 +7234,11 @@ impl SessionHolds {
                 last: String::new(),
                 why: why.clone(),
                 native: old.native.clone(),
+                rest: serde_json::Value::Null,
             });
             loss.count += 1;
             loss.last = named;
+            loss.rest = rest;
             eprintln!("vox daemon: {}: session {}: lost {} held entries, from {} through {}; its bounded hold filled while {}", key.0, key.1, loss.count, loss.first, loss.last, loss.why);
         }
         held.items.shrink_to_fit();

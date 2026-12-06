@@ -71,6 +71,18 @@ pub async fn exchange_history(
     room: &Digest32,
     epoch: u64,
 ) -> Result<u64, String> {
+    exchange_history_telling(conn, room, epoch, None).await
+}
+
+/// [`exchange_history`] whose Have also tells a private Session tip (`incarnation`, `after`), as
+/// a Drive holder's node does (`Frame::PrivateHolding`, tag `0x0E`): a recipient asks a live
+/// private page of this connection only through the tip told on it.
+pub async fn exchange_history_telling(
+    conn: &VoxConnection,
+    room: &Digest32,
+    epoch: u64,
+    tip: Option<(&[u8; 32], u64)>,
+) -> Result<u64, String> {
     use vox_core::cbor::{Decoder, Encoder};
     use vox_core::transport::framing::{read_frame, write_frame};
     use vox_core::transport::streams::{open_typed, StreamKind};
@@ -103,9 +115,15 @@ pub async fn exchange_history(
         e.array(1).uint(10);
         e.array(0);
     });
-    let holding = frame(0x0C, &|e| {
-        e.array(0);
-    });
+    let holding = match tip {
+        None => frame(0x0C, &|e| {
+            e.array(0);
+        }),
+        Some((incarnation, after)) => frame(0x0E, &|e| {
+            e.array(3).array(0);
+            e.bytes(incarnation).uint(after);
+        }),
+    };
     let failed = |e: &dyn std::fmt::Debug| format!("{e:?}");
     let (mut send, mut recv) = open_typed(conn, StreamKind::Sync)
         .await
@@ -128,4 +146,42 @@ pub async fn exchange_history(
     }
     let _ = send.finish();
     status
+}
+
+/// Answer one history exchange the node opened on `send`/`recv` (its Have, told on every
+/// connection) as a peer node that holds nothing to add does: `HELLO`, then `DONE` complete for
+/// the request its preamble names. A wire peer that refused it instead would park the node's
+/// loop for this connection, as a failed exchange does.
+pub async fn answer_have(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) -> Result<(), String> {
+    use vox_core::cbor::{Decoder, Encoder};
+    use vox_core::transport::framing::{read_frame, write_frame};
+    let failed = |e: &dyn std::fmt::Debug| format!("{e:?}");
+    let preamble = read_frame(&mut recv, 1 << 20)
+        .await
+        .map_err(|e| failed(&e))?
+        .ok_or("the node opened a history exchange without a preamble")?;
+    // Version 3, the room, its epoch, its scope, the purpose, the request.
+    let mut d = Decoder::new(&preamble);
+    d.array().map_err(|e| failed(&e))?;
+    d.uint().map_err(|e| failed(&e))?;
+    d.bytes().map_err(|e| failed(&e))?;
+    for _ in 0..3 {
+        d.uint().map_err(|e| failed(&e))?;
+    }
+    let request = d.bytes().map_err(|e| failed(&e))?.to_vec();
+    let mut hello = vec![0x01];
+    let mut e = Encoder::new();
+    e.uint(u64::from(vox_core::wire::SYNC_MODE_BOUNDED_HISTORY));
+    hello.extend_from_slice(&e.finish());
+    let mut done = vec![0x08];
+    let mut e = Encoder::new();
+    e.array(3).bytes(&request).uint(0).array(0);
+    done.extend_from_slice(&e.finish());
+    for f in [&hello, &done] {
+        write_frame(&mut send, f).await.map_err(|e| failed(&e))?;
+    }
+    send.finish().map_err(|e| failed(&e))
 }
