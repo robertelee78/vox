@@ -409,10 +409,8 @@ impl Node {
                 Stage::CatchProjection,
                 Saved::Projection(ProjectionProgress::Sessions { advanced, upkeep }),
             ) => {
-                self.session_control_check_at.catch_up_ended(
-                    room,
-                    continuation.advanced || advanced || upkeep,
-                );
+                self.session_control_check_at
+                    .catch_up_ended(room, continuation.advanced || advanced || upkeep);
                 return;
             }
             // Waiting, unavailable and a genuinely finished projection stop this original

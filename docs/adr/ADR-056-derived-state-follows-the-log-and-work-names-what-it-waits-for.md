@@ -379,7 +379,7 @@ page kinds.
 | `FileRank`, `FileCount` | counted `Files` (author, arrival) | count |
 | `RequestRank`, `RequestCount` | counted `RequestRefs` (authored reference, arrival) | count |
 | `Visible`, `VisibleCount` | counted `Visible` (visible group, arrival) | count |
-| `Parts`, `PartCount`, `PartBytes` | counted `Parts` (origin, arrival) | count, bytes |
+| `Parts`, `PartCount`, `PartBytes` | counted `Parts` (origin's arrival, arrival) | count, bytes |
 | `Outcomes`, `OutcomeCount`, `OutcomeBytes` | counted `Outcomes` (authored reference, arrival); every outcome is kept | count, bytes |
 | `RawPending`, `RawPendingPrefix` | counted `RawPending` (Session group, arrival) | count |
 | `RoomPending`, `PendingCount` | the same, exact | — |
@@ -389,7 +389,8 @@ page kinds.
 | `WaitingOpen`, `WaitingParts`, `PendingLast` | `PendingJoin` (part group, created, sequence, arrival) → its origin, or 0 | — |
 | — | `OutcomeResets` (authored reference, arrival): the latest-only outcomes that replace those before | — |
 | — | `FailedResults` (reference, arrival): failed drive results, reconsidered when a drive comes or goes | — |
-| `Pending`, `PendingRefs`, `RawRetire` | removed: a resolution changes its scope in its own transaction | — |
+| `Pending`, `PendingRefs`, `RawRetire` | removed: a resolution's scope is repaired as below | — |
+| — | `Repairs` (scope, position, kind): the repair of a scope carried over steps | — |
 
 What each dependency scope keeps (D-1.2), and what an addition or a removal walks:
 
@@ -401,7 +402,12 @@ What each dependency scope keeps (D-1.2), and what an addition or a removal walk
 | a multipart scope | `Multipart` in arrival order, `PendingJoin` in created order | from the changed member forward, until a member's origin is unchanged |
 | an OMP reset span | `OmpResets` | none: the current reset is the last member |
 
-Every other member is a scope of its own. An addition before the newest arrival is the same
+A change does its own rows in its transaction and queues the walk of its scope in `Repairs`
+at its position. Each upkeep step (D-3.1) takes up to 64 rows of queued walks and saves where
+it stopped; until `Repairs` is empty the index is read as catching up (D-4). Each walk sets a
+row to what the facts now say, so walks that overlap or come late are still exact; a part is
+keyed by its origin's arrival, so a walk can move it after the origin is gone. Every other
+member is a scope of its own. An addition before the newest arrival is the same
 insertion (D-1.3); it moves the index's revision, so a page continuing an older plan is told to
 refresh, and nothing is rebuilt.
 

@@ -528,7 +528,7 @@ impl ChannelState {
         // without another incoming row. Publish that transition to every client.
         if let Some(read) = &read {
             h.update(read.header.publication.to_be_bytes());
-            h.update([u8::from(read.header.activity.ready())]);
+            h.update([u8::from(read.header.activity.caught_up())]);
             h.update(read.header.activity.applied.to_be_bytes());
             h.update(read.header.activity.invalidated.to_be_bytes());
             h.update([u8::from(read.header.activity.waiting.ready)]);
@@ -872,7 +872,7 @@ impl ChannelState {
                         newest: newest.map(|(_, hash)| hash),
                         waiting: u32::try_from(waiting).unwrap_or(u32::MAX),
                     },
-                    catching_up: !read.header.activity.ready(),
+                    catching_up: !read.header.activity.caught_up(),
                 })
             }
             Query::Pending { after } => {
@@ -955,7 +955,9 @@ impl ChannelState {
                             after,
                         })
                     },
-                    catching_up: !read.header.activity.ready(),
+                    // A Session ended or opened whose metadata is not published yet makes the
+                    // list behind too.
+                    catching_up: !read.header.activity.caught_up() || provisional,
                 })
             }
             Query::Waiting => {
@@ -963,7 +965,8 @@ impl ChannelState {
                 // is catching up the answer says so (ADR-056 D-4); its end changes the room's
                 // Session revision, so the count is read again then.
                 let waiting = &read.header.activity.waiting;
-                let catching_up = !read.header.activity.ready()
+                let catching_up = !read.header.activity.caught_up()
+                    || provisional
                     || !waiting.ready
                     || waiting.metadata != read.root(Tree::Groups)?;
                 let mut total = 0u64;

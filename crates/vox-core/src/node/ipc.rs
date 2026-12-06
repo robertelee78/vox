@@ -4271,9 +4271,7 @@ impl Frame {
             } => {
                 e.array(5).uint(T_SESSION_PAGE);
                 encode_session_rows(&mut e, rows);
-                e.uint(*older)
-                    .bytes(instance)
-                    .uint(u64::from(*catching_up));
+                e.uint(*older).bytes(instance).uint(u64::from(*catching_up));
             }
             Frame::SessionPageWithGap {
                 rows,
@@ -6318,6 +6316,7 @@ async fn write_found(
     }
     let mut offset = 0usize;
     reply_part(stream, &header.finish(), &mut offset, true, writing).await?;
+    let clock = crate::time::millis_clock_with_test_skew();
     for (i, entry) in entries.iter().enumerate() {
         // reply_part consumed the preceding ReplyNext before this actor wait. Client
         // cancellation must not race that cursor read or consume stream framing.
@@ -6331,8 +6330,8 @@ async fn write_found(
             ) => result,
             () = subscriber_gone(stream) => return Ok(false),
         };
-        let row = match exact {
-            Ok(Reply::Exact(row)) => row,
+        let (row, deadline) = match exact {
+            Ok(Reply::Exact(row, deadline)) => (row, deadline),
             Ok(_) => return Err(Error::MalformedIpc("unexpected room history answer")),
             Err(reason) => {
                 found_frame(stream, &Frame::Error { reason }.to_bytes(), writing).await?;
@@ -6347,7 +6346,16 @@ async fn write_found(
         while start < encoded.len() {
             let end = start.saturating_add(rows_budget()).min(encoded.len());
             let more = end < encoded.len() || i + 1 < entries.len();
-            reply_part(stream, &encoded[start..end], &mut offset, more, writing).await?;
+            reply_body_part(
+                stream,
+                &encoded[start..end],
+                &mut offset,
+                more,
+                writing,
+                deadline,
+                &clock,
+            )
+            .await?;
             start = end;
         }
     }
@@ -6550,10 +6558,12 @@ async fn write_session_activity(
     };
     let mut preflight = session_activity::Preflight::new(plan.visible);
     // A page can select the same part/outcome through several origins. Keep the first
-    // occurrence without asking the actor to re-read every preceding origin. Insert only
-    // after preflight's row/byte checks: at most SESSION_READ_ROWS locators live here,
-    // scoped to this request, never accumulated across pages or retained by the actor.
+    // occurrence without asking the actor to re-read every preceding origin. The accepted
+    // locators, in order, are what is sent: at most SESSION_READ_ROWS, scoped to this request,
+    // never accumulated across pages or retained by the actor. A row that reads as not there
+    // (gone, or past its deadline and not removed yet) is left out once, not met again.
     let mut emitted = std::collections::BTreeSet::new();
+    let mut accepted = Vec::new();
     let mut cursor = Cursor::default();
     loop {
         let Reply::Companions { arrivals, next } = answer!(Query::Companions {
@@ -6573,7 +6583,13 @@ async fn write_session_activity(
                 return Err(Error::MalformedIpc("unexpected Session activity row"));
             };
             // A row whose record is gone or expired reads as not there (ADR-056 D-4).
-            let Some(row) = row else {
+            let Some((row, _)) = row else {
+                if crate::node::mp11_mutant(
+                    "VOX_MUTANT_D56_PAGE_MEETS_GONE_ROW",
+                    "a Session page sends again a row it found not there",
+                ) {
+                    accepted.push(arrival);
+                }
                 continue;
             };
             if let Err(reason) = preflight.push(&row) {
@@ -6589,6 +6605,7 @@ async fn write_session_activity(
                 return Ok(true);
             }
             emitted.insert(arrival);
+            accepted.push(arrival);
         }
         match next {
             Some(next) => cursor = next,
@@ -6647,53 +6664,36 @@ async fn write_session_activity(
     let mut offset = 0usize;
     started.store(true, std::sync::atomic::Ordering::Relaxed);
     reply_part(stream, &prefix.finish(), &mut offset, true, writing).await?;
-    cursor = Cursor::default();
-    emitted.clear();
     let mut sent = 0usize;
-    loop {
-        let Reply::Companions { arrivals, next } = answer!(Query::Companions {
+    let clock = crate::time::millis_clock_with_test_skew();
+    for arrival in accepted {
+        let Reply::Row(row) = answer!(Query::Row {
             plan: plan.clone(),
-            cursor
+            arrival
         }) else {
-            return Err(Error::MalformedIpc("unexpected Session activity locators"));
+            return Err(Error::MalformedIpc("unexpected Session activity row"));
         };
-        for arrival in arrivals {
-            if emitted.contains(&arrival) {
-                continue;
-            }
-            let Reply::Row(row) = answer!(Query::Row {
-                plan: plan.clone(),
-                arrival
-            }) else {
-                return Err(Error::MalformedIpc("unexpected Session activity row"));
-            };
-            // Counted, then gone before it was sent: the page already said how many.
-            let Some(row) = row else {
-                return Err(Error::MalformedIpc("Session activity row count changed"));
-            };
-            sent = sent
-                .checked_add(1)
-                .ok_or(Error::SizeLimitExceeded("Session activity row count"))?;
-            if sent > count {
-                return Err(Error::MalformedIpc("Session activity row count changed"));
-            }
-            emitted.insert(arrival);
-            let mut e = Encoder::new();
-            e.array(5)
-                .bytes(&row.entry_hash)
-                .bytes(&row.author)
-                .uint(row.created_millis)
-                .text(&row.session_id)
-                .text(&row.body);
-            drop(row);
-            let encoded = zeroize::Zeroizing::new(e.finish());
-            for part in encoded.chunks(rows_budget()) {
-                reply_part(stream, part, &mut offset, true, writing).await?;
-            }
+        // Counted, then gone before it was sent: the page already said how many.
+        let Some((row, deadline)) = row else {
+            return Err(Error::MalformedIpc("Session activity row count changed"));
+        };
+        sent = sent
+            .checked_add(1)
+            .ok_or(Error::SizeLimitExceeded("Session activity row count"))?;
+        if sent > count {
+            return Err(Error::MalformedIpc("Session activity row count changed"));
         }
-        match next {
-            Some(next) => cursor = next,
-            None => break,
+        let mut e = Encoder::new();
+        e.array(5)
+            .bytes(&row.entry_hash)
+            .bytes(&row.author)
+            .uint(row.created_millis)
+            .text(&row.session_id)
+            .text(&row.body);
+        drop(row);
+        let encoded = zeroize::Zeroizing::new(e.finish());
+        for part in encoded.chunks(rows_budget()) {
+            reply_body_part(stream, part, &mut offset, true, writing, deadline, &clock).await?;
         }
     }
     if sent != count {
@@ -7042,6 +7042,25 @@ async fn write_sessions(
         reply_part(stream, &suffix.finish(), &mut offset, false, writing).await?;
     }
     Ok(true)
+}
+
+/// [`reply_part`] for bytes of a body that may not be written at or after `deadline`
+/// (ADR-056 D-5): its output stops unfinished there, at whichever part it has reached.
+async fn reply_body_part(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    offset: &mut usize,
+    more: bool,
+    writing: &std::sync::atomic::AtomicBool,
+    deadline: Option<u64>,
+    clock: &crate::time::MillisClock,
+) -> Result<()> {
+    if deadline.is_some_and(|at| clock() >= at) {
+        return Err(Error::StreamRefused(
+            "a message or Session step expired while it was being written; read again",
+        ));
+    }
+    reply_part(stream, bytes, offset, more, writing).await
 }
 
 async fn reply_part(

@@ -51,11 +51,11 @@ mod watchdog;
 
 #[path = "support/ports.rs"]
 mod ports;
-#[path = "support/typed.rs"]
-mod typed;
 #[cfg(feature = "test-knobs")]
 #[path = "support/test_knobs.rs"]
 mod test_knobs;
+#[path = "support/typed.rs"]
+mod typed;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -137,7 +137,10 @@ impl World {
                 crate::unlock_staging::keychain(&self.data),
             )
             // Test-only (`test-knobs`): what the activity index's pass is told (ADR-056).
-            .env("VOX_TEST_ACTIVITY_PASS_FILE", self.root.join("activity-pass"))
+            .env(
+                "VOX_TEST_ACTIVITY_PASS_FILE",
+                self.root.join("activity-pass"),
+            )
             // A mutant asked of this run reaches the daemon `vox node attach` starts.
             .envs(std::env::vars().filter(|(k, _)| k.starts_with("VOX_MUTANT_D56_")));
         c
@@ -2907,7 +2910,11 @@ fn an_agent_keeps_working_and_is_seen_working_while_its_rooms_history_expires() 
     );
     // The admin now keeps steps an hour, so the turn's last steps stay to be read; the expired
     // large outputs still leave.
-    w.staged(PERSON, &["room", "retention", &room, "--steps", "3600"], None);
+    w.staged(
+        PERSON,
+        &["room", "retention", &room, "--steps", "3600"],
+        None,
+    );
     let deadline = Instant::now() + Duration::from_secs(120);
     while !steps_kept(&w, AGENT, &room, 3600) {
         assert!(

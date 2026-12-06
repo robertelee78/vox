@@ -27,11 +27,17 @@ pub(crate) enum ProjectionWork {
 
 pub(crate) enum ProjectionProgress {
     Governance(governance::GovernanceProgress),
-    RoomViews { more: bool, finished: bool },
+    RoomViews {
+        more: bool,
+        finished: bool,
+    },
     /// `advanced`: the Session view took a step, and a chain that needs its openings runs
     /// another. `upkeep`: the activity index or the waiting count took one; they are kept a
     /// step at a time and never hold a chain (ADR-056 D-3.2).
-    Sessions { advanced: bool, upkeep: bool },
+    Sessions {
+        advanced: bool,
+        upkeep: bool,
+    },
 }
 
 /// Only one source basis travels to the native worker; these payloads never coexist.
@@ -316,6 +322,7 @@ impl ChannelState {
         let activity = &read.header.activity;
         if activity.pass.is_some()
             || activity.retired.is_some()
+            || activity.repairs_owed()
             || super::activity_fold::staging::repair(store, &self.channel_id, activity, false)
         {
             return Ok(true);

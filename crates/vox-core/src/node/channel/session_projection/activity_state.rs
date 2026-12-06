@@ -27,8 +27,10 @@ pub(super) enum ActivityTree {
     PendingJoin,
     RoomPending,
     PendingCount,
+    /// Repairs of a scope carried over steps: the scope's position, the kind last (D-1.2).
+    Repairs,
 }
-pub(super) const ACTIVITY_TREES: usize = 18;
+pub(super) const ACTIVITY_TREES: usize = 19;
 impl ActivityTree {
     pub fn index(self) -> usize {
         self as usize
@@ -133,6 +135,18 @@ impl ActivityState {
     /// The published roots are current and changed by each fact; no pass is in hand.
     pub fn ready(&self) -> bool {
         self.pass.is_none() && matches!(self.published, Roots::Counted(_))
+    }
+    /// Ready, and no repair of a scope is owed: what is read is the index of the facts. Until
+    /// then a read answers what is indexed and says it is catching up (D-4).
+    pub fn caught_up(&self) -> bool {
+        self.ready()
+            && matches!(&self.published, Roots::Counted(roots)
+                if roots[ActivityTree::Repairs.index()] == 0)
+    }
+    /// Repairs owed on the published roots.
+    pub fn repairs_owed(&self) -> bool {
+        matches!(&self.published, Roots::Counted(roots)
+            if roots[ActivityTree::Repairs.index()] != 0)
     }
     /// A pass from the first arrival: the published roots are read as they are until its
     /// switch (ADR-056 D-2).
@@ -240,9 +254,8 @@ impl ActivityState {
         if !matches!((arity, version), (6, 0) | (7, 2 | 3)) {
             return Err(invalid());
         }
-        let published: [u64; legacy::TREES] = fixed(d, legacy::TREES)?
-            .try_into()
-            .map_err(|_| invalid())?;
+        let published: [u64; legacy::TREES] =
+            fixed(d, legacy::TREES)?.try_into().map_err(|_| invalid())?;
         let applied = d.uint()?;
         let invalidated = d.uint()?;
         if d.uint()? > 1 {
@@ -254,9 +267,8 @@ impl ActivityState {
                 if d.array()? != 6 {
                     return Err(invalid());
                 }
-                let roots: [u64; legacy::TREES] = fixed(d, legacy::TREES)?
-                    .try_into()
-                    .map_err(|_| invalid())?;
+                let roots: [u64; legacy::TREES] =
+                    fixed(d, legacy::TREES)?.try_into().map_err(|_| invalid())?;
                 // Boundary, revision, phase, cursor and the retired cleanup slot of a
                 // rebuild that is not continued.
                 d.uint()?;
@@ -282,4 +294,3 @@ impl ActivityState {
         Ok(state)
     }
 }
-

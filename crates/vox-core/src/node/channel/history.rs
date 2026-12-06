@@ -185,7 +185,9 @@ pub(crate) enum Reply {
         entries: Vec<Digest32>,
         revision: Revision,
     },
-    Exact(MessageRow),
+    /// The row, and the instant its body may no longer be written out (ADR-056 D-5): `None`
+    /// when it is kept forever.
+    Exact(MessageRow, Option<u64>),
 }
 
 /// A union or intersection of concrete sealed indexes. A page may finish its work
@@ -569,7 +571,7 @@ impl View<'_> {
                     check(&row.row)?;
                 }
             }
-            Reply::Exact(row) => check(row)?,
+            Reply::Exact(row, _) => check(row)?,
             Reply::DisplayRevision(_)
             | Reply::ArrivalHead(_)
             | Reply::NoticeState(_)
@@ -2023,9 +2025,12 @@ impl View<'_> {
                 if !revision.current(self.ch) {
                     return Err(Failure::Request(CHANGED));
                 }
-                Ok(Reply::Exact(
-                    self.row(&entry)?.ok_or(Failure::Request(CHANGED))?,
-                ))
+                let row = self.row(&entry)?.ok_or(Failure::Request(CHANGED))?;
+                let deadline = match self.rendered.order().entry(&entry)? {
+                    Some(stored) => self.entry_expiry(&stored)?,
+                    None => None,
+                };
+                Ok(Reply::Exact(row, deadline))
             }
         }
     }

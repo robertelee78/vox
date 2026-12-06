@@ -12,6 +12,9 @@ use crate::node::store::Store;
 
 /// Facts a pass covers in one step; the step then gives the room's write back (D-3.1).
 const STEP: usize = 32;
+/// Rows a scope's repair changes in one step (D-1.2): a change that reaches more rows of its
+/// scope is carried over steps, its position kept, the index said to be catching up meanwhile.
+const REPAIR_STEP: usize = 64;
 
 fn bad() -> Error {
     Error::MalformedAtRest("Session activity derived index")
@@ -205,14 +208,11 @@ impl Scope {
                 member_key(&super::activity_index::visible_group(f), f.arrival),
                 on.then_some(0),
             ),
-            (Join::Shown { .. }, origin) => {
-                let hash = fact(index, origin)?.hash;
-                index.activity_set(
-                    T::Parts,
-                    member_key(&hash, f.arrival),
-                    on.then_some(f.bytes),
-                )
-            }
+            (Join::Shown { .. }, origin) => index.activity_set(
+                T::Parts,
+                member_key(&parts_of(origin), f.arrival),
+                on.then_some(f.bytes),
+            ),
             (Join::Pending, 0) => waiting_request(index, f, on),
             (Join::Pending, _) => Ok(()),
         }
@@ -226,39 +226,52 @@ impl Scope {
         };
         self.after(&fact(index, self.arrival(&before))?, origin)
     }
-    /// From `key` forward, each member takes the origin now open before it, until one keeps
-    /// the origin it had: from there on nothing changes.
+    fn repair(&self) -> u8 {
+        match self.join {
+            Join::Shown { stable: false } => Repair::SHOWN,
+            Join::Shown { stable: true } => Repair::STABLE,
+            Join::Pending => Repair::PENDING,
+        }
+    }
+    /// After `key`, each member takes the origin now open before it, until one keeps the origin
+    /// it had: from there on nothing changes. At most `budget` members change; the position to
+    /// go on from is returned when more may.
     fn rejoin(
         &self,
         index: &mut Write<'_, '_>,
         mut key: [u8; 64],
-        mut open: Option<u64>,
-    ) -> Result<()> {
+        budget: &mut usize,
+    ) -> Result<Option<[u8; 64]>> {
         while let Some((next, old)) = index
             .activity_next(self.tree, Some(key))?
             .filter(|(next, _)| within(next, &self.key))
         {
+            if *budget == 0 {
+                return Ok(Some(key));
+            }
             let member = fact(index, self.arrival(&next))?;
-            let new = self.decide(&member, open)?;
+            let new = self.decide(&member, self.open_before(index, next)?)?;
             if new == old {
                 break;
             }
             self.place(index, &member, old, false)?;
             self.place(index, &member, new, true)?;
             index.activity_set(self.tree, next, Some(new))?;
-            open = self.after(&member, new)?;
+            *budget -= 1;
             key = next;
         }
-        Ok(())
+        Ok(None)
     }
+    /// `f` takes its place; the members after it are rejoined by the repair of this scope.
     fn insert(&self, index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
         let key = self.member(f);
         let origin = self.decide(f, self.open_before(index, key)?)?;
         index.activity_set(self.tree, key, Some(origin))?;
         self.place(index, f, origin, true)?;
-        let open = self.after(f, origin)?;
-        self.rejoin(index, key, open)
+        queue(index, key, self.repair())
     }
+    /// `f` leaves; the parts it held go, by the repair of this scope, to the origin that now
+    /// precedes them.
     fn remove(&self, index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
         let key = self.member(f);
         let Some(origin) = index.activity_find(self.tree, &key)? else {
@@ -266,10 +279,131 @@ impl Scope {
         };
         self.place(index, f, origin, false)?;
         index.activity_set(self.tree, key, None)?;
-        let open = self.open_before(index, key)?;
-        // The parts the removed origin held go to the origin that now precedes them.
-        self.rejoin(index, key, open)
+        queue(index, key, self.repair())
     }
+}
+
+/// The parts an origin holds are keyed by the origin's arrival, so a part whose origin is gone
+/// can still be moved by a later repair step.
+pub(super) fn parts_of(origin: u64) -> Digest32 {
+    let mut group = [0; 32];
+    group[..8].copy_from_slice(&origin.to_be_bytes());
+    group
+}
+
+// ---- repairs of a scope carried over steps (D-1.2, D-3.1) ---------------------------------
+
+/// What a `Repairs` row continues: its key is the scope's position (scope first), the kind
+/// in its last byte.
+struct Repair;
+impl Repair {
+    const RESULTS: u8 = 1;
+    const REQUESTS: u8 = 2;
+    const SHOWN: u8 = 3;
+    const PENDING: u8 = 4;
+    const STABLE: u8 = 5;
+}
+fn queue(index: &mut Write<'_, '_>, mut position: [u8; 64], kind: u8) -> Result<()> {
+    position[63] = kind;
+    index.activity_set(T::Repairs, position, Some(0))
+}
+/// Whether `f` is shown now, as a line or as a part of one.
+fn shown(index: &Write<'_, '_>, f: &Fact) -> Result<bool> {
+    Ok(match shown_scope(f) {
+        Some(scope) => index.activity_find(scope.tree, &scope.member(f))?.is_some(),
+        None => index
+            .activity_find(
+                T::Visible,
+                &member_key(&super::activity_index::visible_group(f), f.arrival),
+            )?
+            .is_some(),
+    })
+}
+/// Takes the repairs a step's budget allows. True when repairs remain.
+fn repair(index: &mut Write<'_, '_>) -> Result<bool> {
+    let mut budget = REPAIR_STEP;
+    while budget > 0 {
+        let Some((item, _)) = index.activity_next(T::Repairs, None)? else {
+            return Ok(false);
+        };
+        index.activity_set(T::Repairs, item, None)?;
+        let kind = item[63];
+        let mut position = item;
+        position[63] = 0;
+        let mut scope = [0; 32];
+        scope.copy_from_slice(&item[..32]);
+        let rest = match kind {
+            Repair::RESULTS => {
+                // Each failed result after the drive that came or went is shown on its own
+                // exactly when no surviving drive precedes it.
+                let mut at = position;
+                let mut rest = None;
+                while let Some((key, result)) = index
+                    .activity_next(T::FailedResults, Some(at))?
+                    .filter(|(key, _)| within(key, &scope))
+                {
+                    if budget == 0 {
+                        rest = Some(at);
+                        break;
+                    }
+                    let r = fact(index, result)?;
+                    let want = eligible(index, &r)?;
+                    if shown(index, &r)? != want {
+                        show(index, &r, want)?;
+                    }
+                    budget -= 1;
+                    at = key;
+                }
+                rest
+            }
+            Repair::REQUESTS => {
+                // The scope's first resolution came or its last went: its requests wait or not.
+                let mut at = position;
+                let mut rest = None;
+                while let Some((key, arrival)) = index
+                    .activity_next(T::Requests, Some(at))?
+                    .filter(|(key, _)| within(key, &scope))
+                {
+                    if budget == 0 {
+                        rest = Some(at);
+                        break;
+                    }
+                    let r = fact(index, arrival)?;
+                    if request(&r) {
+                        raw_waiting(index, &r, true)?;
+                        if origin_of_request(index, &r)? {
+                            waiting_request(index, &r, true)?;
+                        }
+                    }
+                    budget -= 1;
+                    at = key;
+                }
+                rest
+            }
+            Repair::SHOWN | Repair::STABLE | Repair::PENDING => Scope {
+                tree: if kind == Repair::PENDING {
+                    T::PendingJoin
+                } else {
+                    T::Multipart
+                },
+                key: scope,
+                join: match kind {
+                    Repair::PENDING => Join::Pending,
+                    _ => Join::Shown {
+                        stable: kind == Repair::STABLE,
+                    },
+                },
+            }
+            .rejoin(index, position, &mut budget)?,
+            _ => return Err(bad()),
+        };
+        // A step that changed nothing still counts, so one step is bounded.
+        budget = budget.saturating_sub(1);
+        if let Some(rest) = rest {
+            queue(index, rest, kind)?;
+        }
+    }
+    Ok(index.activity_next(T::Repairs, None)?.is_some())
 }
 
 // ---- requests -----------------------------------------------------------------------------
@@ -318,57 +452,7 @@ fn origin_of_request(index: &Write<'_, '_>, f: &Fact) -> Result<bool> {
         None => true,
     })
 }
-/// A request scope's first resolution came or its last went: its requests wait again or stop.
-fn reconsider_requests(index: &mut Write<'_, '_>, scope: &Digest32) -> Result<()> {
-    let mut after = hash_key(scope);
-    while let Some((key, arrival)) = index
-        .activity_next(T::Requests, Some(after))?
-        .filter(|(key, _)| within(key, scope))
-    {
-        after = key;
-        let r = fact(index, arrival)?;
-        if !request(&r) {
-            continue;
-        }
-        raw_waiting(index, &r, true)?;
-        if origin_of_request(index, &r)? {
-            waiting_request(index, &r, true)?;
-        }
-    }
-    Ok(())
-}
-
 // ---- drives -------------------------------------------------------------------------------
-
-/// A drive of `reference` at `arrival` came (`came`) or went: the failed results between it
-/// and the next surviving drive are folded into it, or shown on their own again.
-fn reconsider_results(
-    index: &mut Write<'_, '_>,
-    reference: &Digest32,
-    arrival: u64,
-    came: bool,
-) -> Result<()> {
-    if index
-        .activity_previous(T::Drives, Some(member_key(reference, arrival)))?
-        .is_some_and(|(key, _)| within(&key, reference))
-    {
-        return Ok(());
-    }
-    let end = index
-        .activity_next(T::Drives, Some(member_key(reference, arrival)))?
-        .filter(|(key, _)| within(key, reference))
-        .map_or(u64::MAX, |(key, _)| id_of(&key));
-    let mut after = member_key(reference, arrival);
-    while let Some((key, result)) = index
-        .activity_next(T::FailedResults, Some(after))?
-        .filter(|(key, _)| within(key, reference) && id_of(key) < end)
-    {
-        after = key;
-        let r = fact(index, result)?;
-        show(index, &r, !came)?;
-    }
-    Ok(())
-}
 
 fn show(index: &mut Write<'_, '_>, f: &Fact, on: bool) -> Result<()> {
     match shown_scope(f) {
@@ -419,7 +503,7 @@ fn add(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
                 .ok_or_else(bad)?;
             index.activity_set(T::Resolutions, key, Some(n))?;
             if n == 1 {
-                reconsider_requests(index, &scope)?;
+                queue(index, hash_key(&scope), Repair::REQUESTS)?;
             }
         } else {
             raw_waiting(index, f, true)?;
@@ -431,7 +515,7 @@ fn add(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
     }
     if let Some(reference) = drive_reference(f) {
         index.activity_set(T::Drives, member_key(&reference, at), Some(at))?;
-        reconsider_results(index, &reference, at, true)?;
+        queue(index, member_key(&reference, at), Repair::RESULTS)?;
     }
     if let Some(reference) = failed_reference(f) {
         index.activity_set(T::FailedResults, member_key(&reference, at), Some(at))?;
@@ -446,7 +530,8 @@ fn add(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
 fn remove(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
     let at = f.arrival;
     let group = f.group();
-    if eligible(index, f)? {
+    // What is shown now, not what should be: a repair of its scope may still be owed.
+    if shown(index, f)? {
         show(index, f, false)?;
     }
     if let Some(reference) = failed_reference(f) {
@@ -454,7 +539,7 @@ fn remove(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
     }
     if let Some(reference) = drive_reference(f) {
         index.activity_set(T::Drives, member_key(&reference, at), None)?;
-        reconsider_results(index, &reference, at, false)?;
+        queue(index, member_key(&reference, at), Repair::RESULTS)?;
     }
     if let Some(scope) = request_scope(f) {
         index.activity_set(T::Requests, member_key(&scope, at), None)?;
@@ -467,7 +552,7 @@ fn remove(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
                 .ok_or_else(bad)?;
             index.activity_set(T::Resolutions, key, (n != 0).then_some(n))?;
             if n == 0 {
-                reconsider_requests(index, &scope)?;
+                queue(index, hash_key(&scope), Repair::REQUESTS)?;
             }
         } else {
             match pending_scope(f) {
@@ -587,10 +672,10 @@ pub(super) fn advance_owned(
     };
     let begin = staging::repair(store, room, &read.header.activity, true);
     let state = &read.header.activity;
-    if state.retired.is_none() && state.pass.is_none() && !begin {
+    if state.retired.is_none() && state.pass.is_none() && !begin && !state.repairs_owed() {
         return Ok(false);
     }
-    if !begin && state.retired.is_none() && staging::held(state)? {
+    if !begin && state.retired.is_none() && state.pass.is_some() && staging::held(state)? {
         return Ok(false);
     }
     let mut batch = store.batch()?;
@@ -600,18 +685,15 @@ pub(super) fn advance_owned(
         index.header.activity.begin_pass();
     } else if let Some(retired) = index.header.activity.retired.take() {
         index.drop_activity(&retired)?;
+    } else if index.header.activity.pass.is_none() {
+        repair(&mut index)?;
     } else {
-        let mut after = index
-            .header
-            .activity
-            .pass
-            .as_ref()
-            .ok_or_else(bad)?
-            .after;
-        let mut covered = index
-            .next(Tree::ActivityFacts, Some(arrival_key(after)))?
-            .is_none();
-        if covered && staging::hold_switch()? {
+        let mut after = index.header.activity.pass.as_ref().ok_or_else(bad)?.after;
+        if staging::hold_switch()?
+            && index
+                .next(Tree::ActivityFacts, Some(arrival_key(after)))?
+                .is_none()
+        {
             return Ok(false);
         }
         if after == 0 {
@@ -631,14 +713,22 @@ pub(super) fn advance_owned(
             )?;
             add(&mut index, &f)?;
             after = f.arrival;
-            covered = false;
         }
+        // The copy's own repairs go on in the same step.
+        repair(&mut index)?;
         index.activity_copy(false)?;
         let pass = index.header.activity.pass.as_mut().ok_or_else(bad)?;
         pass.after = after;
-        if covered {
+        // Switched in this transaction once no fact is left beyond the position, so appends
+        // between steps cannot keep a pass from its end.
+        let covered = index
+            .next(Tree::ActivityFacts, Some(arrival_key(after)))?
+            .is_none();
+        if covered && !staging::hold_switch()? {
             switch(&mut index)?;
-            staging::note(format!("activity pass switched, complete to arrival {after}"));
+            staging::note(format!(
+                "activity pass switched, complete to arrival {after}"
+            ));
         }
     }
     index.seal()?;

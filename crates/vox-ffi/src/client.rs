@@ -1183,6 +1183,18 @@ pub struct FfiPendingPage {
     pub targets: Vec<FfiPendingTarget>,
     /// Opaque continuation, including when this page has no eligible target.
     pub next: Option<String>,
+    /// The list is catching up: a request missing from it is not proven answered (ADR-056 D-4).
+    pub catching_up: bool,
+}
+
+/// The room's waiting count, and whether it is catching up (ADR-056 D-4): then it is what the
+/// node's view held, not yet the room's count.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSessionsWaiting {
+    /// Answerable requests across the room's open Sessions.
+    pub waiting: u64,
+    /// The count is catching up.
+    pub catching_up: bool,
 }
 
 /// Room-level coverage, independent of the selected Session's local older-page count.
@@ -1273,6 +1285,9 @@ pub struct FfiSessionRead {
     pub older: u64,
     /// Where the older ones end, for [`VoxClient::session_read_older`]; `None` when there are none.
     pub before: Option<String>,
+    /// The Session's activity is catching up: these are the entries indexed so far, and a
+    /// later read may show more (ADR-056 D-4). Shown as such, never as the whole Session.
+    pub catching_up: bool,
 }
 
 /// One bounded room-history page, with how to fetch the preceding page on scroll (FR-4).
@@ -1749,6 +1764,7 @@ async fn session_page(
         [u8; 16],
         u64,
         FfiSessionGapStatus,
+        bool,
     ),
     VoxError,
 > {
@@ -1763,13 +1779,14 @@ async fn session_page(
             instance,
             gap_revision,
             gap_status,
-            ..
+            catching_up,
         }) => Ok((
             rows,
             older,
             instance,
             gap_revision,
             session_gap_status(gap_status),
+            catching_up,
         )),
         Ok(other) => Err(unexpected(&answered(other)?)),
         Err(e) => Err(listing_failed("a Session's entries", e)),
@@ -3194,7 +3211,7 @@ impl VoxClient {
             let actor = c.me().ok_or_else(not_attached)?;
             let (sessions, _) = exact_session(c, channel_id, node, &session_id).await?;
             let known = Known::of(c).await?;
-            let (rows, older, instance, gap_revision, gap_status) =
+            let (rows, older, instance, gap_revision, gap_status, catching_up) =
                 session_page(c, channel_id, &session_id, before).await?;
             let first_hash = rows.first().map(|r| r.entry_hash);
             if older > 0 && (first_hash.is_none() || first_hash == before) {
@@ -3226,6 +3243,7 @@ impl VoxClient {
                     gap_status,
                     older,
                     before: first.filter(|_| older > 0),
+                    catching_up,
                 },
                 actor,
             ))
@@ -6323,12 +6341,18 @@ impl VoxClient {
 
     /// Exact answerable request count across every current open Session, independent of
     /// which metadata/activity page is displayed. Refusal is never a fabricated zero.
-    pub async fn sessions_waiting(&self, room: String) -> Result<u64, VoxError> {
+    pub async fn sessions_waiting(&self, room: String) -> Result<FfiSessionsWaiting, VoxError> {
         let channel_id = digest(&room, "room id")?;
         on_held!(
             self,
             |c| match ask(c, &Request::SessionsWaiting { channel_id }).await? {
-                Frame::SessionsWaiting { waiting, .. } => Ok(waiting),
+                Frame::SessionsWaiting {
+                    waiting,
+                    catching_up,
+                } => Ok(FfiSessionsWaiting {
+                    waiting,
+                    catching_up,
+                }),
                 other => Err(unexpected(&other)),
             }
         )
@@ -6362,7 +6386,12 @@ impl VoxClient {
         on_held!(
             self,
             |c| match ask(c, &Request::SessionsPending { channel_id, after }).await? {
-                Frame::SessionsPendingPage { targets, next, .. } => Ok(FfiPendingPage {
+                Frame::SessionsPendingPage {
+                    targets,
+                    next,
+                    catching_up,
+                } => Ok(FfiPendingPage {
+                    catching_up,
                     targets: targets
                         .into_iter()
                         .map(|target| FfiPendingTarget {
@@ -6610,7 +6639,7 @@ impl VoxClient {
                 entries: entries.clone(),
                 instance: expected,
             };
-            let (rows, instance, gap_revision, gap_status) = match c
+            let (rows, instance, gap_revision, gap_status, catching_up) = match c
                 .session_page(channel_id, which, None)
                 .await
                 .map_err(|e| listing_failed("held Session entries", e))?
@@ -6621,10 +6650,14 @@ impl VoxClient {
                     older: 0,
                     gap_revision,
                     gap_status,
-                    ..
-                } if instance == expected => {
-                    (rows, instance, gap_revision, session_gap_status(gap_status))
-                }
+                    catching_up,
+                } if instance == expected => (
+                    rows,
+                    instance,
+                    gap_revision,
+                    session_gap_status(gap_status),
+                    catching_up,
+                ),
                 other => return Err(unexpected(&answered(other)?)),
             };
             // Authority, readiness and the room instance were checked by the successful
@@ -6640,6 +6673,7 @@ impl VoxClient {
                         gap_status,
                         older: 0,
                         before: None,
+                        catching_up,
                     },
                     actor,
                 ));
@@ -6667,6 +6701,7 @@ impl VoxClient {
                     gap_status,
                     older: 0,
                     before: None,
+                    catching_up,
                 },
                 actor,
             ))
@@ -6705,7 +6740,7 @@ impl VoxClient {
                 },
                 None => SessionFilter::Pending(session_id.clone()),
             };
-            let (rows, older, instance, gap_revision, gap_status) = match c
+            let (rows, older, instance, gap_revision, gap_status, catching_up) = match c
                 .session_page(channel_id, which, before)
                 .await
                 .map_err(|e| listing_failed("a Session's requests", e))?
@@ -6716,13 +6751,14 @@ impl VoxClient {
                     instance,
                     gap_revision,
                     gap_status,
-                    ..
+                    catching_up,
                 } => (
                     rows,
                     older,
                     instance,
                     gap_revision,
                     session_gap_status(gap_status),
+                    catching_up,
                 ),
                 other => return Err(unexpected(&answered(other)?)),
             };
@@ -6752,6 +6788,7 @@ impl VoxClient {
                 gap_status,
                 older,
                 before: next.filter(|_| older > 0).map(|id| b32_encode(&id)),
+                catching_up,
             })
         })
     }
