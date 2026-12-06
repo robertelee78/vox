@@ -254,7 +254,7 @@ pub(crate) fn snapshot(
         if gap.scope.instance != access.instance || gap.scope.grant != access.grant {
             SessionGapStatus::Unavailable {
                 selector: gap.selector,
-                reason: "The original donor or Drive authority changed; this old interval was not recovered.".into(),
+                reason: "The original donor or Drive authority changed; this old interval was not recovered".into(),
             }
         } else {
             match gap.phase {
@@ -329,7 +329,7 @@ pub(super) fn observe_in(
     for gap in &mut state.gaps {
         if gap.scope.donor == live.scope.donor && gap.scope != live.scope {
             gap.phase = Phase::Unavailable;
-            gap.reason = "The saved donor incarnation, room instance or Drive grant changed; this old interval was not recovered.".into();
+            gap.reason = "The saved donor incarnation, room instance or Drive grant changed; this old interval was not recovered".into();
         }
     }
     if live.skipped && !changed {
@@ -595,7 +595,7 @@ pub(super) fn acknowledge_in(
     if authority_changed {
         state.gaps[at].phase = Phase::Unavailable;
         state.gaps[at].reason =
-            "The original donor or Drive authority changed; this interval was not recovered."
+            "The original donor or Drive authority changed; this interval was not recovered"
                 .into();
     }
     let id = state.next_audit;
