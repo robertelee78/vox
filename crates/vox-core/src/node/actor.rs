@@ -8114,6 +8114,10 @@ impl Node {
         if !self.channels.contains_key(&channel_id) {
             return;
         }
+        // What the admission published may wait in the room's fold (`note_fold_owed`).
+        if !governance {
+            self.note_fold_owed(channel_id);
+        }
         self.install_key_packages(&channel_id).await;
         if governance {
             // The fold this publication made pending: an admission task marks it itself; every

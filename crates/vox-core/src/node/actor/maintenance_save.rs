@@ -1393,6 +1393,9 @@ impl Node {
             }
             return;
         }
+        // A governance turn takes its own fold; any other save may have left the room's fold
+        // work it has to do (`note_fold_owed`).
+        let fold_check = !matches!(continuation, Continuation::Governance(_));
         match continuation {
             Continuation::Session(next) => {
                 let saved = result.and_then(|saved| match saved {
@@ -1470,6 +1473,9 @@ impl Node {
                     .await
             }
             Continuation::AfterMigration(_) => unreachable!(),
+        }
+        if fold_check {
+            self.note_fold_owed(room);
         }
         if pending.governance_owed {
             self.continue_deferred_governance(room, &instance, pending.epoch);

@@ -336,6 +336,40 @@ impl Node {
         }
     }
 
+    /// A save or an admission may have left `room`'s governance fold work: an entry committed or
+    /// admitted waits in the stored fold before anything reading it (a Session row's
+    /// eligibility among them) can decide it, an author admitted retires the fold in memory, and
+    /// only the room's governance turn folds it.
+    /// Its producer marks the room due (ADR-056 D-6.1, D-6.5); nothing else would. A room whose
+    /// lock a reader holds is marked due unread: its turn finds what is owed.
+    pub(super) fn note_fold_owed(&mut self, room: Digest32) {
+        if self.governance_work.due.contains(&room) && !self.governance_work.settled.contains(&room)
+        {
+            return;
+        }
+        let Some(profile) = self.profile.as_ref() else {
+            return;
+        };
+        let Some(shared) = self.channels.get(&room) else {
+            return;
+        };
+        // Owed: work queued in the stored fold, or a fold this room's state retired in memory
+        // (an author admitted, a bounded fold left incomplete, an authority expired).
+        let now = self.now_ms();
+        let owed = match shared.try_lock() {
+            Ok(channel) => {
+                channel.governance_revision(now).is_err()
+                    || channel
+                        .governance_fold_owed(profile.store())
+                        .unwrap_or(false)
+            }
+            Err(_) => true,
+        };
+        if owed {
+            self.governance_work.wake_room(room);
+        }
+    }
+
     /// The node locked: each removal is refused as its node is.
     pub(super) fn retire_admin_removals(&mut self) {
         for (_, work) in std::mem::take(&mut self.governance_work.removals) {

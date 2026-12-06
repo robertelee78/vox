@@ -720,6 +720,12 @@ impl Node {
                         if progress.ready {
                             self.resume_admin_removal(room, governance::Wait::Fold)
                                 .await;
+                            // A Session write that waited for this room's governance goes on
+                            // from the fold's publication too, not only from an admission's.
+                            self.ingress_room_progress(
+                                room,
+                                session_save::IngressProgress::Governance,
+                            );
                         }
                     }
                     (
@@ -960,6 +966,18 @@ impl Node {
         use maintenance_save::Work as Save;
         let work = match turn.stage {
             TurnStage::Cleanup => {
+                // `settled` saves a fold only while the room's fold is in fact current: work a
+                // producer left without saying so is folded here, not skipped.
+                let current = {
+                    let channel = continuation.instance.lock().await;
+                    channel.governance_revision(self.now_ms()).is_ok()
+                        && !channel
+                            .governance_fold_owed(&continuation.lifetime.store)
+                            .unwrap_or(true)
+                };
+                if !current {
+                    self.governance_work.settled.remove(&room);
+                }
                 if self.governance_work.settled.contains(&room) {
                     turn.ready = true;
                     return self.governance_after_fold(room, continuation, reply).await;

@@ -1219,6 +1219,7 @@ impl Node {
                 let _ = pending.reply.send(Outcome::Failed(fault));
             }
         }
+        self.note_fold_owed(room);
         self.continue_deferred_retention(room, retention).await;
         if governance_owed {
             self.continue_deferred_governance(room, &shared, pending.epoch);

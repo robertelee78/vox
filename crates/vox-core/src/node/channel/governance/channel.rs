@@ -925,6 +925,13 @@ impl ChannelState {
             .has_backfill())
     }
 
+    /// Whether the room's stored governance fold has work queued that only a fold turn does: an
+    /// entry this room committed or admitted waits there before what reads it (a Session row's
+    /// eligibility among them) can decide it.
+    pub(crate) fn governance_fold_owed(&self, store: &Store) -> Result<bool> {
+        Ok(super::facts::Read::open(store, &self.sek, &self.channel_id)?.pending())
+    }
+
     /// Projection callers retain their last good view while this returns refreshing. The
     /// token it returns is the only proof an irreversible egress accepts (ADR-037 R3).
     pub fn require_governance_ready(
