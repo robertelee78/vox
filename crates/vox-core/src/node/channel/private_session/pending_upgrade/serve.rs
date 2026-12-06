@@ -472,7 +472,7 @@ impl PendingUpgrade {
                             break;
                         }
                         wire_bytes += wire.len() + 16;
-                        page.expiring = Some(self.expiring(&saved).earliest(page.expiring));
+                        page.expiring = Some(self.expiring(&saved).join(page.expiring.take())?);
                         page.positions.push(id);
                         page.records.push(wire);
                     }
@@ -545,7 +545,7 @@ impl PendingUpgrade {
                         break;
                     }
                     wire_bytes += wire.len() + 16;
-                    page.expiring = Some(self.expiring(&saved).earliest(page.expiring));
+                    page.expiring = Some(self.expiring(&saved).join(page.expiring.take())?);
                     page.cursor.after = position.id;
                     page.positions.push(position.id);
                     page.records.push(wire);

@@ -1050,10 +1050,13 @@ impl Source {
             .map_err(|_| Error::Unreachable("history disk reader stopped"))?
     }
 
-    /// A body this answer carries may not outlive `until` (ADR-056 D-5).
-    pub(super) fn bind_until(&self, until: crate::node::sessionstream::Expiring) {
+    /// A body this answer carries may not outlive `until` (ADR-056 D-5). The answer keeps its
+    /// first body's retention generation; a body read under another one is refused
+    /// (`sessionstream::Expiring::join`), and with it the answer.
+    pub(super) fn bind_until(&self, until: crate::node::sessionstream::Expiring) -> Result<()> {
         let mut bound = self.until.lock().unwrap_or_else(|e| e.into_inner());
-        *bound = Some(until.earliest(bound.take()));
+        *bound = Some(until.join(bound.clone())?);
+        Ok(())
     }
 
     /// What every physical write of this answer checks, at its every poll under the store's
