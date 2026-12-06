@@ -110,10 +110,6 @@ impl RoomSnapshot {
     pub(crate) fn epoch(&self) -> u64 {
         self.admission.epoch
     }
-    /// The retention generation the published lifetimes and fences were captured at.
-    pub(crate) fn expiry_generation(&self) -> u64 {
-        self.expiry.generation
-    }
     pub(crate) fn sparse(&self) -> bool {
         self.sparse
     }
@@ -463,9 +459,10 @@ pub(crate) trait ServedRoom {
         recipient: &Digest32,
         entry: &Entry,
     ) -> Result<governance::ContentEligibility>;
-    /// The lifetimes and fences a served body is judged by, and the earliest instant it is
-    /// judged at: this node's own reckoning, as its reads use it.
-    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64);
+    /// The lifetimes and fences a served body is judged by, the earliest instant it is judged
+    /// at (this node's own reckoning, as its reads use it), and the room key that reads the
+    /// generation in force at each write of it.
+    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64, crate::atrest::sek::WeakSek);
     /// An author frozen by a fork proof (MP-9a): its later history is refused, so nothing of it
     /// is fetched, and its unresolved head is not listed.
     fn history_author_frozen(&self, author: &Digest32) -> bool;
@@ -715,11 +712,12 @@ pub(crate) trait ServedRoom {
         }
         // ADR-056 D-5: from its deadline no byte of a body leaves this node, whether or not its
         // removal has run yet. A resumed body is read here again, so its continuation stops too;
-        // the deadline goes with the body to every physical write of it (`Source::bind_until`).
+        // the deadline goes with the body to every physical write of it
+        // (`sessionstream::write_checked`, from `history_stream::serve`).
         let mut until = None;
         if read.retention_ready() && !retained_control(&payload) && !serves_expired() {
             if let Some(tracked) = read.retention(hash)? {
-                let (expiry, floor) = self.served_expiry();
+                let (expiry, floor, sek) = self.served_expiry();
                 let now = (crate::time::clock_with_test_skew())().max(floor);
                 let kind = usize::from(tracked.steps);
                 if expiry.expired(
@@ -733,14 +731,15 @@ pub(crate) trait ServedRoom {
                     return Ok(HistoryPayload::BodyNotHeld { payload_len });
                 }
                 let ttl = expiry.ttl[kind];
-                until = Some((
-                    if ttl == 0 {
+                until = Some(crate::node::sessionstream::Expiring {
+                    until: if ttl == 0 {
                         u64::MAX
                     } else {
                         tracked.base().saturating_add(ttl.saturating_mul(1_000))
                     },
-                    expiry.generation,
-                ));
+                    generation: expiry.generation,
+                    sek,
+                });
             }
         }
         Ok(HistoryPayload::Held {
@@ -816,8 +815,8 @@ impl ServedRoom for ChannelState {
     ) -> Result<governance::ContentEligibility> {
         ChannelState::recipient_body_eligibility(self, store, recipient, entry)
     }
-    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64) {
-        (self.expiry(), self.now_hint)
+    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64, crate::atrest::sek::WeakSek) {
+        (self.expiry(), self.now_hint, self.sek.reader())
     }
     fn history_author_frozen(&self, author: &Digest32) -> bool {
         self.dag.is_frozen(author)
@@ -892,8 +891,12 @@ impl ServedRoom for RoomView<'_> {
             entry,
         )
     }
-    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64) {
-        (self.snapshot.expiry, self.snapshot.now_hint)
+    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64, crate::atrest::sek::WeakSek) {
+        (
+            self.snapshot.expiry,
+            self.snapshot.now_hint,
+            self.room.sek().reader(),
+        )
     }
     fn history_author_frozen(&self, author: &Digest32) -> bool {
         self.snapshot.is_frozen(author)

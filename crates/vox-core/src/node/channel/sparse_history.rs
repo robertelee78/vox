@@ -25,12 +25,11 @@ pub(crate) struct HistoryHeadPage {
 pub(crate) enum HistoryPayload {
     Missing,
     BodyNotHeld { payload_len: u64 },
-    /// `until`: the body's deadline and the retention generation it was reckoned under (ADR-056
-    /// D-5); no byte of it may be written from then, or once that basis changed.
+    /// `until`: what the body may not outlive (ADR-056 D-5), checked at each write of it.
     Held {
         payload_len: u64,
         bytes: Vec<u8>,
-        until: Option<(u64, u64)>,
+        until: Option<crate::node::sessionstream::Expiring>,
     },
 }
 

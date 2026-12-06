@@ -92,7 +92,7 @@ pub(super) struct Source {
     snapshot: Option<Arc<RoomSnapshotCell>>,
     /// The earliest deadline of a body this answer carries, and the retention generation it
     /// was reckoned under (ADR-056 D-5): shared by the answer's clones, checked at each write.
-    until: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    until: Arc<std::sync::Mutex<Option<crate::node::sessionstream::Expiring>>>,
 }
 
 impl Source {
@@ -1038,35 +1038,33 @@ impl Source {
     /// publishes (it is revoked when the room is poisoned, locked or closed), and the peer still
     /// has, in that snapshot, the access this answer was served under, its applied removal read
     /// in the store as before. No job: one removal read, while no shared admission is held.
-    /// A body the answer carries ends the answer at its deadline, or once the room's retention
-    /// changed since it was read (ADR-056 D-5): no byte of it is written after either.
     pub(super) async fn still_authorized(&self) -> Result<()> {
         let snapshot = self
             .snapshot
             .as_ref()
             .and_then(|cell| cell.current())
             .ok_or(Error::Unreachable("history room access changed"))?;
-        let until = *self.until.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((until, generation)) = until {
-            if (crate::time::clock_with_test_skew())() >= until
-                || snapshot.expiry_generation() != generation
-            {
-                return Err(Error::Unreachable("history body expired"));
-            }
-        }
         let source = self.clone();
         tokio::task::spawn_blocking(move || source.snapshot_access(&snapshot))
             .await
             .map_err(|_| Error::Unreachable("history disk reader stopped"))?
     }
 
-    /// A body of `until`'s deadline and retention generation is in this answer.
-    pub(super) fn bind_until(&self, (until, generation): (u64, u64)) {
+    /// A body this answer carries may not outlive `until` (ADR-056 D-5).
+    pub(super) fn bind_until(&self, until: crate::node::sessionstream::Expiring) {
         let mut bound = self.until.lock().unwrap_or_else(|e| e.into_inner());
-        *bound = Some(match *bound {
-            Some((earlier, _)) => (earlier.min(until), generation),
-            None => (until, generation),
-        });
+        *bound = Some(until.earliest(bound.take()));
+    }
+
+    /// What every physical write of this answer checks, at its every poll under the store's
+    /// publication fence (`sessionstream::write_checked`): no body it carries is past its
+    /// deadline or its retention basis (`sessionstream::Expiring::check`), so a write the
+    /// peer's flow control held is checked again when it resumes.
+    pub(super) fn unexpired(&self, room: &Digest32, now: u64) -> Result<()> {
+        match &*self.until.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(until) => until.check(&self.store, room, now),
+            None => Ok(()),
+        }
     }
 
     /// Resolve the head a request names to one committed source head of the same room, scope and
