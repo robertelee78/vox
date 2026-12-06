@@ -242,6 +242,10 @@ fn daemon_on(dir: &Path, tag: &str, stdin_lines: &str, listen: &str) -> Daemon {
             dir.join("hold-removal"),
         )
         .env(
+            "VOX_TEST_HOLD_PRIVATE_ANSWER_FILE",
+            dir.join("hold-answer"),
+        )
+        .env(
             "VOX_TEST_HOLD_LENGTHENING_FILE",
             dir.join("hold-lengthening"),
         )
@@ -424,6 +428,24 @@ fn within(secs: u64, done: impl Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(200));
     }
     done()
+}
+
+/// Poll `done` for at most `secs`; once it holds, poll ten seconds more, so that whatever was
+/// still in flight lands and `done`'s own observations see it. Whether it held.
+fn watch(secs: u64, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if done() {
+            let settle = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < settle {
+                done();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    false
 }
 
 fn post(dir: &Path, room: &str, text: &str) {
@@ -1249,6 +1271,316 @@ fn a_member_who_joins_after_messages_expired_catches_up() {
         "PRODUCT: carol shows {owed} expired messages as not received yet: she waits on bodies no \
          member can supply"
     );
+}
+
+/// ADR-056 proof 3: **expired steps are not served.** Alice's node keeps messages a minute and
+/// Session steps six seconds (its own `retention` and `step-retention` files); the room keeps
+/// them, so bob, whom alice trusts with drive, would show anything of hers he is sent. Alice's
+/// removal of what expired is held (as a batch that has not run yet), so every byte stays in her
+/// store past its deadline. After a deadline:
+///
+/// - alice's own `vox room read` and Session page refuse what expired;
+/// - a private page alice prepared for bob (up and connected) before a step's deadline, and
+///   that waited (the test holds it before its first byte, for less than the eight seconds a
+///   connection waits for an answer) until after it, is not written: bob never shows the step,
+///   though the next Session's step reaches him;
+/// - bob, down while a message was written and syncing the room only after its deadline, is not
+///   sent its body: he never shows it, though he catches up past it;
+/// - the step is absent from `vox room sessions` and the Session's page on both nodes.
+///
+/// Mutants, each red on its own claim: `VOX_MUTANT_SYNC_SERVES_EXPIRED` (the sync path without
+/// its deadline check: bob shows the message) and `VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED` (the
+/// private page without its: bob shows the step).
+#[cfg(feature = "test-knobs")]
+#[test]
+#[ignore = "real vox daemons and real minutes (about four); CI runs it in release"]
+fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
+    use vox_core::node::ipc::{Frame, IpcClient, NodeSocket, Request};
+    use vox_core::node::paths::{NodeName, Paths};
+    watchdog::arm();
+    let tmp = tempfile::tempdir().expect("APPARATUS: scratch roots");
+    let (a, b) = pair(tmp.path());
+    // Messages a minute; Session steps six seconds, so that a page held across a step's deadline
+    // waits less than the eight seconds after which a connection that answers nothing is closed.
+    for (file, keep) in [("retention", "default 60\n"), ("step-retention", "default 6\n")] {
+        std::fs::write(a.join("cfg").join(file), keep)
+            .expect("APPARATUS: alice's node retention files");
+    }
+    let alice = daemon(&a, "alice", &format!("{IDENTITY}\n"));
+    let mut bob = Some(daemon(&b, "bob", &format!("{IDENTITY}\n")));
+    attached(&a, "alice");
+    attached(&b, "bob");
+    let (_, bob_fp, _) = vox(&b, &["id"], None);
+    let (ok, out, err) = vox(
+        &a,
+        &["trust", "add", bob_fp.trim(), "--name", "bob", "--drive"],
+        None,
+    );
+    assert!(ok, "PRODUCT (staging): alice's drive grant to bob: {out}{err}");
+    let room = room(&a, &b);
+    let bob_at = listening(&b);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("APPARATUS: runtime");
+    let request = |request: Request| {
+        let paths = Paths::resolve("default", Some(&a), Some(&a.join("cfg")))
+            .expect("APPARATUS: alice's profile paths");
+        let began = Instant::now();
+        loop {
+            let mut client = rt
+                .block_on(IpcClient::open_at(&NodeSocket::one_shot(
+                    paths.account().socket(),
+                    NodeName::parse("default").unwrap(),
+                )))
+                .expect("APPARATUS: alice's control socket");
+            let frame = rt
+                .block_on(client.request(&request))
+                .expect("APPARATUS: alice's reply");
+            if !matches!(&frame, Frame::Error { reason }
+                if reason.contains("refresh") || reason.contains("permissions are still")
+                    || reason.contains("preparing"))
+            {
+                break frame;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(120),
+                "PRODUCT (staging): alice's room did not settle: {frame:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let Frame::Rooms { rooms } = request(Request::Rooms { after: None }) else {
+        panic!("APPARATUS: alice's room listing");
+    };
+    let id = rooms.first().expect("APPARATUS: alice's room").0;
+    // One step of a Session, as a harness's hook writes it.
+    let append = |name: &str, seq: u64, text: &str| {
+        let body =
+            serde_json::json!({"v":1,"session":name,"kind":"reply","seq":seq,"text":text})
+                .to_string();
+        let frame = request(Request::AppendSession {
+            channel_id: id,
+            session_id: name.into(),
+            body,
+        });
+        assert!(
+            matches!(frame, Frame::Appended { .. }),
+            "PRODUCT (staging): alice's step {text} was not saved: {frame:?}"
+        );
+    };
+    // A Session opened and given its first step.
+    let session = |name: &str, text: &str| {
+        let opening = serde_json::json!({"v":1,"type":"session","from":name,
+            "body":"","at":{"session_name":name},"data":{"session":{"harness":"proof"}}})
+        .to_string();
+        let frame = request(Request::Post {
+            channel_id: id,
+            text: opening,
+            card: false,
+        });
+        assert!(
+            matches!(frame, Frame::Ok),
+            "PRODUCT (staging): alice's Session {name} was not opened: {frame:?}"
+        );
+        append(name, 1, text);
+    };
+    // The step texts a node's `vox room session` shows of `name`; nothing while it refuses.
+    let steps = |dir: &Path, name: &str| {
+        let (ok, out, _) = vox(dir, &["room", "session", &room, name, "--raw", "--json"], None);
+        if !ok {
+            return Vec::new();
+        }
+        out.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|row| {
+                row["body"]
+                    .as_str()
+                    .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+            })
+            .filter_map(|body| body["text"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let sessions = |dir: &Path| {
+        let began = Instant::now();
+        loop {
+            let (ok, out, err) = vox(dir, &["room", "sessions", &room, "--json"], None);
+            if ok {
+                break out;
+            }
+            assert!(
+                err.contains("preparing") && began.elapsed() < Duration::from_secs(120),
+                "PRODUCT: vox room sessions: {out}{err}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+
+    // ---- positive control: bob is given alice's messages and her Sessions' steps ----------
+    session("warm-session", "WARM-STEP");
+    post(&a, &room, "WARM-MESSAGE");
+    let warm = within(120, || {
+        steps(&b, "warm-session").iter().any(|t| t == "WARM-STEP")
+            && read(&b, &room).iter().any(|t| t == "WARM-MESSAGE")
+    });
+    assert!(
+        warm,
+        "PRODUCT (staging): bob never showed alice's WARM-STEP and WARM-MESSAGE: {:?} {:?}",
+        steps(&b, "warm-session"),
+        read(&b, &room)
+    );
+
+    // ---- the step: a page alice prepares for bob before its deadline waits past it ----------
+    // Alice's removal of what expires is held from here on, as a batch that has not run yet.
+    std::fs::write(a.join("hold-removal"), b"held").expect("APPARATUS: removal hold");
+    session("expiring-session", "OPEN-STEP");
+    assert!(
+        within(120, || steps(&b, "expiring-session")
+            .iter()
+            .any(|t| t == "OPEN-STEP")),
+        "PRODUCT (staging): bob never showed alice's OPEN-STEP within 120 s: {:?}",
+        steps(&b, "expiring-session")
+    );
+    let held = a.join("hold-answer");
+    std::fs::write(&held, b"held").expect("APPARATUS: private answer hold");
+    let step_at = Instant::now();
+    append("expiring-session", 2, "EXPIRING-STEP");
+    let engaged = held.with_extension("engaged");
+    assert!(
+        within(5, || engaged.exists()),
+        "PRODUCT (staging): alice did not prepare bob a page with EXPIRING-STEP within 5 s"
+    );
+    let prepared = step_at.elapsed();
+    // The step's deadline passes while the page waits; alice's own page refuses it.
+    let refused = within(20, || {
+        !steps(&a, "expiring-session")
+            .iter()
+            .any(|t| t == "EXPIRING-STEP")
+    });
+    assert!(
+        refused,
+        "PRODUCT: alice's node keeps steps six seconds, so her `vox room session` must refuse \
+         EXPIRING-STEP at them: {:?}",
+        steps(&a, "expiring-session")
+    );
+    std::thread::sleep(Duration::from_millis(7_000).saturating_sub(step_at.elapsed()));
+    std::fs::remove_file(&held).expect("APPARATUS: release the private answer hold");
+    assert!(
+        prepared < Duration::from_secs(5) && step_at.elapsed() < Duration::from_secs(8),
+        "APPARATUS: alice's page for bob was held from {prepared:?} to {:?} after the step, not \
+         across its six seconds within the connection's eight: staging not achieved",
+        step_at.elapsed()
+    );
+    session("after-session", "AFTER-STEP");
+    let mut step_seen = Vec::new();
+    let caught_up = watch(120, || {
+        let expiring = steps(&b, "expiring-session");
+        if expiring.iter().any(|t| t == "EXPIRING-STEP") && step_seen.is_empty() {
+            step_seen = expiring;
+        }
+        steps(&b, "after-session").iter().any(|t| t == "AFTER-STEP")
+    });
+    println!(
+        "page held {prepared:?} after the step, released past its six seconds: bob caught up \
+         {caught_up}; shows EXPIRING-STEP {}",
+        !step_seen.is_empty()
+    );
+    assert!(
+        step_seen.is_empty(),
+        "PRODUCT: alice wrote bob a page she prepared before its step's deadline after it: \
+         bob's `vox room session` shows {step_seen:?}"
+    );
+    assert!(
+        caught_up,
+        "PRODUCT (staging): bob never showed AFTER-STEP within 120 s, so his not showing \
+         EXPIRING-STEP proves nothing: {:?}",
+        steps(&b, "after-session")
+    );
+
+    // ---- the message: written while bob is down; alice's removal is still held ------------
+    drop(bob.take());
+    let message_at = Instant::now();
+    post(&a, &room, "EXPIRING-MESSAGE");
+    // A read refuses at the deadline.
+    until(
+        &a,
+        &room,
+        "PRODUCT: alice's node keeps a minute, so EXPIRING-MESSAGE must leave her read at it",
+        90,
+        |t| !t.iter().any(|x| x == "EXPIRING-MESSAGE"),
+    );
+    let gone = message_at.elapsed();
+    assert!(
+        gone >= Duration::from_secs(55),
+        "PRODUCT: alice stopped showing EXPIRING-MESSAGE after {gone:?}, before her minute"
+    );
+    // Bob syncs the room only now, and catches up past the message.
+    bob = Some(daemon_on(
+        &b,
+        "bob-2",
+        &format!("{IDENTITY}\n{ROOMPASS}\n"),
+        &bob_at,
+    ));
+    attached(&b, "bob-2");
+    post(&a, &room, "AFTER-MESSAGE");
+    let mut message_seen = Vec::new();
+    let caught_up = watch(120, || {
+        let shown = read(&b, &room);
+        if shown.iter().any(|t| t == "EXPIRING-MESSAGE") && message_seen.is_empty() {
+            message_seen = shown.clone();
+        }
+        shown.iter().any(|t| t == "AFTER-MESSAGE")
+    });
+    println!(
+        "bob back {gone:?} after the message: caught up {caught_up}; shows EXPIRING-MESSAGE {}",
+        !message_seen.is_empty()
+    );
+    assert!(
+        message_seen.is_empty(),
+        "PRODUCT: alice sent bob the body of a message past its deadline on her node: bob's \
+         `vox room read` shows {message_seen:?}"
+    );
+    assert!(
+        caught_up,
+        "PRODUCT (staging): bob never showed AFTER-MESSAGE within 120 s, so his not showing \
+         EXPIRING-MESSAGE proves nothing: {:?}",
+        read(&b, &room)
+    );
+
+    // ---- absent from the listing and the page -------------------------------------------
+    // Not also after a restart here: on v0.4.42 itself, once bob owes a body alice's node has
+    // expired, a Session opened after both restart shows on neither (reported with ADR-056).
+    for (dir, who) in [(&a, "alice"), (&b, "bob")] {
+        let listed = sessions(dir);
+        let page = steps(dir, "expiring-session");
+        let shown = read(dir, &room);
+        assert!(
+            !listed.contains("EXPIRING-STEP")
+                && !page.iter().any(|t| t == "EXPIRING-STEP")
+                && !shown.iter().any(|t| t == "EXPIRING-MESSAGE"),
+            "PRODUCT: {who} shows what expired: `vox room sessions` {listed}; `vox room \
+             session` {page:?}; `vox room read` {shown:?}"
+        );
+    }
+    for (knob, said) in [
+        (
+            "VOX_MUTANT_SYNC_SERVES_EXPIRED",
+            "VOX_MUTANT_SYNC_SERVES_EXPIRED engaged",
+        ),
+        (
+            "VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED",
+            "VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED engaged",
+        ),
+    ] {
+        if std::env::var_os(knob).is_some() {
+            let logs = std::fs::read_to_string(a.join("daemon-alice.err")).unwrap_or_default();
+            assert!(
+                logs.contains(said),
+                "APPARATUS: {knob} was asked for and alice's node never engaged it"
+            );
+        }
+    }
+    drop((alice, bob));
 }
 
 /// Reads remain usable while ordinary messages expire in a room that is still receiving posts.

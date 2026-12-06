@@ -357,12 +357,15 @@ pub(in crate::node::channel) fn save_expiry_progress(
 }
 
 /// Ordinary TTL candidates are sought independently; fence-only work advances a bounded cursor.
+/// `after`: an age key the TTL seek starts past, so one batch can take several candidates of
+/// the same snapshot (`pending_upgrade::sweep_private`).
 pub(in crate::node::channel) fn next_expired(
     snapshot: &Snapshot,
     sek: &Sek,
     room: &Digest32,
     now: u64,
     expiry: crate::node::retention::Expiry,
+    after: Option<Key>,
 ) -> Result<ExpiryStep> {
     let Some(read) = Read::existing(snapshot, sek, room)? else {
         return Ok(ExpiryStep::Complete);
@@ -372,7 +375,7 @@ pub(in crate::node::channel) fn next_expired(
         if expiry.ttl[kind] == 0 {
             continue;
         }
-        if let Some((key, id)) = read.next(tree, None)? {
+        if let Some((key, id)) = read.next(tree, after)? {
             let base = u64::from_be_bytes(
                 key[..8]
                     .try_into()

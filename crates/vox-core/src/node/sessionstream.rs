@@ -329,6 +329,10 @@ pub(crate) struct Page {
     pub records: Vec<Vec<u8>>,
     pub positions: Vec<u64>,
     pub hints: Vec<Locator>,
+    /// The earliest deadline of the records it carries (ADR-056 D-5), as the serving node
+    /// reckoned it when it prepared the page: no byte of it is written from then on. Never
+    /// carried on the wire.
+    pub until: Option<u64>,
     /// Keeps the daemon-wide reservation alive through durable application.
     pub charge: BufferCharge,
 }
@@ -419,7 +423,20 @@ impl Authority {
         room: &Digest32,
         write: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        self.write_until(store, room, None, write).await
+    }
+
+    /// [`Self::write`], also stopping at `until`, the earliest deadline of what `write` carries
+    /// (`Page::until`): a page prepared before it is not written after it (ADR-056 D-5).
+    async fn write_until<T>(
+        self,
+        store: &crate::node::store::Store,
+        room: &Digest32,
+        until: Option<u64>,
+        write: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         use std::task::Poll;
+        let clock = until.map(|_| crate::time::millis_clock_with_test_skew());
         let mut write = std::pin::pin!(write);
         std::future::poll_fn(|cx| {
             match store.with_publication_fence(|| {
@@ -434,6 +451,11 @@ impl Authority {
                 {
                     return Err(Error::StreamRefused("private authority changed"));
                 }
+                if let (Some(until), Some(clock)) = (until, clock.as_ref()) {
+                    if clock() >= until && !writes_expired() {
+                        return Err(Error::StreamRefused("private Session record expired"));
+                    }
+                }
                 Ok(write.as_mut().poll(cx))
             }) {
                 Ok(result) => result,
@@ -442,6 +464,42 @@ impl Authority {
         })
         .await
     }
+}
+
+/// `VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED` (test-knobs only): a private page prepared before a
+/// record's deadline is written after it, as before ADR-056 D-5; said once, when it first is.
+fn writes_expired() -> bool {
+    #[cfg(feature = "test-knobs")]
+    if std::env::var_os("VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED").is_some() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "vox: VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED engaged: a page is written past its \
+                 deadline"
+            );
+        }
+        return true;
+    }
+    false
+}
+
+/// `test-knobs` hold: while the file `VOX_TEST_HOLD_PRIVATE_ANSWER_FILE` names exists, a served
+/// page that carries records waits before its first byte is written, and marks
+/// `<file>.engaged`: a page prepared, not yet written. Never in a build without the feature.
+async fn answer_held(page: &Page) {
+    #[cfg(feature = "test-knobs")]
+    if let Some(path) = std::env::var_os("VOX_TEST_HOLD_PRIVATE_ANSWER_FILE") {
+        let path = std::path::PathBuf::from(path);
+        if page.records.is_empty() || !path.exists() {
+            return;
+        }
+        let _ = std::fs::write(path.with_extension("engaged"), b"private page held");
+        while path.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    #[cfg(not(feature = "test-knobs"))]
+    let _ = page;
 }
 
 /// Write one served page under the authority it was prepared under (`Authority::write`). The
@@ -459,6 +517,7 @@ pub(crate) async fn answer(
     {
         return Err(Error::SizeLimitExceeded("private Session page records"));
     }
+    answer_held(&page).await;
     let _charge = page.charge;
     let mut e = Encoder::new();
     e.array(6)
@@ -482,7 +541,7 @@ pub(crate) async fn answer(
         .removal_generation
         .ok_or(Error::Profile("private Session authorization missing"))?;
     Authority { removal, trust }
-        .write(store, room, write_frame(send, &wire))
+        .write_until(store, room, page.until, write_frame(send, &wire))
         .await?;
     send.finish()
         .map_err(|_| Error::Unreachable("private Session answer closed"))
@@ -596,6 +655,7 @@ pub(crate) fn read_page(ask: Ask, bytes: &[u8], charge: BufferCharge) -> Result<
         records,
         positions,
         hints,
+        until: None,
         charge,
     })
 }

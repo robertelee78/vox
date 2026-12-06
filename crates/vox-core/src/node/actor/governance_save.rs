@@ -1532,6 +1532,13 @@ impl Node {
         }
         let now = self.now_ms();
         let applying = self.retention_dirty.remove(&room);
+        // ADR-056 D-5: a room with nothing committed, due or partway since its last batch costs
+        // no save; expiry is batched, at most one batch per interval while nothing is left over.
+        // A read the gate cannot make is left to the batch's own steps, which read it again
+        // and keep their own handling of it.
+        if !applying && matches!(channel.retention_batch_due(&store, now.get()), Ok(false)) {
+            return false;
+        }
         let cleanup_now = channel.retention_cleanup_hint();
         let (stage, work) = if applying {
             channel.set_node_retention(self.node_retention.for_room(&room));
@@ -1559,6 +1566,7 @@ impl Node {
                 }
             }
         };
+        channel.begin_retention_batch(now.get());
         drop(channel);
         let continuation = Continuation {
             instance,
