@@ -429,6 +429,7 @@ fn within(secs: u64, done: impl Fn() -> bool) -> bool {
 
 /// Poll `done` for at most `secs`; once it holds, poll ten seconds more, so that whatever was
 /// still in flight lands and `done`'s own observations see it. Whether it held.
+#[cfg(feature = "test-knobs")]
 fn watch(secs: u64, mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
@@ -1322,7 +1323,10 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
         &["trust", "add", bob_fp.trim(), "--name", "bob", "--drive"],
         None,
     );
-    assert!(ok, "PRODUCT (staging): alice's drive grant to bob: {out}{err}");
+    assert!(
+        ok,
+        "PRODUCT (staging): alice's drive grant to bob: {out}{err}"
+    );
     // Bob creates the room, so that alice, a member, shortens only her own node's lifetimes.
     let room = room(&b, &a);
     let bob_at = listening(&b);
@@ -1437,9 +1441,17 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
         warm,
         "PRODUCT (staging): bob never showed alice's WARM-STEP and WARM-MESSAGE: bob's `vox \
          room session` said {:?}; `vox room read` {:?}; alice's `vox room session` said {:?}",
-        vox(&b, &["room", "session", &room, "warm-session", "--raw", "--json"], None),
+        vox(
+            &b,
+            &["room", "session", &room, "warm-session", "--raw", "--json"],
+            None
+        ),
         read(&b, &room),
-        vox(&a, &["room", "session", &room, "warm-session", "--raw", "--json"], None)
+        vox(
+            &a,
+            &["room", "session", &room, "warm-session", "--raw", "--json"],
+            None
+        )
     );
 
     // ---- the step: a page alice prepares for bob before its deadline waits past it ----------
@@ -1541,9 +1553,7 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
     // The page is reckoned under an hour; alice now keeps steps one second.
     set_steps("1");
     let shortened = within(5, || {
-        !steps(&a, "basis-session")
-            .iter()
-            .any(|t| t == "BASIS-STEP")
+        !steps(&a, "basis-session").iter().any(|t| t == "BASIS-STEP")
     });
     std::thread::sleep(Duration::from_millis(7_000).saturating_sub(basis_at.elapsed()));
     std::fs::remove_file(&held).expect("APPARATUS: release the private answer hold");
@@ -1649,7 +1659,12 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
     std::fs::remove_file(a.join("hold-removal")).expect("APPARATUS: release the removal hold");
     drop(alice);
     drop(bob.take());
-    let alice = daemon_on(&a, "alice-2", &format!("{IDENTITY}\n{ROOMPASS}\n"), &alice_at);
+    let alice = daemon_on(
+        &a,
+        "alice-2",
+        &format!("{IDENTITY}\n{ROOMPASS}\n"),
+        &alice_at,
+    );
     bob = Some(daemon_on(
         &b,
         "bob-3",
@@ -1661,9 +1676,11 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
     session("restart-session", "RESTART-STEP");
     let mut shown = Vec::new();
     let reached = within(120, || {
-        [&a, &b]
-            .iter()
-            .all(|dir| steps(dir, "restart-session").iter().any(|t| t == "RESTART-STEP"))
+        [&a, &b].iter().all(|dir| {
+            steps(dir, "restart-session")
+                .iter()
+                .any(|t| t == "RESTART-STEP")
+        })
     });
     for (dir, who) in [(&a, "alice"), (&b, "bob")] {
         let (_, out, err) = vox(dir, &["room", "session", &room, "restart-session"], None);

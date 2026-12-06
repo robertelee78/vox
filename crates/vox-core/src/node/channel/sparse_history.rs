@@ -24,7 +24,9 @@ pub(crate) struct HistoryHeadPage {
 /// A missing local body is not an authenticated expiry claim.
 pub(crate) enum HistoryPayload {
     Missing,
-    BodyNotHeld { payload_len: u64 },
+    BodyNotHeld {
+        payload_len: u64,
+    },
     /// `until`: what the body may not outlive (ADR-056 D-5), checked at each write of it.
     Held {
         payload_len: u64,

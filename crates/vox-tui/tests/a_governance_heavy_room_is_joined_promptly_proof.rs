@@ -192,7 +192,11 @@ fn trust(data: &Path, verb: &str, fp: &str, name: &str) -> bool {
     }
     let (ok, out, err) = vox_once(data, &args(&argv));
     if !ok {
-        eprintln!("[proof] `vox trust {verb}` said: {} {}", out.trim(), err.trim());
+        eprintln!(
+            "[proof] `vox trust {verb}` said: {} {}",
+            out.trim(),
+            err.trim()
+        );
     }
     ok
 }

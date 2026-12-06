@@ -1461,11 +1461,7 @@ impl PendingSession {
         // records for. A Session change does not: a private record saved meanwhile is past
         // `through` and sealed under the current grant, and a removed one needs nothing. A
         // public record placed behind the cursor is found by one more public walk at the end.
-        if self
-            .refresh
-            .as_ref()
-            .is_none_or(|work| work.grant != grant)
-        {
+        if self.refresh.as_ref().is_none_or(|work| work.grant != grant) {
             self.refresh = Some(RefreshWork {
                 grant,
                 public,

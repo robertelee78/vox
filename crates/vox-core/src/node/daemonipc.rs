@@ -2585,7 +2585,10 @@ impl DaemonClient {
         use tokio::io::AsyncWriteExt as _;
         // A failed shutdown leaves the read below to find the connection's end.
         let _ = self.stream.shutdown().await;
-        while crate::node::ipc::read_frame(&mut self.stream).await?.is_some() {}
+        while crate::node::ipc::read_frame(&mut self.stream)
+            .await?
+            .is_some()
+        {}
         Ok(())
     }
 }

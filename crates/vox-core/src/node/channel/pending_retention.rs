@@ -292,7 +292,11 @@ impl ChannelState {
         if self.legacy_cache_only(store)? {
             return Ok(false);
         }
-        if self.historical_retirement.wake_at.is_some_and(|wake| at >= wake) {
+        if self
+            .historical_retirement
+            .wake_at
+            .is_some_and(|wake| at >= wake)
+        {
             return Ok(true);
         }
         let retention = (self.effective_retention(), self.effective_step_retention());

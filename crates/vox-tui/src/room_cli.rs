@@ -7703,9 +7703,7 @@ pub async fn leave(paths: &Paths, room: &str) -> Result<(), AppError> {
                     "vox: left {which}; it had already ended, and this node's copy is deleted"
                 );
             } else {
-                println!(
-                    "vox: left {which}; any required membership notices are queued for peers"
-                );
+                println!("vox: left {which}; any required membership notices are queued for peers");
             }
             if !services.is_empty() {
                 println!(

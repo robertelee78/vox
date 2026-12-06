@@ -500,7 +500,8 @@ impl<'a> Read<'a> {
         let Roots::Legacy(roots) = &self.header.activity.published else {
             return Ok(None);
         };
-        session_tree::Read::snapshot(self.snapshot, self.sek, self.room, KIND).find(roots[slot], key)
+        session_tree::Read::snapshot(self.snapshot, self.sek, self.room, KIND)
+            .find(roots[slot], key)
     }
     pub fn legacy_previous(&self, slot: usize, before: Option<Key>) -> Result<Option<(Key, u64)>> {
         let Roots::Legacy(roots) = &self.header.activity.published else {

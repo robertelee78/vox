@@ -595,8 +595,7 @@ pub(super) fn acknowledge_in(
     if authority_changed {
         state.gaps[at].phase = Phase::Unavailable;
         state.gaps[at].reason =
-            "The original donor or Drive authority changed; this interval was not recovered"
-                .into();
+            "The original donor or Drive authority changed; this interval was not recovered".into();
     }
     let id = state.next_audit;
     state.next_audit = id.checked_add(1).ok_or_else(bad)?;

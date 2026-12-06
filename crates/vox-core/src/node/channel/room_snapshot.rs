@@ -462,7 +462,13 @@ pub(crate) trait ServedRoom {
     /// The lifetimes and fences a served body is judged by, the earliest instant it is judged
     /// at (this node's own reckoning, as its reads use it), and the room key that reads the
     /// generation in force at each write of it.
-    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64, crate::atrest::sek::WeakSek);
+    fn served_expiry(
+        &self,
+    ) -> (
+        crate::node::retention::Expiry,
+        u64,
+        crate::atrest::sek::WeakSek,
+    );
     /// An author frozen by a fork proof (MP-9a): its later history is refused, so nothing of it
     /// is fetched, and its unresolved head is not listed.
     fn history_author_frozen(&self, author: &Digest32) -> bool;
@@ -815,7 +821,13 @@ impl ServedRoom for ChannelState {
     ) -> Result<governance::ContentEligibility> {
         ChannelState::recipient_body_eligibility(self, store, recipient, entry)
     }
-    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64, crate::atrest::sek::WeakSek) {
+    fn served_expiry(
+        &self,
+    ) -> (
+        crate::node::retention::Expiry,
+        u64,
+        crate::atrest::sek::WeakSek,
+    ) {
         (self.expiry(), self.now_hint, self.sek.reader())
     }
     fn history_author_frozen(&self, author: &Digest32) -> bool {
@@ -891,7 +903,13 @@ impl ServedRoom for RoomView<'_> {
             entry,
         )
     }
-    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64, crate::atrest::sek::WeakSek) {
+    fn served_expiry(
+        &self,
+    ) -> (
+        crate::node::retention::Expiry,
+        u64,
+        crate::atrest::sek::WeakSek,
+    ) {
         (
             self.snapshot.expiry,
             self.snapshot.now_hint,

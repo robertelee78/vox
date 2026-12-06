@@ -248,9 +248,7 @@ pub(super) fn advance(writer: &mut Write<'_, '_>) -> Result<bool> {
             published: state.published,
             ..State::default()
         };
-    } else if dirty
-        && ((state.phase == CHECK && state.item.is_none()) || state.phase == TRIM)
-    {
+    } else if dirty && ((state.phase == CHECK && state.item.is_none()) || state.phase == TRIM) {
         // ADR-056 D-2: a new input joins the order in hand, between candidates. Only the
         // ranks it can change are emitted again; nothing emitted before it could be is lost.
         absorb(writer, &mut state)?;

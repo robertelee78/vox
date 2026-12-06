@@ -525,7 +525,11 @@ fn advance_phase(index: &mut Write<'_, '_>, phase: u8) -> Result<()> {
 /// Start the fold of one marked Session (or multipart unit), the first marked after `after`,
 /// else the first. Its mark says a fold has it; a change meanwhile marks it changed again, and
 /// publication then leaves it marked for another fold (`locality::publish`).
-fn start_target(index: &mut Write<'_, '_>, current: (u64, u64), after: Option<Key>) -> Result<bool> {
+fn start_target(
+    index: &mut Write<'_, '_>,
+    current: (u64, u64),
+    after: Option<Key>,
+) -> Result<bool> {
     let next = match after {
         Some(after) => index.canonical_next(Tree::MetadataDirty, Some(after))?,
         None => None,
