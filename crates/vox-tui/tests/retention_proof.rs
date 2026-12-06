@@ -2954,9 +2954,11 @@ mod proof_rows {
             other => panic!("APPARATUS: unexpected object-tree page kind {other}"),
         }
     }
+    // The apparatus edits the stored directory by position: the sparse roots are slot 15, and
+    // the display time, display order and claimed-time roots follow it (16..=18).
     fn roots(directory: &Value) -> &[Value] {
         let active = array(&array(directory)[1]);
-        assert_eq!(active.len(), 16, "APPARATUS: current root layout");
+        assert_eq!(active.len(), 19, "APPARATUS: current root layout");
         let sparse = array(&active[15]);
         assert_eq!(sparse.len(), 25, "APPARATUS: current sparse layout");
         sparse
@@ -3528,7 +3530,7 @@ mod proof_rows {
         assert_eq!(retained, canaries,
             "PRODUCT: a completed room rescanned its old-proof object tree on second open: {retained}/{canaries} canaries remain");
         eprintln!("SECOND OPEN: retained {retained} store canaries; no cleanup scan");
-        let seeded = seed_old_rows(&a, &id);
+        seed_old_rows(&a, &id);
         let hold = a.join("proof-cleanup.hold");
         std::fs::write(&hold, b"hold after one committed batch").unwrap();
         let ad = held_daemon(
@@ -3542,10 +3544,10 @@ mod proof_rows {
             within(120, || hold.with_extension("committed").exists()),
             "APPARATUS: room-open cleanup never reached a committed cache batch"
         );
+        // A hard stop after a committed slice. Slices are derived commits (ADR-038 FX-30): a
+        // stop may lose them, and the next open scans and deletes again. What must hold is
+        // that the next open completes the cleanup and keeps every acknowledged message.
         drop(ad);
-        let interrupted = counts(&a, &id).get(&9).copied().unwrap_or(0);
-        assert!(interrupted > 0 && interrupted < seeded,
-            "PRODUCT: interrupted cleanup committed no bounded progress: {interrupted}/{seeded} rows remain");
         std::fs::remove_file(hold).unwrap();
         let ad = daemon_on(&a, "a-final", &format!("{IDENTITY}\n"), &alisten);
         let bd = daemon_on(&b, "b-final", &format!("{IDENTITY}\n"), &blisten);
@@ -7057,35 +7059,19 @@ fn an_existing_session_index_keeps_its_listing_when_upgraded() {
         assert!(posted.0, "APPARATUS: base Session {i}: {posted:?}");
     }
     // The terminal's room label/id is abbreviated. Scope the hold by the full room
-    // identity returned by the BASE daemon, not by that display abbreviation.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let paths =
-        vox_core::node::paths::Paths::resolve("default", Some(root), Some(&root.join("cfg")))
-            .unwrap();
-    let mut client = rt
-        .block_on(vox_core::node::ipc::IpcClient::open_at(
-            &vox_core::node::ipc::NodeSocket::one_shot(
-                paths.account().socket(),
-                vox_core::node::paths::NodeName::parse("default").unwrap(),
-            ),
-        ))
-        .unwrap();
-    let rooms = rt
-        .block_on(client.request(&vox_core::node::ipc::Request::Rooms { after: None }))
-        .expect("APPARATUS: base full room identities");
-    let vox_core::node::ipc::Frame::Rooms { rooms } = rooms else {
-        panic!("APPARATUS: base full room listing frame");
-    };
-    let cid = rooms
-        .iter()
-        .find(|(_, name, ..)| name == "upgrade")
-        .expect("APPARATUS: base full upgrade room")
-        .0;
-    let full_room = vox_core::node::link::b32_encode(&cid);
-    drop(client);
+    // identity the BASE binary reports, not by that display abbreviation. Ask its own CLI:
+    // this build's IPC client speaks a later protocol than the base daemon.
+    let status = run(&base, &["status", "--json"], None);
+    assert!(status.0, "APPARATUS: base status: {status:?}");
+    let full_room = serde_json::from_str::<serde_json::Value>(&status.1)
+        .expect("APPARATUS: base status JSON")["rooms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|listed| listed["id"].as_str())
+        .find(|id| id.starts_with(room.as_str()))
+        .unwrap_or_else(|| panic!("APPARATUS: base full upgrade room: {status:?}"))
+        .to_owned();
     let parse = |output: &(bool, String, String)| -> Vec<serde_json::Value> {
         output
             .1

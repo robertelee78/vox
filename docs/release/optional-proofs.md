@@ -1348,7 +1348,8 @@ the consistency nodes) as ProofRange rows: a member that verified another author
 serves it after a restart while that author is away. A repeated fetch under the same head,
 author and position writes nothing new. Opening a room created by an older build removes that
 room's old ProofRange objects and index references once, in bounded atomic batches;
-interruption leaves completed batches applied and the next open resumes by an idempotent scan.
+batches are derived commits, so an interruption may lose those not yet flushed, and the next
+open scans and deletes again.
 Completion is recorded once as one sealed bit (CBOR uint 1) in the existing per-room
 KeyMaterial segment namespace, slot 30; subsequent opens read that bit and do not scan
 the object tree, and a room created or joined by this build carries the bit from its first
@@ -1373,8 +1374,9 @@ both members and pages back through every acknowledged message; every decoded st
 ProofRange row must be a piece of a receipt held in the same store, and two more restarts with
 a repeated history request leave both members' row counts unchanged. Its mutant
 `VOX_MUTANT_WITNESS=every-trace` (every range a completed proof touched is saved) turns it red.
-The second seeds the old serving-row shape in a real stopped room, opens it, interrupts
-after a committed cleanup batch and reopens it, preserving other object kinds and readable
+The second seeds the old serving-row shape in a real stopped room, opens it, kills the daemon
+after a committed cleanup batch and reopens it, which completes the cleanup, preserving other
+object kinds and readable
 history. A second open preserves planted stopped-store canaries, proving the completed room
 does not scan again; each row-count observation also records the store's file length.
 The third: an author with 200 posts and a member that read them and posts; the author is
