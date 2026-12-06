@@ -585,7 +585,6 @@ struct LegacyWork {
 struct RefreshWork {
     grant: Digest32,
     public: u64,
-    private: u64,
     through: u64,
     public_after: Option<(u64, u64, Digest32)>,
     private_after: Option<[u8; 64]>,
