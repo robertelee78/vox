@@ -420,7 +420,12 @@ impl State {
         Ok(nodes)
     }
     fn removed_members(&self, event: &Digest32) -> Result<BTreeSet<Digest32>> {
-        let removal = self.history[event].event()?.removal.ok_or_else(bad)?;
+        let removal = self
+            .history
+            .event(event)?
+            .removal
+            .as_ref()
+            .ok_or_else(bad)?;
         self.members_of_computer(removal.target)
     }
     pub(super) fn refresh_removal_pending(&mut self) -> Result<()> {

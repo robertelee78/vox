@@ -5492,12 +5492,12 @@ fn authenticated_group_conflict(
         if control.event()?.group != proposed {
             return Err(Error::SignatureInvalid);
         }
-        match detached.history.entry(id) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(control);
-            }
-            std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &control => {}
-            std::collections::btree_map::Entry::Occupied(_) => return Err(bad()),
+        if detached
+            .history
+            .get(&id)
+            .is_some_and(|held| held != &control)
+        {
+            return Err(bad());
         }
         detached.history.insert(id, control);
     }
@@ -5577,13 +5577,8 @@ fn affected_authority(s: &State) -> Result<Vec<String>> {
                     text_id(&description.fingerprint()?)
                 ));
             }
-            for binding in &event.bindings {
-                let node = binding.verify(&event.author, &event.group)?;
-                affected.insert(format!(
-                    "Covered node {} · {}",
-                    binding.name,
-                    text_id(&node)
-                ));
+            for (binding, node) in event.bindings.iter().zip(s.history.bound(id)?) {
+                affected.insert(format!("Covered node {} · {}", binding.name, text_id(node)));
             }
         }
     }

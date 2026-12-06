@@ -731,11 +731,10 @@ impl Control {
         let author = signer.fingerprint();
         let previous = s
             .history
-            .values()
-            .filter(|r| {
-                r.event().ok().is_some_and(|e| {
-                    e.author == author && Some(e.group) == s.group() && e.roster_revision > 0
-                })
+            .events()
+            .iter()
+            .filter(|(_, e)| {
+                e.author == author && Some(e.group) == s.group() && e.roster_revision > 0
             })
             .max_by_key(|(_, e)| e.sequence);
         let revision = previous
@@ -2561,6 +2560,123 @@ impl IntoIterator for History {
     type IntoIter = std::collections::btree_map::IntoIter<Digest32, Control>;
     fn into_iter(self) -> Self::IntoIter {
         Arc::unwrap_or_clone(self.records).into_iter()
+    }
+}
+impl From<BTreeMap<Digest32, Control>> for History {
+    fn from(records: BTreeMap<Digest32, Control>) -> Self {
+        Self {
+            records: Arc::new(records),
+            kept: Arc::default(),
+        }
+    }
+}
+impl History {
+    fn insert(&mut self, id: Digest32, record: Control) {
+        if self.records.get(&id) == Some(&record) {
+            return;
+        }
+        Arc::make_mut(&mut self.records).insert(id, record);
+        self.kept = Arc::default();
+    }
+    /// Keep only the records of `group`.
+    fn retain_group(&mut self, group: &Digest32) {
+        let events = self.events();
+        if events.len() == self.records.len() && events.values().all(|e| e.group == *group) {
+            return;
+        }
+        let records: BTreeMap<_, _> = self
+            .records
+            .iter()
+            .filter(|(id, _)| events.get(*id).is_some_and(|e| e.group == *group))
+            .map(|(id, r)| (*id, r.clone()))
+            .collect();
+        *self = Self::from(records);
+    }
+    fn read(&self) -> &Read {
+        self.kept.read.get_or_init(|| {
+            let events: BTreeMap<_, _> = self
+                .records
+                .iter()
+                .filter_map(|(id, r)| r.event().ok().map(|e| (*id, e)))
+                .collect();
+            let mut heads: BTreeMap<Digest32, BTreeSet<Digest32>> = BTreeMap::new();
+            for (id, e) in &events {
+                heads.entry(e.group).or_default().insert(*id);
+            }
+            for e in events.values() {
+                if let Some(group) = heads.get_mut(&e.group) {
+                    for h in &e.heads {
+                        group.remove(h);
+                    }
+                }
+            }
+            Read {
+                events,
+                heads: heads
+                    .into_iter()
+                    .map(|(group, ids)| (group, ids.into_iter().collect()))
+                    .collect(),
+            }
+        })
+    }
+    /// Every record, decoded.
+    fn events(&self) -> &BTreeMap<Digest32, ControlEvent> {
+        &self.read().events
+    }
+    fn event(&self, id: &Digest32) -> Result<&ControlEvent> {
+        self.events().get(id).ok_or_else(bad)
+    }
+    /// The node each binding of record `id` binds, in the record's order. Every binding was
+    /// verified when its record entered; one that does not verify leaves its record absent here
+    /// and reads as malformed.
+    fn bound(&self, id: &Digest32) -> Result<&[Digest32]> {
+        self.kept
+            .bound
+            .get_or_init(|| {
+                self.events()
+                    .iter()
+                    .filter_map(|(id, e)| {
+                        e.bindings
+                            .iter()
+                            .map(|b| b.verify(&e.author, &e.group).ok())
+                            .collect::<Option<Vec<_>>>()
+                            .map(|nodes| (*id, nodes))
+                    })
+                    .collect()
+            })
+            .get(id)
+            .map(Vec::as_slice)
+            .ok_or_else(bad)
+    }
+    fn heads(&self, group: Option<Digest32>) -> Vec<Digest32> {
+        group
+            .and_then(|group| self.read().heads.get(&group))
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// The authority derived from these records under `key`, derived by `derive` only when
+    /// these records have not been derived under it.
+    fn derived(
+        &self,
+        key: Digest32,
+        derive: impl FnOnce() -> Result<Authority>,
+    ) -> Result<Authority> {
+        {
+            let mut kept = lock(&self.kept.derived);
+            if let Some(at) = kept.iter().position(|(k, _)| *k == key) {
+                let entry = kept.remove(at);
+                let derived = entry.1.clone();
+                kept.push(entry);
+                return Ok(derived);
+            }
+        }
+        let derived = derive()?;
+        let mut kept = lock(&self.kept.derived);
+        if kept.len() >= DERIVED_CAPACITY {
+            kept.remove(0);
+        }
+        kept.push((key, derived.clone()));
+        Ok(derived)
     }
 }
 
