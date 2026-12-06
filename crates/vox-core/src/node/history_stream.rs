@@ -204,6 +204,7 @@ pub(crate) async fn serve(
                 }
             };
             receipt_pending = receipt;
+            let clock = crate::time::clock_with_test_skew();
             for frame in &frames {
                 // Each frame is authorized again before it goes, as each was before it was
                 // written when answers streamed: a revoked snapshot (poisoned, locked or closed
@@ -212,7 +213,13 @@ pub(crate) async fn serve(
                     hand.abort(abort_code(&error));
                     return Err(error);
                 }
-                hand.write(frame).await?;
+                // A body it carries is checked at the write's every poll (ADR-056 D-5): a
+                // write the asker's flow control holds past the body's deadline, or past a
+                // change of the room's retention, stops there.
+                hand.write_checked(frame, &served.store, || {
+                    served.unexpired(&preamble.room, clock())
+                })
+                .await?;
             }
             hand.finish()?;
             Ok(status)

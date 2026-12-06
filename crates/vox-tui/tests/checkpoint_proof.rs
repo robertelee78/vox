@@ -424,8 +424,10 @@ fn a_disappearing_room_reopens_and_a_newcomer_syncs_it() {
 /// backlog with a checkpoint (production: ten minutes).
 const QUIET_IDLE_SECS: u64 = 3;
 /// Answered `vox status --json` reads, a second apart, over which a quiet room is watched once its
-/// last message has expired: several idle intervals.
-const QUIET_READS: usize = 20;
+/// last message has expired: the minute within which an expired message is removed from the
+/// store (ADR-056 D-5: removal is batched), the idle interval that then closes it with a
+/// checkpoint, and [`QUIET_STILL`].
+const QUIET_READS: usize = 60 + QUIET_IDLE_SECS as usize + QUIET_STILL;
 /// The last reads over which the quiet room's feed must not change: three idle intervals and
 /// their retention turns.
 const QUIET_STILL: usize = 12;

@@ -61,6 +61,31 @@ impl Private {
         result
     }
 
+    /// [`Self::write`], running `still` before its every poll under the store's publication
+    /// fence (`sessionstream::write_checked`): a frame whose write the peer's flow control held
+    /// is checked again when it resumes, and no byte of it goes once `still` fails.
+    pub(super) async fn write_checked(
+        &mut self,
+        bytes: &[u8],
+        store: &crate::node::store::Store,
+        still: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let fence = Arc::clone(&self.fence);
+        let result = tokio::select! {
+            biased;
+            () = fence.retired() => Err(Error::Unreachable("history request cancelled")),
+            result = crate::node::sessionstream::write_checked(
+                store,
+                still,
+                write_frame(&mut self.send, bytes),
+            ) => result,
+        };
+        if let Err(error) = &result {
+            self.abort(error_code(error));
+        }
+        result
+    }
+
     /// One frame of at most `remaining_wire` bytes with its prefix, of one of `expected_tags`.
     pub(super) async fn read(
         &mut self,

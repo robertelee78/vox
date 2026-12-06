@@ -1287,12 +1287,16 @@ fn a_member_who_joins_after_messages_expired_catches_up() {
 /// - a page alice prepared for bob under one step lifetime, and that waited while she shortened
 ///   her own (`vox room retention --steps`, a member keeping less than the room) until the step
 ///   is past the shorter one, is not written: bob never shows that step either;
-/// - the step is absent from `vox room sessions` and the Session's page on both nodes.
+/// - the step is absent from `vox room sessions` and the Session's page on both nodes, also
+///   after both restart, and a Session alice opens then shows its step on both nodes, though bob
+///   owes the body of a message alice expired.
 ///
 /// Mutants, each red on its own claim: `VOX_MUTANT_SYNC_SERVES_EXPIRED` (the sync path without
 /// its deadline check: bob shows the message), `VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED` (the
-/// private page without its: bob shows the step) and `VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED`
-/// (the page not checked against the retention in force: bob shows the shortened step).
+/// private page without its: bob shows the step), `VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED`
+/// (the page not checked against the retention in force: bob shows the shortened step) and
+/// `VOX_MUTANT_CONTROL_WAITS_FOR_BODY` (bob's Session controls wait for alice's feed to pass the
+/// body she never served: the Session opened after the restart never shows).
 #[cfg(feature = "test-knobs")]
 #[test]
 #[ignore = "real vox daemons and real minutes (about four); CI runs it in release"]
@@ -1622,21 +1626,64 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
         read(&b, &room)
     );
 
-    // ---- absent from the listing and the page -------------------------------------------
-    // Not also after a restart here: on v0.4.42 itself, once bob owes a body alice's node has
-    // expired, a Session opened after both restart shows on neither (reported with ADR-056).
+    // ---- absent from the listing and the page, also after both restart ------------------
+    let absent = |stage: &str| {
+        for (dir, who) in [(&a, "alice"), (&b, "bob")] {
+            let listed = sessions(dir);
+            let page = steps(dir, "expiring-session");
+            let shown = read(dir, &room);
+            assert!(
+                !listed.contains("EXPIRING-STEP")
+                    && !page.iter().any(|t| t == "EXPIRING-STEP")
+                    && !shown.iter().any(|t| t == "EXPIRING-MESSAGE"),
+                "PRODUCT: {who} shows what expired {stage}: `vox room sessions` {listed}; \
+                 `vox room session` {page:?}; `vox room read` {shown:?}"
+            );
+        }
+    };
+    absent("before a restart");
+    // Bob now owes the body of a message alice's node has expired. Both restart, and a
+    // Session alice opens then must still reach both nodes' `vox room session`.
+    let alice_at = listening(&a);
+    // Alice's removal is held no longer: her node prunes what expired, as a node does.
+    std::fs::remove_file(a.join("hold-removal")).expect("APPARATUS: release the removal hold");
+    drop(alice);
+    drop(bob.take());
+    let alice = daemon_on(&a, "alice-2", &format!("{IDENTITY}\n{ROOMPASS}\n"), &alice_at);
+    bob = Some(daemon_on(
+        &b,
+        "bob-3",
+        &format!("{IDENTITY}\n{ROOMPASS}\n"),
+        &bob_at,
+    ));
+    attached(&a, "alice-2");
+    attached(&b, "bob-3");
+    session("restart-session", "RESTART-STEP");
+    let mut shown = Vec::new();
+    let reached = within(120, || {
+        [&a, &b]
+            .iter()
+            .all(|dir| steps(dir, "restart-session").iter().any(|t| t == "RESTART-STEP"))
+    });
     for (dir, who) in [(&a, "alice"), (&b, "bob")] {
-        let listed = sessions(dir);
-        let page = steps(dir, "expiring-session");
-        let shown = read(dir, &room);
+        let (_, out, err) = vox(dir, &["room", "session", &room, "restart-session"], None);
+        shown.push(format!("{who}: {out}{err}"));
+    }
+    if std::env::var_os("VOX_MUTANT_CONTROL_WAITS_FOR_BODY").is_some() {
+        let logs = std::fs::read_to_string(b.join("daemon-bob-3.err")).unwrap_or_default();
         assert!(
-            !listed.contains("EXPIRING-STEP")
-                && !page.iter().any(|t| t == "EXPIRING-STEP")
-                && !shown.iter().any(|t| t == "EXPIRING-MESSAGE"),
-            "PRODUCT: {who} shows what expired: `vox room sessions` {listed}; `vox room \
-             session` {page:?}; `vox room read` {shown:?}"
+            logs.contains("VOX_MUTANT_CONTROL_WAITS_FOR_BODY engaged"),
+            "APPARATUS: VOX_MUTANT_CONTROL_WAITS_FOR_BODY was asked for and bob's node never \
+             engaged it"
         );
     }
+    assert!(
+        reached,
+        "PRODUCT: a Session alice opened after both restarted never showed RESTART-STEP on \
+         both nodes within 120 s:\n{}",
+        shown.join("\n")
+    );
+    absent("after both restarted");
     for (knob, said) in [
         (
             "VOX_MUTANT_SYNC_SERVES_EXPIRED",

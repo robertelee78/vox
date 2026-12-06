@@ -403,8 +403,7 @@ impl PendingUpgrade {
             records: Vec::new(),
             positions: Vec::new(),
             hints: Vec::new(),
-            until: None,
-            basis: None,
+            expiring: None,
             charge,
         };
         let mut wire_bytes = PAGE_OVERHEAD;
@@ -468,7 +467,7 @@ impl PendingUpgrade {
                             break;
                         }
                         wire_bytes += wire.len() + 16;
-                        page.until = earliest(page.until, deadline(&saved, self.retention));
+                        page.expiring = Some(self.expiring(&saved).earliest(page.expiring));
                         page.positions.push(id);
                         page.records.push(wire);
                     }
@@ -541,26 +540,23 @@ impl PendingUpgrade {
                         break;
                     }
                     wire_bytes += wire.len() + 16;
-                    page.until = earliest(page.until, deadline(&saved, self.retention));
+                    page.expiring = Some(self.expiring(&saved).earliest(page.expiring));
                     page.cursor.after = position.id;
                     page.positions.push(position.id);
                     page.records.push(wire);
                 }
             }
         }
-        if !page.records.is_empty() {
-            // The retention generation its deadlines were reckoned under: its every write
-            // checks it is still the room's (`sessionstream::Authority`).
-            page.basis = Some((self.sek.clone(), self.retention.generation));
-        }
         Ok(page)
     }
-}
 
-/// The earlier of two record deadlines (`None`: kept forever).
-fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
+    /// What `saved`'s bytes may not outlive on a page (`sessionstream::Expiring`): its deadline
+    /// under the lifetimes this serve reads with, and their generation, checked at each write.
+    fn expiring(&self, saved: &Stored) -> crate::node::sessionstream::Expiring {
+        crate::node::sessionstream::Expiring {
+            until: deadline(saved, self.retention).unwrap_or(u64::MAX),
+            generation: self.retention.generation,
+            sek: self.sek.clone(),
+        }
     }
 }

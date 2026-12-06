@@ -329,14 +329,10 @@ pub(crate) struct Page {
     pub records: Vec<Vec<u8>>,
     pub positions: Vec<u64>,
     pub hints: Vec<Locator>,
-    /// The earliest deadline of the records it carries (ADR-056 D-5), as the serving node
-    /// reckoned it when it prepared the page: no byte of it is written from then on. Never
-    /// carried on the wire.
-    pub until: Option<u64>,
-    /// The room key and the retention generation `until` was reckoned under: a page whose
-    /// expiry basis changed (a lifetime shortened or a lengthening's fence moved) before it is
-    /// written is refused, and the peer's next ask prepares it again. Never on the wire.
-    pub basis: Option<(crate::atrest::sek::WeakSek, u64)>,
+    /// What the records it carries may not outlive, as the serving node reckoned it when it
+    /// prepared the page (ADR-056 D-5): no byte of it is written once past it, and the peer's
+    /// next ask prepares it again. `None` for a page with no records.
+    pub expiring: Option<Expiring>,
     /// Keeps the daemon-wide reservation alive through durable application.
     pub charge: BufferCharge,
 }
@@ -427,24 +423,22 @@ impl Authority {
         room: &Digest32,
         write: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        self.write_until(store, room, (None, None), write).await
+        self.write_until(store, room, None, write).await
     }
 
-    /// [`Self::write`], also stopping at `until`, the earliest deadline of what `write` carries
-    /// (`Page::until`), and once the room's retention generation is no longer `basis`'s: a
-    /// page prepared before either is not written after it (ADR-056 D-5).
+    /// [`Self::write`], also stopping once what `write` carries is past `expiring`
+    /// ([`Expiring::check`]): a page prepared before is not written after (ADR-056 D-5).
     async fn write_until<T>(
         self,
         store: &crate::node::store::Store,
         room: &Digest32,
-        (until, basis): (Option<u64>, Option<(crate::atrest::sek::WeakSek, u64)>),
+        expiring: Option<Expiring>,
         write: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        use std::task::Poll;
-        let clock = until.map(|_| crate::time::millis_clock_with_test_skew());
-        let mut write = std::pin::pin!(write);
-        std::future::poll_fn(|cx| {
-            match store.with_publication_fence(|| {
+        let clock = crate::time::millis_clock_with_test_skew();
+        write_checked(
+            store,
+            || {
                 if crate::node::channel::governance::removal_generation(store, room)?
                     != self.removal
                 {
@@ -456,33 +450,86 @@ impl Authority {
                 {
                     return Err(Error::StreamRefused("private authority changed"));
                 }
-                if let (Some(until), Some(clock)) = (until, clock.as_ref()) {
-                    if clock() >= until && !writes_expired() {
-                        return Err(Error::StreamRefused("private Session record expired"));
-                    }
+                match &expiring {
+                    Some(expiring) => expiring.check(store, room, clock()),
+                    None => Ok(()),
                 }
-                if let Some((sek, generation)) = &basis {
-                    let current = sek.with(|sek| {
-                        crate::node::channel::pending_retention::retention_generation(
-                            store, sek, room,
-                        )
-                    })?;
-                    if current != *generation && !basis_unchecked() {
-                        return Err(Error::StreamRefused("private Session retention changed"));
-                    }
-                }
-                Ok(write.as_mut().poll(cx))
-            }) {
-                Ok(result) => result,
-                Err(error) => Poll::Ready(Err(error)),
-            }
-        })
+            },
+            write,
+        )
         .await
     }
 }
 
-/// `VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED` (test-knobs only): a private page prepared under one
-/// retention policy is written under a shorter one, its old deadline kept; said once.
+/// Drive `write`, running `still` under the store's publication fence before its every poll, so
+/// that no byte goes to the stream once `still` fails: a write blocked by the peer's flow control
+/// and resumed later is checked again when it resumes. The one way an output that may expire or
+/// lose its authority is written: a private page (`Authority`) and a history answer to a peer
+/// (`history_stream::serve`).
+pub(crate) async fn write_checked<T>(
+    store: &crate::node::store::Store,
+    mut still: impl FnMut() -> Result<()>,
+    write: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    use std::task::Poll;
+    let mut write = std::pin::pin!(write);
+    std::future::poll_fn(|cx| {
+        match store.with_publication_fence(|| {
+            still()?;
+            Ok(write.as_mut().poll(cx))
+        }) {
+            Ok(result) => result,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    })
+    .await
+}
+
+/// What prepared output's bytes may not outlive (ADR-056 D-5): the earliest deadline of the
+/// records or bodies it carries (`u64::MAX`: kept forever) and the retention generation that
+/// deadline was reckoned under, with the room key to read the generation in force. Never on the
+/// wire.
+#[derive(Clone)]
+pub(crate) struct Expiring {
+    pub(crate) until: u64,
+    pub(crate) generation: u64,
+    pub(crate) sek: crate::atrest::sek::WeakSek,
+}
+
+impl Expiring {
+    /// The earlier of two deadlines reckoned under one generation.
+    pub(crate) fn earliest(self, other: Option<Self>) -> Self {
+        match other {
+            Some(other) if other.until < self.until => other,
+            _ => self,
+        }
+    }
+
+    /// Refuse once `now` reaches the deadline or the room's retention generation is no longer
+    /// the one it was reckoned under (a lifetime shortened, a lengthening's fence moved). Run
+    /// under the store's publication fence ([`write_checked`]).
+    pub(crate) fn check(
+        &self,
+        store: &crate::node::store::Store,
+        room: &Digest32,
+        now: u64,
+    ) -> Result<()> {
+        if now >= self.until && !writes_expired() {
+            return Err(Error::StreamRefused("record expired"));
+        }
+        let current = self.sek.with(|sek| {
+            crate::node::channel::pending_retention::retention_generation(store, sek, room)
+        })?;
+        if current != self.generation && !basis_unchecked() {
+            return Err(Error::StreamRefused("retention changed"));
+        }
+        Ok(())
+    }
+}
+
+/// `VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED` (test-knobs only): prepared output (a private page,
+/// a peer's history answer) is written under a changed retention, its old deadline kept; said
+/// once.
 fn basis_unchecked() -> bool {
     #[cfg(feature = "test-knobs")]
     if std::env::var_os("VOX_MUTANT_PRIVATE_PAGE_BASIS_UNCHECKED").is_some() {
@@ -498,8 +545,8 @@ fn basis_unchecked() -> bool {
     false
 }
 
-/// `VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED` (test-knobs only): a private page prepared before a
-/// record's deadline is written after it, as before ADR-056 D-5; said once, when it first is.
+/// `VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED` (test-knobs only): prepared output (a private page,
+/// a peer's history answer) is written past its deadline, as before ADR-056 D-5; said once.
 fn writes_expired() -> bool {
     #[cfg(feature = "test-knobs")]
     if std::env::var_os("VOX_MUTANT_PRIVATE_PAGE_WRITES_EXPIRED").is_some() {
@@ -573,7 +620,7 @@ pub(crate) async fn answer(
         .removal_generation
         .ok_or(Error::Profile("private Session authorization missing"))?;
     Authority { removal, trust }
-        .write_until(store, room, (page.until, page.basis), write_frame(send, &wire))
+        .write_until(store, room, page.expiring, write_frame(send, &wire))
         .await?;
     send.finish()
         .map_err(|_| Error::Unreachable("private Session answer closed"))
@@ -687,8 +734,7 @@ pub(crate) fn read_page(ask: Ask, bytes: &[u8], charge: BufferCharge) -> Result<
         records,
         positions,
         hints,
-        until: None,
-        basis: None,
+        expiring: None,
         charge,
     })
 }
