@@ -120,6 +120,10 @@ struct Inner {
     /// The kept nodes this daemon's start is attaching and has not finished with (#666): listed
     /// as attaching from the moment the daemon serves, so a hook asking then is told the truth.
     starting: Mutex<BTreeSet<NodeName>>,
+    /// Nodes a rename stopped, whose folder `vox node rename` is moving: a node list does not
+    /// make one Ready again meanwhile, or the move would carry off a running node. An explicit
+    /// unlock of the name (the rename's own, or its restore) ends this.
+    renaming: Mutex<BTreeSet<NodeName>>,
     /// Each node's joins of its sessions' rooms under way (ADR-029 RB-3).
     joins: Mutex<BTreeMap<NodeName, Arc<vox_core::node::room_join::Joins>>>,
     room_decisions: Mutex<BTreeMap<String, (std::time::Instant, bool, crate::room_map::Snapshot)>>,
@@ -921,6 +925,7 @@ impl Router {
                     proxy,
                     keep_file: tokio::sync::Mutex::new(()),
                     starting: Mutex::new(BTreeSet::new()),
+                    renaming: Mutex::new(BTreeSet::new()),
                     sink,
                     posting: tokio::sync::Mutex::default(),
                     session_holds_wake: Arc::new(tokio::sync::Notify::new()),
@@ -1451,14 +1456,15 @@ impl Router {
                 if slots.get(&name).is_none() && lock(&self.inner.starting).contains(&name) {
                     info.state = NodeState::Attaching;
                 }
-                // A node not attached: its public fingerprint file, for display only (P8).
+                // A node not attached: its public fingerprint file, for display only (P8). Only
+                // read: a node renamed or removed since `nodes_on_disk` must not get its folder
+                // made again by this look.
                 if info.fingerprint.is_none() {
                     info.fingerprint = self
                         .inner
                         .account
-                        .node_paths(&name)
-                        .ok()
-                        .and_then(|p| p.shown_fingerprint());
+                        .node_paths_as_they_are(&name)
+                        .shown_fingerprint();
                 }
                 info
             })
@@ -1484,6 +1490,9 @@ impl Router {
         let mut nodes = self.nodes();
         for info in &mut nodes {
             if info.state == NodeState::Detached {
+                if lock(&self.inner.renaming).contains(&info.name) {
+                    continue;
+                }
                 if self.no_passphrase(&info.name)? {
                     *info = self
                         .want(
@@ -1561,6 +1570,7 @@ impl Router {
         rooms: Vec<Zeroizing<String>>,
         anchors: Vec<String>,
     ) -> Result<(NodeInfo, Vec<String>), Refusal> {
+        lock(&self.inner.renaming).remove(node);
         if matches!(keep, Some(KeepSource::Keychain(_))) {
             return self
                 .keep_in_keychain(node, passphrase, rooms, anchors)
@@ -6067,9 +6077,14 @@ impl Dispatch for Router {
                 }
             }
             DaemonRequest::DetachForRename { node } => {
+                // Reserved before the slot frees, so no node list makes it Ready in between.
+                lock(&self.inner.renaming).insert(node.clone());
                 match self.detach(&node, DetachCause::Rename).await {
                     Ok(()) => DaemonFrame::Ok,
-                    Err(r) => refused(r),
+                    Err(r) => {
+                        lock(&self.inner.renaming).remove(&node);
+                        refused(r)
+                    }
                 }
             }
             DaemonRequest::Unkeep { node } => match self.unkeep(&node).await {

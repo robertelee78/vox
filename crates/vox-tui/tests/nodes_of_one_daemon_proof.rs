@@ -3742,19 +3742,16 @@ fn computer_pairing_uses_an_anchor_without_room_membership_and_reconnects() {
     let fresh: serde_json::Value = serde_json::from_str(&fresh_stdout).unwrap_or_else(|error| {
         panic!("PRODUCT: fresh preview returned unreadable JSON: {error}: {fresh_stdout}")
     });
-    let fresh_operation = fresh["pairing"]["operation_id"]
-        .as_str()
-        .filter(|operation| !operation.is_empty())
-        .unwrap_or_else(|| {
-            panic!("PRODUCT: fresh preview omitted its authenticated operation: {fresh}")
-        });
+    // Both computers already belong to this group, so the authenticated code synchronizes that
+    // membership instead of proposing another enrollment (docs/manual/keyring.md): the person
+    // sees this computer, the code's computer as a member, and no operation awaiting approval.
     assert!(
         fresh["this_computer"] == fresh_local
-            && fresh["pairing"]["peer"] == fresh_peer
-            && fresh["pairing"]["approved_here"] == false
-            && fresh["pairing"]["approved_there"] == false
-            && fresh["pairing"]["expires_ms"] == fresh_invitation["invite_expires_ms"],
-        "PRODUCT: the fresh command did not show its exact authenticated, still-unapproved invitation: {fresh}"
+            && fresh["pairing"].is_null()
+            && fresh["computers"]
+                .as_array()
+                .is_some_and(|members| members.contains(&fresh_peer)),
+        "PRODUCT: the fresh command did not show its authenticated same-group synchronization: {fresh}"
     );
     let retained_miss = application_toward(&a, &b_id);
     assert!(
@@ -3762,7 +3759,6 @@ fn computer_pairing_uses_an_anchor_without_room_membership_and_reconnects() {
             && matches!(retained_miss["convergence_state"].as_str(), Some("expired" | "repaired-late")),
         "PRODUCT: fresh pairing erased or renewed the old ordinary miss instead of retaining its history (a real ordinary exchange may repair it): before {old_miss}; after {retained_miss}"
     );
-    computer(&a, &["cancel", fresh_operation]);
     computer(&b, &["cancel", &fresh_invite_id]);
     let mut late_grants = applied_grants.clone();
     late_grants.push((late.as_str(), "read"));
