@@ -3728,6 +3728,319 @@ fn session_steps_expire_after_two_days_unless_the_admin_chose_otherwise() {
     drop(daemon);
 }
 
+/// **ADR-056 Proof 4 — a removal during an activity pass, with a kill, loses nothing and breaks
+/// nothing** (invariant 6). A Session holds a waiting approval and 40 older steps, kept a few
+/// seconds and expired with their removal held (apparatus), then 40 steps kept for an hour. A
+/// repair pass of the activity index is staged and held after its first step, which covers the
+/// approval (apparatus, `VOX_TEST_ACTIVITY_PASS_FILE`). The removal is released: the approval
+/// and the older steps leave while the pass is held. The daemon is killed there (SIGKILL),
+/// started with the pass held at its switch, killed there, and started free. Then the room's
+/// waiting count is 0 and not catching up, the Session's page shows all 40 kept steps and none
+/// that expired, unmarked, and the room reads. Mutant `VOX_MUTANT_D56_COPY_SKIPS_REMOVALS` (the
+/// pass's copy keeps a fact removed after it covered it): red on the removed approval still
+/// counted as waiting.
+#[cfg(feature = "test-knobs")]
+#[test]
+#[ignore = "real daemon killed twice, test-knobs; run in release"]
+fn a_removal_during_an_activity_pass_with_a_kill_loses_nothing() {
+    use vox_core::node::ipc::{Frame, IpcClient, NodeSocket, Request};
+    use vox_core::node::paths::{NodeName, Paths};
+    watchdog::arm();
+    test_knobs::require(&[
+        "VOX_TEST_ACTIVITY_PASS_FILE",
+        "VOX_TEST_HOLD_RETENTION_REMOVAL_FILE",
+    ]);
+    let scratch = tempfile::tempdir().expect("APPARATUS: pass profile");
+    let dir = scratch.path();
+    std::fs::create_dir_all(dir.join("cfg")).expect("APPARATUS: pass config");
+    let keychain = attach::keychain(dir);
+    let pass = dir.join("activity-pass");
+    let hold = dir.join("hold-removal");
+    let command = || {
+        let mut cmd = Command::new(VOX);
+        cmd.env("VOX_DATA_DIR", dir)
+            .env("VOX_CONFIG_DIR", dir.join("cfg"))
+            .env("VOX_TEST_KEYCHAIN", &keychain)
+            .env("VOX_PROXY", "127.0.0.1:0")
+            .env("VOX_IDENTITY_PASSPHRASE", IDENTITY)
+            .env("VOX_TEST_ACTIVITY_PASS_FILE", &pass)
+            .env("VOX_TEST_HOLD_RETENTION_REMOVAL_FILE", &hold)
+            .env_remove("VOX_NODE")
+            .env_remove("VOX_ROOM");
+        cmd
+    };
+    let run = |args: &[&str], input: Option<&str>| {
+        let mut child = command()
+            .args(args)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("APPARATUS: pass CLI");
+        if let Some(input) = input {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().expect("APPARATUS: pass CLI output");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (ok, out, err) = run(&["id"], None);
+    assert!(ok, "APPARATUS: protected node: {out}{err}");
+    let launch = |tag: &str| {
+        let log = std::fs::File::create(dir.join(format!("{tag}.log"))).unwrap();
+        let mut child = command()
+            .args(["daemon", "--listen", "127.0.0.1:0"])
+            .envs(std::env::vars().filter(|(k, _)| k.starts_with("VOX_MUTANT_D56_")))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .expect("APPARATUS: pass daemon");
+        writeln!(child.stdin.take().unwrap(), "{IDENTITY}").unwrap();
+        let daemon = Daemon(child);
+        let began = Instant::now();
+        loop {
+            let (ok, out, _) = run(&["status", "--json"], None);
+            if ok
+                && serde_json::from_str::<serde_json::Value>(&out)
+                    .is_ok_and(|v| v["status"] == "Ready")
+            {
+                break;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "PRODUCT (staging): the {tag} daemon was not Ready within 60 s: {out}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        daemon
+    };
+    // The daemon's log line `said`, within `secs`, or a red naming the staging not reached.
+    let said = |tag: &str, what: &str, secs: u64, nudge: &dyn Fn()| {
+        let began = Instant::now();
+        loop {
+            let log = std::fs::read_to_string(dir.join(format!("{tag}.log"))).unwrap_or_default();
+            if log.contains(what) {
+                println!("[daemon {tag}] {what}");
+                return;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(secs),
+                "APPARATUS: staging not reached: the {tag} daemon never said {what:?}:\n{log}"
+            );
+            nudge();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let mut daemon = launch("first");
+    let paths = Paths::resolve("default", Some(dir), Some(&dir.join("cfg"))).unwrap();
+    let socket = NodeSocket::one_shot(
+        paths.account().socket(),
+        NodeName::parse("default").unwrap(),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let request = |request: Request| {
+        let mut client = rt
+            .block_on(IpcClient::open_at(&socket))
+            .expect("APPARATUS: room IPC");
+        let began = Instant::now();
+        loop {
+            let reply = rt
+                .block_on(client.request(&request))
+                .expect("APPARATUS: room IPC reply");
+            // A room reopened after a kill prepares its saved history first.
+            if !matches!(&reply, Frame::Error { reason } if
+                reason.contains("permissions are still being read") ||
+                reason.contains("room governance is refreshing") ||
+                reason.contains("preparing its saved history"))
+            {
+                return reply;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(120),
+                "PRODUCT: the room was not ready 120 s after its daemon started: {reply:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let (ok, out, err) = run(
+        &["room", "create", "--name", "pass", "--passphrase-file", "-"],
+        Some("pass room passphrase\n"),
+    );
+    assert!(ok, "PRODUCT (staging): create the room: {out}{err}");
+    let Frame::Rooms { rooms } = request(Request::Rooms { after: None }) else {
+        panic!("APPARATUS: rooms did not return a listing");
+    };
+    let cid = rooms
+        .iter()
+        .find(|(_, label, ..)| label == "pass")
+        .expect("PRODUCT (staging): the room is listed")
+        .0;
+    let room = vox_core::node::link::b32_encode(&cid);
+    let steps = |secs: u64| {
+        let (ok, out, err) = run(&["room", "retention", &room, "--steps", &secs.to_string()], None);
+        assert!(ok, "PRODUCT (staging): keep steps {secs} s: {out}{err}");
+        let began = Instant::now();
+        loop {
+            let (ok, status, _) = run(&["status", "--json"], None);
+            if ok
+                && serde_json::from_str::<serde_json::Value>(&status).is_ok_and(|s| {
+                    s["rooms"].as_array().is_some_and(|r| {
+                        r.iter()
+                            .any(|r| r["id"] == room && r["step_retention"] == secs)
+                    })
+                })
+            {
+                return;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(120),
+                "PRODUCT (staging): the room never kept steps {secs} s: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let append = |body: serde_json::Value| {
+        let result = request(Request::AppendSession {
+            channel_id: cid,
+            session_id: "p4".to_owned(),
+            body: body.to_string(),
+        });
+        assert!(
+            matches!(result, Frame::Appended { .. }),
+            "PRODUCT (staging): a Session append: {result:?}"
+        );
+    };
+    let waiting = || match request(Request::SessionsWaiting { channel_id: cid }) {
+        Frame::SessionsWaiting {
+            waiting,
+            catching_up,
+        } => (waiting, catching_up),
+        other => panic!("PRODUCT: the room's waiting count was not answered: {other:?}"),
+    };
+    // A waiting approval and 40 older steps, expired with their removal held.
+    steps(6);
+    std::fs::write(&hold, b"hold removal").unwrap();
+    append(serde_json::json!({"v":1,"type":"session","from":"p4","body":"",
+        "at":{"session_name":"P4-SESSION"},"data":{"session":{"harness":"adr056-p4"}}}));
+    append(serde_json::json!({"v":1,"session":"p4","kind":"approval","seq":1,
+        "ref":"call-1","occurrence":"o-1","input":"P4-ASK"}));
+    for i in 0..40 {
+        append(serde_json::json!({"v":1,"session":"p4","kind":"reply","seq":2 + i,
+            "text":format!("P4-OLD-{i}")}));
+    }
+    let posted = Instant::now();
+    let began = Instant::now();
+    while waiting() != (1, false) {
+        assert!(
+            began.elapsed() < Duration::from_secs(120),
+            "PRODUCT (staging): the approval was never counted as waiting: {:?}",
+            waiting()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(8).saturating_sub(posted.elapsed()));
+    // 40 steps kept an hour.
+    steps(3600);
+    for i in 0..40 {
+        append(serde_json::json!({"v":1,"session":"p4","kind":"reply","seq":100 + i,
+            "text":format!("P4-KEPT-{i}")}));
+    }
+    // A pass held after its first step, which covers the approval.
+    std::fs::write(&pass, "repair\nhold 1\n").unwrap();
+    said("first", "activity pass held at position", 120, &|| {});
+    // The removal goes on while the pass is held.
+    std::fs::remove_file(&hold).unwrap();
+    let nudge = || {
+        // Each Session write takes its room's expiry a step further.
+        append(serde_json::json!({"v":1,"session":"p4","kind":"reply","seq":1000,
+            "text":"P4-NUDGE"}));
+    };
+    said("first", "activity pass: a fact it covered was removed", 120, &nudge);
+    // Killed at the pass's position.
+    drop(daemon);
+    std::fs::write(&pass, "hold switch\n").unwrap();
+    daemon = launch("second");
+    said("second", "activity pass held at the switch", 120, &|| {});
+    // Killed at its switch.
+    drop(daemon);
+    std::fs::remove_file(&pass).unwrap();
+    daemon = launch("third");
+    if let Some((name, _)) = std::env::vars().find(|(k, _)| k.starts_with("VOX_MUTANT_D56_")) {
+        let log = std::fs::read_to_string(dir.join("first.log")).unwrap_or_default();
+        assert!(
+            log.contains(name.as_str()),
+            "APPARATUS: {name} was asked for and no daemon engaged it:\n{log}"
+        );
+    }
+    let began = Instant::now();
+    let counted = loop {
+        let (count, behind) = waiting();
+        if !behind {
+            break count;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(120),
+            "PRODUCT: 120 s after the restart the room's waiting count was still catching up \
+             ({count})"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    println!("[proof] after two kills and the switch, the room counts {counted} waiting");
+    assert_eq!(
+        counted, 0,
+        "PRODUCT: the approval removed while the pass was held is still counted as waiting \
+         after the switch: `waiting {counted}`"
+    );
+    let began = Instant::now();
+    let page = loop {
+        let (ok, out, err) = run(&["room", "session", &room, "p4"], None);
+        if ok && !out.contains("catching up") && out.contains("P4-KEPT-39") {
+            break out;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(120),
+            "PRODUCT: after the switch the Session's page never read whole and unmarked: \
+             {out}{err}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    println!("[proof] the Session's page after the switch:\n{page}");
+    let lost: Vec<String> = (0..40)
+        .map(|i| format!("P4-KEPT-{i}"))
+        .filter(|kept| !page.lines().any(|line| line.trim_end().ends_with(kept.as_str())))
+        .collect();
+    assert!(
+        lost.is_empty(),
+        "PRODUCT: kept steps are missing from the Session's page after the pass: {lost:?}\n{page}"
+    );
+    assert!(
+        !page.contains("P4-ASK") && !page.contains("P4-OLD-"),
+        "PRODUCT: a step removed while the pass was held is shown again:\n{page}"
+    );
+    let (ok, out, err) = run(&["room", "read", &room], None);
+    assert!(
+        ok,
+        "PRODUCT: the room does not read after the pass and two kills: {out}{err}"
+    );
+    drop(daemon);
+}
+
 /// Commands in the small-row proofs never borrow a harness session or the login Keychain.
 fn small_row_command(root: &Path, argv: &[&str], input: Option<&str>) -> (bool, String) {
     let mut cmd = Command::new(VOX);

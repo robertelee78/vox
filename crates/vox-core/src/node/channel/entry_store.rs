@@ -38,6 +38,7 @@ fn page_fits_write(page: &Page, encoded_bytes: usize) -> bool {
             Page::Leaf(rows) => rows.len() <= PAGE_ITEMS,
             Page::Branch(rows) => rows.len() <= PAGE_ITEMS,
             Page::Ranked(rows) => rows.len() <= PAGE_ITEMS,
+            Page::Counted(rows) => rows.len() <= PAGE_ITEMS,
         };
     }
     let _ = page;
@@ -1107,6 +1108,8 @@ enum Page {
     Leaf(Vec<(Key, Value)>),
     Branch(Vec<(Key, u64)>),
     Ranked(Vec<(Key, u64, render_facts::Summary)>),
+    /// A Session counted branch (ADR-056): each child with its members' count and bytes.
+    Counted(Vec<(Key, u64, session_tree::Weight)>),
 }
 
 impl Page {
@@ -1115,6 +1118,7 @@ impl Page {
             Self::Leaf(rows) => rows.last().map(|r| r.0),
             Self::Branch(rows) => rows.last().map(|r| r.0),
             Self::Ranked(rows) => rows.last().map(|r| r.0),
+            Self::Counted(rows) => rows.last().map(|r| r.0),
         }
         .ok_or(invalid("empty entry page"))
     }
@@ -1131,6 +1135,10 @@ impl Page {
             Self::Ranked(mut rows) if rows.len() > 1 => {
                 let right = rows.split_off(rows.len() / 2);
                 Ok((Self::Ranked(rows), Self::Ranked(right)))
+            }
+            Self::Counted(mut rows) if rows.len() > 1 => {
+                let right = rows.split_off(rows.len() / 2);
+                Ok((Self::Counted(rows), Self::Counted(right)))
             }
             _ => Err(invalid("entry page row exceeds write bound")),
         }
@@ -1159,6 +1167,16 @@ impl Page {
                     summary.write(&mut e);
                 }
             }
+            Self::Counted(rows) => {
+                e.uint(3).array(rows.len());
+                for (key, id, weight) in rows {
+                    e.array(4)
+                        .bytes(key)
+                        .uint(*id)
+                        .uint(weight.count)
+                        .uint(weight.bytes);
+                }
+            }
         }
         Zeroizing::new(e.finish())
     }
@@ -1179,8 +1197,15 @@ impl Page {
         let mut leaves = Vec::new();
         let mut branches = Vec::new();
         let mut ranked = Vec::new();
+        let mut counted = Vec::new();
         for _ in 0..count {
-            if d.array()? != if kind == 2 { 3 } else { 2 } {
+            if d.array()?
+                != match kind {
+                    2 => 3,
+                    3 => 4,
+                    _ => 2,
+                }
+            {
                 return Err(invalid("entry page row arity"));
             }
             let encoded_key = d.bytes()?;
@@ -1209,6 +1234,17 @@ impl Page {
                     }
                     ranked.push((key, id, render_facts::Summary::read(&mut d)?));
                 }
+                3 => {
+                    let id = d.uint()?;
+                    let weight = session_tree::Weight {
+                        count: d.uint()?,
+                        bytes: d.uint()?,
+                    };
+                    if id == 0 || weight.count == 0 {
+                        return Err(invalid("counted child"));
+                    }
+                    counted.push((key, id, weight));
+                }
                 _ => return Err(invalid("entry page kind")),
             }
         }
@@ -1216,7 +1252,8 @@ impl Page {
         Ok(match kind {
             0 => Self::Leaf(leaves),
             1 => Self::Branch(branches),
-            _ => Self::Ranked(ranked),
+            2 => Self::Ranked(ranked),
+            _ => Self::Counted(counted),
         })
     }
 }
@@ -1315,6 +1352,10 @@ impl Source<'_> {
                     Some((_, next, _)) => root = *next,
                     None => return Ok(None),
                 },
+                Page::Counted(rows) => match rows.iter().find(|r| r.0 >= *key) {
+                    Some((_, next, _)) => root = *next,
+                    None => return Ok(None),
+                },
             }
         }
         Err(invalid("entry index cycle or depth"))
@@ -1341,6 +1382,16 @@ impl Source<'_> {
         match self.page(sek, channel, root)? {
             Page::Leaf(rows) => Ok(rows.into_iter().find(|r| r.0 >= *key)),
             Page::Ranked(rows) => {
+                for (max, child, _) in rows {
+                    if max >= *key {
+                        if let Some(row) = self.first(sek, channel, child, key, depth + 1)? {
+                            return Ok(Some(row));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Page::Counted(rows) => {
                 for (max, child, _) in rows {
                     if max >= *key {
                         if let Some(row) = self.first(sek, channel, child, key, depth + 1)? {
@@ -1819,7 +1870,9 @@ impl<'s> Write<'_, 's> {
                     self.put_split_pages(Page::Leaf(rows), &mut parts)?;
                 }
             }
-            Page::Ranked(_) => return Err(invalid("ranked page in entry tree")),
+            Page::Ranked(_) | Page::Counted(_) => {
+                return Err(invalid("ranked page in entry tree"))
+            }
             Page::Branch(mut rows) => {
                 let at = rows
                     .iter()
@@ -1852,6 +1905,11 @@ impl<'s> Write<'_, 's> {
             Page::Ranked(_) => return Err(invalid("ranked page in entry tree")),
             Page::Branch(rows) => {
                 for (_, child) in rows {
+                    self.drop_tree(child, depth + 1)?;
+                }
+            }
+            Page::Counted(rows) => {
+                for (_, child, _) in rows {
                     self.drop_tree(child, depth + 1)?;
                 }
             }
@@ -3281,7 +3339,9 @@ impl Write<'_, '_> {
                         .ok_or(invalid("provisional cleanup path missing"))?
                         .1;
                 }
-                Page::Ranked(_) => return Err(invalid("ranked provisional cleanup path")),
+                Page::Ranked(_) | Page::Counted(_) => {
+                    return Err(invalid("ranked provisional cleanup path"))
+                }
             }
         }
         Err(invalid("provisional cleanup cycle or depth"))

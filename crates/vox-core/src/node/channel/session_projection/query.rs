@@ -215,12 +215,24 @@ pub(crate) enum Query {
 
 pub(crate) enum Reply {
     SelectionRevision(Digest32),
-    Waiting(u64),
+    /// The waiting count, and whether it is catching up (ADR-056 D-4): then it is what the
+    /// view held, not the room's count.
+    Waiting {
+        waiting: u64,
+        catching_up: bool,
+    },
     Pending {
         targets: Vec<crate::node::sessions::PendingTarget>,
         next: Option<crate::node::sessions::PendingCursor>,
+        /// What is indexed so far: a request missing from it is not proven answered.
+        catching_up: bool,
     },
-    Summary(crate::node::ipc::SessionSummary),
+    Summary {
+        summary: crate::node::ipc::SessionSummary,
+        /// The Session's activity is catching up: the entries are counted, the waiting
+        /// requests are what the activity index held.
+        catching_up: bool,
+    },
     Lifecycle {
         rows: Vec<(Row, crate::node::sessions::LifecycleCursor)>,
         older: bool,
@@ -516,17 +528,9 @@ impl ChannelState {
         // without another incoming row. Publish that transition to every client.
         if let Some(read) = &read {
             h.update(read.header.publication.to_be_bytes());
-            h.update([u8::from(read.header.activity.ready)]);
+            h.update([u8::from(read.header.activity.ready())]);
             h.update(read.header.activity.applied.to_be_bytes());
             h.update(read.header.activity.invalidated.to_be_bytes());
-            // Raw request cleanup can finish after the incoming resolution was
-            // announced. Wake page readers when its exact pending set is ready.
-            for tree in [
-                super::activity_state::ActivityTree::RawPending,
-                super::activity_state::ActivityTree::RawRetire,
-            ] {
-                h.update(read.header.activity.roots[tree.index()].to_be_bytes());
-            }
             h.update([u8::from(read.header.activity.waiting.ready)]);
             h.update(read.header.activity.waiting.root.to_be_bytes());
             h.update(read.header.activity.waiting.metadata.to_be_bytes());
@@ -760,10 +764,14 @@ impl ChannelState {
             // No fold has run here yet: nothing is known, and every answer says so.
             return match query {
                 Query::SelectionRevision => unreachable!("selection revision answered above"),
-                Query::Waiting => Ok(Reply::Waiting(0)),
+                Query::Waiting => Ok(Reply::Waiting {
+                    waiting: 0,
+                    catching_up: true,
+                }),
                 Query::Pending { .. } => Ok(Reply::Pending {
                     targets: Vec::new(),
                     next: None,
+                    catching_up: true,
                 }),
                 Query::Lifecycle { .. } => Ok(Reply::Lifecycle {
                     rows: Vec::new(),
@@ -858,14 +866,17 @@ impl ChannelState {
                 } else {
                     0
                 };
-                Ok(Reply::Summary(crate::node::ipc::SessionSummary {
-                    entries,
-                    newest: newest.map(|(_, hash)| hash),
-                    waiting: u32::try_from(waiting).unwrap_or(u32::MAX),
-                }))
+                Ok(Reply::Summary {
+                    summary: crate::node::ipc::SessionSummary {
+                        entries,
+                        newest: newest.map(|(_, hash)| hash),
+                        waiting: u32::try_from(waiting).unwrap_or(u32::MAX),
+                    },
+                    catching_up: !read.header.activity.ready(),
+                })
             }
             Query::Pending { after } => {
-                use super::activity_index::{arrival_key, fact};
+                use super::activity_index::{arrival_key, fact_if};
                 use super::activity_state::ActivityTree;
                 let stamp = self.sessions_revision_view(view)?;
                 if after.is_some_and(|c| c.revision != stamp) {
@@ -888,16 +899,20 @@ impl ChannelState {
                         return Err(Error::MalformedAtRest("Session pending cursor binding").into());
                     }
                     cursor = Some(id);
-                    let f = fact(&read, id)?;
+                    // A row of a view that is behind whose fact is gone (ADR-056 D-4).
+                    let Some(f) = fact_if(&read, id)? else {
+                        continue;
+                    };
                     if !authors.contains(&f.author) {
                         continue;
                     }
                     let reference = f
                         .outcome_reference()
                         .ok_or(Error::MalformedAtRest("Session pending request reference"))?;
+                    // The stored-rank form left a resolved request listed until cleanup.
                     if read
                         .activity_find(
-                            ActivityTree::Resolved,
+                            ActivityTree::Resolutions,
                             &hash_key(&super::activity_fold::authored_reference(&f, &reference)),
                         )?
                         .is_some()
@@ -940,13 +955,17 @@ impl ChannelState {
                             after,
                         })
                     },
+                    catching_up: !read.header.activity.ready(),
                 })
             }
             Query::Waiting => {
-                // The published waiting root answers; a rebuild in flight publishes its
-                // own root later and changes the room's Session revision, so the count
-                // is read again then.
+                // The published waiting root answers. While the activity index or the count
+                // is catching up the answer says so (ADR-056 D-4); its end changes the room's
+                // Session revision, so the count is read again then.
                 let waiting = &read.header.activity.waiting;
+                let catching_up = !read.header.activity.ready()
+                    || !waiting.ready
+                    || waiting.metadata != read.root(Tree::Groups)?;
                 let mut total = 0u64;
                 for author in &authors {
                     total = total
@@ -956,7 +975,10 @@ impl ChannelState {
                         )
                         .ok_or(Error::MalformedAtRest("Session waiting total exhausted"))?;
                 }
-                Ok(Reply::Waiting(total))
+                Ok(Reply::Waiting {
+                    waiting: total,
+                    catching_up,
+                })
             }
             Query::Lifecycle {
                 before,

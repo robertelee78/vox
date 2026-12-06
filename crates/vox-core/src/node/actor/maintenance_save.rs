@@ -1270,8 +1270,8 @@ impl Node {
             && matches!(
                 &result,
                 Ok(Saved::Projection(
-                    session_projection::ProjectionProgress::Sessions { advanced: true }
-                ))
+                    session_projection::ProjectionProgress::Sessions { advanced, upkeep }
+                )) if *advanced || *upkeep
             )
         {
             self.ingress_room_progress(room, session_save::IngressProgress::Projection);

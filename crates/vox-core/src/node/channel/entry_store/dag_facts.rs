@@ -324,6 +324,17 @@ impl Source<'_> {
                 }
                 Ok(None)
             }
+            Page::Counted(rows) => {
+                for i in (0..rows.len()).rev() {
+                    if i != 0 && rows[i - 1].0 >= *key {
+                        continue;
+                    }
+                    if let Some(row) = self.last(sek, channel, rows[i].1, key, depth + 1)? {
+                        return Ok(Some(row));
+                    }
+                }
+                Ok(None)
+            }
             Page::Branch(rows) => {
                 for i in (0..rows.len()).rev() {
                     // This child's minimum exceeds the preceding child's maximum.

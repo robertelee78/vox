@@ -27,6 +27,19 @@
 //! **Mutations that must turn it red:** the turn's end not mirrored (`Stop` gives no `turn-end`)
 //! → no "— turn ended —" line (#540); a request retired by its waiting hook's release rather than
 //! by the transcript → no "answered in the terminal" (#545).
+//!
+//! **ADR-056 Proof 1 — an agent keeps working, and is seen working, while its room's history
+//! expires** (`an_agent_keeps_working_and_is_seen_working_while_its_rooms_history_expires`, a
+//! `test-knobs` build). The room keeps Session steps 15 s. The Session's tool calls each return
+//! about 200 KB (stored in parts) for longer than that, so the oldest expire and are removed while
+//! it runs. A marked step is then posted and the Session keeps running with small steps: its
+//! node's `vox room session` must show the marked step while it runs, every hook must finish
+//! within 15 s, and once the turn ends (the admin then keeping steps an hour, so the last stay to
+//! be read) the listing and the page are complete, the marked step among them, and not marked as
+//! catching up. Apparatus: `VOX_TEST_ACTIVITY_PASS_FILE` holds any pass of the activity index
+//! before its first step, so a removal that is not taken exactly leaves the index behind for the
+//! rest of the run. Mutant `VOX_MUTANT_D56_MULTIPART_REBUILDS` (a multipart removal rebuilds the
+//! index, as v0.4.42 did): red on the marked step never shown while the Session ran.
 
 #![cfg(unix)]
 
@@ -40,6 +53,9 @@ mod watchdog;
 mod ports;
 #[path = "support/typed.rs"]
 mod typed;
+#[cfg(feature = "test-knobs")]
+#[path = "support/test_knobs.rs"]
+mod test_knobs;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -119,7 +135,11 @@ impl World {
             .env(
                 "VOX_TEST_KEYCHAIN",
                 crate::unlock_staging::keychain(&self.data),
-            );
+            )
+            // Test-only (`test-knobs`): what the activity index's pass is told (ADR-056).
+            .env("VOX_TEST_ACTIVITY_PASS_FILE", self.root.join("activity-pass"))
+            // A mutant asked of this run reaches the daemon `vox node attach` starts.
+            .envs(std::env::vars().filter(|(k, _)| k.starts_with("VOX_MUTANT_D56_")));
         c
     }
 
@@ -2759,4 +2779,173 @@ fn a_rejoined_author_is_not_sent_its_old_session_steps() {
         "PRODUCT: rejoined reader backfilled its prior membership's Session steps: {text}"
     );
     println!("[proof] author and reader rejoin receive new Session steps without backfilling the prior membership");
+}
+
+// ---- ADR-056 Proof 1: work goes on, and is seen, while history expires ------------------------
+
+/// Whether `node` keeps the room's Session steps `secs` seconds, as `vox status` says.
+#[cfg(feature = "test-knobs")]
+fn steps_kept(w: &World, node: &str, room: &str, secs: u64) -> bool {
+    let (ok, out, _) = w.vox(node, &["status", "--json"], None);
+    ok && serde_json::from_str::<serde_json::Value>(&out).is_ok_and(|status| {
+        status["rooms"].as_array().is_some_and(|rooms| {
+            rooms
+                .iter()
+                .any(|r| (r["id"] == room || r["name"] == "work") && r["step_retention"] == secs)
+        })
+    })
+}
+
+#[cfg(feature = "test-knobs")]
+#[test]
+#[ignore = "real binary, test-knobs; run in release"]
+fn an_agent_keeps_working_and_is_seen_working_while_its_rooms_history_expires() {
+    const STEPS: u64 = 15;
+    watchdog::arm();
+    test_knobs::require(&["VOX_TEST_ACTIVITY_PASS_FILE"]);
+    let (w, _daemon, room) = World::setup();
+    // Apparatus: a pass, if any begins, takes no step. Removals that are exact begin none.
+    std::fs::write(w.root.join("activity-pass"), "hold 0\n")
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot stage the pass: {e}"));
+    w.staged(
+        PERSON,
+        &["room", "retention", &room, "--steps", &STEPS.to_string()],
+        None,
+    );
+    for node in [PERSON, AGENT] {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !steps_kept(&w, node, &room, STEPS) {
+            assert!(
+                Instant::now() < deadline,
+                "PRODUCT (staging): {node} never kept the room's Session steps {STEPS} s"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let work = w.root.join("work");
+    let transcript = Transcript(work.join(format!("{SESSION}.jsonl")));
+    std::fs::write(&transcript.0, "")
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot make the transcript: {e}"));
+    w.hook_done(
+        &room,
+        &with(
+            base("UserPromptSubmit", &work, &transcript.0),
+            serde_json::json!({ "prompt": "List the big files, one by one.", "prompt_id": "p-1" }),
+        ),
+    );
+    // One tool call through the hook as Claude Code runs it; every hook must finish (PRODUCT).
+    let mut calls = 0usize;
+    let mut call = |command: &str, output: &str| {
+        calls += 1;
+        let id = format!("toolu_{calls:05}");
+        let input = serde_json::json!({ "command": command, "description": command });
+        w.hook_done(
+            &room,
+            &with(
+                base("PreToolUse", &work, &transcript.0),
+                serde_json::json!({ "tool_name": "Bash", "tool_input": input, "tool_use_id": id }),
+            ),
+        );
+        transcript.tool_result(&id, output, false);
+        w.hook_done(
+            &room,
+            &with(
+                base("PostToolUse", &work, &transcript.0),
+                serde_json::json!({
+                    "tool_name": "Bash", "tool_input": input, "tool_use_id": id,
+                    "tool_response": { "stdout": output, "stderr": "", "interrupted": false },
+                    "duration_ms": 5,
+                }),
+            ),
+        );
+    };
+    // About 200 KB a call, stored in parts, for longer than the steps are kept: the first
+    // expire and are removed while the Session goes on.
+    let began = Instant::now();
+    let mut large = 0usize;
+    while began.elapsed() < Duration::from_secs(STEPS + 30) {
+        let output: String = (1..=3300)
+            .map(|i| format!("big-{large:04}-{i:05} the quick brown fox jumps over the lazy dog\n"))
+            .collect();
+        call(&format!("cat big-{large}.txt"), &output);
+        large += 1;
+    }
+    println!(
+        "[proof] {large} tool calls of about 200 KB in {:?}; the first are past their {STEPS} s",
+        began.elapsed()
+    );
+    let mark = format!("MARK-{}", std::process::id());
+    call(&format!("echo {mark}"), &mark);
+    let posted = Instant::now();
+    // The Session keeps running with small steps; the large outputs go on expiring.
+    let mut seen = None;
+    let mut last = String::new();
+    let mut small = 0usize;
+    while posted.elapsed() < Duration::from_secs(30) {
+        call(&format!("echo tick-{small}"), &format!("tick-{small}"));
+        small += 1;
+        let (ok, plain, err) = w.vox(AGENT, &["room", "session", &room, SESSION], None);
+        if ok && plain.contains(&mark) {
+            seen = Some(posted.elapsed());
+            break;
+        }
+        last = format!("{plain}{err}");
+    }
+    let log = std::fs::read_to_string(w.data.join(".daemon/log")).unwrap_or_default();
+    if let Some((name, _)) = std::env::vars().find(|(k, _)| k.starts_with("VOX_MUTANT_D56_")) {
+        assert!(
+            log.contains(name.as_str()),
+            "APPARATUS: {name} was asked for and no daemon engaged it"
+        );
+        println!("[daemon] {name} engaged");
+    }
+    println!("[proof] the marked step was seen {seen:?} after it was posted, {small} steps on");
+    assert!(
+        seen.is_some(),
+        "PRODUCT: the step posted after expiry began ({mark}) was never shown on the Session's \
+         page while the Session ran ({small} steps over 30 s); the page said:\n{last}"
+    );
+    // The admin now keeps steps an hour, so the turn's last steps stay to be read; the expired
+    // large outputs still leave.
+    w.staged(PERSON, &["room", "retention", &room, "--steps", "3600"], None);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !steps_kept(&w, AGENT, &room, 3600) {
+        assert!(
+            Instant::now() < deadline,
+            "PRODUCT (staging): {AGENT} never kept the room's Session steps an hour"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let reply = "Done: the big files are listed.";
+    w.hook_done(
+        &room,
+        &with(
+            base("Stop", &work, &transcript.0),
+            serde_json::json!({ "stop_hook_active": false, "last_assistant_message": reply }),
+        ),
+    );
+    // Once it stops, the listing and the page are complete and say nothing is catching up.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let (listed_ok, listed, listed_err) = w.vox(AGENT, &["room", "sessions", &room], None);
+        let (page_ok, page, page_err) = w.vox(AGENT, &["room", "session", &room, SESSION], None);
+        let complete = listed_ok
+            && page_ok
+            && listed.contains(&SESSION[..8])
+            && page.contains(&mark)
+            && page.contains(&format!("reply: {reply}"))
+            && page.contains("— turn ended —");
+        let marked = listed.contains("provisional") || page.contains("catching up");
+        if complete && !marked {
+            println!("[proof] after the turn, `vox room session`:\n{page}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "PRODUCT: 180 s after the Session's turn ended its listing and page were not complete \
+             and unmarked; `vox room sessions` said:\n{listed}{listed_err}\n`vox room session` \
+             said:\n{page}{page_err}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }

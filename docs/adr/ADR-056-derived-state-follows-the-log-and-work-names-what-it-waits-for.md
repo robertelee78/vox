@@ -360,10 +360,76 @@ Neither is changed by this record.
 - `activity_query.rs` refusing visible reads while the index is not ready, against ADR-037 R4
   "`activity.ready` refusals MUST NOT gate a read" → D-4.
 
+## Layout of the counted trees
+
+The activity index keeps its canonical rows as they are (facts by arrival, created order,
+per-group counts and representatives, in the room's canonical roots). Its derived trees change
+form. A **counted tree** is the sealed Session-index page with one more page kind: beside each
+child link a branch row holds how many members are under that child and the sum of their byte
+weights. A member is a leaf keyed by its scope (32 bytes) and arrival (8 bytes); its value is
+its byte weight, zero where no byte prefix is asked. "How many before" and "how many bytes up
+to" are summed down one root-to-leaf path; a count or a byte total within one scope and one
+arrival boundary is the difference of two such sums. The other derived trees keep today's
+page kinds.
+
+| Today (stored-rank form) | Becomes | Beside each child |
+|---|---|---|
+| `RawRank`, `RawCount` | counted `Raw` (Session group, arrival) | count |
+| `AllRank`, `AllCount` | counted `All` (author, arrival) | count |
+| `FileRank`, `FileCount` | counted `Files` (author, arrival) | count |
+| `RequestRank`, `RequestCount` | counted `RequestRefs` (authored reference, arrival) | count |
+| `Visible`, `VisibleCount` | counted `Visible` (visible group, arrival) | count |
+| `Parts`, `PartCount`, `PartBytes` | counted `Parts` (origin, arrival) | count, bytes |
+| `Outcomes`, `OutcomeCount`, `OutcomeBytes` | counted `Outcomes` (authored reference, arrival); every outcome is kept | count, bytes |
+| `RawPending`, `RawPendingPrefix` | counted `RawPending` (Session group, arrival) | count |
+| `RoomPending`, `PendingCount` | the same, exact | — |
+| `Resolved`, `RawResolved` (flags) | `Resolutions`: per authored reference, how many resolutions survive | — |
+| `Driven` (a flag per reference; the current OMP reset) | `Drives` (reference, arrival); `OmpResets` (Session group, arrival) | — |
+| `OpenParts` (one locator) | `Multipart` (multipart scope, arrival) → its origin, or 0 when shown on its own | — |
+| `WaitingOpen`, `WaitingParts`, `PendingLast` | `PendingJoin` (part group, created, sequence, arrival) → its origin, or 0 | — |
+| — | `OutcomeResets` (authored reference, arrival): the latest-only outcomes that replace those before | — |
+| — | `FailedResults` (reference, arrival): failed drive results, reconsidered when a drive comes or goes | — |
+| `Pending`, `PendingRefs`, `RawRetire` | removed: a resolution changes its scope in its own transaction | — |
+
+What each dependency scope keeps (D-1.2), and what an addition or a removal walks:
+
+| Scope | Kept | Walk |
+|---|---|---|
+| a latest-only key | `Outcomes` keeps every member, `OutcomeResets` the replacing ones | none: a read starts at the newest surviving reset at or before its boundary |
+| a request | `Requests`, `Resolutions` | when the count of resolutions goes between 0 and 1, the scope's requests enter or leave `RawPending` and `RoomPending` |
+| a drive reference | `Drives`, `FailedResults` | the failed results between the changed drive and the next surviving drive |
+| a multipart scope | `Multipart` in arrival order, `PendingJoin` in created order | from the changed member forward, until a member's origin is unchanged |
+| an OMP reset span | `OmpResets` | none: the current reset is the last member |
+
+Every other member is a scope of its own. An addition before the newest arrival is the same
+insertion (D-1.3); it moves the index's revision, so a page continuing an older plan is told to
+refresh, and nothing is rebuilt.
+
+**The pass** (D-2) builds the counted form in a copy beside the published index, at most 32
+facts a step, one step a turn (D-3.1). Its phases:
+
+1. Arrival order over the canonical facts. Every kind is an insertion, so one walk builds every
+   derived tree, the created-order join included. "Covered" is an arrival at or before the
+   pass's position. A change to a covered fact is applied to the copy in the transaction that
+   makes it, so the copy is always the index of the surviving facts up to its position. A
+   change beyond the position is left to the pass.
+2. Session groups by hash, for the waiting count, as now: begun by the switch, with its own
+   position, a covered group taking each change.
+
+The position is committed with each step and with each change applied to the copy. The switch
+publishes in one transaction the copy's roots, the frontier they are complete to (the position),
+readiness, and the previous roots as retired; the next step frees the retired pages.
+
+**Migration from the stored-rank form.** On its first open by this release a room's stored-rank
+roots become its published roots and are read as they are kept today: not changed, not required
+to meet D-1, answered marked catching up, a row whose fact is gone left out (D-4). An unpublished
+rebuild of the old form is retired, and the pass begins at the first arrival. A daemon restart
+resumes from the committed position. A leave, an end or a replacement of the room deletes its
+index, position included. At the switch the stored-rank roots are retired and the waiting count
+is counted again.
+
 ## What is not decided here
 
-- The on-disk layout of the counted trees and the order of migration from the stored ranks.
-  It is to be a section of this record after the design review, before code.
 - Whether expiry is also grouped on disk by time, so that a batch drops whole pages. D-5 allows
   it and does not require it.
 

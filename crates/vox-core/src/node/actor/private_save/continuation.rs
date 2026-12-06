@@ -1911,10 +1911,14 @@ impl Node {
                 prerequisite = DriveWait::Upgrade(reason);
                 None
             }
+            // The chain waits for the Session view's openings only. The activity index and the
+            // waiting count took at most one bounded step in that turn and are kept by their
+            // own upkeep, never by this chain (ADR-056 D-3.2).
             (
                 DriveStage::Sessions,
                 maintenance_save::Saved::Projection(ProjectionProgress::Sessions {
                     advanced: true,
+                    ..
                 }),
             ) => Some((
                 DriveStage::Sessions,
@@ -1924,6 +1928,7 @@ impl Node {
                 DriveStage::Sessions,
                 maintenance_save::Saved::Projection(ProjectionProgress::Sessions {
                     advanced: false,
+                    ..
                 }),
             ) => {
                 let checked = {

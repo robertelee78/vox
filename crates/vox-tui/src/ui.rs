@@ -399,7 +399,13 @@ fn render_sidebar(frame: &mut Frame, area: Rect, vm: &ViewModel, ui: &UiState) {
         // The three unread levels (ADR-028 R-8, #484): to this node first.
         let levels: Vec<String> = [
             (c.to_you > 0).then(|| format!("to you {}", c.to_you)),
-            (c.waiting > 0).then(|| format!("waiting {}", c.waiting)),
+            (c.waiting > 0 || c.waiting_catching_up).then(|| {
+                if c.waiting_catching_up {
+                    format!("waiting {}, catching up", c.waiting)
+                } else {
+                    format!("waiting {}", c.waiting)
+                }
+            }),
             (c.unread > 0).then(|| format!("{} new", c.unread)),
             (c.coordination > 0).then(|| format!("{} coordination", c.coordination)),
         ]

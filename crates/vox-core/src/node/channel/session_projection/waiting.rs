@@ -26,6 +26,8 @@ pub(super) struct State {
 pub(super) struct Work {
     pub root: u64,
     pub metadata: u64,
+    /// Read and written as stored; a count in progress is now restarted only by a change of
+    /// the Session groups or by the activity index's switch (ADR-056).
     pub invalidated: u64,
     pub cursor: Option<Key>,
     pub cleanup: bool,
@@ -145,7 +147,6 @@ pub(super) fn changed(index: &mut Write<'_, '_>, f: &Fact, old: u64, new: u64) -
     if let Some(work) = state.work {
         if !work.cleanup
             && work.metadata == metadata
-            && work.invalidated == index.header.activity.invalidated
             && work
                 .cursor
                 .is_some_and(|cursor| hash_key(&f.group()) <= cursor)
@@ -172,7 +173,7 @@ pub(super) fn advance_owned(
     let Some(read) = Read::existing(&snapshot, sek, room)? else {
         return Ok(false);
     };
-    if !read.header.activity.ready || !read.header.ready {
+    if !read.header.activity.ready() || !read.header.ready {
         return Ok(false);
     }
     let metadata = read.root(Tree::Groups)?;
@@ -186,16 +187,15 @@ pub(super) fn advance_owned(
     if index.header.activity.waiting.metadata != metadata {
         index.header.activity.waiting.ready = false;
     }
-    let invalidated = index.header.activity.invalidated;
     if let Some(work) = &mut index.header.activity.waiting.work {
-        if work.metadata != metadata || work.invalidated != invalidated {
+        if work.metadata != metadata {
             work.cleanup = true;
         }
     } else {
         index.header.activity.waiting.work = Some(Work {
             root: 0,
             metadata,
-            invalidated,
+            invalidated: 0,
             cursor: None,
             cleanup: false,
         });

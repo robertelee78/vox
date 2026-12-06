@@ -230,7 +230,7 @@ impl Page {
                     out.add(*summary)?;
                 }
             }
-            Self::Branch(_) => return Err(invalid("unranked render branch")),
+            Self::Branch(_) | Self::Counted(_) => return Err(invalid("unranked render branch")),
         }
         Ok(out)
     }
@@ -426,7 +426,7 @@ impl Source<'_> {
                     prior = Some(max);
                 }
             }
-            Page::Branch(_) => return Err(invalid("unranked render range")),
+            Page::Branch(_) | Page::Counted(_) => return Err(invalid("unranked render range")),
         }
         Ok(out)
     }
@@ -510,7 +510,7 @@ impl Source<'_> {
                     prior = Some(max);
                 }
             }
-            Page::Branch(_) => return Err(invalid("unranked render range")),
+            Page::Branch(_) | Page::Counted(_) => return Err(invalid("unranked render range")),
         }
         Ok(out)
     }
@@ -578,7 +578,7 @@ impl Write<'_, '_> {
                     self.put_split_ranked(Page::Ranked(rows), &mut parts)?;
                 }
             }
-            Page::Branch(_) => return Err(invalid("unranked render tree")),
+            Page::Branch(_) | Page::Counted(_) => return Err(invalid("unranked render tree")),
         }
         if root != 0 {
             self.retire(root)?;
