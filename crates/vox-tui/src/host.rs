@@ -7023,8 +7023,42 @@ struct HeldLoss {
     last: String,
     why: String,
     native: Option<Arc<crate::wake::Session>>,
-    /// The `part` that continues an entry this loss cut, lost with it; null when none.
-    rest: serde_json::Value,
+    /// The rest of a split entry this loss cut, lost with it; none when it cut none.
+    rest: Option<LostRest>,
+}
+
+/// What continues a split entry a hold lost: the entry (every field its parts share, digested),
+/// its room and registration, and the part that comes next. A part continues it only when all
+/// of these match; another entry's part with the same numbers is not it.
+struct LostRest {
+    room: vox_core::hash::Digest32,
+    native: Option<Arc<crate::wake::Session>>,
+    entry: vox_core::hash::Digest32,
+    next: (u64, u64),
+}
+
+/// A split entry's part (`activity::split`): the digest of the fields every part of its entry
+/// carries alike (all but the cut field and `part`), and its `part: [i, n]`. `None` for a whole
+/// entry.
+fn split_part(body: &str) -> Option<(vox_core::hash::Digest32, (u64, u64))> {
+    let serde_json::Value::Object(mut fields) = serde_json::from_str(body).ok()? else {
+        return None;
+    };
+    let part = match fields.remove("part")?.as_array()?.as_slice() {
+        [i, n] => (i.as_u64()?, n.as_u64()?),
+        _ => return None,
+    };
+    let kind = fields
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    fields.remove(vox_agentcomms::activity::big_field(&kind));
+    let shared = fields.iter().collect::<BTreeMap<_, _>>();
+    Some((
+        vox_core::hash::sha256(&serde_json::to_vec(&shared).ok()?),
+        part,
+    ))
 }
 
 impl SessionHolds {
@@ -7224,13 +7258,17 @@ impl SessionHolds {
         // in a later batch, are no readable entry, and a Session read refuses incomplete parts.
         while held.bytes > HELD_BYTES
             || held.items.len() > HELD_ITEMS
-            || held.loss.as_ref().is_some_and(|loss| {
-                !loss.rest.is_null()
-                    && held.items.front().is_some_and(|item| {
-                        serde_json::from_str::<serde_json::Value>(&item.body)
-                            .is_ok_and(|v| v["part"] == loss.rest)
+            || held
+                .loss
+                .as_ref()
+                .and_then(|loss| loss.rest.as_ref())
+                .is_some_and(|rest| {
+                    held.items.front().is_some_and(|item| {
+                        item.room == rest.room
+                            && item.native == rest.native
+                            && split_part(&item.body) == Some((rest.entry, rest.next))
                     })
-            })
+                })
         {
             let Some(old) = held.items.pop_front() else {
                 break;
@@ -7238,12 +7276,14 @@ impl SessionHolds {
             held.bytes -= held_item_charge(&old);
             self.bytes -= held_item_charge(&old);
             let v = serde_json::from_str::<serde_json::Value>(&old.body).unwrap_or_default();
-            let rest = match v["part"].as_array().map(Vec::as_slice) {
-                Some([i, n]) if i.as_u64() < n.as_u64() => {
-                    serde_json::json!([i.as_u64().unwrap_or(0) + 1, n])
-                }
-                _ => serde_json::Value::Null,
-            };
+            let rest = split_part(&old.body)
+                .filter(|(_, (i, n))| i < n)
+                .map(|(entry, (i, n))| LostRest {
+                    room: old.room,
+                    native: old.native.clone(),
+                    entry,
+                    next: (i + 1, n),
+                });
             let named = format!(
                 "{} at {} (uncommitted held item {})",
                 vox_agentcomms::envelope::shown(v["kind"].as_str().unwrap_or("entry"), 128),
@@ -7259,7 +7299,7 @@ impl SessionHolds {
                 last: String::new(),
                 why: why.clone(),
                 native: old.native.clone(),
-                rest: serde_json::Value::Null,
+                rest: None,
             });
             loss.count += 1;
             loss.last = named;
