@@ -120,9 +120,11 @@ struct Inner {
     /// The kept nodes this daemon's start is attaching and has not finished with (#666): listed
     /// as attaching from the moment the daemon serves, so a hook asking then is told the truth.
     starting: Mutex<BTreeSet<NodeName>>,
-    /// Nodes a rename stopped, whose folder `vox node rename` is moving: a node list does not
-    /// make one Ready again meanwhile, or the move would carry off a running node. An explicit
-    /// unlock of the name (the rename's own, or its restore) ends this.
+    /// Nodes a rename stopped, whose folder `vox node rename` is moving. Nothing attaches one
+    /// meanwhile (`want` refuses it under the slot table's lock, the one place every attach
+    /// passes), or the move would carry off a running node. Only the end of the rename's own
+    /// connection releases it (`Dispatch::rename_finished`): its completion, its rollback, or
+    /// its death; a daemon restart starts with none.
     renaming: Mutex<BTreeSet<NodeName>>,
     /// Each node's joins of its sessions' rooms under way (ADR-029 RB-3).
     joins: Mutex<BTreeMap<NodeName, Arc<vox_core::node::room_join::Joins>>>,
@@ -1494,7 +1496,7 @@ impl Router {
                     continue;
                 }
                 if self.no_passphrase(&info.name)? {
-                    *info = self
+                    match self
                         .want(
                             &info.name,
                             Want::Explicit(None),
@@ -1502,8 +1504,13 @@ impl Router {
                             Vec::new(),
                             Vec::new(),
                         )
-                        .await?
-                        .info;
+                        .await
+                    {
+                        Ok(granted) => *info = granted.info,
+                        // A rename stopped it after the look above: listed as it is.
+                        Err(_) if lock(&self.inner.renaming).contains(&info.name) => {}
+                        Err(refusal) => return Err(refusal),
+                    }
                 } else {
                     info.status = Some(NodeStatus::Locked);
                 }
@@ -1570,7 +1577,6 @@ impl Router {
         rooms: Vec<Zeroizing<String>>,
         anchors: Vec<String>,
     ) -> Result<(NodeInfo, Vec<String>), Refusal> {
-        lock(&self.inner.renaming).remove(node);
         if matches!(keep, Some(KeepSource::Keychain(_))) {
             return self
                 .keep_in_keychain(node, passphrase, rooms, anchors)
@@ -4959,6 +4965,14 @@ impl Router {
                     }
                     Some(Slot::Attaching(rx)) => Step::WaitAttach(rx.clone()),
                     Some(Slot::Detaching(rx)) => Step::WaitDetach(rx.clone()),
+                    None if lock(&self.inner.renaming).contains(node) => {
+                        return Err(Refusal::Failed {
+                            node: node.clone(),
+                            why: "it is being renamed; use its new name once the rename has \
+                                  finished"
+                                .into(),
+                        });
+                    }
                     None => {
                         // A protected node needs the person's Unlock. A passphrase-free
                         // node can start only through the same real credential check below.
@@ -6077,8 +6091,14 @@ impl Dispatch for Router {
                 }
             }
             DaemonRequest::DetachForRename { node } => {
-                // Reserved before the slot frees, so no node list makes it Ready in between.
-                lock(&self.inner.renaming).insert(node.clone());
+                // Reserved before the slot frees, so nothing attaches it in between; the
+                // account socket releases it when this request's connection closes.
+                if !lock(&self.inner.renaming).insert(node.clone()) {
+                    return refused(Refusal::Failed {
+                        node,
+                        why: "it is being renamed already".into(),
+                    });
+                }
                 match self.detach(&node, DetachCause::Rename).await {
                     Ok(()) => DaemonFrame::Ok,
                     Err(r) => {
@@ -6257,6 +6277,10 @@ impl Dispatch for Router {
 
     fn events(&self) -> broadcast::Receiver<DaemonEvent> {
         self.inner.events.subscribe()
+    }
+
+    fn rename_finished(&self, node: &NodeName) {
+        lock(&self.inner.renaming).remove(node);
     }
 
     fn connections(&self) -> Option<Arc<std::sync::atomic::AtomicUsize>> {

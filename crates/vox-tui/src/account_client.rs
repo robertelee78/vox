@@ -142,6 +142,11 @@ impl AccountClient {
         reply
     }
 
+    /// End the connection and wait for the daemon to close it (`DaemonClient::finish`).
+    pub(crate) async fn finish(self) -> Result<()> {
+        self.daemon.finish().await
+    }
+
     pub(crate) fn into_nodes(self) -> Vec<NodeInfo> {
         self.daemon.attached
     }
