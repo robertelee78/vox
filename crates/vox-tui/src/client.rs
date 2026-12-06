@@ -1213,7 +1213,7 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
             ),
         };
         return Err(AppError::Usage(format!(
-            "node {old} was not renamed to {new}: {why}; its name is unchanged; {recovery}"
+            "node {old}: {why}; its name is unchanged; {recovery}"
         )));
     }
     println!("vox: node {old} is now node {new}; its fingerprint is the same");
