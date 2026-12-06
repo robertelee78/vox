@@ -571,7 +571,10 @@ impl PageFlow {
                         self.stage = Stage::Done(false);
                         continue;
                     }
-                    let skipped = self.gap || !self.blocked.is_empty() || self.unknown.is_some();
+                    // A record received but not yet openable (its key or projection still on its
+                    // way) is kept as this donor's pull demand and taken when that arrives; it is
+                    // no skipped interval, and its key arriving is no change of authority.
+                    let skipped = self.gap || self.unknown.is_some();
                     return channel
                         .prepare_pending_private_cursor(
                             store,

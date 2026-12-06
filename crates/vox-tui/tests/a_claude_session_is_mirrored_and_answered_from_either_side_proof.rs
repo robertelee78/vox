@@ -1940,7 +1940,10 @@ fn can_drive_becomes(
 ///    every time. What `claude-a` and `keeper`, which both read under the new key, show of both
 ///    rooms and of S9 (`vox room list`, `vox room read`, `vox room sessions --json`, `vox room
 ///    session --details`) is exactly what each showed before: the entry that says the key
-///    changed is in no row, Session, message or list.
+///    changed is in no row, Session, message or list, and `keeper`, which may take that entry
+///    before the new key reaches it, is not told an earlier scope of the room is unavailable.
+///    Only the donor position in "Room Sessions are following from donor boundary N" may move:
+///    the entry is one more record in `claude-a`'s feed.
 /// 4. S9 then calls a tool: `keeper` reads that call; `person` does not.
 /// 5. A key-package waiting for `person` from **another** author does not keep its drive on S9:
 ///    `claude-a` gives `person` drive again (held within 10 s); the daemon is made to leave
@@ -1960,7 +1963,9 @@ fn can_drive_becomes(
 /// not released to a member that keeps drive (arm 4: its node promised the key by the author's
 /// floor still says `can_drive`, but reads nothing S9 writes afterwards); the key change posted as
 /// a room message rather than an entry no Session has (arm 3, "showed in a room or a Session");
-/// any waiting key-package, from any author, keeping a member's drive (arm 5).
+/// a record taken before its key counted as a skipped interval (arm 3, `keeper` told "An earlier
+/// room Session scope is unavailable"); any waiting key-package, from any author, keeping a
+/// member's drive (arm 5).
 #[test]
 #[ignore = "real binary; run in release"]
 fn drive_given_on_an_idle_session_is_held_at_once_and_taken_back_at_once() {
@@ -2039,6 +2044,12 @@ fn drive_given_on_an_idle_session_is_held_at_once_and_taken_back_at_once() {
             let (_, read, _) = w.vox(node, &["room", "read", r], None);
             let (_, listed, _) = w.vox(node, &["room", "sessions", r, "--json"], None);
             let (_, view, _) = w.vox(node, &["room", "session", r, S9, "--details"], None);
+            // The donor position moves with every record, the key change's among them.
+            let view: String = view
+                .lines()
+                .filter(|l| !l.starts_with("Room Sessions are following from donor boundary "))
+                .map(|l| format!("{l}\n"))
+                .collect();
             all += &format!("{read}{listed}{view}");
         }
         all
