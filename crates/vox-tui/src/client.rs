@@ -1094,7 +1094,8 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
             "there is no node {old}; `vox node list` lists them"
         )));
     }
-    if account.node_dir(&new).exists() {
+    // A dangling link has the name too.
+    if std::fs::symlink_metadata(account.node_dir(&new)).is_ok() {
         return Err(AppError::Usage(format!(
             "there is a node {new} already; give another name"
         )));
@@ -1200,8 +1201,7 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
                 )))
             }
         },
-        Err(_) => std::fs::rename(account.node_dir(&old), account.node_dir(&new))
-            .map_err(|e| format!("its directory could not be renamed to {new}: {e}")),
+        Err(_) => crate::host::move_node_folder(&account, &old, &new),
     };
     if let Err(why) = moved {
         let restored = restore_rename_source(&account, args, &old, was_attached, &again).await;
