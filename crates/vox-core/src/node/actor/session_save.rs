@@ -426,12 +426,16 @@ impl Node {
         self.session_ingress_wake.notify_one();
     }
 
-    /// Whether a Session write is waiting for this room's save to end: upkeep a step at a
-    /// time lets it go first (ADR-056 D-3.1).
+    /// Whether a write is waiting for this room's save to end: a Session write, or a command
+    /// held behind the save. A Session step lets it go first (ADR-056 D-3.1).
     pub(super) fn room_write_waiting(&self, room: &Digest32) -> bool {
         self.session_ingress_waits
             .iter()
             .any(|(key, wait)| key.0 == *room && matches!(wait.reason, IngressReason::Native(_)))
+            || self
+                .deferred_commands
+                .iter()
+                .any(|deferred| deferred.room().is_none_or(|held| held == *room))
     }
 
     pub(super) fn ingress_room_progress(&mut self, room: Digest32, progress: IngressProgress) {

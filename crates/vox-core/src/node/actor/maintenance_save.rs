@@ -673,7 +673,7 @@ impl Node {
     /// A pending save other than one room's own native save (`pending_posts`): the node's
     /// startup, policy, metadata, key and Session bookkeeping saves, and a room publication that
     /// holds its authority.
-    fn node_save_pending(&self) -> bool {
+    pub(super) fn node_save_pending(&self) -> bool {
         self.pending_session_bookkeeping.is_some()
             || self.policy_save_pending()
             || self.metadata_save_pending()
@@ -1396,6 +1396,12 @@ impl Node {
         // A governance turn takes its own fold; any other save may have left the room's fold
         // work it has to do (`note_fold_owed`).
         let fold_check = !matches!(continuation, Continuation::Governance(_));
+        // A Session write, or the governance turn a view step needs first.
+        let session_write = match continuation {
+            Continuation::Session(_) => Some(true),
+            Continuation::Governance(_) => Some(false),
+            _ => None,
+        };
         match continuation {
             Continuation::Session(next) => {
                 let saved = result.and_then(|saved| match saved {
@@ -1476,6 +1482,9 @@ impl Node {
         }
         if fold_check {
             self.note_fold_owed(room);
+        }
+        if let Some(after_write) = session_write {
+            self.session_step_between_writes(room, after_write).await;
         }
         if pending.governance_owed {
             self.continue_deferred_governance(room, &instance, pending.epoch);

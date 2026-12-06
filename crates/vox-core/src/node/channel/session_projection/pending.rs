@@ -310,6 +310,25 @@ impl ChannelState {
         )
     }
 
+    /// Whether the Session view is behind the room's inputs, as a reader is told its listing is
+    /// provisional: a step of its fold is owed.
+    pub(crate) fn session_view_behind(&self, store: &Store) -> Result<bool> {
+        let view = self
+            .entries
+            .render_view(store, &self.sek, &self.channel_id)?;
+        let Some(read) =
+            super::storage::Read::existing(view.snapshot(), &self.sek, &self.channel_id)?
+        else {
+            return Ok(true);
+        };
+        Ok(!read.header.ready
+            || read.header.published
+                != Some((view.session_revision(), read.header.private_generation))
+            || read
+                .next(super::storage::Tree::MetadataDirty, None)?
+                .is_some())
+    }
+
     /// Whether the activity index or the waiting count owes upkeep: a pass, roots a switch
     /// left, or a count behind the Session groups. It is taken a bounded step at a time,
     /// with no traffic needed (ADR-056 D-3.1).
@@ -441,8 +460,10 @@ impl PendingProjection {
                         self.policy,
                         self.now,
                     )?;
-                    let upkeep = super::activity_fold::advance_owned(store, sek, &self.room)?
-                        || super::waiting::advance_owned(store, sek, &self.room)?;
+                    // Each takes its one bounded step, so neither waits on the other's work.
+                    let activity = super::activity_fold::advance_owned(store, sek, &self.room)?;
+                    let waiting = super::waiting::advance_owned(store, sek, &self.room)?;
+                    let upkeep = activity || waiting;
                     Ok(ProjectionProgress::Sessions {
                         advanced: metadata,
                         upkeep,

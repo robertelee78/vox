@@ -6133,10 +6133,11 @@ fn private_session_steps_store_one_body_and_reopen_after_rotation() {
 /// are reported separately. Plain private activity is a different input and is measured too.
 /// Mutant: rebuild every Session on every candidate revision.
 ///
-/// ADR-056 proof 8: at 100 Sessions, one Session is renamed while another changes without
-/// pause; the renamed one is listed renamed before 400 of the other's changes have landed.
-/// Mutant `VOX_MUTANT_D56_SESSION_FOLD_RESTARTS` (a fold starts again whenever the room's
-/// Sessions change): red on the rename never being listed while the other Session changes.
+/// ADR-056 proof 8: at 100 Sessions, one Session is renamed while four others change without
+/// pause; the renamed one is listed renamed before 400 of their changes have landed. Mutants:
+/// `VOX_MUTANT_D56_SESSION_FOLD_RESTARTS` (a fold starts again whenever the room's Sessions
+/// change) and `VOX_MUTANT_D56_UPKEEP_NOT_ALTERNATED` (the Session view gets no step between
+/// the room's writes): red on the rename never being listed while the others change.
 #[cfg(all(feature = "optional-proofs", target_os = "macos"))]
 #[test]
 #[ignore = "real binary with 100 and 1500 unrelated Sessions; run in release with test-knobs"]
@@ -6509,12 +6510,14 @@ fn a_session_change_rewrites_only_that_session() {
             "PRODUCT: reordered multipart metadata changed another Session"
         );
         eprintln!("RG13 canonical reordered multipart n={n}: complete name and unchanged peers");
-        // ADR-056 proof 8: a Session renamed while another Session keeps changing is listed
-        // renamed while that other one still changes. A change to the other does not start
-        // the renamed Session's fold again (D-2), and neither Session holds the other back.
+        // ADR-056 proof 8: a Session renamed while other Sessions keep changing is listed
+        // renamed while they still change. A change to another does not start the renamed
+        // Session's fold again (D-2), and their writes do not keep the fold from its turn
+        // (D-3.1).
         let before_heads = if n == 100 {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
             const CHANGES: usize = 400;
+            const CHURNING: [&str; 4] = ["other-0002", "other-0004", "other-0005", "other-0006"];
             let renamed = "RENAMED-WHILE-ANOTHER-CHANGES";
             let stop = AtomicBool::new(false);
             let churned = AtomicUsize::new(0);
@@ -6523,32 +6526,41 @@ fn a_session_change_rewrites_only_that_session() {
                 NodeName::parse("default").expect("APPARATUS: node name"),
             );
             let verdict = std::thread::scope(|scope| {
-                let churn = scope.spawn(|| {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("APPARATUS: churn runtime");
-                    let mut churner = rt
-                        .block_on(IpcClient::open_at(&at))
-                        .expect("APPARATUS: churn IPC");
-                    while !stop.load(Ordering::Relaxed) {
-                        let k = churned.load(Ordering::Relaxed);
-                        let frame = rt
-                            .block_on(churner.request(&Request::Post {
-                                channel_id: cid,
-                                text: metadata("other-0002", &format!("CHURN-{k}")),
-                                card: false,
-                            }))
-                            .expect("APPARATUS: churn request");
-                        assert!(
-                            matches!(frame, Frame::Ok),
-                            "PRODUCT (staging): a change to Session other-0002 was refused: {frame:?}"
-                        );
-                        churned.fetch_add(1, Ordering::Relaxed);
-                    }
-                });
+                // Several Sessions change without pause, each from its own connection, as
+                // several agents at work do.
+                let churns = CHURNING
+                    .iter()
+                    .map(|id| {
+                        let (at, stop, churned) = (&at, &stop, &churned);
+                        scope.spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("APPARATUS: churn runtime");
+                            let mut churner = rt
+                                .block_on(IpcClient::open_at(at))
+                                .expect("APPARATUS: churn IPC");
+                            while !stop.load(Ordering::Relaxed) {
+                                let k = churned.fetch_add(1, Ordering::Relaxed);
+                                let frame = rt
+                                    .block_on(churner.request(&Request::Post {
+                                        channel_id: cid,
+                                        text: metadata(id, &format!("CHURN-{k}")),
+                                        card: false,
+                                    }))
+                                    .expect("APPARATUS: churn request");
+                                assert!(
+                                    matches!(frame, Frame::Ok),
+                                    "PRODUCT (staging): a change to Session {id} was refused: \
+                                     {frame:?}"
+                                );
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let stopped = || churns.iter().any(|churn| churn.is_finished());
                 let deadline = Instant::now() + Duration::from_secs(120);
-                while churned.load(Ordering::Relaxed) < 5 && !churn.is_finished() {
+                while churned.load(Ordering::Relaxed) < 5 && !stopped() {
                     assert!(
                         Instant::now() < deadline,
                         "APPARATUS: the changing Session never started changing"
@@ -6578,26 +6590,32 @@ fn a_session_change_rewrites_only_that_session() {
                     if ok && shown {
                         break Ok(since);
                     }
-                    if since >= CHANGES || churn.is_finished() {
+                    if since >= CHANGES || stopped() {
                         break Err((since, out, err));
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 };
                 stop.store(true, Ordering::Relaxed);
-                churn
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                for churn in churns {
+                    churn
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                }
                 verdict
             });
             match verdict {
                 Ok(since) => eprintln!(
-                    "RG13 D-2: Session other-0003 listed renamed while other-0002 changed {since} times"
+                    "RG13 D-2: Session other-0003 listed renamed while {} Sessions changed {since} \
+                     times",
+                    CHURNING.len()
                 ),
                 Err((since, out, err)) => panic!(
-                    "PRODUCT: Session other-0003 was not listed renamed while Session other-0002 \
+                    "PRODUCT: Session other-0003 was not listed renamed while Sessions {CHURNING:?} \
                      changed {since} times after the rename: {out}{err}"
                 ),
             }
+            // Each change was given its number before it was sent: the highest is the last
+            // change of one of the Sessions, and it is listed once they all have landed.
             let last = churned.load(Ordering::Relaxed) - 1;
             unchanged(heads(&format!("CHURN-{last}\"")))
         } else {

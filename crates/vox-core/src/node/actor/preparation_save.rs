@@ -394,9 +394,9 @@ impl Node {
                 Saved::Projection(ProjectionProgress::Sessions { advanced, upkeep }),
             ) if (advanced || upkeep)
                 && continuation.remaining > 1
-                // A Session write waiting for this room goes first; the next look goes on
-                // with the upkeep (ADR-056 D-3.1).
-                && !(upkeep && self.room_write_waiting(&room)) =>
+                // A write waiting goes before the next step; the step it owes is taken again
+                // when that write ends (`session_step_between_writes`, ADR-056 D-3.1).
+                && !self.room_write_waiting(&room) =>
             {
                 continuation.advanced = true;
                 continuation.remaining -= 1;
@@ -562,6 +562,64 @@ impl Node {
                 return;
             }
         }
+    }
+
+    /// A write for `room` ended (`after_write`), or the governance turn that follows one:
+    /// Session view or upkeep work the room owes takes one bounded step before the next waiting
+    /// write is admitted, so writes that never pause cannot starve it (ADR-056 D-3.1). The step
+    /// ends its run when a write is waiting, so the two alternate.
+    pub(super) async fn session_step_between_writes(&mut self, room: Digest32, after_write: bool) {
+        if crate::node::mp11_mutant(
+            "VOX_MUTANT_D56_UPKEEP_NOT_ALTERNATED",
+            "Session view and upkeep get no step between a room's writes",
+        ) || self.pending_posts.contains_key(&room)
+            || self.node_save_pending()
+        {
+            return;
+        }
+        // The governance turn a write left owed goes first: a Session step reads what it
+        // decides of the write, and refuses while it is undecided. Its end gives the step.
+        if after_write && self.governance_work.due.contains(&room) && self.room_change_allowed() {
+            if let Some(shared) = self.channels.get(&room).cloned() {
+                self.begin_governance_room_turn(room, shared).await;
+            }
+            return;
+        }
+        let Some(store) = self
+            .profile
+            .as_ref()
+            .filter(|profile| profile.is_unlocked())
+            .map(|profile| profile.store_handle())
+        else {
+            return;
+        };
+        let Some(instance) = self.channels.get(&room).cloned() else {
+            return;
+        };
+        let Ok(channel) = instance.try_lock() else {
+            return;
+        };
+        // An upgrade the room owes is taken by the catch-up driver, and a governance turn by
+        // its sweep, before any projection; the end of that turn gives the step again.
+        let owed = !channel.is_poisoned()
+            && !channel.needs_session_upgrade()
+            && channel
+                .require_governance_ready(&store, self.now_ms())
+                .is_ok()
+            && (matches!(channel.session_view_behind(&store), Ok(true))
+                || matches!(channel.session_upkeep_owed(&store), Ok(true)));
+        drop(channel);
+        if !owed {
+            return;
+        }
+        let continuation = Continuation::new(instance, self.delivery_epoch, Stage::CatchProjection);
+        self.begin_pending_maintenance(
+            room,
+            Work::Projection(ProjectionWork::Sessions),
+            maintenance_save::Continuation::Preparation(continuation),
+            None,
+        )
+        .await;
     }
 
     /// Whether the catch-up was begun; it is not when a save already owns the Store, or the

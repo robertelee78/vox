@@ -771,12 +771,12 @@ impl PendingReceived {
                     ) {
                         // ADR-054 Amendment 5: history being caught up on is flushed with the
                         // next flushed commit, at the latest after `CATCH_UP_FLUSH_EVERY`.
-                        if !matches!(
+                        if !(matches!(
                             GovEntry::body_bound_to(entry),
                             Ok(GovBody::ConsentGrant(_) | GovBody::ConsentRevocation(_))
-                        ) && !(self.superseded
+                        ) || (self.superseded
                             && batch.unflushed_transactions()
-                                < super::sparse_history::CATCH_UP_FLUSH_EVERY)
+                                < super::sparse_history::CATCH_UP_FLUSH_EVERY))
                         {
                             batch.ruled();
                         }

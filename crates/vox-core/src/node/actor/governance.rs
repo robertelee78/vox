@@ -550,6 +550,15 @@ impl Node {
             return;
         };
         self.governance_work.after = Some(room);
+        self.begin_governance_room_turn(room, shared).await;
+    }
+
+    /// The governance turn of `room`, due one: begun now, or owed to the save that holds it.
+    pub(super) async fn begin_governance_room_turn(
+        &mut self,
+        room: Digest32,
+        shared: SharedChannel,
+    ) {
         // Retain this exact skipped turn on the matching native owner. Its completion, not a
         // physical writer wait, releases the wake for another bounded sweep, and only for a
         // room that is then due one (`continue_deferred_governance`).

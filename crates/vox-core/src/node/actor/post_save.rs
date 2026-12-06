@@ -1224,6 +1224,7 @@ impl Node {
         if governance_owed {
             self.continue_deferred_governance(room, &shared, pending.epoch);
         }
+        self.session_step_between_writes(room, true).await;
     }
 
     /// Carry a skipped governance turn across native successors without making an occupied

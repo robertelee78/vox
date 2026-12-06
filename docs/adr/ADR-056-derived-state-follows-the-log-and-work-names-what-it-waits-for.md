@@ -203,7 +203,11 @@ after damage. Such a pass:
   (`history/read_resource.rs`), the retention fences, and the check that the installer is the
   owner (`session_projection/pending.rs:74`). Then it releases, lets any write waiting for
   that room go first, reserves again and reads the room's state afresh. No new lock, lane or
-  scheduler is added.
+  scheduler is added. Amended (2026-11, v0.4.43): this is fairness, not priority. A waiting write
+  goes before the next step, and upkeep a room owes gets one bounded step between its writes:
+  when a write for the room ends, one step of the Session view, the activity index (a pass,
+  its repairs or a retired tree) and the waiting count runs before the next write is admitted.
+  Steady writes alone had kept every step from its turn.
 - **D-3.2** The follow-up chain of a Session update keeps what protects keys, in the order it
   has today: governance readiness, key upgrade and expiry, the Session view's openings, the
   support announcement, recipient selection and rotation. Rotation stays before dispatch
