@@ -1148,13 +1148,17 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
         (None, false) => None,
     };
     // ---- let go of it; `again` keeps the passphrase for restoring any failed move ----
+    // The daemon keeps the old name from being attached while this connection is held, so
+    // nothing can open the node again before its folder moves; it is let go once the move
+    // succeeded or failed (and by the daemon if this process dies).
+    let mut reserved = None;
     if was_attached {
         let mut d = daemon(&account).await?;
         match d
             .request(DaemonRequest::DetachForRename { node: old.clone() })
             .await
         {
-            Ok(DaemonFrame::Ok) => {}
+            Ok(DaemonFrame::Ok) => reserved = Some(d),
             Ok(DaemonFrame::Refused(r)) => return Err(AppError::Usage(r.to_string())),
             Ok(other) => return Err(crate::client::unexpected_daemon(&other)),
             Err(e) => return Err(AppError::Usage(format!("the daemon did not answer: {e}"))),
@@ -1171,6 +1175,7 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
             Err(_) => forget_kept(&account, &old),
         };
         if let Err(e) = forgotten {
+            release_rename(reserved.take()).await;
             let restored = restore_rename_source(&account, args, &old, was_attached, &again).await;
             let recovery = match restored {
                 Ok(()) => "its previous node state and remembered state were restored".to_owned(),
@@ -1185,7 +1190,9 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
         }
     }
     // ---- its name on disk ----
-    if let Err(error) = std::fs::rename(account.node_dir(&old), account.node_dir(&new)) {
+    let moved = std::fs::rename(account.node_dir(&old), account.node_dir(&new));
+    release_rename(reserved.take()).await;
+    if let Err(error) = moved {
         let restored = restore_rename_source(&account, args, &old, was_attached, &again).await;
         let recovery = match restored {
             Ok(()) => "its previous node state and remembered state were restored".to_owned(),
@@ -1321,6 +1328,14 @@ pub async fn node_rename(args: &NodeArgs, old: &str, new: &str) -> Result<(), Ap
             "node {old} is now {new}, but these places still need attention:\n{}",
             unfinished.join("\n")
         )))
+    }
+}
+
+/// Let go of the old name a rename held (`DetachForRename`'s connection), waiting until the
+/// daemon has released it, so a restore that unlocks the old name is not refused by it.
+async fn release_rename(reserved: Option<crate::account_client::AccountClient>) {
+    if let Some(held) = reserved {
+        let _ = held.finish().await;
     }
 }
 

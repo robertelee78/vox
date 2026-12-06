@@ -2575,6 +2575,19 @@ impl DaemonClient {
             None => Ok(None),
         }
     }
+
+    /// End this connection and wait until the daemon has closed its side: what it held for
+    /// this connection (a rename's reserved name) is released by then.
+    ///
+    /// # Errors
+    /// If the connection fails before the daemon closes it.
+    pub async fn finish(mut self) -> Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        // A failed shutdown leaves the read below to find the connection's end.
+        let _ = self.stream.shutdown().await;
+        while crate::node::ipc::read_frame(&mut self.stream).await?.is_some() {}
+        Ok(())
+    }
 }
 
 /// The nodes the daemon at `path` has attached, read from its hello with a plain blocking
