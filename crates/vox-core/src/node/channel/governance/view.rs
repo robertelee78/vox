@@ -418,6 +418,7 @@ impl SemanticState {
             self.inputs = work.inputs;
         } else if work.restamped {
             self.source = work.source;
+            self.inputs = work.inputs;
         }
         if let Some(clock) = work.admin_clock {
             self.facts.admin_clock = clock;
@@ -452,14 +453,21 @@ impl SemanticWork {
     pub(in crate::node::channel) fn advance(&mut self, view: &View<'_>) -> Result<bool> {
         self.ready = false;
         let source = (view.revision(), view.facts.deadline());
+        let inputs = semantic_inputs(view);
         self.admin_clock = Some(view.admin_clock());
         if self.source == Some(source) {
+            // The display did not move: a current-input change that moved a table root without
+            // changing a semantic value (an equal consent grant again) was mirrored into these
+            // facts as it committed (`observe_consent`); they stand for the new inputs.
+            if self.inputs != Some(inputs) {
+                self.inputs = Some(inputs);
+                self.restamped = true;
+            }
             self.ready = true;
             return Ok(true);
         }
         // ADR-056 D-2: the display moved (a rename, a policy) but nothing these facts read did:
         // the installed facts are exactly what a new build would read, so they stand for it.
-        let inputs = semantic_inputs(view);
         if self.source.is_some() && self.inputs == Some(inputs) {
             self.source = Some(source);
             self.restamped = true;
@@ -467,7 +475,14 @@ impl SemanticWork {
             return Ok(true);
         }
         match &mut self.building {
-            Some(build) if build.inputs == inputs => build.source = source,
+            // The work in hand is kept when its display basis or its inputs are unchanged: a
+            // display move with the same inputs, or a mirrored current-input update with the
+            // same display (`observe_consent` applied it to this build too). Either way the
+            // build now stands for both.
+            Some(build) if build.inputs == inputs || build.source == source => {
+                build.source = source;
+                build.inputs = inputs;
+            }
             _ => {
                 let mut facts = SemanticFacts::default();
                 facts.admin_clock = view.admin_clock();
