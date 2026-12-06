@@ -245,9 +245,14 @@ struct Ask {
 pub struct RequestTicket(Arc<()>);
 
 fn request_occurrence() -> Option<String> {
+    random_token("a Session request")
+}
+
+/// 128 random bits in hex, naming `what`; `None` (said) when the system gives none.
+fn random_token(what: &str) -> Option<String> {
     let mut bytes = [0; 16];
     if let Err(error) = getrandom::fill(&mut bytes) {
-        eprintln!("vox daemon: cannot identify a Session request: {error}");
+        eprintln!("vox daemon: cannot identify {what}: {error}");
         return None;
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -257,6 +262,54 @@ fn request_occurrence() -> Option<String> {
         token.push(char::from(HEX[usize::from(byte & 15)]));
     }
     Some(token)
+}
+
+/// The field that names one split of an entry on each of its parts ([`mark_splits`]). Only the
+/// daemon's Session hold reads it, and takes it off before anything is saved.
+pub(crate) const SPLIT_TOKEN: &str = "_vox_split";
+
+/// Give each entry `activity::split` cut into parts (`part: [1, n]` … `[n, n]`, in order) a
+/// fresh random token on every part, unless its parts carry one already (a hook marked them
+/// before sending them in several frames). Two entries with the same fields are then two splits:
+/// the hold drops the later parts of the one it lost, never another's. An adapter's source rows
+/// carry their own identity and get none.
+pub(crate) fn mark_splits(bodies: &mut [String]) {
+    let mut open: Option<(Value, u64, u64)> = None;
+    for body in bodies {
+        let marked = open.take();
+        if !body.contains("\"part\"") {
+            continue;
+        }
+        let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(body) else {
+            continue;
+        };
+        if fields.contains_key(SPLIT_TOKEN) || fields.contains_key("_vox_source") {
+            continue;
+        }
+        let Some((i, n)) = fields
+            .get("part")
+            .and_then(Value::as_array)
+            .and_then(|part| match part.as_slice() {
+                [i, n] => Some((i.as_u64()?, n.as_u64()?)),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        let token = match marked {
+            Some((token, next, total)) if next == i && total == n => token,
+            _ if i == 1 && n > 1 => match random_token("a split Session entry") {
+                Some(token) => Value::String(token),
+                None => continue,
+            },
+            _ => continue,
+        };
+        fields.insert(SPLIT_TOKEN.into(), token.clone());
+        *body = Value::Object(fields).to_string();
+        if i < n {
+            open = Some((token, i + 1, n));
+        }
+    }
 }
 
 /// Who waits for a request's first answer.
@@ -364,12 +417,13 @@ impl Sink {
         &self,
         node: &NodeName,
         session: &str,
-        bodies: Vec<String>,
+        mut bodies: Vec<String>,
         mut effects: Option<SourceEffects>,
         expected: Option<Arc<crate::wake::Session>>,
         mut lifecycle: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Posted {
         use vox_core::node::session_ingress::{MAX_BATCH_BYTES, MAX_BATCH_ITEMS};
+        mark_splits(&mut bodies);
         let invalid = bodies.iter().find_map(|body| {
             if !serde_json::from_str::<Value>(body).is_ok_and(|v| v.is_object()) {
                 Some("Session activity must be a JSON object")
