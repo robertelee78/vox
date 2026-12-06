@@ -5761,10 +5761,7 @@ impl NodeHandle {
             .find(|detail| detail.channel_id == room)
             .and_then(|detail| detail.history_read.as_ref().map(|read| read.store()))
             .ok_or(crate::error::Error::StreamRefused("room not open"))?;
-        Ok(crate::node::ipc::Bound {
-            store,
-            expiring,
-        })
+        Ok(crate::node::ipc::Bound { store, expiring })
     }
 
     /// Whether `peer` may receive this node's own Session image `tag`, asked through its
