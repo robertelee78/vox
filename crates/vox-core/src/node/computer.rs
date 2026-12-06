@@ -737,17 +737,16 @@ impl Control {
                     e.author == author && Some(e.group) == s.group() && e.roster_revision > 0
                 })
             })
-            .max_by_key(|r| r.event().map(|e| e.sequence).unwrap_or(0));
+            .max_by_key(|(_, e)| e.sequence);
         let revision = previous
-            .map(|r| r.event().map(|e| e.roster_revision))
-            .transpose()?
+            .map(|(_, e)| e.roster_revision)
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(bad)?;
         let mut body = Encoder::new();
         body.array(4)
             .uint(revision)
-            .bytes(&previous.map(Self::id).unwrap_or([0; 32]))
+            .bytes(&previous.map(|(id, _)| *id).unwrap_or([0; 32]))
             .bytes(personal.as_ref().map(|v| v.as_slice()).unwrap_or_default())
             .array(bindings.len());
         for b in bindings {
@@ -761,13 +760,10 @@ impl Control {
         let grant = s.grant(&author).ok_or(Error::SignatureInvalid)?;
         let previous = s
             .history
-            .values()
-            .filter_map(|r| {
-                r.event()
-                    .ok()
-                    .filter(|e| e.group == group && e.author == author)
-                    .map(|e| (e.sequence, r.id()))
-            })
+            .events()
+            .iter()
+            .filter(|(_, e)| e.group == group && e.author == author)
+            .map(|(id, e)| (e.sequence, *id))
             .max()
             .unwrap_or((0, [0; 32]));
         let mut heads = s.heads();
@@ -1112,7 +1108,7 @@ pub(crate) struct State {
     reaches: BTreeMap<Digest32, Reach>,
     pub cancelled_links: Vec<Zeroizing<String>>,
     pub cancelled: BTreeMap<Digest32, Enrollment>,
-    pub history: BTreeMap<Digest32, Control>,
+    pub history: History,
     pub quarantined: std::collections::BTreeSet<Digest32>,
     pub pair_link: Option<Zeroizing<String>>,
     pub pending_expires: u64,
@@ -1234,10 +1230,10 @@ impl State {
         }
         self.derive().is_ok_and(|authority| {
             authority.accepted.iter().any(|id| {
-                self.history[id]
-                    .event()
+                self.history
+                    .event(id)
                     .ok()
-                    .and_then(|e| e.addition)
+                    .and_then(|e| e.addition.as_ref())
                     .is_some_and(|a| a.computers[1].fingerprint().ok() == Some(*peer))
             })
         })
@@ -1269,41 +1265,10 @@ impl State {
         Ok(accepted)
     }
     fn terminal_bindings(&self) -> Result<Vec<(Digest32, Binding)>> {
-        let authority = self.derive()?;
-        let mut bindings = BTreeMap::new();
-        let mut previous = BTreeSet::new();
-        for id in &authority.binding_records {
-            let event = self.history[id].event()?;
-            for binding in event.bindings {
-                if let Some(approval) = binding.approval()? {
-                    previous.insert(approval.previous);
-                }
-                bindings.insert(binding.id(), (event.author, binding));
-            }
-        }
-        Ok(bindings
-            .into_iter()
-            .filter_map(|(id, binding)| (!previous.contains(&id)).then_some(binding))
-            .collect())
+        Ok(self.derive()?.terminal)
     }
     fn heads(&self) -> Vec<Digest32> {
-        let current: Vec<_> = self
-            .history
-            .iter()
-            .filter_map(|(id, r)| {
-                r.event()
-                    .ok()
-                    .filter(|e| Some(e.group) == self.group())
-                    .map(|e| (*id, e))
-            })
-            .collect();
-        let mut heads: std::collections::BTreeSet<_> = current.iter().map(|(id, _)| *id).collect();
-        for (_, e) in current {
-            for h in e.heads {
-                heads.remove(&h);
-            }
-        }
-        heads.into_iter().collect()
+        self.history.heads(self.group())
     }
     fn history_complete(&self) -> bool {
         self.derive().map(|v| v.complete).unwrap_or(false)
@@ -1336,14 +1301,10 @@ impl State {
         };
         // A derivation verifies every signed record, and exchanges and policy reads derive
         // the same unchanged state many times a second (#1203). It is a function of the
-        // selected enrollment, the locally closed intents and the exact records alone.
-        let key = derive_key(g, &self.cancelled, &self.history);
-        if let Some(derived) = derived_lookup(&key) {
-            return Ok(derived);
-        }
-        let derived = self.derive_from(g)?;
-        derived_store(key, &derived);
-        Ok(derived)
+        // selected enrollment, the locally closed intents and the exact records alone, and the
+        // records keep what was derived from them.
+        self.history
+            .derived(derive_key(g, &self.cancelled), || self.derive_from(g))
     }
     fn derive_from(&self, g: &Enrollment) -> Result<Authority> {
         let group = g.incarnation();
@@ -1596,7 +1557,6 @@ impl State {
         let mut releases: BTreeMap<Digest32, Vec<(Digest32, Release)>> = BTreeMap::new();
         let mut released = BTreeSet::new();
         let mut valid_releases = BTreeSet::new();
-        let mut binding_records = BTreeSet::new();
         for id in &accepted {
             let event = &events[id];
             if let Some(release) = &event.release {
@@ -1612,7 +1572,6 @@ impl State {
             if !positive(id)? {
                 continue;
             }
-            binding_records.insert(*id);
             for binding in &event.bindings {
                 let node = binding.verify(&event.author, &group)?;
                 let approval = binding.approval()?;
@@ -1656,6 +1615,13 @@ impl State {
                 }
             }
         }
+        // A binding no later binding names as the one it replaces, with its manager.
+        let replaced: BTreeSet<_> = successors.keys().map(|(_, previous)| *previous).collect();
+        let terminal = bindings
+            .iter()
+            .filter(|(id, _)| !replaced.contains(*id))
+            .map(|(_, (_, manager, binding))| (*manager, binding.clone()))
+            .collect();
         Ok(Authority {
             members,
             quarantined,
@@ -1671,7 +1637,7 @@ impl State {
             accepted,
             binding_owners,
             valid_releases,
-            binding_records,
+            terminal,
         })
     }
     fn fold_history(&mut self) -> Result<()> {
@@ -1739,13 +1705,12 @@ impl State {
                             .or_default()
                             .insert(*grant);
                     }
-                    for (id, record) in &self.history {
+                    for (id, e) in self.history.events() {
                         if !next.accepted.contains(id) {
                             continue;
                         }
-                        let e = record.event()?;
                         if e.group == g.incarnation() {
-                            if let Some(add) = e.addition {
+                            if let Some(add) = &e.addition {
                                 known
                                     .entry(add.computers[1].fingerprint()?)
                                     .or_default()
@@ -2417,7 +2382,7 @@ impl State {
             reaches: BTreeMap::new(),
             cancelled_links,
             cancelled,
-            history,
+            history: History::from(history),
             quarantined,
             pair_link,
             pending_expires,
@@ -2542,51 +2507,72 @@ struct Authority {
     accepted: BTreeSet<Digest32>,
     binding_owners: BTreeMap<Digest32, Digest32>,
     valid_releases: BTreeSet<Digest32>,
-    binding_records: BTreeSet<Digest32>,
+    /// Each binding no later binding replaces, with its manager.
+    terminal: Vec<(Digest32, Binding)>,
 }
 type EventGrants = Vec<(Digest32, Grant)>;
 
-/// Recent derivations, by the exact content they were derived from. Each record id hashes its
-/// whole signed record, so equal keys derive equal authority; a miss derives afresh.
-static DERIVED: std::sync::Mutex<Vec<(Digest32, Authority)>> = std::sync::Mutex::new(Vec::new());
+/// The group's signed records, and what is read from them, kept beside them (ADR-056 D-7).
+/// Status, exchanges and policy reads ask the same unchanged history many times a second
+/// (#1203), so each record is decoded, the heads folded and each authority derived once per
+/// change to the records, not on every call. Clones share what is kept, and a change that adds
+/// or removes a record starts it afresh. Adding a record already held changes nothing: its id
+/// hashes the whole signed record.
+#[derive(Clone, Default)]
+pub(crate) struct History {
+    records: Arc<BTreeMap<Digest32, Control>>,
+    kept: Arc<Kept>,
+}
+
+#[derive(Default)]
+struct Kept {
+    read: std::sync::OnceLock<Read>,
+    /// Per record, the node each of its bindings binds, verified when first asked.
+    bound: std::sync::OnceLock<BTreeMap<Digest32, Vec<Digest32>>>,
+    /// Recent derivations, by the selected enrollment and the locally closed intents they
+    /// were derived with; the records are this history's own.
+    derived: Mutex<Vec<(Digest32, Authority)>>,
+}
+
+struct Read {
+    /// Every record, decoded. Each record is verified before it enters a history, so each
+    /// decodes; one that did not would be absent here and read as malformed.
+    events: BTreeMap<Digest32, ControlEvent>,
+    /// Per group, its records which no other record of the group names as a head.
+    heads: BTreeMap<Digest32, Vec<Digest32>>,
+}
 const DERIVED_CAPACITY: usize = 16;
 
-fn derive_key(
-    g: &Enrollment,
-    cancelled: &BTreeMap<Digest32, Enrollment>,
-    history: &BTreeMap<Digest32, Control>,
-) -> Digest32 {
+impl std::ops::Deref for History {
+    type Target = BTreeMap<Digest32, Control>;
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+impl<'a> IntoIterator for &'a History {
+    type Item = (&'a Digest32, &'a Control);
+    type IntoIter = std::collections::btree_map::Iter<'a, Digest32, Control>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.iter()
+    }
+}
+impl IntoIterator for History {
+    type Item = (Digest32, Control);
+    type IntoIter = std::collections::btree_map::IntoIter<Digest32, Control>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.records).into_iter()
+    }
+}
+
+/// What a derivation depends on besides the records: the selected enrollment and the locally
+/// closed intents.
+fn derive_key(g: &Enrollment, cancelled: &BTreeMap<Digest32, Enrollment>) -> Digest32 {
     let mut e = Encoder::new();
-    e.array(3).bytes(&g.encode()).array(cancelled.len());
+    e.array(2).bytes(&g.encode()).array(cancelled.len());
     for intent in cancelled.values() {
         e.bytes(&intent.encode());
     }
-    e.array(history.len());
-    for id in history.keys() {
-        e.bytes(id);
-    }
     sha256(&e.finish())
-}
-
-fn derived_lookup(key: &Digest32) -> Option<Authority> {
-    let mut cache = DERIVED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let at = cache.iter().position(|(k, _)| k == key)?;
-    let entry = cache.remove(at);
-    let derived = entry.1.clone();
-    cache.push(entry);
-    Some(derived)
-}
-
-fn derived_store(key: Digest32, derived: &Authority) {
-    let mut cache = DERIVED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= DERIVED_CAPACITY {
-        cache.remove(0);
-    }
-    cache.push((key, derived.clone()));
 }
 
 /// Records already verified under a group. An exchange resends every record each time.
@@ -3267,9 +3253,9 @@ impl Computer {
                 let mut was_local = false;
                 let mut known = false;
                 for id in &authority.accepted {
-                    let e = s.history[id].event()?;
-                    for binding in e.bindings {
-                        if binding.verify(&e.author, &group)? != key {
+                    let e = s.history.event(id)?;
+                    for (binding, node) in e.bindings.iter().zip(s.history.bound(id)?) {
+                        if *node != key {
                             continue;
                         }
                         known = true;
@@ -3277,7 +3263,7 @@ impl Computer {
                         if e.author == local
                             && authority.binding_owners.get(&key) == Some(&binding.id())
                         {
-                            retained = Some(binding);
+                            retained = Some(binding.clone());
                         }
                     }
                 }
@@ -3472,13 +3458,12 @@ impl Computer {
         let mut owner = None;
         let authority = s.derive()?;
         let accepted = s.accepted_history()?;
-        for (record_id, r) in &s.history {
-            let e = r.event()?;
+        for (record_id, e) in s.history.events() {
             if !accepted.contains(record_id) {
                 continue;
             }
-            for b in &e.bindings {
-                let id = b.verify(&e.author, &e.group)?;
+            for id in s.history.bound(record_id)? {
+                let id = *id;
                 covered
                     .entry(id)
                     .or_insert_with(BTreeSet::new)
@@ -4212,14 +4197,12 @@ impl Computer {
             return Ok(true);
         };
         let mut managers = BTreeSet::new();
-        for record in s.history.values() {
-            let e = record.event()?;
+        for (record, e) in s.history.events() {
             if e.group != group {
                 continue;
             }
-            for binding in e.bindings {
-                let id = binding.verify(&e.author, &group)?;
-                if id == node || id == *peer {
+            for id in s.history.bound(record)? {
+                if *id == node || id == peer {
                     managers.insert(e.author);
                 }
             }
@@ -4357,7 +4340,7 @@ impl Computer {
             reaches: BTreeMap::new(),
             cancelled_links: Vec::new(),
             cancelled: BTreeMap::new(),
-            history: BTreeMap::new(),
+            history: History::default(),
             quarantined: std::collections::BTreeSet::new(),
             pair_link: None,
             pending_expires: 0,

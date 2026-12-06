@@ -1632,14 +1632,7 @@ impl Management {
         self.computer.change(|s| {
             let before_revision = s.revision;
             let before_pending = s.pending.as_ref().map(Enrollment::encode);
-            if s.genesis.as_ref().is_some_and(|g| g.operation() == id)
-                || s.history.values().any(|r| {
-                    r.event()
-                        .ok()
-                        .and_then(|e| e.addition)
-                        .is_some_and(|a| a.operation() == id)
-                })
-            {
+            if s.genesis.as_ref().is_some_and(|g| g.operation() == id) || added(s, &id) {
                 return Ok(());
             }
             if s.pending.as_ref().is_some_and(|g| {
@@ -1734,7 +1727,7 @@ impl Management {
                     let authority = s.derive()?;
                     let proof = if action == "transfer" {
                         let releases: Vec<_> = authority.valid_releases.iter().filter(|id|
-                            s.history[*id].event().ok().and_then(|e| e.release).is_some_and(|r|
+                            s.history.event(id).ok().and_then(|e| e.release.as_ref()).is_some_and(|r|
                                 r.previous == binding.id() && r.node == node && r.destination == local)).copied().collect();
                         if releases.len() != 1 { return Err(Error::Profile("no unique effective signed release names this destination; ask the previous manager to release it or explicitly recover after removal")); }
                         releases[0]
@@ -2078,10 +2071,10 @@ impl Management {
             for (manager, binding) in s.terminal_bindings()? {
                 let node = binding.verify(&manager, &s.group().ok_or_else(bad)?)?;
                 let released_here = authority.valid_releases.iter().any(|id| {
-                    s.history[id]
-                        .event()
+                    s.history
+                        .event(id)
                         .ok()
-                        .and_then(|e| e.release)
+                        .and_then(|e| e.release.as_ref())
                         .is_some_and(|r| r.previous == binding.id() && r.destination == local)
                 });
                 let action = if manager == local
@@ -2119,8 +2112,8 @@ impl Management {
             for description in &g.computers {
                 former.insert(description.fingerprint()?, description.clone());
             }
-            for record in s.history.values() {
-                if let Some(add) = record.event()?.addition {
+            for event in s.history.events().values() {
+                if let Some(add) = &event.addition {
                     former.insert(add.computers[1].fingerprint()?, add.computers[1].clone());
                 }
             }
@@ -5047,10 +5040,10 @@ fn group_offer(s: &State) -> Result<Vec<u8>> {
         let records: Vec<_> = s
             .history
             .iter()
-            .filter(|(_, r)| {
-                r.event()
-                    .ok()
-                    .is_some_and(|v| v.group == genesis.incarnation())
+            .filter(|(id, _)| {
+                s.history
+                    .event(id)
+                    .is_ok_and(|v| v.group == genesis.incarnation())
             })
             .collect();
         e.array(records.len());
@@ -5109,9 +5102,7 @@ fn validate_offer(s: &State, bytes: &[u8]) -> Result<Option<State>> {
     detached.genesis = Some(genesis);
     detached.group_genesis = None;
     detached.pending = None;
-    detached
-        .history
-        .retain(|_, r| r.event().ok().is_some_and(|v| v.group == group));
+    detached.history.retain_group(&group);
     for _ in 0..count(&mut d)? {
         arity(&mut d, 2)?;
         let id = digest(&mut d)?;
@@ -5329,13 +5320,17 @@ fn enrolled(s: &State, g: &Enrollment) -> bool {
             .as_ref()
             .is_some_and(|v| v.operation() == g.operation())
     } else {
-        s.history.values().any(|r| {
-            r.event()
-                .ok()
-                .and_then(|e| e.addition)
-                .is_some_and(|a| a.operation() == g.operation())
-        })
+        added(s, &g.operation())
     }
+}
+
+/// Whether a retained ADD record completes `operation`.
+fn added(s: &State, operation: &Digest32) -> bool {
+    s.history.events().values().any(|e| {
+        e.addition
+            .as_ref()
+            .is_some_and(|a| a.operation() == *operation)
+    })
 }
 
 fn invitation_finished(s: &State, invite: &Invitation) -> bool {
@@ -5343,11 +5338,10 @@ fn invitation_finished(s: &State, invite: &Invitation) -> bool {
         return false;
     }
     s.genesis.as_ref().is_some_and(|g| g.nonce == invite.nonce)
-        || s.history.values().any(|record| {
-            record
-                .event()
-                .ok()
-                .and_then(|event| event.addition)
+        || s.history.events().values().any(|event| {
+            event
+                .addition
+                .as_ref()
                 .is_some_and(|addition| addition.nonce == invite.nonce)
         })
 }
@@ -5422,7 +5416,7 @@ fn exchange(s: &State, peer: &Digest32) -> Result<Vec<u8>> {
     let current: Vec<_> = s
         .history
         .iter()
-        .filter(|(_, r)| r.event().ok().is_some_and(|v| v.group == group))
+        .filter(|(id, _)| s.history.event(id).is_ok_and(|v| v.group == group))
         .collect();
     e.array(current.len());
     for (id, r) in current {
@@ -5484,13 +5478,7 @@ fn authenticated_group_conflict(
     detached.genesis = Some(genesis);
     detached.group_genesis = None;
     detached.pending = None;
-    let mut retained = BTreeMap::new();
-    for (id, record) in &s.history {
-        if record.event()?.group == proposed {
-            retained.insert(*id, record.clone());
-        }
-    }
-    detached.history = retained;
+    detached.history.retain_group(&proposed);
     let n = count(&mut d)?;
     for _ in 0..n {
         arity(&mut d, 2)?;
@@ -5511,6 +5499,7 @@ fn authenticated_group_conflict(
             std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &control => {}
             std::collections::btree_map::Entry::Occupied(_) => return Err(bad()),
         }
+        detached.history.insert(id, control);
     }
     let authority = detached.derive()?;
     if !authority.complete
@@ -5578,9 +5567,8 @@ fn affected_authority(s: &State) -> Result<Vec<String>> {
             ));
         }
     }
-    for (id, record) in &s.history {
+    for (id, event) in s.history.events() {
         if accepted.contains(id) {
-            let event = record.event()?;
             if let Some(addition) = &event.addition {
                 let description = &addition.computers[1];
                 affected.insert(format!(
@@ -5813,11 +5801,10 @@ fn policy_frontier(s: &State) -> Result<Digest32> {
     let current: Vec<_> = s
         .history
         .iter()
-        .filter(|(_, record)| {
-            record
-                .event()
-                .ok()
-                .is_some_and(|event| event.group == group && event.reach.is_none())
+        .filter(|(id, _)| {
+            s.history
+                .event(id)
+                .is_ok_and(|event| event.group == group && event.reach.is_none())
         })
         .collect();
     e.array(current.len());

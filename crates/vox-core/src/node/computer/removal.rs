@@ -135,11 +135,9 @@ impl Computer {
     ) -> Result<BTreeSet<Digest32>> {
         let mut nodes = BTreeSet::new();
         for id in accepted {
-            let event = s.history[id].event()?;
+            let event = s.history.event(id)?;
             if event.author == local && event.sequence < sequence {
-                for binding in event.bindings {
-                    nodes.insert(binding.verify(&event.author, &event.group)?);
-                }
+                nodes.extend(s.history.bound(id)?);
             }
         }
         Ok(nodes)
@@ -149,11 +147,11 @@ impl Computer {
         let mut progress = Vec::new();
         let accepted = s.accepted_history()?;
         for id in &accepted {
-            let event = s.history[id].event()?;
+            let event = s.history.event(id)?;
             if event.author != local {
                 continue;
             }
-            let Some(removal) = event.removal else {
+            let Some(removal) = &event.removal else {
                 continue;
             };
             let choice = s.removal_choice.get(id);
@@ -204,11 +202,11 @@ impl Computer {
             }
             let accepted = s.accepted_history()?;
             for id in &accepted {
-                let event = s.history[id].event()?;
+                let event = s.history.event(id)?;
                 if event.author != local || s.removal_local.contains_key(&(*id, node)) {
                     continue;
                 }
-                let Some(removal) = event.removal else {
+                let Some(removal) = &event.removal else {
                     continue;
                 };
                 let local_nodes = Self::local_nodes_at(&s, &accepted, local, event.sequence)?;
@@ -273,7 +271,7 @@ impl Computer {
         let local = self.signer.fingerprint();
         let mut rows = Vec::new();
         for id in s.accepted_history()? {
-            let event = s.history[&id].event()?;
+            let event = s.history.event(&id)?;
             if event.author != local {
                 continue;
             }
@@ -304,7 +302,7 @@ impl Computer {
         authority: Option<Digest32>,
     ) -> Result<()> {
         self.change(|s| {
-            let record = s.history.get(&event).ok_or_else(bad)?.event()?;
+            let record = s.history.event(&event)?;
             let choice = s.removal_choice.get(&event).ok_or_else(bad)?;
             if record.author != self.signer.fingerprint()
                 || choice.keep_rooms
@@ -414,11 +412,9 @@ impl State {
     ) -> Result<BTreeSet<Digest32>> {
         let mut nodes = BTreeSet::new();
         for id in accepted {
-            let event = self.history[id].event()?;
+            let event = self.history.event(id)?;
             if event.author == target {
-                for binding in event.bindings {
-                    nodes.insert(binding.verify(&event.author, &event.group)?);
-                }
+                nodes.extend(self.history.bound(id)?);
             }
         }
         Ok(nodes)
@@ -438,7 +434,7 @@ impl State {
             if choice.keep_rooms || !accepted.contains(id) {
                 continue;
             }
-            let event = self.history[id].event()?;
+            let event = self.history.event(id)?;
             if Computer::all_removal_rows(self, *id, choice)
                 .iter()
                 .any(|row| self.removal_done.get(&(*id, row.id())) != Some(&None))
@@ -458,7 +454,7 @@ impl State {
             if self.suppression.contains_key(id) {
                 continue;
             }
-            let event = self.history[id].event()?;
+            let event = self.history.event(id)?;
             if event.removal.is_none() {
                 continue;
             }
@@ -573,7 +569,7 @@ impl Computer {
         }
         let accepted = s.accepted_history()?;
         owed.map(|(event, _)| {
-            let removal = s.history[event].event()?.removal.ok_or_else(bad)?;
+            let removal = s.history.event(event)?.removal.as_ref().ok_or_else(bad)?;
             Ok((*event, s.members_of_computer_in(removal.target, &accepted)?))
         })
         .collect()
