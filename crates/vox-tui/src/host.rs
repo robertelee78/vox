@@ -1860,8 +1860,9 @@ impl Router {
         if !account.nodes_on_disk().contains(old) {
             return Err(Refusal::NoSuchNode { node: old.clone() });
         }
-        let to = account.node_dir(new);
-        if to.exists() {
+        // A dangling link has the name too; the move below refuses it again if one appears
+        // during the stop.
+        if std::fs::symlink_metadata(account.node_dir(new)).is_ok() {
             return Err(Refusal::Failed {
                 node: old.clone(),
                 why: format!("there is a node {new} already; give another name"),
@@ -1877,9 +1878,9 @@ impl Router {
                 }
             }
         }
-        std::fs::rename(account.node_dir(old), &to).map_err(|e| Refusal::Failed {
+        move_node_folder(account, old, new).map_err(|why| Refusal::Failed {
             node: old.clone(),
-            why: format!("its folder could not be moved to {}: {e}", to.display()),
+            why,
         })
     }
 
@@ -6001,6 +6002,30 @@ pub(crate) fn split_passphrases(text: &str) -> (Option<Zeroizing<String>>, Vec<Z
         .map(|l| Zeroizing::new(l.trim_end_matches('\r').to_owned()));
     let identity = lines.next();
     (identity, lines.filter(|l| !l.is_empty()).collect())
+}
+
+/// Move node `old`'s folder to `new`'s name, never over anything already there (a dangling link
+/// included): whatever took the name after the caller looked stays, and the move is refused.
+pub(crate) fn move_node_folder(
+    account: &Account,
+    old: &NodeName,
+    new: &NodeName,
+) -> Result<(), String> {
+    let to = account.node_dir(new);
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        account.node_dir(old),
+        rustix::fs::CWD,
+        &to,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(|e| {
+        if e == rustix::io::Errno::EXIST {
+            format!("there is a node {new} already; give another name")
+        } else {
+            format!("its folder could not be moved to {}: {e}", to.display())
+        }
+    })
 }
 
 /// `.daemon/attach`: one line per kept node, `<name>\t(none|file:<path>|keychain:<account>)`. A
