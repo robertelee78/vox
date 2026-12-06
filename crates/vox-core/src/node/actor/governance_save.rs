@@ -1770,6 +1770,9 @@ impl Node {
         let changed = sweep.pruned > 0 || sweep.checkpointed || sweep.applied;
         if sweep.checkpointed {
             self.note_local_append(&room);
+            // A checkpoint is a source row the fold has yet to take: its producer says so
+            // itself, as every other one does (ADR-056 D-6.1).
+            self.note_fold_owed(room);
         }
         if changed {
             self.publish().await;
