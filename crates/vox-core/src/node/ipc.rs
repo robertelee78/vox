@@ -4271,9 +4271,7 @@ impl Frame {
             } => {
                 e.array(5).uint(T_SESSION_PAGE);
                 encode_session_rows(&mut e, rows);
-                e.uint(*older)
-                    .bytes(instance)
-                    .uint(u64::from(*catching_up));
+                e.uint(*older).bytes(instance).uint(u64::from(*catching_up));
             }
             Frame::SessionPageWithGap {
                 rows,

@@ -1,8 +1,8 @@
 //! One indexed activity page and bounded companion walks. Only fixed locators
 //! survive an actor turn; the IPC writer carries one authenticated record at a time.
 
-use super::super::ChannelState;
 use super::super::entry_store::session_tree::Weight;
+use super::super::ChannelState;
 use super::activity_index::{arrival_key, fact, fact_if, group, hash_key, member_key, Fact, Kind};
 use super::activity_state::{legacy, ActivityTree as T};
 use super::record::Key;
@@ -188,7 +188,11 @@ fn omp_reset(read: &Read<'_>, group: &Digest32) -> Result<Option<Fact>> {
             .filter(|(key, _)| key[..32] == group[..])
             .map(|(key, _)| id(&key))
     };
-    let Some(reset) = arrival.map(|arrival| fact_if(read, arrival)).transpose()?.flatten() else {
+    let Some(reset) = arrival
+        .map(|arrival| fact_if(read, arrival))
+        .transpose()?
+        .flatten()
+    else {
         return Ok(None);
     };
     if reset.kind != Kind::OmpReset || reset.omp_branch.is_none() {
@@ -230,12 +234,7 @@ fn visible_session_exists(read: &Read<'_>, session: &str, author: &Digest32) -> 
 }
 /// Each applicable author contributes one indexed predecessor, not its whole
 /// transcript. The greatest arrival is the room's next raw/visible origin.
-fn previous(
-    read: &Read<'_>,
-    tree: T,
-    groups: &[Digest32],
-    before: u64,
-) -> Result<Option<u64>> {
+fn previous(read: &Read<'_>, tree: T, groups: &[Digest32], before: u64) -> Result<Option<u64>> {
     let mut found = None;
     for group in groups {
         let key = member_key(group, before);
@@ -1051,7 +1050,8 @@ impl ChannelState {
                             continue;
                         }
                         let cost = cost(&read, &f, &authors, visible, revision.boundary)?;
-                        if !origins.is_empty() && bytes.saturating_add(cost.bytes) > max_bytes as u64
+                        if !origins.is_empty()
+                            && bytes.saturating_add(cost.bytes) > max_bytes as u64
                         {
                             break;
                         }

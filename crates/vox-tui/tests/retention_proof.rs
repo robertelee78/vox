@@ -241,10 +241,7 @@ fn daemon_on(dir: &Path, tag: &str, stdin_lines: &str, listen: &str) -> Daemon {
             "VOX_TEST_HOLD_RETENTION_REMOVAL_FILE",
             dir.join("hold-removal"),
         )
-        .env(
-            "VOX_TEST_HOLD_PRIVATE_ANSWER_FILE",
-            dir.join("hold-answer"),
-        )
+        .env("VOX_TEST_HOLD_PRIVATE_ANSWER_FILE", dir.join("hold-answer"))
         .env(
             "VOX_TEST_HOLD_LENGTHENING_FILE",
             dir.join("hold-lengthening"),
@@ -1302,7 +1299,10 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
     let (a, b) = pair(tmp.path());
     // Messages a minute; Session steps six seconds, so that a page held across a step's deadline
     // waits less than the eight seconds after which a connection that answers nothing is closed.
-    for (file, keep) in [("retention", "default 60\n"), ("step-retention", "default 6\n")] {
+    for (file, keep) in [
+        ("retention", "default 60\n"),
+        ("step-retention", "default 6\n"),
+    ] {
         std::fs::write(a.join("cfg").join(file), keep)
             .expect("APPARATUS: alice's node retention files");
     }
@@ -1316,7 +1316,10 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
         &["trust", "add", bob_fp.trim(), "--name", "bob", "--drive"],
         None,
     );
-    assert!(ok, "PRODUCT (staging): alice's drive grant to bob: {out}{err}");
+    assert!(
+        ok,
+        "PRODUCT (staging): alice's drive grant to bob: {out}{err}"
+    );
     let room = room(&a, &b);
     let bob_at = listening(&b);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1356,9 +1359,8 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
     let id = rooms.first().expect("APPARATUS: alice's room").0;
     // One step of a Session, as a harness's hook writes it.
     let append = |name: &str, seq: u64, text: &str| {
-        let body =
-            serde_json::json!({"v":1,"session":name,"kind":"reply","seq":seq,"text":text})
-                .to_string();
+        let body = serde_json::json!({"v":1,"session":name,"kind":"reply","seq":seq,"text":text})
+            .to_string();
         let frame = request(Request::AppendSession {
             channel_id: id,
             session_id: name.into(),
@@ -1387,8 +1389,11 @@ fn expired_messages_and_steps_are_not_served_to_a_reader_or_a_peer() {
     };
     // The step texts a node's `vox room session` shows of `name`; nothing while it refuses.
     let steps = |dir: &Path, name: &str| {
-        let (ok, out, _) = vox(dir, &["room", "session", &room, name, "--raw", "--json"], None);
         let (ok, out, _) = vox(
+            dir,
+            &["room", "session", &room, name, "--raw", "--json"],
+            None,
+        );
         if !ok {
             return Vec::new();
         }
@@ -4124,7 +4129,9 @@ fn a_removal_during_an_activity_pass_with_a_kill_loses_nothing() {
                 .write_all(input.as_bytes())
                 .unwrap();
         }
-        let out = child.wait_with_output().expect("APPARATUS: pass CLI output");
+        let out = child
+            .wait_with_output()
+            .expect("APPARATUS: pass CLI output");
         (
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -4228,7 +4235,10 @@ fn a_removal_during_an_activity_pass_with_a_kill_loses_nothing() {
         .0;
     let room = vox_core::node::link::b32_encode(&cid);
     let steps = |secs: u64| {
-        let (ok, out, err) = run(&["room", "retention", &room, "--steps", &secs.to_string()], None);
+        let (ok, out, err) = run(
+            &["room", "retention", &room, "--steps", &secs.to_string()],
+            None,
+        );
         assert!(ok, "PRODUCT (staging): keep steps {secs} s: {out}{err}");
         let began = Instant::now();
         loop {
@@ -4271,13 +4281,19 @@ fn a_removal_during_an_activity_pass_with_a_kill_loses_nothing() {
     // A waiting approval and 40 older steps, expired with their removal held.
     steps(6);
     std::fs::write(&hold, b"hold removal").unwrap();
-    append(serde_json::json!({"v":1,"type":"session","from":"p4","body":"",
-        "at":{"session_name":"P4-SESSION"},"data":{"session":{"harness":"adr056-p4"}}}));
-    append(serde_json::json!({"v":1,"session":"p4","kind":"approval","seq":1,
-        "ref":"call-1","occurrence":"o-1","input":"P4-ASK"}));
+    append(
+        serde_json::json!({"v":1,"type":"session","from":"p4","body":"",
+        "at":{"session_name":"P4-SESSION"},"data":{"session":{"harness":"adr056-p4"}}}),
+    );
+    append(
+        serde_json::json!({"v":1,"session":"p4","kind":"approval","seq":1,
+        "ref":"call-1","occurrence":"o-1","input":"P4-ASK"}),
+    );
     for i in 0..40 {
-        append(serde_json::json!({"v":1,"session":"p4","kind":"reply","seq":2 + i,
-            "text":format!("P4-OLD-{i}")}));
+        append(
+            serde_json::json!({"v":1,"session":"p4","kind":"reply","seq":2 + i,
+            "text":format!("P4-OLD-{i}")}),
+        );
     }
     let posted = Instant::now();
     let began = Instant::now();
@@ -4293,8 +4309,10 @@ fn a_removal_during_an_activity_pass_with_a_kill_loses_nothing() {
     // 40 steps kept an hour.
     steps(3600);
     for i in 0..40 {
-        append(serde_json::json!({"v":1,"session":"p4","kind":"reply","seq":100 + i,
-            "text":format!("P4-KEPT-{i}")}));
+        append(
+            serde_json::json!({"v":1,"session":"p4","kind":"reply","seq":100 + i,
+            "text":format!("P4-KEPT-{i}")}),
+        );
     }
     // A page with expired steps not yet removed shows the steps that are kept.
     let began = Instant::now();
@@ -4318,10 +4336,17 @@ fn a_removal_during_an_activity_pass_with_a_kill_loses_nothing() {
     std::fs::remove_file(&hold).unwrap();
     let nudge = || {
         // Each Session write takes its room's expiry a step further.
-        append(serde_json::json!({"v":1,"session":"p4","kind":"reply","seq":1000,
-            "text":"P4-NUDGE"}));
+        append(
+            serde_json::json!({"v":1,"session":"p4","kind":"reply","seq":1000,
+            "text":"P4-NUDGE"}),
+        );
     };
-    said("first", "activity pass: a fact it covered was removed", 120, &nudge);
+    said(
+        "first",
+        "activity pass: a fact it covered was removed",
+        120,
+        &nudge,
+    );
     // Killed at the pass's position.
     drop(daemon);
     std::fs::write(&pass, "hold switch\n").unwrap();
@@ -4373,7 +4398,11 @@ fn a_removal_during_an_activity_pass_with_a_kill_loses_nothing() {
     println!("[proof] the Session's page after the switch:\n{page}");
     let lost: Vec<String> = (0..40)
         .map(|i| format!("P4-KEPT-{i}"))
-        .filter(|kept| !page.lines().any(|line| line.trim_end().ends_with(kept.as_str())))
+        .filter(|kept| {
+            !page
+                .lines()
+                .any(|line| line.trim_end().ends_with(kept.as_str()))
+        })
         .collect();
     assert!(
         lost.is_empty(),

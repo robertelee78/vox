@@ -688,13 +688,7 @@ pub(super) fn advance_owned(
     } else if index.header.activity.pass.is_none() {
         repair(&mut index)?;
     } else {
-        let mut after = index
-            .header
-            .activity
-            .pass
-            .as_ref()
-            .ok_or_else(bad)?
-            .after;
+        let mut after = index.header.activity.pass.as_ref().ok_or_else(bad)?.after;
         if staging::hold_switch()?
             && index
                 .next(Tree::ActivityFacts, Some(arrival_key(after)))?
@@ -732,7 +726,9 @@ pub(super) fn advance_owned(
             .is_none();
         if covered && !staging::hold_switch()? {
             switch(&mut index)?;
-            staging::note(format!("activity pass switched, complete to arrival {after}"));
+            staging::note(format!(
+                "activity pass switched, complete to arrival {after}"
+            ));
         }
     }
     index.seal()?;

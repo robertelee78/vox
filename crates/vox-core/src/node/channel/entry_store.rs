@@ -1870,9 +1870,7 @@ impl<'s> Write<'_, 's> {
                     self.put_split_pages(Page::Leaf(rows), &mut parts)?;
                 }
             }
-            Page::Ranked(_) | Page::Counted(_) => {
-                return Err(invalid("ranked page in entry tree"))
-            }
+            Page::Ranked(_) | Page::Counted(_) => return Err(invalid("ranked page in entry tree")),
             Page::Branch(mut rows) => {
                 let at = rows
                     .iter()

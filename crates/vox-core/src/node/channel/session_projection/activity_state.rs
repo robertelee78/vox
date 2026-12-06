@@ -254,9 +254,8 @@ impl ActivityState {
         if !matches!((arity, version), (6, 0) | (7, 2 | 3)) {
             return Err(invalid());
         }
-        let published: [u64; legacy::TREES] = fixed(d, legacy::TREES)?
-            .try_into()
-            .map_err(|_| invalid())?;
+        let published: [u64; legacy::TREES] =
+            fixed(d, legacy::TREES)?.try_into().map_err(|_| invalid())?;
         let applied = d.uint()?;
         let invalidated = d.uint()?;
         if d.uint()? > 1 {
@@ -268,9 +267,8 @@ impl ActivityState {
                 if d.array()? != 6 {
                     return Err(invalid());
                 }
-                let roots: [u64; legacy::TREES] = fixed(d, legacy::TREES)?
-                    .try_into()
-                    .map_err(|_| invalid())?;
+                let roots: [u64; legacy::TREES] =
+                    fixed(d, legacy::TREES)?.try_into().map_err(|_| invalid())?;
                 // Boundary, revision, phase, cursor and the retired cleanup slot of a
                 // rebuild that is not continued.
                 d.uint()?;
@@ -296,4 +294,3 @@ impl ActivityState {
         Ok(state)
     }
 }
-
