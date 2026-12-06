@@ -104,7 +104,7 @@ pub async fn show(
     } else {
         vox_core::node::drive::SessionFilter::Session(named.clone())
     };
-    let (mut rows, mut older, instance, gap_revision, gap_status) =
+    let (mut rows, mut older, instance, gap_revision, gap_status, mut behind) =
         match client.session_page(channel_id, which.clone(), before).await {
             Ok(Frame::SessionPageWithGap {
                 rows,
@@ -112,7 +112,8 @@ pub async fn show(
                 instance,
                 gap_revision,
                 gap_status,
-            }) => (rows, older, instance, gap_revision, gap_status),
+                catching_up,
+            }) => (rows, older, instance, gap_revision, gap_status, catching_up),
             Ok(Frame::Error { reason }) => return Err(AppError::Usage(reason)),
             Ok(other) => return Err(crate::client::unexpected(&other)),
             Err(e) => return Err(AppError::Usage(e.to_string())),
@@ -144,8 +145,10 @@ pub async fn show(
                     older: left,
                     instance: same,
                     gap_revision: revision,
+                    catching_up,
                     ..
                 }) => {
+                    behind |= catching_up;
                     if earlier.is_empty() || same != instance || revision != gap_revision {
                         break;
                     }
@@ -162,6 +165,13 @@ pub async fn show(
         }
     }
     let mut coverage = gap_status.note();
+    if behind {
+        // What is indexed so far is shown, and said to be so (ADR-056 D-4).
+        if !coverage.is_empty() {
+            coverage.push('\n');
+        }
+        coverage.push_str(crate::live::CATCHING_UP);
+    }
     if let Some((action, selector)) = gap_status.action() {
         let selector = vox_core::node::api::session_gap_selector(selector);
         let command = vox_text::shell::node_command(

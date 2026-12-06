@@ -1763,6 +1763,7 @@ async fn session_page(
             instance,
             gap_revision,
             gap_status,
+            ..
         }) => Ok((
             rows,
             older,
@@ -6327,7 +6328,7 @@ impl VoxClient {
         on_held!(
             self,
             |c| match ask(c, &Request::SessionsWaiting { channel_id }).await? {
-                Frame::SessionsWaiting { waiting } => Ok(waiting),
+                Frame::SessionsWaiting { waiting, .. } => Ok(waiting),
                 other => Err(unexpected(&other)),
             }
         )
@@ -6361,7 +6362,7 @@ impl VoxClient {
         on_held!(
             self,
             |c| match ask(c, &Request::SessionsPending { channel_id, after }).await? {
-                Frame::SessionsPendingPage { targets, next } => Ok(FfiPendingPage {
+                Frame::SessionsPendingPage { targets, next, .. } => Ok(FfiPendingPage {
                     targets: targets
                         .into_iter()
                         .map(|target| FfiPendingTarget {
@@ -6620,6 +6621,7 @@ impl VoxClient {
                     older: 0,
                     gap_revision,
                     gap_status,
+                    ..
                 } if instance == expected => {
                     (rows, instance, gap_revision, session_gap_status(gap_status))
                 }
@@ -6714,6 +6716,7 @@ impl VoxClient {
                     instance,
                     gap_revision,
                     gap_status,
+                    ..
                 } => (
                     rows,
                     older,

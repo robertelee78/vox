@@ -12,16 +12,15 @@
 //!   companion walks retain 64 locators, never an advertised part-count allocation.
 //!   Duplicate/reordered parts preserve the existing arrival grouping and dedup;
 //!   count and emission passes share a captured arrival boundary and authority fence.
-//! * Raw request-part counts and logical waiting counts are distinct. A resolution
-//!   retires its parts in bounded turns; exact raw pages refuse until cleanup commits.
-//! * Only a committed projection header publishes roots. A rebuild in flight answers the last
-//!   published generation and says it is provisional (ADR-037 R4); I/O failure is a refusal,
+//! * Raw request-part counts and logical waiting counts are distinct. A resolution changes
+//!   its request scope in its own transaction (ADR-056 D-1.2).
+//! * Only a committed projection header publishes roots. A pass in flight answers the last
+//!   published generation and says it is catching up (ADR-056 D-4); I/O failure is a refusal,
 //!   never an empty Session list. Restart preserves the published version and resumes
 //!   bounded work without accepting an unauthenticated or partially parsed field.
 
 mod activity_fold;
 mod activity_index;
-mod activity_pending;
 mod activity_query;
 mod activity_state;
 mod build;

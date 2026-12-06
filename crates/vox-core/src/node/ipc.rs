@@ -3739,6 +3739,9 @@ pub enum Frame {
         older: u64,
         /// The saved-room identity under the same authority/revision fence as the rows.
         instance: [u8; 16],
+        /// The Session's activity index is catching up: these are the rows indexed so far,
+        /// and a later page may show more (ADR-056 D-4).
+        catching_up: bool,
     },
     /// Coverage-aware page. The status concerns the room, not the selected Session alone.
     SessionPageWithGap {
@@ -3752,6 +3755,9 @@ pub enum Frame {
         gap_revision: u64,
         /// Room-level uncertainty, independent of local pagination.
         gap_status: crate::node::api::SessionGapStatus,
+        /// The Session's activity index is catching up: these are the rows indexed so far,
+        /// and a later page may show more (ADR-056 D-4).
+        catching_up: bool,
     },
     /// A room's Sessions, oldest opening first, as a [`Request::Sessions`] asked for.
     Sessions {
@@ -3780,10 +3786,12 @@ pub enum Frame {
         /// The room's selection basis.
         revision: Digest32,
     },
-    /// The exact current number of answerable requests across all open Sessions.
+    /// The current number of answerable requests across all open Sessions.
     SessionsWaiting {
-        /// Exact current-room answerable request count, not only the displayed page.
+        /// Current-room answerable request count, not only the displayed page.
         waiting: u64,
+        /// The count is catching up: it is what the view held (ADR-056 D-4).
+        catching_up: bool,
     },
     /// At most 64 fixed-size pending targets; an empty page can still advance its scan cursor.
     SessionsPendingPage {
@@ -3791,6 +3799,8 @@ pub enum Frame {
         targets: Vec<crate::node::sessions::PendingTarget>,
         /// More saved inputs remain; absence means this revision was exhausted.
         next: Option<crate::node::sessions::PendingCursor>,
+        /// The list is catching up: a request missing from it is not proven answered.
+        catching_up: bool,
     },
     /// A bounded opening/end notice page, oldest first within this page.
     SessionLifecyclePage {
@@ -4257,10 +4267,13 @@ impl Frame {
                 rows,
                 older,
                 instance,
+                catching_up,
             } => {
-                e.array(4).uint(T_SESSION_PAGE);
+                e.array(5).uint(T_SESSION_PAGE);
                 encode_session_rows(&mut e, rows);
-                e.uint(*older).bytes(instance);
+                e.uint(*older)
+                    .bytes(instance)
+                    .uint(u64::from(*catching_up));
             }
             Frame::SessionPageWithGap {
                 rows,
@@ -4268,11 +4281,13 @@ impl Frame {
                 instance,
                 gap_revision,
                 gap_status,
+                catching_up,
             } => {
-                e.array(6).uint(T_SESSION_PAGE_GAP);
+                e.array(7).uint(T_SESSION_PAGE_GAP);
                 encode_session_rows(&mut e, rows);
                 e.uint(*older).bytes(instance).uint(*gap_revision);
                 put_session_gap_status(&mut e, gap_status);
+                e.uint(u64::from(*catching_up));
             }
             Frame::Pulled { path } => {
                 e.array(2).uint(T_PULLED).text(path);
@@ -4330,11 +4345,21 @@ impl Frame {
                     .uint(T_SESSION_SELECTION_REVISION)
                     .bytes(revision);
             }
-            Frame::SessionsWaiting { waiting } => {
-                e.array(2).uint(T_SESSIONS_WAITING).uint(*waiting);
+            Frame::SessionsWaiting {
+                waiting,
+                catching_up,
+            } => {
+                e.array(3)
+                    .uint(T_SESSIONS_WAITING)
+                    .uint(*waiting)
+                    .uint(u64::from(*catching_up));
             }
-            Frame::SessionsPendingPage { targets, next } => {
-                e.array(3).uint(T_SESSIONS_PENDING).array(targets.len());
+            Frame::SessionsPendingPage {
+                targets,
+                next,
+                catching_up,
+            } => {
+                e.array(4).uint(T_SESSIONS_PENDING).array(targets.len());
                 for target in targets {
                     e.array(4)
                         .bytes(&target.node)
@@ -4343,6 +4368,7 @@ impl Frame {
                         .bytes(&target.entry);
                 }
                 put_pending_cursor(&mut e, *next);
+                e.uint(u64::from(*catching_up));
             }
             Frame::SessionLifecyclePage { rows, older } => {
                 e.array(4).uint(T_SESSION_LIFECYCLE);
@@ -5552,7 +5578,7 @@ fn decode_body(d: &mut Decoder<'_>, tag: u64, n: usize) -> Result<Frame> {
             let rows = decode_session_rows(d)?;
             return Ok(Frame::SessionEntries { rows });
         }
-        (T_SESSION_PAGE, 4) => {
+        (T_SESSION_PAGE, 5) => {
             let rows = decode_session_rows(d)?;
             let older = d
                 .uint()
@@ -5561,13 +5587,15 @@ fn decode_body(d: &mut Decoder<'_>, tag: u64, n: usize) -> Result<Frame> {
                 .bytes()?
                 .try_into()
                 .map_err(|_| Error::MalformedIpc("Session room instance"))?;
+            let catching_up = flag(d, "ipc session page catching up")?;
             return Ok(Frame::SessionPage {
                 rows,
                 older,
                 instance,
+                catching_up,
             });
         }
-        (T_SESSION_PAGE_GAP, 6) => {
+        (T_SESSION_PAGE_GAP, 7) => {
             let rows = decode_session_rows(d)?;
             let older = d.uint()?;
             let instance = d
@@ -5576,12 +5604,14 @@ fn decode_body(d: &mut Decoder<'_>, tag: u64, n: usize) -> Result<Frame> {
                 .map_err(|_| Error::MalformedIpc("Session room instance"))?;
             let gap_revision = d.uint()?;
             let gap_status = read_session_gap_status(d)?;
+            let catching_up = flag(d, "ipc session page catching up")?;
             return Ok(Frame::SessionPageWithGap {
                 rows,
                 older,
                 instance,
                 gap_revision,
                 gap_status,
+                catching_up,
             });
         }
         (T_PULLED, 2) => {
@@ -5678,7 +5708,7 @@ fn decode_body(d: &mut Decoder<'_>, tag: u64, n: usize) -> Result<Frame> {
                 revision: digest(d)?,
             });
         }
-        (T_SESSIONS_PENDING, 3) => {
+        (T_SESSIONS_PENDING, 4) => {
             let count = d.array()?;
             if count > 64 {
                 return Err(Error::MalformedIpc("Session pending page count"));
@@ -5704,10 +5734,20 @@ fn decode_body(d: &mut Decoder<'_>, tag: u64, n: usize) -> Result<Frame> {
                 });
             }
             let next = read_pending_cursor(d)?;
-            return Ok(Frame::SessionsPendingPage { targets, next });
+            let catching_up = flag(d, "ipc Session pending catching up")?;
+            return Ok(Frame::SessionsPendingPage {
+                targets,
+                next,
+                catching_up,
+            });
         }
-        (T_SESSIONS_WAITING, 2) => {
-            return Ok(Frame::SessionsWaiting { waiting: d.uint()? });
+        (T_SESSIONS_WAITING, 3) => {
+            let waiting = d.uint()?;
+            let catching_up = flag(d, "ipc Session waiting catching up")?;
+            return Ok(Frame::SessionsWaiting {
+                waiting,
+                catching_up,
+            });
         }
         (T_SESSION_LIFECYCLE, 4) => {
             let sessions = crate::node::sessions::read_rows_bounded(d, SESSIONS_PAGE_ROWS)?;
@@ -6532,6 +6572,10 @@ async fn write_session_activity(
             }) else {
                 return Err(Error::MalformedIpc("unexpected Session activity row"));
             };
+            // A row whose record is gone or expired reads as not there (ADR-056 D-4).
+            let Some(row) = row else {
+                continue;
+            };
             if let Err(reason) = preflight.push(&row) {
                 found_frame(
                     stream,
@@ -6576,9 +6620,9 @@ async fn write_session_activity(
         .array(if whole {
             2
         } else if with_gap {
-            6
+            7
         } else {
-            4
+            5
         })
         .uint(if whole {
             T_SESSION_ROWS
@@ -6595,6 +6639,7 @@ async fn write_session_activity(
                 prefix.uint(plan.gap().revision);
                 put_session_gap_status(&mut prefix, &plan.gap().status);
             }
+            prefix.uint(u64::from(plan.provisional()));
         }
         found_frame(stream, &prefix.finish(), writing).await?;
         return Ok(true);
@@ -6621,6 +6666,10 @@ async fn write_session_activity(
                 arrival
             }) else {
                 return Err(Error::MalformedIpc("unexpected Session activity row"));
+            };
+            // Counted, then gone before it was sent: the page already said how many.
+            let Some(row) = row else {
+                return Err(Error::MalformedIpc("Session activity row count changed"));
             };
             sent = sent
                 .checked_add(1)
@@ -6662,6 +6711,7 @@ async fn write_session_activity(
             e.uint(plan.gap().revision);
             put_session_gap_status(&mut e, &plan.gap().status);
         }
+        e.uint(u64::from(plan.provisional()));
         reply_part(stream, &e.finish(), &mut offset, false, writing).await?;
     } else {
         // Finish only after the final authority/gap check, including legacy whole-room reads.
@@ -6809,7 +6859,7 @@ async fn write_sessions(
     };
     // What this page could not answer for: named on the wire, never dropped (ADR-037 R4).
     let refreshing = revision.refreshing().to_vec();
-    let provisional = revision.provisional();
+    let mut provisional = revision.provisional();
     // The old whole-list request cannot demand an unlimited retained collection.
     // Current clients use SessionsPage; a partial whole list is never called complete.
     if whole && more {
@@ -6910,7 +6960,14 @@ async fn write_sessions(
                     ()=subscriber_gone(stream)=>return Ok(false),
                 };
                 match summary {
-                    Ok(Reply::Summary(summary)) => summaries.push(Some(summary)),
+                    Ok(Reply::Summary {
+                        summary,
+                        catching_up,
+                    }) => {
+                        // A Session's activity catching up marks the listing (ADR-056 D-4).
+                        provisional |= catching_up;
+                        summaries.push(Some(summary));
+                    }
                     Ok(_) => return Err(Error::MalformedIpc("unexpected Session summary answer")),
                     Err(reason) => {
                         found_frame(stream, &Frame::Error { reason }.to_bytes(), writing).await?;
@@ -9507,9 +9564,15 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
                 .session_projection(channel_id, Query::Pending { after })
                 .await
             {
-                Ok(Reply::Pending { targets, next }) => {
-                    Frame::SessionsPendingPage { targets, next }
-                }
+                Ok(Reply::Pending {
+                    targets,
+                    next,
+                    catching_up,
+                }) => Frame::SessionsPendingPage {
+                    targets,
+                    next,
+                    catching_up,
+                },
                 Ok(_) => Frame::Error {
                     reason: "unexpected Session pending answer".into(),
                 },
@@ -9519,7 +9582,13 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
         Request::SessionsWaiting { channel_id } => {
             use crate::node::channel::session_projection::{Query, Reply};
             match handle.session_projection(channel_id, Query::Waiting).await {
-                Ok(Reply::Waiting(waiting)) => Frame::SessionsWaiting { waiting },
+                Ok(Reply::Waiting {
+                    waiting,
+                    catching_up,
+                }) => Frame::SessionsWaiting {
+                    waiting,
+                    catching_up,
+                },
                 Ok(_) => Frame::Error {
                     reason: "unexpected Session waiting answer".into(),
                 },
@@ -10980,6 +11049,7 @@ impl IpcClient {
                     rows,
                     older,
                     instance,
+                    catching_up,
                 }) if !supported => {
                     return Ok(Frame::SessionPageWithGap {
                         rows,
@@ -10987,6 +11057,7 @@ impl IpcClient {
                         instance,
                         gap_revision: 0,
                         gap_status: crate::node::api::SessionGapStatus::UnknownCoverage,
+                        catching_up,
                     });
                 }
                 Ok(Frame::Error { reason })

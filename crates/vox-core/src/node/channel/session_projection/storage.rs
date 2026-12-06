@@ -10,7 +10,8 @@ use crate::node::store::{Batch, Snapshot};
 use zeroize::Zeroizing;
 
 use super::super::entry_store::session_tree;
-use super::activity_state::{ActivityState, ActivityTree};
+use super::super::entry_store::session_tree::Weight;
+use super::activity_state::{ActivityState, ActivityTree, Roots};
 use super::record::Key;
 
 const KIND: SegmentKind = SegmentKind::SessionIndex;
@@ -482,12 +483,42 @@ impl<'a> Read<'a> {
         session_tree::Read::snapshot(self.snapshot, self.sek, self.room, KIND)
             .first_after(root, after)
     }
-    fn activity_root(&self, tree: ActivityTree) -> u64 {
-        self.header.activity.roots[tree.index()]
+    /// The published root holding `tree`'s members; under the stored-rank form, the slot
+    /// that holds the same members, or none.
+    pub fn activity_root_of(&self, tree: ActivityTree) -> u64 {
+        match &self.header.activity.published {
+            Roots::Counted(roots) => roots[tree.index()],
+            Roots::Legacy(roots) => tree.legacy().map_or(0, |slot| roots[slot]),
+        }
+    }
+    /// Whether the published roots are the stored-rank form (ADR-056 D-2), read as kept.
+    pub fn activity_legacy(&self) -> bool {
+        matches!(self.header.activity.published, Roots::Legacy(_))
+    }
+    /// One stored-rank slot of a published stored-rank form.
+    pub fn legacy_find(&self, slot: usize, key: &Key) -> Result<Option<u64>> {
+        let Roots::Legacy(roots) = &self.header.activity.published else {
+            return Ok(None);
+        };
+        session_tree::Read::snapshot(self.snapshot, self.sek, self.room, KIND).find(roots[slot], key)
+    }
+    pub fn legacy_previous(&self, slot: usize, before: Option<Key>) -> Result<Option<(Key, u64)>> {
+        let Roots::Legacy(roots) = &self.header.activity.published else {
+            return Ok(None);
+        };
+        session_tree::Read::snapshot(self.snapshot, self.sek, self.room, KIND)
+            .last_before(roots[slot], before)
+    }
+    /// What a counted tree's members keyed in `[from, to)` weigh.
+    pub fn activity_weight(&self, tree: ActivityTree, from: &Key, to: &Key) -> Result<Weight> {
+        let read = session_tree::Read::snapshot(self.snapshot, self.sek, self.room, KIND);
+        let root = self.activity_root_of(tree);
+        read.weight_before(root, to)?
+            .less(read.weight_before(root, from)?)
     }
     pub fn activity_find(&self, tree: ActivityTree, key: &Key) -> Result<Option<u64>> {
         session_tree::Read::snapshot(self.snapshot, self.sek, self.room, KIND)
-            .find(self.activity_root(tree), key)
+            .find(self.activity_root_of(tree), key)
     }
     pub fn activity_next(
         &self,
@@ -495,7 +526,7 @@ impl<'a> Read<'a> {
         after: Option<Key>,
     ) -> Result<Option<(Key, u64)>> {
         session_tree::Read::snapshot(self.snapshot, self.sek, self.room, KIND)
-            .first_after(self.activity_root(tree), after)
+            .first_after(self.activity_root_of(tree), after)
     }
     pub fn activity_previous(
         &self,
@@ -503,7 +534,7 @@ impl<'a> Read<'a> {
         before: Option<Key>,
     ) -> Result<Option<(Key, u64)>> {
         session_tree::Read::snapshot(self.snapshot, self.sek, self.room, KIND)
-            .last_before(self.activity_root(tree), before)
+            .last_before(self.activity_root_of(tree), before)
     }
     pub fn open(snapshot: &'a Snapshot, sek: &'a Sek, room: &'a Digest32) -> Result<Self> {
         Self::existing(snapshot, sek, room)?
@@ -676,24 +707,28 @@ impl<'a, 's> Write<'a, 's> {
         self.header.next = pages.next_page();
         Ok(root)
     }
-    pub fn activity_work(mut self) -> Result<Self> {
-        if self.header.activity.work.is_none() {
-            return Err(invalid("Session activity work absent"));
+    /// Point the activity trees at the pass's copy (`true`) or the published roots.
+    pub fn activity_copy(&mut self, copy: bool) -> Result<()> {
+        if copy && self.header.activity.pass.is_none() {
+            return Err(invalid("Session activity pass absent"));
         }
-        self.activity_working = true;
-        Ok(self)
+        self.activity_working = copy;
+        Ok(())
     }
     fn activity_root(&self, tree: ActivityTree) -> Result<u64> {
         if self.activity_working {
-            Ok(self
+            return Ok(self
                 .header
                 .activity
-                .work
+                .pass
                 .as_ref()
-                .ok_or_else(|| invalid("Session activity work absent"))?
-                .roots[tree.index()])
-        } else {
-            Ok(self.header.activity.roots[tree.index()])
+                .ok_or_else(|| invalid("Session activity pass absent"))?
+                .roots[tree.index()]);
+        }
+        match &self.header.activity.published {
+            Roots::Counted(roots) => Ok(roots[tree.index()]),
+            // The stored-rank form is read as kept and never written (ADR-056 D-2).
+            Roots::Legacy(_) => Err(invalid("Session activity stored-rank form is not written")),
         }
     }
     pub fn activity_find(&self, tree: ActivityTree, key: &Key) -> Result<Option<u64>> {
@@ -708,57 +743,44 @@ impl<'a, 's> Write<'a, 's> {
         session_tree::Read::batch(self.batch, self.sek, self.room, KIND)
             .first_after(self.activity_root(tree)?, after)
     }
+    pub fn activity_previous(
+        &self,
+        tree: ActivityTree,
+        before: Option<Key>,
+    ) -> Result<Option<(Key, u64)>> {
+        session_tree::Read::batch(self.batch, self.sek, self.room, KIND)
+            .last_before(self.activity_root(tree)?, before)
+    }
     pub fn activity_set(&mut self, tree: ActivityTree, key: Key, value: Option<u64>) -> Result<()> {
         let old = self.activity_root(tree)?;
         let mut pages =
             session_tree::Write::new(self.batch, self.sek, self.room, KIND, self.header.next)?;
-        let root = pages.set(old, key, value)?;
+        let root = if tree.counted() {
+            pages.set_counted(old, key, value)?
+        } else {
+            pages.set(old, key, value)?
+        };
         self.header.next = pages.next_page();
         if self.activity_working {
             self.header
                 .activity
-                .work
+                .pass
                 .as_mut()
-                .ok_or_else(|| invalid("Session activity work absent"))?
+                .ok_or_else(|| invalid("Session activity pass absent"))?
                 .roots[tree.index()] = root;
-        } else {
-            self.header.activity.roots[tree.index()] = root;
+        } else if let Roots::Counted(roots) = &mut self.header.activity.published {
+            roots[tree.index()] = root;
         }
         Ok(())
     }
-    pub fn publish_activity(&mut self) -> Result<()> {
-        let work = self
-            .header
-            .activity
-            .work
-            .as_mut()
-            .ok_or_else(|| invalid("Session activity work absent"))?;
-        std::mem::swap(&mut self.header.activity.roots, &mut work.roots);
-        self.header.activity.applied = work.boundary;
-        self.header.activity.ready = true;
-        work.phase = 5;
-        work.cursor = None;
-        Ok(())
-    }
-    /// Frees the retired generation held in `work.roots` (the superseded published trees
-    /// after a publication, or a discarded partial rebuild) and ends the work. Pages are
-    /// deleted whole; no key is rewritten.
-    pub fn cleanup_activity(&mut self) -> Result<()> {
-        let roots = self
-            .header
-            .activity
-            .work
-            .as_ref()
-            .ok_or_else(|| invalid("Session activity work absent"))?
-            .roots;
+    /// Frees whole trees; pages are deleted, no key is rewritten.
+    pub fn drop_activity(&mut self, roots: &Roots) -> Result<()> {
         let mut pages =
             session_tree::Write::new(self.batch, self.sek, self.room, KIND, self.header.next)?;
-        for root in roots {
-            pages.drop(root)?;
+        for root in roots.all() {
+            pages.drop(*root)?;
         }
         self.header.next = pages.next_page();
-        self.header.activity.work = None;
-        self.activity_working = false;
         Ok(())
     }
     pub fn open(batch: &'a mut Batch<'s>, sek: &'a Sek, room: &'a Digest32) -> Result<Self> {

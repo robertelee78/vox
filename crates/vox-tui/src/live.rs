@@ -52,6 +52,9 @@ use vox_agentcomms::attention::{group, RoomGroup};
 /// How often the snapshot is asked again when no event has said anything changed: connections,
 /// tunnels and their last moved byte change without a room event.
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(1);
+/// Said over a Session page whose activity index is catching up (ADR-056 D-4).
+pub(crate) const CATCHING_UP: &str =
+    "note: this Session's activity is catching up; it shows what is indexed so far.";
 
 /// Events retained while the UI is busy. Producers await space without blocking the runtime;
 /// upstream broadcast lag remains an explicit event and causes authoritative rereads.
@@ -223,7 +226,8 @@ pub struct DaemonCore {
     session_stale: bool,
     /// Per room, the approvals and questions waiting on this node in Sessions it may drive there
     /// (ADR-029 CL-2): what puts a room under needs you.
-    waiting: BTreeMap<Digest32, usize>,
+    /// Each room's waiting count, and whether it is catching up (ADR-056 D-4).
+    waiting: BTreeMap<Digest32, (usize, bool)>,
     /// The room's exact pending-request counts are to be read again: the node said a Session has news, or one was driven.
     waiting_stale: bool,
     /// The Sessions this node may drive, room by room, when they were last counted: a Session
@@ -953,7 +957,12 @@ impl DaemonCore {
                 instance,
                 gap_revision,
                 gap_status,
+                catching_up,
             }) => {
+                if catching_up {
+                    // What is indexed so far is shown, and said to be so (ADR-056 D-4).
+                    self.notice = Some(CATCHING_UP.into());
+                }
                 let next = rows.first().map(|r| r.entry_hash);
                 if older > 0 && (next.is_none() || next == before) {
                     self.session_gap = None;
@@ -2240,9 +2249,14 @@ impl DaemonCore {
                 return;
             };
             match self.answered(answer) {
-                Ok(Frame::SessionsWaiting { waiting }) => {
-                    self.waiting
-                        .insert(*room, usize::try_from(waiting).unwrap_or(usize::MAX));
+                Ok(Frame::SessionsWaiting {
+                    waiting,
+                    catching_up,
+                }) => {
+                    self.waiting.insert(
+                        *room,
+                        (usize::try_from(waiting).unwrap_or(usize::MAX), catching_up),
+                    );
                 }
                 Ok(Frame::Error { reason }) => {
                     self.notice = Some(reason);
@@ -3278,12 +3292,13 @@ impl DaemonCore {
                 },
                 to_you: self.unread.get(&c.channel_id).map_or(0, |u| u.to_you),
                 urgent: self.unread.get(&c.channel_id).map_or(0, |u| u.urgent),
-                waiting: self.waiting.get(&c.channel_id).copied().unwrap_or(0),
+                waiting: self.waiting.get(&c.channel_id).map_or(0, |w| w.0),
+                waiting_catching_up: self.waiting.get(&c.channel_id).is_some_and(|w| w.1),
                 unread: self.unread.get(&c.channel_id).map_or(0, |u| u.new),
                 coordination: self.unread.get(&c.channel_id).map_or(0, |u| u.coordination),
                 // A Session waiting on this node, for a member with drive, needs the person
                 // (ADR-028 W-2 as amended, ADR-029 CL-2).
-                group: if self.waiting.get(&c.channel_id).is_some_and(|n| *n > 0) {
+                group: if self.waiting.get(&c.channel_id).is_some_and(|w| w.0 > 0) {
                     RoomGroup::NeedsYou
                 } else {
                     self.unread

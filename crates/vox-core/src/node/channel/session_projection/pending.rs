@@ -20,13 +20,18 @@ pub(crate) enum ProjectionWork {
     RoomViews,
     /// Schedule only after the owned private-Session maintenance step returned Complete
     /// and `needs_session_upgrade()` is false, exactly as the former advance_sessions gate.
+    /// One step of the Session view, then one bounded upkeep step of the activity index or
+    /// the waiting count (ADR-056 D-3.1).
     Sessions,
 }
 
 pub(crate) enum ProjectionProgress {
     Governance(governance::GovernanceProgress),
     RoomViews { more: bool, finished: bool },
-    Sessions { advanced: bool },
+    /// `advanced`: the Session view took a step, and a chain that needs its openings runs
+    /// another. `upkeep`: the activity index or the waiting count took one; they are kept a
+    /// step at a time and never hold a chain (ADR-056 D-3.2).
+    Sessions { advanced: bool, upkeep: bool },
 }
 
 /// Only one source basis travels to the native worker; these payloads never coexist.
@@ -299,6 +304,29 @@ impl ChannelState {
         )
     }
 
+    /// Whether the activity index or the waiting count owes upkeep: a pass, roots a switch
+    /// left, or a count behind the Session groups. It is taken a bounded step at a time,
+    /// with no traffic needed (ADR-056 D-3.1).
+    pub(crate) fn session_upkeep_owed(&self, store: &Store) -> Result<bool> {
+        let snapshot = store.snapshot()?;
+        let Some(read) = super::storage::Read::existing(&snapshot, &self.sek, &self.channel_id)?
+        else {
+            return Ok(false);
+        };
+        let activity = &read.header.activity;
+        if activity.pass.is_some()
+            || activity.retired.is_some()
+            || super::activity_fold::staging::repair(store, &self.channel_id, activity, false)
+        {
+            return Ok(true);
+        }
+        let waiting = &activity.waiting;
+        Ok(read.header.ready
+            && (!waiting.ready
+                || waiting.work.is_some()
+                || waiting.metadata != read.root(super::storage::Tree::Groups)?))
+    }
+
     /// The shared log/cache allocator's high-water mark after a governance turn that may have
     /// taken arrivals from it (MP-11): never lowered, so no id is used twice.
     pub(in crate::node::channel) fn install_next_log(&mut self, next_log_id: u64) {
@@ -406,10 +434,11 @@ impl PendingProjection {
                         self.policy,
                         self.now,
                     )?;
-                    let activity = super::activity_fold::advance_owned(store, sek, &self.room)?;
-                    let waiting = super::waiting::advance_owned(store, sek, &self.room)?;
+                    let upkeep = super::activity_fold::advance_owned(store, sek, &self.room)?
+                        || super::waiting::advance_owned(store, sek, &self.room)?;
                     Ok(ProjectionProgress::Sessions {
-                        advanced: metadata || activity || waiting,
+                        advanced: metadata,
+                        upkeep,
                     })
                 }
             })

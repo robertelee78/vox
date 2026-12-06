@@ -73,9 +73,6 @@ pub(super) fn arrival_key(id: u64) -> Key {
     key[..8].copy_from_slice(&id.to_be_bytes());
     key
 }
-pub(super) fn arrival_of(key: &Key) -> u64 {
-    u64::from_be_bytes(key[..8].try_into().unwrap_or([0; 8]))
-}
 pub(super) fn member_key(group: &Digest32, id: u64) -> Key {
     let mut key = hash_key(group);
     key[32..40].copy_from_slice(&id.to_be_bytes());
@@ -463,14 +460,20 @@ pub(super) fn classify_retained_native_tool(
 }
 
 pub(super) fn fact(read: &Read<'_>, id: u64) -> Result<Fact> {
-    let descriptor = read
-        .find(Tree::ActivityFacts, &arrival_key(id))?
-        .ok_or(Error::MalformedAtRest("Session activity fact missing"))?;
+    fact_if(read, id)?.ok_or(Error::MalformedAtRest("Session activity fact missing"))
+}
+
+/// A fact a published row names, or none when the fact is gone: a row of a view that is
+/// behind reads as not there (ADR-056 D-4).
+pub(super) fn fact_if(read: &Read<'_>, id: u64) -> Result<Option<Fact>> {
+    let Some(descriptor) = read.find(Tree::ActivityFacts, &arrival_key(id))? else {
+        return Ok(None);
+    };
     let fact = Fact::read(&read.descriptor(descriptor)?)?;
     if fact.arrival != id {
         return Err(Error::MalformedAtRest("Session activity arrival differs"));
     }
-    Ok(fact)
+    Ok(Some(fact))
 }
 
 /// Idempotent for an already rendered authenticated record. All facts are written
@@ -512,14 +515,15 @@ pub(super) fn put(index: &mut Write<'_, '_>, id: u64, row: &SessionRow) -> Resul
     super::activity_fold::appended(index, &fact)
 }
 
-/// Removes one fact; the derived trees leave it exactly when they can (expiry removes
-/// the oldest rows) and are rebuilt otherwise.
+/// Removes one fact. The derived trees leave it first, while every fact they name can still be
+/// read (ADR-056 D-1.2); then its canonical rows go.
 pub(super) fn remove(index: &mut Write<'_, '_>, id: u64) -> Result<()> {
     let key = arrival_key(id);
     let Some(descriptor) = index.find(Tree::ActivityFacts, &key)? else {
         return Ok(());
     };
     let fact = Fact::read(&index.descriptor(descriptor)?)?;
+    super::activity_fold::removing(index, &fact)?;
     let group = fact.group();
     index.set(Tree::ActivityFacts, key, None)?;
     index.set(Tree::ActivityRaw, member_key(&group, id), None)?;
@@ -539,10 +543,5 @@ pub(super) fn remove(index: &mut Write<'_, '_>, id: u64) -> Result<()> {
         .next(Tree::ActivityRaw, Some(hash_key(&group)))?
         .filter(|(key, _)| key[..32] == group)
         .map(|(_, id)| id);
-    index.set(Tree::ActivitySessions, hash_key(&group), next)?;
-    if super::activity_fold::removed(index, &fact)? {
-        Ok(())
-    } else {
-        index.header.activity.invalidate()
-    }
+    index.set(Tree::ActivitySessions, hash_key(&group), next)
 }

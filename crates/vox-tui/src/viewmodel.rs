@@ -245,6 +245,8 @@ pub struct ChannelSummary {
     /// Approvals and questions waiting on this node in Sessions it may drive here (ADR-029
     /// CL-2).
     pub waiting: usize,
+    /// The waiting count is catching up: it is what the room's view held (ADR-056 D-4).
+    pub waiting_catching_up: bool,
     /// What the room needs from the person, which group the sidebar lists it under (ADR-028 W-2,
     /// #511).
     pub group: vox_agentcomms::attention::RoomGroup,

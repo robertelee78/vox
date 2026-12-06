@@ -391,14 +391,29 @@ impl Node {
             }
             (
                 Stage::CatchProjection,
-                Saved::Projection(ProjectionProgress::Sessions { advanced: true }),
-            ) if continuation.remaining > 1 => {
+                Saved::Projection(ProjectionProgress::Sessions { advanced, upkeep }),
+            ) if (advanced || upkeep)
+                && continuation.remaining > 1
+                // A Session write waiting for this room goes first; the next look goes on
+                // with the upkeep (ADR-056 D-3.1).
+                && !(upkeep && self.room_write_waiting(&room)) =>
+            {
                 continuation.advanced = true;
                 continuation.remaining -= 1;
                 continuation.stage = Stage::CatchUpgrade;
                 Work::Private(private_save::Work::Upgrade {
                     finish_initial: false,
                 })
+            }
+            (
+                Stage::CatchProjection,
+                Saved::Projection(ProjectionProgress::Sessions { advanced, upkeep }),
+            ) => {
+                self.session_control_check_at.catch_up_ended(
+                    room,
+                    continuation.advanced || advanced || upkeep,
+                );
+                return;
             }
             // Waiting, unavailable and a genuinely finished projection stop this original
             // catch-up run. A later ordinary query/announcement can request another run.
@@ -535,7 +550,9 @@ impl Node {
             let Ok(channel) = instance.try_lock() else {
                 continue; // A session holds it; the next tick looks again.
             };
-            let lagging = matches!(channel.session_controls_lagging(&store), Ok(true));
+            // Upkeep a view owes (ADR-056 D-3.1) is taken here too, so it ends without traffic.
+            let lagging = matches!(channel.session_controls_lagging(&store), Ok(true))
+                || matches!(channel.session_upkeep_owed(&store), Ok(true));
             drop(channel);
             if !lagging {
                 self.session_control_check_at.current(room, now);

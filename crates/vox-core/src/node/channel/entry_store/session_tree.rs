@@ -6,6 +6,65 @@ use super::*;
 
 pub(crate) type Key = [u8; 64];
 
+/// What a counted branch keeps beside each child link (ADR-056 D-1.1): how many members are
+/// under it and the sum of their byte weights. A member's weight is its leaf value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Weight {
+    pub(crate) count: u64,
+    pub(crate) bytes: u64,
+}
+impl Weight {
+    fn add(&mut self, other: Self) -> Result<()> {
+        self.count = self
+            .count
+            .checked_add(other.count)
+            .ok_or(invalid("counted tree count overflow"))?;
+        self.bytes = self
+            .bytes
+            .checked_add(other.bytes)
+            .ok_or(invalid("counted tree bytes overflow"))?;
+        Ok(())
+    }
+    fn member(value: Value) -> Result<Self> {
+        match value {
+            Value::Number(bytes) => Ok(Self { count: 1, bytes }),
+            _ => Err(invalid("counted member value")),
+        }
+    }
+    /// What lies in `[from, to)`, when `self` lies before `to` and `before` lies before `from`.
+    pub(crate) fn less(self, before: Self) -> Result<Self> {
+        Ok(Self {
+            count: self
+                .count
+                .checked_sub(before.count)
+                .ok_or(invalid("counted tree range"))?,
+            bytes: self
+                .bytes
+                .checked_sub(before.bytes)
+                .ok_or(invalid("counted tree range"))?,
+        })
+    }
+}
+impl Page {
+    fn counted_weight(&self) -> Result<Weight> {
+        let mut out = Weight::default();
+        match self {
+            Self::Leaf(rows) => {
+                for (_, value) in rows {
+                    out.add(Weight::member(*value)?)?;
+                }
+            }
+            Self::Counted(rows) => {
+                for (_, _, weight) in rows {
+                    out.add(*weight)?;
+                }
+            }
+            Self::Branch(_) | Self::Ranked(_) => return Err(invalid("uncounted page")),
+        }
+        Ok(out)
+    }
+}
+
 pub(crate) struct Read<'a> {
     source: Source<'a>,
     sek: &'a Sek,
@@ -72,6 +131,39 @@ impl<'a> Read<'a> {
             .map(number)
             .transpose()
     }
+    /// What the members of a counted tree keyed before `bound` weigh, summed down one path.
+    pub(crate) fn weight_before(&self, mut root: u64, bound: &Key) -> Result<Weight> {
+        let mut out = Weight::default();
+        for _ in 0..MAX_DEPTH {
+            if root == 0 {
+                return Ok(out);
+            }
+            match self.source.page(self.sek, self.room, root)? {
+                Page::Leaf(rows) => {
+                    for (key, value) in rows {
+                        if key >= *bound {
+                            break;
+                        }
+                        out.add(Weight::member(value)?)?;
+                    }
+                    return Ok(out);
+                }
+                Page::Counted(rows) => {
+                    root = 0;
+                    for (max, child, weight) in rows {
+                        if max < *bound {
+                            out.add(weight)?;
+                        } else {
+                            root = child;
+                            break;
+                        }
+                    }
+                }
+                Page::Branch(_) | Page::Ranked(_) => return Err(invalid("uncounted page")),
+            }
+        }
+        Err(invalid("counted tree depth"))
+    }
 }
 fn number((key, value): (Key, Value)) -> Result<(Key, u64)> {
     match value {
@@ -113,11 +205,103 @@ impl<'a, 's> Write<'a, 's> {
     pub(crate) fn set(&mut self, root: u64, key: Key, value: Option<u64>) -> Result<u64> {
         self.inner.change_value(root, key, value.map(Value::Number))
     }
+    /// [`Self::set`] for a counted tree: every page rewritten on the path carries its
+    /// children's weights. Removing an absent member writes nothing.
+    pub(crate) fn set_counted(&mut self, root: u64, key: Key, value: Option<u64>) -> Result<u64> {
+        if value.is_none()
+            && Source::OtherBatch(self.inner.batch, self.inner.kind)
+                .find_value(self.inner.sek, self.inner.channel, root, &key)?
+                .is_none()
+        {
+            return Ok(root);
+        }
+        let mut parts = self
+            .inner
+            .replace_counted(root, key, value.map(Value::Number), 0)?;
+        while parts.len() > 1 {
+            let mut next = Vec::new();
+            self.inner
+                .put_split_counted(Page::Counted(parts), &mut next)?;
+            parts = next;
+        }
+        Ok(parts.first().map_or(0, |(_, id, _)| *id))
+    }
     /// Frees a whole retired tree; see `entry_store::Write::drop_tree`.
     pub(crate) fn drop(&mut self, root: u64) -> Result<()> {
         self.inner.drop_tree(root, 0)
     }
     pub(crate) fn next_page(&self) -> u64 {
         self.inner.directory.next_page
+    }
+}
+
+impl super::Write<'_, '_> {
+    fn put_split_counted(&mut self, page: Page, parts: &mut Vec<(Key, u64, Weight)>) -> Result<()> {
+        let bytes = page.bytes();
+        if page_fits_write(&page, bytes.len()) {
+            let weight = page.counted_weight()?;
+            let (key, id) = self.put_encoded_page(&page, &bytes)?;
+            parts.push((key, id, weight));
+            return Ok(());
+        }
+        drop(bytes);
+        let (left, right) = page.split()?;
+        self.put_split_counted(left, parts)?;
+        self.put_split_counted(right, parts)
+    }
+    fn replace_counted(
+        &mut self,
+        root: u64,
+        key: Key,
+        value: Option<Value>,
+        depth: usize,
+    ) -> Result<Vec<(Key, u64, Weight)>> {
+        if depth >= MAX_DEPTH {
+            return Err(invalid("counted tree depth"));
+        }
+        let old = if root == 0 {
+            Page::Leaf(Vec::new())
+        } else {
+            Source::OtherBatch(self.batch, self.kind).page(self.sek, self.channel, root)?
+        };
+        let mut parts = Vec::with_capacity(2);
+        match old {
+            Page::Leaf(mut rows) => {
+                match (rows.binary_search_by_key(&key, |r| r.0), value) {
+                    (Ok(at), Some(value)) => rows[at].1 = value,
+                    (Ok(at), None) => {
+                        rows.remove(at);
+                    }
+                    (Err(at), Some(value)) => rows.insert(at, (key, value)),
+                    (Err(_), None) => {
+                        return if root == 0 {
+                            Ok(Vec::new())
+                        } else {
+                            let page = Page::Leaf(rows);
+                            Ok(vec![(page.max()?, root, page.counted_weight()?)])
+                        };
+                    }
+                }
+                if !rows.is_empty() {
+                    self.put_split_counted(Page::Leaf(rows), &mut parts)?;
+                }
+            }
+            Page::Counted(mut rows) => {
+                let at = rows
+                    .iter()
+                    .position(|r| r.0 >= key)
+                    .unwrap_or(rows.len() - 1);
+                let children = self.replace_counted(rows[at].1, key, value, depth + 1)?;
+                rows.splice(at..=at, children);
+                if !rows.is_empty() {
+                    self.put_split_counted(Page::Counted(rows), &mut parts)?;
+                }
+            }
+            Page::Branch(_) | Page::Ranked(_) => return Err(invalid("uncounted page")),
+        }
+        if root != 0 {
+            self.retire(root)?;
+        }
+        Ok(parts)
     }
 }
