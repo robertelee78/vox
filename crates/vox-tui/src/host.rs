@@ -4138,12 +4138,34 @@ impl Router {
     }
 
     fn session_destination(&self, node: &NodeName, session: &str) -> Option<Digest32> {
+        self.session_registration(node, session)
+            .map(|(room, _)| room)
+    }
+
+    /// `session`'s room, as its registration names it, and that registration instance: when it
+    /// first registered and the harness process it routes to (harness, endpoint and token,
+    /// mirror, attention route), digested. A later turn of the same process names the same
+    /// instance; a registration that replaced it names another. A split token is matched only
+    /// within one instance (`take_split`).
+    fn session_registration(&self, node: &NodeName, session: &str) -> Option<(Digest32, Digest32)> {
         let paths = self.inner.account.node_paths(node).ok()?;
         let reg = crate::wake::registration(&paths, session)?;
         if !reg.interactive {
             return None;
         }
-        vox_core::node::link::b32_decode(reg.room.as_deref()?, "room").ok()
+        let room = vox_core::node::link::b32_decode(reg.room.as_deref()?, "room").ok()?;
+        let instance = serde_json::json!([
+            reg.first_seen_ms,
+            reg.harness,
+            reg.endpoint,
+            reg.token,
+            reg.mirror,
+            reg.attention,
+        ]);
+        Some((
+            room,
+            vox_core::hash::sha256(instance.to_string().as_bytes()),
+        ))
     }
 
     /// The existing authenticated mirror observed an exact input's running step.
@@ -4320,16 +4342,26 @@ impl Router {
                 }
             }
         };
-        if self.session_destination(node, session) != Some(room) {
+        let Some((_, registration)) = self
+            .session_registration(node, session)
+            .filter(|(destination, _)| *destination == room)
+        else {
             return SessionAdmission::Refused(
                 "the Session room changed; this batch was not retained".into(),
             );
-        }
+        };
         let key = (node.clone(), session.to_owned());
         // A batch behind held activity is held for the same cause: the storage failure keeps
         // its operating system text through a loss at the bound (ADR-034 SR-4, SR-5).
         if let Some(why) = held.sessions.get(&key).map(|earlier| earlier.why.clone()) {
-            let result = held.hold(key, room, bodies, why, effects, expected);
+            let result = held.hold(
+                key,
+                room,
+                bodies,
+                why,
+                effects,
+                (expected, Some(registration)),
+            );
             self.inner.session_holds_wake.notify_one();
             return result;
         }
@@ -4345,7 +4377,7 @@ impl Router {
             bodies,
             "physical admission is pending".into(),
             effects,
-            expected,
+            (expected, Some(registration)),
         );
         if !matches!(result, SessionAdmission::Held(_)) {
             return result;
@@ -7104,12 +7136,16 @@ impl HeldLoss {
 
 /// `body` without its split token, and that token with the part's `part: [i, n]`; the body as
 /// it came, and `None`, when it carries none (a whole entry, or activity no splitter marked).
-fn take_split(body: String) -> (String, Option<SplitPart>) {
+///
+/// A token is the split's only within `registration` (`Router::session_registration`): the same
+/// token under another registration is another split. `None` (activity of no registration)
+/// keeps no split. Every body is parsed: the key is found however its JSON spells it.
+fn take_split(body: String, registration: Option<Digest32>) -> (String, Option<SplitPart>) {
     use crate::session_sink::SPLIT_TOKEN;
-    if !body.contains(SPLIT_TOKEN) {
-        return (body, None);
-    }
     let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(&body) else {
+        return (body, None);
+    };
+    let Some(split) = fields.remove(SPLIT_TOKEN) else {
         return (body, None);
     };
     let part = fields
@@ -7119,12 +7155,18 @@ fn take_split(body: String) -> (String, Option<SplitPart>) {
             [i, n] => Some((i.as_u64()?, n.as_u64()?)),
             _ => None,
         });
-    let Some(split) = fields.remove(SPLIT_TOKEN) else {
-        return (body, None);
-    };
     let body = serde_json::Value::Object(fields).to_string();
-    match (split, part) {
-        (serde_json::Value::String(split), Some(part)) => (body, Some((split, part))),
+    match (split, part, registration) {
+        (serde_json::Value::String(split), Some(part), Some(registration)) => (
+            body,
+            Some((
+                format!(
+                    "{}:{split}",
+                    vox_core::node::link::b32_encode(&registration)
+                ),
+                part,
+            )),
+        ),
         _ => (body, None),
     }
 }
@@ -7222,8 +7264,11 @@ impl SessionHolds {
         bodies: Vec<String>,
         why: String,
         mut effects: Option<crate::session_sink::SourceEffects>,
-        native: Option<Arc<crate::wake::Session>>,
+        // The native registration the batch was admitted for, and the registration instance
+        // its split tokens belong to (`Router::session_registration`).
+        registered: (Option<Arc<crate::wake::Session>>, Option<Digest32>),
     ) -> vox_core::node::daemonipc::SessionAdmission {
+        let (native, registration) = registered;
         use vox_core::node::daemonipc::SessionAdmission;
         if !self.sessions.contains_key(&key) && self.sessions.len() == HELD_SESSIONS {
             return SessionAdmission::Refused(format!(
@@ -7311,7 +7356,7 @@ impl SessionHolds {
             held.ordinal = held.ordinal.saturating_add(1);
             // Charged as it came, the token included.
             let body_charge = held_charge(&body);
-            let (body, split) = take_split(body);
+            let (body, split) = take_split(body, registration);
             let item = HeldItem {
                 room,
                 body_charge,
@@ -7428,7 +7473,7 @@ fn save_source_resolutions(
         bodies,
         "source activity committed; its request resolutions are awaiting storage".into(),
         None,
-        None,
+        (None, None),
     );
     if !matches!(outcome, SessionAdmission::Held(_)) {
         eprintln!("vox daemon: {}: session {}: source activity is committed, but its request resolutions were not saved: {outcome:?}", key.0, key.1);
@@ -7482,7 +7527,7 @@ fn enqueue_session_end(
         bodies,
         "Session end is awaiting storage".into(),
         None,
-        None,
+        (None, None),
     );
     if !matches!(
         outcome,
