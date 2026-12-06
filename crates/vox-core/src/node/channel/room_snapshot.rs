@@ -31,6 +31,9 @@ pub(crate) struct RoomSnapshot {
     recovery: BTreeSet<Digest32>,
     creator: Digest32,
     now_hint: u64,
+    /// The lifetimes and fences in force at publication: a held body past them is answered as
+    /// not held (ADR-056 D-5).
+    expiry: crate::node::retention::Expiry,
     /// Whether the room syncs by bounded history requests at all.
     sparse: bool,
     /// What this node holds of each author's history, as the commits up to this publication
@@ -221,6 +224,20 @@ fn poison_keeps_snapshot(room: &Digest32, say: bool) -> bool {
     false
 }
 
+/// `VOX_MUTANT_SYNC_SERVES_EXPIRED` (test-knobs only): history synchronization serves a held body
+/// past its deadline, as before ADR-056 D-5; said once, when it first does.
+fn serves_expired() -> bool {
+    #[cfg(feature = "test-knobs")]
+    if std::env::var_os("VOX_MUTANT_SYNC_SERVES_EXPIRED").is_some() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("vox: VOX_MUTANT_SYNC_SERVES_EXPIRED engaged: sync serves expired bodies");
+        }
+        return true;
+    }
+    false
+}
+
 /// Whether a room is poisoned (a failed save; it refuses until reopened). Its field is private to
 /// this module, so [`ChannelState::mark_poisoned`] is the only code that can set it, and it
 /// revokes the room's published snapshot in the same step.
@@ -353,6 +370,7 @@ impl ChannelState {
                 .collect(),
             creator: self.genesis.creator_pubkey().fingerprint(),
             now_hint: self.now_hint,
+            expiry: self.expiry(),
             sparse,
             history: sparse
                 .then(|| {
@@ -441,6 +459,9 @@ pub(crate) trait ServedRoom {
         recipient: &Digest32,
         entry: &Entry,
     ) -> Result<governance::ContentEligibility>;
+    /// The lifetimes and fences a served body is judged by, and the earliest instant it is
+    /// judged at: this node's own reckoning, as its reads use it.
+    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64);
     /// An author frozen by a fork proof (MP-9a): its later history is refused, so nothing of it
     /// is fetched, and its unresolved head is not listed.
     fn history_author_frozen(&self, author: &Digest32) -> bool;
@@ -688,6 +709,24 @@ pub(crate) trait ServedRoom {
                 "stored history payload differs from header",
             ));
         }
+        // ADR-056 D-5: from its deadline no byte of a body leaves this node, whether or not its
+        // removal has run yet. A resumed body is read here again, so its continuation stops too.
+        if read.retention_ready() && !retained_control(&payload) && !serves_expired() {
+            if let Some(tracked) = read.retention(hash)? {
+                let (expiry, floor) = self.served_expiry();
+                let now = (crate::time::clock_with_test_skew())().max(floor);
+                if expiry.expired(
+                    usize::from(tracked.steps),
+                    tracked.base(),
+                    tracked.first_seen_ms,
+                    tracked.arrival,
+                    now,
+                    &read,
+                )? {
+                    return Ok(HistoryPayload::BodyNotHeld { payload_len });
+                }
+            }
+        }
         Ok(HistoryPayload::Held {
             payload_len,
             bytes: payload,
@@ -759,6 +798,9 @@ impl ServedRoom for ChannelState {
         entry: &Entry,
     ) -> Result<governance::ContentEligibility> {
         ChannelState::recipient_body_eligibility(self, store, recipient, entry)
+    }
+    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64) {
+        (self.expiry(), self.now_hint)
     }
     fn history_author_frozen(&self, author: &Digest32) -> bool {
         self.dag.is_frozen(author)
@@ -832,6 +874,9 @@ impl ServedRoom for RoomView<'_> {
             recipient,
             entry,
         )
+    }
+    fn served_expiry(&self) -> (crate::node::retention::Expiry, u64) {
+        (self.snapshot.expiry, self.snapshot.now_hint)
     }
     fn history_author_frozen(&self, author: &Digest32) -> bool {
         self.snapshot.is_frozen(author)

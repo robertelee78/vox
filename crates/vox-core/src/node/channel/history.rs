@@ -2557,6 +2557,10 @@ impl OwedDecided {
     pub(super) fn shown(&self) -> bool {
         owed_rows_shown_undecided() || self.settled == Some(self.turn)
     }
+    /// A whole pass decided every owed row under the current governance turn.
+    pub(super) fn settled(&self) -> bool {
+        self.settled == Some(self.turn)
+    }
     /// One owed-sweep page installed: decided in `turn` (`None`: without a current authority
     /// view), starting a pass when `first`, ending it when `last`.
     pub(super) fn page(&mut self, turn: Option<u64>, first: bool, last: bool) {

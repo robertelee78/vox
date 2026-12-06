@@ -1157,6 +1157,8 @@ pub struct ChannelState {
     role_cuts: BTreeMap<Digest32, u64>,
     sparse_contiguous_after: Option<Digest32>,
     key_debt_retention_pending: bool,
+    /// When this room's last retention batch began (`pending_retention::RetentionBatch`).
+    retention_batch: Option<pending_retention::RetentionBatch>,
     sender: SenderChain,
     /// The next `LogDb` / `PlaintextCache` segment id.
     next_log_id: u64,
@@ -2409,6 +2411,7 @@ impl ChannelState {
             role_cuts: BTreeMap::new(),
             sparse_contiguous_after: None,
             key_debt_retention_pending: false,
+            retention_batch: None,
             sender,
             next_log_id: 1,
             read_mark_scan: None,
@@ -3092,6 +3095,7 @@ impl ChannelState {
             role_cuts,
             sparse_contiguous_after: None,
             key_debt_retention_pending: false,
+            retention_batch: None,
             sender,
             next_log_id,
             read_mark_scan: None,
@@ -3602,6 +3606,7 @@ impl ChannelState {
             role_cuts: BTreeMap::new(),
             sparse_contiguous_after: None,
             key_debt_retention_pending: false,
+            retention_batch: None,
             sender,
             next_log_id: 1,
             read_mark_scan: None,

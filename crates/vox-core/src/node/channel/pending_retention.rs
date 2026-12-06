@@ -183,6 +183,8 @@ pub(crate) struct Installed {
     pub(crate) changed: bool,
     pub(crate) more_key_debt: bool,
     pub(crate) projection_ready: bool,
+    /// A bounded cleanup committed and may have more: the next batch comes at once.
+    pub(crate) more: bool,
 }
 
 pub(crate) struct CompletedRetention {
@@ -211,11 +213,129 @@ impl CompletedRetention {
 
 type HistoricalRetirement = (own_historical_keys::Retirement, Option<([u8; 64], u64)>);
 
+/// How soon after one retention batch of a room the next may begin, once the last left nothing
+/// due behind it (ADR-056 D-5): expired steps leave the live store well within a minute of their
+/// deadline, while a room expiring something every second is worked in one batch per interval.
+pub(crate) const RETENTION_BATCH_MS: u64 = 10_000;
+
+/// When a room's last retention batch began, and the room's commit generation then.
+#[derive(Clone, Copy)]
+pub(crate) struct RetentionBatch {
+    at: u64,
+    generation: u64,
+    /// A step of the batch left bounded work behind (`Installed::more`).
+    more: bool,
+}
+
 impl ChannelState {
     /// Policy setters cleaned settled debt at the room's prior observation time. The
     /// ordinary sweep advances that time separately; neither cleanup invents a clock.
     pub(crate) fn retention_cleanup_hint(&self) -> crate::time::Ms {
         crate::time::Ms(self.now_hint)
+    }
+
+    /// Whether this room's retention batch begins now. A room in which nothing was committed,
+    /// nothing fell due and no cursor is partway since its last batch costs no save. Work the
+    /// last batch left (a bound reached, a step that could not run) goes on at once, and so does
+    /// the one checkpoint a quiet room's idle time owes (it is a write, not a removal to batch);
+    /// anything else waits [`RETENTION_BATCH_MS`] from the last batch's start.
+    pub(crate) fn retention_batch_due(&self, store: &Store, now: u64) -> Result<bool> {
+        let Some(last) = self.retention_batch else {
+            return Ok(true);
+        };
+        let idle_at = self
+            .last_pruned_at
+            .saturating_add(self.checkpoint_idle.saturating_mul(1_000));
+        if self.retention_partway(now)
+            || (self.last_pruned_at != 0 && last.at < idle_at && idle_at <= now)
+            || self.retention_due_at(store, last.at)?
+        {
+            return Ok(true);
+        }
+        if now < last.at.saturating_add(RETENTION_BATCH_MS) {
+            return Ok(false);
+        }
+        Ok(self.entries.commit_generation() != last.generation
+            || self.retention_due_at(store, now)?)
+    }
+
+    /// A retention batch begins now: what [`Self::retention_batch_due`] next compares with.
+    pub(crate) fn begin_retention_batch(&mut self, now: u64) {
+        self.retention_batch = Some(RetentionBatch {
+            at: now,
+            generation: self.entries.commit_generation(),
+            more: false,
+        });
+    }
+
+    /// A retention cursor stopped partway: its next page is owed now.
+    fn retention_partway(&self, now: u64) -> bool {
+        let head = self.dag.verified_head(&self.me());
+        self.retention_batch.is_some_and(|batch| batch.more)
+            || self.projection_state.cleanup_cursor.is_some()
+            || self.key_debt_retention_pending
+            || !self.retention_projection_current()
+            || (self.governance_display_current(now) && !self.owed_decided.settled())
+            || (!self.historical_retirement.complete && head != 0 && !self.own_behind)
+    }
+
+    /// Whether anything stored had fallen due by `at` (a body, an owed row, a key debt, a
+    /// private Session item, a historical key's wake) or waits to be rendered: what one
+    /// batch's steps remove or finish.
+    fn retention_due_at(&self, store: &Store, at: u64) -> Result<bool> {
+        if self.legacy_cache_only(store)? {
+            return Ok(false);
+        }
+        if self.historical_retirement.wake_at.is_some_and(|wake| at >= wake) {
+            return Ok(true);
+        }
+        let retention = (self.effective_retention(), self.effective_step_retention());
+        {
+            let read = self.entries.read(store, &self.sek, &self.channel_id)?;
+            if !read.retention_ready() {
+                return Ok(true);
+            }
+            if read
+                .retention_due(
+                    at,
+                    retention.0,
+                    retention.1,
+                    self.walk_expiry(0).fence,
+                    0,
+                    self.projection_state.walk_after,
+                )?
+                .1
+            {
+                return Ok(true);
+            }
+            if retention.0 != 0
+                && !read
+                    .expired_key_debts(at.saturating_sub(retention.0.saturating_mul(1_000)), 1)?
+                    .is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        let rendered = match self.entries.render_view(store, &self.sek, &self.channel_id) {
+            Ok(rendered) => rendered,
+            Err(_) => return Ok(true),
+        };
+        if rendered.has_backfill() || rendered.next_owed_expiry()?.is_some_and(|due| due <= at) {
+            return Ok(true);
+        }
+        drop(rendered);
+        Ok(self.private_policy_ready(store, at)?
+            && !matches!(
+                session_projection::private_index::next_expired(
+                    &store.snapshot()?,
+                    &self.sek,
+                    &self.channel_id,
+                    at,
+                    self.walk_expiry(1),
+                    None,
+                )?,
+                session_projection::private_index::ExpiryStep::Complete
+            ))
     }
 
     /// Read-only preparation, apart from the shared publication reservation and a lengthening's
@@ -939,6 +1059,11 @@ impl ChannelState {
                     self.key_debt_retention_pending = more;
                 }
                 Work::HistoricalKeys { state, .. } => self.historical_retirement = state,
+                Work::Signatures { .. } if result.as_ref().is_ok_and(|done| done.more) => {
+                    if let Some(batch) = &mut self.retention_batch {
+                        batch.more = true;
+                    }
+                }
                 Work::Prune {
                     state, complete, ..
                 } => {
@@ -1310,6 +1435,10 @@ impl PendingRetention {
                     if index.cleanup_bodyless_headers(*history_instance)? {
                         drop(index);
                         batch.commit()?;
+                        // Its cursor may have more: the next batch comes at once. Not counted
+                        // as a room commit, which would restart what follows the room's
+                        // commits (the Session view's build among them) on every batch.
+                        installed.more = true;
                     }
                 }
             }

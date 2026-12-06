@@ -503,6 +503,21 @@ pub(super) fn expired(
     expiry: Expiry,
     read: &impl crate::node::retention::FenceRead,
 ) -> Result<bool> {
+    let (kind, base) = aged(saved);
+    expiry.expired(kind, base, saved.first_seen, saved.arrival, now, read)
+}
+
+/// The instant a record or step reaches its lifetime in `expiry`, as [`expired`] ages it: what
+/// a page carrying it may not be written at or after (ADR-056 D-5). `None`: kept forever.
+pub(super) fn deadline(saved: &Stored, expiry: Expiry) -> Option<u64> {
+    let (kind, base) = aged(saved);
+    let ttl = expiry.ttl[kind];
+    (ttl != 0).then(|| base.saturating_add(ttl.saturating_mul(1_000)))
+}
+
+/// Which lifetime a saved item lives by (0 messages and Session records, 1 Session steps), and
+/// the instant its age runs from: the claim, never later than first sight.
+pub(super) fn aged(saved: &Stored) -> (usize, u64) {
     let kind = if saved
         .row
         .as_ref()
@@ -518,14 +533,7 @@ pub(super) fn expired(
         .map(|row| row.created_millis)
         .or_else(|| saved.record.legacy_claimed_ms())
         .unwrap_or(saved.first_seen);
-    expiry.expired(
-        kind,
-        saved.first_seen.min(claimed),
-        saved.first_seen,
-        saved.arrival,
-        now,
-        read,
-    )
+    (kind, saved.first_seen.min(claimed))
 }
 
 /// Callers only signal that committed public steps need inspection. The actual work is a
@@ -1589,6 +1597,7 @@ impl ChannelState {
                 &self.channel_id,
                 now,
                 self.walk_expiry(1),
+                None,
             )?,
             private_index::ExpiryStep::Complete
         ))
