@@ -25,7 +25,13 @@ pub(crate) struct HistoryHeadPage {
 pub(crate) enum HistoryPayload {
     Missing,
     BodyNotHeld { payload_len: u64 },
-    Held { payload_len: u64, bytes: Vec<u8> },
+    /// `until`: the body's deadline and the retention generation it was reckoned under (ADR-056
+    /// D-5); no byte of it may be written from then, or once that basis changed.
+    Held {
+        payload_len: u64,
+        bytes: Vec<u8>,
+        until: Option<(u64, u64)>,
+    },
 }
 
 /// Bounded admission facts shared by live preflight and an owned physical transaction.

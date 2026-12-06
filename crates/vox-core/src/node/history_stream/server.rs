@@ -1720,7 +1720,18 @@ async fn entry(
     };
     let bytes = match payload.as_ref().map(|payload| &payload.value) {
         None => None,
-        Some(HistoryPayload::Held { payload_len, bytes }) if *payload_len == length => Some(bytes),
+        Some(HistoryPayload::Held {
+            payload_len,
+            bytes,
+            until,
+        }) if *payload_len == length => {
+            // Its bytes are written after this answer is assembled, when the asker's flow
+            // control lets them go: each write checks this deadline (`Source::still_authorized`).
+            if let Some(until) = until {
+                source.bind_until(*until);
+            }
+            Some(bytes)
+        }
         Some(HistoryPayload::BodyNotHeld { payload_len }) if *payload_len == length => None,
         Some(HistoryPayload::Missing) => return Ok(result),
         _ => return Err(Error::MalformedAtRest("history body/header length differs")),

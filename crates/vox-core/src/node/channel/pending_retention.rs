@@ -227,6 +227,12 @@ pub(crate) struct RetentionBatch {
     more: bool,
 }
 
+/// The room's committed retention generation (lifetimes and fences in force): what a prepared
+/// private page checks at each write against the one its deadlines were reckoned under.
+pub(crate) fn retention_generation(store: &Store, sek: &Sek, room: &Digest32) -> Result<u64> {
+    Ok(retention_clock::read_snapshot(&store.snapshot()?, sek, room)?.generation)
+}
+
 impl ChannelState {
     /// Policy setters cleaned settled debt at the room's prior observation time. The
     /// ordinary sweep advances that time separately; neither cleanup invents a clock.
