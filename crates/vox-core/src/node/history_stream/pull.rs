@@ -488,11 +488,13 @@ impl Holdings {
             .map_or(0, |p| *p.version.borrow())
     }
 
-    /// A Have the peer sent on connection `conn`. News for that connection's loop only when it
-    /// changes what this node knows the peer holds ([`Self::replace`]): a page told again
-    /// unchanged is not news. A private section is private news each time, a same-number one
-    /// included (`ruling-private-tip.md`). Returns its version on that connection (0 once it is
-    /// closed: not kept).
+    /// A Have the peer sent on connection `conn`. A HOLDING is the peer saying what it serves
+    /// for the room (ADR-054), so it is news for that connection's loop each time it comes,
+    /// changed or not: a loop sends one unchanged only when it starts for a new room instance or
+    /// epoch (a room reopened on a running node), and a loop parked on that peer's refusal while
+    /// the room was closed must hear that it serves again. A private section is private news
+    /// each time, a same-number one included (`ruling-private-tip.md`). Returns its version on
+    /// that connection (0 once it is closed: not kept).
     pub(crate) fn merge(
         self: &Arc<Self>,
         room: Digest32,
@@ -505,15 +507,14 @@ impl Holdings {
         let Some((entry, others)) = self.entry(&mut peers, room, peer, conn) else {
             return 0;
         };
-        let mut news = false;
+        let mut news = !have.is_empty();
         for author in have {
-            let Some(changed) = Self::replace(entry, others, author, false) else {
+            if Self::replace(entry, others, author, false).is_none() {
                 // Past the peer's bound in the room: this connection is closed, and its record
                 // goes with it; no other connection's record is touched.
                 conn.close(crate::wire::WireError::ProtocolLimits);
                 return 0;
-            };
-            news |= changed;
+            }
         }
         if let Some(told) = private {
             let heard = entry.private.as_ref().map_or(0, |(_, heard)| *heard);
@@ -2774,8 +2775,8 @@ pub(crate) enum LocalWait {
 }
 
 /// What a parked connection waits to change: the version of the peer's Have on this connection,
-/// raised only by what changes what this node knows the peer holds (a Have page or private
-/// section, [`Holdings::merge`]; a page told again unchanged raises nothing),
+/// raised by each Have page or private section the peer sends ([`Holdings::merge`]: the peer
+/// saying what it serves, a loop of a reopened room's included),
 /// and this node's own standing in the room as published (its epoch, whether it is an author,
 /// whether it has left, its recovery standing). Unrelated local publications change neither.
 #[derive(Clone, Copy, PartialEq, Eq)]

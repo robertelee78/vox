@@ -6114,8 +6114,17 @@ fn a_fresh_admission_survives_a_still_pending_computer_eviction() {
     assert!(roster.contains(&journey.beta),
         "PRODUCT: old pending eviction removed freshly admitted trusted node {}; roster:\n{roster}{roster_err}\nposted={posted}:\n{post}{post_err}\nread:\n{readback}",
         journey.beta);
-    assert!(posted && read,
-        "PRODUCT: membership survived but its post/read did not settle: {post}{post_err}; {readback}");
+    assert!(
+        posted,
+        "PRODUCT: the freshly admitted member could not post: {post}{post_err}"
+    );
+    // Delta's room was closed and reopened in the TUI on its running daemon, and its peers had
+    // been refused "room not served" meanwhile: the reopened room says what it serves again on
+    // the same connections (ADR-054), so a post made after it is read without a restart.
+    assert!(
+        read,
+        "PRODUCT: after its room reopened on the running daemon, delta read nothing of beta's post; delta's read:\n{readback}"
+    );
 }
 
 /// #1020: manual trust is local to the person even while Computer policy is active, and removing
