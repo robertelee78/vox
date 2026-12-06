@@ -95,6 +95,7 @@ const T_REQ_ROOM_ASKS: u64 = 4112;
 const T_REQ_ROOM_BIND: u64 = 4113;
 const T_REQ_ROOM_DECLINE: u64 = 4114;
 const T_REQ_DETACH_FOR_RENAME: u64 = 4115;
+const T_REQ_RENAME_NODE: u64 = 4155;
 const T_REQ_ANCHORS: u64 = 4116;
 const T_REQ_ANCHOR_ADD: u64 = 4117;
 const T_REQ_ANCHOR_REMOVE: u64 = 4118;
@@ -335,11 +336,20 @@ pub enum DaemonRequest {
         /// The node.
         node: NodeName,
     },
-    /// Release a node's actor and store for a rename while preserving its remembered state.
-    /// Unlike a person asking to detach, a failed rename must keep its restart credentials.
+    /// Release a node's actor and store while preserving its remembered state: a failed
+    /// rename's restore suspends a node again this way, so it keeps its restart credentials.
     DetachForRename {
         /// The node.
         node: NodeName,
+    },
+    /// Rename `old` to `new` (`vox node rename`): the daemon stops `old` if it runs and moves
+    /// its folder itself, keeping the name from being attached until the move is over. Answered
+    /// [`DaemonFrame::Ok`] once moved, or refused with nothing moved.
+    RenameNode {
+        /// The node's name now.
+        old: NodeName,
+        /// The name it is to have.
+        new: NodeName,
     },
     /// Stop keeping `node` (L-4, ADR-014 M-6): its line leaves the attach file, with any
     /// Keychain item it names, and it is not attached again when the daemon starts. Attached and
@@ -1393,6 +1403,12 @@ impl Opening {
                 DaemonRequest::DetachForRename { node } => {
                     e.array(2).uint(T_REQ_DETACH_FOR_RENAME).text(node.as_str());
                 }
+                DaemonRequest::RenameNode { old, new } => {
+                    e.array(3)
+                        .uint(T_REQ_RENAME_NODE)
+                        .text(old.as_str())
+                        .text(new.as_str());
+                }
                 DaemonRequest::Unkeep { node } => {
                     e.array(2).uint(T_REQ_UNKEEP).text(node.as_str());
                 }
@@ -1697,6 +1713,10 @@ impl Opening {
             }),
             (T_REQ_DETACH_FOR_RENAME, 2) => Opening::Daemon(DaemonRequest::DetachForRename {
                 node: name(&mut d, "ipc detach node")?,
+            }),
+            (T_REQ_RENAME_NODE, 3) => Opening::Daemon(DaemonRequest::RenameNode {
+                old: name(&mut d, "ipc rename node old")?,
+                new: name(&mut d, "ipc rename node new")?,
             }),
             (T_REQ_UNKEEP, 2) => Opening::Daemon(DaemonRequest::Unkeep {
                 node: name(&mut d, "ipc unkeep node")?,
@@ -2574,22 +2594,6 @@ impl DaemonClient {
             Some(b) => DaemonFrame::from_bytes(&b).map(Some),
             None => Ok(None),
         }
-    }
-
-    /// End this connection and wait until the daemon has closed its side: what it held for
-    /// this connection (a rename's reserved name) is released by then.
-    ///
-    /// # Errors
-    /// If the connection fails before the daemon closes it.
-    pub async fn finish(mut self) -> Result<()> {
-        use tokio::io::AsyncWriteExt as _;
-        // A failed shutdown leaves the read below to find the connection's end.
-        let _ = self.stream.shutdown().await;
-        while crate::node::ipc::read_frame(&mut self.stream)
-            .await?
-            .is_some()
-        {}
-        Ok(())
     }
 }
 
