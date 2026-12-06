@@ -249,14 +249,6 @@ pub(in crate::node::channel) fn candidate_after(
     Ok(Some((key, source.id)))
 }
 
-pub(in crate::node::channel) fn lifecycle_revision(
-    snapshot: &Snapshot,
-    sek: &Sek,
-    room: &Digest32,
-) -> Result<u64> {
-    Ok(Read::existing(snapshot, sek, room)?.map_or(0, |r| r.header.private_generation))
-}
-
 fn age(saved: &Stored, id: u64) -> (Tree, Key) {
     let lifecycle = saved
         .row
@@ -760,6 +752,14 @@ fn candidate(saved: &Stored, id: u64) -> Option<Source> {
     })
 }
 
+fn row_body(saved: &Stored) -> Result<&str> {
+    Ok(&saved
+        .row
+        .as_ref()
+        .ok_or(Error::MalformedAtRest("Session candidate row missing"))?
+        .body)
+}
+
 /// Called while the original PrivateSession record and any receiver-chain advancement are
 /// still queued in this Batch. No reader can see a locator without the matching saved row.
 pub(in crate::node::channel) fn put(
@@ -838,17 +838,8 @@ pub(in crate::node::channel) fn put(
             index.set(Tree::RefreshRecords, key, Some(id))?;
         }
     }
-    if let Some(source) = candidate(saved, id) {
-        super::locality::source_saved(
-            &mut index,
-            source,
-            &saved
-                .row
-                .as_ref()
-                .ok_or(Error::MalformedAtRest("Session candidate row missing"))?
-                .body,
-            true,
-        )?;
+    let session = candidate(saved, id);
+    if let Some(source) = session {
         index.header.private_generation =
             index
                 .header
@@ -880,6 +871,11 @@ pub(in crate::node::channel) fn put(
         super::activity_index::put(&mut index, id, row)?;
     }
     index.seal()?;
+    // The Session view learns which Session changed, in this transaction; its fold is not
+    // restarted by it (ADR-056 D-1, D-2).
+    if let Some(source) = session {
+        super::locality::observe(batch, sek, room, source, row_body(saved)?, true)?;
+    }
     let mut state = restart_in(batch, sek, room)?;
     state.next = state.next.max(
         id.checked_add(1)
@@ -926,17 +922,8 @@ pub(in crate::node::channel) fn remove(
             index.set(Tree::RefreshRecords, key, None)?;
         }
     }
-    if let Some(source) = candidate(saved, id) {
-        super::locality::source_saved(
-            &mut index,
-            source,
-            &saved
-                .row
-                .as_ref()
-                .ok_or(Error::MalformedAtRest("Session candidate row missing"))?
-                .body,
-            false,
-        )?;
+    let session = candidate(saved, id);
+    if let Some(source) = session {
         index.header.private_generation =
             index
                 .header
@@ -951,7 +938,11 @@ pub(in crate::node::channel) fn remove(
             index.delete_descriptor(old)?;
         }
     }
-    index.seal()
+    index.seal()?;
+    if let Some(source) = session {
+        super::locality::observe(batch, sek, room, source, row_body(saved)?, false)?;
+    }
+    Ok(())
 }
 
 /// Arrival locators are sealed index data; callers bound body reads separately.

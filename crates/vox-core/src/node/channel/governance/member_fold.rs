@@ -598,7 +598,9 @@ impl MembershipFold {
         }
     }
 
-    fn load(writer: &Write<'_, '_>) -> Result<Self> {
+    /// `moved`: the first rank the published order changed, when the evaluator found it moved
+    /// and keeps this pass (`fold::State::reordered`).
+    fn load(writer: &Write<'_, '_>, moved: Option<u64>) -> Result<Self> {
         let Some(bytes) = writer.cursor(super::facts::Cursor::Membership)? else {
             return Ok(Self::new(writer));
         };
@@ -689,14 +691,24 @@ impl MembershipFold {
             return Err(Error::MalformedAtRest("membership fold cursor bounds"));
         }
         // Format 3 predates the recipient-cut projection: its rows must be refolded.
-        if version < 4 || generation != writer.authority_generation() || ordered != writer.ordered()
-        {
+        let reordered = version >= 4 && generation == writer.authority_generation();
+        if !reordered || (ordered != writer.ordered() && moved.is_none()) {
             let mut fresh = Self::new(writer);
             // Earlier turns may already have written membership rows. A finished legacy
             // cursor can retain its old flag, but has no unfinished rotation obligation.
             fresh.changed = changed && phase != 3;
             return Ok(fresh);
         }
+        // ADR-056 D-2: the evaluator found the published order moved from rank `cut`. The
+        // decisions read no rank, only the walk does: a removal or readmission now before the
+        // walk's cursor would be missed, so the walk goes back to just before `cut`. An entry
+        // met again is decided again, to the same decision.
+        let (ordered, rank) = match moved {
+            Some(cut) if ordered != writer.ordered() => {
+                (writer.ordered(), rank.min(cut.saturating_sub(1)))
+            }
+            _ => (ordered, rank),
+        };
         Ok(Self {
             generation,
             ordered,
@@ -832,12 +844,21 @@ impl MembershipFold {
     }
 }
 
+/// The published order moved from rank `cut` under this unfinished pass at the same authority
+/// generation (ADR-056 D-2): the pass is kept, its walk set back before `cut`.
+pub(super) fn reordered(writer: &mut Write<'_, '_>, cut: u64) -> Result<()> {
+    if writer.cursor(super::facts::Cursor::Membership)?.is_none() {
+        return Ok(());
+    }
+    MembershipFold::load(writer, Some(cut))?.save(writer)
+}
+
 /// Advance one durable membership decision or publication step.
 /// Returns completion with no expiry deadline for non-expiring removal authority.
 pub(super) fn advance(writer: &mut Write<'_, '_>, root: &Digest32) -> Result<Option<u64>> {
     use super::canonical::{rank_from, rank_key};
     use super::facts::position;
-    let mut state = MembershipFold::load(writer)?;
+    let mut state = MembershipFold::load(writer, None)?;
     match state.phase {
         // Root removals are independent of delegated authority. Index all of them
         // first so a concurrent root cutoff cannot depend on presentation order.

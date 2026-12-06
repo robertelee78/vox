@@ -19,6 +19,9 @@ const INIT: u64 = 3;
 const CHECK: u64 = 4;
 const WAKE: u64 = 5;
 const TRIM: u64 = 6;
+/// Set on a `Checks` locator: a candidate that joined this pass after the pass began
+/// (`absorb`). Its check says whether it could have been emitted before `next`.
+const LATE: u64 = 1 << 63;
 
 fn invalid(why: &'static str) -> Error {
     Error::MalformedAtRest(why)
@@ -94,6 +97,9 @@ struct State {
     maximum: u64,
     /// Exact causal-input version for a partly inspected frontier.
     revision: u64,
+    /// First rank any order published since the evaluator last took it changed; zero for
+    /// none (`take_published`). It outlives the passes that publish.
+    published: u64,
 }
 
 impl State {
@@ -102,9 +108,12 @@ impl State {
             return Ok(Self::default());
         };
         let mut d = Decoder::new(&bytes);
-        if d.array()? != 9 || d.uint()? != 1 {
-            return Err(invalid("governance order cursor format"));
-        }
+        // Format 1 has no `published`; it reads as none taken yet.
+        let version = match (d.array()?, d.uint()?) {
+            (9, 1) => 1,
+            (10, 2) => 2,
+            _ => return Err(invalid("governance order cursor format")),
+        };
         let state = Self {
             phase: d.uint()?,
             cut: d.uint()?,
@@ -114,6 +123,7 @@ impl State {
             after: read_option(&mut d)?,
             maximum: d.uint()?,
             revision: d.uint()?,
+            published: if version == 2 { d.uint()? } else { 0 },
         };
         d.finish()?;
         if state.phase > TRIM || (state.phase >= INIT && (state.cut == 0 || state.next < state.cut))
@@ -125,15 +135,17 @@ impl State {
 
     fn save(&self, writer: &mut Write<'_, '_>) -> Result<()> {
         let mut e = Encoder::new();
-        e.array(9)
-            .uint(1)
+        e.array(10)
+            .uint(2)
             .uint(self.phase)
             .uint(self.cut)
             .uint(self.next);
         option(&mut e, self.author);
         option(&mut e, self.item);
         option(&mut e, self.after);
-        e.uint(self.maximum).uint(self.revision);
+        e.uint(self.maximum)
+            .uint(self.revision)
+            .uint(self.published);
         writer.save_cursor(Cursor::Canonical, &Zeroizing::new(e.finish()))
     }
 
@@ -233,17 +245,17 @@ pub(super) fn advance(writer: &mut Write<'_, '_>) -> Result<bool> {
         state = State {
             phase: PLAN,
             revision: writer.revision(),
+            published: state.published,
             ..State::default()
         };
-    } else if dirty && state.phase > PLAN {
-        // A new governance input during suffix work invalidates that unpublished
-        // calculation. Keep no stale authority, and resume from a safe prefix.
-        state = State {
-            phase: PLAN,
-            cut: 1,
-            revision: writer.revision(),
-            ..State::default()
-        };
+    } else if dirty
+        && ((state.phase == CHECK && state.item.is_none()) || state.phase == TRIM)
+    {
+        // ADR-056 D-2: a new input joins the order in hand, between candidates. Only the
+        // ranks it can change are emitted again; nothing emitted before it could be is lost.
+        absorb(writer, &mut state)?;
+        state.save(writer)?;
+        return Ok(false);
     } else if state.phase == PLAN && state.revision != writer.revision() {
         // A late parent can extend a frontier behind our saved author cursor.
         state.clear_item();
@@ -352,15 +364,55 @@ fn initialize(writer: &mut Write<'_, '_>, state: &mut State) -> Result<()> {
     let author: Digest32 = key[..32]
         .try_into()
         .map_err(|_| invalid("governance author cursor"))?;
-    let emitted = writer
-        .last(Table::AuthorOrder, Some(position(&author, state.cut)))?
-        .filter(|(key, _)| key[..32] == author[..])
-        .map(|(_, seq)| seq)
-        .unwrap_or(0);
-    if let Some(log) = next_author_entry(writer, &author, emitted)? {
+    if let Some(log) = current_candidate(writer, &author, state.next)? {
         queue_check(writer, log)?;
     }
     state.author = Some(author);
+    Ok(())
+}
+
+/// The author's first entry not emitted below rank `next`: its one candidate in this pass.
+fn current_candidate(writer: &Write<'_, '_>, author: &Digest32, next: u64) -> Result<Option<u64>> {
+    let emitted = writer
+        .last(Table::AuthorOrder, Some(position(author, next)))?
+        .filter(|(key, _)| key[..32] == author[..])
+        .map(|(_, seq)| seq)
+        .unwrap_or(0);
+    next_author_entry(writer, author, emitted)
+}
+
+/// Send the pass back to `rank`: every rank below it stays emitted, and the candidates are
+/// set up again from there (CLEAR, then INIT at `next`). `cut` keeps the first rank this
+/// pass changed, which publication reports.
+fn back_to(state: &mut State, rank: u64) {
+    state.lower_cut(rank);
+    state.next = rank;
+    state.phase = CLEAR;
+    state.author = None;
+    state.clear_item();
+}
+
+/// One input met during suffix work (ADR-056 D-2). An input this pass already emitted below
+/// `next` sends the pass back to its rank. Any other, if it is its author's candidate now, is
+/// queued again as a late candidate: a stale Ready answer is withdrawn, and a stale Blocked
+/// row may remain, which `check` and `wake` tolerate. When its check finds it ready, the ranks
+/// from the first it could have taken are emitted again, and only then.
+fn absorb(writer: &mut Write<'_, '_>, state: &mut State) -> Result<()> {
+    let (key, log) = writer
+        .first(Table::Dirty, None)?
+        .ok_or(invalid("governance input missing"))?;
+    writer.put(Table::Dirty, key, None)?;
+    let hash = hash_from(&key)?;
+    if let Some(rank) = held_rank(writer, &hash, log)?.filter(|rank| *rank < state.next) {
+        back_to(state, rank);
+        return Ok(());
+    }
+    writer.put(Table::Ready, key, None)?;
+    let author = writer.entry(log)?.skeleton.author_id;
+    if current_candidate(writer, &author, state.next)? == Some(log) {
+        writer.put(Table::Checks, key, Some(log | LATE))?;
+        state.phase = CHECK;
+    }
     Ok(())
 }
 
@@ -372,12 +424,29 @@ fn check(writer: &mut Write<'_, '_>, state: &mut State) -> Result<()> {
         }
     }
     let hash = state.item.ok_or(invalid("governance candidate missing"))?;
-    let log = writer
+    let queued = writer
         .get(Table::Checks, &hash_key(&hash))?
         .ok_or(invalid("governance candidate locator"))?;
+    let late = queued & LATE != 0;
+    let log = queued & !LATE;
+    // A late candidate can also be woken by a stale Blocked row after it was emitted.
+    if held_rank(writer, &hash, log)?.is_some_and(|rank| rank < state.next) {
+        writer.put(Table::Checks, hash_key(&hash), None)?;
+        state.clear_item();
+        return Ok(());
+    }
     let entry = writer.entry(log)?;
     for _ in 0..WORK {
         let Some((author, seq)) = writer.frontier_after(&hash, state.after)? else {
+            let earliest = state
+                .maximum
+                .checked_add(1)
+                .ok_or(invalid("governance rank exhausted"))?;
+            if late && earliest < state.next {
+                // Present from the start, it could have been emitted at `earliest`.
+                back_to(state, earliest);
+                return Ok(());
+            }
             writer.put(Table::Ready, hash_key(&hash), Some(log))?;
             writer.put(Table::Checks, hash_key(&hash), None)?;
             state.clear_item();
@@ -396,7 +465,10 @@ fn check(writer: &mut Write<'_, '_>, state: &mut State) -> Result<()> {
         };
         let parent = writer.entry(parent_log)?;
         let parent_hash = parent.entry_hash();
-        if held_rank(writer, &parent_hash, parent_log)?.is_some_and(|rank| rank < state.next) {
+        if let Some(rank) =
+            held_rank(writer, &parent_hash, parent_log)?.filter(|rank| *rank < state.next)
+        {
+            state.maximum = state.maximum.max(rank);
             continue;
         }
         writer.put(Table::Blocked, joined(&parent_hash, &hash), Some(log))?;
@@ -495,8 +567,26 @@ fn trim(writer: &mut Write<'_, '_>, state: &mut State) -> Result<()> {
         Some((key, _)) => remove_old_rank(writer, rank_from(&key)?)?,
         None => {
             writer.order_published(state.cut)?;
-            *state = State::default();
+            let published = match state.published {
+                0 => state.cut,
+                earlier => earlier.min(state.cut),
+            };
+            *state = State {
+                published,
+                ..State::default()
+            };
         }
     }
     Ok(())
+}
+
+/// The first rank changed by every order published since the last call, or zero when none
+/// was. The evaluator takes it when it finds the published order moved (`fold::advance`).
+pub(super) fn take_published(writer: &mut Write<'_, '_>) -> Result<u64> {
+    let mut state = State::load(writer)?;
+    let published = std::mem::take(&mut state.published);
+    if published != 0 {
+        state.save(writer)?;
+    }
+    Ok(published)
 }

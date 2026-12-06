@@ -522,6 +522,28 @@ fn advance_phase(index: &mut Write<'_, '_>, phase: u8) -> Result<()> {
     Ok(())
 }
 
+/// Start the fold of one marked Session (or multipart unit), the first marked after `after`,
+/// else the first. Its mark says a fold has it; a change meanwhile marks it changed again, and
+/// publication then leaves it marked for another fold (`locality::publish`).
+fn start_target(index: &mut Write<'_, '_>, current: (u64, u64), after: Option<Key>) -> Result<bool> {
+    let next = match after {
+        Some(after) => index.canonical_next(Tree::MetadataDirty, Some(after))?,
+        None => None,
+    };
+    let Some((target, _)) = (match next {
+        Some(next) => Some(next),
+        None => index.canonical_next(Tree::MetadataDirty, None)?,
+    }) else {
+        return Ok(false);
+    };
+    index.canonical_set(Tree::MetadataDirty, target, Some(super::locality::FOLDING))?;
+    let mut work = Building::new(current.0, current.1);
+    work.target = Some(target);
+    work.phase = 2;
+    index.header.building = Some(work);
+    Ok(true)
+}
+
 #[cfg(feature = "test-knobs")]
 fn backfill_probe(room: &Digest32, publication: bool) -> Result<()> {
     let Some(directory) = std::env::var_os("VOX_TEST_HOLD_SESSION_BACKFILL") else {
@@ -604,26 +626,47 @@ pub(super) fn advance_owned(
     let mut index = Write::open(&mut batch, sek, room)?;
     let current = (public, header.private_generation);
     let mut started = false;
-    if let Some(work) = &mut index.header.building {
-        if work.phase != 7 && ((work.public, work.private) != current || !work_fingerprint_ready) {
-            work.phase = 7;
-            work.cursor = None;
-            work.cleanup = 0;
+    if index.header.building.is_some() {
+        // ADR-056 D-2: a fold is never restarted because its source changed. A change to a
+        // Session marks that Session (`locality::source_change`), and a whole-room pass keeps
+        // the change in the copy it builds. Only a fold an older binary began, which processed
+        // openings without lanes, is retired; its target stays marked for the next fold.
+        let retired = index
+            .header
+            .building
+            .as_mut()
+            .filter(|work| {
+                work.phase != 7
+                    && (!work_fingerprint_ready
+                        || ((work.public, work.private) != current
+                            && crate::node::mp11_mutant(
+                                "VOX_MUTANT_D56_SESSION_FOLD_RESTARTS",
+                                "a Session fold starts again whenever the room's Sessions change",
+                            )))
+            })
+            .map(|work| {
+                work.phase = 7;
+                work.cursor = None;
+                work.cleanup = 0;
+                work.target
+            });
+        if let Some(Some(target)) = retired {
+            index.canonical_set(Tree::MetadataDirty, target, Some(super::locality::CHANGED))?;
         }
-    } else if index.header.published != Some(current)
-        || !fingerprint_ready
-        || !header.locality
-        || index.next(Tree::MetadataDirty, None)?.is_some()
-    {
-        let mut work = Building::new(current.0, current.1);
-        if header.locality && fingerprint_ready {
-            if let Some((target, _)) = index.next(Tree::MetadataDirty, None)? {
-                work.target = Some(target);
-                work.phase = 2;
-            }
-        }
-        index.header.building = Some(work);
+    } else if !fingerprint_ready || !header.locality {
+        // The whole-room pass is a migration of an index without per-Session locality, or
+        // its repair; it is not how a change is applied.
+        index.header.building = Some(Building::new(current.0, current.1));
         started = true;
+    } else if start_target(&mut index, current, None)? {
+        started = true;
+    } else if index.header.published != Some(current) {
+        // Every change a Session row reads marks its Session; none is marked, so the inputs
+        // that moved the revisions change no row. The published view is complete to them.
+        index.header.published = Some(current);
+        index.seal()?;
+        batch.commit()?;
+        return Ok(true);
     } else {
         return Ok(false);
     }
@@ -803,6 +846,7 @@ pub(super) fn advance_owned(
                     .ok_or_else(|| invalid("Session target missing"))?,
                 &published,
                 &working,
+                current,
             )?;
         }
         6 => {
@@ -812,9 +856,25 @@ pub(super) fn advance_owned(
                 Some(1),
             )?;
             index.publish()?;
+            // Each change since the pass began is marked in the copy just published, so the
+            // copy is complete to the current revisions once those Sessions are refolded.
+            index.header.published = Some(current);
         }
         7 => {
-            index.cleanup(WORK_ROWS)?;
+            if index.cleanup(WORK_ROWS)? {
+                // ADR-056 D-1: the next changed Session is the one after this target, so a
+                // Session that keeps changing never holds the others back.
+                if let Some(last) = state.target {
+                    if start_target(&mut index, current, Some(last))? {
+                        index = index.work()?;
+                        index.set(
+                            Tree::Counts,
+                            super::storage::OPENING_FINGERPRINT_MARKER,
+                            Some(1),
+                        )?;
+                    }
+                }
+            }
         }
         _ => return Err(invalid("Session build phase")),
     }

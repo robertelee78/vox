@@ -478,6 +478,23 @@ impl FloorProof {
     }
 }
 
+/// The authority generation a pair's floor preparation depends on. While neither member has
+/// an accepted removal, every fact a proof reads of them is the same at each generation
+/// (`View::never_removed`), so a generation another member's change moved does not prepare
+/// this pair's floors again (ADR-056 D-1); 0, which no generation is, stands for that.
+fn authority_stamp(
+    view: &crate::node::channel::governance::View<'_>,
+    author: &Digest32,
+    recipient: &Digest32,
+) -> Result<u64> {
+    let unaffected = view.never_removed(author)? && view.never_removed(recipient)?;
+    Ok(if unaffected {
+        0
+    } else {
+        view.authority_generation()
+    })
+}
+
 /// One bounded proof turn for a signed floor. It retains the source hash and
 /// checks every covering creator restoration against every earlier floor generation.
 pub(in crate::node::channel) fn authorization_step(
@@ -509,7 +526,7 @@ pub(in crate::node::channel) fn authorization_step(
         ContentEligibility::Ineligible => return Ok(Step::Done(false)),
         ContentEligibility::Refreshing => return Ok(Step::Missing),
     }
-    let generation = view.authority_generation();
+    let generation = authority_stamp(&view, &floor.author, &floor.recipient)?;
     let revision = author(Transaction::Snapshot(&snapshot), sek, room, &floor.author)?.revision;
     let mut key = author_key(&entry.entry_hash());
     key[63] = u8::from(recipient_current);
@@ -639,7 +656,7 @@ pub(in crate::node::channel) fn authorization_step(
     batch.derived();
     {
         let view = View::in_batch(&batch, sek, room, root, now)?;
-        if view.authority_generation() != generation {
+        if authority_stamp(&view, &floor.author, &floor.recipient)? != generation {
             return Ok(Step::Missing);
         }
         if author(Transaction::Batch(&batch), sek, room, &floor.author)?.revision != revision {
@@ -760,7 +777,7 @@ pub(in crate::node::channel) fn authorized_floor_progress(
     use crate::node::channel::governance::View;
     let snapshot = store.snapshot()?;
     let view = View::pinned(&snapshot, sek, room, root, now)?;
-    let generation = view.authority_generation();
+    let generation = authority_stamp(&view, &key.0, &key.1)?;
     let revision = author(Transaction::Snapshot(&snapshot), sek, room, &key.0)?.revision;
     let mut tree_key = floor_key(key);
     // One bounded selection per queried membership: a corrected start's two lookups on one
@@ -854,7 +871,7 @@ pub(in crate::node::channel) fn authorized_floor_progress(
     batch.derived();
     {
         let view = View::in_batch(&batch, sek, room, root, now)?;
-        if view.authority_generation() != generation {
+        if authority_stamp(&view, &key.0, &key.1)? != generation {
             return Ok(Step::Missing);
         }
         if author(Transaction::Batch(&batch), sek, room, &key.0)?.revision != revision {

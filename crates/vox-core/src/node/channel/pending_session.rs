@@ -346,7 +346,6 @@ impl ChannelState {
                 .map(|work| RefreshWork {
                     grant: work.grant,
                     public: work.public,
-                    private: work.private,
                     through: work.through,
                     public_after: work.public_after,
                     private_after: work.private_after,
@@ -1458,14 +1457,18 @@ impl PendingSession {
             .entries
             .render_view(store, sek, &self.room)?
             .session_revision();
-        let private = private_index::lifecycle_revision(&store.snapshot()?, sek, &self.room)?;
-        if self.refresh.as_ref().is_none_or(|work| {
-            work.grant != grant || work.public != public || work.private != private
-        }) {
+        // ADR-056 D-2: only a new grant starts the walk again; it is what the walk re-authors
+        // records for. A Session change does not: a private record saved meanwhile is past
+        // `through` and sealed under the current grant, and a removed one needs nothing. A
+        // public record placed behind the cursor is found by one more public walk at the end.
+        if self
+            .refresh
+            .as_ref()
+            .is_none_or(|work| work.grant != grant)
+        {
             self.refresh = Some(RefreshWork {
                 grant,
                 public,
-                private,
                 through: self.next,
                 public_after: None,
                 private_after: None,
@@ -1619,7 +1622,13 @@ impl PendingSession {
                 detail: error.to_string(),
             })?;
         }
-        work.private = private_index::lifecycle_revision(&store.snapshot()?, sek, &self.room)?;
+        if work.stage == 2 && work.public != public {
+            // Public Sessions changed during the walk: walk them once more for a record placed
+            // behind the cursor; the private walk is not repeated.
+            work.public = public;
+            work.public_after = None;
+            work.stage = 0;
+        }
         let complete = work.stage == 2 && work.grant == self.refresh_grant(store, sek, owed)?;
         self.refresh = Some(work);
         self.refresh_changed = true;

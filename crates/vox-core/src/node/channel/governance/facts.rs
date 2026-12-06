@@ -869,6 +869,10 @@ impl<'a> Read<'a> {
     pub(super) fn deadline(&self) -> u64 {
         self.header.authority_deadline
     }
+    /// The root of one named table: it differs whenever the table's rows do.
+    pub(super) fn root(&self, table: Table) -> u64 {
+        self.header.roots[table as usize]
+    }
     pub(super) fn admin_clock(&self) -> Option<u64> {
         (self.header.roots[Table::AuthorityHashes as usize] != 0).then_some(self.header.admin_clock)
     }

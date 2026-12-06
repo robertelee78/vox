@@ -38,6 +38,11 @@ pub(in crate::node::channel) fn observe_public(
 }
 use super::storage::{Read, Tree, Write};
 
+/// A `MetadataDirty` mark: the unit changed since its last fold.
+pub(super) const CHANGED: u64 = 1;
+/// A `MetadataDirty` mark: a fold has the unit and nothing changed it since that fold began.
+pub(super) const FOLDING: u64 = 2;
+
 fn bad() -> Error {
     Error::MalformedAtRest("Session metadata membership")
 }
@@ -184,8 +189,11 @@ fn store(
     }
 }
 
-/// Before lazy backfill publishes, the original bounded room fold captures these inputs.
-fn observe(
+/// One source added or removed, in the transaction that saves or removes it. With locality the
+/// changed unit is marked for its own fold. A whole-room pass in progress is not restarted by
+/// the change (ADR-056 D-2): the change is kept in the copy it builds, marked there, so the
+/// switch publishes that unit marked and it is refolded alone.
+pub(super) fn observe(
     batch: &mut Batch<'_>,
     sek: &Sek,
     room: &Digest32,
@@ -194,32 +202,36 @@ fn observe(
     add: bool,
 ) -> Result<()> {
     let mut index = Write::open(batch, sek, room)?;
-    if !index.header.locality {
+    let migrating = index
+        .header
+        .building
+        .as_ref()
+        .is_some_and(|work| work.target.is_none() && work.phase != 7);
+    if !index.header.locality && !migrating {
         return Ok(());
     }
-    source_change(&mut index, source, body, add, true)?;
+    if index.header.locality {
+        source_change(&mut index, source, body, add, true)?;
+    }
+    if !migrating {
+        return index.seal();
+    }
+    let mut index = index.work()?;
+    if let Some(key) = source_change(&mut index, source, body, add, false)? {
+        index.set(Tree::MetadataDirty, key, Some(CHANGED))?;
+    }
     index.seal()
 }
-pub(super) fn source_saved(
-    index: &mut Write<'_, '_>,
-    source: Source,
-    body: &str,
-    add: bool,
-) -> Result<()> {
-    if index.header.locality {
-        source_change(index, source, body, add, true)?;
-    }
-    Ok(())
-}
+/// The unit whose membership this source changed, if any.
 fn source_change(
     index: &mut Write<'_, '_>,
     source: Source,
     body: &str,
     add: bool,
     canonical: bool,
-) -> Result<()> {
+) -> Result<Option<Key>> {
     let Some(key) = unit(source, body) else {
-        return Ok(());
+        return Ok(None);
     };
     let old = load(index, &key, canonical)?;
     let mut value = old
@@ -236,20 +248,20 @@ fn source_change(
     let prior = index.waiting_find(value.sources, &position)?;
     if add {
         if prior == Some(source.id) {
-            return Ok(());
+            return Ok(None);
         }
         value.sources = index.waiting_set(value.sources, position, Some(source.id))?;
     } else if prior.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     // A removed source stays in this derived membership until publication removes its
     // old group locator. Its signed/private row may already be gone; retained() decides
     // which locators survive, without opening the removed body or keeping a second copy.
     store(index, key, old.map(|(id, _)| id), &value, canonical)?;
     if canonical {
-        index.canonical_set(Tree::MetadataDirty, key, Some(1))?;
+        index.canonical_set(Tree::MetadataDirty, key, Some(CHANGED))?;
     }
-    Ok(())
+    Ok(Some(key))
 }
 
 pub(super) fn backfill_source(index: &mut Write<'_, '_>, source: Source, body: &str) -> Result<()> {
@@ -598,11 +610,14 @@ fn drop_nested(index: &mut Write<'_, '_>, mut root: u64, descriptors: bool) -> R
 
 /// The temporary source/envelope fold completed. Update its old and new group before
 /// retiring any prior event locator. A kill before this commit retains the old roots.
+/// `current` is the room's Session revisions now: the published view is complete to them
+/// once no unit is marked.
 pub(super) fn publish(
     index: &mut Write<'_, '_>,
     target: Key,
     published: &Read<'_>,
     working: &Read<'_>,
+    current: (u64, u64),
 ) -> Result<()> {
     let (unit_id, mut value) = load(index, &target, true)?.ok_or_else(bad)?;
     while let Some((key, _)) = index.nested_next(value.events, None)? {
@@ -646,7 +661,8 @@ pub(super) fn publish(
         index.set(Tree::Events, key, None)?;
         index.delete_descriptor(id)?;
     }
-    if value.sources == 0 && value.events == 0 && value.parts == 0 {
+    let emptied = value.sources == 0 && value.events == 0 && value.parts == 0;
+    if emptied {
         index.canonical_set(Tree::MetadataUnits, target, None)?;
         index.delete_descriptor(unit_id)?;
     } else {
@@ -656,11 +672,15 @@ pub(super) fn publish(
         publish_group(index, group, published, working, unit_id)?;
         index.set(Tree::MetadataDirty, group, None)?;
     }
-    index.canonical_set(Tree::MetadataDirty, target, None)?;
+    // A change to the target while it was folded marked it changed again: it keeps that
+    // mark for another fold of it alone. An emptied unit has nothing left to fold.
+    if emptied || index.canonical_find(Tree::MetadataDirty, &target)? == Some(FOLDING) {
+        index.canonical_set(Tree::MetadataDirty, target, None)?;
+    }
     let complete = index.canonical_next(Tree::MetadataDirty, None)?.is_none();
     let work = index.header.building.as_mut().ok_or_else(bad)?;
     if complete {
-        index.header.published = Some((work.public, work.private));
+        index.header.published = Some(current);
     }
     index.header.publication = index.header.publication.checked_add(1).ok_or_else(bad)?;
     work.phase = 7;

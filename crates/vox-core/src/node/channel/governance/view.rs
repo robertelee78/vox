@@ -284,6 +284,8 @@ impl Drop for SemanticFacts {
 #[derive(Default)]
 pub(in crate::node::channel) struct SemanticState {
     source: Option<(u64, u64)>,
+    /// What the installed facts were read from (`semantic_inputs`).
+    inputs: Option<Digest32>,
     ready: bool,
     facts: SemanticFacts,
     building: Option<SemanticBuild>,
@@ -292,6 +294,7 @@ pub(in crate::node::channel) struct SemanticState {
 
 struct SemanticBuild {
     source: (u64, u64),
+    inputs: Digest32,
     phase: usize,
     after: Option<[u8; 64]>,
     facts: SemanticFacts,
@@ -302,10 +305,34 @@ struct SemanticBuild {
 pub(in crate::node::channel) struct SemanticWork {
     serial: u64,
     source: Option<(u64, u64)>,
+    inputs: Option<Digest32>,
     building: Option<SemanticBuild>,
     ready: bool,
     completed: bool,
+    /// The installed facts stand for a new `source` without being read again.
+    restamped: bool,
     admin_clock: Option<Option<u64>>,
+}
+
+/// Everything the semantic facts read: the rows of their tables and of the fork boundaries,
+/// and the authority generation the current-authority rows are stamped with. A table's root
+/// is new whenever its rows change. Entries are named by their log locators and never change.
+fn semantic_inputs(view: &View<'_>) -> Digest32 {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"vox/governance-semantic-inputs/v1");
+    hash.update(view.facts.authority_generation().to_be_bytes());
+    for table in [
+        Table::CurrentAuthority,
+        Table::Shares,
+        Table::Consent,
+        Table::ConsentReset,
+        Table::EverRevoked,
+        Table::ForkBoundary,
+    ] {
+        hash.update(view.facts.root(table).to_be_bytes());
+    }
+    hash.finalize().into()
 }
 
 impl SemanticState {
@@ -365,9 +392,11 @@ impl SemanticState {
         SemanticWork {
             serial: self.serial,
             source: self.source,
+            inputs: self.inputs,
             building: self.building.take(),
             ready: false,
             completed: false,
+            restamped: false,
             admin_clock: None,
         }
     }
@@ -385,6 +414,9 @@ impl SemanticState {
                 return false;
             };
             std::mem::swap(&mut self.facts, &mut build.facts);
+            self.source = work.source;
+            self.inputs = work.inputs;
+        } else if work.restamped {
             self.source = work.source;
         }
         if let Some(clock) = work.admin_clock {
@@ -425,19 +457,28 @@ impl SemanticWork {
             self.ready = true;
             return Ok(true);
         }
-        if self
-            .building
-            .as_ref()
-            .is_none_or(|build| build.source != source)
-        {
-            let mut facts = SemanticFacts::default();
-            facts.admin_clock = view.admin_clock();
-            self.building = Some(SemanticBuild {
-                source,
-                phase: 0,
-                after: None,
-                facts,
-            });
+        // ADR-056 D-2: the display moved (a rename, a policy) but nothing these facts read did:
+        // the installed facts are exactly what a new build would read, so they stand for it.
+        let inputs = semantic_inputs(view);
+        if self.source.is_some() && self.inputs == Some(inputs) {
+            self.source = Some(source);
+            self.restamped = true;
+            self.ready = true;
+            return Ok(true);
+        }
+        match &mut self.building {
+            Some(build) if build.inputs == inputs => build.source = source,
+            _ => {
+                let mut facts = SemanticFacts::default();
+                facts.admin_clock = view.admin_clock();
+                self.building = Some(SemanticBuild {
+                    source,
+                    inputs,
+                    phase: 0,
+                    after: None,
+                    facts,
+                });
+            }
         }
         let build = self
             .building
@@ -518,6 +559,7 @@ impl SemanticWork {
             return Ok(false);
         }
         self.source = Some(build.source);
+        self.inputs = Some(build.inputs);
         // The same owned maps become the completed result; never reserve a second
         // inline SemanticFacts payload or allocate another capsule at this boundary.
         self.completed = true;
@@ -1019,7 +1061,7 @@ impl<'a> View<'a> {
     /// source row is observed (so a received removal already has its row) and the canonical
     /// membership fold is settled at the current authority generation. Otherwise `false`, and
     /// the caller keeps its generation-stamped path.
-    fn never_removed(&self, target: &Digest32) -> Result<bool> {
+    pub(in crate::node::channel) fn never_removed(&self, target: &Digest32) -> Result<bool> {
         Ok(self.facts.current_ready()? && self.facts.settled() && !self.removal_row(target)?)
     }
 

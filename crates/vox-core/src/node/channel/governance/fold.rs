@@ -371,6 +371,40 @@ impl State {
         self.membership_checked = false;
         self.after_revoke = None;
     }
+    /// ADR-056 D-2: the published order moved under this unpublished fold, first changing
+    /// rank `cut`, at the same authority generation. What the fold did on ranks before `cut`
+    /// is what a fold of the new order does there, so it is kept; only ranks from `cut` are
+    /// folded again. An action reads its own entry, causal scopes, this generation's
+    /// authority and the effects before it, so actions are exact from `cut`. Authority
+    /// decisions also read concurrent ones, so an authority walk past `cut` starts again from
+    /// rank 1, as a new generation would (`State::new`).
+    fn reordered(mut self, writer: &mut Write<'_, '_>, cut: u64, now: u64) -> Result<Self> {
+        match self.phase {
+            AUTHORITY if cut <= self.after_rank => {
+                let mut next = State::new(writer, now);
+                next.force_publication = self.force_publication;
+                return Ok(next);
+            }
+            AUTHORITY | FORK_AUTHORITY => {}
+            MEMBERSHIP => super::member_fold::reordered(writer, cut)?,
+            CLEAR => self.from = self.from.min(cut),
+            ACTIONS if cut > self.after_rank => {}
+            ACTIONS | HEAD => {
+                // Effects from `cut` are cleared and folded again; the admin heads that
+                // follow every action are worked out again after them.
+                self.clear_query();
+                self.from = cut;
+                self.phase = CLEAR;
+                self.target = None;
+                self.head_grant = None;
+                self.after_cert = None;
+                self.deny = 1;
+            }
+            _ => return Err(invalid("governance fold reordered phase")),
+        }
+        self.ordered = writer.ordered();
+        Ok(self)
+    }
     fn query(
         &mut self,
         writer: &mut Write<'_, '_>,
@@ -428,7 +462,17 @@ pub(super) fn advance(
         state.force_publication = force_publication;
         state
     };
-    let mut state = match State::load(writer)? {
+    let loaded = State::load(writer)?;
+    // The first rank the published order changed since this fold last looked, when it moved.
+    let cut = if loaded
+        .as_ref()
+        .is_none_or(|state| state.ordered != writer.ordered())
+    {
+        super::canonical::take_published(writer)?
+    } else {
+        0
+    };
+    let mut state = match loaded {
         Some(state) if state.legacy => {
             // Format 1 did not record the fingerprint of its partially applied work. Start
             // by reconstructing the actual derived output in bounded steps. The old generation
@@ -450,6 +494,13 @@ pub(super) fn advance(
                 && state.ordered == writer.ordered() =>
         {
             state
+        }
+        Some(state)
+            if state.generation == writer.authority_generation()
+                && state.phase != DONE
+                && cut != 0 =>
+        {
+            state.reordered(writer, cut, now)?
         }
         Some(state) => {
             let mut next = State::new(writer, now);
