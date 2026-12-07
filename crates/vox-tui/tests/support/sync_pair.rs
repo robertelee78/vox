@@ -512,43 +512,15 @@ impl Member {
     }
 }
 
-/// What the mutant sender build says on stderr at its first session, and what no shipped binary
-/// carries. Hard-coded, not read from the product: the product's copy is compiled only into the
-/// mutant.
-pub const MUTANT_MARKER: &str = "VOX-MUTANT-SENDER";
-
-fn carries_marker(path: &str) -> std::io::Result<bool> {
-    let bytes = std::fs::read(path)?;
-    let m = MUTANT_MARKER.as_bytes();
-    Ok(bytes.windows(m.len()).any(|w| w == m))
-}
+#[path = "mutant_sender.rs"]
+mod checked_sender;
+pub use checked_sender::MARKER as MUTANT_MARKER;
 
 /// The mutant sender build that `VOX_MUTANT_SENDER` names (`scripts/build-mutant-sender.sh` builds
-/// it; CI and the release gate run that before the proofs), checked before anything is measured:
-/// it carries the mutant's marker, and the shipped binary the rest of the proof runs does not.
-/// Else an `APPARATUS (harness)` red.
+/// it; CI and the release gate run that before the proofs), checked before anything is measured
+/// (`support/mutant_sender.rs`).
 pub fn mutant_sender() -> String {
-    let path = std::env::var("VOX_MUTANT_SENDER").unwrap_or_else(|_| {
-        panic!(
-            "APPARATUS (harness): VOX_MUTANT_SENDER does not name the mutant sender build \
-             (VOX_MUTANT_SENDER=$(scripts/build-mutant-sender.sh))"
-        )
-    });
-    match carries_marker(&path) {
-        Ok(true) => {}
-        Ok(false) => panic!(
-            "APPARATUS (harness): VOX_MUTANT_SENDER={path} is not a mutant sender build (it does not \
-             carry {MUTANT_MARKER})"
-        ),
-        Err(e) => panic!("APPARATUS (harness): VOX_MUTANT_SENDER={path}: {e}"),
-    }
-    assert!(
-        !carries_marker(VOX)
-            .unwrap_or_else(|e| panic!("APPARATUS: could not read the shipped binary {VOX}: {e}")),
-        "CANNOT MEASURE: the shipped binary {VOX} carries the mutant sender's marker {MUTANT_MARKER}, \
-         so nothing here tells the shipped binary from the mutant"
-    );
-    path
+    checked_sender::mutant_sender(VOX)
 }
 
 /// Whether the mutant daemon `p` announced it misbehaves as `mode` (it does at its first session).

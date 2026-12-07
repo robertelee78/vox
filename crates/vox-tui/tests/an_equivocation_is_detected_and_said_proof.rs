@@ -63,6 +63,9 @@ mod watchdog;
 #[path = "support/pty_driver.rs"]
 mod pty_driver;
 
+#[path = "support/mutant_sender.rs"]
+mod mutant_sender;
+
 #[path = "support/test_knobs.rs"]
 mod test_knobs;
 
@@ -763,26 +766,9 @@ enum Meeting {
     PrefixDiffers,
 }
 
-/// The mutant sender build arm (d) runs eve on: `VOX_MUTANT_SENDER`, carrying its marker, while
-/// the `vox` under test does not. Otherwise the act cannot stage its signer: APPARATUS.
+/// The mutant sender build arm (d) runs eve on (`support/mutant_sender.rs`).
 fn mutant_sender() -> std::path::PathBuf {
-    let mutant = std::env::var("VOX_MUTANT_SENDER").unwrap_or_else(|_| {
-        panic!(
-            "APPARATUS (harness): VOX_MUTANT_SENDER does not name the mutant sender build \
-             (VOX_MUTANT_SENDER=$(scripts/build-mutant-sender.sh))"
-        )
-    });
-    let carries = |path: &str| {
-        std::fs::read(path)
-            .map(|b| b.windows(17).any(|w| w == b"VOX-MUTANT-SENDER"))
-            .unwrap_or(false)
-    };
-    assert!(
-        carries(&mutant) && !carries(VOX),
-        "APPARATUS (harness): VOX_MUTANT_SENDER={mutant} is not the mutant sender build, or the \
-         binary under test carries its marker"
-    );
-    std::path::PathBuf::from(mutant)
+    std::path::PathBuf::from(mutant_sender::mutant_sender(VOX))
 }
 
 /// The positions `dir` holds an exported entry at (the mutant's `split-chain` writes `<seq>`).

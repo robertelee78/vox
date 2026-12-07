@@ -91,6 +91,8 @@ optional_proof::not_run!(
     a_store_an_older_vox_left_showing_refused_posts_loses_them_at_the_first_open,
 );
 
+#[path = "support/mutant_sender.rs"]
+mod mutant_sender;
 #[path = "support/pty_driver.rs"]
 mod pty_driver;
 #[path = "support/room.rs"]
@@ -6173,22 +6175,7 @@ fn the_tui_leaves_and_ends() {
 #[ignore = "real daemons, an anchor and the mutant sender build (VOX_MUTANT_SENDER); CI runs it in release"]
 fn an_admin_cannot_name_another_admin() {
     watchdog::arm();
-    let mutant = std::env::var("VOX_MUTANT_SENDER").unwrap_or_else(|_| {
-        panic!(
-            "APPARATUS (harness): VOX_MUTANT_SENDER does not name the mutant sender build \
-             (VOX_MUTANT_SENDER=$(scripts/build-mutant-sender.sh))"
-        )
-    });
-    let carries = |path: &str| {
-        std::fs::read(path)
-            .map(|b| b.windows(17).any(|w| w == b"VOX-MUTANT-SENDER"))
-            .unwrap_or(false)
-    };
-    assert!(
-        carries(&mutant) && !carries(support::VOX),
-        "APPARATUS (harness): VOX_MUTANT_SENDER={mutant} is not the mutant sender build, or the \
-         shipped binary carries its marker"
-    );
+    let mutant = mutant_sender::mutant_sender(support::VOX);
     let rt = runtime();
     let tmp = support::diagnostic_tempdir();
     let mut room = room_of(&rt, tmp.path(), &["alice", "bob", "carol"]);

@@ -28,6 +28,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/mutant_sender.rs"]
+mod mutant_sender;
 #[path = "support/room.rs"]
 mod support;
 #[path = "../../vox-core/tests/support/watchdog.rs"]
@@ -87,22 +89,7 @@ fn a_leave_and_an_end_take_their_records_off_the_anchor() {
         .unwrap_or_else(|e| panic!("APPARATUS: no tokio runtime: {e}"));
     let tmp = tempfile::tempdir()
         .unwrap_or_else(|e| panic!("APPARATUS: could not make a temporary directory: {e}"));
-    let mutant = std::env::var("VOX_MUTANT_SENDER").unwrap_or_else(|_| {
-        panic!(
-            "APPARATUS (harness): VOX_MUTANT_SENDER does not name the mutant sender build \
-             (VOX_MUTANT_SENDER=$(scripts/build-mutant-sender.sh))"
-        )
-    });
-    let carries = |path: &str| {
-        std::fs::read(path)
-            .map(|b| b.windows(17).any(|w| w == b"VOX-MUTANT-SENDER"))
-            .unwrap_or(false)
-    };
-    assert!(
-        carries(&mutant) && !carries(support::VOX),
-        "APPARATUS (harness): VOX_MUTANT_SENDER={mutant} is not the mutant sender build, or the \
-         shipped binary carries its marker"
-    );
+    let mutant = mutant_sender::mutant_sender(support::VOX);
     let mut room = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rt.block_on(support::room(tmp.path(), &["alice", "bob", "carol"]))
     }))
