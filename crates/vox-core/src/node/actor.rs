@@ -6828,6 +6828,12 @@ pub struct Node {
     settling: BTreeSet<Digest32>,
     /// Rooms whose settlement attempt found the room saving: that save's end takes it up.
     settle_parked: BTreeSet<Digest32>,
+    /// Rooms whose Drive keys may be owed a change or a release (ADR-056 D-6.1): marked by
+    /// what changes who holds Drive or what is open there (the room opening, a publication,
+    /// a changed governance fold, a trust or Computer policy change), and taken by the tick.
+    drive_due: BTreeSet<Digest32>,
+    /// When a room whose receiving keys only expire is next looked at for pruning.
+    key_prune_expiry_at: BTreeMap<Digest32, std::time::Instant>,
     paths: Paths,
     store_recovery: BTreeMap<Digest32, recovery::Retry>,
     store_recovered: BTreeMap<Digest32, String>,
@@ -7207,6 +7213,10 @@ pub struct Node {
     status_trusted: BTreeSet<Digest32>,
     /// Fair room cursor for bounded publication of durably accepted local read marks.
     reads_after: Option<Digest32>,
+    /// Rooms with read marks saved and maybe not yet published, and when the last was saved:
+    /// only these are flushed (ADR-056 D-6.1). A mark, or the room opening with marks a
+    /// restart left, makes a room owe one.
+    reads_owed: BTreeMap<Digest32, std::time::Instant>,
     /// What this node decided, kept on its disk for 14 days (ADR-028 §7).
     decisions: crate::node::decisions::DecisionLog,
     /// Rooms this node holds ended, passing the end on before it deletes them (V030-08).
@@ -7801,12 +7811,15 @@ impl Node {
             status_reads: BTreeMap::new(),
             status_trusted: BTreeSet::new(),
             reads_after: None,
+            reads_owed: BTreeMap::new(),
             winding: BTreeMap::new(),
             withdrawn: BTreeMap::new(),
             join_cleanup: BTreeMap::new(),
             governance_work: governance::Maintenance::default(),
             settling: BTreeSet::new(),
             settle_parked: BTreeSet::new(),
+            drive_due: BTreeSet::new(),
+            key_prune_expiry_at: BTreeMap::new(),
             key_backoff: BTreeMap::new(),
             rekey_after: BTreeMap::new(),
             history_after: BTreeMap::new(),
@@ -8145,6 +8158,8 @@ impl Node {
         if !self.channels.contains_key(&channel_id) {
             return;
         }
+        // What a publication brought (a Session opened, a member) may owe a Drive release.
+        self.drive_due.insert(channel_id);
         // What the admission published may wait in the room's fold (`note_fold_owed`).
         if !governance {
             self.note_fold_owed(channel_id);
@@ -13342,7 +13357,10 @@ impl Node {
                 query,
                 reply,
             } => {
-                if !self.store_save_pending() && !self.failed_post_reads.contains_key(&channel_id) {
+                if !self.store_save_pending()
+                    && !self.failed_post_reads.contains_key(&channel_id)
+                    && self.session_view_owed(&channel_id)
+                {
                     self.spawn_session_projection_catch_up(&channel_id, None)
                         .await;
                 }
@@ -13368,7 +13386,10 @@ impl Node {
                 query,
                 reply,
             } => {
-                if !self.store_save_pending() && !self.failed_post_reads.contains_key(&channel_id) {
+                if !self.store_save_pending()
+                    && !self.failed_post_reads.contains_key(&channel_id)
+                    && self.session_view_owed(&channel_id)
+                {
                     self.spawn_session_projection_catch_up(&channel_id, None)
                         .await;
                 }
@@ -13395,7 +13416,10 @@ impl Node {
                 query,
                 reply,
             } => {
-                if !self.store_save_pending() && !self.failed_post_reads.contains_key(&channel_id) {
+                if !self.store_save_pending()
+                    && !self.failed_post_reads.contains_key(&channel_id)
+                    && self.session_view_owed(&channel_id)
+                {
                     self.spawn_session_projection_catch_up(&channel_id, None)
                         .await;
                 }
@@ -17375,8 +17399,11 @@ impl Node {
             );
         }
         self.channels.insert(id, shared);
-        // Every room opened is tried for settlement until an attempt finds none to do.
+        // Every room opened is tried for settlement until an attempt finds none to do, and its
+        // Drive keys are tended once.
         self.settling.insert(id);
+        self.drive_due.insert(id);
+        self.reads_owed.insert(id, std::time::Instant::now());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -20482,6 +20509,9 @@ impl Node {
             }
         }
         self.begin_owned_settlement_recovery(channel_id).await;
+        // A member's loop that has now heard this node may be a Drive holder its keys are owed
+        // to: a restart or a reconnect is no publication, and nothing else makes the room due.
+        self.drive_due.insert(channel_id);
         if discovered {
             self.history_frontier.private_wake(channel_id);
             self.begin_owned_support_discovery(channel_id).await;
@@ -22521,7 +22551,11 @@ impl Node {
     ) -> crate::error::Result<bool> {
         self.computer_drive_guard(guard)?;
         let holders = self.drive_holders();
-        let channels: Vec<Digest32> = self.channels.keys().copied().collect();
+        // Only a room something made due: a room with nothing owed begins no save.
+        let channels: Vec<Digest32> = std::mem::take(&mut self.drive_due)
+            .into_iter()
+            .filter(|room| self.channels.contains_key(room))
+            .collect();
         let mut changed = false;
         for channel_id in channels {
             self.computer_drive_guard(guard)?;

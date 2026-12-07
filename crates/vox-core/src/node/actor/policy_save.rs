@@ -650,6 +650,7 @@ impl Node {
         self.publish_computer_trust_projection();
         self.governance_work
             .wake_every(self.channels.keys().copied());
+        self.drive_due.extend(self.channels.keys().copied());
         self.redeliver_now = true;
         self.governance_work.resume_after_computer_policy();
         self.resume_interrupted_governance().await;

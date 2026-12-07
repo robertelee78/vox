@@ -622,6 +622,23 @@ impl Node {
         .await;
     }
 
+    /// Whether `room`'s Session view owes a catch-up: an upgrade, a lagging control frontier or
+    /// upkeep. A query of a current view is answered from it and begins no save (ADR-056 D-6.1).
+    pub(super) fn session_view_owed(&self, room: &Digest32) -> bool {
+        let (Some(instance), Some(profile)) = (self.channels.get(room), self.profile.as_ref())
+        else {
+            return false;
+        };
+        let Ok(channel) = instance.try_lock() else {
+            // A reader holds it: the query's own answer says whether it is refreshing.
+            return true;
+        };
+        let store = profile.store();
+        channel.needs_session_upgrade()
+            || !matches!(channel.session_controls_lagging(store), Ok(false))
+            || !matches!(channel.session_upkeep_owed(store), Ok(false))
+    }
+
     /// Whether the catch-up was begun; it is not when a save already owns the Store, or the
     /// room cannot take maintenance right now.
     pub(super) async fn spawn_session_projection_catch_up(

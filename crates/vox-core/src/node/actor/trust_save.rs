@@ -664,6 +664,8 @@ impl Node {
         self.governance_work.trust_waiting.clear();
         self.governance_work
             .wake_every(self.channels.keys().copied());
+        // Who holds Drive may have changed in every room.
+        self.drive_due.extend(self.channels.keys().copied());
     }
 }
 

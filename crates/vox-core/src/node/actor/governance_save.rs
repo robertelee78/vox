@@ -701,6 +701,11 @@ impl Node {
                     ) => {
                         turn.ready = progress.ready;
                         turn.changed = progress.changed;
+                        // A changed fold (a member admitted or removed, a consent) may change
+                        // who is owed this room's Drive keys.
+                        if progress.changed {
+                            self.drive_due.insert(room);
+                        }
                         self.governance_work.leave_more(room, progress.pending);
                         // A ready fold with queued pages left is local work the room's next turn
                         // takes at once. The sweep that began this turn ended while it saved, so
