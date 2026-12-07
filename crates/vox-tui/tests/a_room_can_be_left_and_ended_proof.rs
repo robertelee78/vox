@@ -6840,6 +6840,15 @@ fn a_node_that_left_rejoins_and_posts_at_once() {
 /// Staged by holding Alice's recovery before it completes until the post is in flight.
 /// Mutant: a room write refused for own history recovery is answered at once (`room_write`
 /// returns the refusal without waiting).
+///
+/// With no other traffic in the room, her recovery needs Bob to tell her his rows. Seen red about
+/// one run in five under load: Bob told them the moment he took her back, while she was still
+/// sealing the room; she refused ("not held here yet") and his connection to her waited for her
+/// next Have. On the same connection she held nothing beyond him and sent none, and her post
+/// waited its 30 s and was refused. Not staged: whether the connection survives her join is the
+/// connections' tie-break, half the time.
+/// Mutant: a loop's first Have without the peer's own row when this node holds none of it
+/// (`pull::tell`).
 #[cfg(feature = "optional-proofs")]
 #[test]
 #[ignore = "two real daemons and an offline member; optional, run in release"]
@@ -6949,10 +6958,7 @@ fn an_unheard_departure_keeps_the_left_copy_until_a_member_returns() {
         .expect("APPARATUS: inspect the post after rejoin")
         .is_some();
     std::fs::remove_file(&hold).expect("APPARATUS: release Alice's recovery hold");
-    // Recovery is taken up again as what it waits for arrives; the hold stood in for that
-    // arrival, so an entry from Bob is it.
-    bob.vox(None, &["room", "post", &id, "RG6 Bob after Alice's rejoin"])
-        .expect_ok("APPARATUS: Bob's post that reaches Alice after the hold");
+    // With no other traffic in the room, recovery goes on by itself: nothing else arrives.
     while child
         .try_wait()
         .expect("APPARATUS: inspect the post after rejoin")
