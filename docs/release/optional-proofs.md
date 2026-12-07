@@ -883,9 +883,24 @@ Fixtures:
   - The identity passphrase is the proof's `IDENTITY`.
   - It holds one room with the 160 `PACKED-ROW-nnnn-` posts and their `Packed nnnn` Sessions, and at least 80 B-tree leaves that each hold a single small row.
   - A file `proof-room` names the room.
-  - `tiny_rows_share_leaves_beside_large_values` writes exactly this when `VOX_PROOF_OLD_STORE` names a directory. It writes it after its staging and before its own schema-2 assertion. So the fixture comes from running that test with a harness whose `vox` writes schema 1, for example this proof file built at `afa78a1ae^` with `test-knobs`. Where the schema-2 assertion then fails, that is expected. This was not tried for v0.4.31.
-- `VOX_PROOF_OLD_LOCATORS` is the same kind of directory. It is written by `locator_pages_fit_one_physical_page` (128 `LEGACY-LOCATOR-nnnn` rows, `proof-room`) under a schema-1 `vox` whose locator pages hold 128 items.
-- `VOX_PROOF_BASE_BINARY` is a `vox` built before MP-6 and MP-11, for example tag `v0.4.30` (`8d71ab337`) built with `cargo build --release --bin vox --features vox-tui/test-knobs`. Every process the act starts uses its scratch roots.
+  - `tiny_rows_share_leaves_beside_large_values` writes exactly this when `VOX_PROOF_OLD_STORE` names a directory. It writes it after its staging and before its own schema-2 assertion. So the fixture comes from running that test with a harness whose `vox` writes schema 1: the tree at `afa78a1ae^` with the `retention_proof.rs` of `afa78a1ae` (which adds the fixture writers), built with `test-knobs`. Its schema-2 assertion then fails, as expected; the fixture is written before it.
+- `VOX_PROOF_OLD_LOCATORS` is the same kind of directory. It is written by `locator_pages_fit_one_physical_page` (128 `LEGACY-LOCATOR-nnnn` rows, `proof-room`) under a schema-1 `vox` whose locator pages hold 128 items; the same `afa78a1ae^` build writes it, and its one-page assertion fails, as expected.
+- `VOX_PROOF_BASE_BINARY` is a `test-knobs` `vox` built before MP-6 and MP-11 (`926bba2c3`). The same `afa78a1ae^` build is one: its `target/release/vox`. Tag `v0.4.30` (`8d71ab337`) built with `cargo build --release --bin vox --features vox-tui/test-knobs` is also before them; it was not run for v0.4.43. Every process the act starts uses its scratch roots. The base speaks an older control protocol, so the act reads the base nodes through their own `vox` commands.
+
+All three, built and written as v0.4.43 ran them (scratch directories; one build serves all three):
+
+```sh
+mkdir -p /tmp/fx /tmp/fixtures/oldstore /tmp/fixtures/oldlocators
+git archive 'afa78a1ae^' | tar -x -C /tmp/fx
+git show afa78a1ae:crates/vox-tui/tests/retention_proof.rs > /tmp/fx/crates/vox-tui/tests/retention_proof.rs
+cd /tmp/fx
+export CARGO_TARGET_DIR=/tmp/fx/target
+VOX_PROOF_OLD_STORE=/tmp/fixtures/oldstore cargo test --release -p vox-tui --features test-knobs \
+  --test retention_proof tiny_rows_share_leaves_beside_large_values -- --ignored --exact --nocapture
+VOX_PROOF_OLD_LOCATORS=/tmp/fixtures/oldlocators cargo test --release -p vox-tui --features test-knobs \
+  --test retention_proof locator_pages_fit_one_physical_page -- --ignored --exact --nocapture
+# VOX_PROOF_BASE_BINARY=/tmp/fx/target/release/vox
+```
 
 What this machine already has does not fit as it stands (checked by reading, not run):
 
@@ -897,19 +912,29 @@ What this machine already has does not fit as it stands (checked by reading, not
   - It has no `PACKED-ROW` or `LEGACY-LOCATOR` rows.
   - It does not promise the single-row leaves or a 128-item page.
 
-Run each separately, in release, for example:
+Run each separately, in release, from this tree:
 
 ```sh
-VOX_PROOF_OLD_STORE=/absolute/stopped-schema-1-profile \
+VOX_PROOF_OLD_STORE=/tmp/fixtures/oldstore \
 cargo test --release -p vox-tui --features test-knobs,optional-proofs \
   --test retention_proof old_small_rows_move_atomically_when_their_room_opens \
   -- --ignored --exact --nocapture
-VOX_PROOF_BASE_BINARY=/absolute/v0.4.30-test-knobs/vox \
+VOX_PROOF_OLD_STORE=/tmp/fixtures/oldstore \
+cargo test --release -p vox-tui --features test-knobs,optional-proofs \
+  --test retention_proof a_failed_small_row_move_keeps_the_room_readable_and_retries \
+  -- --ignored --exact --nocapture
+VOX_PROOF_OLD_LOCATORS=/tmp/fixtures/oldlocators \
+cargo test --release -p vox-tui --features test-knobs,optional-proofs \
+  --test retention_proof old_128_item_locator_pages_read_and_split_when_rewritten \
+  -- --ignored --exact --nocapture
+VOX_PROOF_BASE_BINARY=/tmp/fx/target/release/vox \
 cargo test --release -p vox-tui --features test-knobs,optional-proofs \
   --test a_room_can_be_left_and_ended_proof \
   a_store_an_older_vox_left_showing_refused_posts_loses_them_at_the_first_open \
   -- --ignored --exact --nocapture
 ```
+
+The proofs that run a faulty peer (`a_room_can_be_left_and_ended_proof::an_admin_cannot_name_another_admin`, `leaving_and_ending_take_records_off_anchors_proof::a_leave_and_an_end_take_their_records_off_the_anchor`, the three `a_hostile_entry_does_not_stop_a_room_proof` journeys and `an_equivocation_is_detected_and_said_proof::a_split_view_whose_prefixes_differ_below_a_matching_entry_is_caught`) need the mutant sender build, `VOX_MUTANT_SENDER=$(scripts/build-mutant-sender.sh)`, as `scripts/release-gate.sh` sets it. The script rebuilds `target/release/vox` without `test-knobs`; build the proofs with `--features test-knobs,optional-proofs` after it. `a_stripped_body_is_owed_and_asked_for_until_it_arrives` also drives `vox tui` through pyte: where pyte is a user-site install, name it, for example `VOX_PYTE_PATH=$HOME/.local/lib/python3.13/site-packages`, since the proofs run under a temporary HOME.
 
 ### Computer convergence journeys
 

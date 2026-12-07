@@ -155,10 +155,11 @@ fn unchanged_busy_retry(w: &Worker, args: &[&str]) -> Out {
     loop {
         let o = w.vox(None, args);
         let said = format!("{}\n{}", o.stdout, o.stderr);
+        // A room still preparing its saved history after a restart refuses and changes nothing.
         let unchanged = said.contains(
             "a previous change to this room is still being applied; this request made no change",
-        ) || said
-            .contains(vox_core::node::api::Fault::GovernanceRefreshing.explain());
+        ) || said.contains(vox_core::node::api::Fault::GovernanceRefreshing.explain())
+            || said.contains("that room is preparing its saved history");
         if o.ok || !unchanged || Instant::now() >= deadline {
             return o;
         }
@@ -2481,29 +2482,40 @@ fn shown_of(rt: &tokio::runtime::Runtime, w: &Worker, cid: [u8; 32], root: [u8; 
     }
 }
 
-/// The thread root `text` `w` just posted: the newest row of its newest page.
-fn posted_root(rt: &tokio::runtime::Runtime, w: &Worker, cid: [u8; 32], text: &str) -> [u8; 32] {
-    use vox_core::node::ipc::{Frame, Request};
-    let Frame::RoomPage { rows, .. } = ipc(
-        rt,
-        w,
-        Request::RoomPage {
-            channel_id: cid,
-            before: None,
-            limit: 8,
-        },
-    ) else {
-        panic!("PRODUCT (staging): {}'s newest page was refused", w.name)
-    };
-    rows.iter()
-        .find(|row| row.text == text)
+/// The texts and entry hashes of `w`'s room `id`, as its own `vox room read --json` prints them.
+/// The worker's own binary answers, so a base `vox` (an older control protocol) is read too.
+fn read_rows(w: &Worker, id: &str) -> Vec<(String, String)> {
+    let read = setup(w, &["room", "read", id, "--json"]);
+    read.stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("APPARATUS: {}'s JSON row {line}: {e}", w.name));
+            (
+                row["entry_hash"].as_str().unwrap_or_default().to_owned(),
+                row["text"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The thread root `text` `w` just posted, as its newest rows show it.
+fn posted_root(w: &Worker, id: &str, text: &str) -> [u8; 32] {
+    let rows = read_rows(w, id);
+    let hash = rows
+        .iter()
+        .find(|(_, shown)| shown == text)
         .unwrap_or_else(|| {
             panic!(
                 "PRODUCT (staging): {} does not show {text}: {rows:?}",
                 w.name
             )
         })
-        .entry_hash
+        .0
+        .clone();
+    vox_core::node::link::b32_decode(&hash, "thread root")
+        .unwrap_or_else(|e| panic!("APPARATUS: {}'s entry hash {hash}: {e}", w.name))
 }
 
 /// ADR-053 MP-6 and MP-11 at the first open by this build: **a store an older vox left showing
@@ -2570,7 +2582,7 @@ fn a_store_an_older_vox_left_showing_refused_posts_loses_them_at_the_first_open(
         unreachable!()
     };
     setup(alice, &["room", "post", id, "MP11U-ROOT"]);
-    let root = posted_root(&rt, alice, cid, "MP11U-ROOT");
+    let root = posted_root(alice, id, "MP11U-ROOT");
     let thread = vox_core::node::link::b32_encode(&root);
     let reply = |text: &str| {
         serde_json::json!({"v":1,"type":"say","hops":8,"body":text,"thread":thread}).to_string()
@@ -2622,14 +2634,20 @@ fn a_store_an_older_vox_left_showing_refused_posts_loses_them_at_the_first_open(
          VOX_PROOF_BASE_BINARY is not a vox before MP-11, or the staging failed: {}",
         read.stdout
     );
-    let before = shown_of(&rt, carol, cid, root);
+    // Read through carol's base `vox` itself: this build's control protocol is not the base's.
+    let before: Vec<String> = read_rows(carol, id)
+        .into_iter()
+        .map(|(_, text)| text)
+        .filter(|text| text.contains("MP11U-"))
+        .collect();
+    let replies_before = before.iter().filter(|text| text.contains(&thread)).count();
     println!(
         "[proof] on the base vox carol applied bob's removal and shows all six of his posts: \
-         Count {}, thread replies {}",
-        before.count, before.replies
+         {} MP11U rows, thread replies {replies_before}",
+        before.len()
     );
     assert_eq!(
-        before.replies, 2,
+        replies_before, 2,
         "APPARATUS: carol's thread did not hold both of bob's replies on the base vox"
     );
     let bob_b32 = room.workers[1].b32();
@@ -2702,22 +2720,27 @@ fn a_store_an_older_vox_left_showing_refused_posts_loses_them_at_the_first_open(
             read.stdout
         );
         let now = shown_of(&rt, w, cid, root);
+        let mut kept: Vec<&String> = before
+            .iter()
+            .filter(|text| !text.contains("MP11U-BOB-AFTER"))
+            .collect();
+        kept.sort();
+        let mut shown: Vec<&String> = now
+            .texts
+            .iter()
+            .filter(|text| text.contains("MP11U-"))
+            .collect();
+        shown.sort();
         assert!(
-            now.count + 2 == before.count
+            shown == kept
                 && now.count == now.page.len() as u64
-                && !now
-                    .texts
-                    .iter()
-                    .any(|text| text.contains("MP11U-BOB-AFTER"))
                 && now.replies == 1
                 && now.thread.len() == 1
                 && now.thread[0].contains(tags[3]),
-            "PRODUCT [MP11 upgrade]: {when}, carol's Count must be {} ({} less the two later \
-             posts) and equal her newest page, which names neither, and her thread must count \
-             and list only bob's reply alice had read: Count {}, page {:?}, replies {}, thread \
-             {:?}",
-            before.count - 2,
-            before.count,
+            "PRODUCT [MP11 upgrade]: {when}, carol's newest page must show what the base vox \
+             showed less the two later posts ({kept:?}) and equal her Count, and her thread \
+             must count and list only bob's reply alice had read: Count {}, page {:?}, replies \
+             {}, thread {:?}",
             now.count,
             now.texts,
             now.replies,
@@ -2725,8 +2748,11 @@ fn a_store_an_older_vox_left_showing_refused_posts_loses_them_at_the_first_open(
         );
         println!(
             "[proof] {when}: carol shows the four posts alice had read and neither later one; \
-             Count {} -> {}, thread replies {} -> {}",
-            before.count, now.count, before.replies, now.replies
+             MP11U rows {} -> {}, Count {}, thread replies {replies_before} -> {}",
+            before.len(),
+            shown.len(),
+            now.count,
+            now.replies
         );
     };
     check(carol, "once this vox opened carol's store");
@@ -2789,7 +2815,7 @@ fn a_post_a_removal_took_away_comes_back_when_the_removal_no_longer_holds() {
     }
     mp6_quiet(&[alice, bob, carol, dave]);
     setup(alice, &["room", "post", id, "MP11R-ROOT"]);
-    let root = posted_root(&rt, alice, cid, "MP11R-ROOT");
+    let root = posted_root(alice, id, "MP11R-ROOT");
     let thread = vox_core::node::link::b32_encode(&root);
     let seen = "MP11R-CAROL-SEEN";
     setup(carol, &["room", "post", id, seen]);
@@ -3418,7 +3444,7 @@ fn a_message_that_comes_back_arrives_again_and_no_reader_skips_what_came_meanwhi
         unreachable!()
     };
     setup(alice, &["room", "post", id, "MP11N-ROOT"]);
-    let root = posted_root(&rt, alice, cid, "MP11N-ROOT");
+    let root = posted_root(alice, id, "MP11N-ROOT");
     let thread = vox_core::node::link::b32_encode(&root);
     let reply = |body: &str| {
         serde_json::json!({"v":1,"type":"say","hops":8,"body":body,"thread":thread}).to_string()
