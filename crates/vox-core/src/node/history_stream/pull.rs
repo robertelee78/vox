@@ -2777,12 +2777,15 @@ pub(crate) enum LocalWait {
 /// What a parked connection waits to change: the version of the peer's Have on this connection,
 /// raised by each Have page or private section the peer sends ([`Holdings::merge`]: the peer
 /// saying what it serves, a loop of a reopened room's included),
-/// and this node's own standing in the room as published (its epoch, whether it is an author,
-/// whether it has left, its recovery standing). Unrelated local publications change neither.
+/// and this node's published room generation and standing. New local history must also resume
+/// a parked teller: its peer cannot advertise a row it has not yet been told about. The generation
+/// also advances on Session-gap begin, pause and acknowledgement, which may have no row to send.
+/// Each advance wakes a parked loop at most once; an unchanged generation cannot wake it again,
+/// so each such transition can cost one fruitless round before the loop sleeps.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct News {
     have: u64,
-    standing: Option<(u64, bool, bool, bool)>,
+    standing: Option<(u64, u64, bool, bool, bool)>,
 }
 
 fn gone() -> Error {
@@ -2940,6 +2943,7 @@ impl Connection {
                 let me = snapshot.me();
                 (
                     snapshot.epoch(),
+                    snapshot.generation(),
                     snapshot.is_author(&me),
                     snapshot.has_left(&me),
                     snapshot.recovery_standing(&me),
@@ -2984,7 +2988,7 @@ impl Connection {
     }
 
     /// Wait, sending nothing, while the connection is parked and nothing is news: the peer's
-    /// next Have on this connection, or a change of this node's own standing in the room; for a
+    /// next Have, or a change of this node's published room generation or standing; for a
     /// park on a local cause, the local edge it waits on instead ([`LocalWait`]). Then clear the
     /// park and introduce this node again if the peer had answered it as a stranger. Haves keep
     /// arriving meanwhile (the server merges them); only sending waits.
