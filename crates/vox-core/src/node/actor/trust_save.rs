@@ -502,18 +502,6 @@ impl Reconcile {
                     return Ok(ReconcileAction::Progress);
                 }
             }
-            // `VOX_TEST_REFUSE_WITHDRAWAL_FILE` (proof apparatus): while the named file exists,
-            // a withdrawal is refused as a room busy with another save refuses it, and says so in
-            // `<file>.engaged`.
-            if let Some(path) = std::env::var_os("VOX_TEST_REFUSE_WITHDRAWAL_FILE")
-                .map(std::path::PathBuf::from)
-                .filter(|path| path.exists())
-            {
-                let _ = std::fs::write(path.with_extension("engaged"), "withdrawal refused");
-                return Err(Error::Profile(
-                    "room publication is busy; retry this operation",
-                ));
-            }
         }
         Ok(match self.stage {
             ReconcileStage::DeleteInitial => ReconcileAction::Trust(Work(TrustWrite::Delete {

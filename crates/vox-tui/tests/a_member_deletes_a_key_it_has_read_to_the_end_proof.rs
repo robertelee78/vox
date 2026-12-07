@@ -10,13 +10,17 @@
 //! What runs: alice, bob and carol join alice's room, and each trusts the others. Alice posts
 //! three messages, then stops trusting carol, which rotates her sender key, and posts three more.
 //!
-//! - **PRODUCT, a refused withdrawal is saved work, not a failure:** alice's room refuses its
-//!   first attempts at carol's withdrawal, as a room busy with another save refuses one
-//!   (apparatus, `VOX_TEST_REFUSE_WITHDRAWAL_FILE`). `vox trust remove carol` succeeds and says
-//!   the removal is saved and still being applied in room r; alice's `vox status` says so, and
-//!   her post there is refused for the withdrawal; once the room stops refusing, her status says
-//!   it is applied within 60 s, and carol reads none of the later posts. It used to fail with
-//!   "this room's trust withdrawal is incomplete" while the node went on to apply it.
+//! - **PRODUCT, a removal made while the room is busy with another member's history waits for it
+//!   and is applied before it answers:** alice's room's part of carol's removal is stopped just
+//!   before the governance projection it refreshes (apparatus,
+//!   `VOX_TEST_HOLD_TRUST_PROJECTION_FILE`); bob posts, and alice's node publishes his post over
+//!   several steps, as a long cleanup does (apparatus, `VOX_TEST_HOLD_PUBLICATION_CLEANUP_FILE`).
+//!   The removal goes on while that publication is unfinished, and then that publication ends.
+//!   `vox trust remove carol` succeeds without saying anything is still being applied, alice's
+//!   `vox status --json` says nothing is (`trust_applying` false), and carol reads none of the
+//!   later posts. The projection step used to be refused by the unfinished publication, so the
+//!   removal answered while it was still being applied (before v0.4.43: failed with "this room's
+//!   trust withdrawal is incomplete").
 //!
 //! - **Staging (CANNOT MEASURE if not achieved):** carol reads the first three and none of the
 //!   later three, so a new generation really was started and withheld from her.
@@ -59,9 +63,9 @@
 //! Mutation (red): `VOX_TEST_FWD_MUTANT=floor-not-exact` (a deletion recorded as "deleted
 //! through" instead of exactly) → "bob never read post 0.x". Replying a failure for a room
 //! whose attempt was refused (`reply_after_room_trust`) → "`vox trust remove carol` … did not
-//! succeed"; `vox status` printing no line for a room still applying → "alice's `vox status`
-//! did not say so"; a refused room never taken up again (`begin_governance_room_turn`) → "60 s
-//! after its room stopped refusing … still says the removal of carol is being applied".
+//! succeed"; the projection step not waiting for an unfinished publication (`own_trust` in
+//! `begin_pending_maintenance`) → "answered while it was still being applied"; that wait not
+//! resumed by the publication's end → the removal never answers ("still running after").
 
 #![cfg(unix)]
 
@@ -281,6 +285,18 @@ fn room_status(dir: &Path, room: &str) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
+/// Wait up to 90 s for an apparatus marker file the daemon writes once its staging holds.
+fn until_file(path: &Path, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "APPARATUS: {what} not reached in 90 s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// `key_generations` (this node's own sender keys) for `room`, from `vox status --json`.
 fn generations(dir: &Path, room: &str) -> Option<u64> {
     room_status(dir, room)["key_generations"].as_u64()
@@ -412,7 +428,8 @@ fn session_row(dir: &Path, room: &str) -> Option<serde_json::Value> {
 fn a_member_deletes_another_members_key_once_it_has_read_everything_sealed_under_it() {
     watchdog::arm();
     test_knobs::require(&[
-        "VOX_TEST_REFUSE_WITHDRAWAL_FILE",
+        "VOX_TEST_HOLD_TRUST_PROJECTION_FILE",
+        "VOX_TEST_HOLD_PUBLICATION_CLEANUP_FILE",
         "VOX_TEST_FWD_HOLD_KEY_FILE",
     ]);
     let mut tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("APPARATUS: tempdir: {e}"));
@@ -424,13 +441,18 @@ fn a_member_deletes_another_members_key_once_it_has_read_everything_sealed_under
     let (alice, alice_fp) = identity(tmp, "alice");
     let (bob, bob_fp) = identity(tmp, "bob");
     let (carol, carol_fp) = identity(tmp, "carol");
-    // Alice's node refuses a withdrawal while this file exists, as a room busy with another save
-    // refuses it (`VOX_TEST_REFUSE_WITHDRAWAL_FILE`, apparatus).
-    let refuse = tmp.join("alice-refuses-withdrawal");
+    // While these files exist, alice's node stops a room's part of her own trust change before
+    // its governance projection step, and publishes a received entry over several steps, the
+    // room's publication busy between them (apparatus).
+    let projection = tmp.join("alice-holds-trust-projection");
+    let cleanup = tmp.join("alice-holds-publication-cleanup");
     let _a = daemon_with(
         &alice,
         "alice",
-        &[("VOX_TEST_REFUSE_WITHDRAWAL_FILE", &refuse)],
+        &[
+            ("VOX_TEST_HOLD_TRUST_PROJECTION_FILE", &projection),
+            ("VOX_TEST_HOLD_PUBLICATION_CLEANUP_FILE", &cleanup),
+        ],
     );
     // Bob's node holds back one named room key while this file exists (`VOX_TEST_FWD_HOLD_KEY_FILE`,
     // apparatus): the same-receiver part below names alice's generation 0 in it.
@@ -466,50 +488,54 @@ fn a_member_deletes_another_members_key_once_it_has_read_everything_sealed_under
         "PRODUCT (staging): carol, trusted, never read alice's first 3 posts in 90 s: {c:?}"
     );
     // Removing carol rotates alice's sender key: the later posts are under a new generation.
-    // Her room's first attempt at the withdrawal is refused: the removal is saved and her node
-    // applies it once the room takes it, so the command says that and succeeds, `vox status`
-    // says it until it is done, and her posts wait for it.
-    std::fs::write(&refuse, "")
-        .unwrap_or_else(|e| panic!("APPARATUS: cannot arm alice's refusal: {e}"));
-    let (ok, said, _) = vox(&alice, &["trust", "remove", &carol_fp], None);
-    assert!(
-        refuse.with_extension("engaged").is_file(),
-        "APPARATUS: alice's room never attempted carol's withdrawal while it was refused: {said}"
+    // Her room's part of it is stopped before its projection step, and meanwhile her node
+    // starts publishing a post of bob's, which it does not finish yet: the step goes on while
+    // the room is busy, then the publication ends.
+    std::fs::write(&projection, "")
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot arm alice's projection hold: {e}"));
+    let mut removal = Command::new(VOX);
+    removal
+        .args(["trust", "remove", &carol_fp])
+        .env("VOX_DATA_DIR", &alice)
+        .env("VOX_CONFIG_DIR", alice.join("cfg"))
+        .env_remove("VOX_ROOM");
+    let removal = typed::spawn(&removal, IDENTITY);
+    until_file(
+        &projection.with_extension("engaged"),
+        "alice's projection step held",
     );
-    assert!(
-        ok && said.contains("saved, and still being applied in \"r\""),
-        "PRODUCT: `vox trust remove carol`, its room's attempt refused and retried, did not \
-         succeed saying the removal is saved and still being applied in room r: {said}"
+    std::fs::write(&cleanup, "")
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot arm alice's publication hold: {e}"));
+    post(&bob, &room, "bob while alice removes carol");
+    until_file(
+        &cleanup.with_extension("engaged"),
+        "alice's publication of bob's post held",
     );
-    let (ok, shown, err) = vox(&alice, &["status"], None);
+    std::fs::remove_file(&projection)
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot release alice's projection step: {e}"));
+    // The step meets the unfinished publication; then the publication ends.
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::remove_file(&cleanup)
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot release alice's publication: {e}"));
+    let out = removal
+        .wait_with_output()
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot collect `vox trust remove carol`: {e}"));
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
-        ok && shown.contains("a saved keyring change is still being applied here"),
-        "PRODUCT: while room r still owed carol's withdrawal, alice's `vox status` did not say \
-         so: {shown}{err}"
+        said.contains("TYPED-EXIT 0 ") && said.contains("removed"),
+        "PRODUCT: `vox trust remove carol`, made while room r was busy with bob's post, did not \
+         succeed (`KILLED`: it never answered): {said}"
     );
-    let (ok, out, err) = vox(&alice, &["room", "post", &room, "while withdrawing"], None);
+    let applying = room_status(&alice, &room)["trust_applying"].clone();
     assert!(
-        !ok && err.contains("this room's trust withdrawal is incomplete"),
-        "PRODUCT: alice's post was not refused while carol's withdrawal was still owed: \
-         ok={ok}; {out}{err}"
+        !said.contains("still being applied") && applying == false,
+        "PRODUCT: `vox trust remove carol` answered while it was still being applied in room r \
+         (`trust_applying` {applying}): the unfinished publication refused it instead of being \
+         waited for: {said}"
     );
-    std::fs::remove_file(&refuse)
-        .unwrap_or_else(|e| panic!("APPARATUS: cannot end alice's refusal: {e}"));
-    let released = Instant::now();
-    let deadline = released + Duration::from_secs(60);
-    while room_status(&alice, &room)["trust_applying"] != false {
-        assert!(
-            Instant::now() < deadline,
-            "PRODUCT: 60 s after its room stopped refusing, alice's `vox status --json` still \
-             says the removal of carol is being applied: {}",
-            room_status(&alice, &room)
-        );
-        std::thread::sleep(Duration::from_millis(250));
-    }
     println!(
-        "[proof] carol's removal, refused at first, said: {}; applied {:?} after the refusal ended",
-        said.trim().replace('\n', " / "),
-        released.elapsed()
+        "[proof] carol's removal, made while bob's post was being published, said: {}",
+        said.trim().replace('\n', " / ")
     );
     for i in 1..=3 {
         post(&alice, &room, &format!("later {i}"));

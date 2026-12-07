@@ -385,7 +385,7 @@ impl PendingHistorySource {
             batch.ruled();
         }
         let mut index = entries.write(batch, sek, &self.room)?;
-        let cleaned = index.cleanup_chunk()?;
+        let cleaned = !publication_cleanup_held() && index.cleanup_chunk()?;
         if cleaned {
             index.finish_history_verifier_cursor(binding)?;
         }
@@ -973,6 +973,25 @@ pub(crate) struct OlderPage {
     pub(crate) unknown: usize,
 }
 
+/// `VOX_TEST_HOLD_PUBLICATION_CLEANUP_FILE` (proof apparatus): while the named file exists, a
+/// received publication's cleanup takes no chunk, so the publication goes on over later steps
+/// with the room's publication busy, as a long cleanup's does; it says so in `<file>.engaged`.
+#[cfg(feature = "test-knobs")]
+fn publication_cleanup_held() -> bool {
+    std::env::var_os("VOX_TEST_HOLD_PUBLICATION_CLEANUP_FILE")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.exists())
+        .inspect(|path| {
+            let _ = std::fs::write(path.with_extension("engaged"), "cleanup held");
+        })
+        .is_some()
+}
+
+#[cfg(not(feature = "test-knobs"))]
+fn publication_cleanup_held() -> bool {
+    false
+}
+
 pub(crate) struct PendingHistoryPublication {
     room: Digest32,
     sek: crate::atrest::sek::WeakSek,
@@ -997,6 +1016,9 @@ impl PendingHistoryPublication {
         let result = self.sek.with(|sek| {
             let entries = entry_store::EntryIndex::default();
             let source_done = if self.source_owned {
+                if publication_cleanup_held() {
+                    return Ok((false, verifiers.and_then(|(_, after)| after)));
+                }
                 let done = entries.cleanup_publication(store, sek, &self.room)?;
                 committed.store(true, std::sync::atomic::Ordering::Release);
                 entries.committed();
