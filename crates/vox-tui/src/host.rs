@@ -3666,36 +3666,45 @@ impl Router {
         };
         let mut omp_uncertain = false;
         let outcome: Result<String, String> = match &req.action {
-            Action::Approve { r#ref } => handed(sink.answer(
-                node,
-                &req.session,
-                r#ref,
-                &by,
-                &alias,
-                crate::session_sink::Given::Approve {
-                    allow: true,
-                    why: None,
-                },
-            )),
-            Action::Reject { r#ref, why } => handed(sink.answer(
-                node,
-                &req.session,
-                r#ref,
-                &by,
-                &alias,
-                crate::session_sink::Given::Approve {
-                    allow: false,
-                    why: why.clone(),
-                },
-            )),
-            Action::Answer { r#ref, answers } => handed(sink.answer(
-                node,
-                &req.session,
-                r#ref,
-                &by,
-                &alias,
-                crate::session_sink::Given::Answer(answers.clone()),
-            )),
+            Action::Approve { r#ref } => handed(
+                sink.answer(
+                    node,
+                    &req.session,
+                    r#ref,
+                    &by,
+                    &alias,
+                    crate::session_sink::Given::Approve {
+                        allow: true,
+                        why: None,
+                    },
+                )
+                .await,
+            ),
+            Action::Reject { r#ref, why } => handed(
+                sink.answer(
+                    node,
+                    &req.session,
+                    r#ref,
+                    &by,
+                    &alias,
+                    crate::session_sink::Given::Approve {
+                        allow: false,
+                        why: why.clone(),
+                    },
+                )
+                .await,
+            ),
+            Action::Answer { r#ref, answers } => handed(
+                sink.answer(
+                    node,
+                    &req.session,
+                    r#ref,
+                    &by,
+                    &alias,
+                    crate::session_sink::Given::Answer(answers.clone()),
+                )
+                .await,
+            ),
             // **A file is pulled after the answer** (#546): its bytes may take longer than the
             // driver waits. The answer says it was accepted; its second outcome, when the pull
             // ends, is written beside the first.

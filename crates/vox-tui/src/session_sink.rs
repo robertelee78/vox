@@ -239,7 +239,7 @@ struct Ask {
     given: Option<(String, Given)>,
     /// Where the harness records how the request was settled, for a harness that says so only
     /// there (Claude Code). `None` when its adapter reports it ([`Sink::resolved`]).
-    transcript: Option<Arc<Mutex<TranscriptScan>>>,
+    transcript: Option<Arc<tokio::sync::Mutex<TranscriptScan>>>,
 }
 
 /// Opaque identity of one admitted adapter request. An old observer cannot retire a newer
@@ -1000,7 +1000,7 @@ impl Sink {
                             occurrence: occurrence.clone(),
                             waiter: Some(Waiter::Hook(tx)),
                             given: None,
-                            transcript: Some(Arc::new(Mutex::new(TranscriptScan::new(
+                            transcript: Some(Arc::new(tokio::sync::Mutex::new(TranscriptScan::new(
                                 transcript.clone(),
                             )))),
                         },
@@ -1105,10 +1105,7 @@ impl Sink {
         };
         let result = match scan.try_lock() {
             Ok(mut scan) => scan.read(id),
-            Err(std::sync::TryLockError::WouldBlock) => return (true, None),
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                Err("the transcript observer stopped unexpectedly".to_owned())
-            }
+            Err(_) => return (true, None),
         };
         let r = match result {
             Ok(Some(result)) => result,
@@ -1434,7 +1431,7 @@ impl Sink {
     /// A member with drive answered `id` in the Session (the drive router calls this once it has
     /// checked drive and the session, DR-2, DR-5). The first answer is handed to the waiting
     /// hook; any later one is refused with the reason.
-    pub fn answer(
+    pub async fn answer(
         &self,
         node: &NodeName,
         session: &str,
@@ -1443,6 +1440,17 @@ impl Sink {
         alias: &str,
         given: Given,
     ) -> Handed {
+        // Never hold the Session state while waiting for a scan: a scanner may need it
+        // after releasing its lock. The ticket prevents answering a replacement request.
+        let current = self.with(|all| {
+            all.get(&(node.clone(), session.to_owned()))
+                .and_then(|s| s.asks.get(id))
+                .map(|ask| (Arc::clone(&ask.ticket), ask.transcript.clone()))
+        });
+        let scan = match &current {
+            Some((_, Some(scan))) => Some(scan.lock().await),
+            _ => None,
+        };
         self.with(|all| {
             let Some(s) = all.get_mut(&(node.clone(), session.to_owned())) else {
                 return Handed::Refused(NOT_WAITING.into());
@@ -1456,9 +1464,13 @@ impl Sink {
                     .map_or(NOT_WAITING, |(_, why)| why.as_str());
                 return Handed::Refused(late.to_owned());
             };
-            if ask.transcript.as_ref().is_some_and(|scan| {
-                !scan.try_lock().is_ok_and(|scan| scan.ready_to_answer())
-            }) {
+            if current
+                .as_ref()
+                .is_none_or(|(ticket, _)| !Arc::ptr_eq(ticket, &ask.ticket))
+            {
+                return Handed::Refused(NOT_WAITING.into());
+            }
+            if scan.as_ref().is_some_and(|scan| !scan.ready_to_answer()) {
                 return Handed::Refused(
                     "Vox has not finished checking this request's transcript; answer at the terminal or retry when observation catches up".into(),
                 );
