@@ -902,6 +902,10 @@ VOX_PROOF_OLD_LOCATORS=/tmp/fixtures/oldlocators cargo test --release -p vox-tui
 # VOX_PROOF_BASE_BINARY=/tmp/fx/target/release/vox
 ```
 
+Run the two writers only in the `afa78a1ae^` build. Run from this tree with `VOX_PROOF_OLD_STORE` or `VOX_PROOF_OLD_LOCATORS` set, they overwrite the fixture with this build's layout, and the readers then refuse it as `APPARATUS`: "no stranded old rows", "did not retain a genuine 128-item page", or "the packing write failure did not engage in the daemon". Run them on this tree with both variables unset.
+
+`a_failed_small_row_move_keeps_the_room_readable_and_retries` needs nothing more: the proof arms its own failure (it gives the daemon `VOX_TEST_SMALL_ROWS_FAIL_FILE` and creates that file), which engages only where the daemon has old rows to move. Mutants, each given through `VOX_MUTANT_SMALL_ROWS`: `small-rows-duplicate` for `old_small_rows_move_atomically_when_their_room_opens`, `small-rows-mixed` for `tiny_rows_share_leaves_beside_large_values`, `locator-pages-unbounded` for `locator_pages_fit_one_physical_page`.
+
 What this machine already has does not fit as it stands (checked by reading, not run):
 
 - `/opt/vox-evidence/v0431/simple-sync/upgrade/v0430/vox-aarch64-apple-darwin` is the published v0.4.30 asset. It is genuinely schema 1 and genuinely before MP-6 and MP-11. It is built without `test-knobs`: it contains no `VOX_TEST_KEYCHAIN`, so the proofs' scratch-keychain knob does not reach it on macOS. It is the right version for `VOX_PROOF_BASE_BINARY`, but use a `test-knobs` build of `v0.4.30` instead. It cannot write either store fixture by itself, because those come from this proof's own staging.
