@@ -109,6 +109,19 @@ fn generation_from_nonce(
     crate::hash::sha256(&bytes)
 }
 
+/// What admitted an answer under which a returning author may be served its own history
+/// (`Source::for_own_recovery`), held to it at every write (`Source::still_admitted`). An answer
+/// admitted by neither serves a returning author nothing of it.
+#[derive(Clone, Copy)]
+pub(crate) enum Recovery {
+    /// The peer is a current member of the room as this node holds it: its removal, the one way
+    /// that ends, advances the room's removal generation, which every write checks.
+    Member,
+    /// A trusted returning author: the keyring incarnation (stored nonce) `is_trusted` judged it
+    /// under. An untrust commits a new one before this node's keyring changes.
+    Trusted(Option<[u8; crate::atrest::sek::NONCE_LEN]>),
+}
+
 /// Run one incoming request with a fixed lifetime. This never asks for another page.
 /// The answer ends when its asker's stream ends (the asker left or stopped reading, or the
 /// connection closed), whether it is still waiting for its admission or already answering:
@@ -134,7 +147,7 @@ pub(crate) async fn serve(
     snapshot: std::sync::Arc<super::channel::RoomSnapshotCell>,
     conn: std::sync::Arc<crate::transport::quic::VoxConnection>,
     place: Box<dyn FnOnce(Place) -> bool + Send>,
-    recovery_trust: Option<Option<[u8; crate::atrest::sek::NONCE_LEN]>>,
+    recovery: Option<Recovery>,
 ) -> (Result<Status>, bool) {
     // The one waiter on the asker's stream: it ends the answer if the asker leaves while it is
     // read or written, and confirms a receipt's delivery after the finish (see below).
@@ -182,7 +195,7 @@ pub(crate) async fn serve(
                 None,
             )
             .serving(snapshot)
-            .recovering_under(recovery_trust);
+            .recovering_under(recovery);
             let mut io = transport::Transport::new(job);
             let answered = server::answer(
                 &source,
