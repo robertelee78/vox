@@ -274,6 +274,9 @@ pub struct RoomStatus {
     pub received_key_generations: usize,
     /// Whether this room still owes a bounded retained key-package processing turn.
     pub key_packages_pending: bool,
+    /// Whether a saved keyring change (`vox trust remove`, `vox trust add`) is still being
+    /// applied here: until it is, this node's posts here wait for it.
+    pub trust_applying: bool,
     /// Revision of the room's checked governance projection.
     pub governance_revision: u64,
     /// Whether retained ciphertext still has bounded rendering work queued.
@@ -749,7 +752,7 @@ impl StatusReport {
             });
             let frozen = list(r.frozen.iter().map(|d| q(&b32_encode(d))));
             format!(
-                "{{\"id\":{},\"name\":{},\"epoch\":{},\"last_sync_ms\":{},\"not_receiving\":{},\"retention\":{},\"step_retention\":{},\"key_generations\":{},\"received_key_generations\":{},\"key_packages_pending\":{},\"governance_revision\":{},\"render_backfill_pending\":{},\"frozen\":[{}],\"refused_below_checkpoint\":{},\"entries\":{},\"log_entries\":{},\"own_feed_through\":{},\"members\":[{}]}}",
+                "{{\"id\":{},\"name\":{},\"epoch\":{},\"last_sync_ms\":{},\"not_receiving\":{},\"retention\":{},\"step_retention\":{},\"key_generations\":{},\"received_key_generations\":{},\"key_packages_pending\":{},\"trust_applying\":{},\"governance_revision\":{},\"render_backfill_pending\":{},\"frozen\":[{}],\"refused_below_checkpoint\":{},\"entries\":{},\"log_entries\":{},\"own_feed_through\":{},\"members\":[{}]}}",
                 q(&b32_encode(&r.id)),
                 q(&r.name),
                 r.epoch,
@@ -760,6 +763,7 @@ impl StatusReport {
                 r.key_generations,
                 r.received_key_generations,
                 r.key_packages_pending,
+                r.trust_applying,
                 r.governance_revision,
                 r.render_backfill_pending,
                 frozen,

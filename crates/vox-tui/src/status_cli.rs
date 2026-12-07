@@ -463,6 +463,12 @@ fn render(v: &Value) -> Result<String, AppError> {
                 r.get("step_retention").and_then(Value::as_u64).unwrap_or(0)
             )
         );
+        if r["trust_applying"] == true {
+            let _ = writeln!(
+                o,
+                "    a saved keyring change is still being applied here: your posts here wait for it"
+            );
+        }
         // A fork is a member caught signing two different entries at one position: loud,
         // because everything that member posts here is refused from then on.
         for f in r.get("frozen").and_then(Value::as_array).unwrap_or(&empty) {

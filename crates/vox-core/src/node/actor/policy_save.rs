@@ -388,9 +388,15 @@ impl Node {
                     if channel.trust_reconciled(generation) {
                         break;
                     }
-                    if channel.is_poisoned() || channel.trust_failed(generation) {
+                    if channel.is_poisoned() {
                         let _ = reply.send(Outcome::Failed(Fault::TrustRemovalIncomplete));
                         return;
+                    }
+                    // A refused attempt is the room's governance work's to retry, and `vox
+                    // status` says the room is still applying it: the change is saved, and the
+                    // command reports that, not a failure.
+                    if channel.trust_failed(generation) {
+                        break;
                     }
                     drop(channel);
                     tokio::select! {

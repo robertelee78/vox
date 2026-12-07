@@ -10,6 +10,14 @@
 //! What runs: alice, bob and carol join alice's room, and each trusts the others. Alice posts
 //! three messages, then stops trusting carol, which rotates her sender key, and posts three more.
 //!
+//! - **PRODUCT, a refused withdrawal is saved work, not a failure:** alice's room refuses its
+//!   first attempts at carol's withdrawal, as a room busy with another save refuses one
+//!   (apparatus, `VOX_TEST_REFUSE_WITHDRAWAL_FILE`). `vox trust remove carol` succeeds and says
+//!   the removal is saved and still being applied in room r; alice's `vox status` says so, and
+//!   her post there is refused for the withdrawal; once the room stops refusing, her status says
+//!   it is applied within 60 s, and carol reads none of the later posts. It used to fail with
+//!   "this room's trust withdrawal is incomplete" while the node went on to apply it.
+//!
 //! - **Staging (CANNOT MEASURE if not achieved):** carol reads the first three and none of the
 //!   later three, so a new generation really was started and withheld from her.
 //! - **PRODUCT:** bob reads all six; then bob's `vox status --json` reports **one** generation of
@@ -49,12 +57,19 @@
 //! keeps every generation from that entry on (the native R14 key-pruning selector).
 //!
 //! Mutation (red): `VOX_TEST_FWD_MUTANT=floor-not-exact` (a deletion recorded as "deleted
-//! through" instead of exactly) → "bob never read post 0.x".
+//! through" instead of exactly) → "bob never read post 0.x". Replying a failure for a room
+//! whose attempt was refused (`reply_after_room_trust`) → "`vox trust remove carol` … did not
+//! succeed"; `vox status` printing no line for a room still applying → "alice's `vox status`
+//! did not say so"; a refused room never taken up again (`begin_governance_room_turn`) → "60 s
+//! after its room stopped refusing … still says the removal of carol is being applied".
 
 #![cfg(unix)]
 
 #[path = "../../vox-core/tests/support/watchdog.rs"]
 mod watchdog;
+
+#[path = "support/test_knobs.rs"]
+mod test_knobs;
 
 #[path = "support/typed.rs"]
 mod typed;
@@ -396,6 +411,10 @@ fn session_row(dir: &Path, room: &str) -> Option<serde_json::Value> {
 #[ignore = "three real vox daemons and production Argon2id; CI runs it in release"]
 fn a_member_deletes_another_members_key_once_it_has_read_everything_sealed_under_it() {
     watchdog::arm();
+    test_knobs::require(&[
+        "VOX_TEST_REFUSE_WITHDRAWAL_FILE",
+        "VOX_TEST_FWD_HOLD_KEY_FILE",
+    ]);
     let mut tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("APPARATUS: tempdir: {e}"));
     if std::env::var_os("VOX_PROOF_KEEP_DIRS").is_some() {
         tmp.disable_cleanup(true);
@@ -405,7 +424,14 @@ fn a_member_deletes_another_members_key_once_it_has_read_everything_sealed_under
     let (alice, alice_fp) = identity(tmp, "alice");
     let (bob, bob_fp) = identity(tmp, "bob");
     let (carol, carol_fp) = identity(tmp, "carol");
-    let _a = daemon(&alice, "alice");
+    // Alice's node refuses a withdrawal while this file exists, as a room busy with another save
+    // refuses it (`VOX_TEST_REFUSE_WITHDRAWAL_FILE`, apparatus).
+    let refuse = tmp.join("alice-refuses-withdrawal");
+    let _a = daemon_with(
+        &alice,
+        "alice",
+        &[("VOX_TEST_REFUSE_WITHDRAWAL_FILE", &refuse)],
+    );
     // Bob's node holds back one named room key while this file exists (`VOX_TEST_FWD_HOLD_KEY_FILE`,
     // apparatus): the same-receiver part below names alice's generation 0 in it.
     let hold = tmp.join("bob-holds-back");
@@ -440,10 +466,50 @@ fn a_member_deletes_another_members_key_once_it_has_read_everything_sealed_under
         "PRODUCT (staging): carol, trusted, never read alice's first 3 posts in 90 s: {c:?}"
     );
     // Removing carol rotates alice's sender key: the later posts are under a new generation.
-    let (ok, _, err) = vox(&alice, &["trust", "remove", &carol_fp], None);
+    // Her room's first attempt at the withdrawal is refused: the removal is saved and her node
+    // applies it once the room takes it, so the command says that and succeeds, `vox status`
+    // says it until it is done, and her posts wait for it.
+    std::fs::write(&refuse, "")
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot arm alice's refusal: {e}"));
+    let (ok, said, _) = vox(&alice, &["trust", "remove", &carol_fp], None);
     assert!(
-        ok,
-        "PRODUCT (staging): `vox trust remove carol` failed: {err}"
+        refuse.with_extension("engaged").is_file(),
+        "APPARATUS: alice's room never attempted carol's withdrawal while it was refused: {said}"
+    );
+    assert!(
+        ok && said.contains("saved, and still being applied in \"r\""),
+        "PRODUCT: `vox trust remove carol`, its room's attempt refused and retried, did not \
+         succeed saying the removal is saved and still being applied in room r: {said}"
+    );
+    let (ok, shown, err) = vox(&alice, &["status"], None);
+    assert!(
+        ok && shown.contains("a saved keyring change is still being applied here"),
+        "PRODUCT: while room r still owed carol's withdrawal, alice's `vox status` did not say \
+         so: {shown}{err}"
+    );
+    let (ok, out, err) = vox(&alice, &["room", "post", &room, "while withdrawing"], None);
+    assert!(
+        !ok && err.contains("this room's trust withdrawal is incomplete"),
+        "PRODUCT: alice's post was not refused while carol's withdrawal was still owed: \
+         ok={ok}; {out}{err}"
+    );
+    std::fs::remove_file(&refuse)
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot end alice's refusal: {e}"));
+    let released = Instant::now();
+    let deadline = released + Duration::from_secs(60);
+    while room_status(&alice, &room)["trust_applying"] != false {
+        assert!(
+            Instant::now() < deadline,
+            "PRODUCT: 60 s after its room stopped refusing, alice's `vox status --json` still \
+             says the removal of carol is being applied: {}",
+            room_status(&alice, &room)
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    println!(
+        "[proof] carol's removal, refused at first, said: {}; applied {:?} after the refusal ended",
+        said.trim().replace('\n', " / "),
+        released.elapsed()
     );
     for i in 1..=3 {
         post(&alice, &room, &format!("later {i}"));

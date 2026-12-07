@@ -786,6 +786,9 @@ pub struct ChannelDetail {
     pub received_key_generations: usize,
     /// Whether a bounded scan or retained key-package replay still owes this room another turn.
     pub key_packages_pending: bool,
+    /// The node's latest trust generation this room has applied; below the node's current one,
+    /// a trust change is still being applied here.
+    pub trust_reconciled_through: u64,
     /// Authors this node froze here for signing two entries at one position (ADR-008).
     pub frozen: Vec<Digest32>,
     /// Entries this node refused here as at or below their author's checkpoint since it opened

@@ -635,6 +635,8 @@ impl Node {
                         channel.mark_trust_reconciled(*generation);
                         channel.release_held_packages();
                         drop(channel);
+                        // `vox status` says the room's trust change is applied.
+                        self.publish_soon();
                         self.ingress_room_progress(room, session_save::IngressProgress::Authority);
                         self.key_package_rooms.entry(room).or_insert(false);
                         self.governance_work.wake_room(room);
