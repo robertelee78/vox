@@ -12,9 +12,13 @@
 //! with an unknown tag.
 //!
 //! What it asserts: the node's reply says it does not know the request, and says nothing of an
-//! identity bundle.
+//! identity bundle; and the daemon's log says a request it could not read ended the connection.
+//! A `vox` of a newer build whose request an older daemon could not read took that reply as an
+//! answer, met the closed connection on its next request and said "its log says why", and the
+//! log said nothing (found 2026-12-07: a mutant sender built before `TrustList` grew a field).
 //!
-//! Mutation: the unknown-tag arm restored to `MalformedBundle` turns it red.
+//! Mutation: the unknown-tag arm restored to `MalformedBundle` turns it red; the log line
+//! removed (`ipc.rs`, the request decode failure) turns it red on "its log does not say so".
 
 #![cfg(unix)]
 
@@ -142,5 +146,24 @@ fn an_unknown_control_request_says_so() {
         text.contains("does not know this request"),
         "PRODUCT: the reply to an unknown request does not say the node does not know it: \
          {text:?}"
+    );
+    // A `vox` that took that reply as an answer meets the closed connection on its next request
+    // and tells the person "its log says why": the daemon's log says it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let logged = loop {
+        let said = daemon.transcript();
+        if said.contains("request this node cannot read ended its connection") {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        logged,
+        "PRODUCT: the node ended a connection over a request it could not read, and its log \
+         does not say so:\n{}",
+        daemon.transcript()
     );
 }

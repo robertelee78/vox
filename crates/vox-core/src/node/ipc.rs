@@ -7754,7 +7754,13 @@ async fn serve_requests(
             Err(e) => {
                 // A request this build does not understand ends the connection
                 // rather than being skipped: a client that cannot be understood
-                // must not be left believing it was served.
+                // must not be left believing it was served. A client that took the
+                // reply as an answer finds the connection ended, and is told the log
+                // says why: so it does.
+                eprintln!(
+                    "vox: a client's request this node cannot read ended its connection: {e}; \
+                     a `vox` of another build than this daemon's sends such requests"
+                );
                 let _ = write_frame(
                     &mut stream,
                     &Frame::Error {
