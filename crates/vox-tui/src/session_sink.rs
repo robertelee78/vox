@@ -141,6 +141,8 @@ struct Session {
     delivered: Vec<Delivered>,
     /// Requests settled lately, with what a late answer to each is told.
     settled: std::collections::VecDeque<(String, String)>,
+    /// A split entry sent unmarked and not finished yet ([`mark_splits`]).
+    split: Option<(Value, u64, u64)>,
 }
 
 struct Delivered {
@@ -272,14 +274,11 @@ pub(crate) const SPLIT_TOKEN: &str = "_vox_split";
 /// fresh random token on every part, unless its parts carry one already (a hook marked them
 /// before sending them in several frames). Two entries with the same fields are then two splits:
 /// the hold drops the later parts of the one it lost, never another's. An adapter's source rows
-/// carry their own identity and get none.
-pub(crate) fn mark_splits(bodies: &mut [String]) {
-    let mut open: Option<(Value, u64, u64)> = None;
+/// carry their own identity and get none. `open` is the split not finished yet, with its next
+/// part: the caller keeps it between requests, so a split sent unmarked in several requests (a
+/// client that marks nothing) keeps one token too. Only unmarked parts change it.
+pub(crate) fn mark_splits(bodies: &mut [String], open: &mut Option<(Value, u64, u64)>) {
     for body in bodies {
-        let marked = open.take();
-        if !body.contains("\"part\"") {
-            continue;
-        }
         let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(body) else {
             continue;
         };
@@ -296,7 +295,7 @@ pub(crate) fn mark_splits(bodies: &mut [String]) {
         else {
             continue;
         };
-        let token = match marked {
+        let token = match open.take() {
             Some((token, next, total)) if next == i && total == n => token,
             _ if i == 1 && n > 1 => match random_token("a split Session entry") {
                 Some(token) => Value::String(token),
@@ -307,7 +306,7 @@ pub(crate) fn mark_splits(bodies: &mut [String]) {
         fields.insert(SPLIT_TOKEN.into(), token.clone());
         *body = Value::Object(fields).to_string();
         if i < n {
-            open = Some((token, i + 1, n));
+            *open = Some((token, i + 1, n));
         }
     }
 }
@@ -423,7 +422,6 @@ impl Sink {
         mut lifecycle: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Posted {
         use vox_core::node::session_ingress::{MAX_BATCH_BYTES, MAX_BATCH_ITEMS};
-        mark_splits(&mut bodies);
         let invalid = bodies.iter().find_map(|body| {
             if !serde_json::from_str::<Value>(body).is_ok_and(|v| v.is_object()) {
                 Some("Session activity must be a JSON object")
@@ -439,6 +437,19 @@ impl Sink {
         let Some(room) = (self.room_of)(node, session) else {
             return SessionAdmission::Skipped.into();
         };
+        // Only a Session with a room keeps a split open between requests.
+        let mut open = self.with(|all| {
+            all.get_mut(&(node.clone(), session.to_owned()))
+                .and_then(|s| s.split.take())
+        });
+        mark_splits(&mut bodies, &mut open);
+        if open.is_some() {
+            self.with(|all| {
+                all.entry((node.clone(), session.to_owned()))
+                    .or_default()
+                    .split = open;
+            });
+        }
         let strict_omp = expected.is_some();
         let mut batch = Vec::new();
         let mut bytes = 0usize;

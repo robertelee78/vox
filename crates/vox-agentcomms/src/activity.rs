@@ -149,10 +149,14 @@ impl<A> Entry<A> {
     }
 }
 
+/// What a split entry missing parts says, at the end of its body and on its line.
+pub const INCOMPLETE: &str = "[Incomplete activity: one or more parts are unavailable]";
+
 fn mark_incomplete<A>(entry: &mut Entry<A>) {
     let field = big_field(entry.kind());
     if let Some(Value::String(text)) = entry.fields.get_mut(field) {
-        text.push_str("\n[Incomplete activity: one or more parts are unavailable]");
+        text.push('\n');
+        text.push_str(INCOMPLETE);
     }
     entry.fields.insert("incomplete".into(), json!(true));
     entry.fields.insert("complete".into(), json!(false));
@@ -162,12 +166,14 @@ fn mark_incomplete<A>(entry: &mut Entry<A>) {
 }
 
 /// `rows` (author, body), one Session's entries in order, as entries: the parts of a split entry
-/// joined by (author, kind, ref, occurrence). A body that is not a JSON object is skipped.
+/// joined by (author, kind, ref, occurrence). A body that is not a JSON object is skipped. A split
+/// entry whose parts are not all there, in order, is marked incomplete ([`mark_incomplete`]),
+/// whichever harness wrote it: never shown as if whole, starting mid-way or stopping short.
 #[must_use]
 pub fn join<'a, A: Ord + Clone + 'a>(
     rows: impl IntoIterator<Item = (A, &'a str)>,
 ) -> Vec<Entry<A>> {
-    type OpenParts<A> = BTreeMap<(A, String, String, String), (usize, u64, u64, bool)>;
+    type OpenParts<A> = BTreeMap<(A, String, String, String), (usize, u64, u64)>;
     let mut out: Vec<Entry<A>> = Vec::new();
     // An occurrence keeps later observations of a reused request ref separate.
     let mut open: OpenParts<A> = BTreeMap::new();
@@ -187,15 +193,14 @@ pub fn join<'a, A: Ord + Clone + 'a>(
             e.str("occurrence").to_owned(),
         );
         let field = big_field(e.kind());
-        let strict = e.fields.get("omp").and_then(Value::as_bool) == Some(true);
         match open.get(&key).copied() {
-            Some((at, next, total, true)) if i > 1 && (!strict || i != next || n != total) => {
+            Some((at, next, total)) if i > 1 && (i != next || n != total) => {
                 mark_incomplete(&mut out[at]);
                 open.remove(&key);
                 mark_incomplete(&mut e);
                 out.push(e);
             }
-            Some((at, _, _, is_strict)) if i > 1 => {
+            Some((at, _, _)) if i > 1 => {
                 let more = e.str(field).to_owned();
                 if let Some(Value::String(s)) = out[at].fields.get_mut(field) {
                     s.push_str(&more);
@@ -205,27 +210,22 @@ pub fn join<'a, A: Ord + Clone + 'a>(
                 } else if let Some(state) = open.get_mut(&key) {
                     state.1 = i.saturating_add(1);
                 }
-                if is_strict && i > n {
-                    mark_incomplete(&mut out[at]);
-                }
             }
             _ => {
-                if let Some((at, _, _, true)) = open.remove(&key) {
+                if let Some((at, _, _)) = open.remove(&key) {
                     mark_incomplete(&mut out[at]);
                 }
-                if strict && (i != 1 || n == 0 || i > n) {
+                if i != 1 || n == 0 || i > n {
                     mark_incomplete(&mut e);
                 } else if n > 1 {
-                    open.insert(key, (out.len(), 2, n, strict));
+                    open.insert(key, (out.len(), 2, n));
                 }
                 out.push(e);
             }
         }
     }
-    for (_, (at, _, _, strict)) in open {
-        if strict {
-            mark_incomplete(&mut out[at]);
-        }
+    for (_, (at, _, _)) in open {
+        mark_incomplete(&mut out[at]);
     }
     out
 }

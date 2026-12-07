@@ -2227,7 +2227,10 @@ optional_proof::not_run!(a_full_room_recovers_and_keeps_its_session_entries);
 
 /// ADR-034 SR-1–SR-5: a real full filesystem, a held hook entry, and automatic recovery.
 /// Optional because userspace filesystem mounting is not available on every runner. The
-/// shipped CLI supplies every verdict; the sparse disk and filler are apparatus only.
+/// shipped CLI supplies every verdict; the sparse disk and filler are apparatus only. Last, a
+/// split entry whose last part never came (a hook that died mid-send) must read as incomplete,
+/// with Vox's "[Incomplete activity …]" mark on its line, whichever harness wrote it. Mutant:
+/// the line mark taken out of `session_view::lines` (red: the prompt reads as if whole).
 #[test]
 #[cfg(feature = "optional-proofs")]
 #[ignore = "optional real full-disk journey; run in release with optional-proofs"]
@@ -2560,6 +2563,76 @@ fn a_full_room_recovers_and_keeps_its_session_entries() {
             "PRODUCT: recovered room still refused a post: {out}{err}"
         );
         println!("[proof] room recovered without restarting; held entry reached its Session: {seen}{status}");
+        // A hook that dies after sending the first two of a long prompt's three parts (its turn
+        // timed out, it was killed): the apparatus speaks the hook's own daemon request. Those
+        // parts are saved; the entry must read as incomplete, not as a prompt that simply ends.
+        // Its first part is longer than a line shows, so the line itself must say so.
+        let texts = [
+            format!("SPLIT-PROMPT-PART-1 {}", "x".repeat(400)),
+            "SPLIT-PROMPT-PART-2".to_owned(),
+        ];
+        let parts = texts
+            .iter()
+            .zip(1..)
+            .map(|(text, i)| {
+                serde_json::json!({"v": 1, "session": SESSION, "kind": "user", "ts": 1,
+                    "text": text, "part": [i, 3]})
+                .to_string()
+            })
+            .collect::<Vec<_>>();
+        let sent = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("APPARATUS: runtime")
+            .block_on(async {
+                vox_core::node::daemonipc::DaemonClient::open(&w.data.join(".daemon/vox.sock"))
+                    .await?
+                    .request(vox_core::node::daemonipc::DaemonRequest::SessionActivity {
+                        node: vox_core::node::paths::NodeName::parse(AGENT)
+                            .expect("APPARATUS: node"),
+                        session: SESSION.into(),
+                        bodies: parts,
+                        call: None,
+                    })
+                    .await
+            });
+        assert!(
+            matches!(
+                sent,
+                Ok(vox_core::node::daemonipc::DaemonFrame::SessionActivity(
+                    vox_core::node::daemonipc::SessionAdmission::Committed { .. }
+                ))
+            ),
+            "APPARATUS: the dying hook's parts were not committed: {sent:?}"
+        );
+        // Both saved parts are read as one prompt (its index may still be catching up with the
+        // write; Details show the whole text), and its line says it is incomplete.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (ok, shown, err) = w.vox(
+                AGENT,
+                &["room", "session", &room, SESSION, "--details"],
+                None,
+            );
+            if ok && shown.contains("xSPLIT-PROMPT-PART-2") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PRODUCT: the saved parts of an unfinished prompt were not read as one: {shown}{err}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let (ok, shown, err) = w.vox(AGENT, &["room", "session", &room, SESSION], None);
+        let line = shown
+            .lines()
+            .find(|line| line.contains("SPLIT-PROMPT-PART-1"))
+            .unwrap_or_default();
+        assert!(
+            ok && line.contains("[Incomplete activity: one or more parts are unavailable]"),
+            "PRODUCT: a prompt missing its last part read as if whole: line={line:?}; session={shown}{err}"
+        );
+        println!("[proof] a split entry missing its last part reads as incomplete: {line}");
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let shown = screen.lock().unwrap().screen().contents();

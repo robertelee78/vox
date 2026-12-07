@@ -854,6 +854,22 @@ pub fn lines(rows: &[SessionRow], label: &str, names: &dyn Names) -> Vec<Line> {
             }
             _ => "(unknown activity)".to_owned(),
         };
+        // A split entry missing parts (`activity::join`) says so on its line, not only at the end
+        // of a body the line cuts short; a native presentation says it in its status.
+        let incomplete =
+            |e: &Body| e.fields.get("incomplete").and_then(Value::as_bool) == Some(true);
+        let text = if presentation.is_none()
+            && !text.contains(vox_agentcomms::activity::INCOMPLETE)
+            && (incomplete(b)
+                || (!b.reference().is_empty()
+                    && done
+                        .get(b.reference())
+                        .is_some_and(|&i| incomplete(&bodies[i]))))
+        {
+            format!("{text} {}", vox_agentcomms::activity::INCOMPLETE)
+        } else {
+            text
+        };
         out.push(Line {
             id: b.author.id,
             at_millis: b.author.millis,
