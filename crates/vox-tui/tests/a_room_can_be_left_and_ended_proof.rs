@@ -158,7 +158,8 @@ fn unchanged_busy_retry(w: &Worker, args: &[&str]) -> Out {
         // A room still preparing its saved history after a restart refuses and changes nothing.
         let unchanged = said.contains(
             "a previous change to this room is still being applied; this request made no change",
-        ) || said.contains(vox_core::node::api::Fault::GovernanceRefreshing.explain())
+        ) || said
+            .contains(vox_core::node::api::Fault::GovernanceRefreshing.explain())
             || said.contains("that room is preparing its saved history");
         if o.ok || !unchanged || Instant::now() >= deadline {
             return o;
