@@ -17335,14 +17335,18 @@ impl Node {
             crate::node::net::refuse_stream(&mut send, &mut recv);
             return;
         }
-        // What admitted a returning author's own-history recovery, held at every write: its
-        // current membership first (its removal ends it), else the keyring that trusted it.
+        // What admitted this answer, held at every write (`Source::still_admitted`): its current
+        // membership first (its removal ends it), else the keyring that trusted a returning
+        // author, else its departed standing on the Control purpose (its receipt and its own
+        // history, as before). Only the departed-peer mutant is admitted by none of them.
         let recovery = if admitted {
             Some(crate::node::history_stream::Recovery::Member)
         } else if recovery_standing {
             Some(crate::node::history_stream::Recovery::Trusted(
                 self.trust_incarnation,
             ))
+        } else if departure_receipt {
+            Some(crate::node::history_stream::Recovery::Departed)
         } else {
             None
         };

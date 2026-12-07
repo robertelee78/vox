@@ -120,6 +120,11 @@ pub(crate) enum Recovery {
     /// A trusted returning author: the keyring incarnation (stored nonce) `is_trusted` judged it
     /// under. An untrust commits a new one before this node's keyring changes.
     Trusted(Option<[u8; crate::atrest::sek::NONCE_LEN]>),
+    /// An author that left (a departed or returning standing) asking on the Control purpose,
+    /// for its departure's receipt and its own history (ADR-023 RL-8): that standing, with no
+    /// removal applied to it. Every write checks the published snapshot still gives it and the
+    /// removal generation is unchanged.
+    Departed,
 }
 
 /// Run one incoming request with a fixed lifetime. This never asks for another page.

@@ -1118,8 +1118,10 @@ impl Source {
             return Err(Error::Unreachable("history room access changed"));
         }
         // A returning author is served its own history only under what admitted it: as a
-        // member, until its removal (the generation above); as a trusted author, while its
-        // admission's keyring incarnation is still the committed one (an untrust changes
+        // member, or as an author that left asking for its receipt and its own history, until
+        // its removal (the generation above) or a snapshot that no longer gives it that standing
+        // (`snapshot_admits` above, and the Returning standing here); as a trusted author, while
+        // its admission's keyring incarnation is still the committed one (an untrust changes
         // neither the removal generation nor the snapshot's standing); otherwise not at all.
         if self.own_recovery
             && !self.own_head_receipt
@@ -1127,7 +1129,7 @@ impl Source {
             && snapshot.standing(&self.peer) == Some(crate::node::channel::Standing::Returning)
         {
             match self.recovery {
-                Some(super::Recovery::Member) => {}
+                Some(super::Recovery::Member | super::Recovery::Departed) => {}
                 Some(super::Recovery::Trusted(trust))
                     if self
                         .store
