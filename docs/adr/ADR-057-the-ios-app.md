@@ -166,6 +166,36 @@ ruling; this ADR does not propose one.
 
 The decider chooses O-1 after SP-1 and SP-2 are reported.
 
+### What SP-1 and SP-2 found (run 2026-12-07 at `d4b38fdd0`; throwaway apparatus, not a proof)
+
+**SP-1, the phone as its own node.** In an iPhone 17 simulator (iOS 26.5) an embedded `VoxNode`
+joined a room held by a real scratch daemon from its link, read an ask the daemon posted, posted
+text, and posted an answer the daemon read. The answer had to be encoded by hand. A first start,
+which creates the identity, took about 1.0 s; the process peaked at about 308 MB. The node
+printed "network changes are not detected on ios".
+
+What the embedded node lacks for IO-1, by size:
+
+| Missing | Size | Why |
+|---|---|---|
+| Asks, answers and replies | medium | `VoxNode.post` sends text only; the reply rules (parent, thread, tags) live in `VoxClient`, which reads them over the daemon socket |
+| Listing Sessions, driving and approving | large | the selection is private to `vox-core` and drive is sent through the daemon's node socket (`drive_input`) |
+| Daemon trust (ADR-035, ADR-038) | large | the computer identity, its vault, the pairing ceremony and the policy are owned by the daemon process (`crates/vox-tui/src/daemon.rs`); `crates/vox-ffi/src/computer.rs` holds records only |
+| Noticing a change of network | not sized | Wi-Fi to cellular; SP-3 is to observe it |
+
+Per-node trust (`trust`, `untrust`) already works in the embedded node.
+
+**SP-2, the phone as a remote.** The phone's `appOpen` reached the daemon's node and was refused:
+"no-listener". Reading the source: an app stream needs both nodes to trust each other and to be
+members of one room (`crates/vox-core/src/node/app.rs`), so the remote does not avoid room
+admission, which was its one advantage. The daemon client is bound to a local socket and to checks
+of the local user (`crates/vox-core/src/node/daemonipc.rs`); carrying it over a stream is a large
+change with a new question of what a remote peer is authorized to do. The remote also does
+nothing while that computer is off, which IO-2 already rules out for chat.
+
+SP-2 gives no reason to build the remote. What is left of O-1 is whether v0.5.0 needs daemon trust
+in the embedded node (pair once), or ships with the per-node trust it already has.
+
 ## What is deliberately not designed here
 
 The screens. They follow ADR-028 (one experience) once O-1 is ruled, because O-1 decides whether
