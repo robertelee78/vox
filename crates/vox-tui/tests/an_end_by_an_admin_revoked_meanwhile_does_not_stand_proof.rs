@@ -46,10 +46,17 @@
 //! remove` is parked by room under what it waits for and resumed by that wait's end: its room's
 //! save, and its room's fold applying the revocation.
 //! - `an_admin_removal_completes_on_a_quiet_node`: alice removes carol's admin with nothing else
-//!   happening; `vox room admin remove` answers that carol is no longer an admin, and no node lists
-//!   her. Mutants (`VOX_MUTANT_D56_REMOVAL`, read by every daemon of a `test-knobs` build):
-//!   `save-end` (no resume at the removal's room's save end) and `fold` (none at its fold's
-//!   publication), each red on `vox room admin remove` giving alice no answer.
+//!   of hers happening; `vox room admin remove` answers that carol is no longer an admin, and no
+//!   node lists her. Its revocation's fold is made to be still in progress when the removal's
+//!   own save ends, so the removal really waits for it: alice's daemon runs with her governance
+//!   fold held (`VOX_TEST_FOLD_HOLD_FILE`, apparatus) from before the removal until bob's node
+//!   holds the revocation (the removal's save has ended). The held turn ends with nothing owed,
+//!   so once the hold is let go bob posts in the room (apparatus: ordinary news, which marks
+//!   alice's fold owed again); the fold that follows is published, and only that publication
+//!   resumes the removal. Mutants (`VOX_MUTANT_D56_REMOVAL`, read by every daemon of a
+//!   `test-knobs` build): `save-end` (no resume at the removal's room's save end) and `fold`
+//!   (none at its fold's publication), each red on `vox room admin remove` giving alice no
+//!   answer.
 //! - `an_admin_removal_parked_across_the_rooms_end_does_not_stand`: alice's removal of carol is
 //!   held parked (`VOX_TEST_HOLD_ADMIN_REMOVAL_FILE`, apparatus: as a reader's brief hold of the
 //!   room's lock, which the tick retries), alice ends the room meanwhile, and the hold is let go.
@@ -414,25 +421,72 @@ fn carol_an_admin(room: &support::Room) -> String {
 }
 
 #[test]
-#[ignore = "real vox daemons and an anchor, about a minute"]
+#[ignore = "real vox daemons and an anchor, a held fold (test-knobs), about a minute"]
 fn an_admin_removal_completes_on_a_quiet_node() {
+    test_knobs::require(&["VOX_TEST_FOLD_HOLD_FILE"]);
     watchdog::arm();
     let tmp = tempfile::tempdir().expect("APPARATUS: no temp dir");
     let rt = tokio::runtime::Runtime::new().expect("APPARATUS: no runtime");
-    let room = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut room = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rt.block_on(support::room(tmp.path(), &["alice", "bob", "carol"]))
     }))
     .unwrap_or_else(|_| panic!("PRODUCT (staging): the room could not be set up"));
-    let id = room.id.as_str();
-
+    let id = room.id.clone();
+    let id = id.as_str();
     let carol_fp = carol_an_admin(&room);
-    let alice = &room.workers[0];
-    let (out, mut child) = admin_remove(alice, id, &carol_fp, WITHIN);
+
+    // alice's daemon again, able to hold her governance fold (apparatus); armed once her node
+    // has folded everything it holds, so only the removal's own revocation is left unfolded.
+    let hold = tmp.path().join("hold-fold");
+    let hold_s = hold
+        .to_str()
+        .expect("APPARATUS: a UTF-8 temp path")
+        .to_owned();
+    let err = tmp.path().join("alice.daemon.fold.err");
+    let exe = room.workers[0].exe.clone();
+    room.workers[0].restart_daemon_as(&exe, &[("VOX_TEST_FOLD_HOLD_FILE", hold_s.as_str())], &err);
+    let [alice, bob, _] = &room.workers[..] else {
+        unreachable!()
+    };
+    assert!(
+        until(WITHIN, || {
+            let o = alice.vox(None, &["status", "--json"]);
+            o.ok && o.json()["governance_pending"] == false && lists_admin(alice, id, &carol_fp)
+        }),
+        "PRODUCT (staging): alice's restarted daemon never settled its room's governance with \
+         carol an admin"
+    );
+    std::fs::write(&hold, b"").expect("APPARATUS: cannot write the fold hold file");
+    let (out, child) = admin_remove(alice, id, &carol_fp, Duration::ZERO);
+    assert!(
+        out.is_none(),
+        "APPARATUS: alice's removal answered before its fold could be held: {}",
+        out.as_ref().map(said).unwrap_or_default()
+    );
+    // The revocation is written and sent by the removal's save: once bob's node holds it, that
+    // save has ended, with alice's fold of it still held.
+    assert!(
+        until(WITHIN, || !lists_admin(bob, id, &carol_fp)),
+        "PRODUCT (staging): bob's node never held alice's revocation of carol's admin"
+    );
+    let (out, child) = answer(child, Duration::ZERO);
+    assert!(
+        out.is_none(),
+        "APPARATUS: alice's removal answered while her fold was held: the hold did not hold the \
+         fold of its revocation, so the fold wait was not staged: {}",
+        out.as_ref().map(said).unwrap_or_default()
+    );
+    std::fs::remove_file(&hold).expect("APPARATUS: cannot remove the fold hold file");
+    let o = bob.vox(None, &["room", "post", id, "bob, after the fold hold"]);
+    assert!(o.ok, "PRODUCT (staging): bob's `vox room post`: {o:?}");
+    println!("[proof] alice's removal waits for her fold; hold let go and bob posted");
+
+    let (out, mut child) = answer(child, WITHIN);
     let Some(out) = out else {
         let _ = child.kill();
         panic!(
-            "PRODUCT: alice's `vox room admin remove` gave no answer within {WITHIN:?} on a node \
-             with no other traffic: the removal waited for its room's save or its fold and was \
+            "PRODUCT: alice's `vox room admin remove` gave no answer within {WITHIN:?} after its \
+             fold's hold was let go: the removal waited for its room's save or its fold and was \
              never resumed (alice's node lists carol as an admin: {})",
             lists_admin(alice, id, &carol_fp)
         );

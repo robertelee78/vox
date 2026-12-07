@@ -67,35 +67,16 @@ impl Node {
             if self.pending_posts.contains_key(&room) {
                 continue;
             }
-            // A room with nothing a prune could delete begins no save. One whose receiving
-            // keys only expire is looked at once a minute, not every second: an expiry falls
-            // due by the clock alone, and a minute is well inside its retention.
+            // A room with nothing a prune could delete begins no save (ADR-056 D-6.1).
             let owed = match instance.try_lock() {
-                Ok(channel) => self
+                Ok(mut channel) => self
                     .profile
                     .as_ref()
-                    .map(|profile| channel.key_prune_owed(profile.store()))
-                    .unwrap_or(Ok(
-                        crate::node::channel::pending_key_prune::PruneOwed::Nothing,
-                    ))
-                    .unwrap_or(crate::node::channel::pending_key_prune::PruneOwed::Now),
+                    .is_some_and(|profile| channel.key_prune_owed(profile.store()).unwrap_or(true)),
                 Err(_) => continue,
             };
-            match owed {
-                crate::node::channel::pending_key_prune::PruneOwed::Nothing => continue,
-                crate::node::channel::pending_key_prune::PruneOwed::Expiry => {
-                    let at = std::time::Instant::now();
-                    if self
-                        .key_prune_expiry_at
-                        .get(&room)
-                        .is_some_and(|next| *next > at)
-                    {
-                        continue;
-                    }
-                    self.key_prune_expiry_at
-                        .insert(room, at + Duration::from_secs(60));
-                }
-                crate::node::channel::pending_key_prune::PruneOwed::Now => {}
+            if !owed {
+                continue;
             }
             let work = Work {
                 trusted: Arc::clone(&trusted),

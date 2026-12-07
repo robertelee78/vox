@@ -6876,8 +6876,6 @@ pub struct Node {
     /// what changes who holds Drive or what is open there (the room opening, a publication,
     /// a changed governance fold, a trust or Computer policy change), and taken by the tick.
     drive_due: BTreeSet<Digest32>,
-    /// When a room whose receiving keys only expire is next looked at for pruning.
-    key_prune_expiry_at: BTreeMap<Digest32, std::time::Instant>,
     paths: Paths,
     store_recovery: BTreeMap<Digest32, recovery::Retry>,
     store_recovered: BTreeMap<Digest32, String>,
@@ -7863,7 +7861,6 @@ impl Node {
             settling: BTreeSet::new(),
             settle_parked: BTreeSet::new(),
             drive_due: BTreeSet::new(),
-            key_prune_expiry_at: BTreeMap::new(),
             key_backoff: BTreeMap::new(),
             rekey_after: BTreeMap::new(),
             history_after: BTreeMap::new(),

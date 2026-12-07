@@ -338,46 +338,33 @@ impl Completed {
     }
 }
 
-/// What a key prune could find in a room, read without beginning a save (ADR-056 D-6.1).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PruneOwed {
-    /// Nothing a prune could delete.
-    Nothing,
-    /// A superseded generation, a superseded receiving key or retired copies to delete.
-    Now,
-    /// Only receiving keys that a finite retention will expire.
-    Expiry,
-}
-
 impl ChannelState {
-    /// Whether a key prune has anything to look at here. A room with one generation of its
-    /// own key, one receiving key per author and no retired copies has nothing to delete;
-    /// under a finite retention its receiving keys still expire, by the clock.
-    pub(crate) fn key_prune_owed(&self, store: &Store) -> Result<PruneOwed> {
+    /// Whether a key prune has anything to delete here, read without beginning a save
+    /// (ADR-056 D-6.1): a superseded generation of this node's own key, a superseded receiving
+    /// key, or retired release copies. Nothing else is ever deleted: the newest held receiving
+    /// key of each author always stays ([`select_receivers`]), whatever the retention, so a
+    /// room with one receiving key per author owes no prune and is never looked at on a clock.
+    /// The retired release index is read once per open room: nothing writes it any more, so
+    /// once it is found empty it stays empty.
+    pub(crate) fn key_prune_owed(&mut self, store: &Store) -> Result<bool> {
         if self.poisoned.get() || self.chains_advanced {
-            return Ok(PruneOwed::Nothing);
+            return Ok(false);
         }
         let mut authors = BTreeSet::new();
         let superseded = self
             .receivers
             .keys()
             .any(|(author, _)| !authors.insert(*author));
-        if self.key_generations() > 1
-            || superseded
-            || store
+        if self.key_generations() > 1 || superseded {
+            return Ok(true);
+        }
+        if self.retired_releases {
+            self.retired_releases = store
                 .snapshot()?
                 .segment_id_after(&self.channel_id, SegmentKind::ReceiverReleases, None)?
-                .is_some()
-        {
-            return Ok(PruneOwed::Now);
+                .is_some();
         }
-        Ok(
-            if !self.receivers.is_empty() && self.effective_retention() != 0 {
-                PruneOwed::Expiry
-            } else {
-                PruneOwed::Nothing
-            },
-        )
+        Ok(self.retired_releases)
     }
 
     pub(crate) fn prepare_pending_key_prune(
