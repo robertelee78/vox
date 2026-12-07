@@ -2927,6 +2927,44 @@ pub async fn roster(paths: &Paths, room: &str) -> Result<(), AppError> {
     }
 }
 
+/// One page of a room's Sessions, asked again while the room's Sessions move under it (an
+/// author's controls read again, a fold publishing) or its saved history refreshes: a listing
+/// shows what is decided, marked when behind, and does not fail for a view that moved (ADR-056
+/// D-4). Whether it was asked again; the refusal is given unchanged at the client's start
+/// patience. A `--to` selection keeps its own refusal (`sessions::selection`).
+async fn sessions_page_settled(
+    client: &mut IpcClient,
+    channel_id: Digest32,
+    after: Option<Digest32>,
+) -> Result<(Frame, bool), vox_core::error::Error> {
+    let began = std::time::Instant::now();
+    let mut moved = false;
+    loop {
+        let frame = client.sessions_page(channel_id, after).await?;
+        let transient = matches!(&frame, Frame::Error { reason }
+            if reason == vox_core::node::ipc::SESSIONS_CHANGED
+                || reason.contains(vox_core::node::api::HISTORY_REFRESHING));
+        if !transient
+            || sessions_reask_off()
+            || began.elapsed() >= crate::daemon_client::START_WITHIN
+        {
+            return Ok((frame, moved));
+        }
+        moved = true;
+        tokio::time::sleep(crate::daemon_client::NODE_WAIT_POLL).await;
+    }
+}
+
+/// `test-knobs` mutant: a Session listing page torn by a move is not asked again.
+fn sessions_reask_off() -> bool {
+    #[cfg(feature = "test-knobs")]
+    if std::env::var_os("VOX_MUTANT_D56_LISTING_NOT_REASKED").is_some() {
+        eprintln!("test-knobs: VOX_MUTANT_D56_LISTING_NOT_REASKED engaged: a torn Session page is not asked again");
+        return true;
+    }
+    false
+}
+
 /// `vox room sessions` — the room's Sessions (ADR-029 SE-3, SE-5): open ones first, then the
 /// ended ones apart, each labelled as every client labels it
 /// ([`vox_agentcomms::envelope::session_label`]): this node's name for the session's node, the
@@ -2960,21 +2998,24 @@ pub async fn sessions(paths: &Paths, room: &str, json: bool) -> Result<(), AppEr
     for pass in 0..if json { 1 } else { 2 } {
         let mut after = None;
         loop {
-            let (rows, more) = match client.sessions_page(channel_id, after).await {
-                Ok(Frame::SessionsPage {
+            let (reply, moved) = sessions_page_settled(&mut client, channel_id, after)
+                .await
+                .map_err(|e| AppError::Usage(e.to_string()))?;
+            provisional |= moved;
+            let (rows, more) = match reply {
+                Frame::SessionsPage {
                     sessions,
                     more,
                     refreshing: fetching,
                     provisional: behind,
                     ..
-                }) => {
+                } => {
                     refreshing.extend(fetching);
                     provisional |= behind;
                     (sessions, more)
                 }
-                Ok(Frame::Error { reason }) => return Err(AppError::Usage(reason)),
-                Ok(other) => return Err(crate::client::unexpected(&other)),
-                Err(e) => return Err(AppError::Usage(e.to_string())),
+                Frame::Error { reason } => return Err(AppError::Usage(reason)),
+                other => return Err(crate::client::unexpected(&other)),
             };
             // Sessions that moved between pages (a fold publishing, a member joining) leave
             // the listing as read so far, and the rest is read under the new revision: the
