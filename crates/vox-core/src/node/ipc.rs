@@ -6952,7 +6952,10 @@ async fn write_sessions(
             }
         }
         if !whole && cursors.is_none() {
-            if row.can_drive {
+            // A summary is read only for an author whose drive is decided: a refreshing one's
+            // row shows its last decided `can_drive`, and the member is named among
+            // `refreshing`, with no summary until its controls arrive.
+            if row.can_drive && !refreshing.contains(&row.node) {
                 let summary = tokio::select! {
                     answer=handle.session_projection(room,Query::Summary{opening:row.opening,revision:revision.clone()})=>answer,
                     ()=subscriber_gone(stream)=>return Ok(false),
