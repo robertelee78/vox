@@ -6,6 +6,9 @@ use crate::log::feed::Feed;
 type Slot = (Digest32, u64);
 type Feeds = BTreeMap<Digest32, (Feed, u64)>;
 type Generations = Vec<(u64, Option<Stamp>)>;
+/// What a receiver walk deletes, each walked author's first unfinished generation, and the
+/// earliest clock deadline it stopped at.
+type Walk = (Vec<Slot>, BTreeMap<Digest32, u64>, Option<u64>);
 
 /// The receiving-side R14 selection kernel never reads or copies a receiver ratchet.
 /// A missing, nonexpired body stops the proof even though its generation is not known yet.
@@ -17,16 +20,20 @@ type Generations = Vec<(u64, Option<Stamp>)>;
 ///
 /// Also returns, per walked author, the first generation that is not finished: the lowest
 /// unrendered generation in the verified prefix, capped at the newest one. Every generation
-/// below it has all its entries in that prefix, rendered or expired.
+/// below it has all its entries in that prefix, rendered or expired. And the earliest clock
+/// deadline a walk stopped at: a missing body that expires then (`expiry` is `(now, ttl)`).
+/// Every other stop (an entry not received, not rendered, no later generation proved yet)
+/// ends only by a change to the room's entries.
 fn select_receivers(
     held: &BTreeSet<Slot>,
     feeds: &Feeds,
     read: &impl EntryRead,
     mut rendered: impl FnMut(&Digest32) -> Result<bool>,
-    mut expired: impl FnMut(u64) -> bool,
-) -> Result<(Vec<Slot>, BTreeMap<Digest32, u64>)> {
+    expiry: Option<(u64, u64)>,
+) -> Result<Walk> {
     let mut gone = Vec::new();
     let mut finished = BTreeMap::new();
+    let mut until: Option<u64> = None;
     for (author, (feed, head)) in feeds {
         let generations: Vec<u64> = held
             .range((*author, 0)..=(*author, u64::MAX))
@@ -42,8 +49,13 @@ fn select_receivers(
                 break;
             };
             let Some(payload) = entry.payload.as_deref() else {
-                if expired(entry.skeleton.claimed_ms) {
+                let claimed = entry.skeleton.claimed_ms;
+                if expiry.is_some_and(|(now, ttl)| expired_at(claimed, now, ttl)) {
                     continue;
+                }
+                if let Some((_, ttl)) = expiry.filter(|(_, ttl)| *ttl != 0) {
+                    let at = claimed.saturating_add(ttl.saturating_mul(1_000));
+                    until = Some(until.map_or(at, |prior| prior.min(at)));
                 }
                 break;
             };
@@ -76,7 +88,7 @@ fn select_receivers(
                 .map(|chain| (*author, chain)),
         );
     }
-    Ok((gone, finished))
+    Ok((gone, finished, until))
 }
 
 /// The deleted-receiver tombstones within [`SegmentKind::KeyMaterial`] (R1).
@@ -252,6 +264,20 @@ struct Origins {
     generations: Generations,
 }
 
+/// A receiver prune's walk, and the room as it stood when the walk began (ADR-056 D-6.1). A
+/// superseded receiving key the walk kept waits for what stopped it: a change to the room's
+/// entries (an entry received, rendered or removed bumps their commit generation), a receiving
+/// key added, the epoch or the retention, or the clock reaching `until`, when a missing body
+/// it stopped at expires. Until then the room begins no prune save.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReceiversBlocked {
+    epoch: u64,
+    entries: u64,
+    receivers: usize,
+    retention: Option<u64>,
+    until: Option<u64>,
+}
+
 pub(crate) struct Prepared {
     owner: Arc<()>,
     room: Digest32,
@@ -264,6 +290,7 @@ pub(crate) struct Prepared {
     normal: receiver_overlay::Stamp,
     written: (receiver_overlay::Stamp, receiver_overlay::Stamp),
     expiry: Option<(u64, u64)>,
+    entries: u64,
     origins: Option<Origins>,
     origin_error: Option<Error>,
     pin: Option<history::PendingHistoryRead>,
@@ -287,6 +314,8 @@ pub(crate) struct Completed {
     deleted: Option<DeletedReceivers>,
     saved: Saved,
     poison: bool,
+    /// The receiver walk finished: the earliest clock deadline it stopped at, if any.
+    walked: Option<Option<u64>>,
 }
 impl Completed {
     pub(crate) fn can_install(&self, channel: &ChannelState, owner: &Arc<()>) -> bool {
@@ -332,6 +361,13 @@ impl Completed {
                     channel.poison(error);
                 }
             }
+            channel.receivers_blocked = self.walked.map(|until| ReceiversBlocked {
+                epoch: self.pending.epoch,
+                entries: self.pending.entries,
+                receivers: self.pending.slots.len().saturating_sub(self.removed.len()),
+                retention: self.pending.expiry.map(|(_, ttl)| ttl),
+                until,
+            });
             channel.release_pending_text(&self.pending.owner, false);
         }
         Ok(self.saved)
@@ -341,21 +377,26 @@ impl Completed {
 impl ChannelState {
     /// Whether a key prune has anything to delete here, read without beginning a save
     /// (ADR-056 D-6.1): a superseded generation of this node's own key, a superseded receiving
-    /// key, or retired release copies. Nothing else is ever deleted: the newest held receiving
-    /// key of each author always stays ([`select_receivers`]), whatever the retention, so a
-    /// room with one receiving key per author owes no prune and is never looked at on a clock.
+    /// key whose last walk is not waiting ([`ReceiversBlocked`]), or retired release copies.
+    /// Nothing else is ever deleted: the newest held receiving key of each author always stays
+    /// ([`select_receivers`]), whatever the retention, so a room with one receiving key per
+    /// author owes no prune and is never looked at on a clock.
     /// The retired release index is read once per open room: nothing writes it any more, so
     /// once it is found empty it stays empty.
-    pub(crate) fn key_prune_owed(&mut self, store: &Store) -> Result<bool> {
+    pub(crate) fn key_prune_owed(&mut self, store: &Store, now: u64) -> Result<bool> {
         if self.poisoned.get() || self.chains_advanced {
             return Ok(false);
         }
+        if self.key_generations() > 1 {
+            return Ok(true);
+        }
         let mut authors = BTreeSet::new();
-        let superseded = self
+        if self
             .receivers
             .keys()
-            .any(|(author, _)| !authors.insert(*author));
-        if self.key_generations() > 1 || superseded {
+            .any(|(author, _)| !authors.insert(*author))
+            && !self.receivers_waiting(now)
+        {
             return Ok(true);
         }
         if self.retired_releases {
@@ -365,6 +406,22 @@ impl ChannelState {
                 .is_some();
         }
         Ok(self.retired_releases)
+    }
+
+    /// Whether this room's superseded receiving keys wait for what stopped their last walk
+    /// ([`ReceiversBlocked`]): nothing it was taken over has changed and its deadline, if it
+    /// has one, has not come.
+    fn receivers_waiting(&self, now: u64) -> bool {
+        self.receivers_blocked.is_some_and(|blocked| {
+            blocked.epoch == self.epoch
+                && blocked.entries == self.entries.commit_generation()
+                && blocked.receivers == self.receivers.len()
+                && blocked.retention
+                    == self
+                        .governance_display_current(now)
+                        .then(|| self.effective_retention())
+                && blocked.until.is_none_or(|until| now < until)
+        })
     }
 
     pub(crate) fn prepare_pending_key_prune(
@@ -454,8 +511,9 @@ impl ChannelState {
         let written =
             receiver_overlay::written_stamps(&store.snapshot()?, &self.sek, &self.channel_id)?;
         let expiry = self
-            .governance_display_current(self.now_hint)
-            .then_some((self.now_hint, self.effective_retention()));
+            .governance_display_current(now.get())
+            .then_some((now.get(), self.effective_retention()));
+        let entries = self.entries.commit_generation();
         let index = self.entries.fork_reader();
         let pin = self.reserve_pending_write(store, Arc::clone(&owner))?;
         Ok(Some(Prepared {
@@ -470,6 +528,7 @@ impl ChannelState {
             normal,
             written,
             expiry,
+            entries,
             origins,
             origin_error,
             pin: Some(pin),
@@ -510,6 +569,7 @@ impl Prepared {
             }
         }
         let mut writing = false;
+        let mut until = None;
         let receiver_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.sek.with(|sek| -> Result<()> {
                 let snapshot = Arc::new(store.snapshot()?);
@@ -517,16 +577,14 @@ impl Prepared {
                     .index
                     .read_snapshot(Arc::clone(&snapshot), sek, &self.room)?;
                 let rendered = self.index.render_snapshot(snapshot, sek, &self.room)?;
-                let (mut gone, finished) = select_receivers(
+                let (mut gone, finished, stopped) = select_receivers(
                     &self.slots,
                     &self.feeds,
                     &read,
                     |hash| rendered.fact(hash).map(|fact| fact.is_some()),
-                    |claimed| {
-                        self.expiry
-                            .is_some_and(|(now, ttl)| expired_at(claimed, now, ttl))
-                    },
+                    self.expiry,
                 )?;
+                until = stopped;
                 if gone.is_empty() {
                     return Ok(());
                 }
@@ -606,10 +664,14 @@ impl Prepared {
             })
         }))
         .unwrap_or_else(|_| Err(Error::Profile("receiver pruning worker stopped")));
-        if let Err(error) = receiver_result {
-            poison |= writing;
-            saved.result = Err(error);
-        }
+        let walked = match receiver_result {
+            Ok(()) => Some(until),
+            Err(error) => {
+                poison |= writing;
+                saved.result = Err(error);
+                None
+            }
+        };
         if let Some(origins) = self.origins.as_ref().filter(|_| !poison) {
             writing = false;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -668,6 +730,7 @@ impl Prepared {
             deleted,
             saved,
             poison,
+            walked,
         }
     }
 }

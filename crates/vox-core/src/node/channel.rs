@@ -1182,6 +1182,8 @@ pub struct ChannelState {
     /// The retired receiver-release index (segment kind 18) may still hold copies: true until
     /// [`Self::key_prune_owed`] finds it empty, which it then stays (nothing writes it).
     retired_releases: bool,
+    /// What the last receiver prune's walk waited for (ADR-056 D-6.1).
+    receivers_blocked: Option<pending_key_prune::ReceiversBlocked>,
     receiver_persistence: receiver_overlay::Persistence,
     /// A render backfill was drained while the governance view was refreshing: nothing
     /// rendered, the queue kept; the next governance turn drains it (ADR-038 FX-22, #1007).
@@ -2433,6 +2435,7 @@ impl ChannelState {
             set_aside: SetAside::default(),
             chains_advanced: false,
             retired_releases: true,
+            receivers_blocked: None,
             receiver_persistence: receiver_overlay::Persistence::new(receiver_overlay::digest(
                 None,
             ))?,
@@ -3122,6 +3125,7 @@ impl ChannelState {
             set_aside,
             chains_advanced: false,
             retired_releases: true,
+            receivers_blocked: None,
             receiver_persistence: receiver_overlay::Persistence::new(receiver_base)?,
             backfill_refreshing: false,
             backfill_after: None,
@@ -3638,6 +3642,7 @@ impl ChannelState {
             set_aside: SetAside::default(),
             chains_advanced: false,
             retired_releases: true,
+            receivers_blocked: None,
             receiver_persistence: receiver_overlay::Persistence::new(receiver_overlay::digest(
                 None,
             ))?,

@@ -69,10 +69,11 @@ impl Node {
             }
             // A room with nothing a prune could delete begins no save (ADR-056 D-6.1).
             let owed = match instance.try_lock() {
-                Ok(mut channel) => self
-                    .profile
-                    .as_ref()
-                    .is_some_and(|profile| channel.key_prune_owed(profile.store()).unwrap_or(true)),
+                Ok(mut channel) => self.profile.as_ref().is_some_and(|profile| {
+                    channel
+                        .key_prune_owed(profile.store(), now.get())
+                        .unwrap_or(true)
+                }),
                 Err(_) => continue,
             };
             if !owed {
