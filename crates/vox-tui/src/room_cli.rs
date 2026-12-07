@@ -6995,6 +6995,25 @@ fn room_said(id: &Digest32, name: &str) -> String {
     }
 }
 
+/// The rooms where a saved keyring change is still being applied, as `vox status` says them.
+async fn trust_applying(paths: &Paths) -> Result<Vec<String>, String> {
+    let at = crate::client::one_shot(paths).map_err(|e| e.to_string())?;
+    let report = vox_core::node::status::request(&at)
+        .await
+        .map_err(|e| e.to_string())?;
+    let report: serde_json::Value = serde_json::from_str(&report).map_err(|e| e.to_string())?;
+    Ok(report["rooms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|room| room["trust_applying"] == true)
+        .filter_map(|room| {
+            let id = b32_decode(room["id"].as_str()?, "room").ok()?;
+            Some(room_said(&id, room["name"].as_str().unwrap_or_default()))
+        })
+        .collect())
+}
+
 /// The rooms this node holds open that `member` is in, as `(id, name)`. A closed room's members
 /// are not known until it opens, so it is not named.
 async fn rooms_with(client: &mut IpcClient, member: &Digest32) -> Vec<(Digest32, String)> {
@@ -7443,6 +7462,17 @@ pub async fn trust_remove(paths: &Paths, target: Digest32) -> Result<(), AppErro
                 crate::ident::author_id(&target)
             );
             println!("     your sender key is rotated and everyone still trusted is re-keyed");
+            // A room whose attempt was refused is retried by the node: saved, not failed.
+            match trust_applying(paths).await {
+                Ok(rooms) if rooms.is_empty() => {}
+                Ok(rooms) => println!(
+                    "     saved, and still being applied in {}: your posts there wait for it; `vox status` says when it is done",
+                    listed(&rooms, "")
+                ),
+                Err(e) => println!(
+                    "     whether every room has applied it is for `vox status` to say: {e}"
+                ),
+            }
             let (cut, open) = cut_since(paths, sessions).await;
             println!("     cut: {}", listed(&cut, "none was open"));
             if !open.is_empty() {

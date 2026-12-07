@@ -78,6 +78,15 @@ impl ChannelState {
         self.has_left(&self.me()) || self.trust_reconciled_generation >= generation
     }
 
+    /// The node's latest trust generation this room has applied: every one, once this node left.
+    pub(crate) fn trust_reconciled_through(&self) -> u64 {
+        if self.has_left(&self.me()) {
+            u64::MAX
+        } else {
+            self.trust_reconciled_generation
+        }
+    }
+
     pub(crate) fn mark_trust_reconciled(&mut self, generation: u64) {
         self.trust_reconciled_generation = generation;
         self.trust_failed_generation = None;
