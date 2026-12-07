@@ -7122,17 +7122,19 @@ struct LostRest {
     next: (u64, u64),
 }
 
-/// Whether `item`, held for `key`, is the next part of a split entry a hold cut.
+/// Whether a part held for `key` for `room` and `native`, with `split`, is the next part of a
+/// split entry a hold cut.
 fn continues_lost(
     lost: &std::collections::VecDeque<LostRest>,
     key: &SessionKey,
-    item: &HeldItem,
+    (room, native): (Digest32, &Option<Arc<crate::wake::Session>>),
+    split: Option<&SplitPart>,
 ) -> bool {
-    item.split.as_ref().is_some_and(|(split, part)| {
+    split.is_some_and(|(split, part)| {
         lost.iter().any(|rest| {
             rest.key == *key
-                && rest.room == item.room
-                && rest.native == item.native
+                && rest.room == room
+                && rest.native == *native
                 && rest.split == *split
                 && rest.next == *part
         })
@@ -7353,6 +7355,22 @@ impl SessionHolds {
         // A loss notice belongs to the room whose items were lost. Refuse a new batch if
         // overflowing it would need a second room's loss report while the first cannot save;
         // never reveal old-room activity metadata in the new room or grow a report per move.
+        // The same holds for a later part of an entry lost earlier: it joins only a loss of its
+        // own room and registration.
+        if let Some(loss) = self.sessions.get(&key).and_then(|held| held.loss.as_ref()) {
+            if (loss.room != room || loss.native != native)
+                && bodies.iter().any(|body| {
+                    continues_lost(
+                        &self.lost,
+                        &key,
+                        (room, &native),
+                        take_split(body.clone(), registration).1.as_ref(),
+                    )
+                })
+            {
+                return SessionAdmission::Refused("a later part of an entry lost earlier cannot join another room's or registration's unsaved loss; this batch was not retained".into());
+            }
+        }
         if let Some(held) = self.sessions.get(&key) {
             let mut must_drop = prior.saturating_add(added).saturating_sub(HELD_BYTES);
             let mut must_drop_items = (prior_count + bodies.len()).saturating_sub(HELD_ITEMS);
@@ -7420,9 +7438,20 @@ impl SessionHolds {
                 scan = protected;
                 0
             } else {
-                match (scan..held.items.len())
-                    .find(|&at| continues_lost(&self.lost, &key, &held.items[at]))
-                {
+                match (scan..held.items.len()).find(|&at| {
+                    let item = &held.items[at];
+                    // Never into another room's or registration's loss (refused above for
+                    // a new batch; an earlier held part stays, and reads as incomplete).
+                    held.loss
+                        .as_ref()
+                        .is_none_or(|loss| loss.room == item.room && loss.native == item.native)
+                        && continues_lost(
+                            &self.lost,
+                            &key,
+                            (item.room, &item.native),
+                            item.split.as_ref(),
+                        )
+                }) {
                     Some(at) => {
                         scan = at;
                         at
