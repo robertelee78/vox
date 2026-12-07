@@ -453,39 +453,14 @@ impl ChannelState {
                 refreshing.insert(author);
                 continue;
             }
-            let announced = self.floor_author(view.transaction(), &author)?.announced;
-            let newest = match announced {
-                Some(generation) => Some(generation),
-                None => match self.legacy_drive_generation_in(view.snapshot(), &author) {
-                    Ok(generation) => generation,
-                    Err(Error::StreamRefused("Session control facts are refreshing")) => {
-                        refreshing.insert(author);
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                },
-            };
-            // This node drives the author's Sessions while the author has not changed its key
-            // away from it (ADR-029 CL-3, SC-2b): it holds the newest generation, or the author's
-            // signed floor names it at that generation (committed before the release is sent),
-            // so keeping drive while another member loses it is never shown lost and regained.
-            // A key-package still to be opened says nothing by itself: it may carry a
-            // generation the author has since changed away from this node.
-            let kept = match newest {
-                None => true,
-                Some(generation) => {
-                    self.drive.receivers.contains_key(&(author, generation))
-                        || super::floor_index::newest_names(
-                            view.snapshot(),
-                            &self.sek,
-                            &self.channel_id,
-                            (&author, &me),
-                            generation,
-                        )?
+            match self.drive_kept_in(view, &author)? {
+                Some(true) => {
+                    known.insert(author);
                 }
-            };
-            if kept {
-                known.insert(author);
+                Some(false) => {}
+                None => {
+                    refreshing.insert(author);
+                }
             }
         }
         known.insert(me);
@@ -493,6 +468,47 @@ impl ChannelState {
             known.into_iter().collect(),
             refreshing.into_iter().collect(),
         ))
+    }
+
+    /// Whether this node drives `author`'s Sessions by the control facts committed here; none
+    /// while those facts are refreshing. For an author whose newer controls have not arrived,
+    /// it is the answer last decided, which a listing shows (ADR-056 D-4): never an unknown
+    /// shown as a no. Admission decides only by [`Self::drive_from_known_view`].
+    fn drive_kept_in(
+        &self,
+        view: &super::super::entry_store::RenderView<'_>,
+        author: &Digest32,
+    ) -> Result<Option<bool>> {
+        let announced = self.floor_author(view.transaction(), author)?.announced;
+        let newest = match announced {
+            Some(generation) => Some(generation),
+            None => match self.legacy_drive_generation_in(view.snapshot(), author) {
+                Ok(generation) => generation,
+                Err(Error::StreamRefused("Session control facts are refreshing")) => {
+                    return Ok(None)
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        // This node drives the author's Sessions while the author has not changed its key
+        // away from it (ADR-029 CL-3, SC-2b): it holds the newest generation, or the author's
+        // signed floor names it at that generation (committed before the release is sent),
+        // so keeping drive while another member loses it is never shown lost and regained.
+        // A key-package still to be opened says nothing by itself: it may carry a
+        // generation the author has since changed away from this node.
+        Ok(Some(match newest {
+            None => true,
+            Some(generation) => {
+                self.drive.receivers.contains_key(&(*author, generation))
+                    || super::floor_index::newest_names(
+                        view.snapshot(),
+                        &self.sek,
+                        &self.channel_id,
+                        (author, &self.me()),
+                        generation,
+                    )?
+            }
+        }))
     }
 
     /// An opaque change token, including private-only inputs and room reincarnation.
@@ -1158,6 +1174,16 @@ impl ChannelState {
                         id
                     }
                 };
+                // An author whose newer controls have not arrived is shown as last decided:
+                // a member who keeps drive is not shown losing it for that moment. This node
+                // holds a key of each such author, so one it cannot decide yet stays drivable.
+                let mut drivable: std::collections::BTreeSet<Digest32> =
+                    authors.iter().copied().collect();
+                for author in &refreshing {
+                    if self.drive_kept_in(view, author)?.unwrap_or(true) {
+                        drivable.insert(*author);
+                    }
+                }
                 let mut rows = Vec::new();
                 let mut bytes = 0u64;
                 let mut candidate =
@@ -1179,7 +1205,7 @@ impl ChannelState {
                     }
                     bytes = bytes.saturating_add(cost);
                     cursor = id;
-                    let can_drive = authors.contains(&row.node);
+                    let can_drive = drivable.contains(&row.node);
                     rows.push(Row::new(row, can_drive));
                     candidate = next(&read, &listed, cursor, open_only, &mut retired_remaining)?;
                 }
