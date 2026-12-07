@@ -3,12 +3,12 @@
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 [RFC 2119] [RFC 8174] when, and only when, they appear in all capitals, as shown here.
 
 *The phone is its own node. It steers the person's agents and chats with people. While closed it
-is told of new activity by a push from the person's own always-on node. How it meets the person's
-computers is open until two spikes are run.*
+is told of new activity by a push from the person's own always-on node. Each computer trusts the
+phone with one action; the phone joins rooms one at a time.*
 
 - **Status**: Proposed (2026-12-07). Drafted from the decider's answers to three question forms on
   2026-12-07. Nothing here is built. The requirements under "Decided" carry the decider's own
-  answers; "Open" is undecided and MUST NOT be built until he rules on it. This text has not
+  answers, given by question form; "Open" is undecided and MUST NOT be built until he rules on it. This text has not
   itself been put to the decider.
 - **Release**: v0.5.0. "one of the biggest wants that I have for v0.5.0 is iOS app" (the decider,
   2026-12-07).
@@ -98,37 +98,21 @@ Apple's documentation and ran nothing.
   request; v0.5.0 does not ask for it.
 - **IO-15. The lowest iOS version is 27** ("I run 27+"). The build floor of 15.0 in
   `scripts/build-xcframework.sh` is to be raised with the app.
+- **IO-16. The phone is its own node, not a remote** (ruled after SP-1 and SP-2, below). The
+  remote over an app stream is not built.
+- **IO-17. A computer trusts the phone; the phone learns nothing new.** One command, and one
+  button in the Mac app, MUST make every node of that computer trust the phone's node and give
+  it drive. The phone keeps the per-node trust it has today, made easy by scanning a QR code
+  (ADR-028 K-1, K-5). Daemon trust inside the embedded node (ADR-035, ADR-038) is not in v0.5.0.
+- **IO-18. The phone joins rooms one at a time,** from a link, as any member does.
+- **IO-19. Chat first.** The first TestFlight build has rooms, reading, posting, asks and answers,
+  and the push (IO-10). Sessions follow in the same release: from the phone the person MUST be
+  able to approve or reject a prompt, answer a question, type a new prompt, interrupt a turn, and
+  read a Session's transcript (ADR-029 DR-1).
 
 ## Open (undecided; each needs the decider's ruling)
 
-### O-1. How the phone meets the person's computers
-
-The decider is "torn between one and three -- 3 is how Tern works, and it's pretty slick": the
-phone as its own node, or the phone as an extension of a computer. IO-2 settles that it has its own
-node. What is open is how it gets the "pair once" experience.
-
-ADR-035 and ADR-038 may already hold the answer, and the first spike is to find out. Under ADR-038
-FX-1 to FX-4 two of a person's computers meet by one mutual daemon-trust ceremony, "nothing per
-node afterwards"; the app-bound node of one drives the other's nodes that are not app-bound (FX-3);
-and the other's nodes appear under the names their owner gave them (FX-4). If the phone is a
-computer in that sense, whose one node is its app-bound node, then one pairing with each computer
-gives the phone drive over that computer's agent nodes, with no new trust concept. `crates/vox-ffi`
-already carries `src/computer.rs`. What is not known:
-
-- whether the computer identity and pairing of ADR-035 can run inside an embedded node, with no
-  daemon;
-- whether the ceremony can be done from a phone (ADR-028 K-1 and K-5 name QR codes for
-  fingerprints);
-- how the phone gets into the rooms its agents are in. Daemon trust is trust, not membership:
-  each room still has to admit the phone's node.
-
-The alternative, to be spiked beside it: the phone's node opens an app stream (ADR-022) to a
-paired computer and speaks the daemon client protocol over it, so the phone sees that computer's
-rooms and Sessions as that computer's own node does. It needs no room to admit the phone, and it
-reuses `VoxClient` whole. It works only while that computer runs, and it makes the phone act as
-another node, which IO-3 does not obviously permit.
-
-### O-2. Whether one daemon can run the anchor and a member node together
+### O-1. Whether one daemon can run the anchor and a member node together
 
 IO-12 assumes the anchor machine can also run an ordinary member node. That has not been checked;
 SP-4 is to check it in a scratch setup.
@@ -164,7 +148,6 @@ ruling; this ADR does not propose one.
   sandbox to the SP-3 phone when a room it is in gets an entry. Report what the sender had to
   store and what the phone showed.
 
-The decider chooses O-1 after SP-1 and SP-2 are reported.
 
 ### What SP-1 and SP-2 found (run 2026-12-07 at `d4b38fdd0`; throwaway apparatus, not a proof)
 
@@ -193,13 +176,12 @@ of the local user (`crates/vox-core/src/node/daemonipc.rs`); carrying it over a 
 change with a new question of what a remote peer is authorized to do. The remote also does
 nothing while that computer is off, which IO-2 already rules out for chat.
 
-SP-2 gives no reason to build the remote. What is left of O-1 is whether v0.5.0 needs daemon trust
-in the embedded node (pair once), or ships with the per-node trust it already has.
+SP-2 gave no reason to build the remote. The decider ruled IO-16 to IO-19 on these results.
 
 ## What is deliberately not designed here
 
-The screens. They follow ADR-028 (one experience) once O-1 is ruled, because O-1 decides whether
-the phone shows its own rooms, a computer's rooms, or both.
+The screens. They follow ADR-028 (one experience) and are to be designed before the stories that
+build them start.
 
 ## What this ADR is to amend when accepted
 
