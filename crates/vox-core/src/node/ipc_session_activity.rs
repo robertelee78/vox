@@ -1,25 +1,16 @@
 //! Bounded validation before a logical Session reply is emitted. Raw pages keep the
-//! original records accessible; this never rewrites or discards a saved part.
+//! original records accessible; this never rewrites or discards a saved part. A split entry
+//! missing parts is not refused: the reader shows it marked incomplete (`activity::join`).
 
 use super::{ROW_OVERHEAD, SESSION_READ_BYTES, SESSION_READ_LIMIT, SESSION_READ_ROWS};
-use crate::hash::{sha256_concat, Digest32};
 use crate::node::drive::SessionRow;
-use std::collections::BTreeMap;
 
-const INVALID: &str = "this Session activity has incomplete or invalid multipart records; use vox room session ROOM SESSION --raw, then --before ENTRY for older raw pages";
-
-struct Part {
-    group: Digest32,
-    order: (u64, u64, usize),
-    number: u64,
-    total: u64,
-}
+const INVALID: &str = "this Session activity has invalid multipart records; use vox room session ROOM SESSION --raw, then --before ENTRY for older raw pages";
 
 pub(super) struct Preflight {
     logical: bool,
     rows: usize,
     bytes: usize,
-    parts: Vec<Part>,
 }
 
 impl Preflight {
@@ -28,7 +19,6 @@ impl Preflight {
             logical,
             rows: 0,
             bytes: 128,
-            parts: Vec::new(),
         }
     }
 
@@ -82,13 +72,10 @@ impl Preflight {
         {
             return Err(INVALID);
         }
-        let field = |name| {
-            object
-                .get(name)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-        };
-        let kind = field("kind");
+        let kind = object
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
         if !object
             .get(vox_agentcomms::activity::big_field(kind))
             .is_some_and(serde_json::Value::is_string)
@@ -97,49 +84,10 @@ impl Preflight {
             // shape here would silently discard later bytes while presenting a whole row.
             return Err(INVALID);
         }
-        // Match activity::join's key, with exact author/session scope and unambiguous lengths.
-        let reference = field("ref");
-        let group = sha256_concat(&[
-            b"vox/session-reply-parts/v1",
-            &row.author,
-            &(row.session_id.len() as u64).to_be_bytes(),
-            row.session_id.as_bytes(),
-            &(kind.len() as u64).to_be_bytes(),
-            kind.as_bytes(),
-            reference.as_bytes(),
-        ]);
-        let seq = object
-            .get("seq")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        self.parts.push(Part {
-            group,
-            order: (row.created_millis, seq, self.rows),
-            number,
-            total,
-        });
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> Result<usize, &'static str> {
-        // session_view::of_session uses created time then seq, with stable input order for ties.
-        // Keep only these bounded coordinates, never the bodies, across the preflight pass.
-        self.parts.sort_by_key(|part| part.order);
-        let mut open: BTreeMap<Digest32, (u64, u64)> = BTreeMap::new();
-        for part in self.parts {
-            let (next, total) = open.get(&part.group).copied().unwrap_or((1, part.total));
-            if part.number != next || part.total != total {
-                return Err(INVALID);
-            }
-            if part.number == part.total {
-                open.remove(&part.group);
-            } else {
-                open.insert(part.group, (part.number + 1, part.total));
-            }
-        }
-        if !open.is_empty() {
-            return Err(INVALID);
-        }
-        Ok(self.rows)
+    pub(super) fn finish(self) -> usize {
+        self.rows
     }
 }

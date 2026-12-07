@@ -2011,8 +2011,10 @@ impl Router {
     }
     /// Save this turn's registration of `session`. A Session registered already keeps its saved
     /// record when this rewrite cannot be written (a full disk): its activity is then held, not
-    /// dropped, while its room cannot save (ADR-034 SR-4). A new Session, and an OMP one (its
-    /// admissions are fenced on the saved record), is refused.
+    /// dropped, while its room cannot save (ADR-034 SR-4). An OMP Session's admissions are fenced
+    /// on its saved record, so it keeps it only when this turn routes exactly as that record
+    /// does (endpoint, token, mirror, attention route and OMP fence): an OMP that reopened with
+    /// new credentials is refused, as a new Session is.
     fn save_registration(
         node: &NodeName,
         paths: &Paths,
@@ -2021,7 +2023,16 @@ impl Router {
         let Err(why) = crate::wake::store_checked(paths, session) else {
             return Ok(());
         };
-        if session.harness != "omp" && paths.session_file(&session.session).is_file() {
+        let stands = crate::wake::registration(paths, &session.session).is_some_and(|saved| {
+            session.harness != "omp"
+                || (saved.harness == "omp"
+                    && saved.endpoint == session.endpoint
+                    && saved.token == session.token
+                    && saved.mirror == session.mirror
+                    && saved.attention == session.attention
+                    && saved.omp_fence == session.omp_fence)
+        });
+        if stands {
             eprintln!(
                 "vox daemon: {node}: session {}: this turn's registration was not saved, the \
                  earlier one stands: {why}",
@@ -4382,6 +4393,16 @@ impl Router {
         if !matches!(result, SessionAdmission::Held(_)) {
             return result;
         }
+        // Parts of an entry a hold lost were dropped from this batch: the loss is reported
+        // first, and what remains is written after it, in the background.
+        if held
+            .sessions
+            .get(&key)
+            .is_some_and(|session| session.loss.is_some())
+        {
+            self.inner.session_holds_wake.notify_one();
+            return result;
+        }
         let (reply, received) = tokio::sync::oneshot::channel();
         if !start_session_hold(
             self,
@@ -6512,6 +6533,8 @@ struct SessionHolds {
     blocked_nodes: BTreeMap<NodeName, String>,
     notice_bytes: usize,
     ready: Vec<SessionReceiptFuture>,
+    /// The split entries a hold cut whose later parts are still to come ([`cut_split`]).
+    lost: std::collections::VecDeque<LostRest>,
 }
 #[derive(Default)]
 struct HeldSession {
@@ -6558,16 +6581,16 @@ fn start_session_hold(
     if held.inflight.is_some() || held.unconfirmed_room.is_some() {
         return false;
     }
-    let Some(front) = held.items.front() else {
-        return false;
+    // A loss is reported even with nothing else held (a lost entry's later parts, all dropped).
+    let (room, expected, front_effects) = match (held.loss.as_ref(), held.items.front()) {
+        (Some(loss), front) => (
+            loss.room,
+            loss.native.clone(),
+            front.is_some_and(|front| front.effects.is_some()),
+        ),
+        (None, Some(front)) => (front.room, front.native.clone(), front.effects.is_some()),
+        (None, None) => return false,
     };
-    let front_room = front.room;
-    let expected = held
-        .loss
-        .as_ref()
-        .map_or_else(|| front.native.clone(), |loss| loss.native.clone());
-    let front_effects = front.effects.is_some();
-    let room = held.loss.as_ref().map_or(front_room, |loss| loss.room);
     let notice = held.loss.as_ref().map(|loss| serde_json::json!({
         "v": vox_agentcomms::activity::VERSION, "session": key.1, "kind": "notice",
         "ts": vox_core::transport::quic::unix_now_ms(),
@@ -7076,61 +7099,73 @@ struct HeldLoss {
     last: String,
     why: String,
     native: Option<Arc<crate::wake::Session>>,
-    /// The split entries this loss cut and whose later parts are lost with them, the oldest
-    /// first; at most [`LOST_SPLITS`].
-    rest: std::collections::VecDeque<LostRest>,
     /// How many of `count` the loss notice being written reports (0: none being written), and
     /// the first entry lost after it began: a notice retires only what it said.
     reported: u64,
     later: Option<String>,
 }
 
-/// How many cut split entries one loss follows at once (parallel hooks each cut one). Past it
-/// the oldest is forgotten, and its later parts are kept.
+/// How many cut split entries the holds follow at once, across Sessions (parallel hooks each
+/// cut one). Past it the oldest is forgotten, and its later parts are kept: its entry then reads
+/// as incomplete.
 const LOST_SPLITS: usize = 64;
 
-/// What continues a split entry a hold lost: that split's token (`session_sink::mark_splits`),
-/// its room and registration, and the part that comes next. A part continues it only when all
-/// of these match; another entry's part, the same fields and numbers or not, is not it.
+/// What continues a split entry a hold lost: its Session, that split's token
+/// (`session_sink::mark_splits`), its room and registration, and the part that comes next. A
+/// part continues it only when all of these match; another entry's part, the same fields and
+/// numbers or not, is not it. Followed until its last part, also after the loss was reported.
 struct LostRest {
+    key: (NodeName, String),
     room: vox_core::hash::Digest32,
     native: Option<Arc<crate::wake::Session>>,
     split: String,
     next: (u64, u64),
 }
 
-impl HeldLoss {
-    /// Whether `item` is the next part of a split entry this loss cut.
-    fn continues(&self, item: &HeldItem) -> bool {
-        item.split.as_ref().is_some_and(|(split, part)| {
-            self.rest.iter().any(|rest| {
-                rest.room == item.room
-                    && rest.native == item.native
-                    && rest.split == *split
-                    && rest.next == *part
-            })
+/// Whether `item`, held for `key`, is the next part of a split entry a hold cut.
+fn continues_lost(
+    lost: &std::collections::VecDeque<LostRest>,
+    key: &SessionKey,
+    item: &HeldItem,
+) -> bool {
+    item.split.as_ref().is_some_and(|(split, part)| {
+        lost.iter().any(|rest| {
+            rest.key == *key
+                && rest.room == item.room
+                && rest.native == item.native
+                && rest.split == *split
+                && rest.next == *part
         })
-    }
+    })
+}
 
-    /// Follow the split entry `lost` was a part of: its next part is lost too, until its last.
-    fn cut(&mut self, lost: &HeldItem) {
-        let Some((split, (i, n))) = &lost.split else {
-            return;
-        };
-        self.rest.retain(|rest| {
-            !(rest.room == lost.room && rest.native == lost.native && rest.split == *split)
-        });
-        if i < n {
-            if self.rest.len() == LOST_SPLITS {
-                self.rest.pop_front();
-            }
-            self.rest.push_back(LostRest {
-                room: lost.room,
-                native: lost.native.clone(),
-                split: split.clone(),
-                next: (i + 1, *n),
-            });
+/// Follow the split entry `dropped`, held for `key`, was a part of: its next part is lost too,
+/// until its last.
+fn cut_split(
+    lost: &mut std::collections::VecDeque<LostRest>,
+    key: &SessionKey,
+    dropped: &HeldItem,
+) {
+    let Some((split, (i, n))) = &dropped.split else {
+        return;
+    };
+    lost.retain(|rest| {
+        !(rest.key == *key
+            && rest.room == dropped.room
+            && rest.native == dropped.native
+            && rest.split == *split)
+    });
+    if i < n {
+        if lost.len() == LOST_SPLITS {
+            lost.pop_front();
         }
+        lost.push_back(LostRest {
+            key: key.clone(),
+            room: dropped.room,
+            native: dropped.native.clone(),
+            split: split.clone(),
+            next: (i + 1, *n),
+        });
     }
 }
 
@@ -7371,7 +7406,7 @@ impl SessionHolds {
             held.items.push_back(item);
         }
         // A split entry whose earlier part was lost is lost whole: its later parts, held now or
-        // in a later batch, are no readable entry, and a Session read refuses incomplete parts.
+        // in a later batch, are no readable entry (a reader shows such an entry as incomplete).
         // The prefix a physical admission is writing is not touched.
         let protected = held
             .inflight
@@ -7380,14 +7415,14 @@ impl SessionHolds {
             .map_or(0, |flight| flight.count);
         let mut scan = protected;
         loop {
-            let index = if held.bytes > HELD_BYTES || held.items.len() > HELD_ITEMS {
+            let overflow = held.bytes > HELD_BYTES || held.items.len() > HELD_ITEMS;
+            let index = if overflow {
                 scan = protected;
                 0
             } else {
-                let Some(loss) = held.loss.as_ref() else {
-                    break;
-                };
-                match (scan..held.items.len()).find(|&at| loss.continues(&held.items[at])) {
+                match (scan..held.items.len())
+                    .find(|&at| continues_lost(&self.lost, &key, &held.items[at]))
+                {
                     Some(at) => {
                         scan = at;
                         at
@@ -7414,9 +7449,12 @@ impl SessionHolds {
                 count: 0,
                 first: named.clone(),
                 last: String::new(),
-                why: why.clone(),
+                why: if overflow {
+                    why.clone()
+                } else {
+                    "the earlier parts of their entries were lost".into()
+                },
                 native: old.native.clone(),
-                rest: std::collections::VecDeque::new(),
                 reported: 0,
                 later: None,
             });
@@ -7425,8 +7463,12 @@ impl SessionHolds {
                 loss.later = Some(named.clone());
             }
             loss.last = named;
-            loss.cut(&old);
-            eprintln!("vox daemon: {}: session {}: lost {} held entries, from {} through {}; its bounded hold filled while {}", key.0, key.1, loss.count, loss.first, loss.last, loss.why);
+            cut_split(&mut self.lost, &key, &old);
+            if overflow {
+                eprintln!("vox daemon: {}: session {}: lost {} held entries, from {} through {}; its bounded hold filled while {}", key.0, key.1, loss.count, loss.first, loss.last, loss.why);
+            } else {
+                eprintln!("vox daemon: {}: session {}: lost {} held entries, from {} through {}; the latest is a later part of an entry whose earlier parts were lost", key.0, key.1, loss.count, loss.first, loss.last);
+            }
         }
         held.items.shrink_to_fit();
         SessionAdmission::Held(why)

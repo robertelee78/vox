@@ -6620,21 +6620,7 @@ async fn write_session_activity(
             None => break,
         }
     }
-    let count = match preflight.finish() {
-        Ok(count) => count,
-        Err(reason) => {
-            found_frame(
-                stream,
-                &Frame::Error {
-                    reason: reason.into(),
-                }
-                .to_bytes(),
-                writing,
-            )
-            .await?;
-            return Ok(true);
-        }
-    };
+    let count = preflight.finish();
     let Reply::Validated = answer!(Query::Validate { plan: plan.clone() }) else {
         return Err(Error::MalformedIpc(
             "unexpected Session activity validation",
