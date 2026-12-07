@@ -823,6 +823,7 @@ impl Node {
             Continuation::Leave(next) => next.take_authored_wait(),
             _ => None,
         };
+        let own_trust = matches!(&continuation, Continuation::Governance(next) if next.is_trust());
         let cancellation = leave_work.then(|| watch::channel(false));
         let mut leave_cancelled = cancellation.as_ref().map(|(_, changed)| changed.clone());
         let leave_cancel = cancellation.map(|(cancel, _)| cancel);
@@ -920,7 +921,23 @@ impl Node {
                 }
             };
             let held = Arc::clone(&lifetime);
+            #[cfg(feature = "test-knobs")]
+            let trust_projection = own_trust && matches!(&work, Work::Projection(_));
             let saved = tokio::task::spawn_blocking(move || {
+                // `VOX_TEST_HOLD_TRUST_PROJECTION_FILE` (proof apparatus): while the named file
+                // exists, a room's part of this node's own trust change stops before the
+                // governance projection it refreshes looks at the room, and says so in
+                // `<file>.engaged`.
+                #[cfg(feature = "test-knobs")]
+                if let Some(path) = std::env::var_os("VOX_TEST_HOLD_TRUST_PROJECTION_FILE")
+                    .map(std::path::PathBuf::from)
+                    .filter(|path| trust_projection && path.exists())
+                {
+                    let _ = std::fs::write(path.with_extension("engaged"), "projection held");
+                    while path.exists() {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
                 let input_owner = Arc::clone(&worker_owner);
                 // Ruling condition 4: this node's own trust and consent changes (a withdrawal and
                 // the key change it owes among them) and Session maintenance get the room's next
@@ -928,15 +945,17 @@ impl Node {
                 // before they first look, until they hold it, so an entry admission operation
                 // stands aside (`history_stream::source`); and they wait for an unfinished
                 // history publication to end, whose own step goes on meanwhile, rather than
-                // being refused by it.
+                // being refused by it. So does every step of a room's part of this node's own trust
+                // change, the governance projection it refreshes among them.
                 let mut waiting = original_waiting.or_else(|| {
-                    matches!(
-                        &work,
-                        Work::Trust(_)
-                            | Work::Consent(_)
-                            | Work::Session(_)
-                            | Work::DirectSession(_)
-                    )
+                    (own_trust
+                        || matches!(
+                            &work,
+                            Work::Trust(_)
+                                | Work::Consent(_)
+                                | Work::Session(_)
+                                | Work::DirectSession(_)
+                        ))
                     .then(|| worker_instance.blocking_lock().authored_save_waiting())
                 });
                 let (prepared, input_epoch, input_instance) = loop {

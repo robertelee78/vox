@@ -240,6 +240,10 @@ impl<L> Continuation<L> {
     pub(super) fn instance(&self) -> &SharedChannel {
         &self.instance
     }
+    /// A room's part of this node's own trust change.
+    pub(super) fn is_trust(&self) -> bool {
+        matches!(self.after, After::Trust { .. })
+    }
     pub(super) fn is_preparation(&self) -> bool {
         matches!(
             self.after,
