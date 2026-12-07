@@ -3307,7 +3307,7 @@ async fn tell(c: &Connection) -> Result<()> {
             // A returning author that is not a member is told only this node's row of its own
             // author: its own public history, nothing else of the room.
             let member = snapshot.is_member(&c.peer);
-            let news = c.holdings.beyond(
+            let mut news = c.holdings.beyond(
                 c.room,
                 c.peer,
                 c.conn.serial(),
@@ -3326,6 +3326,20 @@ async fn tell(c: &Connection) -> Result<()> {
                             != Some(have.role)
                 },
             );
+            // A loop's first Have always holds a row of the peer's own author, an empty one when
+            // this node holds none of it (a node that joined again holds nothing yet): the peer
+            // hears from it that this node serves the room. A peer whose exchange this node
+            // refused while it did not yet hold the room (a joiner still sealing it) parked until
+            // this node's next Have, and a node holding nothing beyond the peer has no other to
+            // send: the peer would never tell it its rows (ADR-056 D-6.1).
+            if !told.keys().any(|(author, _)| *author == c.peer)
+                && !held.haves().any(|have| have.author == c.peer)
+            {
+                news.push(AuthorHave {
+                    author: c.peer,
+                    ..AuthorHave::default()
+                });
+            }
             if !news.is_empty() {
                 // What is told must be durable: received entries reach the disk first, the
                 // room's debts enumerated afresh for this Holding.
