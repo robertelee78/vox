@@ -81,7 +81,7 @@ const UNSET: [&str; 11] = [
 
 /// The `VOX_*` a run of proofs may set on purpose, kept: each configures the proof process, never
 /// the product (`VOX_PROXY` is set below when the run gives none).
-const RUN_SETTINGS: [&str; 8] = [
+const RUN_SETTINGS: [&str; 9] = [
     "VOX_PROXY",
     "VOX_PROOF_",
     "VOX_MUTANT_",
@@ -90,6 +90,8 @@ const RUN_SETTINGS: [&str; 8] = [
     "VOX_PERF_",
     "VOX_TEST_WATCHDOG_SECS",
     "VOX_JOURNEY_KEEP",
+    // Where a pty driver imports pyte from: the replaced HOME hides a user-site install.
+    "VOX_PYTE_PATH",
 ];
 
 /// Where a `vox` daemon listens for its `.vox` proxy, and the value every proof's child gets unless
