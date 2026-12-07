@@ -134,6 +134,7 @@ pub(crate) async fn serve(
     snapshot: std::sync::Arc<super::channel::RoomSnapshotCell>,
     conn: std::sync::Arc<crate::transport::quic::VoxConnection>,
     place: Box<dyn FnOnce(Place) -> bool + Send>,
+    recovery_trust: Option<Option<[u8; crate::atrest::sek::NONCE_LEN]>>,
 ) -> (Result<Status>, bool) {
     // The one waiter on the asker's stream: it ends the answer if the asker leaves while it is
     // read or written, and confirms a receipt's delivery after the finish (see below).
@@ -180,7 +181,8 @@ pub(crate) async fn serve(
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 None,
             )
-            .serving(snapshot);
+            .serving(snapshot)
+            .recovering_under(recovery_trust);
             let mut io = transport::Transport::new(job);
             let answered = server::answer(
                 &source,

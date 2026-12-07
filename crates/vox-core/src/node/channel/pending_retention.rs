@@ -250,8 +250,13 @@ impl ChannelState {
     }
 
     /// This instance closes (left, locked or dropped): every output still bound to it refuses
-    /// at its next poll, under the emission fence so no poll straddles the closing. Lock order
-    /// as a commit's: the store's writer, if held, then the fence.
+    /// at its next poll, and its published snapshot is revoked, so a peer's answer refuses too
+    /// (`history_stream::Source::still_admitted`). Both under the emission fence, so no poll
+    /// straddles the closing.
+    ///
+    /// Lock order: the store's writer, if held, then the fence exclusive, then the snapshot
+    /// cell's lock. The fence is taken first: an emitter's check takes the cell's lock under the
+    /// fence shared, so waiting for the fence while holding the cell would deadlock.
     pub(crate) fn revoke_retention(&self) {
         let _closing = self
             .emission
@@ -261,6 +266,18 @@ impl ChannelState {
             crate::node::sessionstream::RETENTION_CLOSED,
             std::sync::atomic::Ordering::Release,
         );
+        self.room_snapshot.revoke();
+    }
+
+    /// Revoke this room's published snapshot under the emission fence (lock order as
+    /// [`Self::revoke_retention`]): a poll of a peer's answer comes wholly before the revocation
+    /// or refuses after it.
+    pub(crate) fn revoke_room_snapshot(&self) {
+        let _revoking = self
+            .emission
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.room_snapshot.revoke();
     }
 }
 

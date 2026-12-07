@@ -1028,6 +1028,14 @@ impl<'a, 'store> Write<'a, 'store> {
         key: session_tree::Key,
         value: Option<u64>,
     ) -> Result<()> {
+        // A change of who is removed advances the removal generation in the same batch, so a
+        // write held for a peer (`history_stream::Source::still_admitted`) sees it at its next
+        // poll, even when a bounded fold commits here and leaves the rest of its walk for later.
+        if matches!(table, Table::CurrentRemoved)
+            && self.get(table, &key)?.is_some() != value.is_some()
+        {
+            self.advance_removal_generation()?;
+        }
         let root = self.set_root(self.header.roots[table as usize], key, value)?;
         self.header.roots[table as usize] = root;
         if matches!(table, Table::Dirty) && value.is_some() {

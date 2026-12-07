@@ -2301,6 +2301,8 @@ async fn answer_off_actor(
                 placed
             }
         }),
+        // Only a member is answered here: no recovery was admitted.
+        None,
     );
     let task = tokio::spawn(serve);
     serving.running(channel_id, token, task.abort_handle());
@@ -17420,6 +17422,9 @@ impl Node {
         let tx = self.net_tx.clone();
         let holdings = Arc::clone(&self.history_holdings);
         let budget = Arc::clone(&self.history_budget);
+        // The incarnation of the keyring `is_trusted` admitted the recovery under: a later
+        // untrust commits a new one before this node's keyring changes.
+        let recovery_trust = self.trust_incarnation;
         let task = tokio::spawn(async move {
             let (result, moved) = crate::node::history_stream::serve(
                 shared,
@@ -17437,6 +17442,8 @@ impl Node {
                 conn,
                 // The actor counted this answer in the port's inbound attempts before it.
                 Box::new(|_| true),
+                // A recovery is bound to the keyring its admission trusted the peer under.
+                limited_recovery.then_some(recovery_trust),
             )
             .await;
             let _ = tx

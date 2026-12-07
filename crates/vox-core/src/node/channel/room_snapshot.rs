@@ -320,7 +320,7 @@ impl ChannelState {
         let keeps = poison_keeps_snapshot(&self.channel_id, !self.poisoned.get());
         self.poisoned = Poisoned(true);
         if !keeps {
-            self.room_snapshot.revoke();
+            self.revoke_room_snapshot();
         }
     }
 

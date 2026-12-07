@@ -3012,7 +3012,10 @@ impl Batch<'_> {
             // Exclusive only for the instant the commit becomes visible: an emitter's check
             // and poll ([`Store::emission`]) come wholly before it or wholly after it and what
             // it publishes.
-            let _visible = store.emission.write().unwrap_or_else(PoisonError::into_inner);
+            let _visible = store
+                .emission
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let committed = txn.commit();
             if let Some((to, generation)) = retention {
                 // A commit can fail after redb made it visible (its reclamation runs after the

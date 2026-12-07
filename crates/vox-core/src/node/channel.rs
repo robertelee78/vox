@@ -1373,7 +1373,6 @@ impl Drop for ChannelState {
         if let Some(resource) = &self.history_read {
             resource.revoke();
         }
-        self.room_snapshot.revoke();
         self.sek.lock_now();
     }
 }
@@ -7974,7 +7973,6 @@ impl ChannelState {
         if let Some(resource) = &self.history_read {
             resource.revoke();
         }
-        self.room_snapshot.revoke();
         self.sek.lock_now();
         self.continuity_key.lock_now();
         self.history_publication_changed.notify_waiters();

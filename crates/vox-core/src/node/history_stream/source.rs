@@ -93,6 +93,11 @@ pub(super) struct Source {
     /// The earliest deadline of a body this answer carries, and the retention generation it
     /// was reckoned under (ADR-056 D-5): shared by the answer's clones, checked at each write.
     until: Arc<std::sync::Mutex<Option<crate::node::sessionstream::Expiring>>>,
+    /// The trust incarnation (stored keyring nonce) a returning author's own-history recovery
+    /// was admitted under (`Node::start_bounded_inbound`): `None` when this answer was not
+    /// admitted as one. A recovery answer's writes stop once the committed keyring differs
+    /// ([`Self::still_admitted`]).
+    recovery_trust: Option<Option<[u8; crate::atrest::sek::NONCE_LEN]>>,
 }
 
 impl Source {
@@ -123,6 +128,7 @@ impl Source {
             retirement_request,
             snapshot: None,
             until: Arc::new(std::sync::Mutex::new(None)),
+            recovery_trust: None,
         }
     }
 
@@ -132,6 +138,16 @@ impl Source {
     /// ([`Self::flush_authors_before_ack`], a changed decline's forget).
     pub(super) fn serving(mut self, snapshot: Arc<RoomSnapshotCell>) -> Self {
         self.snapshot = Some(snapshot);
+        self
+    }
+
+    /// Admitted as a returning author's own-history recovery under the keyring incarnation
+    /// `trust` (see the field).
+    pub(super) fn recovering_under(
+        mut self,
+        trust: Option<Option<[u8; crate::atrest::sek::NONCE_LEN]>>,
+    ) -> Self {
+        self.recovery_trust = trust;
         self
     }
 
@@ -190,14 +206,20 @@ impl Source {
     /// Whether `snapshot`, in memory, still serves the peer: the same epoch, and a standing this
     /// answer serves.
     fn snapshot_admits(&self, snapshot: &RoomSnapshot) -> bool {
-        let peer = &self.peer;
-        let allowed = self.serves(snapshot.standing(peer));
+        let allowed = self.serves(snapshot.standing(&self.peer));
+        snapshot.epoch() == self.epoch && (self.departed_mutant(snapshot) || allowed)
+    }
+
+    /// `sync-departed-peer` (test-knobs): a departed peer is served as before its departure.
+    fn departed_mutant(&self, snapshot: &RoomSnapshot) -> bool {
         #[cfg(feature = "test-knobs")]
-        let mutant =
-            crate::node::computer::fx28_mutant("sync-departed-peer") && snapshot.has_left(peer);
+        return crate::node::computer::fx28_mutant("sync-departed-peer")
+            && snapshot.has_left(&self.peer);
         #[cfg(not(feature = "test-knobs"))]
-        let mutant = false;
-        snapshot.epoch() == self.epoch && (mutant || allowed)
+        {
+            let _ = snapshot;
+            false
+        }
     }
 
     /// One served read: through the room's published snapshot when answering a peer, through
@@ -1082,6 +1104,7 @@ impl Source {
     ///   read: the room's published snapshot still serves the peer, and no removal committed
     ///   since `removal` (each one advances the generation in its commit, which the fence
     ///   orders before or after this whole check and poll);
+    /// - for a returning author's recovery, the keyring incarnation it was admitted under;
     /// - no body it carries is past its deadline or its retention basis
     ///   (`sessionstream::Expiring::check`).
     ///
@@ -1098,6 +1121,27 @@ impl Source {
                 != removal
         {
             return Err(Error::Unreachable("history room access changed"));
+        }
+        // A returning author is served its own history only while it is trusted (its
+        // admission's keyring incarnation is still the committed one): an untrust changes
+        // neither the removal generation nor the snapshot's standing.
+        if self.own_recovery
+            && !self.own_head_receipt
+            && !self.departed_mutant(&snapshot)
+            && snapshot.standing(&self.peer) == Some(crate::node::channel::Standing::Returning)
+        {
+            let Some(trust) = self.recovery_trust else {
+                return Err(Error::Unreachable("history room access changed"));
+            };
+            if self
+                .store
+                .get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                    crate::node::trust::TRUST_META_KEY,
+                )?
+                != trust
+            {
+                return Err(Error::Unreachable("history room access changed"));
+            }
         }
         match &*self.until.lock().unwrap_or_else(|e| e.into_inner()) {
             Some(until) => until.check(now),
