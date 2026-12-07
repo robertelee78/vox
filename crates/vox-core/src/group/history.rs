@@ -337,6 +337,26 @@ impl OriginKeyStore {
         out
     }
 
+    /// The earliest creation time, at or after `cutoff`, of a generation `author` minted for
+    /// `(channel_id, epoch)`: once it is older than the hold, [`Self::oldest_created_since`]
+    /// answers differently.
+    #[must_use]
+    pub fn earliest_created_since(
+        &self,
+        channel_id: &Digest32,
+        epoch: u64,
+        author: &Digest32,
+        cutoff: u64,
+    ) -> Option<u64> {
+        self.records
+            .iter()
+            .filter(|((c, e, _), r)| {
+                c == channel_id && *e == epoch && &r.author_id == author && r.created_at >= cutoff
+            })
+            .map(|(_, r)| r.created_at)
+            .min()
+    }
+
     /// The oldest generation `author` minted for `(channel_id, epoch)` that was created at or
     /// after `cutoff` (milliseconds since the Unix epoch); `None` when every retained one is older. What a bounded
     /// hold (PRD-001 R14) keeps from.
