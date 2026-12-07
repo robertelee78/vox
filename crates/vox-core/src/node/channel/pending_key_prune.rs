@@ -278,6 +278,27 @@ pub(crate) struct ReceiversBlocked {
     until: Option<u64>,
 }
 
+/// An origin decision that kept every retired generation of this node's own key, and what it
+/// was taken over (ADR-056 D-6.1): the trusted set, who is entitled, the trust marks, what each
+/// member is still owed, the room's governance and entries (who left or was removed), its
+/// retention (the hold for someone who has not joined) and the generations held. The room
+/// decides again when one of these changes, or when the clock reaches `until`: the moment the
+/// oldest generation still inside the hold for someone who has not joined leaves it.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct OriginsBlocked {
+    epoch: u64,
+    live: u64,
+    generations: usize,
+    trusted: Arc<BTreeSet<Digest32>>,
+    entries: u64,
+    governance: u64,
+    retention: u64,
+    entitled: BTreeMap<Digest32, (u64, u64)>,
+    trust_marks: BTreeMap<Digest32, super::TrustMark>,
+    outstanding: BTreeMap<Digest32, BTreeSet<u64>>,
+    until: Option<u64>,
+}
+
 pub(crate) struct Prepared {
     owner: Arc<()>,
     room: Digest32,
@@ -376,18 +397,25 @@ impl Completed {
 
 impl ChannelState {
     /// Whether a key prune has anything to delete here, read without beginning a save
-    /// (ADR-056 D-6.1): a superseded generation of this node's own key, a superseded receiving
-    /// key whose last walk is not waiting ([`ReceiversBlocked`]), or retired release copies.
-    /// Nothing else is ever deleted: the newest held receiving key of each author always stays
-    /// ([`select_receivers`]), whatever the retention, so a room with one receiving key per
-    /// author owes no prune and is never looked at on a clock.
+    /// (ADR-056 D-6.1): a superseded generation of this node's own key whose last decision is
+    /// not waiting ([`OriginsBlocked`]), a superseded receiving key whose last walk is not
+    /// waiting ([`ReceiversBlocked`]), or retired release copies. Nothing else is ever deleted:
+    /// the newest held receiving key of each author always stays ([`select_receivers`]),
+    /// whatever the retention, so a room with one receiving key per author owes no prune and is
+    /// never looked at on a clock.
     /// The retired release index is read once per open room: nothing writes it any more, so
     /// once it is found empty it stays empty.
-    pub(crate) fn key_prune_owed(&mut self, store: &Store, now: u64) -> Result<bool> {
+    pub(crate) fn key_prune_owed(
+        &mut self,
+        store: &Store,
+        trusted: &BTreeSet<Digest32>,
+        now: u64,
+    ) -> Result<bool> {
         if self.poisoned.get() || self.chains_advanced {
             return Ok(false);
         }
-        if self.key_generations() > 1 {
+        let generations = self.key_generations();
+        if generations > 1 && !self.origins_waiting(generations, trusted, now) {
             return Ok(true);
         }
         let mut authors = BTreeSet::new();
@@ -424,6 +452,25 @@ impl ChannelState {
         })
     }
 
+    /// Whether this room's retired own generations wait for what kept them at its last
+    /// decision ([`OriginsBlocked`]): nothing it was taken over has changed and its deadline,
+    /// if it has one, has not come.
+    fn origins_waiting(&self, generations: usize, trusted: &BTreeSet<Digest32>, now: u64) -> bool {
+        self.origins_blocked.as_ref().is_some_and(|blocked| {
+            blocked.epoch == self.epoch
+                && blocked.live == self.sender.chain_id()
+                && blocked.generations == generations
+                && *blocked.trusted == *trusted
+                && blocked.entries == self.entries.commit_generation()
+                && blocked.governance == self.governance_display.revision
+                && blocked.retention == self.effective_retention()
+                && blocked.entitled == self.entitled
+                && blocked.trust_marks == self.trust_marks
+                && blocked.outstanding == self.outstanding
+                && blocked.until.is_none_or(|until| now < until)
+        })
+    }
+
     pub(crate) fn prepare_pending_key_prune(
         &mut self,
         store: &Arc<Store>,
@@ -440,6 +487,10 @@ impl ChannelState {
         if self.chains_advanced {
             return Ok(None);
         }
+        self.origins_blocked = None;
+        // Set when the decision below kept every retired generation: the clock deadline it
+        // waits for, if any.
+        let mut kept_all: Option<Option<u64>> = None;
         let origins = (|| -> Result<Option<Origins>> {
             if self.key_generations() <= 1 {
                 return Ok(None);
@@ -484,15 +535,46 @@ impl ChannelState {
                 }
             }
             // No origin-key cloning or serialization on a quiet tick, even with many held keys.
-            Ok(generations
+            if generations
                 .iter()
-                .any(|(chain, _)| !needed.keeps(*chain, live))
-                .then_some(Origins {
-                    needed,
-                    live,
-                    generations,
-                }))
+                .all(|(chain, _)| needed.keeps(*chain, live))
+            {
+                // Only the hold for someone who has not joined moves with the clock: it lets go
+                // of a generation once its creation is older than the hold.
+                let hold = self.unjoined_hold_secs().saturating_mul(1_000);
+                kept_all = Some(needed.from.and_then(|_| {
+                    self.origins
+                        .earliest_created_since(
+                            &self.channel_id,
+                            self.epoch,
+                            &self.me(),
+                            now.get().saturating_sub(hold),
+                        )
+                        .map(|created| created.saturating_add(hold).saturating_add(1))
+                }));
+                return Ok(None);
+            }
+            Ok(Some(Origins {
+                needed,
+                live,
+                generations,
+            }))
         })();
+        if let Some(until) = kept_all.filter(|_| origins.is_ok()) {
+            self.origins_blocked = Some(OriginsBlocked {
+                epoch: self.epoch,
+                live: self.sender.chain_id(),
+                generations: self.key_generations(),
+                trusted: Arc::clone(trusted),
+                entries: self.entries.commit_generation(),
+                governance: self.governance_display.revision,
+                retention: self.effective_retention(),
+                entitled: self.entitled.clone(),
+                trust_marks: self.trust_marks.clone(),
+                outstanding: self.outstanding.clone(),
+                until,
+            });
+        }
         let (origins, origin_error) = match origins {
             Ok(origins) => (origins, None),
             Err(error) => (None, Some(error)),

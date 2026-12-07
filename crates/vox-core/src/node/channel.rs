@@ -1184,6 +1184,8 @@ pub struct ChannelState {
     retired_releases: bool,
     /// What the last receiver prune's walk waited for (ADR-056 D-6.1).
     receivers_blocked: Option<pending_key_prune::ReceiversBlocked>,
+    /// What the last origin decision kept this node's retired generations for (ADR-056 D-6.1).
+    origins_blocked: Option<pending_key_prune::OriginsBlocked>,
     receiver_persistence: receiver_overlay::Persistence,
     /// A render backfill was drained while the governance view was refreshing: nothing
     /// rendered, the queue kept; the next governance turn drains it (ADR-038 FX-22, #1007).
@@ -2436,6 +2438,7 @@ impl ChannelState {
             chains_advanced: false,
             retired_releases: true,
             receivers_blocked: None,
+            origins_blocked: None,
             receiver_persistence: receiver_overlay::Persistence::new(receiver_overlay::digest(
                 None,
             ))?,
@@ -3126,6 +3129,7 @@ impl ChannelState {
             chains_advanced: false,
             retired_releases: true,
             receivers_blocked: None,
+            origins_blocked: None,
             receiver_persistence: receiver_overlay::Persistence::new(receiver_base)?,
             backfill_refreshing: false,
             backfill_after: None,
@@ -3643,6 +3647,7 @@ impl ChannelState {
             chains_advanced: false,
             retired_releases: true,
             receivers_blocked: None,
+            origins_blocked: None,
             receiver_persistence: receiver_overlay::Persistence::new(receiver_overlay::digest(
                 None,
             ))?,

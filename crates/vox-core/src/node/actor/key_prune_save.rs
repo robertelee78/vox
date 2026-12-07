@@ -71,7 +71,7 @@ impl Node {
             let owed = match instance.try_lock() {
                 Ok(mut channel) => self.profile.as_ref().is_some_and(|profile| {
                     channel
-                        .key_prune_owed(profile.store(), now.get())
+                        .key_prune_owed(profile.store(), &trusted, now.get())
                         .unwrap_or(true)
                 }),
                 Err(_) => continue,
