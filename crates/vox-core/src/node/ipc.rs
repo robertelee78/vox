@@ -1397,6 +1397,10 @@ pub const ROOM_VIEW_CHUNK_TOO_LARGE: &str =
 /// revision), or since the revision a continuing cursor names. A selection that carries no
 /// revision is read again ([`IpcClient::session_selection`]); a stale cursor starts over.
 pub const SESSIONS_CHANGED: &str = "the room's Sessions changed; refresh the listing";
+/// How long a Session list page is asked again while the room's Sessions move or its saved
+/// history refreshes ([`IpcClient::session_selection`]), and how often.
+pub const SESSION_PAGE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+const SESSION_PAGE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[path = "ipc_governance.rs"]
 mod governance_page;
@@ -11495,13 +11499,19 @@ impl IpcClient {
     /// A Session selection that carries no revision ([`Request::SessionsPage`],
     /// [`Request::SessionsOpenPage`], [`Request::SessionLookup`], [`Request::SessionJoin`]),
     /// asked again while the node refuses it as [`SESSIONS_CHANGED`] because the room's
-    /// Sessions moved: each answer is read under one revision and binds no later request, so a
-    /// torn answer is read again whole, as its words ask, and no caller keeps rows from before
-    /// the change. A refusal that no move of the room's Session selection revision explains is
-    /// answered as it came, so a node that keeps refusing is not asked again for ever. One such
-    /// refusal is a page continuing after a Session that has left its listing (its node left the
-    /// room, or lost Drive for the open page): asking for that cursor again cannot answer, so
-    /// whoever holds the listing's earlier pages starts it over from its first page.
+    /// Sessions moved, or as [`crate::node::api::HISTORY_REFRESHING`] while the room's saved
+    /// history refreshes: a person's listing shows what is decided, marked when behind, and does
+    /// not fail because a view moved under it (ADR-056 D-4). Every reader of a room's Session
+    /// list reads its pages here: the CLI, the TUI and the app. Each answer is read under one
+    /// revision and binds no later request, so a torn answer is read again whole, as its words
+    /// ask, and no caller keeps rows from before the change. A refusal that no move of the
+    /// room's Session selection revision explains is answered as it came, so a node that keeps
+    /// refusing is not asked again for ever; so is any refusal once
+    /// [`SESSION_PAGE_PATIENCE`] has passed. One such refusal is a page continuing after a
+    /// Session that has left its listing (its node left the room, or lost Drive for the open
+    /// page): asking for that cursor again cannot answer, so whoever holds the listing's earlier
+    /// pages starts it over from its first page. A `--to` selection reads its pages without
+    /// this, and refuses a room that moved under it (`sessions::selection`).
     ///
     /// # Errors
     /// The node cannot be reached or answers with a malformed frame, or `req` is not one of
@@ -11514,22 +11524,40 @@ impl IpcClient {
         else {
             return Err(Error::MalformedIpc("not a Session selection"));
         };
+        let refreshing = |reason: &str| reason.contains(crate::node::api::HISTORY_REFRESHING);
+        let began = std::time::Instant::now();
         let mut moved_to = None;
         loop {
             let reply = self.request(req).await?;
             let reply = self.older_daemon(reply);
-            if !matches!(&reply, Frame::Error { reason } if reason == SESSIONS_CHANGED) {
-                return Ok(reply);
-            }
-            let Frame::SessionSelectionRevision { revision } =
-                self.session_selection_revision(*channel_id).await?
-            else {
+            let Frame::Error { reason } = &reply else {
                 return Ok(reply);
             };
-            if moved_to == Some(revision) {
+            if !(reason == SESSIONS_CHANGED || refreshing(reason))
+                || began.elapsed() >= SESSION_PAGE_PATIENCE
+                || crate::node::mp11_mutant(
+                    "VOX_MUTANT_D56_LISTING_NOT_REASKED",
+                    "a Session page torn by a move is not asked again",
+                )
+            {
                 return Ok(reply);
             }
-            moved_to = Some(revision);
+            if reason == SESSIONS_CHANGED {
+                match self.session_selection_revision(*channel_id).await {
+                    Ok(Frame::SessionSelectionRevision { revision }) => {
+                        if moved_to == Some(revision) {
+                            return Ok(reply);
+                        }
+                        moved_to = Some(revision);
+                    }
+                    // The revision itself waits for the refresh: asked again after it.
+                    Ok(Frame::Error { reason }) if refreshing(&reason) => {}
+                    Err(Error::StreamRefused(reason)) if refreshing(reason) => {}
+                    Ok(_) => return Ok(reply),
+                    Err(error) => return Err(error),
+                }
+            }
+            tokio::time::sleep(SESSION_PAGE_POLL).await;
         }
     }
 

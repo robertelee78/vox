@@ -1359,8 +1359,14 @@ impl Node {
         let After::Turn(turn) = &continuation.after else {
             return;
         };
-        let publish =
-            turn.changed || turn.backfilled > 0 || turn.legacy_finished || turn.views_finished;
+        let shown_stale = self
+            .lifetimes_shown_stale(&room, &continuation.instance)
+            .await;
+        let publish = turn.changed
+            || turn.backfilled > 0
+            || turn.legacy_finished
+            || turn.views_finished
+            || shown_stale;
         if turn.ready && (turn.changed || self.governance_work.admin_rosters.contains(&room)) {
             self.adopt_channel_anchors(&room).await;
             self.refresh_network_view().await;
@@ -1774,7 +1780,10 @@ impl Node {
         let After::Sweep(sweep) = &continuation.after else {
             return;
         };
-        let changed = sweep.pruned > 0 || sweep.checkpointed || sweep.applied;
+        let shown_stale = self
+            .lifetimes_shown_stale(&room, &continuation.instance)
+            .await;
+        let changed = sweep.pruned > 0 || sweep.checkpointed || sweep.applied || shown_stale;
         if sweep.checkpointed {
             self.note_local_append(&room);
             // A checkpoint is a source row the fold has yet to take: its producer says so
@@ -1788,6 +1797,24 @@ impl Node {
         if let Some(reply) = reply {
             let _ = reply.send(Outcome::Done);
         }
+    }
+
+    /// Whether the lifetimes in force in `room` differ from those the node's view shows
+    /// (`vox status`): a lengthening's switch or a shortening's install that came with nothing
+    /// else to publish takes effect for a person at once, not when something else publishes.
+    async fn lifetimes_shown_stale(&self, room: &Digest32, instance: &SharedChannel) -> bool {
+        let channel = instance.lock().await;
+        let (retention, steps) = (
+            channel.effective_retention(),
+            channel.effective_step_retention(),
+        );
+        drop(channel);
+        self.view_tx
+            .borrow()
+            .open_channels
+            .iter()
+            .find(|detail| detail.channel_id == *room)
+            .is_some_and(|detail| detail.retention != retention || detail.step_retention != steps)
     }
 
     fn warn_retention_above_room(&mut self, room: Digest32, channel: &ChannelState) {

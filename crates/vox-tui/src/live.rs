@@ -2143,8 +2143,14 @@ impl DaemonCore {
                 after,
             }
         };
-        let answer = until_stopped(&self.rt, &self.stop, conn.client.request(&request))
-            .ok_or("the TUI is stopping")?;
+        // A page torn by the room's Sessions moving under it is asked again, not shown as an
+        // error or an empty list (`IpcClient::session_selection`, ADR-056 D-4).
+        let answer = until_stopped(
+            &self.rt,
+            &self.stop,
+            conn.client.session_selection(&request),
+        )
+        .ok_or("the TUI is stopping")?;
         match self
             .answered(answer)
             .map_err(|e| lost_status(e).message())?
