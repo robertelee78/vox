@@ -8316,7 +8316,7 @@ impl Node {
                 }
                 Some(returned) = self.join_tasks.join_next(), if !self.join_tasks.is_empty() => {
                     self.complete_join_task(returned).await;
-                    self.publish().await;
+                    self.publish_soon();
                     self.schedule().await;
                 }
                 () = post_save_wake.notified() => {
@@ -22723,8 +22723,11 @@ impl Node {
                 .any(|c| c.channel_id != *except && c.name.as_deref() == Some(name))
     }
 
-    /// Owes a publication to a network event: the view is rebuilt once the window closes, or
-    /// sooner by any other publication. Replies never wait on this; a command publishes itself.
+    /// Owes a publication to a network event, or to background work no client waits on (a
+    /// served join, a key-package step that found nothing to deliver): the view is rebuilt
+    /// once the window closes, or sooner by any other publication, so it lags such work by at
+    /// most [`VIEW_COALESCE`]. Replies never wait on this; a command publishes an owed view
+    /// before it runs and its own after.
     fn publish_soon(&mut self) {
         self.view_owed
             .get_or_insert_with(|| tokio::time::Instant::now() + VIEW_COALESCE);

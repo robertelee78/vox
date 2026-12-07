@@ -63,11 +63,12 @@ const CYCLES: usize = 25;
 const MIN_ENTRIES: usize = 280;
 /// The join's work, from the start of the attempt that got in to the read showing the host's post,
 /// less its `solve` and `seal`. The decider's bound (2026-12-06, ADR-054 Amendment 5), lifted
-/// from 4 s: a newcomer admits the room's whole governance history before the host's post.
-const JOIN_BOUND: Duration = Duration::from_secs(10 * DEBUG_SCALE);
+/// from 4 s and then from 10 s: "mostly 1 -- but 12s". A newcomer admits the room's whole
+/// governance history, one entry at a time, before the host's post.
+const JOIN_BOUND: Duration = Duration::from_secs(12 * DEBUG_SCALE);
 /// From the newcomer's `vox room join` returning to its read showing the host's post: the same
 /// bound, since that read waits for the same catch-up.
-const READ_BOUND: Duration = Duration::from_secs(10 * DEBUG_SCALE);
+const READ_BOUND: Duration = Duration::from_secs(12 * DEBUG_SCALE);
 /// Any one of the newcomer's posts while it catches up. Measured: 68 ms with the fix, 8.3 s with
 /// the evaluator rebuilt per entry.
 const POST_BOUND: Duration = Duration::from_secs(2 * DEBUG_SCALE);
