@@ -4697,7 +4697,13 @@ fn copy_small_row_profile(from: &Path, to: &Path) {
         if kind.is_dir() {
             copy_small_row_profile(&entry.path(), &target);
         } else if kind.is_file() {
-            std::fs::copy(entry.path(), target).expect("APPARATUS: copy stopped profile file");
+            // A profile the daemon wrote keeps some files read-only, and a fixture built earlier
+            // stays that way: replace rather than open an existing destination for writing.
+            if target.exists() {
+                std::fs::remove_file(&target).expect("APPARATUS: replace copied profile file");
+            }
+            std::fs::copy(entry.path(), &target)
+                .unwrap_or_else(|e| panic!("APPARATUS: copy stopped profile file {}: {e} meta={:?}", entry.path().display(), std::fs::symlink_metadata(entry.path())));
         }
     }
 }
