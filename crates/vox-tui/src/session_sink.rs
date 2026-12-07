@@ -1436,9 +1436,9 @@ impl Sink {
         node: &NodeName,
         session: &str,
         id: &str,
-        by: &str,
-        alias: &str,
+        answerer: (&str, &str),
         given: Given,
+        authorize: impl FnOnce(&mut dyn FnMut() -> Handed) -> Handed,
     ) -> Handed {
         // Never hold the Session state while waiting for a scan: a scanner may need it
         // after releasing its lock. The ticket prevents answering a replacement request.
@@ -1451,7 +1451,11 @@ impl Sink {
             Some((_, Some(scan))) => Some(scan.lock().await),
             _ => None,
         };
-        self.with(|all| {
+        let (by, alias) = answerer;
+        // Acquiring the scanner can wait. The host rechecks current authority and fences
+        // the synchronous handoff only after that wait, before a waiter is consumed.
+        authorize(&mut || {
+            self.with(|all| {
             let Some(s) = all.get_mut(&(node.clone(), session.to_owned())) else {
                 return Handed::Refused(NOT_WAITING.into());
             };
@@ -1483,11 +1487,12 @@ impl Sink {
                 Waiter::Adapter(a) => a.send(given.clone()).is_ok(),
             };
             if sent {
-                ask.given = Some((by.to_owned(), given));
+                ask.given = Some((by.to_owned(), given.clone()));
                 Handed::ToHarness
             } else {
                 Handed::Refused("the session stopped waiting for an answer".into())
             }
+        })
         })
     }
 }

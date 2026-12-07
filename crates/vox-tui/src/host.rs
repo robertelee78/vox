@@ -3664,6 +3664,58 @@ impl Router {
         } else {
             None
         };
+        let answer_current = |send: &mut dyn FnMut() -> crate::session_sink::Handed| {
+            use crate::session_sink::Handed;
+            // No await from this recheck to consuming the waiter. In particular a driver
+            // revoked while the transcript scanner was busy must not answer afterwards.
+            room_authority
+                .with_current(|| {
+                    let same_attachment = {
+                        let slots = lock(&self.inner.slots);
+                        matches!(slots.get(node), Some(Slot::Attached(attached))
+                            if attached.generation == generation
+                                && Arc::ptr_eq(attached.handle.app(), handle.app())
+                                && !*attached.detached.borrow())
+                    };
+                    let now = handle.view();
+                    if !same_attachment
+                        || now.locked
+                        || now.locking
+                        || now.identity.as_ref().map(|identity| identity.fingerprint) != me
+                        || (me != Some(info.peer) && !now.drive.contains(&info.peer))
+                        || !now.open_channels.iter().any(|channel| {
+                            channel.channel_id == info.channel_id
+                                && room_authority.matches(channel.removal_generation)
+                                && channel.members.contains(&info.peer)
+                                && me.is_some_and(|me| channel.members.contains(&me))
+                        })
+                    {
+                        return Handed::Refused(
+                            "the driver or room changed while checking the transcript; nothing was sent"
+                                .into(),
+                        );
+                    }
+                    let Some(now_reg) = crate::wake::registration(&paths, &req.session) else {
+                        return Handed::Refused("that Session ended; nothing was sent".into());
+                    };
+                    if now_reg.room != reg.room
+                        || now_reg.first_seen_ms != reg.first_seen_ms
+                        || (reg.harness == "omp"
+                            && (!now_reg.same(&reg)
+                                || now_reg.omp_fence != reg.omp_fence
+                                || now_reg.mirror != reg.mirror))
+                    {
+                        return Handed::Refused(
+                            "that Session changed while checking the transcript; nothing was sent"
+                                .into(),
+                        );
+                    }
+                    send()
+                })
+                .unwrap_or_else(|| {
+                    Handed::Refused("room authorization changed; nothing was sent".into())
+                })
+        };
         let mut omp_uncertain = false;
         let outcome: Result<String, String> = match &req.action {
             Action::Approve { r#ref } => handed(
@@ -3671,12 +3723,12 @@ impl Router {
                     node,
                     &req.session,
                     r#ref,
-                    &by,
-                    &alias,
+                    (&by, &alias),
                     crate::session_sink::Given::Approve {
                         allow: true,
                         why: None,
                     },
+                    &answer_current,
                 )
                 .await,
             ),
@@ -3685,12 +3737,12 @@ impl Router {
                     node,
                     &req.session,
                     r#ref,
-                    &by,
-                    &alias,
+                    (&by, &alias),
                     crate::session_sink::Given::Approve {
                         allow: false,
                         why: why.clone(),
                     },
+                    &answer_current,
                 )
                 .await,
             ),
@@ -3699,9 +3751,9 @@ impl Router {
                     node,
                     &req.session,
                     r#ref,
-                    &by,
-                    &alias,
+                    (&by, &alias),
                     crate::session_sink::Given::Answer(answers.clone()),
+                    &answer_current,
                 )
                 .await,
             ),
