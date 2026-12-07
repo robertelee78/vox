@@ -13357,7 +13357,10 @@ impl Node {
                 query,
                 reply,
             } => {
-                if !self.store_save_pending() && !self.failed_post_reads.contains_key(&channel_id) {
+                if !self.store_save_pending()
+                    && !self.failed_post_reads.contains_key(&channel_id)
+                    && self.session_view_owed(&channel_id)
+                {
                     self.spawn_session_projection_catch_up(&channel_id, None)
                         .await;
                 }
@@ -13383,7 +13386,10 @@ impl Node {
                 query,
                 reply,
             } => {
-                if !self.store_save_pending() && !self.failed_post_reads.contains_key(&channel_id) {
+                if !self.store_save_pending()
+                    && !self.failed_post_reads.contains_key(&channel_id)
+                    && self.session_view_owed(&channel_id)
+                {
                     self.spawn_session_projection_catch_up(&channel_id, None)
                         .await;
                 }
@@ -13410,7 +13416,10 @@ impl Node {
                 query,
                 reply,
             } => {
-                if !self.store_save_pending() && !self.failed_post_reads.contains_key(&channel_id) {
+                if !self.store_save_pending()
+                    && !self.failed_post_reads.contains_key(&channel_id)
+                    && self.session_view_owed(&channel_id)
+                {
                     self.spawn_session_projection_catch_up(&channel_id, None)
                         .await;
                 }
