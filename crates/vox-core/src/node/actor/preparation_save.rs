@@ -622,8 +622,11 @@ impl Node {
         .await;
     }
 
-    /// Whether `room`'s Session view owes a catch-up: an upgrade, a lagging control frontier or
-    /// upkeep. A query of a current view is answered from it and begins no save (ADR-056 D-6.1).
+    /// Whether `room`'s Session view owes a catch-up: an upgrade, a fold behind its inputs, a
+    /// lagging control frontier or upkeep. A query of a current view is answered from it and
+    /// begins no save (ADR-056 D-6.1). A view behind is exactly what a page answers as
+    /// provisional: a catch-up run that ended before its fold did (its bound, a write waiting)
+    /// is begun again by the next query, or the listing stays provisional.
     pub(super) fn session_view_owed(&self, room: &Digest32) -> bool {
         let (Some(instance), Some(profile)) = (self.channels.get(room), self.profile.as_ref())
         else {
@@ -635,6 +638,7 @@ impl Node {
         };
         let store = profile.store();
         channel.needs_session_upgrade()
+            || !matches!(channel.session_view_behind(store), Ok(false))
             || !matches!(channel.session_controls_lagging(store), Ok(false))
             || !matches!(channel.session_upkeep_owed(store), Ok(false))
     }
