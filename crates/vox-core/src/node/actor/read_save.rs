@@ -169,15 +169,18 @@ impl Node {
     /// Admission returns no publication progress. Only finish_owned_read notes a real append.
     pub(super) async fn flush_reads(&mut self) -> bool {
         use std::ops::Bound::{Excluded, Unbounded};
+        // Only a room that owes read marks a publication is flushed: no save for the rest.
+        self.reads_owed
+            .retain(|room, _| self.channels.contains_key(room));
         let room = self
             .reads_after
             .and_then(|after| {
-                self.channels
+                self.reads_owed
                     .range((Excluded(after), Unbounded))
                     .next()
                     .map(|(id, _)| *id)
             })
-            .or_else(|| self.channels.first_key_value().map(|(id, _)| *id));
+            .or_else(|| self.reads_owed.first_key_value().map(|(id, _)| *id));
         let Some(room) = room else {
             return false;
         };
@@ -262,6 +265,21 @@ impl Node {
         };
         if saved.appended {
             self.note_local_append(&room);
+        }
+        if next.mark {
+            // Saved marks owe a publication, which the flush makes once they are due.
+            if saved.result.is_ok() {
+                self.reads_owed.insert(room, std::time::Instant::now());
+            }
+        } else if !saved.appended
+            && saved.result.is_ok()
+            && self.reads_owed.get(&room).is_some_and(|marked| {
+                marked.elapsed() > Duration::from_millis(2 * super::READ_RECORD_EVERY_MS)
+            })
+        {
+            // A flush with nothing to publish, past the interval after the last mark: the
+            // room owes no more until it is marked again.
+            self.reads_owed.remove(&room);
         }
         if let Err(error) = &saved.result {
             if !next.mark && !expected_refusal(error) {

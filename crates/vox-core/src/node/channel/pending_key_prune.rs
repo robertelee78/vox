@@ -338,7 +338,48 @@ impl Completed {
     }
 }
 
+/// What a key prune could find in a room, read without beginning a save (ADR-056 D-6.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PruneOwed {
+    /// Nothing a prune could delete.
+    Nothing,
+    /// A superseded generation, a superseded receiving key or retired copies to delete.
+    Now,
+    /// Only receiving keys that a finite retention will expire.
+    Expiry,
+}
+
 impl ChannelState {
+    /// Whether a key prune has anything to look at here. A room with one generation of its
+    /// own key, one receiving key per author and no retired copies has nothing to delete;
+    /// under a finite retention its receiving keys still expire, by the clock.
+    pub(crate) fn key_prune_owed(&self, store: &Store) -> Result<PruneOwed> {
+        if self.poisoned.get() || self.chains_advanced {
+            return Ok(PruneOwed::Nothing);
+        }
+        let mut authors = BTreeSet::new();
+        let superseded = self
+            .receivers
+            .keys()
+            .any(|(author, _)| !authors.insert(*author));
+        if self.key_generations() > 1
+            || superseded
+            || store
+                .snapshot()?
+                .segment_id_after(&self.channel_id, SegmentKind::ReceiverReleases, None)?
+                .is_some()
+        {
+            return Ok(PruneOwed::Now);
+        }
+        Ok(
+            if !self.receivers.is_empty() && self.effective_retention() != 0 {
+                PruneOwed::Expiry
+            } else {
+                PruneOwed::Nothing
+            },
+        )
+    }
+
     pub(crate) fn prepare_pending_key_prune(
         &mut self,
         store: &Arc<Store>,
