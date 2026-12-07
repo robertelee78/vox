@@ -21,7 +21,8 @@ that.*
     migrated in the background; the whole-room Session pass remains for migration and repair.
   - D-3: upkeep takes one bounded step between a room's writes (D-3.1 as amended below); the
     activity index and the waiting count left the Session update's chain (D-3.2). The
-    node-wide save gate of D-3.3 is unchanged; its measurement is not recorded here.
+    node-wide save gate of D-3.3 was measured with D-1 and D-3.1 in place and stays: no
+    command for one room was seen to wait on another room's saves (D-3.3, resolution).
   - D-4: the Session page, the Session listing, the waiting count and the pending list answer
     while catching up and carry the mark; the CLI, the terminal interface and the macOS app
     show it on the page, the listing and the count.
@@ -241,6 +242,63 @@ after damage. Such a pass:
 - **D-3.3** The node-wide rule that every command waits while any room saves (ADR-044 C-17,
   `store_save_pending`) is to be measured again once D-1 and D-3.1 hold. Whether it stays is
   decided on that measurement, in this record, before the build ends.
+
+  *Resolution (2026-12-06): the gate stays; nothing is narrowed.* The decider's ruling of that
+  day: "Narrow it in this release if the measurement shows a real wait and the worker shows it
+  is safe". The measurement shows no real wait.
+
+  *How it was measured.* A spike, run and reported, not committed (ADR-018): the release build
+  of the v0.4.43 head (`dc924d17d`, with `test-knobs`, none set), one daemon with the nodes
+  `person` and `claude-a` on scratch data and configuration directories. `claude-a` is in room
+  A with `person` and alone in room B. In A a Claude Code Session runs through
+  `vox agent hook --node claude-a --room A` (`CLAUDE_CODE_ENTRYPOINT=cli`), one Bash call
+  after another, each `PreToolUse` then `PostToolUse` with about 200 KB of output (3,300
+  lines): 11 to 21 calls in each busy sample of 2.7 to 3.9 s. For B, `claude-a` runs
+  `vox room post`, `vox room read` and `vox room sessions`, 50 of each, one after another,
+  first with A idle and then with A busy. A real wait is one a person would notice: at least
+  100 ms added to B's median, or 250 ms to its worst, by A's saves.
+
+  | Run (load average) | B command | A idle: median / worst | A busy: median / worst |
+  |---|---|---|---|
+  | 1 (44.6, then 33.8) | `room post` | 17 / 21 ms | 20 / 57 ms |
+  | | `room read` | 14 / 21 ms | 25 / 33 ms |
+  | | `room sessions` | 6 / 7 ms | 9 / 21 ms |
+  | 4 (28.3, then 23.9) | `room post` | 28 / 98 ms | 26 / 69 ms |
+  | | `room read` | 19 / 74 ms | 23 / 40 ms |
+  | | `room sessions` | 9 / 38 ms | 7 / 28 ms |
+
+  Runs 2 to 4 had a throwaway line in the daemon at each deferral and each resumption, naming
+  the command, its room and why it was held (its own room's save, another room's save, a
+  node-wide save). In runs 3 and 4 a B command held only because A was saving waited at most
+  44 ms: 11 and 8 of the 50 posts' preparations (at most 25 and 26 ms), 6 and 5 of their
+  writes (at most 23 and 40 ms), and 21 and 21 of the daemon's own attention upkeep for B (at
+  most 43 and 44 ms). `vox room read` and `vox room sessions` never reach the gate: they are
+  answered from the published view (`saved_history_query`), not from the actor's command
+  queue. In run 2, at load 77, B's attention upkeep was once held 1.9 s; the deferral lines
+  read then say a node-wide save was pending and no room's save was, which a per-room gate
+  would hold the same. That run's B commands answered within 103 ms.
+
+  *What the gate protects today.* Several rooms' saves already run at once: `pending_posts` is
+  kept by room, a post to B starts its own save while A's is pending whenever no command is
+  held (`post_save.rs`, `begin_pending_append`), and `begin_pending_maintenance` refuses only
+  a second save of the same room. The gate protects three other things:
+  - The actor. Commands answered inside the actor (`handle`; `add_service`, a room's command,
+    is one) and the tick's Store-dependent part write the Store on the actor's thread, and the
+    Store's one writer is a blocking lock (`Store::begin_write`). Started while another room's
+    save holds that lock, such a write stops the whole actor, every room's commands with it,
+    until that commit ends. A per-room gate would first have to sort every command into one
+    that starts its own room's save off the actor and one that writes inline; nothing records
+    that today.
+  - The order of held commands. They are one queue (`command_behind_deferred`,
+    `runnable_deferred_command`): only explicit room-local work may pass a parked leave, and
+    node-wide work (trust, capability, the computer's journal) is never reordered.
+  - The node-wide saves (`node_save_pending`: policy, metadata, startup, this node's own key
+    leave and end, publication authority, Session bookkeeping), which any narrowed gate would
+    keep.
+
+  Narrowing would mean that sorting and a per-room queue for a wait not seen. If a command in
+  one room is seen waiting on another room's saves, the decider's Mac after the release
+  included, the gate is measured again in the same way.
 
 ### D-4. A view that is behind says so and shows what it has
 
