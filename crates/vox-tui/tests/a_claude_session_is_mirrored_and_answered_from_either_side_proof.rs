@@ -1957,6 +1957,10 @@ fn can_drive_becomes(
 ///    `"can_drive":false` on S9 while `keeper`'s package still waits; once the hold ends, `person`
 ///    holds drive on S10 (the package was there).
 ///
+/// 6. `person`'s drive is given and taken back 12 times; `keeper`, asked 8 times after each
+///    change, lists S9 with `"can_drive":true` every time: its listing neither fails nor shows
+///    an author still being read as a no while that author's controls arrive.
+///
 /// **Which side a red is on.** What `vox room sessions` or `vox room session` printed is
 /// `PRODUCT:`; staging the product refused is `APPARATUS (staging):`.
 ///
@@ -1968,7 +1972,8 @@ fn can_drive_becomes(
 /// a room message rather than an entry no Session has (arm 3, "showed in a room or a Session");
 /// a record taken before its key counted as a skipped interval (arm 3, `keeper` told "An earlier
 /// room Session scope is unavailable"); any waiting key-package, from any author, keeping a
-/// member's drive (arm 5).
+/// member's drive (arm 5); a listing page torn by the move not asked again
+/// (`VOX_MUTANT_D56_LISTING_NOT_REASKED`, arm 6).
 #[test]
 #[ignore = "real binary; run in release"]
 fn drive_given_on_an_idle_session_is_held_at_once_and_taken_back_at_once() {
@@ -2218,6 +2223,41 @@ fn drive_given_on_an_idle_session_is_held_at_once_and_taken_back_at_once() {
         Some(true),
         "APPARATUS: once the hold ended, {PERSON} still did not hold drive on {KEEPER}'s S10 \
          within 15 s ({landed:?}): no package from {KEEPER} was waiting, so arm 5 proved nothing"
+    );
+
+    // ---- (6) keeper's listing holds through drive given and taken back again and again ----
+    let mut torn = Vec::new();
+    let mut asked = 0usize;
+    for round in 0..12 {
+        if round % 2 == 0 {
+            w.staged(
+                AGENT,
+                &["trust", "add", &person_fp, "--name", PERSON, "--drive"],
+                None,
+            );
+        } else {
+            w.staged(AGENT, &["trust", "read", &person_fp], None);
+        }
+        for _ in 0..8 {
+            asked += 1;
+            let (ok, out, err) = w.vox(KEEPER, &["room", "sessions", &second, "--json"], None);
+            let shown = out
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .find(|v| v["id"] == S9 && v["open"] == true)
+                .and_then(|v| v["can_drive"].as_bool());
+            if !ok || shown != Some(true) {
+                torn.push(format!("ok {ok}, can_drive {shown:?}: {}", err.trim()));
+            }
+        }
+    }
+    println!("[proof] (6) {KEEPER}'s listing, asked {asked} times over 12 drive changes of {PERSON}: {} torn", torn.len());
+    assert!(
+        torn.is_empty(),
+        "PRODUCT: {KEEPER} keeps drive from {AGENT}, yet while {PERSON}'s drive was given and \
+         taken back 12 times its `vox room sessions --json` failed or did not say \
+         \"can_drive\":true for S9 {} of {asked} times: {torn:?}",
+        torn.len()
     );
 }
 

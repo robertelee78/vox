@@ -5664,7 +5664,9 @@ fn decode_body(d: &mut Decoder<'_>, tag: u64, n: usize) -> Result<Frame> {
             let mut summaries = Vec::with_capacity(n);
             for session in &sessions {
                 match d.array().map_err(|_| bad())? {
-                    0 if !session.can_drive => summaries.push(None),
+                    // A drivable row without a summary is one whose author is still being
+                    // read: checked against `refreshing` below.
+                    0 => summaries.push(None),
                     3 if session.can_drive => {
                         let entries = d.uint().map_err(|_| bad())?;
                         let newest = optional_digest(d)?;
@@ -5691,6 +5693,14 @@ fn decode_body(d: &mut Decoder<'_>, tag: u64, n: usize) -> Result<Frame> {
             let mut refreshing = Vec::with_capacity(n);
             for _ in 0..n {
                 refreshing.push(digest(d)?);
+            }
+            // A row shows its last decided drive while its author is being read, with no
+            // summary until that author is decided (ADR-056 D-4); any other drivable row has
+            // one.
+            if sessions.iter().zip(&summaries).any(|(session, summary)| {
+                session.can_drive && summary.is_none() && !refreshing.contains(&session.node)
+            }) {
+                return Err(bad());
             }
             let provisional = flag(d, "ipc sessions page provisional")?;
             return Ok(Frame::SessionsPage {
