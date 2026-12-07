@@ -4702,8 +4702,12 @@ fn copy_small_row_profile(from: &Path, to: &Path) {
             if target.exists() {
                 std::fs::remove_file(&target).expect("APPARATUS: replace copied profile file");
             }
-            std::fs::copy(entry.path(), &target)
-                .unwrap_or_else(|e| panic!("APPARATUS: copy stopped profile file {}: {e} meta={:?}", entry.path().display(), std::fs::symlink_metadata(entry.path())));
+            std::fs::copy(entry.path(), &target).unwrap_or_else(|e| {
+                panic!(
+                    "APPARATUS: copy stopped profile file {}: {e}",
+                    entry.path().display()
+                )
+            });
         }
     }
 }
