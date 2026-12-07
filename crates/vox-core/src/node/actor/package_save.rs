@@ -431,7 +431,7 @@ impl Node {
                     }
                     drop(continuation);
                     self.post_save_wake.notify_one();
-                    self.publish().await;
+                    self.publish_soon();
                     return;
                 };
                 match self.prekeys.as_ref().map(Arc::clone) {

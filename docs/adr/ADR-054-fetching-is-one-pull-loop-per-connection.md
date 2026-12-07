@@ -2155,9 +2155,9 @@ still hold, and the node fetches it again when it reconnects.
 ### (e) Proof and measurement
 
 `a_governance_heavy_room_is_joined_promptly_proof.rs` keeps its claims, with the join's work bound
-lifted to 10 s. The crash consequence in (d) is not a committed proof: no mutant of this record
-turns it red on what a person sees, since a crash returns the store to its last flush and the
-node fetches the rest again. It rests on review and on the spike below.
+lifted to 10 s, then to 12 s by (f). The crash consequence in (d) is not a committed proof: no
+mutant of this record turns it red on what a person sees, since a crash returns the store to its
+last flush and the node fetches the rest again. It rests on review and on the spike below.
 
 **Spike (run and reported, not committed).** In five runs of that proof with an extra arm, a
 second newcomer joined the same room of 281 to 292 trust changes and the host posted; about 3 s
@@ -2175,6 +2175,46 @@ governance effects, 23 saves of its own posts and 19 flushes before telling a pe
 Join work with this amendment: 11.8 s (load 26 to 34) and 12.5 s (load 14 to 20), against 16.0
 to 37.9 s before. Both runs are above the 10 s bound; what is left is the per-entry admission
 itself.
+
+### (f) The second ruling: the status view, not grouping, and 12 s
+
+The decider, 2026-12-06, by the question form, after asking for "the deeper fix" (several
+entries admitted per save): fix the status-view rebuild, drop the two admission pieces that
+showed no gain, bound the join at 12 s ("mostly 1 -- but 12s"), ship.
+
+What was measured first, on a build with a trace (not committed), one join of about 290 trust
+changes, about 10.3 s from the newcomer's first admission to its last:
+
+| Cost | Time |
+|---|---|
+| admitting entries, from start to effect | 3.7 s |
+| admission waiting for the fetch | 2.9 s |
+| the actor rebuilding the status view, holding the room's lock (696 rebuilds, about 3.2 ms each) | 2.1 s |
+| admission tries that stopped for another author's control not yet admitted | 1.2 s |
+
+Admission itself waited 0.66 s on the room's lock. Of each rebuild, the walk for a member's
+held posts not shown (`holds_unshown_post`) was nearly all the time.
+
+Admitting several entries per hold of the room's write was measured to save at most 2.8 s: the
+time the admission flow spent outside its writes' work. One transaction for several entries is
+not possible without a deeper change: each entry's admission checks are made against committed
+state (`admission::ready_entry`), and an author's next control needs its predecessor's effect
+committed (`admission::preflight`). Two pieces were built and measured, and are dropped: an
+entry caught up on finishing its cleanup, fold and effect in its own admission write; and every
+entry, not only a post, waiting for a held control of its own author below it. Together they cut
+the join's writes from 2,659 to about 950 and its stopped tries from about 1,900 to about 300,
+and join work did not move (9.6 to 11.6 s against 10.4 to 10.6 s, loads 8 to 22).
+
+What is built: the status view is rebuilt once for the background work that followed each
+admission, not once per piece of it. Two publications that no client waits on now owe the view
+instead of rebuilding it (`actor.rs` `publish_soon`): the end of a served join or package task,
+and a key-package step that found nothing to deliver (`package_save.rs`). An owed view is rebuilt
+within `VIEW_COALESCE` (50 ms), or sooner by any other publication; a command rebuilds an owed
+view before it runs and its own after, so `vox status`, `vox room list` and `vox room read`
+answer from a current view as before. What the view holds is unchanged. On the traced build, one
+join's publications fell from 949 to 230, the room's detail was rebuilt 170 times instead of 626,
+and the time in the walk above fell from 6.7 s to 0.4 s (loads 126, and 118 falling to 37).
+Join work without the trace: 9.04 s (load 13 falling to 8) and 9.80 s (load 8).
 
 ## Counts, by reading (the diff decides)
 
