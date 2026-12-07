@@ -2103,28 +2103,14 @@ pub struct Tagged {
 /// retention change or a join, one projection turn). A "not yet" is asked again by whoever was
 /// told it (ADR-052 RG-4): at the client's cadence, saying once what it waits for, and giving
 /// the refusal unchanged at the client's start patience, as a command does for a preparing room.
-///
-/// A reply the node ended partway, while it still runs, is asked again once on a new
-/// connection: a body that passed its deadline as it was written stops the write there
-/// (ADR-056 D-5), and asked again the read no longer selects it.
 async fn history_waiting(
     client: &mut IpcClient,
     channel_id: Digest32,
     request: &Request,
 ) -> Result<Frame, vox_core::error::Error> {
     let mut waiting_since: Option<std::time::Instant> = None;
-    let mut cut = false;
     loop {
-        let frame = match client.request(request).await {
-            Err(vox_core::error::Error::Ipc(vox_core::error::IpcHandshake::HungUp {
-                still_running: true,
-            })) if !cut && !vox_core::node::ipc::expired_read_fails() => {
-                cut = true;
-                *client = client.reopen().await?;
-                continue;
-            }
-            frame => frame?,
-        };
+        let frame = client.request(request).await?;
         let refreshing = matches!(&frame, Frame::Error { reason }
             if reason.contains(vox_core::node::api::HISTORY_REFRESHING));
         if !refreshing

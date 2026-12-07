@@ -300,6 +300,13 @@ impl ChannelState {
 
     /// Publish what serving needs after a committed history write. A poisoned room publishes
     /// nothing (see [`Self::mark_poisoned`]).
+    ///
+    /// No snapshot (poisoned, or its capture failed) is a revocation, made under the emission
+    /// fence ([`Self::revoke_room_snapshot`]): a peer's write that already took the old snapshot
+    /// polls wholly before it or refuses after it. The caller holds the room (its lock or `&mut`)
+    /// and at most the store's writer and its publication's lock, never the fence or the cell's
+    /// lock; an emitter under the fence takes none of those, so waiting for the fence here
+    /// closes no cycle.
     pub(crate) fn publish_room_snapshot(&self, store: &Store) {
         self.publish_retention_generation();
         let snapshot = if !self.poisoned.get() {
@@ -309,7 +316,10 @@ impl ChannelState {
         } else {
             None
         };
-        self.room_snapshot.set(snapshot);
+        match snapshot {
+            Some(snapshot) => self.room_snapshot.set(Some(snapshot)),
+            None => self.revoke_room_snapshot(),
+        }
     }
 
     /// The one way a room becomes poisoned. Its published snapshot is revoked in the same step,

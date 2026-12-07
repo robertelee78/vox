@@ -7116,10 +7116,41 @@ pub(crate) async fn write_bound<T>(
     .await
 }
 
+/// Whether `request` only reads, and its reply may carry bodies bounded by their deadlines
+/// ([`write_bound`]): one the node ended partway is asked again once ([`IpcClient::request`]),
+/// since asking again changes nothing. A request that changes anything is never in this list.
+fn read_may_be_cut(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Read { .. }
+            | Request::RoomPage { .. }
+            | Request::RoomViewPage { .. }
+            | Request::RoomViewFind { .. }
+            | Request::ThreadPage { .. }
+            | Request::Thread { .. }
+            | Request::ArrivalPage { .. }
+            | Request::OperationPage { .. }
+            | Request::Structured { .. }
+            | Request::Tagged { .. }
+            | Request::Find { .. }
+            | Request::Unread { .. }
+            | Request::SessionEntries { .. }
+            | Request::SessionPage { .. }
+            | Request::SessionPageWithGap { .. }
+            | Request::Sessions { .. }
+            | Request::SessionsPage { .. }
+            | Request::SessionsOpenPage { .. }
+            | Request::SessionJoin { .. }
+            | Request::SessionLookup { .. }
+            | Request::SessionLifecycle { .. }
+            | Request::OmpMedia { .. }
+    )
+}
+
 /// `VOX_MUTANT_EXPIRED_READ_FAILS` (test-knobs only): a read whose body expired as it was
 /// answered fails, as before: the node ends its connection unanswered and the client does not
 /// ask again; said once.
-pub fn expired_read_fails() -> bool {
+fn expired_read_fails() -> bool {
     #[cfg(feature = "test-knobs")]
     if std::env::var_os("VOX_MUTANT_EXPIRED_READ_FAILS").is_some() {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -7409,17 +7440,18 @@ async fn while_answering<T>(
 }
 
 /// A new connection to the node at `path`, as one already open there: on the daemon's socket,
-/// to the same attachment, holding nothing.
+/// to the same attachment, holding it when `hold`.
 async fn open_like(
     path: &Path,
     node: Option<&crate::node::paths::NodeName>,
     attachment: Option<Digest32>,
     connector: Option<&std::sync::Arc<dyn NodeConnector>>,
+    hold: bool,
 ) -> Result<IpcClient> {
     match (node, attachment) {
         (Some(node), Some(attachment)) => {
             let at = NodeSocket::one_shot(path.to_owned(), node.clone())
-                .for_attachment(attachment, false);
+                .for_attachment(attachment, hold);
             match connector {
                 Some(connector) => std::sync::Arc::clone(connector).connect(&at).await,
                 None => IpcClient::open_at(&at).await,
@@ -7438,7 +7470,7 @@ async fn still_answering(
     attachment: Option<Digest32>,
     connector: Option<&std::sync::Arc<dyn NodeConnector>>,
 ) -> Result<()> {
-    let mut probe = match open_like(path, node, attachment, connector).await {
+    let mut probe = match open_like(path, node, attachment, connector, false).await {
         Ok(c) => c,
         Err(Error::Ipc(IpcHandshake::Silent { secs })) => {
             return Err(Error::Ipc(IpcHandshake::StoppedAnswering { secs }))
@@ -10898,11 +10930,26 @@ impl IpcClient {
     /// **A read whose body expired as it was answered is asked again** (ADR-056 D-5): the node
     /// wrote none of it ([`crate::node::api::HISTORY_ASK_AGAIN`]), and asked later it no longer
     /// selects that body, so each try carries fewer. Past [`ANSWER_WITHIN`] of tries the answer
-    /// is returned as it is.
+    /// is returned as it is. A read the node ended partway while it still runs (a body crossed
+    /// its deadline mid-write, and no byte of it went) is asked again once, on a new connection
+    /// to the same attachment ([`read_may_be_cut`]).
     pub async fn request(&mut self, req: &Request) -> Result<Frame> {
         let began = std::time::Instant::now();
+        let mut cut = false;
         loop {
-            let frame = self.request_once(req).await?;
+            let frame = match self.request_once(req).await {
+                Err(Error::Ipc(
+                    IpcHandshake::Cut
+                    | IpcHandshake::HungUp {
+                        still_running: true,
+                    },
+                )) if !cut && read_may_be_cut(req) && !expired_read_fails() => {
+                    cut = true;
+                    self.reopen_reader().await?;
+                    continue;
+                }
+                frame => frame?,
+            };
             if !matches!(&frame, Frame::Error { reason }
                 if reason == crate::node::api::HISTORY_ASK_AGAIN)
                 || began.elapsed() >= ANSWER_WITHIN
@@ -10969,23 +11016,6 @@ impl IpcClient {
     #[must_use]
     pub fn is_broken(&self) -> bool {
         self.broken
-    }
-
-    /// Another connection to the same node as this one, with the same bound on its exchanges:
-    /// for a client that asks a read again after this one broke. It holds nothing.
-    ///
-    /// # Errors
-    /// As the connection this one was opened with.
-    pub async fn reopen(&self) -> Result<Self> {
-        let mut client = open_like(
-            &self.path,
-            self.node.as_ref(),
-            self.attachment,
-            self.connector.as_ref(),
-        )
-        .await?;
-        client.answer_within = self.answer_within;
-        Ok(client)
     }
 
     /// Send one request body this module has no [`Request`] for — a status, a tunnel close, a
@@ -11312,7 +11342,7 @@ impl IpcClient {
                     if supported && reason == Error::UnknownIpcRequest.to_string() =>
                 {
                     self.broken = true;
-                    self.reopen_session_reader().await?;
+                    self.reopen_reader().await?;
                     self.session_gap_supported = Some(false);
                 }
                 Ok(Frame::SessionPage {
@@ -11340,15 +11370,7 @@ impl IpcClient {
                 {
                     retry = true;
                 }
-                Err(Error::Ipc(
-                    IpcHandshake::Cut
-                    | IpcHandshake::HungUp {
-                        still_running: true,
-                    },
-                )) if !retry => {
-                    retry = true;
-                    self.reopen_session_reader().await?;
-                }
+                // An interrupted page was asked again once already (`Self::request`).
                 Ok(other) => {
                     if matches!(other, Frame::SessionPageWithGap { .. }) {
                         self.session_gap_supported = Some(true);
@@ -11360,21 +11382,20 @@ impl IpcClient {
         }
     }
 
-    async fn reopen_session_reader(&mut self) -> Result<()> {
-        let bound = self.answer_within;
-        let supported = self.session_gap_supported;
-        let mut next = if let (Some(node), Some(attachment)) = (&self.node, self.attachment) {
-            let at = NodeSocket::one_shot(self.path.clone(), node.clone())
-                .for_attachment(attachment, true);
-            match &self.connector {
-                Some(connector) => std::sync::Arc::clone(connector).connect(&at).await?,
-                None => Self::open_at(&at).await?,
-            }
-        } else {
-            Self::open(&self.path).await?
-        };
+    /// Replace this connection, broken by a cut reply, with a new one to the same node and
+    /// attachment, holding it as a reader that waits on it does, with the same bound.
+    async fn reopen_reader(&mut self) -> Result<()> {
+        let (bound, supported) = (self.answer_within, self.session_gap_supported);
+        let mut next = open_like(
+            &self.path,
+            self.node.as_ref(),
+            self.attachment,
+            self.connector.as_ref(),
+            true,
+        )
+        .await?;
         if next.me != self.me || next.attachment != self.attachment {
-            return Err(Error::MalformedIpc("Session reader attachment changed"));
+            return Err(Error::MalformedIpc("reader attachment changed"));
         }
         next.answer_within = bound;
         next.session_gap_supported = supported;
