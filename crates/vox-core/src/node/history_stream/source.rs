@@ -93,11 +93,10 @@ pub(super) struct Source {
     /// The earliest deadline of a body this answer carries, and the retention generation it
     /// was reckoned under (ADR-056 D-5): shared by the answer's clones, checked at each write.
     until: Arc<std::sync::Mutex<Option<crate::node::sessionstream::Expiring>>>,
-    /// The trust incarnation (stored keyring nonce) a returning author's own-history recovery
-    /// was admitted under (`Node::start_bounded_inbound`): `None` when this answer was not
-    /// admitted as one. A recovery answer's writes stop once the committed keyring differs
+    /// What admitted a returning author's own-history recovery on this answer
+    /// (`Node::start_bounded_inbound`): `None` when nothing did. Held at every write
     /// ([`Self::still_admitted`]).
-    recovery_trust: Option<Option<[u8; crate::atrest::sek::NONCE_LEN]>>,
+    recovery: Option<super::Recovery>,
 }
 
 impl Source {
@@ -128,7 +127,7 @@ impl Source {
             retirement_request,
             snapshot: None,
             until: Arc::new(std::sync::Mutex::new(None)),
-            recovery_trust: None,
+            recovery: None,
         }
     }
 
@@ -141,13 +140,9 @@ impl Source {
         self
     }
 
-    /// Admitted as a returning author's own-history recovery under the keyring incarnation
-    /// `trust` (see the field).
-    pub(super) fn recovering_under(
-        mut self,
-        trust: Option<Option<[u8; crate::atrest::sek::NONCE_LEN]>>,
-    ) -> Self {
-        self.recovery_trust = trust;
+    /// What admitted a returning author's own-history recovery here (see the field).
+    pub(super) fn recovering_under(mut self, recovery: Option<super::Recovery>) -> Self {
+        self.recovery = recovery;
         self
     }
 
@@ -1122,25 +1117,25 @@ impl Source {
         {
             return Err(Error::Unreachable("history room access changed"));
         }
-        // A returning author is served its own history only while it is trusted (its
-        // admission's keyring incarnation is still the committed one): an untrust changes
-        // neither the removal generation nor the snapshot's standing.
+        // A returning author is served its own history only under what admitted it: as a
+        // member, until its removal (the generation above); as a trusted author, while its
+        // admission's keyring incarnation is still the committed one (an untrust changes
+        // neither the removal generation nor the snapshot's standing); otherwise not at all.
         if self.own_recovery
             && !self.own_head_receipt
             && !self.departed_mutant(&snapshot)
             && snapshot.standing(&self.peer) == Some(crate::node::channel::Standing::Returning)
         {
-            let Some(trust) = self.recovery_trust else {
-                return Err(Error::Unreachable("history room access changed"));
-            };
-            if self
-                .store
-                .get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
-                    crate::node::trust::TRUST_META_KEY,
-                )?
-                != trust
-            {
-                return Err(Error::Unreachable("history room access changed"));
+            match self.recovery {
+                Some(super::Recovery::Member) => {}
+                Some(super::Recovery::Trusted(trust))
+                    if self
+                        .store
+                        .get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                            crate::node::trust::TRUST_META_KEY,
+                        )?
+                        == trust => {}
+                _ => return Err(Error::Unreachable("history room access changed")),
             }
         }
         match &*self.until.lock().unwrap_or_else(|e| e.into_inner()) {
