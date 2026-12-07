@@ -1396,11 +1396,14 @@ impl Node {
         // A governance turn takes its own fold; any other save may have left the room's fold
         // work it has to do (`note_fold_owed`).
         let fold_check = !matches!(continuation, Continuation::Governance(_));
-        // A Session write, or the governance turn a view step needs first.
+        // A Session write ends, or other room work that ran between writes (the governance
+        // turn a view step needs first, and whatever that turn's end begins, such as an own
+        // recovery step): owed Session work gets its step before the next write. The view
+        // step's own end decides whether its run goes on (`finish_owned_preparation`).
         let session_write = match continuation {
             Continuation::Session(_) => Some(true),
-            Continuation::Governance(_) => Some(false),
-            _ => None,
+            Continuation::Preparation(_) => None,
+            _ => Some(false),
         };
         match continuation {
             Continuation::Session(next) => {
