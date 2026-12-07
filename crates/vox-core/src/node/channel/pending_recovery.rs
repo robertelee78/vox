@@ -409,15 +409,20 @@ impl ChannelState {
             }
             Work::Complete => {
                 // Stage a readmitted author's verified old departure before the return
-                // Presence is appended; no room or disk owner is held while it waits.
+                // Presence is appended; no room or disk owner is held while it waits. A file
+                // that says `any` holds every own recovery here, not only a return.
                 #[cfg(feature = "test-knobs")]
-                if self.own_behind && self.said_left(&self.me()) {
+                if self.own_behind {
                     if let Some(path) = std::env::var_os("VOX_TEST_HOLD_RETURN_PRESENCE_FILE")
                         .map(std::path::PathBuf::from)
                         .filter(|path| path.is_file())
                     {
-                        let _ = std::fs::write(path.with_extension("engaged"), b"held");
-                        return Err(Error::OwnHistoryBehind);
+                        if self.said_left(&self.me())
+                            || std::fs::read(&path).is_ok_and(|text| text == b"any")
+                        {
+                            let _ = std::fs::write(path.with_extension("engaged"), b"held");
+                            return Err(Error::OwnHistoryBehind);
+                        }
                     }
                 }
                 if !self.own_behind {

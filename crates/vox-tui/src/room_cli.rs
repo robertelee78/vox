@@ -2878,7 +2878,7 @@ pub async fn roster(paths: &Paths, room: &str) -> Result<(), AppError> {
             let presented = client.presented_names().await.unwrap_or_default();
             // A keyring that cannot be read now is not known, never empty: no member is then
             // marked as outside it.
-            let trusted = match client.trusted("").await {
+            let trusted = match client.trusted_now("").await {
                 Ok(Frame::Trusted { entries }) => Some(crate::ident::names_of(entries)),
                 _ => None,
             };
@@ -6238,7 +6238,7 @@ async fn who_reads_whom(client: &mut IpcClient, channel_id: Digest32, node: &str
     else {
         return;
     };
-    let keyring = match client.trusted("").await {
+    let keyring = match client.trusted_now("").await {
         Ok(Frame::Trusted { entries }) => crate::ident::names_of(entries),
         _ => return,
     };
@@ -7175,7 +7175,17 @@ pub async fn trust_add(
     drive: bool,
 ) -> Result<(), AppError> {
     let mut client = attach(paths).await?;
-    crate::ident::check_new_name(crate::ident::names(), &target, petname)?;
+    // The name is checked against the keyring, so this waits while the node applies a computer
+    // trust revision rather than refusing for it (ADR-056 D-6); still not known, it refuses.
+    let keyring = match client.trusted("").await {
+        Ok(Frame::Trusted { entries }) => Some(crate::ident::names_of(entries)),
+        _ => None,
+    };
+    crate::ident::check_new_name(
+        crate::ident::Keyring::of(keyring.as_deref()),
+        &target,
+        petname,
+    )?;
     // What it is to cover, said before it is done (ADR-028 E-5).
     let rooms = rooms_with(&mut client, &target).await;
     let room_names: Vec<String> = rooms.iter().map(|(id, n)| room_said(id, n)).collect();
@@ -7565,10 +7575,11 @@ pub async fn trust_dismiss(paths: &Paths, fingerprint: &str) -> Result<(), AppEr
     }
 }
 
-/// `vox trust list`, asked of the running node: a read, so no passphrase (V210-165).
+/// `vox trust list`, asked of the running node: a read, so no passphrase (V210-165). It shows
+/// the keyring as it is now: while a trust revision is being applied, it says so (ledger 58, P2).
 pub async fn trust_list(paths: &Paths) -> Result<(), AppError> {
     let mut client = attach(paths).await?;
-    match client.trusted("").await {
+    match client.trusted_now("").await {
         Ok(Frame::Trusted { entries }) => {
             if entries.is_empty() {
                 println!("no trusted identities");

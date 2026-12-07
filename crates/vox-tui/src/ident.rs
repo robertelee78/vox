@@ -139,7 +139,7 @@ pub async fn load_names(client: &mut IpcClient) {
     if NAMES.get().is_some() {
         return;
     }
-    if let Ok(Frame::Trusted { entries }) = client.trusted("").await {
+    if let Ok(Frame::Trusted { entries }) = client.trusted_now("").await {
         let _ = NAMES.set(names_of(entries));
         let _ = PRESENTED.set(client.presented_names().await.unwrap_or_default());
     }

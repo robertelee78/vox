@@ -1290,7 +1290,7 @@ pub async fn serve(
         let me = held.me.as_ref().map(b32_encode).unwrap_or_default();
         // `None` while the keyring cannot be read (the node may be applying a new computer trust
         // revision): never said as nobody.
-        let trusted = match held.client.trusted("").await {
+        let trusted = match held.client.trusted_now("").await {
             Ok(Frame::Trusted { entries }) => Some(crate::ident::names_of(entries)),
             _ => None,
         };
@@ -1574,7 +1574,7 @@ async fn audience(
         Ok(Frame::Members { members }) => members,
         _ => return "  (who is in the room could not be read just now)\n".to_owned(),
     };
-    let trusted = match client.trusted("").await {
+    let trusted = match client.trusted_now("").await {
         Ok(Frame::Trusted { entries }) => crate::ident::names_of(entries),
         _ => return "  (who can reach it could not be read just now)\n".to_owned(),
     };

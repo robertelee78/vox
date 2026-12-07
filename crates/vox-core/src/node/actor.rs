@@ -5880,17 +5880,25 @@ impl NodeHandle {
         // borrow before taking the Computer lock. Separate atomic revision reads cannot certify
         // these rows, particularly when a revision expires without changing its number.
         let view = self.view_rx.borrow().clone();
+        let policy_current = self.policy_current(
+            view.computer_policy,
+            view.identity.as_ref().map(|identity| identity.fingerprint),
+        );
+        (view, policy_current)
+    }
+
+    /// Whether the computer policy a view applied, `(revision, expired)` for node `me`, is the
+    /// current one. Called with no watch borrow held: it takes the Computer state lock.
+    fn policy_current(&self, applied: Option<(u64, bool)>, me: Option<Digest32>) -> bool {
         let policy_current = self.computer.as_ref().is_none_or(|computer| {
-            view.computer_policy.is_some_and(|(applied, expired)| {
-                view.identity.as_ref().is_some_and(|identity| {
-                    computer.policy_current(applied, expired, identity.fingerprint)
-                })
+            applied.zip(me).is_some_and(|((applied, expired), me)| {
+                computer.policy_current(applied, expired, me)
             })
         });
         #[cfg(feature = "test-knobs")]
         let policy_current =
             policy_current || crate::node::computer::fx28_mutant("stale-trust-projection");
-        (view, policy_current)
+        policy_current
     }
 
     /// Inspect the published view without cloning its complete room orders. The work-board caller
@@ -6036,6 +6044,41 @@ impl NodeHandle {
             })
         } else {
             Err(self.keyring_unknown())
+        }
+    }
+
+    /// [`Self::keyring`], waiting up to `within` while this node applies a computer trust
+    /// revision (ADR-056 D-6): the actor ends that by publishing the applied revision, so each
+    /// publication is checked and nothing is asked again on a clock. A failed trust storage is
+    /// said at once; it ends only with a repair and a restart.
+    ///
+    /// # Errors
+    /// Why the keyring is not known: storage failed, or the revision was still being applied
+    /// at `within`.
+    pub async fn keyring_when_known(
+        &self,
+        within: Duration,
+    ) -> std::result::Result<crate::node::api::Keyring, crate::node::api::KeyringUnknown> {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut view = self.view_rx.clone();
+        loop {
+            // Seen before it is checked, so a publication after the check ends the wait.
+            let (policy, me) = {
+                let view = view.borrow_and_update();
+                (
+                    view.computer_policy,
+                    view.identity.as_ref().map(|identity| identity.fingerprint),
+                )
+            };
+            if self.policy_current(policy, me)
+                || self.keyring_unknown() == crate::node::api::KeyringUnknown::Suspended
+                || !matches!(
+                    tokio::time::timeout_at(deadline, view.changed()).await,
+                    Ok(Ok(()))
+                )
+            {
+                return self.keyring();
+            }
         }
     }
 
