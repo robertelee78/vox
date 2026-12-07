@@ -1264,6 +1264,9 @@ pub enum Request {
         identity_passphrase: zeroize::Zeroizing<String>,
         /// The last fingerprint of the previous page, or `None` for the first.
         after: Option<Digest32>,
+        /// Whether the node answers once its keyring is known, while it applies a computer trust
+        /// revision, up to [`ANSWER_WITHIN`]; without it, an unknown keyring is said at once.
+        wait: bool,
     },
     /// Answered `Ok` by the node's actor, changing nothing: proof it is taking commands.
     Ping,
@@ -2242,11 +2245,13 @@ impl Request {
             Request::TrustList {
                 identity_passphrase,
                 after,
+                wait,
             } => {
-                e.array(3)
+                e.array(4)
                     .uint(T_TRUST_LIST)
                     .text(identity_passphrase)
-                    .bytes(after.as_ref().map_or(&[][..], |d| &d[..]));
+                    .bytes(after.as_ref().map_or(&[][..], |d| &d[..]))
+                    .uint(u64::from(*wait));
             }
         }
         e.finish()
@@ -2903,16 +2908,19 @@ impl Request {
                 Ok(Request::TrustList {
                     identity_passphrase,
                     after: None,
+                    wait: false,
                 })
             }
-            (T_TRUST_LIST, 3) => {
+            (T_TRUST_LIST, 3 | 4) => {
                 let identity_passphrase = secret_text(&mut d, "ipc identity passphrase")?;
                 let after = optional_digest(&mut d)?;
+                let wait = n == 4 && flag(&mut d, "ipc trust list wait")?;
                 d.finish()
                     .map_err(|_| Error::MalformedIpc("ipc request trailing"))?;
                 Ok(Request::TrustList {
                     identity_passphrase,
                     after,
+                    wait,
                 })
             }
             (T_SHARE, 6) => {
@@ -8487,34 +8495,86 @@ async fn serve_post(
             ),
         };
     }
-    // A room just joined is written to once its first sync with another member has ended
-    // (V210-164), usually within a second: `vox room join … && vox room post …` waits for
-    // that rather than failing.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    match room_write(handle, channel_id, || match instance {
+        Some(instance) => crate::node::api::NodeCommand::SendTextAt {
+            channel_id,
+            text: text.clone(),
+            instance,
+        },
+        None => crate::node::api::NodeCommand::SendText {
+            channel_id,
+            text: text.clone(),
+        },
+    })
+    .await
+    {
+        crate::node::api::Outcome::Done => Frame::Ok,
+        other => Frame::Error {
+            reason: other.to_string(),
+        },
+    }
+}
+
+/// How long a room write waits for its room to become writable by itself.
+const WRITABLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Apply the room write `command` makes, waiting up to [`WRITABLE_WITHIN`] while the room is not
+/// writable yet and becomes so by itself (ADR-056 D-6): a room just joined, until its first sync
+/// with another member ends (V210-164), so `vox room join … && vox room post …` works; and a room
+/// whose own history this node is recovering, until that recovery completes. Each publication of
+/// the room's state is checked, and the write is tried again only once it says the room is
+/// writable; nothing is asked again on a clock. Own history that conflicts never resolves by
+/// itself, and a room no longer open is not waited for: those are refused at once.
+async fn room_write(
+    handle: &NodeHandle,
+    channel_id: Digest32,
+    command: impl Fn() -> crate::node::api::NodeCommand,
+) -> crate::node::api::Outcome {
+    use crate::node::api::{Fault, Outcome};
+    // Whether the room is writable now, or `None` when waiting cannot make it so: its own
+    // history conflicts, or it is no longer open. An open room's detail may be missing for a
+    // moment (`NodeHandle::open_detail`); that is waited for.
+    let writable = |view: &crate::node::api::NodeView| match view
+        .open_channels
+        .iter()
+        .find(|detail| detail.channel_id == channel_id)
+    {
+        Some(detail) if detail.own_history_forked => None,
+        Some(detail) => Some(detail.synced && !detail.own_history_behind),
+        None => view
+            .channels
+            .iter()
+            .any(|room| room.channel_id == channel_id && room.open)
+            .then_some(false),
+    };
+    let deadline = tokio::time::Instant::now() + WRITABLE_WITHIN;
+    let mut view = handle.watch();
     loop {
-        let command = match instance {
-            Some(instance) => crate::node::api::NodeCommand::SendTextAt {
-                channel_id,
-                text: text.clone(),
-                instance,
-            },
-            None => crate::node::api::NodeCommand::SendText {
-                channel_id,
-                text: text.clone(),
-            },
-        };
-        match handle.apply(command).await {
-            crate::node::api::Outcome::Done => break Frame::Ok,
-            crate::node::api::Outcome::Failed(crate::node::api::Fault::RoomNotSynced)
-                if tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            other => {
-                break Frame::Error {
-                    reason: other.to_string(),
+        // Seen before the write is tried, so a publication after its refusal ends the wait.
+        view.borrow_and_update();
+        let refused = handle.apply(command()).await;
+        if !matches!(
+            refused,
+            Outcome::Failed(Fault::RoomNotSynced | Fault::OwnHistoryBehind)
+        ) || writable(&view.borrow()).is_none()
+        {
+            return refused;
+        }
+        let waited = tokio::time::timeout_at(deadline, async {
+            loop {
+                if view.changed().await.is_err() {
+                    return false;
+                }
+                match writable(&view.borrow_and_update()) {
+                    Some(false) => {}
+                    Some(true) => return true,
+                    None => return false,
                 }
             }
+        })
+        .await;
+        if !matches!(waited, Ok(true)) {
+            return refused;
         }
     }
 }
@@ -9067,13 +9127,14 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
             channel_id,
             add,
             remove,
-        } => match handle
-            .apply(crate::node::api::NodeCommand::ChangeRoomAnchors {
+        } => match room_write(handle, channel_id, || {
+            crate::node::api::NodeCommand::ChangeRoomAnchors {
                 channel_id,
-                add,
+                add: add.clone(),
                 remove,
-            })
-            .await
+            }
+        })
+        .await
         {
             crate::node::api::Outcome::Done => Frame::Ok,
             other => Frame::Error {
@@ -9081,43 +9142,54 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
             },
         },
         // Not gated on the passphrase (ADR-028 K-11): the room's governance says who may.
-        Request::RenameRoom { channel_id, name } => match handle
-            .apply(crate::node::api::NodeCommand::RenameRoom { channel_id, name })
-            .await
+        Request::RenameRoom { channel_id, name } => match room_write(handle, channel_id, || {
+            crate::node::api::NodeCommand::RenameRoom {
+                channel_id,
+                name: name.clone(),
+            }
+        })
+        .await
         {
             crate::node::api::Outcome::Appended(entry) => Frame::Appended { entry },
             other => Frame::Error {
                 reason: other.to_string(),
             },
         },
-        Request::RemoveRoomMember { channel_id, member } => match handle
-            .apply(crate::node::api::NodeCommand::RemoveRoomMember { channel_id, member })
+        Request::RemoveRoomMember { channel_id, member } => {
+            match room_write(handle, channel_id, || {
+                crate::node::api::NodeCommand::RemoveRoomMember { channel_id, member }
+            })
             .await
-        {
-            crate::node::api::Outcome::Appended(entry) => Frame::Appended { entry },
-            other => Frame::Error {
-                reason: other.to_string(),
-            },
-        },
-        Request::ReadmitRoomMember { channel_id, member } => match handle
-            .apply(crate::node::api::NodeCommand::ReadmitRoomMember { channel_id, member })
+            {
+                crate::node::api::Outcome::Appended(entry) => Frame::Appended { entry },
+                other => Frame::Error {
+                    reason: other.to_string(),
+                },
+            }
+        }
+        Request::ReadmitRoomMember { channel_id, member } => {
+            match room_write(handle, channel_id, || {
+                crate::node::api::NodeCommand::ReadmitRoomMember { channel_id, member }
+            })
             .await
-        {
-            crate::node::api::Outcome::Appended(entry) => Frame::Appended { entry },
-            other => Frame::Error {
-                reason: other.to_string(),
-            },
-        },
+            {
+                crate::node::api::Outcome::Appended(entry) => Frame::Appended { entry },
+                other => Frame::Error {
+                    reason: other.to_string(),
+                },
+            }
+        }
         // Not gated on the passphrase (ADR-028 K-11): the node's governance says who may.
         Request::SetStepRetention {
             channel_id,
             seconds,
-        } => match handle
-            .apply(crate::node::api::NodeCommand::SetStepRetention {
+        } => match room_write(handle, channel_id, || {
+            crate::node::api::NodeCommand::SetStepRetention {
                 channel_id,
                 seconds,
-            })
-            .await
+            }
+        })
+        .await
         {
             crate::node::api::Outcome::Done => Frame::Ok,
             crate::node::api::Outcome::OwnRetention { own, room } => {
@@ -9127,9 +9199,10 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
                 reason: other.to_string(),
             },
         },
-        Request::SetRetention { channel_id, ttl } => match handle
-            .apply(crate::node::api::NodeCommand::SetRetention { channel_id, ttl })
-            .await
+        Request::SetRetention { channel_id, ttl } => match room_write(handle, channel_id, || {
+            crate::node::api::NodeCommand::SetRetention { channel_id, ttl }
+        })
+        .await
         {
             crate::node::api::Outcome::Done => Frame::Ok,
             crate::node::api::Outcome::OwnRetention { own, room } => {
@@ -9210,11 +9283,17 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
                 entries: page(view.peer_software, after, |(fp, _)| (*fp, 192)),
             }
         }
-        Request::TrustList { after, .. } => {
+        Request::TrustList { after, wait, .. } => {
             handle.reconcile_local_folders();
             // Never an empty list for a keyring that is not known: every reader (`vox trust
             // list` and the commands that check the keyring first, the app) says why instead.
-            let crate::node::api::Keyring { trusted, drive } = match handle.keyring() {
+            // A command that needs it waits for it (ADR-056 D-6); best-effort naming does not.
+            let keyring = if wait {
+                handle.keyring_when_known(ANSWER_WITHIN).await
+            } else {
+                handle.keyring()
+            };
+            let crate::node::api::Keyring { trusted, drive } = match keyring {
                 Ok(keyring) => keyring,
                 Err(unknown) => {
                     return Frame::Error {
@@ -10172,28 +10251,34 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
             )
             .await
         }
-        Request::End { channel_id } => {
-            plain(
-                handle,
-                crate::node::api::NodeCommand::EndRoom { channel_id },
-            )
-            .await
-        }
+        Request::End { channel_id } => match room_write(handle, channel_id, || {
+            crate::node::api::NodeCommand::EndRoom { channel_id }
+        })
+        .await
+        {
+            crate::node::api::Outcome::Done => Frame::Ok,
+            other => Frame::Error {
+                reason: other.to_string(),
+            },
+        },
         Request::SetAdmin {
             channel_id,
             member,
             admin,
-        } => {
-            plain(
-                handle,
-                crate::node::api::NodeCommand::SetAdmin {
-                    channel_id,
-                    member,
-                    admin,
-                },
-            )
-            .await
-        }
+        } => match room_write(handle, channel_id, || {
+            crate::node::api::NodeCommand::SetAdmin {
+                channel_id,
+                member,
+                admin,
+            }
+        })
+        .await
+        {
+            crate::node::api::Outcome::Done => Frame::Ok,
+            other => Frame::Error {
+                reason: other.to_string(),
+            },
+        },
         Request::Admins { channel_id } => {
             use crate::node::channel::history::{Query, Reply};
             match handle
@@ -10216,16 +10301,19 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
         Request::IdleEnd {
             channel_id,
             idle_secs,
-        } => {
-            plain(
-                handle,
-                crate::node::api::NodeCommand::ChooseIdleEnd {
-                    channel_id,
-                    idle_secs,
-                },
-            )
-            .await
-        }
+        } => match room_write(handle, channel_id, || {
+            crate::node::api::NodeCommand::ChooseIdleEnd {
+                channel_id,
+                idle_secs,
+            }
+        })
+        .await
+        {
+            crate::node::api::Outcome::Done => Frame::Ok,
+            other => Frame::Error {
+                reason: other.to_string(),
+            },
+        },
         Request::Invite { channel_id } => {
             // Subscribe before asking: the link arrives as an event, and one emitted
             // between the command and the wait would be lost.
@@ -11534,11 +11622,26 @@ impl IpcClient {
     }
 
     /// The whole trust keyring, however many pages that takes — as one
-    /// [`Frame::Trusted`], or the first reply that was not (an error).
+    /// [`Frame::Trusted`], or the first reply that was not (an error). While the node applies a
+    /// computer trust revision it answers once that is applied, up to [`ANSWER_WITHIN`]: what a
+    /// command that needs the keyring asks.
     ///
     /// # Errors
     /// If the node cannot be reached or answers with a malformed frame.
     pub async fn trusted(&mut self, identity_passphrase: &str) -> Result<Frame> {
+        self.trusted_paged(identity_passphrase, true).await
+    }
+
+    /// [`Self::trusted`], answered at once: an error while the keyring is not known. For naming
+    /// that is shown by fingerprint when it cannot be done, which nothing waits for.
+    ///
+    /// # Errors
+    /// If the node cannot be reached or answers with a malformed frame.
+    pub async fn trusted_now(&mut self, identity_passphrase: &str) -> Result<Frame> {
+        self.trusted_paged(identity_passphrase, false).await
+    }
+
+    async fn trusted_paged(&mut self, identity_passphrase: &str, wait: bool) -> Result<Frame> {
         let mut all = Vec::new();
         let mut after = None;
         loop {
@@ -11546,6 +11649,7 @@ impl IpcClient {
                 .request(&Request::TrustList {
                     identity_passphrase: zeroize::Zeroizing::new(identity_passphrase.to_owned()),
                     after,
+                    wait,
                 })
                 .await?
             {

@@ -152,7 +152,13 @@ impl Account {
 
     /// Run `vox args` to its end with `stdin`.
     fn run(&self, args: &[&str], stdin: &str) -> (bool, String, String) {
+        self.run_env(args, stdin, &[])
+    }
+
+    /// [`Account::run`] with `env` set too, which a daemon the command starts inherits.
+    fn run_env(&self, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> (bool, String, String) {
         let mut cmd = self.cmd(args);
+        cmd.envs(env.iter().copied());
         // A keyring change's passphrase is typed at a terminal, as a person types it (ADR-028
         // K-13).
         if typed::is_keyring_change(args) || args.starts_with(&["node", "rename"]) {
@@ -6131,9 +6137,16 @@ fn a_fresh_admission_survives_a_still_pending_computer_eviction() {
 /// a computer retires its group authority without detaching that computer's nodes from their own
 /// local keyrings. This deliberately has no room or Session premise: the verdict is exactly what
 /// the shipped computer/trust commands show before and after restart.
+///
+/// While alpha applies the removal's trust revision, who it trusts is not known; it becomes known
+/// by itself once applied, so a `vox trust add` asked meanwhile waits for it and succeeds, never
+/// refused (ADR-056 D-6). Seen red under load: "who this node trusts is not known yet". Staged by
+/// holding alpha's application of that revision off its actor until the command is in flight.
+/// Mutant: the node answers the keyring at once (`keyring_when_known` returns `keyring()`).
 #[test]
 #[ignore = "real binaries with production Argon2id; run in release"]
 fn active_and_removed_computers_keep_local_manual_trust() {
+    test_knobs::require(&["VOX_TEST_HOLD_COMPUTER_POLICY"]);
     watchdog::arm();
     let a = Account::new();
     let b = Account::new();
@@ -6142,8 +6155,22 @@ fn active_and_removed_computers_keep_local_manual_trust() {
     let _ = b.make_node("beta");
     let before_removal = outsider.make_node("before-removal");
     let after_removal = outsider.make_node("after-removal");
+    let hold_arm = a.data.join("hold-alpha-policy-arm");
+    let hold_engaged = a.data.join("hold-alpha-policy-engaged");
+    let hold_release = a.data.join("hold-alpha-policy-release.sock");
+    let hold_spec = format!(
+        "alpha\t{}\t{}\t{}",
+        hold_arm.display(),
+        hold_engaged.display(),
+        hold_release.display()
+    );
     for (account, node) in [(&a, "alpha"), (&b, "beta")] {
-        let (ok, out, err) = account.run(&["node", "unlock", node, "--passphrase-file", "-"], PASS);
+        let hold = [("VOX_TEST_HOLD_COMPUTER_POLICY", hold_spec.as_str())];
+        let (ok, out, err) = account.run_env(
+            &["node", "unlock", node, "--passphrase-file", "-"],
+            PASS,
+            if node == "alpha" { &hold } else { &[] },
+        );
         assert!(ok, "APPARATUS: ready scratch node {node}: {out}{err}");
         computer(account, &["personal", node]);
     }
@@ -6228,6 +6255,9 @@ fn active_and_removed_computers_keep_local_manual_trust() {
         .as_str()
         .unwrap()
         .to_owned();
+    // The knob's one arm word for a held application, whichever node it holds.
+    std::fs::write(&hold_arm, b"hold delta's next policy application\n")
+        .expect("APPARATUS: arm alpha's Computer policy hold");
     computer(&a, &["remove", &b_id, "--confirm", &frontier]);
     assert!(
         wait_until(CHANGE_SHOWN_WITHIN, || {
@@ -6238,27 +6268,62 @@ fn active_and_removed_computers_keep_local_manual_trust() {
         }),
         "PRODUCT: removal did not reach both running computers"
     );
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, || hold_engaged.is_file()),
+        "APPARATUS: alpha's application of the removal's trust revision did not reach its hold"
+    );
 
-    for (account, node) in [(&a, "alpha"), (&b, "beta")] {
-        let (ok, out, err) = account.run(
-            &[
-                "trust",
-                "add",
-                &after_removal,
-                "--name",
-                "chosen-after-removal",
-                "--drive",
-                "--node",
-                node,
-            ],
-            "",
-        );
-        assert!(
-            ok,
-            "PRODUCT: active/removed computer refused later manual trust on {node}: {out}{err}\ndaemon:\n{}",
-            account.log()
-        );
+    let trust_after = |node: &str| {
+        [
+            "trust",
+            "add",
+            &after_removal,
+            "--name",
+            "chosen-after-removal",
+            "--drive",
+            "--node",
+            node,
+        ]
+        .map(str::to_owned)
+    };
+    // Alpha's trust add is asked while alpha applies the revision, and is released once it has
+    // been in flight a moment: refused meanwhile is the defect.
+    let alpha_cmd = a.cmd(&trust_after("alpha").each_ref().map(String::as_str));
+    let alpha_add = std::thread::spawn(move || typed::keyring(&alpha_cmd));
+    let asked = Instant::now();
+    while !alpha_add.is_finished() && asked.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
     }
+    let answered_while_held = alpha_add.is_finished();
+    std::os::unix::net::UnixStream::connect(&hold_release).unwrap_or_else(|error| {
+        panic!(
+            "APPARATUS: release alpha's held Computer policy at {}: {error}",
+            hold_release.display()
+        )
+    });
+    let (ok, shown) = alpha_add
+        .join()
+        .expect("APPARATUS: alpha's trust add thread");
+    println!(
+        "[proof] alpha's trust add asked while its revision was held answered after {:?}",
+        asked.elapsed()
+    );
+    assert!(
+        ok,
+        "PRODUCT: active/removed computer refused later manual trust on alpha{}: {shown}\ndaemon:\n{}",
+        if answered_while_held {
+            " while it applied the removal's trust revision, which it does by itself"
+        } else {
+            ""
+        },
+        a.log()
+    );
+    let (ok, out, err) = b.run(&trust_after("beta").each_ref().map(String::as_str), "");
+    assert!(
+        ok,
+        "PRODUCT: active/removed computer refused later manual trust on beta: {out}{err}\ndaemon:\n{}",
+        b.log()
+    );
     offline_for_enrollment(&a, "active computer manual-trust restart");
     offline_for_enrollment(&b, "removed computer manual-trust restart");
     for (account, node) in [(&a, "alpha"), (&b, "beta")] {

@@ -2470,7 +2470,7 @@ impl Outcome {
     /// What a person is told after "joined" when the join answered [`Outcome::JoinedRecovering`],
     /// one line, indented by the caller as the join's other lines are.
     pub const RECOVERING: &'static str = "this node's own history recovery in this room is \
-        pending: it reads the room now and cannot post here until recovery completes; recovery \
+        pending: it reads the room now, and a post here waits until recovery completes; recovery \
         needs members that hold the history and may remain pending (`vox status` reports its \
         current state)";
 

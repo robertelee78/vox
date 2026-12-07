@@ -6805,14 +6805,41 @@ fn a_node_that_left_rejoins_and_posts_at_once() {
 }
 
 /// An unheard signed departure must survive the bounded join and be deliverable later.
+///
+/// Alice's own history in the room is then held only by Bob, and she recovers it from him: a
+/// post she makes while that recovery is under way waits for it and is sent, never refused for it
+/// (ADR-056 D-6). Seen red about one run in two: Bob had just restarted and still listed
+/// "[preparing history]", and the post was refused "own history recovery is pending … try again".
+/// Staged by holding Alice's recovery before it completes until the post is in flight.
+/// Mutant: a room write refused for own history recovery is answered at once (`room_write`
+/// returns the refusal without waiting).
 #[cfg(feature = "optional-proofs")]
 #[test]
 #[ignore = "two real daemons and an offline member; optional, run in release"]
 fn an_unheard_departure_keeps_the_left_copy_until_a_member_returns() {
+    test_knobs::require(&["VOX_TEST_HOLD_RETURN_PRESENCE_FILE"]);
     watchdog::arm();
     let rt = runtime();
     let tmp = support::diagnostic_tempdir();
     let mut room = room_of(&rt, tmp.path(), &["alice", "bob"]);
+    // While this file says `any`, Alice's recovery of her own history stops before it completes.
+    let hold = tmp.path().join("own-recovery-hold");
+    let exe = room.workers[0].exe.clone();
+    room.workers[0].restart_daemon_as(
+        &exe,
+        &[(
+            "VOX_TEST_HOLD_RETURN_PRESENCE_FILE",
+            hold.to_str().expect("APPARATUS: a UTF-8 temp path"),
+        )],
+        &tmp.path().join("alice.daemon.held.err"),
+    );
+    let (ready, seen) = poll(&room.workers[0], &["room", "read", &room.id], WITHIN, |o| {
+        o.ok
+    });
+    assert!(
+        ready,
+        "APPARATUS: restarted Alice did not reopen the room: {seen:?}"
+    );
     let id = room.id.clone();
     let link = room.workers[1]
         .vox(None, &["room", "link", &id])
@@ -6845,6 +6872,7 @@ fn an_unheard_departure_keeps_the_left_copy_until_a_member_returns() {
         started.elapsed() >= Duration::from_secs(30),
         "PRODUCT: offline rejoin refused before the product's 30-second board patience: {refused:?}"
     );
+    std::fs::write(&hold, b"any").expect("APPARATUS: arm Alice's recovery hold");
     room.restart(1);
     let alice = &room.workers[0];
     let bob = &room.workers[1];
@@ -6857,11 +6885,86 @@ fn an_unheard_departure_keeps_the_left_copy_until_a_member_returns() {
         joined.ok,
         "PRODUCT: rejoin after Bob returned was refused: {joined:?}"
     );
+    let engaged = hold.with_extension("engaged");
+    let held_by = Instant::now() + WITHIN;
+    while !engaged.is_file() {
+        assert!(
+            Instant::now() < held_by,
+            "APPARATUS: Alice's recovery did not reach its hold within {WITHIN:?} of the rejoin"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let text = "RG6 retained departure first post";
-    let posted = alice.vox(None, &["room", "post", &id, text]);
+    let mut command = std::process::Command::new(&alice.exe);
+    command
+        .args(["room", "post", &id, text])
+        .env("VOX_DATA_DIR", &alice.data)
+        .env("VOX_CONFIG_DIR", &alice.cfg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    support::strip_harness_env(&mut command);
+    let mut child = command
+        .spawn()
+        .expect("APPARATUS: spawn the post after rejoin");
+    // Alice's recovery goes on once the post has been in flight a moment, or has been answered.
+    let started = Instant::now();
+    while child
+        .try_wait()
+        .expect("APPARATUS: inspect the post after rejoin")
+        .is_none()
+        && started.elapsed() < Duration::from_secs(2)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let answered_while_held = child
+        .try_wait()
+        .expect("APPARATUS: inspect the post after rejoin")
+        .is_some();
+    std::fs::remove_file(&hold).expect("APPARATUS: release Alice's recovery hold");
+    // Recovery is taken up again as what it waits for arrives; the hold stood in for that
+    // arrival, so an entry from Bob is it.
+    bob.vox(None, &["room", "post", &id, "RG6 Bob after Alice's rejoin"])
+        .expect_ok("APPARATUS: Bob's post that reaches Alice after the hold");
+    while child
+        .try_wait()
+        .expect("APPARATUS: inspect the post after rejoin")
+        .is_none()
+    {
+        if started.elapsed() > Duration::from_secs(35) {
+            let _ = child.kill();
+            let output = child
+                .wait_with_output()
+                .expect("APPARATUS: reap stalled post");
+            panic!(
+                "PRODUCT: the post after rejoin exceeded its thirty-second wait for the room plus reply allowance: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child
+        .wait_with_output()
+        .expect("APPARATUS: reap the post after rejoin");
+    let posted = Out {
+        ok: output.status.success(),
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        argv: format!("vox room post {id} {text:?}"),
+    };
+    eprintln!(
+        "[proof] post after rejoin answered after {:?}: {posted:?}",
+        started.elapsed()
+    );
     assert!(
         posted.ok,
-        "PRODUCT: immediate post after rejoin was refused: {posted:?}"
+        "PRODUCT: immediate post after rejoin was refused{}: {posted:?}",
+        if answered_while_held {
+            " while its own history recovery was under way, which completes by itself"
+        } else {
+            ""
+        }
     );
     let (read, seen) = poll(bob, &["room", "read", &id], WITHIN, |out| {
         out.ok && out.stdout.contains(text)
