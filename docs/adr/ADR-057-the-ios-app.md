@@ -6,10 +6,10 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 can be told of activity by a push from an eligible always-on member. Each computer can delegate
 agent drive to the phone; the phone joins rooms one at a time.*
 
-- **Status**: Proposed (2026-12-07). The decider's answers were chosen by question form. An
-  independent design review (gpt-6.1-sol, 2026-12-07, verdict accept after fixes, 22 findings)
-  was resolved in this revision. The revised text has not itself been re-reviewed or put to the
-  decider. The app and its requirements are not built.
+- **Status**: Proposed (2026-12-07). The decider's answers were chosen by question form. An independent design review (gpt-6.1-sol, 2026-12-07, accept after fixes, 22 findings) prompted a
+  revision; a second pass by the same reviewer (accept after fixes, 19 text corrections, most of
+  them removing obligations nobody selected) is applied here. This final text has not itself been
+  reviewed again or put to the decider. The app and its requirements are not built.
 - **Release**: v0.5.0. "one of the biggest wants that I have for v0.5.0 is iOS app" (the decider,
   2026-12-07).
 - **Tags**: ios, app, embedded-node, sessions, drive, anchors, notifications
@@ -23,8 +23,8 @@ apps embed the node as a library"; R31 names macOS, Linux and iOS as the first p
 become that design.
 
 The decider, 2026-12-07: "I think we still need to do a ton of research on how to do the ios app
-correctly". The research this draft rests on is recorded under "Research"; it read sources and
-Apple's documentation and ran nothing.
+correctly". The Research section summarizes retained source research; that research ran nothing. The performed
+SP-1 and SP-2 results are recorded separately below.
 
 ## What exists (main at `d4b38fdd0`, v0.4.43)
 
@@ -41,7 +41,11 @@ Apple's documentation and ran nothing.
   Session listing, no drive or approval, no keyring listing, no computer trust, and it creates a
   room with an empty anchor set.
 
-## Decided (the decider, 2026-12-07)
+## Selected product outcomes and derived requirements
+
+The product outcomes below were selected by the decider in question forms on 2026-12-07. Existing
+ADR obligations and necessary platform consequences are stated with them; implementation examples
+are not additional rulings of his.
 
 - **IO-1. What the phone is for.** The app's first purpose is to "check on and steer my agents away
   from my desk: read rooms, answer asks, approve Session prompts" (the option he chose). Its
@@ -69,29 +73,32 @@ Apple's documentation and ran nothing.
 - **IO-7. Distribution.** v0.5.0 is to reach testers through a public TestFlight link, subject to
   Apple's beta review. The decider has an Apple Developer account. The app is iPhone only, with no
   iPad layout; public-link eligibility excludes devices below iOS 27.
-  The submission owner MUST provide a scratch review room and passphrase, reachable sender and
-  agent resources, truthful remote-steering description, privacy and support information, and an
-  explanation of private-room trust, removal and applicable user-content obligations. The owner
+  The submission owner MUST provide the review access and accurate privacy, support and product
+  information Apple requires for the submitted build, explaining Vox's private-room trust and
+  removal model without changing it. The owner
   MUST classify the bundled non-Apple cryptography, supply required export documents and territories,
-  and record review and compliance outcomes. Approval is not assumed. If review demands a change to
+  and report review and compliance outcomes in the delivery evidence. Approval is not assumed. If review demands a change to
   privacy or trust, the team MUST return to the decider for a distribution decision; no fallback
   is chosen without him (his form choice).
 - **IO-8. Proof and release.** This is a scoped amendment to ADR-018 §9.1: the real iOS simulator
-  app, including its embedded node, is a product participant. The blocking on-demand release
-  journey MUST drive its actual UI/accessibility against a real scratch daemon from the same
+  app, including its embedded node, is a product participant. The final-v0.5.0 blocking on-demand release journey MUST drive its actual UI/accessibility against a real scratch daemon from the same
   commit, not an FFI harness. It MUST show joining and reading a room, posting and answering an ask,
-  denied-notification guidance, and Session approval at a real peer. Each claim MUST have a
-  product-red mutant on its own assertion: break join/read, suppress the post, suppress the answer,
-  hide denied-permission guidance, and refuse drive so the approval stays pending, respectively.
-  A staging failure or timeout is apparatus, not a product-red mutant. The simulator does not
+  denied-notification guidance, and Session approval at a real peer. Each claim MUST have a mutant that turns it red on that claim's own user-outcome assertion, as
+  ADR-018 requires. Mutants MUST NOT add test knobs to the distributed app.
+  Reds retain ADR-018's PRODUCT, PRODUCT (staging), CANNOT MEASURE and APPARATUS attribution. An
+  apparatus failure or unmet measurement precondition is not a product-red mutant; a failed
+  product step MUST NOT be relabelled apparatus. The simulator does not
   establish device signing, lock, cellular or push delivery. One physical iPhone run is a reported
   spike, not another gate.
-  CI MUST compile iOS; the on-demand release gate runs the simulator proof, never `release.yml`.
+  The on-demand release gate is to run the simulator proof; `release.yml` MUST run no proof, as
+  ADR-018 requires.
   Protected signing and provisioning, App Store Connect archive upload and processing, beta review
-  and export compliance MUST precede distribution. The proof and device-spike receipt MUST bind the
-  exact source and build number to the archive/TestFlight build. The IPA stays outside the desktop
-  asset whitelist; a separate receipt MUST record the TestFlight build and distribution outcome.
-  The early chat beta is distinct from final v0.5.0, which includes Sessions. ADR-052 RG-15
+  and export compliance MUST precede distribution. The proof, the one reported device spike, and delivery evidence MUST identify the source and app
+  build they concern. TestFlight delivery is recorded with its build number and outcome; this adds
+  no separate receipt system or per-build physical-device gate.
+  The early chat beta is distinct from final v0.5.0, which includes Sessions. The earlier chat beta
+  does not wait for Session features or a Session-approval proof; its evidence covers the features
+  it offers. ADR-052 RG-15
   supersedes ADR-045's fleet, not the other way around.
 - **IO-9. Not in v0.5.0.** Calls ("0.5.0 won't have voice calls .. maybe in v0.5.1 or later") and
   search ("push to v0.5.1"). Android is not a v0.5.0 platform (PRD-001 R31).
@@ -103,19 +110,18 @@ Apple's documentation and ran nothing.
   Settings, not repeatedly prompt or diagnose a broken room. Push carries no message (IO-5).
 - **IO-11. Who sends the push.** Only always-on member nodes operated by the decider send pushes,
   including for public-beta testers. A tester gets alerts only for rooms such a node has joined;
-  other rooms catch up on opening. The phone MUST show coverage per room, including permission,
-  no eligible sender and unavailable sender separately. Joining on the phone MUST NOT add an
+  other rooms catch up on opening. For a room without one of his always-on member nodes, the phone MUST say "no alerts while closed"
+  until he adds that node himself. Notification permission and observed sender failures MUST be
+  described truthfully. Joining on the phone MUST NOT add an
   always-on node or copy its room passphrase; the person admits it normally.
-  The phone selects one eligible sender per room. If it stops, alerts wait until it returns or the
-  person selects another; selecting another retires the previous registration. Each new member
-  post is eligible, but the sender MUST coalesce pending generic alerts per phone, bound provider
-  work and handle APNs failures. Catch-up replay and registration/control records MUST NOT trigger
+   Each new member post is eligible. Provider work MUST stay bounded and handle APNs failures without
+  limiting posting or history; use the smallest available coalescing mechanism where needed. Catch-up replay and registration/control records MUST NOT trigger
   alerts. The sender attempts an alert; Apple may delay or suppress it. Posting and history are
   never limited by this alert bound.
   A minimal authenticated register/update/remove exchange is necessary to deliver tokens and room
-  subscriptions: reuse an existing member channel, with no new transport. The person authorizes
-  the phone fingerprint and each shared-room subscription; the sender checks both, protects token
-  confidentiality, acknowledges changes and retains them across restart. On launch the app reads
+  subscriptions: reuse an existing member channel, with no new transport. Registration MUST be authorized for the authenticated phone and its eligible shared rooms, protect
+  token confidentiality, acknowledge changes and survive restart, reusing existing trust and room
+  authorization. On launch the app reads
   the current APNs token and updates selected senders; a 410 Unregistered retires the rejected
   token. Registration includes topic and environment, not room-chat records.
   The signed beta uses the publisher's APNs credential, provisioned only on machines the decider
@@ -160,23 +166,25 @@ Apple's documentation and ran nothing.
   persistent delegation on a computer. It is a third policy relationship beside individual
   per-node trust and mutual daemon trust: the computer maintains current and future grants to
   one independent phone without enrolling an iOS daemon. It is not a batch of one-time grants.
-  Its agent nodes grant the phone read and drive; its app-bound node grants read only. Eligibility
+  Its agent nodes grant the phone read and drive. This delegation grants no access from the
+  Mac-app-bound node. Eligibility
   follows app binding or explicit operator selection, never an inferred human/agent identity;
   agent nodes never automatically drive agent nodes (ADR-038 FX-3). Before approval, show that
   drive exposes private Session activity and permits prompts, interrupts and approvals in joined
   rooms. Delegation does not join rooms, copy passphrases or bypass Session bindings.
   The phone reviews the authenticated computer's node names and fingerprints once and grants
-  those nodes read, not drive over the phone. Authenticated, ordered, restart-safe updates keep
-  additions, removals, renames and replacement fingerprints current without another per-node
-  review; preserve local aliases and show a replacement as a new identity. Show applied and
-  pending nodes and computers, including offline nodes; never call an unacknowledged grant ready.
-  Existing My computers policy remains in force between its enrolled daemons; this separate
-  delegation applies only to the explicitly approved phone and takes precedence for its grants.
+  those nodes read, not drive over the phone. The computer keeps the authenticated node list current without another per-node review, reusing
+  its existing roster where possible. Preserve local aliases and treat a replacement fingerprint
+  as a new node. Restart or stale information MUST NOT restore withdrawn access. Report incomplete
+  application truthfully, including offline computers.
+  Existing My computers policy remains in force between its enrolled daemons; this separate delegation applies only to the explicitly approved phone and changes no unrelated
+  grants.
   This amends ADR-035 CT-2–CT-5, CT-12 and CT-14–CT-18, and ADR-038 FX-1–FX-4 for this phone
   relationship only; it does not add daemon trust to the embedded node.
   **Remove Phone** on any paired computer MUST withdraw this phone's delegation and its read and
   drive grants across all paired computers, stop live drive, rotate affected Session keys
-  (ADR-029 SC-2b), and delete its push registrations. Removal MUST survive restart and stale
+  (ADR-029 SC-2b), and delete its push registrations, including at registered senders that are not paired steering
+  computers. Removal MUST survive restart and stale
   rosters, prevent automatic regrant, propagate when offline computers return, and show applied
   versus pending computers. Regrant requires fresh deliberate approval. Room eviction remains
   separately authorized; content already disclosed cannot be recalled.
@@ -188,11 +196,13 @@ Apple's documentation and ran nothing.
   commands and file/image exchange stay on desktop. This is a scoped iOS amendment to ADR-029
   DR-1, not its full control set. Session lists and selected transcripts MUST be bounded and lazy,
   show pending or expired history, and retain Details and the whole current turn across pages
-  without silent truncation. Existing forward-only drive access and two-day step retention stand.
+  without silent truncation. Existing forward-only drive access and the two-day default Session-step retention stand; the
+  room's configured retention is honored.
 
 ## Open
 
-No decider question remains open.
+The selected product questions are answered. No additional access grant or product policy is
+  approved by the implementation detail in this ADR.
 
 ## The relay question
 
@@ -278,7 +288,7 @@ build them start.
 | ADR-018 §9.1 | every participant is shipped `vox` | real iOS simulator app exception in IO-8, with product-red mutants |
 | ADR-035 CT-2–CT-5, CT-12, CT-14–CT-18; ADR-038 FX-1–FX-4 | individual node or mutual daemon policy | separate computer-to-phone delegation and removal in IO-17; FX-3's agent prohibition stands |
 | ADR-029 DR-1 | all listed controls in the app | iOS subset in IO-19, with current-turn and Details reading retained |
-| Issue #78 (PRD-001 R30) | Android risk; GitHub release delivery | Android is not a first platform; amend iOS acceptance and delivery to IO-7/IO-8's separate TestFlight receipt when accepted |
+| Issue #78 (PRD-001 R30) | Android risk; GitHub release delivery | Android is not a first platform; amend iOS acceptance and delivery to IO-7/IO-8's TestFlight delivery boundary when accepted |
 
 ## Research
 
