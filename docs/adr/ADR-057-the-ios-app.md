@@ -196,12 +196,13 @@ No decider question remains open.
 
 ## The relay question
 
-ADR-046's recorded answer to Q5, row 40, concerns key-package bodies: members only, with no
+The decider asked whether a relay of his could hold messages for a closed phone. ADR-046's recorded answer to Q5, row 40, concerns key-package bodies: members only, with no
 store-and-forward role for a non-member anchor. ADR-023 RL-6.1–RL-6.4 separately excludes room
 logs and says a node that is both anchor and member holds the room because it is a member. That
 is a design rule, not proof that today's headless anchor identity can join rooms.
 
-O-1 is resolved from source: one daemon can host separate headless anchor and ordinary member
+Whether one daemon can run the anchor and a member node was open in the first draft; it is
+resolved from source: one daemon can host separate headless anchor and ordinary member
 identities. `crates/vox-tui/src/cli.rs` defines a headless node with no rooms;
 `crates/vox-tui/src/host.rs` selects its anchor role separately from ordinary node unlock;
 `crates/vox-tui/src/daemon.rs` gives attached nodes one presence and router. The roles are also
@@ -211,7 +212,7 @@ No new room store for a headless anchor is proposed.
 
 ## Spikes (not committed to a gate)
 
-- **SP-1. Performed feasibility spike: phone as a computer.** The simulator Swift program joined
+- **SP-1. Performed feasibility spike: the phone as its own node.** The simulator Swift program joined
   a scratch daemon's room, read an ask, posted text and a manually encoded answer. It did not
   demonstrate computer pairing, Session listing or approval.
 - **SP-2. Performed feasibility spike: remote over an app stream.** The open reached a trusted
@@ -229,7 +230,6 @@ No new room store for a headless anchor is proposed.
   phone, a newly registered token and permission, and the production APNs provider environment.
   Observe the generic notification and tap-to-sync; report sender state and what the phone showed.
   A sandbox experiment alone does not establish this distribution path.
-
 
 ### What SP-1 and SP-2 found (run 2026-12-07 at `d4b38fdd0`; throwaway apparatus, not a proof)
 
