@@ -126,6 +126,12 @@ relies on is ADR-028 K-14.
   6. to send it a slash command (`/compact`, `/clear`, `/rename`);
   7. to send it a file or an image;
   8. to receive files it sends.
+  *(Amended 2026-12-07 by ADR-057 IO-19 for iOS only.)* Final v0.5.0 on the phone offers
+  approve or reject, answer, type a prompt, interrupt, and read the transcript. Stop, slash
+  commands and file/image exchange stay on desktop. Session lists and selected transcripts MUST
+  be bounded and lazy, show pending or expired history, and retain Details and the whole current
+  turn across pages without silent truncation. Existing forward-only drive access and the
+  two-day default Session-step retention stand; the room's configured retention is honored.
 - **DR-2.** A node MUST be able to drive only Sessions in rooms it is a member of, and only those of
   nodes that trust it with drive.
 - **DR-3.** Both surfaces MUST stay live: the harness's own terminal keeps working, an approval or
@@ -617,6 +623,7 @@ explicit technical design-review item rather than an invented native API.
 
 | ADR line | Was | Now |
 |---|---|---|
+| ADR-029 DR-1 | All listed controls in the app | The iOS app offers the subset in ADR-057 IO-19, retaining current-turn and Details reading (amended 2026-12-07) |
 | ADR-020 4.2, 4.9 | `at` carries repo, worktree, branch and cwd | Also `session_name` (MD-1) |
 | ADR-020 4.6 | `to` names nodes only | An entry MAY name `<fingerprint>/<session id>` (TA-1) |
 | ADR-020 6.2 | A wake goes to a session of the node addressed | A message addressed to a session wakes only that session (TA-3) |

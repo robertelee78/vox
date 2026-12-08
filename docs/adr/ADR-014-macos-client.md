@@ -19,7 +19,8 @@ Nothing in this ADR is built unless a requirement says so.
 Vox.app is the native macOS client for v0.4.0. ADR-028 defines what a person sees and does in it,
 the same as in the TUI; this ADR defines how the app is built, packaged, installed and proved. The
 app is a client of the account's daemon (ADR-026 S-4), like the TUI and every `vox` verb. The iOS
-app (v0.4.1) hosts its own node and is not covered here; calls are v0.5.0.
+app (v0.5.0, ADR-057) hosts its own node and is not covered here; calls are v0.5.0.
+*(Amended 2026-12-07 by ADR-057 IO-2.)*
 
 ## Requirements
 
@@ -384,6 +385,7 @@ in one line and name swictation for dictation that stays on the Mac.
 
 | ADR line | Was | Now |
 |---|---|---|
+| ADR-014 Context | The iOS app (v0.4.1) hosts its own node | The iOS app is v0.5.0 (ADR-057 IO-2; amended 2026-12-07) |
 | ADR-015 17.9 | On macOS too, the binary is published by renaming a candidate beside it, keeping `.previous` | On macOS the whole `Vox.app` bundle is swapped and the previous bundle kept for `--rollback`; `~/.local/bin/vox` is a link into it (M-28, M-29). Linux unchanged |
 | ADR-015 17.10 | The installer's marker sits beside the binary in place | On macOS the marker belongs to the installed bundle; `~/.local/bin/vox` is its link (M-28) |
 | ADR-015 17.15 | Targets include `x86_64-apple-darwin`; macOS floor 11.0 | Targets are `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`; macOS floor 13.0 (M-26a) |
