@@ -817,11 +817,52 @@ pub async fn connect_direct_within(
     now_ms: u64,
     per_attempt: Duration,
 ) -> Result<VoxConnection> {
+    #[cfg(target_os = "ios")]
+    let candidates = &nat64(&endpoint, candidates).await;
     let candidates = dialable_candidates(&endpoint, candidates);
     if candidates.is_empty() {
         return Err(Error::Unreachable("no direct candidates"));
     }
     connect_dialable(endpoint, candidates, expected_peer, now_ms, per_attempt).await
+}
+
+/// **IPv4 candidates as an IPv6-only network reaches them** (ADR-057 IO-4): on DNS64/NAT64 an
+/// IPv4 address has no route, and what reaches it is the IPv6 address the system synthesizes
+/// under the network's NAT64 prefix ([`vox_sockdrops::nat64_synthesized`]). A room link and an
+/// anchor are IPv4 literals as often as not. Where the network has IPv4 the system synthesizes
+/// nothing, and the candidate is dialled as it is. Only a dual-stack socket (`[::]`) sends both,
+/// so only its candidates are asked about; loopback and a circuit's synthetic address are not on
+/// the network, and are left alone.
+#[cfg(target_os = "ios")]
+async fn nat64(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
+    fn on_network(c: &SocketAddr) -> Option<Ipv4Addr> {
+        let IpAddr::V4(v4) = c.ip().to_canonical() else {
+            return None;
+        };
+        let plain = SocketAddr::new(IpAddr::V4(v4), c.port());
+        (!v4.is_loopback() && !crate::transport::mux::in_circuit_range(plain)).then_some(v4)
+    }
+    let dual_stack = endpoint
+        .local_addr()
+        .is_ok_and(|l| matches!(l.ip(), IpAddr::V6(a) if a.is_unspecified()));
+    if !dual_stack || !candidates.iter().any(|c| on_network(c).is_some()) {
+        return candidates.to_vec();
+    }
+    let given = candidates.to_vec();
+    // The resolver may block (it can ask the network for its prefix): off the async workers.
+    tokio::task::spawn_blocking(move || {
+        given
+            .iter()
+            .map(
+                |c| match on_network(c).and_then(vox_sockdrops::nat64_synthesized) {
+                    Some(v6) => SocketAddr::new(IpAddr::V6(v6), c.port()),
+                    None => *c,
+                },
+            )
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| candidates.to_vec())
 }
 
 /// The candidates `endpoint`'s socket can send to, an IPv4-mapped address written as IPv4 on an

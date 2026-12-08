@@ -37,6 +37,7 @@ uniffi::setup_scaffolding!();
 
 mod client;
 mod computer;
+mod network;
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
     AnchorSummary, ClientListener, DecisionEvent, FfiMessageTag, FileOffer, FileShare,
@@ -306,7 +307,8 @@ impl VoxNode {
 #[uniffi::export]
 impl VoxNode {
     /// Start a node on `data_dir`, creating its identity under `passphrase` on first use
-    /// and unlocking it afterwards, listening on `listen` (e.g. `0.0.0.0:0`).
+    /// and unlocking it afterwards, listening on `listen` (e.g. `[::]:0`: both families, which
+    /// an iPhone on an IPv6-only network needs to reach anyone, ADR-057 IO-4).
     ///
     /// # Errors
     /// A wrong passphrase, an unusable directory, or an address that will not bind.
