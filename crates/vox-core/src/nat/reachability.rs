@@ -902,11 +902,24 @@ pub fn dialable_candidates(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) ->
     // stands, an IPv4-bound node dropped the only address its peer can be punched at, and fired
     // nothing: measured through the shipped binary behind two userspace NATs (RP-23), the
     // responder sent not one datagram while the initiator's went unanswered at 1, 2, 4 and 7 s.
+    //
+    // **A link-local address is on the socket's own link.** An address carries no scope on the
+    // wire, but the answer to a dial from a socket bound to a link-local address comes back with
+    // that socket's scope, and QUIC drops an answer from an address other than the one it dialled:
+    // measured, two daemons on `[fe80::1%lo0]` never completed a join ("no answer from the room's
+    // host … at /ip6/fe80::1"). Such a socket sends on its own link only, so that is the scope.
     candidates
         .iter()
         .map(|c| match (local, c.ip().to_canonical()) {
             (Some(SocketAddr::V4(_)), ip @ std::net::IpAddr::V4(_)) => {
                 SocketAddr::new(ip, c.port())
+            }
+            (Some(SocketAddr::V6(l)), IpAddr::V6(ip))
+                if l.ip().is_unicast_link_local()
+                    && ip.is_unicast_link_local()
+                    && matches!(c, SocketAddr::V6(v) if v.scope_id() == 0) =>
+            {
+                SocketAddr::V6(std::net::SocketAddrV6::new(ip, c.port(), 0, l.scope_id()))
             }
             _ => *c,
         })
