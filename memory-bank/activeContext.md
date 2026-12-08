@@ -1,59 +1,49 @@
 # activeContext
 
-## Reviewed delivery: resume-v0410-work
-
-Resume v0.4.10 through milestone 18 and the ADR-038 Project, then read #1021 and draft PR #1043 before touching its source. The inspected #1021 record is Executing / At risk with no overall focused runtime acceptance. This is a dated orientation snapshot; fetch current Git and accountability evidence before deciding what is next.
-
-Applicability: `{"conditions": {"task": "robertelee78/vox#1021"}, "scope": "repository"}`.
-Reviewed value: `"Read live work evidence before resuming"`.
-Evidence: [https://github.com/robertelee78/vox/issues/1021](https://github.com/robertelee78/vox/issues/1021), [https://github.com/robertelee78/vox/milestone/18](https://github.com/robertelee78/vox/milestone/18), [https://github.com/users/robertelee78/projects/45](https://github.com/users/robertelee78/projects/45).
-
 ## Current focus
 
-Restore actual Vox behavior for [v0.4.10](https://github.com/robertelee78/vox/milestone/18); current product focus is [FX-29 / #1021](https://github.com/robertelee78/vox/issues/1021). GitHub/AWA owns changing status and acceptance. This checkpoint is observed 2026-10-25 UTC, not a release-readiness claim.
+Build [v0.5.0](https://github.com/robertelee78/vox/milestone/9), whose main want is the iOS app ("one of the biggest wants that I have for v0.5.0 is iOS app", the decider, 2026-12-07). This checkpoint is observed 2026-12-07 PST at origin/main `63188a15d` (v0.4.43 was published the same day). It is a dated snapshot: fetch current Git and tracker state before deciding what is next.
 
-## Recent changes
+## Decisions (the decider, 2026-12-07, by question form)
 
-- Fresh origin/main and clean /opt/vox were d433edbfba2d438a19765cf870f9b5d4ca083e76. Keep /opt/vox on main; all development uses worktrees. Only the lead pushes or updates GitHub. Every gh/awa call selects the robertelee78 token. No new CI gates, unit tests, CPU caps or load-below-6 waiting rule are authorized; use real product QE and causal progress evidence.
-- Unmerged local product work is in /opt/vox-worktrees/fx35-refusal-publication-handoff-20261024, branch fix/fx35-refusal-publication-handoff-20261024. Its inspected HEAD is fab4fd69a03801b0aaa92273752248b45176b778, with seven modified Rust files for V4. Preserve and re-inspect these edits; they have not been compiled, accepted or pushed. Draft PR #1043 contains an older candidate, so its CI green does not validate these edits.
-- This machine retains private evidence under /Users/robert.lee/vox-coord/. The V4 design artifact fx29-own-probe-v4-contract-amendment-v2.json has SHA256 3b42985f48b772f07dcc1eafb75f2583323d8cfe66269fd490a70d5afa95c7d7; independent design review fx29-own-probe-v4-contract-amendment-v2-independent-design-c.json has SHA256 439178b4f2ed4a131edfe656e8f2a8c899a201636ad26849fcf96e7da1ccc028. These are local design evidence, not acceptance or portable dependencies.
-- The consolidated RCA draft fx29-P6-empty-own-offer-consolidated-rca-v1-c.md has SHA256 a53c26ccf80f512558a966b6dbbbbaad7bf411d75254f555a6d7dc26f75d8ce1. Its full text still needs accountable publication. Preserve the measured completion→settlement→unchanged-own-offer feedback separately from the unknown reason peer-held stayed behind.
-- Current operator safety: every development Vox process must set both VOX_DATA_DIR and VOX_CONFIG_DIR to scratch; never sudo or use a real profile. Serialize runtime proofs on this machine, retain exact process custody, and never kill by a broad name/pattern. Workers were paused before memory setup; inspect their actual state before resuming.
+- The phone is for steering agents away from the desk (read rooms, answer asks, approve Session prompts) and for ordinary chat with people, which must work with none of his computers running. So the phone hosts its own embedded node (`VoxNode`, PRD-001 R30, ADR-026 S-4). The remote-over-app-stream idea is dropped.
+- Phone and Mac are two room members; no linked devices. Rooms are joined one at a time from a link.
+- Reach is from anywhere through his own public anchor. Delivery to a closed phone follows PRD-001 R11: an always-on member, or both open together. The always-on member is an ordinary node he runs beside his anchor; the anchor stores nothing.
+- A closed phone is told of activity by a visible generic push, sent only by always-on member nodes he operates; his Apple push key stays on his machines.
+- Secrets are usable only while the phone is unlocked; device unlock alone reopens Vox.
+- One computer-side action lets the phone drive that computer's agent nodes, current and future (not the Mac-app node). One Remove Phone on any paired computer withdraws it everywhere. Pair-once daemon trust on the phone is not in v0.5.0.
+- iOS 27, iPhone only, public TestFlight. If Apple's review demands a privacy or trust change, the decision returns to him.
+- Order: a chat beta first (rooms, read, post, asks and answers, push), then Sessions with five controls (approve/reject, answer, type a prompt, interrupt, read the transcript).
+- Calls (#79) and search (#627) moved to v0.5.1. Android is not a first platform.
+- A relay cannot hold messages for a room it is not a member of: ruled 2026-11-13 (ADR-046, answer to Q5, row 40).
 
-## Open questions
+## Design and plan
 
-- Why did the observed peer receipt remain behind? Do not substitute an assumed key-delivery cause or infer the actual signed Head answer from a status receipt.
-- Final V4 implementation, exact-source independent review, normal shipped-binary journey and biting mutants remain to be completed. No source-only verdict or compile result establishes working product behavior.
+- ADR-057 "The iOS App" is Accepted (2026-12-07) and on main (PR #1610). Its rulings are IO-1 to IO-19; its work breakdown is H-1 to H-26. Two review passes by gpt-6.1-sol were applied; the final text had no third pass. Nothing is built.
+- Spikes run: SP-1 (an embedded node in an iPhone simulator joined a scratch daemon's room, read an ask, posted and answered) and SP-2 (remote over an app stream: not worth building). Planned: SP-3 physical iPhone, SP-4 anchor plus member on one daemon, SP-5 push end to end.
+- The embedded node lacks ask/answer posts, Sessions, drive, keyring listing and anchor choice; the Mac app's `VoxClient` has them (`crates/vox-ffi/src/client.rs`).
 
-## Next step
+## Where the work is
 
-Inspect paused V4 edits and exact review artifacts. Finish fresh same-lock admission, accepted-completion cleanup and truthful own-Head unavailability. Independently review final source, bind the existing journey and mutants to it, then run one runtime proof at a time. Use /opt/syncthing and /opt/iroh as evidence when comparing causal ownership/coalescing flows; record findings in ADRs and the issue.
+- Tracker: root epic #1611, section epics #1612 to #1617, stories #1618 to #1643, Project https://github.com/users/robertelee78/projects/80 (public). All 26 stories are Ready in milestone v0.5.0 with dependency links. `awa ready --root 1611` gives the startable ones (at creation: #1618 to #1622, #1627, #1634, #1643).
+- Gotcha: a fresh `--draft` of root 1611 proposes renaming the Section options back to the epic titles; set the numbered `section_label`s again in the manifest before applying.
+- v0.5.1 (milestone 47) holds calls #79 and search #627. #78 was ruled Won't do as replaced by ADR-057's stories. #1107 is closed, attributed to v0.4.35.
+- `git push` on this machine defaults to the wrong GitHub account; push with `GH_TOKEN=$(gh auth token --user robertelee78)` and gh's credential helper.
 
-## Checkpoint conditions
+## Incident, 2026-12-07 19:23 PST
 
-```json
-{
-  "environment": "Local worktree and private-artifact observations apply only to this checkout as inspected 2026-10-25 UTC",
-  "task": "robertelee78/vox#1021"
-}
-```
+`/opt/vox` was removed by mistake and cloned fresh. Everything pushed and all tracker state survived. Lost: local-only branch history, any stash, uncommitted changes in `/opt/vox`, and the git link of every worktree under `/opt/vox-worktrees`. The worktree folders that differed from GitHub were saved as branches `recovered/<name>` in `~/vox-recovery-20261207/repo.git`, with patches beside it. Lesson: push work branches and share memory (`am share`) before ending a session; uncommitted memory edits were among what was lost.
 
-## Checkpoint evidence
+## Standing safety
 
-- https://github.com/robertelee78/vox/issues/1021
-- https://github.com/robertelee78/vox/pull/1043
-- /opt/vox-worktrees/fx35-refusal-publication-handoff-20261024
-- /Users/robert.lee/vox-coord/fx29-own-probe-v4-contract-amendment-v2.json
-- Current operator instructions in this Vox session, 2026-10-24
+Every development `vox` process sets both VOX_DATA_DIR and VOX_CONFIG_DIR to scratch. Never sudo. Keep /opt/vox on main; develop in worktrees under /opt/vox-worktrees. App UI proofs run in the Tart guest `vox-app-proofs`, never on the host screen. Subagents have run `vox agent status --harness omp` against the real profile when told only "never run vox without scratch dirs": name that command explicitly when briefing them.
 
 ## Checkpoint provenance
 
 ```json
 {
-  "developer_id": "e8fc7c72-bd24-4499-9e0c-7f2199aea8f7",
-  "harness": "codex",
-  "identity_authenticated": false,
-  "session": "vox-v0410-lead-20261024"
+  "harness": "omp",
+  "observed": "2026-12-07",
+  "main": "63188a15d"
 }
 ```
-
