@@ -9625,7 +9625,7 @@ impl Node {
         let unheard = std::env::var_os(TEST_NO_NEARBY_ENV).is_some();
         #[cfg(not(feature = "test-knobs"))]
         let unheard = false;
-        let nearby = if self.headless.is_none() && !unheard {
+        let nearby = if !cfg!(target_os = "ios") && self.headless.is_none() && !unheard {
             self.presence.as_ref().and_then(|(p, _)| p.nearby())
         } else {
             None

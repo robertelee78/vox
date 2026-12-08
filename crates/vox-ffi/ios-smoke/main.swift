@@ -1,22 +1,57 @@
 // The iOS-simulator check for VoxFFI.xcframework (PRD-001 R31): linked against the
 // ios-arm64-simulator slice and run inside a simulator with `xcrun simctl spawn`
-// (`scripts/ios-sim-smoke.sh`). It starts the embedded node in the simulated device's
-// temporary directory, creates a room, posts to it and reads the post back.
-//
-// It proves the slice links and the node runs on iOS. It does not reach another node:
-// a simulator shares the Mac's network, but nothing here drives a second member.
+// (`scripts/ios-sim-smoke.sh`). It joins a scratch daemon's room by link and checks
+// the running node's sockets before stopping.
 
+import Darwin
 import Foundation
+
+guard CommandLine.arguments.count == 2 else {
+    print("APPARATUS: supply a scratch daemon's room link")
+    exit(1)
+}
+
+func nearbySocketOpen() -> Bool {
+    for fd in 0..<getdtablesize() {
+        var address = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let result = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &length)
+            }
+        }
+        if result == 0 && address.ss_family == sa_family_t(AF_INET) {
+            let port = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_port }
+            }
+            if UInt16(bigEndian: port) == 7392 { return true }
+        }
+    }
+    return false
+}
 
 let dir = NSTemporaryDirectory() + "vox-ios-smoke-\(getpid())"
 do {
     let node = try await VoxNode.start(dataDir: dir, passphrase: "ios smoke", listen: "127.0.0.1:0")
-    let room = try await node.createRoom(name: "smoke", passphrase: "room passphrase")
+    let room = try await node.joinRoom(link: CommandLine.arguments[1], passphrase: "room passphrase")
+    let nearby = nearbySocketOpen()
+    print("IOS nearby socket port 7392: \(nearby ? "open" : "not open")")
+    guard !nearby else {
+        print("PRODUCT: iOS node opened the nearby socket")
+        await node.stop()
+        exit(1)
+    }
     try await node.post(room: room, text: "hello from iOS")
     let read = try await node.readPage(room: room, before: nil).messages
-    print("IOS OK fp=\(node.fingerprint()) room=\(room) messages=\(read.count) first=\(read.first?.text ?? "")")
+    guard read.contains(where: { $0.text == "hello from iOS" }) else {
+        print("PRODUCT: joined room did not show the iOS post")
+        await node.stop()
+        exit(1)
+    }
+    print("IOS OK fp=\(node.fingerprint()) room=\(room) joined and posted")
     await node.stop()
+    try FileManager.default.removeItem(atPath: dir)
 } catch {
-    print("IOS ERROR \(error)")
+    print("PRODUCT: IOS ERROR \(error)")
     exit(1)
 }

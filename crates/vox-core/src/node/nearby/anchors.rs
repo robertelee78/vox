@@ -71,6 +71,15 @@ impl Responder {
 
 /// Ask once on nearby's multicast interfaces and by local IPv4 broadcast, collecting bounded,
 /// nonce-matched answers. Only an explicit search calls this; finding none never blocks create.
+#[cfg(target_os = "ios")]
+pub async fn search() -> std::io::Result<BootstrapSet> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "nearby anchor search is unavailable on iOS; enter an anchor address instead",
+    ))
+}
+
+#[cfg(not(target_os = "ios"))]
 pub async fn search() -> std::io::Result<BootstrapSet> {
     let s = socket2::Socket::new(
         socket2::Domain::IPV4,
