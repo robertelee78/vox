@@ -199,18 +199,25 @@ Nodes that can reach each other directly, including over the same LAN, need no a
 are behind NAT and cannot reach each other, run an anchor on an always-on host that both can
 reach:
 
+In one terminal, leave the daemon running on a port the other hosts can reach, here 4433:
+
 ```sh
-vox node create anchor --headless
-vox node --node anchor --listen 0.0.0.0:4433
+vox daemon --no-node --listen 0.0.0.0:4433
 ```
 
-`--headless` makes a node with no passphrase and no rooms, which only an anchor uses. `vox node`
-with no subcommand runs a node as an anchor, in the foreground.
+In another terminal on the same machine, create the anchor and check its fingerprint:
 
-Use a port the other hosts can reach, here 4433. The anchor prints its `FINGERPRINT@ADDRESS`
-lines, one per address, and writes them on its own machine so local nodes can use it.
-On another machine, open **Settings › Network**, or construct `vox anchor add` with the actual
-fingerprint-and-address line the anchor printed. To discover an anchor by host and port instead,
+```sh
+vox node create anchor --headless
+vox node list
+```
+
+`--headless` makes a node with no passphrase and no rooms, which only an anchor uses. The
+anchor becomes Ready in the running daemon and is remembered when the daemon restarts.
+Combine its actual fingerprint and reachable address as `FINGERPRINT@ADDRESS`, using a Vox
+multiaddress for the address.
+On another machine, open **Settings › Network**, or construct `vox anchor add` with that actual
+fingerprint-and-address value. To discover an anchor by host and port instead,
 pass its actual reachable hostname and port to `vox anchor add`; the endpoint must answer so Vox
 can verify it. Inspect the result with:
 
@@ -228,6 +235,36 @@ anchors, Vox asks you to select one with `FINGERPRINT@ADDRESS`.
 
 An anchor is a host you run, not an account somewhere. It holds no room key and cannot read the
 room's contents. If a member refused your passphrase, the member was already reached.
+
+### Keep a room available while a member is away
+
+On the anchor machine, make a separate ordinary node to hold the room. This node can read the
+rooms it joins; the anchor still cannot. Prepare an identity passphrase file readable only by
+your account, with the passphrase on its first line. For a file named
+`~/.vox-holder-passphrase`, run in another terminal while the daemon is running:
+
+```sh
+chmod 600 ~/.vox-holder-passphrase
+vox node create holder --passphrase-file ~/.vox-holder-passphrase
+vox daemon --node holder --keep --passphrase-file ~/.vox-holder-passphrase
+```
+
+The last command stays in the foreground. In a third terminal, check both nodes:
+
+```sh
+vox node list
+```
+
+The list shows both nodes Ready. The daemon reads that file again to make the holder Ready after
+a restart, so keep it available and protected. If it is unavailable, restore it or unlock the
+holder again. The anchor itself needs no passphrase.
+
+Give the holder each room's link and passphrase separately. Construct `vox room join` with the
+actual link and `--node holder`, then enter the room passphrase at the prompt. Exchange Read
+trust with the other members as in [Identity and keyring](keyring.md). A member who joins
+later does not receive earlier messages. A member who was already in the room and was away can
+receive messages posted meanwhile from the always-on member, subject to the room's trust and
+retention. Without an available member holding them, messages wait until members overlap.
 
 ### Put an anchor in a room link
 
