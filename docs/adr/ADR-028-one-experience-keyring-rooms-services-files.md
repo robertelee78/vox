@@ -562,7 +562,8 @@ structure for both clients; the TUI renders the same regions in text.
 
 ### 12. Out of scope
 
-Calls and the iOS app (both v0.5.0).
+The iOS app (v0.5.0, ADR-057) and calls (not in v0.5.0, ADR-057 IO-9).
+*(Amended 2026-12-07 by ADR-057 IO-2, IO-9.)*
 
 ## Amendment (2026-11-28): the terminal app says each trust once, so a join's offer stays on screen
 
@@ -635,7 +636,6 @@ Each line below is amended as stated. Where code already matches, the ADR text i
 
 | ADR line | Was | Now |
 |---|---|---|
-| ADR-028 K-1, K-5 | QR display and scanning in v0.4.1 with the iOS app | v0.5.0 with the iOS app (ADR-057; amended 2026-12-07) |
 | ADR-005 J-1 | "`vox room invite` prints the room's link" | `vox room link` (R-4; already built) |
 | ADR-005 J-6 | "The invite link (`vox://…`)" | "The room link" (E-2) |
 | ADR-014 2.2 | Secure Enclave may hold only the unlock factor | Keychain also holds the passphrase of a node attached with it, unless declined (K-10 as amended 2026-10-10) |

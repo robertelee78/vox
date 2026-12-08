@@ -39,8 +39,8 @@ A headless computer such as Beast can be enrolled without a personal node; the s
 nodes on the Macs can drive its other nodes. No node is to be guessed to be personal from its name.
 
 ## Requirements
-*(Amended 2026-12-07 by ADR-057 IO-17: CT-2–CT-5, CT-12 and CT-14–CT-18 are scoped for
-the phone relationship only.)* Beside individual per-node trust and mutual daemon trust, a
+*(Amended 2026-12-07 by ADR-057 IO-17 for the computer-to-phone relationship only;
+CT-2–CT-5, CT-12 and CT-14–CT-18 otherwise stand unchanged.)* Beside individual per-node trust and mutual daemon trust, a
 separate named, persistent computer-to-phone delegation maintains grants to an independent
 phone without enrolling an iOS daemon. One command or Mac button approves it on a computer:
 its eligible current and future agent nodes grant the phone read and drive, but the delegation
@@ -241,7 +241,6 @@ predecessor ADRs' node, room and transport rules are not otherwise replaced.
 
 | Existing rule | Amendment for computer management and explicitly enrolled groups |
 |---|---|
-| ADR-035 CT-2–CT-5, CT-12, CT-14–CT-18: individual node trust or mutual daemon policy | Separate computer-to-phone delegation and Remove Phone for the phone relationship only (ADR-057 IO-17; amended 2026-12-07) |
 | ADR-026 D-2: the daemon holds no identity key | Supersede only the no-identity-key clause: the daemon MUST hold the separate persistent computer-management identity (CT-1 and the accepted contract). It MUST NOT be a node or join rooms and MUST run with zero nodes attached |
 | ADR-026 D-3: one UDP socket and one QUIC endpoint per data root | Preserved: the management identity MUST use a distinct role on that same daemon-owned endpoint and socket, never a second network presence or node/room dispatch role |
 | ADR-010 AR-5: a generated identity vault is wrapped under an identity passphrase | For the separate unattended computer-management vault only, the existing software vault MUST use an empty passphrase and the OS-account protection specified above. Node-vault and room-store protections remain unchanged; no hardware or copied-root protection is claimed |

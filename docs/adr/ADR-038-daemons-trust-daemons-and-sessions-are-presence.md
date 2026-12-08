@@ -111,7 +111,9 @@ lessons. It changes neither this record's decision status nor any requirement or
 > "I would love it if Computers had identity and that I can set up a trust relationship between
 > two computers so I don't have to fuck around at the individual node level -- Sorry I said
 > computer but really we're talking about daemon level identity/trust."
-*(Amended 2026-12-07 by ADR-057 IO-17: FX-1–FX-4 are scoped for the phone relationship only.)*
+
+*(Amended 2026-12-07 by ADR-057 IO-17 for the computer-to-phone relationship only;
+FX-1–FX-4 otherwise stand unchanged, including FX-3's agent prohibition.)*
 Beside per-node and mutual daemon trust, a separate computer-to-phone delegation maintains grants
 to an independent phone without enrolling an iOS daemon. A computer's eligible current and future
 agent nodes grant the approved phone read and drive; it grants nothing from the Mac-app-bound node.
@@ -1780,7 +1782,6 @@ Narrow successor amendments. Requirements not named here remain in force.
 
 | Existing rule | Amendment |
 |---|---|
-| ADR-038 FX-1–FX-4: individual node or mutual daemon policy | Separate computer-to-phone delegation and Remove Phone; FX-3's agent prohibition stands (ADR-057 IO-17; amended 2026-12-07) |
 | ADR-031 LT-7: nothing automatic for nodes on other machines; `vox room join` tells the person to `trust add` each member | For two computers of the person, daemon trust is the path the product offers first (FX-1, FX-6); per-node trust is the exception for other people's nodes |
 | ADR-035 CT-6: the primary flow begins with Add Computer in Vox.app | Preserved; FX-6 adds that every surface where two of the person's daemons first meet names it, and FX-5 that the headless command is a first-class path |
 | ADR-029 SE-1–SE-5, ADR-031 HK-1–HK-6, NC-1–NC-6 and RM-1–RM-6, ADR-033: an agent node joins the repo room by itself and is a member | Preserved; membership is not presence (FX-8–FX-10); every listing shows Sessions per node (FX-9) |
