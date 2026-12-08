@@ -1560,11 +1560,12 @@ impl Drop for Simulator {
 /// (`networkChanged()`, from its `NWPathMonitor` handler or its return to the foreground). What
 /// must hold, with the same identity, trust and room, nothing restarted or rejoined:
 ///
-/// 1. **A move**: a new message from the daemon reaches the app's listener, and a new post from
-///    the app shows in the daemon's `vox room read`, both within a third of `SILENCE_IS_DEATH`
-///    (30 s) of the move: the node let the dead path go and dialled the daemon again at once,
-///    where silence alone ends a dead connection only after `SILENCE_IS_DEATH`. The app's
-///    listener was told the change.
+/// 1. **A move**: a new message the daemon posts reaches the app's listener within
+///    `IN_USE_SILENCE_IS_LOSS` (8 s) of the move, with nothing sent from the phone meanwhile: the
+///    daemon cannot dial the phone, so the phone's node let the dead path go and dialled the
+///    daemon again by itself, where without hearing the move a dead path is let go of only after
+///    8 s unanswered while in use, or `SILENCE_IS_DEATH` (30 s). The app's listener was told the
+///    change. Then a new post from the app shows in the daemon's `vox room read`.
 /// 2. **A return to the foreground**: the same, after the app's process was suspended (stopped)
 ///    while its path moved back, and resumed.
 /// 3. The node never says that network changes are not detected on iOS.
@@ -1590,7 +1591,7 @@ impl Drop for Simulator {
 #[ignore = "builds the simulator slice, runs an iOS simulator and a real daemon; run on macOS by hand, with `--features vox-tui/test-knobs`"]
 fn the_ios_node_carries_on_after_its_network_moves() {
     use port_forward::PortForward;
-    use vox_core::node::net::SILENCE_IS_DEATH;
+    use vox_core::node::net::IN_USE_SILENCE_IS_LOSS;
 
     /// Where the paths are: `lo0`'s link-local address (interface 1 on macOS).
     const PATH: &str = "[fe80::1%1]:0";
@@ -1678,29 +1679,29 @@ fn the_ios_node_carries_on_after_its_network_moves() {
         panic!("PRODUCT: the iOS node said {line:?}; all it said on stderr: {stderr:?}");
     }
 
-    let bound = SILENCE_IS_DEATH / 3;
+    // The soonest a dead path is let go of without hearing the move: a connection something waits
+    // on is closed after 8 s unanswered, an idle one after `SILENCE_IS_DEATH` (30 s).
+    let bound = IN_USE_SILENCE_IS_LOSS;
     let exchange = |leg: &str, moved: Instant, to_app: &mut ChildStdin| {
         let (theirs, ours) = (
             format!("after the {leg}, from the daemon"),
             format!("after the {leg}, from the phone"),
         );
+        // The daemon first, and nothing from the phone: the daemon cannot dial the phone, so
+        // its message arrives only once the phone's node has dialled the daemon again.
         d.run(&["room", "post", &room, &theirs], "");
-        writeln!(to_app, "post {ours}").unwrap();
         let got = format!("GOT {theirs}");
-        let (mut heard, mut read) = (false, false);
-        let mut looked = Instant::now();
-        while !(heard && read) && Instant::now() < moved + bound {
+        let mut heard = None;
+        while heard.is_none() && Instant::now() < moved + bound {
             if let Ok(line) = from_app.recv_timeout(Duration::from_millis(100)) {
                 seen.lock().unwrap().push(line.clone());
                 assert!(
                     !line.starts_with("ERROR"),
                     "PRODUCT: a VoxFFI call failed in the Swift program after the {leg}: {line}"
                 );
-                heard |= line == got;
-            }
-            if !read && looked.elapsed() >= Duration::from_millis(250) {
-                read = d.run(&["room", "read", &room], "").contains(&ours);
-                looked = Instant::now();
+                if line == got {
+                    heard = Some(moved.elapsed());
+                }
             }
         }
         let notices: Vec<String> = seen
@@ -1710,19 +1711,32 @@ fn the_ios_node_carries_on_after_its_network_moves() {
             .filter(|l| l.starts_with("NOTICE "))
             .cloned()
             .collect();
-        assert!(
-            heard && read,
-            "PRODUCT: within {bound:?} of the {leg} (silence alone ends a dead connection after \
-             {SILENCE_IS_DEATH:?}), the app's listener {} the daemon's new message and the \
-             daemon's `vox room read` {} the app's new post; the node told the app: {notices:?}",
-            if heard { "had" } else { "never had" },
-            if read { "showed" } else { "never showed" },
-        );
+        let Some(heard) = heard else {
+            panic!(
+                "PRODUCT: no new message reached the app's listener within {bound:?} of the {leg}, \
+                 the soonest a dead path is let go of without hearing the move (30 s if \
+                 nothing waits on it): the daemon's {theirs:?} never came; the node told the \
+                 app: {notices:?}"
+            );
+        };
         assert!(
             notices
                 .iter()
                 .any(|n| n.contains("the system reported a change of network path")),
             "PRODUCT: the app's listener was not told the {leg}: {notices:?}"
+        );
+        writeln!(to_app, "post {ours}").unwrap();
+        expect(&from_app, &seen, &format!("POSTED {ours}"));
+        let read = d.read_until(&room, &ours);
+        assert!(
+            read.contains(&ours),
+            "PRODUCT: after the {leg} the daemon's `vox room read` never showed the app's new \
+             post: {read}"
+        );
+        eprintln!(
+            "after the {leg}: the daemon's new message reached the app {heard:?} after it, and \
+             the app's new post read on the daemon {:?} after it",
+            moved.elapsed()
         );
         // The notices of this leg are said; the next leg looks for its own.
         seen.lock().unwrap().retain(|l| !l.starts_with("NOTICE "));
