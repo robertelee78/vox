@@ -39,6 +39,7 @@ do {
     guard !nearby else {
         print("PRODUCT: iOS node opened the nearby socket")
         await node.stop()
+        try? FileManager.default.removeItem(atPath: dir)
         exit(1)
     }
     try await node.post(room: room, text: "hello from iOS")
@@ -46,12 +47,14 @@ do {
     guard read.contains(where: { $0.text == "hello from iOS" }) else {
         print("PRODUCT: joined room did not show the iOS post")
         await node.stop()
+        try? FileManager.default.removeItem(atPath: dir)
         exit(1)
     }
     print("IOS OK fp=\(node.fingerprint()) room=\(room) joined and posted")
     await node.stop()
     try FileManager.default.removeItem(atPath: dir)
 } catch {
+    try? FileManager.default.removeItem(atPath: dir)
     print("PRODUCT: IOS ERROR \(error)")
     exit(1)
 }

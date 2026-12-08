@@ -6,11 +6,17 @@
 //! transport must prove that fingerprint before it is trusted. Neither search nor answering
 //! persists configuration.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
+#[cfg(not(target_os = "ios"))]
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use super::{Nearby, GROUP, PORT};
-use crate::nat::bootstrap::{BootstrapNode, BootstrapSet, MAX_BOOTSTRAP_NODES};
+use super::Nearby;
+#[cfg(not(target_os = "ios"))]
+use super::{GROUP, PORT};
+use crate::nat::bootstrap::{BootstrapNode, BootstrapSet};
+#[cfg(not(target_os = "ios"))]
+use crate::nat::bootstrap::MAX_BOOTSTRAP_NODES;
 
 const QUESTION: &[u8] = b"vox-anchor-search/1";
 const ANSWER: &[u8] = b"vox-anchor-answer/1";
