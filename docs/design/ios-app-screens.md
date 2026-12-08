@@ -12,7 +12,7 @@ Status: proposed for the decider's review. Not approved; nothing here is built. 
 [Questions for the decider](#questions-for-the-decider) are open, and each screen below is drawn
 with the recommended default.
 
-The mockups are static SVG drawings, 390 × 844 points (an iPhone 17 viewport), made from this
+The mockups are static SVG drawings, 390 × 844 points (a 6.1-inch iPhone's viewport), made from this
 document's words and the token file's colours, in
 [`ios-app-screens/`](ios-app-screens/). They show the look and the words; they are not renders of
 an app and not product proof. No iPhone app exists yet, so ADR-014 M-34's offscreen renders from
@@ -79,7 +79,9 @@ Stop, slash commands and file exchange (IO-19), the decision record, and creatin
 | Sheet and screen titles | `app.title` | L-7 |
 | The first-run heading only | Inter Display 800 (`app.heading`) | L-7 |
 | Spacing | 4, 8, 12, 16, 20, 24, 32 | L-1a |
-| Vox's own cards (ask, trust offer, request) | radius 5; grouped sections and sheets radius 10 | L-1a; question Q19 |
+| Vox's own cards (ask, trust offer, request, fingerprint) | radius 5 with a `text.muted` outline, as the Mac's `CardOutline`; grouped sections and sheets radius 10 | L-1a; question Q19 |
+| Buttons | the Mac's `VoxButtonStyle`, radius 5: a screen's main action filled `text.primary` with its label in `bg.base`; others `bg.overlay` with a `text.muted` edge; destructive labels `danger`. Navigation-bar buttons and the app's tint are `text.primary`, never the accent | L-3, Mac `Theme.swift`; question Q19 |
+| Switches | the system switch, tinted `text.primary` | L-3 |
 
 ## Navigation
 
@@ -271,7 +273,7 @@ under their names, older pages on demand, the trust offers of members, asks, and
 |---|---|---|---|
 | Title | the room's shared name; under it "5 members · ⏱ 7 days" | Tapping the title opens S8 | R-1, R-7, LY-1 |
 | Tab row (only when the room has a Session this node may drive) | General, then one tab per open Session (see S17) | | LY-1, LY-3 |
-| Trust offer card, top of General | `·` k2m9 q7rt… · ann · not in keyring; "ann trusts this phone's node." or, for a newcomer, "k2m9 q7rt joined. ann trusts it."; buttons **Trust…** and **Dismiss** | Trust… opens S9; Dismiss is local and silent | K-7, K-15–K-18, W-2 |
+| Trust offer card, top of General | eyebrow TRUST OFFER; the node's fingerprint art and grouped fingerprint, its name and "· not in keyring"; "ann trusts this phone's node." or, for a newcomer, "k2m9 q7rt joined. ann trusts it."; buttons **Trust…** and **Dismiss** | Trust… opens S9; Dismiss is local and silent | K-7, K-15–K-18, W-2 |
 | Message row | author (bold; `you` for this node), time, `▲ urgent`, `to you`, `arrived late`; the text; under this node's own messages `read by ann, bea`, else `only on this machine` or `on 2 of 4 members' nodes` | Long press: **Reply in Thread**, **Copy**, the author's card (Trust…, Compare…) | R-6, R-9, TH-3, K-5, Mac `MessageRow`; question Q15 |
 | Addressed to this node | an `accent` bar at the row's leading edge | | LY-10 |
 | A thread's starting message | "3 replies · ann, bea · 14:20" | Opens the thread as a pushed screen (the phone has no right panel) | TH-2 |
@@ -303,7 +305,7 @@ with its kind only in the inspector's work rows), and the read-only file and ser
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
-| Title | Thread · release | | TH-2 |
+| Title | Thread; under it "release · 3 members"; back button "release" | | TH-2 |
 | The ask, at the top | the ask card from S6, without its Answer button | | H-8 |
 | Replies | the thread's replies, oldest first | | TH-1 |
 | Composer | a quote bar "Answering codex@studio" with ✕ to cancel; the field "Your answer"; **Send** | Posts a typed answer to the ask, `re` and `thread` set, tags carried (TH-5) | H-1, H-8 |
@@ -324,7 +326,7 @@ closed phone; whether it can alert (IO-5, IO-11, H-9, H-13, R-5); the room link.
 | Element | Words | Does | Governs |
 |---|---|---|---|
 | Title | the room's shared name | | |
-| Facts | Retention: 7 days · Room ID (SF Mono, Copy) | | R-7 |
+| Facts | Retention · 7 days | | R-7 |
 | Eyebrow | MEMBERS | | LY-6 |
 | Member row | alias in `text.primary` bold with `⇄` (each trusts the other) or `→` (this node trusts it; "cannot tell yet" while unknown), or in `text.secondary` with `·` and "not in keyring"; role `creator` or `admin`; "says it runs on macOS 27.1 (aarch64)" | Tap: the node's card with fingerprint, **Trust…** (S9), **Compare…**, **Remove…** | L-4, K-5, K-16, ADR-020 4.9b, Mac inspector |
 | What each still has to do | for example "relay: waiting for relay to trust you" | | R-5, K-21 |
@@ -354,10 +356,10 @@ with the keyring passphrase gate (K-11–K-13, IO-13).
 | Fingerprint card | art and grouped fingerprint, **Copy** | | K-1 |
 | Name it presents | Name it presents: ann | | K-3 |
 | Eyebrow, field | ALIAS · pre-filled with the presented name, editable | | K-3, K-16 |
-| What trusting does | Trusting ann: it may read what you write in every room you share, now and later; you read what it writes once it trusts you too. Removing it undoes this. | | E-5, Mac `Keyring.trustWords` |
-| Grant | read (no read + drive choice: this phone has no Sessions to drive) | | K-14, K-16; question Q5 |
-| Compare | **Compare…** opens a field to paste or type a fingerprint, or **Scan**; a match says "Same fingerprint"; a mismatch says "Different fingerprint: do not trust this node." | | K-5; question Q17 |
-| Keyring window | when closed: "Type your identity passphrase to trust ann." and a secure field; when open: "keyring open 23m" | Asks only for a keyring change; device unlock does not open it | K-9, K-11–K-13, IO-13 |
+| What trusting does | Trusting ann: it may read what you write in every room you share, now and later; you read what it writes once it trusts you too. Removing it undoes this. (The Mac's sentence without its services clause, since the phone binds no service.) | | E-5, Mac `Keyring.swift` `trusting(_:)` |
+| Grant | Grant: read (no read + drive choice: this phone has no Sessions to drive) | | K-14, K-16; question Q5 |
+| Compare | **Compare…** opens the field "Their fingerprint, pasted or typed", or **Scan**; as it is typed: "So far matches 4 of 13 groups."; a match: "✓ Matches ann's fingerprint, all 13 groups."; a mismatch: "✕ Group 5 does not match: you have q7rt, ann's is 2ail. This is not the node you were given: do not trust it." | | K-5, Mac `CompareField`; question Q17 |
+| Keyring window | when closed: "keyring: locked" and "Type your identity passphrase to trust ann." with a secure field; when open: "keyring: open, 23m left" and no field | Asks only for a keyring change; device unlock does not open it | K-9 (ADR-042 TR-9 words), K-11–K-13, IO-13 |
 | Buttons | Cancel · Trust | | |
 | Wait, result | Trusting ann… then "You now trust ann." | | E-5 |
 | Refusal | "the identity passphrase does not match; …" (vox-core's sentence) | | E-7 |
@@ -380,7 +382,7 @@ computers, alerts (E-4, K-9).
 | Node | iphone, "Ready", with the fingerprint card, the QR code, **Copy Fingerprint**, **Share…** | | K-1, E-4 |
 | Keyring window | keyring: locked; a trust change will ask for your passphrase · or · keyring: open, 23m left | | K-9 (ADR-042 TR-9 words) |
 | Rows | **Keyring** "4 nodes" · **Computers** "studio: kept current" · **Alerts while closed** "On" or "Off" | Push S11, S13, S14 | |
-| Facts | How messages reach this phone (the IO-5 sentence of S8) | | IO-5, H-9 |
+| Eyebrow, text | HOW MESSAGES REACH THIS PHONE · Vox keeps no messages on a server. While this phone is closed, a message waits with an always-on member of the room, if it has one, and reaches this phone when you open Vox; otherwise it waits until this phone and a member that has it are open at the same time. | | IO-5, H-9 |
 | Version | Vox 0.5.0 (build 17) | | IO-8 |
 
 There is no Sign Out on the phone in v0.5.0: the phone holds one node and deleting the app deletes
@@ -438,8 +440,9 @@ pending (IO-6, IO-17, H-15, H-16).
 |---|---|---|---|
 | Title | Computers | | |
 | Lead | A computer you approve this phone on lets this phone read and drive its agents' Sessions. Its own app's node is never included. | | IO-17 |
-| Row, approved and reviewed | studio · "3 nodes · kept current" | Push the node list (S12 layout, without the review buttons; changes listed with their dates: "added codex@studio 2 Dec", "renamed …", "removed …") | IO-17 |
-| Row, waiting for review | ▲ studio approved this phone · **Review** | Push S12 | IO-17; question Q7 |
+| Row, approved and reviewed | studio · "3 nodes · kept current" | Push the node list (S12 layout, without the review buttons) | IO-17 |
+| Under it, the list's changes | STUDIO'S LIST, KEPT CURRENT · "added omp@studio · 2 Dec" · "renamed codex-old to codex@studio · 1 Dec" · "claude@studio replaced: shown as a new node · 30 Nov" · "removed …" | | IO-17 |
+| Row, waiting for review | ▲ mini approved this phone · Review its nodes before they can read what you write · **Review** | Push S12 | IO-17; question Q7 |
 | Row, pending | laptop · "1 change pending: laptop is off; it applies when laptop is back" | | IO-17 |
 | Row, removed | ✕ studio removed this phone (see S19) | | IO-17 |
 | Empty | No computer has approved this phone. To steer a computer's agents from here, approve this phone on that computer with this phone's fingerprint (You). | | H-14 |
@@ -513,13 +516,13 @@ Session inside a room (LY-1, LY-3, CL-2).
 | Where | Words | Does | Governs |
 |---|---|---|---|
 | Rooms (S4) | the room's mark `@!`, the badge in `accent`, the preview "a Session needs you" or "2 Session requests need you" | Tap opens the waiting Session (question Q2) | CL-2, MK-1 |
-| Room's tab row, under the title | **General**, then one tab per open Session this node may drive, labelled by the node's alias (and the Session's name when the node has several): "codex@studio", "! claude@studio · waiting on you"; then **Ended** | A tab shows that Session (S18); General shows the room | LY-1, LY-3, Mac `RoomSessionTabs` |
+| Room's tab row, under the title | **General**, then one tab per open Session this node may drive, labelled by the node's alias (and the Session's name when the node has several): "! codex@studio · waiting on you", "claude@studio"; then **Ended ▾** | A tab shows that Session (S18); General shows the room | LY-1, LY-3, Mac `RoomTabs` |
 | Ended menu | Ended (2 on this page) · Next history page · each ended Session's label | Shows an ended Session's transcript, read only | SE-5, LY-3 |
 | More open Sessions | Open Sessions › More open Sessions | Pages the list, bounded and lazy | IO-19 |
 | A Session this node cannot drive | no tab (CL-3); in General its opening is not drawn (LY-4) | | CL-3 |
 | No Session to drive | no tab row at all | | LY-1 |
 
-**Reused.** `RoomSessionTabs` (`Sessions.swift`) words and order; its horizontal `ScrollView`
+**Reused.** `RoomTabs` (`Sessions.swift`) words and order; its horizontal `ScrollView`
 without AppKit scroller arithmetic. **New.** Tapping a room row that waits only on a Session goes
 straight to it.
 
@@ -533,7 +536,7 @@ five controls of IO-19 (read the transcript is the fifth), and no others (H-19).
 | Element | Words | Does | Governs |
 |---|---|---|---|
 | Title | codex@studio; under it "release-notes · 3f0c25bf · open" | | SE-3 |
-| Transcript | each tool step folded to one line (SF Mono) with **Details**; replies, questions and approvals in full | Details shows the full input and output, paged at Unicode boundaries | SC-1, LY-5, DR-1.1 |
+| Transcript | the current turn's prompt, labelled "robert-mac · prompt" by who typed it; each tool step folded to one line (SF Mono) with **Details**; replies, questions and approvals in full | Details shows the full input and output, paged at Unicode boundaries | SC-1, LY-5, DR-1.1 |
 | Older entries | **Earlier entries** at the top | Loads the page before; the current turn is always whole, from its prompt to its end | DR-1.1, IO-19 |
 | History limits | "Earlier steps were removed after 2 days, this room's Session-step retention." · "Earlier activity is not available to this phone: drive was given on 2 Dec." · "Loading…" | | IO-19, SC-2a, SE-5 |
 | Approval card | eyebrow **APPROVAL**, what it asks ("Run: git push origin release/v0.5.0-beta.1"), **Approve** · **Reject**, field "Why (optional, told to the model)" | Approve or reject; the outcome replaces the buttons: "approved here", "rejected here", "answered in the terminal: approved", "answered in Vox by robert-mac: approved", "expired: the session moved on before an answer" | DR-1.4, DR-4, Mac `RequestView` |
@@ -579,10 +582,10 @@ see this; it is drawn for the case where the person removed a phone they still h
 | `Timeline.swift` (`TimelineItem`, `TimelineTime`, `FfiSessionGapStatus` words) | Reused; its `NodeModel` extension is the phone's own model over `VoxNode` |
 | `MainWindow.swift` `RoomRow`, `RoomTime`, `MessageRow`, `ThreadSummaryLine`, empty room state, inspector member rows | Adapted to iOS `List` rows and pushed screens |
 | `Composer.swift` `ComposerInput.tokens`, `ComposerAddress` | Reused; the popover becomes a `Menu`; `ShiftReturnAddsLine` (AppKit) is not used |
-| `Sessions.swift` `RoomSessionTabs`, `SessionEntryRow`, `PagedSemanticText` | Reused with AppKit removed |
+| `Sessions.swift` `RoomTabs`, `SessionEntryRow`, `PagedSemanticText` | Reused with AppKit removed |
 | `SessionDrive.swift` `RequestView`, `SessionComposer`, `driveResult` words | `RequestView` reused as is; `SessionComposer` adapted to the IO-19 subset |
 | `SessionPages.swift` | Reused as is |
-| `Keyring.swift`, `KeyringCard.swift`, `NodeCard.swift`, `Offers.swift` | Words and passphrase gate reused; views adapted to sheets and swipe actions |
+| `Keyring.swift`, `KeyringCard.swift`, `NodeCard.swift`, `Offers.swift`, `CompareField.swift` | Words, comparison and passphrase gate reused; views adapted to sheets and swipe actions |
 | `Commands.swift` `RoomForm` (join) | Adapted to a sheet |
 | `RootView.swift` (welcome, new node, unlock) | Words adapted to a phone's single node |
 | `ComputerTrust.swift` | Not reused: it is daemon-to-daemon computer pairing (ADR-035), which the phone does not do |
@@ -658,9 +661,11 @@ Each needs his choice; every screen above is drawn with the recommended default.
     no camera. (c) Neither; amend the table to a later release.
 18. **Q18. The node name at first run.** (a) Pre-filled "iphone", editable (recommended). (b)
     Empty, to be typed. (c) The device's model name.
-19. **Q19. Shapes.** (a) System controls keep their iOS 27 shapes (capsule buttons, grouped
-    lists, sheets); the token file gives every colour, face and spacing, and Vox's own cards use
-    radius 5 and frames 10 (recommended). (b) Every control restyled to radius 5 and 10.
+19. **Q19. Shapes.** (a) Vox's buttons and cards use the Mac's `VoxButtonStyle` and card
+    outline (radius 5), and the system's chrome (navigation bar, sheets, switches, grouped lists)
+    keeps iOS 27's shapes; the token file gives every colour, face and spacing (recommended: the
+    Mac's style reused, L-1a). (b) Everything in iOS 27's own shapes, capsule buttons included.
+    (c) Everything restyled to radius 5 and 10, the grouped lists and sheets included.
 20. **Q20. Text size.** ADR-028 L-1b scales the conversation only, by ⌘+ and ⌘−. (a) On the phone,
     Dynamic Type scales every screen as iOS does (recommended: accessibility, and the phone has
     no ⌘). (b) Dynamic Type scales the conversation only.
