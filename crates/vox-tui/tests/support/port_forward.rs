@@ -94,7 +94,13 @@ pub struct PortForward {
 impl PortForward {
     /// A forward from a fresh `[::1]` port to `host`, `open` or closed from the start.
     pub fn start(host: SocketAddr, open: bool) -> Self {
-        let public_sock = UdpSocket::bind("[::1]:0").unwrap_or_else(|e| {
+        Self::start_on("[::1]:0", host, open)
+    }
+
+    /// [`PortForward::start`] from a fresh port on `public` instead: a forward a guest reaches at
+    /// an address that is not loopback, which a network change probes (ADR-012 N-51).
+    pub fn start_on(public: &str, host: SocketAddr, open: bool) -> Self {
+        let public_sock = UdpSocket::bind(public).unwrap_or_else(|e| {
             panic!("APPARATUS: could not bind the port forward's public socket: {e}")
         });
         let public = public_sock
@@ -247,7 +253,9 @@ impl PortForward {
     /// emulator is an apparatus failure, not a product timeout.
     pub fn open_and_verify(&self) -> Instant {
         self.open();
-        let probe = UdpSocket::bind("[::1]:0")
+        let mut verifier = self.public;
+        verifier.set_port(0);
+        let probe = UdpSocket::bind(verifier)
             .unwrap_or_else(|e| panic!("APPARATUS: could not bind port-forward verifier: {e}"));
         probe
             .set_read_timeout(Some(OPEN_PROBE_DEADMAN))

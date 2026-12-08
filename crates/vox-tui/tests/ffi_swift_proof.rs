@@ -114,6 +114,14 @@ mod watchdog;
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
 
+// The port forwards the iOS journey moves its node between, and what they are built on.
+#[path = "support/world.rs"]
+mod world;
+#[path = "support/relay.rs"]
+mod relay;
+#[path = "support/port_forward.rs"]
+mod port_forward;
+
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -215,45 +223,8 @@ fn harnesses() -> &'static Harnesses {
 }
 
 fn build_harnesses(out: &Path) -> Harnesses {
-    // The script runs rustup and cargo: they get the operator's toolchain homes. Under the
-    // proof's temporary HOME the rustup proxy found no toolchain, downloaded a bare one, and the
-    // script refused for want of the iOS targets the operator's toolchain has.
-    let built = watchdog::temp_home::real_toolchain(
-        Command::new(root().join("scripts/build-xcframework.sh"))
-            .env("OUT", out)
-            // The macOS slice is all a macOS app links, and all this proof runs.
-            .env("XCFRAMEWORK_SLICES", "macos"),
-    )
-    .output()
-    .expect("APPARATUS: could not start build-xcframework.sh");
-    if !built.status.success() {
-        // A red names its reason and its side. This is the proof building the library it runs
-        // against, before any product step: a build that fails is the apparatus's (APPARATUS),
-        // and a Rust target this machine lacks is a precondition unmet. It was called PRODUCT
-        // (staging), which a build cut short by the machine's compiler cache ("can't find crate
-        // for `zeroize_derive`", 2026-10-08) is not.
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&built.stdout),
-            String::from_utf8_lossy(&built.stderr)
-        );
-        let errors: Vec<&str> = said
-            .lines()
-            .filter(|l| l.starts_with("error"))
-            .take(5)
-            .collect();
-        let side = if said.contains("is not installed; run: rustup target add") {
-            "CANNOT MEASURE (precondition unmet): this machine lacks a Rust target the \
-             xcframework needs"
-        } else {
-            "APPARATUS: the proof's own build of the xcframework failed"
-        };
-        panic!(
-            "{side}: build-xcframework.sh exited {}; its errors:\n{}\nall it said:\n{said}",
-            built.status,
-            errors.join("\n")
-        );
-    }
+    // The macOS slice is all a macOS app links, and all this proof runs.
+    build_xcframework(out, "macos");
     let lib = out.join("VoxFFI.xcframework/macos-arm64");
     let swiftc = |program: &str| {
         let harness = out.join(format!("{program}-harness"));
@@ -287,6 +258,48 @@ fn build_harnesses(out: &Path) -> Harnesses {
     Harnesses {
         client: swiftc("client"),
         node: swiftc("node"),
+    }
+}
+
+/// `scripts/build-xcframework.sh` into `out`, with the slices `XCFRAMEWORK_SLICES` names.
+fn build_xcframework(out: &Path, slices: &str) {
+    // The script runs rustup and cargo: they get the operator's toolchain homes. Under the
+    // proof's temporary HOME the rustup proxy found no toolchain, downloaded a bare one, and the
+    // script refused for want of the iOS targets the operator's toolchain has.
+    let built = watchdog::temp_home::real_toolchain(
+        Command::new(root().join("scripts/build-xcframework.sh"))
+            .env("OUT", out)
+            .env("XCFRAMEWORK_SLICES", slices),
+    )
+    .output()
+    .expect("APPARATUS: could not start build-xcframework.sh");
+    if !built.status.success() {
+        // A red names its reason and its side. This is the proof building the library it runs
+        // against, before any product step: a build that fails is the apparatus's (APPARATUS),
+        // and a Rust target this machine lacks is a precondition unmet. It was called PRODUCT
+        // (staging), which a build cut short by the machine's compiler cache ("can't find crate
+        // for `zeroize_derive`", 2026-10-08) is not.
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let errors: Vec<&str> = said
+            .lines()
+            .filter(|l| l.starts_with("error"))
+            .take(5)
+            .collect();
+        let side = if said.contains("is not installed; run: rustup target add") {
+            "CANNOT MEASURE (precondition unmet): this machine lacks a Rust target the \
+             xcframework needs"
+        } else {
+            "APPARATUS: the proof's own build of the xcframework failed"
+        };
+        panic!(
+            "{side}: build-xcframework.sh exited {}; its errors:\n{}\nall it said:\n{said}",
+            built.status,
+            errors.join("\n")
+        );
     }
 }
 
@@ -336,8 +349,19 @@ impl Daemon {
     /// Start a real `vox daemon` on this data root with `stdin` piped in, and wait until its
     /// control socket is up. Its stdout is kept read for as long as it runs.
     fn start(&self, stdin: &str) -> (Proc, mpsc::Receiver<String>) {
+        self.start_on("127.0.0.1:0", &[], stdin)
+    }
+
+    /// [`Daemon::start`] listening on `listen`, with `env` set for the daemon alone.
+    fn start_on(
+        &self,
+        listen: &str,
+        env: &[(&str, &str)],
+        stdin: &str,
+    ) -> (Proc, mpsc::Receiver<String>) {
         let mut daemon = self
-            .command(&["daemon", "--listen", "127.0.0.1:0"])
+            .command(&["daemon", "--listen", listen])
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1402,4 +1426,352 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
             .any(|l| l.starts_with("alice") && l.contains("Locked")),
         "PRODUCT: once the app closed, its node must be detached; `vox node list` said: {after}"
     );
+}
+
+/// `swift-harness/ios-node`, the iOS app's embedded node, linked against the xcframework's
+/// simulator slice for an iOS 27 simulator (ADR-057 IO-15), built once.
+fn ios_node_harness() -> &'static Path {
+    static BUILT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &BUILT
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            build_xcframework(dir.path(), "ios-sim");
+            let slice = dir.path().join("VoxFFI.xcframework/ios-arm64-simulator");
+            let harness = dir.path().join("ios-node-harness");
+            let sdk = Command::new("xcrun")
+                .args(["--sdk", "iphonesimulator", "--show-sdk-path"])
+                .output()
+                .expect("APPARATUS: could not run xcrun");
+            assert!(
+                sdk.status.success(),
+                "CANNOT MEASURE (precondition unmet): Xcode has no iOS simulator SDK: {}",
+                String::from_utf8_lossy(&sdk.stderr)
+            );
+            let swiftc = Command::new("xcrun")
+                .args(["--sdk", "iphonesimulator", "swiftc", "-O"])
+                .args(["-target", "arm64-apple-ios27.0-simulator", "-sdk"])
+                .arg(String::from_utf8_lossy(&sdk.stdout).trim())
+                .arg("-o")
+                .arg(&harness)
+                .arg(root().join("crates/vox-ffi/swift-harness/ios-node/main.swift"))
+                .arg(dir.path().join("swift/vox_ffi.swift"))
+                .arg("-I")
+                .arg(slice.join("Headers"))
+                .arg("-L")
+                .arg(&slice)
+                .args(["-lvox_ffi", "-framework", "Security"])
+                .args(["-framework", "SystemConfiguration"])
+                .output()
+                .expect("APPARATUS: could not start swiftc");
+            assert!(
+                swiftc.status.success(),
+                "PRODUCT (staging): swiftc refused the ios-node harness against the generated \
+                 bindings: {}",
+                String::from_utf8_lossy(&swiftc.stderr)
+            );
+            (dir, harness)
+        })
+        .1
+}
+
+/// An iOS simulator of this proof's own, on the newest installed iOS 27 or later runtime;
+/// shut down and deleted when dropped.
+struct Simulator(String);
+
+impl Simulator {
+    fn create() -> Self {
+        let simctl = |args: &[&str]| {
+            let out = Command::new("xcrun")
+                .arg("simctl")
+                .args(args)
+                .output()
+                .expect("APPARATUS: could not run xcrun simctl");
+            assert!(
+                out.status.success(),
+                "APPARATUS: `simctl {}` failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let listed: serde_json::Value =
+            serde_json::from_str(&simctl(&["list", "runtimes", "--json"])).unwrap_or_default();
+        let version = |r: &serde_json::Value| -> Vec<u32> {
+            r["version"]
+                .as_str()
+                .unwrap_or_default()
+                .split('.')
+                .filter_map(|n| n.parse().ok())
+                .collect()
+        };
+        let runtime = listed["runtimes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["platform"] == "iOS" && r["isAvailable"] == true)
+            .filter(|r| version(r).first().is_some_and(|major| *major >= 27))
+            .max_by_key(|r| version(r))
+            .unwrap_or_else(|| {
+                panic!(
+                    "CANNOT MEASURE (precondition unmet): no iOS 27 or later simulator runtime \
+                     is installed (ADR-057 IO-15)"
+                )
+            });
+        let iphone = runtime["supportedDeviceTypes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["productFamily"] == "iPhone")
+            .and_then(|t| t["identifier"].as_str())
+            .unwrap_or_else(|| {
+                panic!("CANNOT MEASURE (precondition unmet): the runtime supports no iPhone")
+            });
+        let name = format!("vox-proof-ios-move-{}", std::process::id());
+        let udid = simctl(&[
+            "create",
+            &name,
+            iphone,
+            runtime["identifier"].as_str().unwrap_or_default(),
+        ]);
+        let sim = Self(udid);
+        simctl(&["boot", &sim.0]);
+        simctl(&["bootstatus", &sim.0, "-b"]);
+        sim
+    }
+}
+
+impl Drop for Simulator {
+    fn drop(&mut self) {
+        for args in [["shutdown", &self.0], ["delete", &self.0]] {
+            let _ = Command::new("xcrun")
+                .arg("simctl")
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// **The iOS app's embedded node carries on when its network moves** (ADR-057 IO-4, H-2;
+/// ADR-012 N-51): `swift-harness/ios-node` runs `VoxNode` in an iOS 27 simulator against a real
+/// `vox daemon`. They share a room and a message each way; then, twice, the path the phone's
+/// node holds to the daemon dies, another path is there, and the app says what iOS told it
+/// (`networkChanged()`, from its `NWPathMonitor` handler or its return to the foreground). What
+/// must hold, with the same identity, trust and room, nothing restarted or rejoined:
+///
+/// 1. **A move**: a new message from the daemon reaches the app's listener, and a new post from
+///    the app shows in the daemon's `vox room read`, both within a third of `SILENCE_IS_DEATH`
+///    (30 s) of the move: the node let the dead path go and dialled the daemon again at once,
+///    where silence alone ends a dead connection only after `SILENCE_IS_DEATH`. The app's
+///    listener was told the change.
+/// 2. **A return to the foreground**: the same, after the app's process was suspended (stopped)
+///    while its path moved back, and resumed.
+/// 3. The node never says that network changes are not detected on iOS.
+///
+/// **The staging.** A simulator shares the Mac's network stack, and nothing here may change the
+/// Mac's interfaces or ask its router for anything. So the paths are two port forwards the proof
+/// owns (`support/port_forward.rs`), on `fe80::1`, the link-local address macOS gives the
+/// loopback interface: not a loopback address, so the node treats a connection over it as one a
+/// network change can strand, as it does a phone's (a loopback connection is never probed, N-51),
+/// and no gateway is ever asked for a mapping. The phone listens there too; the daemon listens on
+/// `127.0.0.1` and advertises only the two forwards (`VOX_TEST_ADVERTISE`), so neither can reach
+/// the other but through them, as a phone behind carrier NAT reaches a peer only by dialling it.
+/// A move is one forward dropping everything, as an old Wi-Fi path does, and the other carrying.
+/// **What this does not prove:** a real Wi-Fi to cellular move, `NWPathMonitor` itself, a
+/// suspension iOS imposes (it may reclaim sockets; `SIGSTOP` does not), DNS64/NAT64 and a
+/// mapping refused or unavailable on a real network: the physical-iPhone run (ADR-057 SP-3,
+/// H-22) observes those.
+///
+/// Mutants: `path_changed` saying nothing (`crates/vox-core/src/nat/netwatch.rs`): red PRODUCT,
+/// no new message after the move. iOS's `NetWatch::open` refusing as before: red PRODUCT, the
+/// node says network changes are not detected on ios.
+#[test]
+#[ignore = "builds the simulator slice, runs an iOS simulator and a real daemon; run on macOS by hand, with `--features vox-tui/test-knobs`"]
+fn the_ios_node_carries_on_after_its_network_moves() {
+    use port_forward::PortForward;
+    use vox_core::node::net::SILENCE_IS_DEATH;
+
+    /// Where the paths are: `lo0`'s link-local address (interface 1 on macOS).
+    const PATH: &str = "[fe80::1%1]:0";
+    test_knobs::require(&["VOX_TEST_ADVERTISE"]);
+    assert!(
+        std::net::UdpSocket::bind(PATH).is_ok(),
+        "CANNOT MEASURE (precondition unmet): this Mac's loopback interface has no fe80::1 to \
+         stage the phone's paths on"
+    );
+    let harness = ios_node_harness();
+    let sim = Simulator::create();
+    watchdog::arm();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let d = Daemon {
+        data: tmp.path().join("daemon/data"),
+        cfg: tmp.path().join("daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let daemon_fp = d.id();
+    let host = std::net::SocketAddr::from((
+        std::net::Ipv4Addr::LOCALHOST,
+        port_forward::free_v4_udp_port(),
+    ));
+    let wifi = PortForward::start_on(PATH, host, true);
+    let cellular = PortForward::start_on(PATH, host, false);
+    let advertise = format!(
+        "[fe80::1]:{},[fe80::1]:{}",
+        wifi.public.port(),
+        cellular.public.port()
+    );
+    let (_daemon, _daemon_out) = d.start_on(
+        &host.to_string(),
+        &[("VOX_TEST_ADVERTISE", &advertise)],
+        "daemon identity\n",
+    );
+    let (room, link) = d.room();
+
+    let mut app = Command::new("xcrun")
+        .args(["simctl", "spawn", &sim.0])
+        .arg(harness)
+        .arg(tmp.path().join("app"))
+        .args([PATH, &link, "room passphrase", &daemon_fp])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("APPARATUS: could not spawn the harness in the simulator");
+    let mut to_app = app.stdin.take().unwrap();
+    let from_app = lines(app.stdout.take().unwrap());
+    let app_err = lines(app.stderr.take().unwrap());
+    let app = Proc(app);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let err_said = || app_err.try_iter().collect::<Vec<String>>();
+    let mut stderr = Vec::new();
+    let undetected = |said: &[String]| {
+        said.iter()
+            .find(|l| l.contains("network changes are not detected"))
+            .cloned()
+    };
+
+    let pid = expect(&from_app, &seen, "PID ")[4..].to_owned();
+    let app_fp = expect(&from_app, &seen, "FP ")[3..].to_owned();
+    expect(&from_app, &seen, "JOINED ");
+    d.run(&["trust", "add", &app_fp, "--name", "ios"], "");
+    writeln!(to_app, "post before the move, from the phone").unwrap();
+    expect(&from_app, &seen, "POSTED before the move");
+    let read = d.read_until(&room, "before the move, from the phone");
+    assert!(
+        read.contains("before the move, from the phone"),
+        "PRODUCT (staging): the daemon never read the app's first post: {read}"
+    );
+    d.run(&["room", "post", &room, "before the move, from the daemon"], "");
+    expect(&from_app, &seen, "GOT before the move, from the daemon");
+    assert!(
+        wifi.to_host() > 0 && cellular.to_host() == 0,
+        "APPARATUS: the phone's node did not reach the daemon through the first path alone \
+         ({} bytes through it, {} through the second)",
+        wifi.to_host(),
+        cellular.to_host()
+    );
+    // (3) said at the node's start, if at all.
+    stderr.extend(err_said());
+    if let Some(line) = undetected(&stderr) {
+        panic!("PRODUCT: the iOS node said {line:?}; all it said on stderr: {stderr:?}");
+    }
+
+    let bound = SILENCE_IS_DEATH / 3;
+    let exchange = |leg: &str, moved: Instant, to_app: &mut ChildStdin| {
+        let (theirs, ours) = (
+            format!("after the {leg}, from the daemon"),
+            format!("after the {leg}, from the phone"),
+        );
+        d.run(&["room", "post", &room, &theirs], "");
+        writeln!(to_app, "post {ours}").unwrap();
+        let got = format!("GOT {theirs}");
+        let (mut heard, mut read) = (false, false);
+        let mut looked = Instant::now();
+        while !(heard && read) && Instant::now() < moved + bound {
+            if let Ok(line) = from_app.recv_timeout(Duration::from_millis(100)) {
+                seen.lock().unwrap().push(line.clone());
+                assert!(
+                    !line.starts_with("ERROR"),
+                    "PRODUCT: a VoxFFI call failed in the Swift program after the {leg}: {line}"
+                );
+                heard |= line == got;
+            }
+            if !read && looked.elapsed() >= Duration::from_millis(250) {
+                read = d.run(&["room", "read", &room], "").contains(&ours);
+                looked = Instant::now();
+            }
+        }
+        let notices: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("NOTICE "))
+            .cloned()
+            .collect();
+        assert!(
+            heard && read,
+            "PRODUCT: within {bound:?} of the {leg} (silence alone ends a dead connection after \
+             {SILENCE_IS_DEATH:?}), the app's listener {} the daemon's new message and the \
+             daemon's `vox room read` {} the app's new post; the node told the app: {notices:?}",
+            if heard { "had" } else { "never had" },
+            if read { "showed" } else { "never showed" },
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("the system reported a change of network path")),
+            "PRODUCT: the app's listener was not told the {leg}: {notices:?}"
+        );
+        // The notices of this leg are said; the next leg looks for its own.
+        seen.lock().unwrap().retain(|l| !l.starts_with("NOTICE "));
+    };
+
+    // (1) A move: the Wi-Fi path dies, cellular carries, and iOS tells the app.
+    cellular.open_and_verify();
+    wifi.close();
+    writeln!(to_app, "moved").unwrap();
+    expect(&from_app, &seen, "MOVED");
+    let moved = Instant::now();
+    exchange("move", moved, &mut to_app);
+    assert!(
+        cellular.to_host() > 0,
+        "APPARATUS: the exchange after the move did not cross the second path"
+    );
+
+    // (2) Suspended while the path moves back, resumed, and back in the foreground.
+    let signal = |sig: &str| {
+        let sent = Command::new("kill")
+            .args([sig, &pid])
+            .status()
+            .expect("APPARATUS: could not run kill");
+        assert!(sent.success(), "APPARATUS: kill {sig} {pid} failed");
+    };
+    signal("-STOP");
+    wifi.open_and_verify();
+    cellular.close();
+    std::thread::sleep(Duration::from_secs(3));
+    signal("-CONT");
+    writeln!(to_app, "moved").unwrap();
+    expect(&from_app, &seen, "MOVED");
+    let back = Instant::now();
+    let carried = wifi.to_host();
+    exchange("return to the foreground", back, &mut to_app);
+    assert!(
+        wifi.to_host() > carried,
+        "APPARATUS: the exchange after the return did not cross the first path"
+    );
+
+    writeln!(to_app, "quit").unwrap();
+    expect(&from_app, &seen, "DONE");
+    drop(app);
+    stderr.extend(app_err.iter());
+    eprintln!(
+        "the app said: {:?}\non stderr: {stderr:?}",
+        seen.lock().unwrap()
+    );
+    if let Some(line) = undetected(&stderr) {
+        panic!("PRODUCT: the iOS node said {line:?}");
+    }
 }

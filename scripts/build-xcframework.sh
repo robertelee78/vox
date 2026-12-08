@@ -11,7 +11,8 @@
 # and aarch64-apple-darwin. Each is a static library: an app links the node in, nothing is
 # loaded at run time. There is no Intel macOS slice: on macOS Vox supports Apple Silicon
 # on macOS 13 or later only (ADR-014 M-26a). With XCFRAMEWORK_SLICES=macos only the macOS
-# slice is built, which is all Vox.app links (the release job needs no iOS target).
+# slice is built, which is all Vox.app links (the release job needs no iOS target); with
+# XCFRAMEWORK_SLICES=ios-sim, the simulator slice and the macOS one the bindings come from.
 #
 # Needs those Rust targets (`rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 # aarch64-apple-darwin`, or only the last for the macOS slice) and Xcode's command-line
@@ -33,8 +34,9 @@ PROFILE=release
 case "${XCFRAMEWORK_SLICES:-all}" in
     all) TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin) ;;
     macos) TARGETS=(aarch64-apple-darwin) ;;
+    ios-sim) TARGETS=(aarch64-apple-ios-sim aarch64-apple-darwin) ;;
     *)
-        echo "build-xcframework: XCFRAMEWORK_SLICES is all or macos, not ${XCFRAMEWORK_SLICES}" >&2
+        echo "build-xcframework: XCFRAMEWORK_SLICES is all, macos or ios-sim, not ${XCFRAMEWORK_SLICES}" >&2
         exit 1
         ;;
 esac
