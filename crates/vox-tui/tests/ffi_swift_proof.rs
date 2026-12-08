@@ -1543,7 +1543,8 @@ fn shown(from: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>) -> Shown
 /// transcript**, through the shipped artifact as an app calls it. The daemon's node opens a
 /// Session through its real hook with Claude Code's own hook JSON (a prompt, a Bash call with its
 /// output, more replies than one page holds, then a call that asks permission and is left
-/// waiting). The daemon's node trusts one embedded node with drive and another with read only.
+/// waiting). The daemon's node trusts one embedded node with drive and another with read only,
+/// before they join.
 ///
 /// 1. The embedded node with drive lists the Session as the daemon's `vox room sessions --json`
 ///    lists it, open and drivable, with the one request that waits on a person (`pending` 1, as
@@ -1555,6 +1556,9 @@ fn shown(from: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>) -> Shown
 ///    the newest. Nothing is silently left out: the oldest page says no older entries remain.
 /// 3. The embedded node with read only, synced past the Session (it reads the daemon's message
 ///    posted after it), lists no Session and reads no entry of it.
+///
+/// A drive app whose own lookup finds no such Session is a red PRODUCT (staging): the daemon's
+/// Session never reached that node, which this story's listing and paging cannot change.
 ///
 /// Mutant for (1): the embedded node's `sessionsOpenPage` leaves out a Session that waits on a
 /// person (`node_sessions.rs`): red PRODUCT on the list assertion.
@@ -1600,16 +1604,19 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     let (_reader, mut to_reader, from_reader, reader_seen) = app("reader");
     let driver_fp = expect(&from_driver, &driver_seen, "FP ")[3..].to_owned();
     let reader_fp = expect(&from_reader, &reader_seen, "FP ")[3..].to_owned();
-    let joined = expect(&from_driver, &driver_seen, "JOINED ")[7..].to_owned();
-    expect(&from_reader, &reader_seen, "JOINED ");
-    expect(&from_driver, &driver_seen, "TRUSTED");
-    expect(&from_reader, &reader_seen, "TRUSTED");
-    // The daemon's person gives one app drive and the other read only, as typed at a terminal.
+    // The daemon's person gives one app drive and the other read only, as typed at a terminal,
+    // before they join: the drive key is the daemon's to send with the room's (ADR-029 SC-2a).
     d.run(
         &["trust", "add", &driver_fp, "--name", "driver", "--drive"],
         "",
     );
     d.run(&["trust", "add", &reader_fp, "--name", "reader"], "");
+    writeln!(to_driver).unwrap();
+    writeln!(to_reader).unwrap();
+    let joined = expect(&from_driver, &driver_seen, "JOINED ")[7..].to_owned();
+    expect(&from_reader, &reader_seen, "JOINED ");
+    expect(&from_driver, &driver_seen, "TRUSTED");
+    expect(&from_reader, &reader_seen, "TRUSTED");
     // Both apps' posts reach the daemon's room: each is a member the daemon's node has synced
     // with before its Session is staged.
     let until = Instant::now() + TIMEOUT;
@@ -1752,31 +1759,6 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         .unwrap_or_else(|| panic!("PRODUCT (staging): the daemon's `vox room sessions` does not list its own Session: {listing:?}"));
     let waiting = cli.iter().filter(|l| l["waiting"] == true).count();
 
-    // Drive is staged only once the daemon's node says it owes the drive app no key: a key it
-    // still owes is a fault of key delivery (ADR-030), not of what the embedded node lists.
-    let until = Instant::now() + TIMEOUT;
-    loop {
-        let status: serde_json::Value =
-            serde_json::from_str(&d.run(&["status", "--json"], "")).unwrap_or_default();
-        let member = status["rooms"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|r| r["members"].as_array().into_iter().flatten())
-            .find(|m| m["id"] == driver_fp.as_str())
-            .cloned()
-            .unwrap_or_default();
-        if member["key_waits"].is_null() && member["key_delivery_pending"] == false {
-            break;
-        }
-        assert!(
-            Instant::now() < until,
-            "PRODUCT (staging): the daemon's node never delivered its key to the drive app; its \
-             `vox status --json` says of it: {}",
-            member["key_waits"]
-        );
-        std::thread::sleep(Duration::from_millis(500));
-    }
     // Both apps are told: the drive app expects the Session and its whole transcript; the
     // read-only app expects none. The daemon's message after the staging is their sync control.
     let marker = "after-the-session-staging";
@@ -1797,6 +1779,17 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         reader.read
     );
 
+    // Staging: the daemon's Session reached the drive app's node at all. Its own exact lookup,
+    // the one every Session read starts from, finds no such Session when its opening never
+    // arrived (seen on daemon-hosted members too: `vox room session` there said "Room Sessions
+    // are following from donor boundary N; earlier coverage is unknown"). That is Session
+    // delivery, not what the embedded node lists or pages.
+    assert!(
+        !driver.read.contains("no Session in this room is named"),
+        "PRODUCT (staging): the daemon's Session never reached the drive app's node, though the \
+         daemon's node trusts it with drive from before it joined: {}",
+        driver.read
+    );
     // (1) The list.
     let listed = driver.listed.first().cloned().unwrap_or_default();
     assert!(

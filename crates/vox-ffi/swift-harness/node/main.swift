@@ -4,7 +4,9 @@
 //
 //   harness <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint> [sessions]
 //
-// With `sessions` it says TRUSTED after JOINED, then takes the Session steps of `sessions` below.
+// With `sessions` it waits after FP for a line on stdin (the daemon's person has decided how far
+// to trust it) before it joins, says TRUSTED after POSTED, then takes the Session steps of
+// `sessions` below.
 //
 // It prints one line per step, which the proof reads:
 //   FP <fingerprint>        its identity, for the daemon to trust
@@ -67,22 +69,22 @@ func json(_ object: [String: Any]) -> String {
 /// `<listed> <entries> <session-id> <marker>`, the number of Sessions this node should list, the
 /// number of entries the daemon reads in that Session, its id, and a message the daemon posted
 /// once the Session was staged. Once the marker has arrived (this node has synced past the
-/// staging), it lists the room's open Sessions it may drive until it lists `listed` of them with
-/// one waiting on a person, then pages the Session's transcript, newest page first, until it
-/// holds `entries` entries and none of its pages is catching up (all within 100 s, no waiting
-/// when the number is 0); what it has then is printed either way:
-///   SESSION <json>          one per listed Session
-///   LISTED <n>
+/// staging), it pages the Session's transcript, newest page first, until it holds `entries`
+/// entries and none of its pages is catching up (within 75 s; once when the number is 0), then
+/// lists the room's open Sessions it may drive until it lists `listed` of them with one waiting
+/// on a person (within 25 s more; once when the number is 0). What it has is printed either way:
 ///   PAGE <json>             one per transcript page, newest first
 ///   ENTRY <json>            that page's entries, oldest first
 ///   READ <n> | READ ERROR <error>
+///   SESSION <json>          one per listed Session
+///   LISTED <n>
 func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
     let parts = (readLine() ?? "").split(separator: " ", maxSplits: 3).map(String.init)
     guard parts.count == 4, let listed = Int(parts[0]), let wanted = Int(parts[1]) else {
         throw HarnessError.notSynced
     }
     let (session, marker) = (parts[2], parts[3])
-    let deadline = Date().addingTimeInterval(100)
+    let deadline = Date().addingTimeInterval(75)
     var synced = false
     while !synced && Date() < deadline {
         synced = try await node.readPage(room: room, before: nil).messages.contains(where: { $0.text.contains(marker) })
@@ -90,6 +92,46 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
     }
     guard synced else { throw HarnessError.notSynced }
 
+    var pages: [FfiSessionRead] = []
+    var failed: Error? = nil
+    while true {
+        pages = []
+        failed = nil
+        do {
+            var page = try await node.sessionRead(room: room, node: daemon, sessionId: session)
+            pages.append(page)
+            while let before = page.before {
+                page = try await node.sessionReadOlder(room: room, node: daemon, sessionId: session, before: before)
+                pages.append(page)
+            }
+        } catch {
+            failed = error
+        }
+        let held = pages.reduce(0) { $0 + $1.entries.count }
+        if wanted == 0 || (failed == nil && held >= wanted && !pages.contains(where: { $0.catchingUp })) || Date() >= deadline {
+            break
+        }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    if let failed = failed {
+        say("READ ERROR \(failed)")
+    } else {
+        for page in pages {
+            say("PAGE " + json([
+                "entries": page.entries.count, "older": page.older, "catching_up": page.catchingUp,
+                "note": page.note ?? NSNull(),
+            ]))
+            for entry in page.entries {
+                say("ENTRY " + json([
+                    "kind": entry.kind, "line": entry.line, "details": entry.details,
+                    "waiting": entry.request.map { $0.state == nil } ?? false,
+                ]))
+            }
+        }
+        say("READ \(pages.reduce(0) { $0 + $1.entries.count })")
+    }
+
+    let listing = Date().addingTimeInterval(25)
     var rows: [FfiSession] = []
     while true {
         var page = try await node.sessionsOpenPage(room: room, after: nil)
@@ -98,7 +140,7 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
             page = try await node.sessionsOpenPage(room: room, after: next)
             rows += page.sessions
         }
-        if listed == 0 || (rows.count >= listed && rows.contains(where: { $0.pending > 0 })) || Date() >= deadline {
+        if listed == 0 || (rows.count >= listed && rows.contains(where: { $0.pending > 0 })) || Date() >= listing {
             break
         }
         try await Task.sleep(nanoseconds: 250_000_000)
@@ -111,48 +153,14 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
         ]))
     }
     say("LISTED \(rows.count)")
-
-    var pages: [FfiSessionRead] = []
-    while true {
-        pages = []
-        do {
-            var page = try await node.sessionRead(room: room, node: daemon, sessionId: session)
-            pages.append(page)
-            while let before = page.before {
-                page = try await node.sessionReadOlder(room: room, node: daemon, sessionId: session, before: before)
-                pages.append(page)
-            }
-        } catch {
-            guard wanted > 0 else {
-                say("READ ERROR \(error)")
-                return
-            }
-            guard Date() < deadline else { throw error }
-        }
-        let held = pages.reduce(0) { $0 + $1.entries.count }
-        if wanted == 0 || (held >= wanted && !pages.contains(where: { $0.catchingUp })) || Date() >= deadline {
-            break
-        }
-        try await Task.sleep(nanoseconds: 250_000_000)
-    }
-    for page in pages {
-        say("PAGE " + json([
-            "entries": page.entries.count, "older": page.older, "catching_up": page.catchingUp,
-            "note": page.note ?? NSNull(),
-        ]))
-        for entry in page.entries {
-            say("ENTRY " + json([
-                "kind": entry.kind, "line": entry.line, "details": entry.details,
-                "waiting": entry.request.map { $0.state == nil } ?? false,
-            ]))
-        }
-    }
-    say("READ \(pages.reduce(0) { $0 + $1.entries.count })")
 }
 
 do {
     let node = try await VoxNode.start(dataDir: dataDir, passphrase: "harness identity", listen: "127.0.0.1:0")
     say("FP \(node.fingerprint())")
+    if args.count == 6 {
+        _ = readLine()
+    }
     node.subscribe(listener: Listener())
 
     let room = try await node.joinRoom(link: link, passphrase: roomPassphrase)
