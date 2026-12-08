@@ -115,12 +115,12 @@ mod watchdog;
 mod lan_standin;
 
 // The port forwards the iOS journey moves its node between, and what they are built on.
-#[path = "support/world.rs"]
-mod world;
-#[path = "support/relay.rs"]
-mod relay;
 #[path = "support/port_forward.rs"]
 mod port_forward;
+#[path = "support/relay.rs"]
+mod relay;
+#[path = "support/world.rs"]
+mod world;
 
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -1664,7 +1664,10 @@ fn the_ios_node_carries_on_after_its_network_moves() {
         read.contains("before the move, from the phone"),
         "PRODUCT (staging): the daemon never read the app's first post: {read}"
     );
-    d.run(&["room", "post", &room, "before the move, from the daemon"], "");
+    d.run(
+        &["room", "post", &room, "before the move, from the daemon"],
+        "",
+    );
     expect(&from_app, &seen, "GOT before the move, from the daemon");
     assert!(
         wifi.to_host() > 0 && cellular.to_host() == 0,

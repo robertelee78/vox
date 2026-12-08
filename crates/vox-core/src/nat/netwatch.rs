@@ -489,9 +489,8 @@ impl NetWatch {
             .changed()
             .await
             .map_err(std::io::Error::other)?;
-        while let Ok(Ok(())) =
-            tokio::time::timeout(NETWORK_SETTLE, self.reported.changed()).await
-        {}
+        while let Ok(Ok(())) = tokio::time::timeout(NETWORK_SETTLE, self.reported.changed()).await {
+        }
         Ok(NetworkEvents::reported())
     }
 
