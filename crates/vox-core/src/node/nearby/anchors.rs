@@ -80,6 +80,7 @@ pub async fn search() -> std::io::Result<BootstrapSet> {
 }
 
 #[cfg(not(target_os = "ios"))]
+/// Ask once for anchors on the local network.
 pub async fn search() -> std::io::Result<BootstrapSet> {
     let s = socket2::Socket::new(
         socket2::Domain::IPV4,
