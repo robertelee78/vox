@@ -4,9 +4,7 @@
 //
 //   harness <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint> [sessions]
 //
-// With `sessions` it waits after FP for a line on stdin (the daemon's person has decided how far
-// to trust it) before it joins, says TRUSTED after POSTED, then takes the Session steps of
-// `sessions` below.
+// With `sessions` it says TRUSTED after POSTED, then takes the Session steps of `sessions` below.
 //
 // It prints one line per step, which the proof reads:
 //   FP <fingerprint>        its identity, for the daemon to trust
@@ -158,9 +156,6 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
 do {
     let node = try await VoxNode.start(dataDir: dataDir, passphrase: "harness identity", listen: "127.0.0.1:0")
     say("FP \(node.fingerprint())")
-    if args.count == 6 {
-        _ = readLine()
-    }
     node.subscribe(listener: Listener())
 
     let room = try await node.joinRoom(link: link, passphrase: roomPassphrase)

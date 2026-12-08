@@ -1543,8 +1543,7 @@ fn shown(from: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>) -> Shown
 /// transcript**, through the shipped artifact as an app calls it. The daemon's node opens a
 /// Session through its real hook with Claude Code's own hook JSON (a prompt, a Bash call with its
 /// output, more replies than one page holds, then a call that asks permission and is left
-/// waiting). The daemon's node trusts one embedded node with drive and another with read only,
-/// before they join.
+/// waiting). The daemon's node trusts one embedded node with drive and another with read only.
 ///
 /// 1. The embedded node with drive lists the Session as the daemon's `vox room sessions --json`
 ///    lists it, open and drivable, with the one request that waits on a person (`pending` 1, as
@@ -1604,19 +1603,16 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     let (_reader, mut to_reader, from_reader, reader_seen) = app("reader");
     let driver_fp = expect(&from_driver, &driver_seen, "FP ")[3..].to_owned();
     let reader_fp = expect(&from_reader, &reader_seen, "FP ")[3..].to_owned();
-    // The daemon's person gives one app drive and the other read only, as typed at a terminal,
-    // before they join: the drive key is the daemon's to send with the room's (ADR-029 SC-2a).
+    let joined = expect(&from_driver, &driver_seen, "JOINED ")[7..].to_owned();
+    expect(&from_reader, &reader_seen, "JOINED ");
+    expect(&from_driver, &driver_seen, "TRUSTED");
+    expect(&from_reader, &reader_seen, "TRUSTED");
+    // The daemon's person gives one app drive and the other read only, as typed at a terminal.
     d.run(
         &["trust", "add", &driver_fp, "--name", "driver", "--drive"],
         "",
     );
     d.run(&["trust", "add", &reader_fp, "--name", "reader"], "");
-    writeln!(to_driver).unwrap();
-    writeln!(to_reader).unwrap();
-    let joined = expect(&from_driver, &driver_seen, "JOINED ")[7..].to_owned();
-    expect(&from_reader, &reader_seen, "JOINED ");
-    expect(&from_driver, &driver_seen, "TRUSTED");
-    expect(&from_reader, &reader_seen, "TRUSTED");
     // Both apps' posts reach the daemon's room: each is a member the daemon's node has synced
     // with before its Session is staged.
     let until = Instant::now() + TIMEOUT;
@@ -1787,7 +1783,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     assert!(
         !driver.read.contains("no Session in this room is named"),
         "PRODUCT (staging): the daemon's Session never reached the drive app's node, though the \
-         daemon's node trusts it with drive from before it joined: {}",
+         daemon's node trusts it with drive from before the Session opened: {}",
         driver.read
     );
     // (1) The list.
