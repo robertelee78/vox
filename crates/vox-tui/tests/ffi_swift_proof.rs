@@ -1610,6 +1610,22 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         "",
     );
     d.run(&["trust", "add", &reader_fp, "--name", "reader"], "");
+    // Both apps' posts reach the daemon's room: each is a member the daemon's node has synced
+    // with before its Session is staged.
+    let until = Instant::now() + TIMEOUT;
+    let posted_by = |fp: &str| {
+        d.run(&["room", "read", &room, "--json"], "")
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|r| r["author"] == fp)
+    };
+    while !(posted_by(&driver_fp) && posted_by(&reader_fp)) {
+        assert!(
+            Instant::now() < until,
+            "PRODUCT (staging): the daemon's `vox room read` never showed both apps' posts"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
 
     // The daemon's Session, through its hook, and its replies as the harnesses' activity format
     // writes them through the daemon's control socket (apparatus, as the sealed-to-drive proof
@@ -1736,6 +1752,31 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         .unwrap_or_else(|| panic!("PRODUCT (staging): the daemon's `vox room sessions` does not list its own Session: {listing:?}"));
     let waiting = cli.iter().filter(|l| l["waiting"] == true).count();
 
+    // Drive is staged only once the daemon's node says it owes the drive app no key: a key it
+    // still owes is a fault of key delivery (ADR-030), not of what the embedded node lists.
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let status: serde_json::Value =
+            serde_json::from_str(&d.run(&["status", "--json"], "")).unwrap_or_default();
+        let member = status["rooms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|r| r["members"].as_array().into_iter().flatten())
+            .find(|m| m["id"] == driver_fp.as_str())
+            .cloned()
+            .unwrap_or_default();
+        if member["key_waits"].is_null() && member["key_delivery_pending"] == false {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "PRODUCT (staging): the daemon's node never delivered its key to the drive app; its \
+             `vox status --json` says of it: {}",
+            member["key_waits"]
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
     // Both apps are told: the drive app expects the Session and its whole transcript; the
     // read-only app expects none. The daemon's message after the staging is their sync control.
     let marker = "after-the-session-staging";

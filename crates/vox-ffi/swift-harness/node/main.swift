@@ -69,8 +69,8 @@ func json(_ object: [String: Any]) -> String {
 /// once the Session was staged. Once the marker has arrived (this node has synced past the
 /// staging), it lists the room's open Sessions it may drive until it lists `listed` of them with
 /// one waiting on a person, then pages the Session's transcript, newest page first, until it
-/// holds `entries` entries and none of its pages is catching up (each wait up to two minutes,
-/// none when the number is 0); what it has then is printed either way:
+/// holds `entries` entries and none of its pages is catching up (all within 100 s, no waiting
+/// when the number is 0); what it has then is printed either way:
 ///   SESSION <json>          one per listed Session
 ///   LISTED <n>
 ///   PAGE <json>             one per transcript page, newest first
@@ -82,25 +82,23 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
         throw HarnessError.notSynced
     }
     let (session, marker) = (parts[2], parts[3])
+    let deadline = Date().addingTimeInterval(100)
     var synced = false
-    for _ in 0..<480 {
-        if try await node.readPage(room: room, before: nil).messages.contains(where: { $0.text.contains(marker) }) {
-            synced = true
-            break
-        }
-        try await Task.sleep(nanoseconds: 250_000_000)
+    while !synced && Date() < deadline {
+        synced = try await node.readPage(room: room, before: nil).messages.contains(where: { $0.text.contains(marker) })
+        if !synced { try await Task.sleep(nanoseconds: 250_000_000) }
     }
     guard synced else { throw HarnessError.notSynced }
 
     var rows: [FfiSession] = []
-    for _ in 0..<480 {
+    while true {
         var page = try await node.sessionsOpenPage(room: room, after: nil)
         rows = page.sessions
         while let next = page.next {
             page = try await node.sessionsOpenPage(room: room, after: next)
             rows += page.sessions
         }
-        if listed == 0 || (rows.count >= listed && rows.contains(where: { $0.pending > 0 })) {
+        if listed == 0 || (rows.count >= listed && rows.contains(where: { $0.pending > 0 })) || Date() >= deadline {
             break
         }
         try await Task.sleep(nanoseconds: 250_000_000)
@@ -115,7 +113,7 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
     say("LISTED \(rows.count)")
 
     var pages: [FfiSessionRead] = []
-    for _ in 0..<480 {
+    while true {
         pages = []
         do {
             var page = try await node.sessionRead(room: room, node: daemon, sessionId: session)
@@ -129,10 +127,10 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
                 say("READ ERROR \(error)")
                 return
             }
-            throw error
+            guard Date() < deadline else { throw error }
         }
         let held = pages.reduce(0) { $0 + $1.entries.count }
-        if wanted == 0 || (held >= wanted && !pages.contains(where: { $0.catchingUp })) {
+        if wanted == 0 || (held >= wanted && !pages.contains(where: { $0.catchingUp })) || Date() >= deadline {
             break
         }
         try await Task.sleep(nanoseconds: 250_000_000)
@@ -160,13 +158,6 @@ do {
     let room = try await node.joinRoom(link: link, passphrase: roomPassphrase)
     say("JOINED \(room)")
     try await node.trust(fingerprint: daemon, name: "daemon", passphrase: "harness identity")
-    if args.count == 6 {
-        say("TRUSTED")
-        try await sessions(node, room, daemon)
-        say("DONE")
-        await node.stop()
-        exit(0)
-    }
     // A room just joined is written to only once it has synced with a member (V210-164): the
     // node says RoomNotSynced until then, and asks to be tried again. So the app tries again,
     // for up to a minute, as an app would.
@@ -183,6 +174,13 @@ do {
     }
     guard posted else { throw HarnessError.notSynced }
     say("POSTED")
+    if args.count == 6 {
+        say("TRUSTED")
+        try await sessions(node, room, daemon)
+        say("DONE")
+        await node.stop()
+        exit(0)
+    }
 
     // The proof trusts this identity on the daemon, and starts its listeners, then says go.
     _ = readLine()
