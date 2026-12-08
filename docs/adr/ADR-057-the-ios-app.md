@@ -273,6 +273,56 @@ nothing while that computer is off, which IO-2 already rules out for chat.
 
 SP-2 gave no reason to build the remote. The decider ruled IO-16 to IO-19 on these results.
 
+## How this ships
+
+The work is cut by what a person can use at the end of each part. The order below is the build
+order (IO-19): parts 1 to 3 make the chat beta, parts 4 and 5 complete v0.5.0, and part 6 runs
+beside them. Each line is one piece of work; its requirement is the IO it names.
+
+### 1. The embedded node is ready for a phone
+
+- **H-1.** The embedded node posts asks, answers and replies with the same reply rules the daemon client applies (IO-19).
+- **H-2.** The embedded node notices a change of network on iOS and recovers through the existing recovery path, and reaches an anchor and a room link on NAT64 and without port mapping (IO-4).
+- **H-3.** The iOS build of the node runs no nearby multicast and has an iOS 27 floor (IO-14, IO-15).
+- **H-4.** The embedded node stops secret-using work when the phone locks or the app leaves the foreground, restarts after unlock, takes passphrases through zeroizing memory, and keeps its identity out of backups (IO-13).
+
+### 2. The iPhone app, for chat
+
+- **H-5.** The app's screens are designed from ADR-028 before the stories that build them start.
+- **H-6.** A person installs the app, makes the phone's node, and opens it again after a lock by unlocking the phone (IO-13, IO-15).
+- **H-7.** A person joins a room from a link and a separately entered passphrase, reads it and posts to it (IO-18).
+- **H-8.** A person reads an ask and answers it from the phone (IO-1, IO-19).
+- **H-9.** The app says truthfully how a room's messages reach a closed phone, and when a room has no always-on member (IO-5).
+
+### 3. Alerts while the phone is closed
+
+- **H-10.** One daemon runs the anchor and an ordinary member node, and a member that joins later reads from that always-on member (IO-12, SP-4).
+- **H-11.** The phone registers, updates and removes its Apple push token and rooms with an always-on member node the decider operates (IO-11).
+- **H-12.** That node sends a generic "New activity" push when a room it is in gets a post, with the Apple push key held only on machines the decider operates (IO-10, IO-11).
+- **H-13.** On the phone a person turns alerts on, is told what the sender and Apple learn, sees "no alerts while closed" for a room without such a node, and is guided when permission is denied; tapping an alert leads through unlock to a synced room (IO-10, IO-11).
+
+### 4. A computer delegates to the phone
+
+- **H-14.** One command, and one button in the Mac app, approves the phone on a computer: its agent nodes, current and future, grant the phone read and drive (IO-17).
+- **H-15.** The phone reviews that computer's node list once and trusts those nodes to read; the computer keeps the list current (IO-17).
+- **H-16.** Remove Phone on any paired computer withdraws the phone's access on all of them, and its push registrations (IO-17).
+
+### 5. Sessions on the phone
+
+- **H-17.** The embedded node lists Sessions and pages a Session's transcript, bounded and lazy (IO-19).
+- **H-18.** The embedded node drives a Session: approve or reject, answer, type a prompt, interrupt (IO-19).
+- **H-19.** In the app a person sees the Sessions waiting on them, reads a transcript, and approves, rejects, answers, prompts and interrupts (IO-1, IO-19).
+
+### 6. Proof and delivery
+
+- **H-20.** A simulator journey drives the chat beta's app against a real scratch daemon, with a mutant for each claim (IO-8).
+- **H-21.** The chat beta reaches testers through a public TestFlight link, after signing, upload, the export-compliance answer and Apple's beta review (IO-7).
+- **H-22.** A physical iPhone run is reported once: cellular through the public anchor, network moves, lock and unlock, NAT64, and the app's size, memory and battery cost (SP-3).
+- **H-23.** A push is observed end to end once, on the TestFlight build through Apple's production push service (SP-5).
+- **H-24.** The simulator journey is extended to Sessions and blocks final v0.5.0 (IO-8).
+- **H-25.** Final v0.5.0, with Sessions, reaches testers through TestFlight (IO-7, IO-19).
+- **H-26.** The ADRs this one amends are amended (the table below).
+
 ## What is deliberately not designed here
 
 The screens. They follow ADR-028 (one experience) and are to be designed before the stories that
