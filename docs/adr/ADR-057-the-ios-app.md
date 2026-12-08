@@ -2,14 +2,14 @@
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 [RFC 2119] [RFC 8174] when, and only when, they appear in all capitals, as shown here.
 
-*The phone is its own node. It steers the person's agents and chats with people. While closed it
-is told of new activity by a push from the person's own always-on node. Each computer trusts the
-phone with one action; the phone joins rooms one at a time.*
+*The phone is its own node. It steers the person's agents and chats with people. A closed phone
+can be told of activity by a push from an eligible always-on member. Each computer can delegate
+agent drive to the phone; the phone joins rooms one at a time.*
 
-- **Status**: Proposed (2026-12-07). Drafted from the decider's answers to three question forms on
-  2026-12-07. Nothing here is built. The requirements under "Decided" carry the decider's own
-  answers, given by question form; "Open" is undecided and MUST NOT be built until he rules on it. This text has not
-  itself been put to the decider.
+- **Status**: Proposed (2026-12-07). The decider's answers were chosen by question form. An
+  independent design review (gpt-6.1-sol, 2026-12-07, verdict accept after fixes, 22 findings)
+  was resolved in this revision. The revised text has not itself been re-reviewed or put to the
+  decider. The app and its requirements are not built.
 - **Release**: v0.5.0. "one of the biggest wants that I have for v0.5.0 is iOS app" (the decider,
   2026-12-07).
 - **Tags**: ios, app, embedded-node, sessions, drive, anchors, notifications
@@ -53,100 +53,182 @@ Apple's documentation and ran nothing.
 - **IO-3. Two members, no linked devices.** The person's phone and the person's Mac are two
   members of a room (the option he chose: "Two members, as designed"). PRD-001's "There are no
   linked devices, no identity-versus-device key layer" stands.
-- **IO-4. Reach.** The phone MUST reach the person's rooms from anywhere through an anchor of his
-  own on a public address (ADR-012). ADR-012's rule stands on the phone too: when a peer is
-  directly reachable nothing waits on, fails on or blames an anchor.
-- **IO-5. Delivery while a phone is closed.** PRD-001 R11 and ADR-023 RL-4.9 stand: a message
-  reaches a closed phone when both ends are open together, or sooner through an always-on member
-  of the room. "#1 is probably right". The app MUST say this truthfully for a room with no
-  always-on member, and MUST NOT present itself as delivering like a service that stores
-  messages. See "The relay question".
+- **IO-4. Reach.** The phone MUST reach rooms through the person's public anchor when needed;
+  direct reach MUST NOT wait on or fail for an absent anchor (ADR-012). On iOS path changes and
+  foreground return, supported path observation MUST trigger the existing core recovery path:
+  invalidate old paths, republish and reconnect, then resume messages without restart, rejoin or
+  new trust. Public-anchor and room-link dialing MUST work on DNS64/NAT64 and without port mapping,
+  using existing direct, punch and relay paths. Unavailable or denied discovery or mapping is
+  nonfatal; reach still depends on a usable path or known helper (ADR-012 N-51).
+- **IO-5. Delivery while a phone is closed.** PRD-001 R11 and ADR-023 RL-4.9 stand: a message is
+  held for the phone by an always-on member and syncs when opened, or waits until members overlap.
+  "#1 is probably right". The app MUST say this truthfully and MUST NOT present itself as a
+  message storage service. See "The relay question".
 - **IO-6. Several computers.** The phone pairs with more than one of the person's computers
-  ("#1 is how tern works").
-- **IO-7. Distribution.** v0.5.0 is delivered to testers through a public TestFlight link, which
-  passes Apple's beta review. The decider has an Apple Developer account. iPhone only; no iPad
-  layout.
-- **IO-8. Proof.** A simulator journey that drives the app as a person would, against a real
-  scratch daemon built from the same commit, is the proof that blocks (ADR-018). One run on a
-  physical iPhone is a spike that is run and reported.
+  ("#1 is how tern works"), by the delegation in IO-17.
+- **IO-7. Distribution.** v0.5.0 is to reach testers through a public TestFlight link, subject to
+  Apple's beta review. The decider has an Apple Developer account. The app is iPhone only, with no
+  iPad layout; public-link eligibility excludes devices below iOS 27.
+  The submission owner MUST provide a scratch review room and passphrase, reachable sender and
+  agent resources, truthful remote-steering description, privacy and support information, and an
+  explanation of private-room trust, removal and applicable user-content obligations. The owner
+  MUST classify the bundled non-Apple cryptography, supply required export documents and territories,
+  and record review and compliance outcomes. Approval is not assumed. If review demands a change to
+  privacy or trust, the team MUST return to the decider for a distribution decision; no fallback
+  is chosen without him (his form choice).
+- **IO-8. Proof and release.** This is a scoped amendment to ADR-018 §9.1: the real iOS simulator
+  app, including its embedded node, is a product participant. The blocking on-demand release
+  journey MUST drive its actual UI/accessibility against a real scratch daemon from the same
+  commit, not an FFI harness. It MUST show joining and reading a room, posting and answering an ask,
+  denied-notification guidance, and Session approval at a real peer. Each claim MUST have a
+  product-red mutant on its own assertion: break join/read, suppress the post, suppress the answer,
+  hide denied-permission guidance, and refuse drive so the approval stays pending, respectively.
+  A staging failure or timeout is apparatus, not a product-red mutant. The simulator does not
+  establish device signing, lock, cellular or push delivery. One physical iPhone run is a reported
+  spike, not another gate.
+  CI MUST compile iOS; the on-demand release gate runs the simulator proof, never `release.yml`.
+  Protected signing and provisioning, App Store Connect archive upload and processing, beta review
+  and export compliance MUST precede distribution. The proof and device-spike receipt MUST bind the
+  exact source and build number to the archive/TestFlight build. The IPA stays outside the desktop
+  asset whitelist; a separate receipt MUST record the TestFlight build and distribution outcome.
+  The early chat beta is distinct from final v0.5.0, which includes Sessions. ADR-052 RG-15
+  supersedes ADR-045's fleet, not the other way around.
 - **IO-9. Not in v0.5.0.** Calls ("0.5.0 won't have voice calls .. maybe in v0.5.1 or later") and
   search ("push to v0.5.1"). Android is not a v0.5.0 platform (PRD-001 R31).
-- **IO-10. Told of new activity while closed.** iOS suspends the app, and a suspended app runs no
-  node and holds no socket; the research found no way Apple permits to keep a chat node running.
-  So in v0.5.0 a closed phone MUST be told by a visible Apple push that says only that there is
-  new activity, never the room, the author or the text. Tapping it opens the app, which syncs.
-  No push carries a message: history still comes from a member (IO-5).
-- **IO-11. Who sends the push.** The sender is the person's own always-on member node (IO-12),
-  which sees a room's new entries because it is a member. A post by any member of the room
-  wakes the phones registered for that room. The sender holds the Apple push key and each
-  registered phone's device token; it learns which phone is woken and when, and Apple learns the
-  timing. The app MUST say this where the person turns notifications on. A room with no such
-  node gets no push, and the app MUST say so.
-  *Why a new component (ADR-052 RG-0):* IO-10 cannot be met without something always on that
-  holds an Apple push key; nothing in Vox does today. It is to be the smallest thing that does:
-  a function of an ordinary member node, with no new store format and no request protocol
-  between members.
-- **IO-12. The always-on member.** The person runs one ordinary node beside his anchor, on the
-  machine that is already always on, and admits it to the rooms he wants held. It serves a
-  returning phone under PRD-001 R11 and it can read those rooms, because it is a member. The
-  anchor itself keeps storing nothing (ADR-023 decision 6).
-- **IO-13. Secrets on a locked phone.** The node's secrets are kept readable only while the phone
-  is unlocked (Keychain `WhenUnlockedThisDeviceOnly`). Nothing syncs while the phone is locked.
-  ADR-010's rule for the room factor stands.
-- **IO-14. No nearby search.** The phone uses the links and anchors it is given. Vox's nearby
-  search is custom multicast and broadcast, which on iOS needs an entitlement Apple grants on
-  request; v0.5.0 does not ask for it.
-- **IO-15. The lowest iOS version is 27** ("I run 27+"). The build floor of 15.0 in
-  `scripts/build-xcframework.sh` is to be raised with the app.
+- **IO-10. Told of new activity while closed.** iOS suspends the app; it cannot keep a node and
+  socket running. With permission and system settings permitting, a generic visible Apple push
+  says only "New activity", never room, author or text. A locked phone shows no secret preview or
+  inline reply/approval; tapping requests device unlock, then the app syncs and may still wait for
+  a member. With permission denied, the app MUST say "alerts off; open Vox to sync" and offer
+  Settings, not repeatedly prompt or diagnose a broken room. Push carries no message (IO-5).
+- **IO-11. Who sends the push.** Only always-on member nodes operated by the decider send pushes,
+  including for public-beta testers. A tester gets alerts only for rooms such a node has joined;
+  other rooms catch up on opening. The phone MUST show coverage per room, including permission,
+  no eligible sender and unavailable sender separately. Joining on the phone MUST NOT add an
+  always-on node or copy its room passphrase; the person admits it normally.
+  The phone selects one eligible sender per room. If it stops, alerts wait until it returns or the
+  person selects another; selecting another retires the previous registration. Each new member
+  post is eligible, but the sender MUST coalesce pending generic alerts per phone, bound provider
+  work and handle APNs failures. Catch-up replay and registration/control records MUST NOT trigger
+  alerts. The sender attempts an alert; Apple may delay or suppress it. Posting and history are
+  never limited by this alert bound.
+  A minimal authenticated register/update/remove exchange is necessary to deliver tokens and room
+  subscriptions: reuse an existing member channel, with no new transport. The person authorizes
+  the phone fingerprint and each shared-room subscription; the sender checks both, protects token
+  confidentiality, acknowledges changes and retains them across restart. On launch the app reads
+  the current APNs token and updates selected senders; a 410 Unregistered retires the rejected
+  token. Registration includes topic and environment, not room-chat records.
+  The signed beta uses the publisher's APNs credential, provisioned only on machines the decider
+  operates, never in the app, room log or public repository. Use the narrowest available topic
+  and environment scope. Rotate or revoke a compromised key; shared-key senders lose push until
+  reprovisioned. A stolen key and known tokens can forge generic pushes, not decrypt rooms or
+  grant drive; a compromised member host separately exposes rooms it reads. The sender sees the
+  registered phone and timing, and Apple sees timing; the app MUST say so at notification setup.
+  *Why (ADR-052 RG-0):* an always-on provider and this small exchange and retained registration
+  state are necessary for IO-10; their representation is to be chosen during implementation.
+- **IO-12. The always-on member.** The person runs an ordinary member node beside the anchor and
+  admits it to rooms to be held. It can read those rooms. The non-member anchor keeps rendezvous
+  records and in-flight datagrams, not room logs or keys (ADR-023 RL-6.1).
+- **IO-13. Secrets on a locked phone.** The identity vault and room stores live in a file-protected
+  profile; the remembered identity unlock credential is in Keychain `WhenUnlockedThisDeviceOnly`,
+  with matching unlocked-only file protection. The node MUST stop secret-using work on lock or
+  background, zeroize keys and derived material, and clear sensitive UI and caches; it restarts
+  after unlock and foreground return. Suspension or termination during stopping MUST NOT leave
+  secret work running or plaintext exposed on the next launch. Keychain accessibility alone does
+  not lock a running node. Nothing syncs while locked.
+  Initial setup offers the optional identity passphrase and explains an empty one. Device unlock
+  alone opens the remembered identity, without another Face ID prompt (form choice); keyring
+  changes retain ADR-028 K-11–K-13's separate authorization and window. The native app asks for a
+  room passphrase separately from its link on first join and reopening a deliberately closed room,
+  never in a Session or silently in a link or QR. Remembered-open rooms retain their sealed factors
+  under ADR-010 AR-25/AR-26. The embedded FFI's Swift `String` passphrases are a gap: secret
+  handling MUST use zeroizing Rust FFI treatment.
+  ADR-028 K-8 forbids identity backup: identity-bearing profile files MUST be excluded from backup.
+  A restored install is a new node, requiring new registration and room admission; remove the old
+  phone's read, drive and push grants (IO-17). Previously unreleased private Session history is not
+  promised to the new node (ADR-029 SC-2a).
+- **IO-14. No nearby search.** The iOS configuration MUST disable custom nearby multicast, not
+  merely hide its UI. The phone uses links and anchors; v0.5.0 does not request the multicast
+  entitlement. Mapping discovery is separately nonfatal under IO-4.
+- **IO-15. The lowest iOS version is 27** ("I run 27+"). The app, any extension, Rust build and
+  provisioning floors MUST match; older devices are intentionally excluded. Required SDK,
+  simulator and physical-device availability MUST be identified before implementation is ready.
+  The selected journey and device spike MUST run on 27 or later; SP-1 ran on 26.5.
 - **IO-16. The phone is its own node, not a remote** (ruled after SP-1 and SP-2, below). The
   remote over an app stream is not built.
-- **IO-17. A computer trusts the phone; the phone learns nothing new.** One command, and one
-  button in the Mac app, MUST make every node of that computer trust the phone's node and give
-  it drive. The phone keeps the per-node trust it has today, made easy by scanning a QR code
-  (ADR-028 K-1, K-5). Daemon trust inside the embedded node (ADR-035, ADR-038) is not in v0.5.0.
-- **IO-18. The phone joins rooms one at a time,** from a link, as any member does.
-- **IO-19. Chat first.** The first TestFlight build has rooms, reading, posting, asks and answers,
-  and the push (IO-10). Sessions follow in the same release: from the phone the person MUST be
-  able to approve or reject a prompt, answer a question, type a new prompt, interrupt a turn, and
-  read a Session's transcript (ADR-029 DR-1).
+- **IO-17. Computer-to-phone delegation.** One command or Mac button approves this named,
+  persistent delegation on a computer. It is a third policy relationship beside individual
+  per-node trust and mutual daemon trust: the computer maintains current and future grants to
+  one independent phone without enrolling an iOS daemon. It is not a batch of one-time grants.
+  Its agent nodes grant the phone read and drive; its app-bound node grants read only. Eligibility
+  follows app binding or explicit operator selection, never an inferred human/agent identity;
+  agent nodes never automatically drive agent nodes (ADR-038 FX-3). Before approval, show that
+  drive exposes private Session activity and permits prompts, interrupts and approvals in joined
+  rooms. Delegation does not join rooms, copy passphrases or bypass Session bindings.
+  The phone reviews the authenticated computer's node names and fingerprints once and grants
+  those nodes read, not drive over the phone. Authenticated, ordered, restart-safe updates keep
+  additions, removals, renames and replacement fingerprints current without another per-node
+  review; preserve local aliases and show a replacement as a new identity. Show applied and
+  pending nodes and computers, including offline nodes; never call an unacknowledged grant ready.
+  Existing My computers policy remains in force between its enrolled daemons; this separate
+  delegation applies only to the explicitly approved phone and takes precedence for its grants.
+  This amends ADR-035 CT-2–CT-5, CT-12 and CT-14–CT-18, and ADR-038 FX-1–FX-4 for this phone
+  relationship only; it does not add daemon trust to the embedded node.
+  **Remove Phone** on any paired computer MUST withdraw this phone's delegation and its read and
+  drive grants across all paired computers, stop live drive, rotate affected Session keys
+  (ADR-029 SC-2b), and delete its push registrations. Removal MUST survive restart and stale
+  rosters, prevent automatic regrant, propagate when offline computers return, and show applied
+  versus pending computers. Regrant requires fresh deliberate approval. Room eviction remains
+  separately authorized; content already disclosed cannot be recalled.
+- **IO-18.** The phone joins rooms one at a time, from a link and separately entered passphrase,
+  as any member does.
+- **IO-19. Chat first.** The first TestFlight build is to have rooms, reading, posting, asks and
+  answers, and push. Final v0.5.0 MUST also provide only these phone Session controls: approve or
+  reject, answer, type a prompt, interrupt, and read the transcript (form choice). Stop, slash
+  commands and file/image exchange stay on desktop. This is a scoped iOS amendment to ADR-029
+  DR-1, not its full control set. Session lists and selected transcripts MUST be bounded and lazy,
+  show pending or expired history, and retain Details and the whole current turn across pages
+  without silent truncation. Existing forward-only drive access and two-day step retention stand.
 
-## Open (undecided; each needs the decider's ruling)
+## Open
 
-### O-1. Whether one daemon can run the anchor and a member node together
-
-IO-12 assumes the anchor machine can also run an ordinary member node. That has not been checked;
-SP-4 is to check it in a scratch setup.
+No decider question remains open.
 
 ## The relay question
 
-The decider asked whether one of his relays could hold messages for a closed phone, and whether
-anchors could be made relay nodes too. Anchors already relay traffic (ADR-012). They hold no
-messages: he ruled on 2026-11-13 (ADR-046, the recorded answer to Q5, row 40) "members only, no
-store-and-forward role for a non-member anchor", and ADR-023 RL-6.4 gives the way that is already
-built: "A node that is both an anchor and a member holds the room because it is a member". IO-12
-takes that way. A relay that holds messages it cannot read would be a new design and needs a new
-ruling; this ADR does not propose one.
+ADR-046's recorded answer to Q5, row 40, concerns key-package bodies: members only, with no
+store-and-forward role for a non-member anchor. ADR-023 RL-6.1–RL-6.4 separately excludes room
+logs and says a node that is both anchor and member holds the room because it is a member. That
+is a design rule, not proof that today's headless anchor identity can join rooms.
 
-## Spikes (run and reported; nothing is committed to a gate)
+O-1 is resolved from source: one daemon can host separate headless anchor and ordinary member
+identities. `crates/vox-tui/src/cli.rs` defines a headless node with no rooms;
+`crates/vox-tui/src/host.rs` selects its anchor role separately from ordinary node unlock;
+`crates/vox-tui/src/daemon.rs` gives attached nodes one presence and router. The roles are also
+described in `docs/manual/services.md` and `docs/manual/reference.md`. The ordinary member still
+needs its own room admission, passphrase and restart setup. SP-4 is the unrun delivery spike.
+No new room store for a headless anchor is proposed.
 
-- **SP-1. The phone as a computer.** In an iPhone simulator, an app with an embedded node joins a
-  room held by a real scratch daemon from an invite link, reads, posts, and answers an ask. Then:
-  can it complete ADR-035 pairing with that daemon, and after it does the daemon's agent node
-  show a Session the phone can approve? Report each step as worked, or name the operation
-  `VoxNode` lacks.
-- **SP-2. The phone as a remote over an app stream.** The same app opens an app stream to the
-  scratch daemon's computer and lists that daemon's rooms and Sessions through `VoxClient`'s
-  protocol. Report what had to be added and what the phone could and could not do with that
-  computer stopped.
-- **SP-3. A physical iPhone, once.** The SP-1 app on a real phone: cellular through the public
-  anchor, a switch between Wi-Fi and cellular, lock and unlock, and an IPv6-only network (Apple
-  requires apps to work on one).
-- **SP-4. Anchor and member on one machine.** One scratch daemon runs the anchor and a member
-  node; a second scratch node posts to a room and stops; a third joins later and reads the post
-  from the always-on member.
-- **SP-5. The push, end to end, once.** A member node sends a visible push through Apple's
-  sandbox to the SP-3 phone when a room it is in gets an entry. Report what the sender had to
-  store and what the phone showed.
+## Spikes (not committed to a gate)
+
+- **SP-1. Performed feasibility spike: phone as a computer.** The simulator Swift program joined
+  a scratch daemon's room, read an ask, posted text and a manually encoded answer. It did not
+  demonstrate computer pairing, Session listing or approval.
+- **SP-2. Performed feasibility spike: remote over an app stream.** The open reached a trusted
+  peer but found no listener. No bridge or remote room or Session listing was demonstrated.
+- **SP-3. Planned: physical iPhone, once.** On iOS 27 or later, observe cellular through the public
+  anchor, lock/unlock and foreground return. After Wi-Fi to cellular and back, observe a new
+  message both ways after each move, with unchanged identity, trust and room. Exercise DNS64/NAT64
+  anchor and room-link dialing on IPv6-only Wi-Fi with cellular off, and unavailable port mapping
+  with successful fallback. With representative rooms and concurrent agents, measure installed
+  processed app size, peak and steady RSS, unlock and catch-up responsiveness, battery and thermal
+  observations, and a large Session turn. Record results, not an invented threshold.
+- **SP-4. Planned: anchor and member on one machine.** A scratch daemon runs both identities;
+  another scratch node posts and stops; a third joins later and reads from the always-on member.
+- **SP-5. Planned: push end to end, once.** Use the actual TestFlight-installed app on the SP-3
+  phone, a newly registered token and permission, and the production APNs provider environment.
+  Observe the generic notification and tap-to-sync; report sender state and what the phone showed.
+  A sandbox experiment alone does not establish this distribution path.
 
 
 ### What SP-1 and SP-2 found (run 2026-12-07 at `d4b38fdd0`; throwaway apparatus, not a proof)
@@ -154,8 +236,11 @@ ruling; this ADR does not propose one.
 **SP-1, the phone as its own node.** In an iPhone 17 simulator (iOS 26.5) an embedded `VoxNode`
 joined a room held by a real scratch daemon from its link, read an ask the daemon posted, posted
 text, and posted an answer the daemon read. The answer had to be encoded by hand. A first start,
-which creates the identity, took about 1.0 s; the process peaked at about 308 MB. The node
-printed "network changes are not detected on ios".
+which creates the identity, took about 1.0 s. Simulator process peak RSS was about 308 MB at
+startup and 328 MB for the whole journey, not device or installed-app measurements. ADR-010
+AR-10 requires at least 256 MiB and three Argon2id passes; do not lower that floor to address
+memory cost, and avoid unnecessary parallel expensive unlocks. The node printed "network changes
+are not detected on ios".
 
 What the embedded node lacks for IO-1, by size:
 
@@ -164,7 +249,7 @@ What the embedded node lacks for IO-1, by size:
 | Asks, answers and replies | medium | `VoxNode.post` sends text only; the reply rules (parent, thread, tags) live in `VoxClient`, which reads them over the daemon socket |
 | Listing Sessions, driving and approving | large | the selection is private to `vox-core` and drive is sent through the daemon's node socket (`drive_input`) |
 | Daemon trust (ADR-035, ADR-038) | large | the computer identity, its vault, the pairing ceremony and the policy are owned by the daemon process (`crates/vox-tui/src/daemon.rs`); `crates/vox-ffi/src/computer.rs` holds records only |
-| Noticing a change of network | not sized | Wi-Fi to cellular; SP-3 is to observe it |
+| Noticing a change of network | not sized | iOS path observation and core recovery are required by IO-4; SP-3 is to exercise them |
 
 Per-node trust (`trust`, `untrust`) already works in the embedded node.
 
@@ -187,9 +272,13 @@ build them start.
 
 | Line | Is | Is to become |
 |---|---|---|
-| ADR-014 Context | "The iOS app (v0.4.1) hosts its own node" | v0.5.0, this ADR |
-| ADR-026 S-4 | "the iOS app (v0.4.0)" | v0.5.0, this ADR |
-| Issue #78 (PRD-001 R30) | "At risk: Android is missing" | Android is not a first platform (R31); the iOS half is this ADR's |
+| ADR-014 Context | iOS v0.4.1 | v0.5.0, this ADR |
+| ADR-026 S-4 | iOS v0.4.0 | v0.5.0, this ADR |
+| ADR-028 K-1, K-5 | QR display and scanning in v0.4.1 | v0.5.0 with the iOS app |
+| ADR-018 §9.1 | every participant is shipped `vox` | real iOS simulator app exception in IO-8, with product-red mutants |
+| ADR-035 CT-2–CT-5, CT-12, CT-14–CT-18; ADR-038 FX-1–FX-4 | individual node or mutual daemon policy | separate computer-to-phone delegation and removal in IO-17; FX-3's agent prohibition stands |
+| ADR-029 DR-1 | all listed controls in the app | iOS subset in IO-19, with current-turn and Details reading retained |
+| Issue #78 (PRD-001 R30) | Android risk; GitHub release delivery | Android is not a first platform; amend iOS acceptance and delivery to IO-7/IO-8's separate TestFlight receipt when accepted |
 
 ## Research
 
