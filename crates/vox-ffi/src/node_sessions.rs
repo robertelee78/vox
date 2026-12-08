@@ -38,9 +38,9 @@ impl VoxNode {
             .map(|id| digest(id, "Session opening"))
             .transpose()?;
         let node = self.node.clone();
-        self.on_node(async move {
-            open_sessions_page(&mut asking(&node)?, channel_id, after).await
-        })
+        self.on_node(
+            async move { open_sessions_page(&mut asking(&node)?, channel_id, after).await },
+        )
         .await
     }
 

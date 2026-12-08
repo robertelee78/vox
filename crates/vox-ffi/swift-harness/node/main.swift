@@ -2,7 +2,9 @@
 // linked against the macOS slice of VoxFFI.xcframework, calling only the generated
 // bindings. `crates/vox-tui/tests/ffi_swift_proof.rs` builds and drives it.
 //
-//   harness <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint>
+//   harness <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint> [sessions]
+//
+// With `sessions` it says TRUSTED after JOINED, then takes the Session steps of `sessions` below.
 //
 // It prints one line per step, which the proof reads:
 //   FP <fingerprint>        its identity, for the daemon to trust
@@ -18,8 +20,8 @@ import CryptoKit
 import Foundation
 
 let args = CommandLine.arguments
-guard args.count == 5 else {
-    FileHandle.standardError.write("usage: harness <dir> <link> <room-passphrase> <daemon-fp>\n".data(using: .utf8)!)
+guard args.count == 5 || (args.count == 6 && args[5] == "sessions") else {
+    FileHandle.standardError.write("usage: harness <dir> <link> <room-passphrase> <daemon-fp> [sessions]\n".data(using: .utf8)!)
     exit(2)
 }
 let (dataDir, link, roomPassphrase, daemon) = (args[1], args[2], args[3], args[4])
@@ -56,6 +58,100 @@ func hex(_ digest: SHA256.Digest) -> String {
     digest.map { String(format: "%02x", $0) }.joined()
 }
 
+func json(_ object: [String: Any]) -> String {
+    let data = try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    return String(data: data, encoding: .utf8)!
+}
+
+/// With `sessions` (ADR-057 H-17), after TRUSTED the harness waits for one line on stdin:
+/// `<listed> <entries> <session-id> <marker>`, the number of Sessions this node should list, the
+/// number of entries the daemon reads in that Session, its id, and a message the daemon posted
+/// once the Session was staged. Once the marker has arrived (this node has synced past the
+/// staging), it lists the room's open Sessions it may drive until it lists `listed` of them with
+/// one waiting on a person, then pages the Session's transcript, newest page first, until it
+/// holds `entries` entries and none of its pages is catching up (each wait up to two minutes,
+/// none when the number is 0); what it has then is printed either way:
+///   SESSION <json>          one per listed Session
+///   LISTED <n>
+///   PAGE <json>             one per transcript page, newest first
+///   ENTRY <json>            that page's entries, oldest first
+///   READ <n> | READ ERROR <error>
+func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
+    let parts = (readLine() ?? "").split(separator: " ", maxSplits: 3).map(String.init)
+    guard parts.count == 4, let listed = Int(parts[0]), let wanted = Int(parts[1]) else {
+        throw HarnessError.notSynced
+    }
+    let (session, marker) = (parts[2], parts[3])
+    var synced = false
+    for _ in 0..<480 {
+        if try await node.readPage(room: room, before: nil).messages.contains(where: { $0.text.contains(marker) }) {
+            synced = true
+            break
+        }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    guard synced else { throw HarnessError.notSynced }
+
+    var rows: [FfiSession] = []
+    for _ in 0..<480 {
+        var page = try await node.sessionsOpenPage(room: room, after: nil)
+        rows = page.sessions
+        while let next = page.next {
+            page = try await node.sessionsOpenPage(room: room, after: next)
+            rows += page.sessions
+        }
+        if listed == 0 || (rows.count >= listed && rows.contains(where: { $0.pending > 0 })) {
+            break
+        }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    for row in rows {
+        say("SESSION " + json([
+            "node": row.nodeFingerprint, "id": row.sessionId, "name": row.name ?? NSNull(),
+            "open": row.open, "opened_millis": row.openedAtMs, "can_drive": row.canDrive,
+            "pending": row.pending,
+        ]))
+    }
+    say("LISTED \(rows.count)")
+
+    var pages: [FfiSessionRead] = []
+    for _ in 0..<480 {
+        pages = []
+        do {
+            var page = try await node.sessionRead(room: room, node: daemon, sessionId: session)
+            pages.append(page)
+            while let before = page.before {
+                page = try await node.sessionReadOlder(room: room, node: daemon, sessionId: session, before: before)
+                pages.append(page)
+            }
+        } catch {
+            guard wanted > 0 else {
+                say("READ ERROR \(error)")
+                return
+            }
+            throw error
+        }
+        let held = pages.reduce(0) { $0 + $1.entries.count }
+        if wanted == 0 || (held >= wanted && !pages.contains(where: { $0.catchingUp })) {
+            break
+        }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    for page in pages {
+        say("PAGE " + json([
+            "entries": page.entries.count, "older": page.older, "catching_up": page.catchingUp,
+            "note": page.note ?? NSNull(),
+        ]))
+        for entry in page.entries {
+            say("ENTRY " + json([
+                "kind": entry.kind, "line": entry.line, "details": entry.details,
+                "waiting": entry.request.map { $0.state == nil } ?? false,
+            ]))
+        }
+    }
+    say("READ \(pages.reduce(0) { $0 + $1.entries.count })")
+}
+
 do {
     let node = try await VoxNode.start(dataDir: dataDir, passphrase: "harness identity", listen: "127.0.0.1:0")
     say("FP \(node.fingerprint())")
@@ -64,6 +160,13 @@ do {
     let room = try await node.joinRoom(link: link, passphrase: roomPassphrase)
     say("JOINED \(room)")
     try await node.trust(fingerprint: daemon, name: "daemon", passphrase: "harness identity")
+    if args.count == 6 {
+        say("TRUSTED")
+        try await sessions(node, room, daemon)
+        say("DONE")
+        await node.stop()
+        exit(0)
+    }
     // A room just joined is written to only once it has synced with a member (V210-164): the
     // node says RoomNotSynced until then, and asks to be tried again. So the app tries again,
     // for up to a minute, as an app would.

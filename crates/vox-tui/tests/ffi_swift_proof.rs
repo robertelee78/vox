@@ -1403,3 +1403,451 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
         "PRODUCT: once the app closed, its node must be detached; `vox node list` said: {after}"
     );
 }
+
+/// One `vox agent hook` of the daemon's node for the Session `session` in `room`, given Claude
+/// Code's own hook JSON for `event`, as Claude Code runs it at a person's terminal. None of this
+/// process's harness, terminal or Vox session reaches it.
+fn hook_of(
+    d: &Daemon,
+    room: &str,
+    work: &Path,
+    session: &str,
+    event: &str,
+    extra: serde_json::Value,
+) -> Child {
+    let mut payload = serde_json::json!({
+        "session_id": session,
+        "transcript_path": work.join(format!("{session}.jsonl")).display().to_string(),
+        "cwd": work.display().to_string(),
+        "permission_mode": "default",
+        "hook_event_name": event,
+    });
+    if let (Some(m), Some(e)) = (payload.as_object_mut(), extra.as_object()) {
+        m.extend(e.clone());
+    }
+    let mut c = d.command(&["agent", "hook", "--node", "default", "--room", room]);
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        if [
+            "TMUX",
+            "CLAUDE",
+            "CODEX",
+            "OPENCODE",
+            "OMP_",
+            "PI_",
+            "VOX_SESSION",
+            "VOX_NODE",
+            "VOX_HARNESS",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+        {
+            c.env_remove(&k);
+        }
+    }
+    let mut child = c
+        .env("CLAUDE_CODE_ENTRYPOINT", "cli")
+        .current_dir(work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("APPARATUS: could not start `vox agent hook`");
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes());
+    child
+}
+
+/// [`hook_of`], waited for: a hook that fails or does not finish within 30 s is staging not
+/// achieved by the product's own hook.
+fn hook_done(
+    d: &Daemon,
+    room: &str,
+    work: &Path,
+    session: &str,
+    event: &str,
+    extra: serde_json::Value,
+) {
+    let mut child = Proc(hook_of(d, room, work, session, event, extra));
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.0.try_wait() {
+            Ok(Some(st)) => {
+                assert!(
+                    st.success(),
+                    "PRODUCT (staging): the {event} hook exited {st}"
+                );
+                return;
+            }
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => panic!("PRODUCT (staging): the {event} hook did not finish within 30 s"),
+        }
+    }
+}
+
+/// What the `sessions` harness said after `TRUSTED`, read through `DONE`.
+struct Shown {
+    /// `SESSION` rows, as listed.
+    listed: Vec<serde_json::Value>,
+    /// `PAGE` headers, newest page first.
+    pages: Vec<serde_json::Value>,
+    /// `ENTRY` rows, oldest first across every page.
+    entries: Vec<serde_json::Value>,
+    /// The `READ` line.
+    read: String,
+}
+
+fn shown(from: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>) -> Shown {
+    expect(from, seen, "DONE");
+    let said = seen.lock().unwrap().clone();
+    let parse = |line: &str| -> serde_json::Value {
+        serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("APPARATUS: the harness said {line:?}: {e}"))
+    };
+    let mut pages: Vec<(serde_json::Value, Vec<serde_json::Value>)> = Vec::new();
+    let mut listed = Vec::new();
+    for line in &said {
+        if let Some(row) = line.strip_prefix("SESSION ") {
+            listed.push(parse(row));
+        } else if let Some(page) = line.strip_prefix("PAGE ") {
+            pages.push((parse(page), Vec::new()));
+        } else if let Some(entry) = line.strip_prefix("ENTRY ") {
+            pages
+                .last_mut()
+                .expect("APPARATUS: an ENTRY before any PAGE")
+                .1
+                .push(parse(entry));
+        }
+    }
+    Shown {
+        listed,
+        pages: pages.iter().map(|(page, _)| page.clone()).collect(),
+        // Pages come newest first, each oldest first within itself.
+        entries: pages
+            .into_iter()
+            .rev()
+            .flat_map(|(_, entries)| entries)
+            .collect(),
+        read: said
+            .iter()
+            .find(|l| l.starts_with("READ "))
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
+/// **ADR-057 H-17, IO-19 — the embedded node lists the Sessions it may drive and pages a
+/// transcript**, through the shipped artifact as an app calls it. The daemon's node opens a
+/// Session through its real hook with Claude Code's own hook JSON (a prompt, a Bash call with its
+/// output, more replies than one page holds, then a call that asks permission and is left
+/// waiting). The daemon's node trusts one embedded node with drive and another with read only.
+///
+/// 1. The embedded node with drive lists the Session as the daemon's `vox room sessions --json`
+///    lists it, open and drivable, with the one request that waits on a person (`pending` 1, as
+///    many as `vox room session --json` shows waiting).
+/// 2. It pages the transcript (`sessionRead`, then `sessionReadOlder` while there is an older
+///    page): every page bounded, more than one page, and the pages together give the whole
+///    Session line for line, kind for kind, its Details and its waiting request as the daemon's
+///    `vox room session --json --details` gives them; the turn's prompt is on an older page than
+///    the newest. Nothing is silently left out: the oldest page says no older entries remain.
+/// 3. The embedded node with read only, synced past the Session (it reads the daemon's message
+///    posted after it), lists no Session and reads no entry of it.
+///
+/// Mutant for (1): the embedded node's `sessionsOpenPage` leaves out a Session that waits on a
+/// person (`node_sessions.rs`): red PRODUCT on the list assertion.
+#[test]
+#[ignore = "builds the xcframework, compiles Swift, runs a real daemon; CI runs it in release on macOS"]
+fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
+    use vox_core::node::ipc::{Frame, IpcClient, NodeSocket, Request};
+    // More replies than one embedded transcript page holds (128 origins).
+    const REPLIES: usize = 140;
+    let tmp = tempfile::tempdir().unwrap();
+    let harness = &harnesses().node;
+    watchdog::arm();
+
+    let d = Daemon {
+        data: tmp.path().join("daemon/data"),
+        cfg: tmp.path().join("daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let daemon_fp = d.id();
+    let (_daemon, _daemon_out) = d.start("daemon identity\n");
+    let (room, link) = d.room();
+
+    // Two embedded nodes, each its own app.
+    let app = |name: &str| {
+        let mut child = Command::new(harness)
+            .args([
+                tmp.path().join(name).to_str().unwrap(),
+                &link,
+                "room passphrase",
+                &daemon_fp,
+                "sessions",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("APPARATUS: could not start the Swift program");
+        let to = child.stdin.take().unwrap();
+        let from = lines(child.stdout.take().unwrap());
+        (Proc(child), to, from, Arc::new(Mutex::new(Vec::new())))
+    };
+    let (_driver, mut to_driver, from_driver, driver_seen) = app("driver");
+    let (_reader, mut to_reader, from_reader, reader_seen) = app("reader");
+    let driver_fp = expect(&from_driver, &driver_seen, "FP ")[3..].to_owned();
+    let reader_fp = expect(&from_reader, &reader_seen, "FP ")[3..].to_owned();
+    let joined = expect(&from_driver, &driver_seen, "JOINED ")[7..].to_owned();
+    expect(&from_reader, &reader_seen, "JOINED ");
+    expect(&from_driver, &driver_seen, "TRUSTED");
+    expect(&from_reader, &reader_seen, "TRUSTED");
+    // The daemon's person gives one app drive and the other read only, as typed at a terminal.
+    d.run(
+        &["trust", "add", &driver_fp, "--name", "driver", "--drive"],
+        "",
+    );
+    d.run(&["trust", "add", &reader_fp, "--name", "reader"], "");
+
+    // The daemon's Session, through its hook, and its replies as the harnesses' activity format
+    // writes them through the daemon's control socket (apparatus, as the sealed-to-drive proof
+    // stages them).
+    let session = "a17e5e55-0000-4aaa-8bbb-5e55fe55a17e";
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).expect("APPARATUS: the session's working directory");
+    std::fs::write(work.join(format!("{session}.jsonl")), "").expect("APPARATUS: its transcript");
+    hook_done(
+        &d,
+        &room,
+        &work,
+        session,
+        "UserPromptSubmit",
+        serde_json::json!({ "prompt": "List the files, then make e1." }),
+    );
+    let ls = serde_json::json!({ "command": "ls", "description": "List the files" });
+    hook_done(
+        &d,
+        &room,
+        &work,
+        session,
+        "PreToolUse",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": ls, "tool_use_id": "toolu_L" }),
+    );
+    hook_done(
+        &d,
+        &room,
+        &work,
+        session,
+        "PostToolUse",
+        serde_json::json!({
+            "tool_name": "Bash", "tool_input": ls, "tool_use_id": "toolu_L",
+            "tool_response": { "stdout": "a.txt\nb.txt\n", "stderr": "", "interrupted": false },
+        }),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("APPARATUS: a runtime");
+    let channel_id =
+        vox_core::node::link::b32_decode(&joined, "room").expect("APPARATUS: the room id");
+    let paths = vox_core::node::paths::Paths::resolve("default", Some(&d.data), Some(&d.cfg))
+        .expect("APPARATUS: the daemon's paths");
+    let mut socket = rt
+        .block_on(IpcClient::open_at(&NodeSocket::one_shot(
+            paths.account().socket(),
+            vox_core::node::paths::NodeName::parse("default").unwrap(),
+        )))
+        .unwrap_or_else(|e| {
+            panic!("PRODUCT (staging): the daemon's node did not answer its socket: {e}")
+        });
+    for n in 1..=REPLIES {
+        let body = serde_json::json!({
+            "v": 1, "session": session, "kind": "reply", "seq": 1000 + n, "text": format!("reply {n} of {REPLIES}"),
+        });
+        match rt.block_on(socket.request(&Request::AppendSession {
+            channel_id,
+            session_id: session.to_owned(),
+            body: body.to_string(),
+        })) {
+            Ok(Frame::Appended { .. }) => {}
+            other => {
+                panic!("PRODUCT (staging): the daemon's node refused a Session entry: {other:?}")
+            }
+        }
+    }
+    drop(socket);
+    let touch = serde_json::json!({ "command": "touch e1", "description": "Make e1" });
+    hook_done(
+        &d,
+        &room,
+        &work,
+        session,
+        "PreToolUse",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": touch, "tool_use_id": "toolu_T" }),
+    );
+    // Asks permission, and waits for an answer it is never given: the request stays open.
+    let asking = Proc(hook_of(
+        &d,
+        &room,
+        &work,
+        session,
+        "PermissionRequest",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": touch, "permission_suggestions": [] }),
+    ));
+
+    // What the daemon's own CLI shows: the Session's whole transcript, once its request waits.
+    let until = Instant::now() + TIMEOUT;
+    let (cli, cli_said) = loop {
+        let out = d
+            .command(&["room", "session", &room, session, "--json", "--details"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("APPARATUS: could not run vox room session");
+        let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        if lines.iter().any(|l| l["waiting"] == true) {
+            break (lines, String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        assert!(
+            Instant::now() < until,
+            "PRODUCT (staging): the daemon's `vox room session` never showed the request waiting: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert!(
+        cli.len() > 128 && !cli_said.contains("not shown"),
+        "APPARATUS (staging): the daemon's own read must hold the whole Session on one page, and more \
+         entries than one embedded page holds: {} lines; it said {cli_said:?}",
+        cli.len()
+    );
+    let listing: Vec<serde_json::Value> = d
+        .run(&["room", "sessions", &room, "--json"], "")
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let row = listing
+        .iter()
+        .find(|r| r["id"] == session)
+        .cloned()
+        .unwrap_or_else(|| panic!("PRODUCT (staging): the daemon's `vox room sessions` does not list its own Session: {listing:?}"));
+    let waiting = cli.iter().filter(|l| l["waiting"] == true).count();
+
+    // Both apps are told: the drive app expects the Session and its whole transcript; the
+    // read-only app expects none. The daemon's message after the staging is their sync control.
+    let marker = "after-the-session-staging";
+    d.run(&["room", "post", &room, marker], "");
+    writeln!(to_driver, "1 {} {session} {marker}", cli.len()).unwrap();
+    writeln!(to_reader, "0 0 {session} {marker}").unwrap();
+    let driver = shown(&from_driver, &driver_seen);
+    let reader = shown(&from_reader, &reader_seen);
+    drop(asking);
+    eprintln!(
+        "daemon lists {row}; {waiting} waiting; CLI {} lines\nthe drive app listed {:?}, pages {:?}, {}\n\
+         the read-only app listed {:?}, {}",
+        cli.len(),
+        driver.listed,
+        driver.pages,
+        driver.read,
+        reader.listed,
+        reader.read
+    );
+
+    // (1) The list.
+    let listed = driver.listed.first().cloned().unwrap_or_default();
+    assert!(
+        driver.listed.len() == 1
+            && listed["node"] == daemon_fp
+            && listed["id"] == row["id"]
+            && listed["name"] == row["name"]
+            && listed["open"] == true
+            && row["open"] == true
+            && listed["opened_millis"] == row["opened_millis"]
+            && listed["can_drive"] == true
+            && listed["pending"] == waiting,
+        "PRODUCT: the embedded node, trusted with drive, must list the daemon's open Session as the \
+         daemon's `vox room sessions --json` lists it ({row}) with the {waiting} request(s) waiting \
+         on a person; it listed {:?}",
+        driver.listed
+    );
+
+    // (2) The transcript, a page at a time.
+    let sizes: Vec<u64> = driver
+        .pages
+        .iter()
+        .map(|p| p["entries"].as_u64().unwrap_or(0))
+        .collect();
+    assert!(
+        sizes.len() >= 2
+            && sizes.iter().all(|n| *n <= 128)
+            && driver.pages.last().is_some_and(|p| p["older"] == 0)
+            && driver
+                .pages
+                .iter()
+                .all(|p| p["catching_up"] == false && p["note"].is_null()),
+        "PRODUCT: the transcript must come a bounded page at a time, more than one page for this \
+         Session, the oldest saying nothing older remains, none catching up or hidden: {:?}",
+        driver.pages
+    );
+    let pick = |entries: &[serde_json::Value], key: &str| -> Vec<serde_json::Value> {
+        entries.iter().map(|e| e[key].clone()).collect()
+    };
+    assert!(
+        pick(&driver.entries, "line") == pick(&cli, "line")
+            && pick(&driver.entries, "kind") == pick(&cli, "kind")
+            && pick(&driver.entries, "waiting") == pick(&cli, "waiting"),
+        "PRODUCT: the embedded node's pages together must give the Session line for line as the \
+         daemon's `vox room session --json` does; the app read {:?}, the CLI printed {:?}",
+        pick(&driver.entries, "line"),
+        pick(&cli, "line")
+    );
+    // Details: every line of every value the CLI gives under a line is in that entry's Details.
+    let details_missing: Vec<String> = cli
+        .iter()
+        .zip(&driver.entries)
+        .flat_map(|(c, e)| {
+            let shown = e["details"].as_str().unwrap_or_default().to_owned();
+            c["details"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter_map(|v| v.as_str())
+                .flat_map(str::lines)
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !shown.contains(v))
+                .map(|v| format!("{} lacks {v:?}", c["line"]))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let with_details = driver
+        .entries
+        .iter()
+        .filter(|e| e["details"].as_str().is_some_and(|d| d.contains("a.txt")))
+        .count();
+    assert!(
+        details_missing.is_empty() && with_details >= 1,
+        "PRODUCT: each entry's Details must carry what the daemon's `vox room session --details` \
+         shows under its line, the Bash call's output among them: {details_missing:?}"
+    );
+    let newest = sizes[0] as usize;
+    let prompt = driver.entries.iter().position(|e| e["kind"] == "user");
+    assert!(
+        prompt.is_some_and(|at| at < driver.entries.len() - newest),
+        "PRODUCT: the current turn's prompt must be readable on an older page than the newest: \
+         at {prompt:?} of {} entries, the newest page holding {newest}",
+        driver.entries.len()
+    );
+
+    // (3) Read only: nothing of the Session.
+    assert!(
+        reader.listed.is_empty()
+            && (reader.read == "READ 0" || reader.read.starts_with("READ ERROR ")),
+        "PRODUCT: an embedded node the daemon's node trusts with read only, synced past the \
+         Session, must list no Session and read no entry of it: listed {:?}, {}",
+        reader.listed,
+        reader.read
+    );
+}
