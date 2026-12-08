@@ -57,13 +57,14 @@ func hex(_ digest: SHA256.Digest) -> String {
 }
 
 do {
-    let node = try await VoxNode.start(dataDir: dataDir, passphrase: "harness identity", listen: "127.0.0.1:0")
+    let identity = try Passphrase(bytes: Data("harness identity".utf8))
+    let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
     say("FP \(node.fingerprint())")
     node.subscribe(listener: Listener())
 
-    let room = try await node.joinRoom(link: link, passphrase: roomPassphrase)
+    let room = try await node.joinRoom(link: link, passphrase: try Passphrase(bytes: Data(roomPassphrase.utf8)))
     say("JOINED \(room)")
-    try await node.trust(fingerprint: daemon, name: "daemon", passphrase: "harness identity")
+    try await node.trust(fingerprint: daemon, name: "daemon", passphrase: identity)
     // A room just joined is written to only once it has synced with a member (V210-164): the
     // node says RoomNotSynced until then, and asks to be tried again. So the app tries again,
     // for up to a minute, as an app would.
