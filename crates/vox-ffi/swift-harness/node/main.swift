@@ -12,6 +12,13 @@
 //   GOT <text>              a message arrived through the event stream
 //   STREAM <n> <sha256>     the 1 MiB app-stream round trip came back
 //   DGRAMS <n>              datagrams echoed back of 100 sent
+//   (waits for a line on stdin: the id of an ask the daemon posted)
+//   ANSWERED                posted an `answer` replying to that ask
+//   ASKED                   posted an `ask` of its own
+//   (waits for a line on stdin: its answer's id, as the daemon read it)
+//   REPLIED                 posted a `say` replying to its answer
+//   (waits for a line on stdin: the id of a message this node cannot read)
+//   REFUSED <error>         the reply to it, refused (or REFUSED none, posted)
 //   DONE
 
 import CryptoKit
@@ -26,7 +33,8 @@ let (dataDir, link, roomPassphrase, daemon) = (args[1], args[2], args[3], args[4
 
 /// The harness's own failures, apart from the node's.
 enum HarnessError: Error {
-    /// The room never synced with a member within the minute the post was retried.
+    /// The room never synced with a member within the minute the post was retried, or a
+    /// message the proof named never arrived within a minute.
     case notSynced
 }
 
@@ -125,8 +133,34 @@ do {
     let echoed = seen.count
     say("DGRAMS \(echoed)")
 
-    // Hold on until the proof has its answer about the event stream.
-    _ = readLine()
+    // The proof names an ask the daemon posted. The node answers it once the ask has
+    // arrived, as a person answers only what the app shows.
+    let ask = readLine() ?? ""
+    var arrived = false
+    for _ in 0..<240 {
+        if try await node.readPage(room: room, before: nil).messages.contains(where: { $0.id == ask }) {
+            arrived = true
+            break
+        }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    guard arrived else { throw HarnessError.notSynced }
+    try await node.postMessage(room: room, kind: .answer, text: "answer from swift", re: ask)
+    say("ANSWERED")
+    try await node.postMessage(room: room, kind: .ask, text: "ask from swift", re: "")
+    say("ASKED")
+    // A reply to its own answer, named by the id the daemon read it under.
+    let answer = readLine() ?? ""
+    try await node.postMessage(room: room, kind: .say, text: "reply from swift", re: answer)
+    say("REPLIED")
+    // A reply to a message this node cannot read is refused, and nothing is posted.
+    let unreadable = readLine() ?? ""
+    do {
+        try await node.postMessage(room: room, kind: .say, text: "never posted", re: unreadable)
+        say("REFUSED none")
+    } catch {
+        say("REFUSED \(error)")
+    }
     say("DONE")
     await node.stop()
 } catch {
