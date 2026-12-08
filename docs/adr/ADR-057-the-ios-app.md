@@ -6,10 +6,14 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 can be told of activity by a push from an eligible always-on member. Each computer can delegate
 agent drive to the phone; the phone joins rooms one at a time.*
 
-- **Status**: Proposed (2026-12-07). The decider's answers were chosen by question form. An independent design review (gpt-6.1-sol, 2026-12-07, accept after fixes, 22 findings) prompted a
-  revision; a second pass by the same reviewer (accept after fixes, 19 text corrections, most of
-  them removing obligations nobody selected) is applied here. This final text has not itself been
-  reviewed again or put to the decider. The app and its requirements are not built.
+- **Status**: Accepted (2026-12-07) for v0.5.0 by the decider, who chose "Accept ADR-057 as
+  revised; merge it; create the Project, the 6 epics and 26 stories in v0.5.0, Ready" in a question
+  form. His product answers were chosen by question form the same day. An independent design
+  review (gpt-6.1-sol, 2026-12-07, accept after fixes, 22 findings) prompted a revision; a second
+  pass by the same reviewer (accept after fixes, 19 text corrections, most of them removing
+  obligations nobody selected) was applied. The final text had no third pass. Nothing here is
+  built: implementation, acceptance and delivery are recorded on the source-bound issues,
+  separately from this decision status.
 - **Release**: v0.5.0. "one of the biggest wants that I have for v0.5.0 is iOS app" (the decider,
   2026-12-07).
 - **Tags**: ios, app, embedded-node, sessions, drive, anchors, notifications
