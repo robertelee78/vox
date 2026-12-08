@@ -1556,7 +1556,19 @@ impl Simulator {
 impl Drop for Simulator {
     fn drop(&mut self) {
         let _ = simctl(&["shutdown", &self.udid]);
-        let _ = simctl(&["delete", &self.udid]);
+        // A red run once left its device behind, shut down: a refused delete is said and retried.
+        for _ in 0..10 {
+            let deleted = simctl(&["delete", &self.udid]);
+            if deleted.status.success() {
+                return;
+            }
+            eprintln!(
+                "APPARATUS: deleting the simulator {} failed: {}",
+                self.udid,
+                String::from_utf8_lossy(&deleted.stderr)
+            );
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 }
 
@@ -1657,14 +1669,14 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
         cfg: tmp.path().join("daemon/cfg"),
         identity: "daemon identity",
     };
-    d.id();
+    let daemon_fp = d.id();
     let (_daemon, _daemon_out) = d.start("daemon identity\n");
     let (room, link) = d.room();
     let data = tmp.path().join("phone");
     let data_arg = data.to_str().unwrap();
 
     let (mut phone, mut to_phone, from_phone) =
-        sim.spawn(&program, &[data_arg, &link, "room passphrase"]);
+        sim.spawn(&program, &[data_arg, &link, "room passphrase", &daemon_fp]);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let pid = expect(&from_phone, &seen, "PID ")[4..].to_owned();
     let fp = expect(&from_phone, &seen, "FP ")[3..].to_owned();

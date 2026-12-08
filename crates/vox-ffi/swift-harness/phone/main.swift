@@ -3,8 +3,8 @@
 // shipped `VoxNodeProfile.swift`, with the Keychain entitlements an app has, and run inside a
 // simulator by `crates/vox-tui/tests/ffi_swift_proof.rs`.
 //
-//   phone <data-dir> <vox://link> <room-passphrase>    the journey
-//   phone <data-dir> relaunch <room>                   a launch after the last was killed
+//   phone <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint>   the journey
+//   phone <data-dir> relaunch <room>               a launch after the last was killed
 //
 // It prints one line per step, which the proof reads:
 //   PID <pid>               its process, for the proof to kill
@@ -26,8 +26,8 @@ import Foundation
 import Security
 
 let args = CommandLine.arguments
-guard args.count == 4 else {
-    FileHandle.standardError.write("usage: phone <dir> <link> <room-passphrase> | phone <dir> relaunch <room>\n".data(using: .utf8)!)
+guard args.count == 5 || (args.count == 4 && args[2] == "relaunch") else {
+    FileHandle.standardError.write("usage: phone <dir> <link> <room-passphrase> <daemon-fp> | phone <dir> relaunch <room>\n".data(using: .utf8)!)
     exit(2)
 }
 let dataDir = URL(fileURLWithPath: args[1])
@@ -49,7 +49,7 @@ final class Listener: EventListener, @unchecked Sendable {
 /// The protection class and backup exclusion of `url`, as the platform reports them.
 func attrs(_ url: URL) throws -> String {
     let values = try url.resourceValues(forKeys: [.isExcludedFromBackupKey, .fileProtectionKey])
-    let path = url.path.dropFirst(dataDir.path.count)
+    let path = url.resolvingSymlinksInPath().path.dropFirst(dataDir.resolvingSymlinksInPath().path.count)
     return "ATTRS \(path.isEmpty ? "/" : String(path)) excluded=\(values.isExcludedFromBackup ?? false) protection=\(values.fileProtection?.rawValue ?? "none")"
 }
 
@@ -90,7 +90,7 @@ do {
         say("DONE")
         exit(0)
     }
-    let (link, roomPassphrase) = (args[2], args[3])
+    let (link, roomPassphrase, daemon) = (args[2], args[3], args[4])
 
     // Setup: the person's identity passphrase is remembered, and the node made from it.
     try VoxNodeProfile.remember(identityPassphrase: Data("phone identity".utf8))
@@ -111,6 +111,8 @@ do {
     node.subscribe(listener: Listener())
     let room = try await node.joinRoom(link: link, passphrase: try Passphrase(bytes: Data(roomPassphrase.utf8)))
     say("JOINED \(room)")
+    // The phone trusts the daemon, a keyring change made with the remembered identity passphrase.
+    try await node.trust(fingerprint: daemon, name: "daemon", passphrase: try VoxNodeProfile.rememberedIdentityPassphrase())
     let closedPassphrase = try Passphrase(bytes: Data("closed room passphrase".utf8))
     let closed = try await node.createRoom(name: "closed", passphrase: closedPassphrase)
     try await node.closeRoom(room: closed)
