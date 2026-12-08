@@ -6,8 +6,8 @@
 import Darwin
 import Foundation
 
-guard CommandLine.arguments.count == 2 else {
-    print("APPARATUS: supply a scratch daemon's room link")
+guard CommandLine.arguments.count == 3 else {
+    print("APPARATUS: supply a scratch daemon's room link and fingerprint")
     exit(1)
 }
 
@@ -33,6 +33,15 @@ func nearbySocketOpen() -> Bool {
 let dir = NSTemporaryDirectory() + "vox-ios-smoke-\(getpid())"
 do {
     let node = try await VoxNode.start(dataDir: dir, passphrase: "ios smoke", listen: "127.0.0.1:0")
+    print("IOS fingerprint: \(node.fingerprint())")
+    fflush(stdout)
+    guard readLine() == "trust" else {
+        print("APPARATUS: scratch daemon trust was not staged")
+        await node.stop()
+        try? FileManager.default.removeItem(atPath: dir)
+        exit(1)
+    }
+    try await node.trust(fingerprint: CommandLine.arguments[2], name: "scratch daemon", passphrase: "ios smoke")
     let room = try await node.joinRoom(link: CommandLine.arguments[1], passphrase: "room passphrase")
     let nearby = nearbySocketOpen()
     print("IOS nearby socket port 7392: \(nearby ? "open" : "not open")")
@@ -50,6 +59,30 @@ do {
         try? FileManager.default.removeItem(atPath: dir)
         exit(1)
     }
+    print("IOS posted: hello from iOS")
+    fflush(stdout)
+    guard readLine() == "peer posted" else {
+        print("APPARATUS: scratch daemon post was not staged")
+        await node.stop()
+        try? FileManager.default.removeItem(atPath: dir)
+        exit(1)
+    }
+    var sawPeer = false
+    for _ in 0..<120 {
+        let messages = try await node.readPage(room: room, before: nil).messages
+        if messages.contains(where: { $0.text == "hello from daemon" }) {
+            sawPeer = true
+            break
+        }
+        try await Task.sleep(nanoseconds: 500_000_000)
+    }
+    guard sawPeer else {
+        print("PRODUCT: iOS node did not read the daemon post")
+        await node.stop()
+        try? FileManager.default.removeItem(atPath: dir)
+        exit(1)
+    }
+    print("IOS peer read: hello from daemon")
     print("IOS OK fp=\(node.fingerprint()) room=\(room) joined and posted")
     await node.stop()
     try FileManager.default.removeItem(atPath: dir)

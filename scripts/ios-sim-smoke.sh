@@ -2,12 +2,13 @@
 # Link the iOS-simulator slice of VoxFFI.xcframework into a small Swift program and run it
 # inside an iOS simulator (PRD-001 R31). Run `scripts/build-xcframework.sh` first.
 #
-#   scripts/ios-sim-smoke.sh <simulator udid> <scratch room link>
+#   scripts/ios-sim-smoke.sh <simulator udid> <scratch room link> <daemon fingerprint>
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${OUT:-$ROOT/target/xcframework}"
 DEVICE="${1:?APPARATUS: supply an iOS 27 simulator UDID}"
 LINK="${2:?APPARATUS: supply a scratch daemon room link}"
+PEER="${3:?APPARATUS: supply the scratch daemon fingerprint}"
 SLICE="$OUT/VoxFFI.xcframework/ios-arm64-simulator"
 BIN="$OUT/ios-smoke"
 SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
@@ -34,4 +35,4 @@ if ! grep -q "(Booted)" <<<"$state"; then
     booted_here=1
 fi
 xcrun simctl bootstatus "$DEVICE" -b
-xcrun simctl spawn "$DEVICE" "$BIN" "$LINK"
+xcrun simctl spawn "$DEVICE" "$BIN" "$LINK" "$PEER"
