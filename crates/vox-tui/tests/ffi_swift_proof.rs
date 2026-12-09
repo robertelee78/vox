@@ -1717,10 +1717,10 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u64, std::time::Sys
 ///    the message posted meanwhile is read.
 /// 5. **Suspended, then killed, while stopping**: from the moment the program says it is
 ///    stopping, the proof lets it run a few milliseconds at a time (SIGCONT, SIGSTOP) until,
-///    suspended, its port is let go (the stop has torn the network down), and kills it there
-///    (SIGKILL) — established only if `stop` had not returned. Then no file of the profile holds a
-///    message or a passphrase in the clear, and the next launch opens the store, opens the room
-///    with no passphrase and reads the message from it.
+///    suspended, the daemon no longer shows it connected (the stop's first step closes every
+///    connection), and kills it there (SIGKILL) — established only if `stop` had not returned.
+///    Then no file of the profile holds a message or a passphrase in the clear, and the next
+///    launch opens the store, opens the room with no passphrase and reads the message from it.
 ///
 /// **Precondition:** the Mac is unlocked. The simulator takes Complete protection from the Mac's
 /// keybag, so with the Mac locked a simulated node cannot make its store (correctly: a locked
@@ -1887,8 +1887,9 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
     );
 
     // (5) Suspended, then killed, while it stops. The process is let run a few milliseconds at a
-    // time (SIGCONT, SIGSTOP) until, suspended, its port is let go: the stop has torn the network
-    // down. Then it is killed where it stands.
+    // time (SIGCONT, SIGSTOP) until, suspended, the daemon no longer shows it connected: the stop
+    // has begun (its first step closes every connection, saying the node is leaving; the port is
+    // let go only as `stop` returns). Then it is killed where it stands.
     let signal = |sig: &str| {
         let sent = Command::new("kill")
             .args([sig, &pid])
@@ -1904,12 +1905,13 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
     let mut steps = 0;
     loop {
         signal("-STOP");
-        if !port_bound(port) {
+        if !d.member(&fp).0 {
             break;
         }
         signal("-CONT");
         steps += 1;
     }
+    let still_bound = port_bound(port);
     signal("-KILL");
     let _ = phone.0.wait();
     let after_kill: Vec<String> = from_phone.iter().collect();
@@ -1918,8 +1920,8 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
         .status()
         .is_ok_and(|s| s.success());
     eprintln!(
-        "suspended {pid} with its port let go after {steps} steps, then killed; it said after: \
-         {after_kill:?}; gone: {gone}"
+        "suspended {pid} after {steps} steps with the daemon showing it gone and its port still \
+         bound: {still_bound}; then killed; it said after: {after_kill:?}; gone: {gone}"
     );
     assert!(gone, "APPARATUS: the phone process {pid} outlived SIGKILL");
     assert!(
