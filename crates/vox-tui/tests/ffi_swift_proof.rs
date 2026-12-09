@@ -1729,8 +1729,8 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u64, std::time::Sys
 ///
 /// Mutants, each red PRODUCT on its own assertion: `VoxNode::stop` returns without stopping the
 /// node — (3)'s "stop returned but the port is still bound"; `VoxNodeProfile.prepare` skips
-/// `isExcludedFromBackup` — (1)'s exclusion; `VoxNodeProfile.start` lets the remembered
-/// credential open the keyring window — (2)'s refusal.
+/// `isExcludedFromBackup` — (1)'s exclusion; `VoxNode` keeps the remembered credential it was
+/// started with and lets it stand for a keyring change given none — (2)'s refusal.
 ///
 /// Not measured here: that no copy of a passphrase or key is left in the phone process's memory
 /// after the stop. The stop is the core's `Shutdown`, whose `lock_all` a daemon's detach also
