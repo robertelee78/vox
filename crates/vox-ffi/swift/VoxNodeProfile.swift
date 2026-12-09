@@ -9,7 +9,9 @@
 //   creates in it inherits: readable only while the device is unlocked.
 // - The remembered identity passphrase is a Keychain item readable only while the device is
 //   unlocked and never moved to another device (`WhenUnlockedThisDeviceOnly`), so device unlock
-//   alone opens the identity.
+//   alone opens the identity. It is read only here, to start the node, and never handed out: a
+//   keyring change (`trust`, `untrust`) takes a passphrase the person enters for it (ADR-028
+//   K-12, K-13; ADR-057 IO-13).
 // - When the phone locks or the app leaves the foreground the app calls `VoxNode.stop()`; after
 //   unlock and foreground return it calls `VoxNodeProfile.start` again. The rooms open at the
 //   stop open again with no passphrase asked (ADR-010 AR-25); a room closed on purpose does not.
@@ -50,6 +52,9 @@ public enum VoxNodeProfile {
     /// data-protection class, which what the node creates in it inherits. The class is set on the
     /// directory with `F_SETPROTECTIONCLASS`, not `FileManager`'s `.protectionKey`: the simulator
     /// ignores the latter, so what a proof reads back there would not be what a device holds.
+    /// While the device is locked nothing can be made in it (`EPERM`), so the node's store cannot
+    /// open and `start` fails: the app starts the node only after unlock. The simulator takes the
+    /// class from the Mac's keybag, so with the Mac locked a simulated start fails the same way.
     public static func prepare(_ dir: URL) throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let fd = open(dir.path, O_RDONLY | O_DIRECTORY)
@@ -75,8 +80,9 @@ public enum VoxNodeProfile {
         guard status == errSecSuccess else { throw VoxNodeProfileError.keychain(status) }
     }
 
-    /// The remembered identity passphrase, as a handle Rust wipes; for a keyring change too.
-    public static func rememberedIdentityPassphrase() throws -> Passphrase {
+    /// The remembered identity passphrase, as a handle Rust wipes. Private: it starts the node and
+    /// nothing else, so it can never stand for the passphrase a keyring change asks the person for.
+    private static func rememberedIdentityPassphrase() throws -> Passphrase {
         var query = item
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne

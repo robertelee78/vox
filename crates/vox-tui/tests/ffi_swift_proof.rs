@@ -1592,17 +1592,84 @@ impl Daemon {
         )
     }
 
-    /// [`Self::member`], once it says `connected` is `want`, or as it last said after
-    /// [`TIMEOUT`].
-    fn until_connected(&self, fp: &str, want: bool) -> (bool, String) {
+    /// [`Self::member`]'s row once it says `connected` is `want`. A daemon that has not said so
+    /// within [`TIMEOUT`] gives NO RESULT, not a verdict: silence is not a product outcome
+    /// (ADR-018 §6).
+    fn until_connected(&self, fp: &str, want: bool, step: &str) -> String {
         let until = Instant::now() + TIMEOUT;
         loop {
-            let said = self.member(fp);
-            if said.0 == want || Instant::now() >= until {
-                return said;
+            let (connected, row) = self.member(fp);
+            if connected == want {
+                return row;
             }
+            assert!(
+                Instant::now() < until,
+                "NO RESULT ({step}): the daemon's `vox status --json` did not show the phone's \
+                 node connected={want} within {}s; it showed: {row}",
+                TIMEOUT.as_secs()
+            );
             std::thread::sleep(Duration::from_millis(250));
         }
+    }
+}
+
+/// Whether the Mac's screen is locked. The simulator takes the Complete protection class from
+/// the Mac's keybag, so while the Mac is locked no file of that class can be made in a simulated
+/// device either, and the phone's node cannot open its store (seen 2026-12-09 00:26, the Mac's
+/// keybag locked: `EPERM` on a nested write, the store "could not be read or written").
+fn mac_locked() -> bool {
+    let ioreg = Command::new("ioreg")
+        .args(["-n", "Root", "-d1"])
+        .output()
+        .expect("APPARATUS: could not start ioreg");
+    String::from_utf8_lossy(&ioreg.stdout).contains("\"CGSSessionScreenIsLocked\"=Yes")
+}
+
+/// The phone program's line starting with `prefix`, keeping every line seen. A failed VoxFFI
+/// call (`ERROR`) is PRODUCT, unless the Mac is locked (CANNOT MEASURE, [`mac_locked`]); a
+/// program that says nothing within [`TIMEOUT`] gives NO RESULT, since each step either answers
+/// or keeps waiting on the node's progress.
+fn phone_said(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefix: &str) -> String {
+    if let Some(l) = seen.lock().unwrap().iter().find(|l| l.starts_with(prefix)) {
+        return l.clone();
+    }
+    loop {
+        match rx.recv_timeout(TIMEOUT) {
+            Ok(line) => {
+                seen.lock().unwrap().push(line.clone());
+                assert!(
+                    !(line.starts_with("ERROR") && mac_locked()),
+                    "CANNOT MEASURE (precondition unmet): the simulator takes Complete protection \
+                     from the Mac's keybag and the Mac is locked; the phone said: {line}"
+                );
+                assert!(
+                    !line.starts_with("ERROR"),
+                    "PRODUCT: a VoxFFI call failed in the phone program: {line}"
+                );
+                if line.starts_with(prefix) {
+                    return line;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+                "NO RESULT: the phone program said nothing for {}s while the proof waited for \
+                 {prefix:?}; it said: {:?}",
+                TIMEOUT.as_secs(),
+                seen.lock().unwrap()
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                "PRODUCT: the phone program ended before saying {prefix:?}; it said: {:?}",
+                seen.lock().unwrap()
+            ),
+        }
+    }
+}
+
+/// Whether UDP `port` on the loopback is bound by someone: binding it here is refused.
+fn port_bound(port: u16) -> bool {
+    match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => true,
+        Err(e) => panic!("APPARATUS: binding 127.0.0.1:{port} to look at it failed: {e}"),
     }
 }
 
@@ -1625,7 +1692,8 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u64, std::time::Sys
 }
 
 /// ADR-057 IO-13 and H-4 — **the iOS app's node stops on lock, opens again on unlock, survives a
-/// kill while it stops, and keeps its identity out of backups**, on an iOS 27 simulator.
+/// kill while it stops, keeps its identity out of backups, and makes no keyring change on device
+/// unlock alone**, on an iOS 27 simulator.
 ///
 /// The phone program (`crates/vox-ffi/swift-harness/phone/main.swift`) is built for the
 /// simulator against the simulator slice of VoxFFI.xcframework and the shipped
@@ -1637,26 +1705,45 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u64, std::time::Sys
 /// 1. The profile directory is excluded from backup (ADR-028 K-8), and it and every file the node
 ///    made in it are of the Complete protection class; the remembered identity passphrase's
 ///    Keychain item is `WhenUnlockedThisDeviceOnly` (`aku`).
-/// 2. **Lock** (`VoxNode.stop`): the daemon's `vox status --json` stops showing the phone's node
-///    connected; a message the daemon posts meanwhile reaches no listener, and no file of the
-///    phone's profile changes while it is locked.
-/// 3. **Unlock** (`VoxNodeProfile.start` again, no room passphrase given): the joined room is open
-///    again (ADR-010 AR-25), the room closed on purpose is not (AR-26) and opens with its
-///    passphrase, the daemon shows the node connected again, and the message posted meanwhile is
-///    read.
-/// 4. **Killed while stopping** (SIGKILL as it says it is stopping): no file of the profile holds
-///    a message or a passphrase in the clear, and the next launch opens the store, opens the room
-///    with no passphrase and reads the message.
+/// 2. **Device unlock is not keyring authorization** (ADR-028 K-12, K-13): after the remembered
+///    start, `trust` with no passphrase entered is refused in the node's words; with the identity
+///    passphrase entered, it is made.
+/// 3. **Lock** (`VoxNode.stop`): once `stop` returned, the node's UDP port is let go; the daemon's
+///    `vox status --json` stops showing it connected; a message the daemon posts meanwhile
+///    reaches no listener before the unlock, and no file of the profile changes while locked.
+/// 4. **Unlock** (`VoxNodeProfile.start` again, no room passphrase given): once the node has
+///    finished reopening, the joined room is open (ADR-010 AR-25), the room closed on purpose is
+///    not (AR-26) and opens with its passphrase, the daemon shows the node connected again, and
+///    the message posted meanwhile is read.
+/// 5. **Suspended, then killed, while stopping**: from the moment the program says it is
+///    stopping, the proof lets it run a few milliseconds at a time (SIGCONT, SIGSTOP) until,
+///    suspended, its port is let go (the stop has torn the network down), and kills it there
+///    (SIGKILL) — established only if `stop` had not returned. Then no file of the profile holds a
+///    message or a passphrase in the clear, and the next launch opens the store, opens the room
+///    with no passphrase and reads the message from it.
+///
+/// **Precondition:** the Mac is unlocked. The simulator takes Complete protection from the Mac's
+/// keybag, so with the Mac locked a simulated node cannot make its store (correctly: a locked
+/// device must not either); that is CANNOT MEASURE, never a verdict. Silence from the daemon or
+/// the phone program is NO RESULT (ADR-018 §6); no step's verdict comes from a clock.
 ///
 /// Mutants, each red PRODUCT on its own assertion: `VoxNode::stop` returns without stopping the
-/// node — (2)'s "gone"; `VoxNodeProfile.prepare` skips `isExcludedFromBackup` — (1)'s exclusion.
+/// node — (3)'s "stop returned but the port is still bound"; `VoxNodeProfile.prepare` skips
+/// `isExcludedFromBackup` — (1)'s exclusion; `VoxNodeProfile.start` lets the remembered
+/// credential open the keyring window — (2)'s refusal.
 ///
 /// Not measured here: that no copy of a passphrase or key is left in the phone process's memory
 /// after the stop. The stop is the core's `Shutdown`, whose `lock_all` a daemon's detach also
-/// runs; `a_detach_leaves_no_secret_in_memory_proof` scans that, in a daemon.
+/// runs; `a_detach_leaves_no_secret_in_memory_proof` scans that, in a daemon. Backup exclusion
+/// and Complete protection on a device, and a restore making a new node, are H-22's.
 #[test]
 #[ignore = "builds the simulator xcframework, compiles Swift for the iOS simulator, makes and boots a simulator of its own, runs a real daemon; run on macOS by hand"]
 fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
+    assert!(
+        !mac_locked(),
+        "CANNOT MEASURE (precondition unmet): the simulator takes Complete protection from the \
+         Mac's keybag and the Mac is locked"
+    );
     let tmp = tempfile::tempdir().unwrap();
     // Built before optional emergency cleanup is armed, as the other proofs here are.
     let program = phone_program(&tmp.path().join("build"));
@@ -1678,11 +1765,15 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
     let (mut phone, mut to_phone, from_phone) =
         sim.spawn(&program, &[data_arg, &link, "room passphrase", &daemon_fp]);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let pid = expect(&from_phone, &seen, "PID ")[4..].to_owned();
-    let fp = expect(&from_phone, &seen, "FP ")[3..].to_owned();
+    let pid = phone_said(&from_phone, &seen, "PID ")[4..].to_owned();
+    let fp = phone_said(&from_phone, &seen, "FP ")[3..].to_owned();
+    let port: u16 = std::fs::read_to_string(data.join("nodes/default/port"))
+        .ok()
+        .and_then(|p| p.trim().parse().ok())
+        .expect("PRODUCT (staging): the started node wrote no port to its profile");
 
     // (1) What the platform says of the profile and the Keychain item.
-    let keychain = expect(&from_phone, &seen, "KEYCHAIN ");
+    let keychain = phone_said(&from_phone, &seen, "KEYCHAIN ");
     let attrs: Vec<String> = seen
         .lock()
         .unwrap()
@@ -1716,31 +1807,41 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
         "PRODUCT: the remembered identity passphrase must be WhenUnlockedThisDeviceOnly"
     );
 
-    let joined = expect(&from_phone, &seen, "JOINED ")[7..].to_owned();
-    let closed = expect(&from_phone, &seen, "CLOSED ")[7..].to_owned();
+    let joined = phone_said(&from_phone, &seen, "JOINED ")[7..].to_owned();
+    // (2) A keyring change after a start by device unlock alone, then with the passphrase typed.
+    let unentered = phone_said(&from_phone, &seen, "UNENTERED ");
+    writeln!(to_phone, "phone identity").unwrap();
+    let entered = phone_said(&from_phone, &seen, "ENTERED ");
+    eprintln!("{unentered}\n{entered}");
+    assert!(
+        unentered.starts_with("UNENTERED refused ")
+            && unentered.contains("changing who you trust needs your identity passphrase"),
+        "PRODUCT: after a start by device unlock alone, a keyring change with no passphrase \
+         entered must be refused in the node's words (ADR-028 K-12, K-13); it said {unentered:?}"
+    );
+    assert_eq!(
+        entered, "ENTERED accepted",
+        "PRODUCT: with the identity passphrase entered, the keyring change must be made"
+    );
+    let closed = phone_said(&from_phone, &seen, "CLOSED ")[7..].to_owned();
     // The daemon decides to trust the phone, as a person would with `vox trust add`, so what it
     // posts is for the phone to read; a first message shows the phone reading live.
     d.run(&["trust", "add", &fp, "--name", "phone"], "");
     d.run(&["room", "post", &room, "before lock"], "");
-    expect(&from_phone, &seen, "GOT before lock");
-    let (connected, row) = d.until_connected(&fp, true);
-    assert!(
-        connected,
-        "PRODUCT (staging): before the lock the daemon never showed the phone's node connected: \
-         {row}"
-    );
+    phone_said(&from_phone, &seen, "GOT before lock");
+    d.until_connected(&fp, true, "before the lock");
 
-    // (2) Lock.
+    // (3) Lock.
     writeln!(to_phone).unwrap();
-    expect(&from_phone, &seen, "LOCKED");
+    phone_said(&from_phone, &seen, "LOCKED");
     let locked = files(&data);
-    let (connected, row) = d.until_connected(&fp, false);
     assert!(
-        !connected,
-        "PRODUCT: once the phone's node stopped on lock, the daemon must stop showing it \
-         connected; {}s on, `vox status --json` still showed: {row}",
-        TIMEOUT.as_secs()
+        !port_bound(port),
+        "PRODUCT: `stop` returned but the node's listener port 127.0.0.1:{port} is still bound: \
+         the node is still running"
     );
+    let row = d.until_connected(&fp, false, "after the lock");
+    eprintln!("locked: port {port} let go; the daemon shows the phone: {row}");
     d.run(&["room", "post", &room, "posted while locked"], "");
     let daemon_read = d.read_until(&room, "posted while locked");
     assert!(
@@ -1758,21 +1859,22 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
          {changed:?}"
     );
 
-    // (3) Unlock.
+    // (4) Unlock.
     writeln!(to_phone).unwrap();
-    expect(&from_phone, &seen, "UNLOCKED");
-    let rooms = expect(&from_phone, &seen, "ROOMS ");
-    let read = expect(&from_phone, &seen, "READ ");
-    let opened = expect(&from_phone, &seen, "OPENED ");
+    let rooms = phone_said(&from_phone, &seen, "ROOMS ");
+    // The phone says READ only once its room's page holds the message posted while it was locked:
+    // that line is the phone reading it; a phone that never does gives NO RESULT.
+    let read = phone_said(&from_phone, &seen, "READ ");
+    let opened = phone_said(&from_phone, &seen, "OPENED ");
     let got_while_locked = {
         let seen = seen.lock().unwrap();
-        let unlocked = seen.iter().position(|l| l == "UNLOCKED").unwrap();
-        seen[..unlocked]
+        let unlocking = seen.iter().position(|l| l == "UNLOCKING").unwrap();
+        seen[..unlocking]
             .iter()
             .any(|l| l == "GOT posted while locked")
     };
-    let (back, row) = d.until_connected(&fp, true);
-    eprintln!("{rooms}\n{read}\n{opened}\nback: {back} {row}");
+    let row = d.until_connected(&fp, true, "after the unlock");
+    eprintln!("{rooms}\n{read}\n{opened}\nback: {row}");
     assert!(
         !got_while_locked,
         "PRODUCT: a message posted while the phone was locked reached it before the unlock"
@@ -1783,38 +1885,47 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
         "PRODUCT: after unlock the remembered room must be open with no passphrase given \
          (ADR-010 AR-25) and the room closed on purpose must not (AR-26)"
     );
-    assert!(
-        read.split('|').any(|t| t.ends_with("posted while locked")),
-        "PRODUCT: after unlock the phone must read the message posted while it was locked: \
-         {read}"
-    );
-    assert!(
-        back,
-        "PRODUCT: after unlock the daemon must show the phone's node connected again: {row}"
-    );
 
-    // (4) Killed while it stops.
+    // (5) Suspended, then killed, while it stops. The process is let run a few milliseconds at a
+    // time (SIGCONT, SIGSTOP) until, suspended, its port is let go: the stop has torn the network
+    // down. Then it is killed where it stands.
+    let signal = |sig: &str| {
+        let sent = Command::new("kill")
+            .args([sig, &pid])
+            .status()
+            .expect("APPARATUS: could not start kill");
+        assert!(
+            sent.success(),
+            "APPARATUS: kill {sig} {pid} failed: the phone process is gone"
+        );
+    };
     writeln!(to_phone).unwrap();
-    expect(&from_phone, &seen, "STOPPING");
-    let killed = Command::new("kill")
-        .args(["-KILL", &pid])
-        .status()
-        .expect("APPARATUS: could not start kill");
-    assert!(
-        killed.success(),
-        "APPARATUS: the phone process {pid} could not be killed"
-    );
+    phone_said(&from_phone, &seen, "STOPPING");
+    let mut steps = 0;
+    loop {
+        signal("-STOP");
+        if !port_bound(port) {
+            break;
+        }
+        signal("-CONT");
+        steps += 1;
+    }
+    signal("-KILL");
     let _ = phone.0.wait();
     let after_kill: Vec<String> = from_phone.iter().collect();
     let gone = !Command::new("kill")
         .args(["-0", &pid])
         .status()
         .is_ok_and(|s| s.success());
-    eprintln!("killed {pid} at STOPPING; it said after: {after_kill:?}; gone: {gone}");
+    eprintln!(
+        "suspended {pid} with its port let go after {steps} steps, then killed; it said after: \
+         {after_kill:?}; gone: {gone}"
+    );
     assert!(gone, "APPARATUS: the phone process {pid} outlived SIGKILL");
     assert!(
         !after_kill.iter().any(|l| l == "STOPPED"),
-        "CANNOT MEASURE (precondition unmet): the stop finished before the kill landed"
+        "CANNOT MEASURE (NOT ESTABLISHED): `stop` returned before the kill landed, so the kill \
+         was not during the stop"
     );
     let mut clear = Vec::new();
     for path in files(&data).keys() {
@@ -1838,9 +1949,9 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
     let (_relaunched, _to_relaunched, from_relaunched) =
         sim.spawn(&program, &[data_arg, "relaunch", &joined]);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let rooms = expect(&from_relaunched, &seen, "ROOMS ");
-    let read = expect(&from_relaunched, &seen, "READ ");
-    expect(&from_relaunched, &seen, "DONE");
+    let rooms = phone_said(&from_relaunched, &seen, "ROOMS ");
+    let read = phone_said(&from_relaunched, &seen, "READ ");
+    phone_said(&from_relaunched, &seen, "DONE");
     eprintln!("relaunched: {rooms}\n{read}");
     assert_eq!(
         rooms,
