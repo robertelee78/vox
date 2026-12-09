@@ -214,8 +214,8 @@ vox node list
 
 `--headless` makes a node with no passphrase and no rooms, which only an anchor uses. The
 anchor becomes Ready in the running daemon and is remembered when the daemon restarts.
-Combine its actual fingerprint and reachable address as `FINGERPRINT@ADDRESS`, using a Vox
-multiaddress for the address.
+Combine the fingerprint `vox node list` shows with the host name or address and port other
+hosts reach, as `FINGERPRINT@HOST:4433`. This layout writes no anchors file for local nodes.
 On another machine, open **Settings › Network**, or construct `vox anchor add` with that actual
 fingerprint-and-address value. To discover an anchor by host and port instead,
 pass its actual reachable hostname and port to `vox anchor add`; the endpoint must answer so Vox
@@ -246,10 +246,13 @@ your account, with the passphrase on its first line. For a file named
 ```sh
 chmod 600 ~/.vox-holder-passphrase
 vox node create holder --passphrase-file ~/.vox-holder-passphrase
-vox daemon --node holder --keep --passphrase-file ~/.vox-holder-passphrase
+vox daemon --node holder --keep --passphrase-file ~/.vox-holder-passphrase --listen 0.0.0.0:4433
 ```
 
-The last command stays in the foreground. In a third terminal, check both nodes:
+The `--keep` command makes the holder Ready and remembers it using the passphrase file.
+
+The last command stays in the foreground. Its listen address matches the first daemon's so that
+if it takes over, the anchor stays on the same port. In a third terminal, check both nodes:
 
 ```sh
 vox node list
@@ -261,7 +264,7 @@ started, restoring it alone does not unlock the holder. After restoring it, make
 again by running this in another terminal, or restart the daemon:
 
 ```sh
-vox daemon --node holder --keep --passphrase-file ~/.vox-holder-passphrase
+vox daemon --node holder --keep --passphrase-file ~/.vox-holder-passphrase --listen 0.0.0.0:4433
 ```
 
 The anchor itself needs no passphrase.
@@ -278,7 +281,7 @@ retention. Without an available member holding them, messages wait until members
 
 For the tutorial room `family`, its creator or an admin acts as `robertgpt`. Use the actual
 anchor fingerprint and reachable address to construct `vox room anchors family --node robertgpt add`,
-followed by that quoted value. This changes the room's signed anchor set and its
+followed by the quoted `FINGERPRINT@HOST:PORT` value. This changes the room's signed anchor set and its
 links; it does not grant the anchor Read or Drive. To discover a reachable LAN anchor explicitly:
 
 ```sh
