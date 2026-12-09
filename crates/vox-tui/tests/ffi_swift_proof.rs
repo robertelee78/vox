@@ -413,7 +413,9 @@ impl Daemon {
         read
     }
     /// Wait until this daemon's `vox room read --json` holds a row for each of `bodies`, and
-    /// return its rows.
+    /// return its rows. What decides is the daemon's own read: a row it shows is measured. One
+    /// it has not shown when this stops waiting is not measured either way (ADR-018 §6), and the
+    /// give-up says what the daemon last read.
     fn rows_until(&self, room: &str, bodies: &[&str]) -> Vec<serde_json::Value> {
         let until = Instant::now() + TIMEOUT;
         loop {
@@ -430,7 +432,8 @@ impl Daemon {
             }
             assert!(
                 Instant::now() < until,
-                "PRODUCT: the daemon's `vox room read` never showed {bodies:?}: {rows:?}"
+                "CANNOT MEASURE: the daemon's `vox room read` had not shown {bodies:?} when this \
+                 proof stopped waiting ({TIMEOUT:?}); what it last read: {rows:?}"
             );
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -626,7 +629,14 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     });
     let ask = ask["entry_hash"].as_str().unwrap_or_default().to_owned();
     writeln!(to_app, "{ask}").unwrap();
-    expect(&from_app, &seen, "ANSWERED");
+    // The node answers once the ask has arrived; one that had not arrived when the harness
+    // stopped waiting is not measured (ADR-018 §6).
+    let answering = expect(&from_app, &seen, "ANSWER ");
+    assert!(
+        answering == "ANSWER posted",
+        "CANNOT MEASURE: the embedded node was not shown the daemon's ask, so it did not answer: \
+         {answering}"
+    );
     expect(&from_app, &seen, "ASKED");
     let rows = d.rows_until(&room, &["answer from swift", "ask from swift"]);
     let tags = serde_json::json!(["task:#1618"]);
@@ -642,7 +652,12 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         "PRODUCT: the answer is not the app's: {answer}"
     );
     // What a daemon client's reply to the ask carries: the ask's thread is the ask itself (a
-    // General message), its tags are the ask's, and the reply has one hop fewer.
+    // General message), its tags are the ask's, and one of the ask's hops is spent, as the
+    // daemon reads the ask's own budget.
+    let hops = |r: &serde_json::Value| r["envelope"]["hops"].as_u64();
+    let ask_hops = hops(&asked).unwrap_or_else(|| {
+        panic!("PRODUCT (staging): the daemon read its own ask with no hop budget: {asked}")
+    });
     assert_eq!(
         answer["envelope"]["type"], "answer",
         "PRODUCT: the daemon read the app's answer as another type: {answer}"
@@ -661,8 +676,9 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         "PRODUCT: the app's answer does not carry the ask's tags: {answer}"
     );
     assert_eq!(
-        answer["envelope"]["hops"], 7,
-        "PRODUCT: the app's answer did not spend one of the ask's 8 hops: {answer}"
+        hops(&answer),
+        ask_hops.checked_sub(1),
+        "PRODUCT: the app's answer did not spend one of the ask's {ask_hops} hops: {answer}"
     );
     assert!(
         theirs["author"] == app_fp
@@ -671,22 +687,24 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
             && theirs["envelope"]["thread"].is_null(),
         "PRODUCT: the daemon did not read the app's own ask as a new ask: {theirs}"
     );
-    // A reply to the answer stays in the ask's thread, with the ask's tags, a second hop spent.
+    // A reply to the answer stays in the ask's thread, with the ask's tags, and spends one of
+    // the answer's hops, read from the same `vox room read`.
     let answered = answer["entry_hash"].as_str().unwrap_or_default();
     writeln!(to_app, "{answered}").unwrap();
     expect(&from_app, &seen, "REPLIED");
-    let reply = row(
-        &d.rows_until(&room, &["reply from swift"]),
-        "reply from swift",
-    );
+    let rows = d.rows_until(&room, &["reply from swift"]);
+    let reply = row(&rows, "reply from swift");
+    let answer_hops = hops(&row(&rows, "answer from swift"));
     assert!(
         reply["envelope"]["type"] == "say"
             && reply["envelope"]["re"] == answered
             && reply["envelope"]["thread"] == ask
             && reply["envelope"]["tags"] == tags
-            && reply["envelope"]["hops"] == 6,
+            && answer_hops.is_some()
+            && hops(&reply) == answer_hops.and_then(|h| h.checked_sub(1)),
         "PRODUCT: the daemon did not read the app's reply to its answer as a `say` replying to \
-         {answered}, in the ask's thread {ask}, tagged {tags}, with 6 hops: {reply}"
+         {answered}, in the ask's thread {ask}, tagged {tags}, with one hop fewer than the \
+         answer's {answer_hops:?}: {reply}"
     );
     // A message neither node holds: `vox room post` refuses a reply to it, and so must the app,
     // in the same words.

@@ -13,7 +13,8 @@
 //   STREAM <n> <sha256>     the 1 MiB app-stream round trip came back
 //   DGRAMS <n>              datagrams echoed back of 100 sent
 //   (waits for a line on stdin: the id of an ask the daemon posted)
-//   ANSWERED                posted an `answer` replying to that ask
+//   ANSWER posted           posted an `answer` replying to that ask, once its page showed it
+//   ANSWER unmeasured: ...  the ask had not arrived when it stopped waiting; what it last read
 //   ASKED                   posted an `ask` of its own
 //   (waits for a line on stdin: its answer's id, as the daemon read it)
 //   REPLIED                 posted a `say` replying to its answer
@@ -33,8 +34,7 @@ let (dataDir, link, roomPassphrase, daemon) = (args[1], args[2], args[3], args[4
 
 /// The harness's own failures, apart from the node's.
 enum HarnessError: Error {
-    /// The room never synced with a member within the minute the post was retried, or a
-    /// message the proof named never arrived within a minute.
+    /// The room never synced with a member within the minute the post was retried.
     case notSynced
 }
 
@@ -133,20 +133,23 @@ do {
     let echoed = seen.count
     say("DGRAMS \(echoed)")
 
-    // The proof names an ask the daemon posted. The node answers it once the ask has
-    // arrived, as a person answers only what the app shows.
+    // The proof names an ask the daemon posted. The node answers it once its own page shows
+    // the ask, as a person answers only what the app shows. Not shown when it stops waiting is
+    // not measured: it says so with what it last read, and ends.
     let ask = readLine() ?? ""
-    var arrived = false
+    var last: [String] = []
     for _ in 0..<240 {
-        if try await node.readPage(room: room, before: nil).messages.contains(where: { $0.id == ask }) {
-            arrived = true
-            break
-        }
+        last = try await node.readPage(room: room, before: nil).messages.map { $0.id }
+        if last.contains(ask) { break }
         try await Task.sleep(nanoseconds: 250_000_000)
     }
-    guard arrived else { throw HarnessError.notSynced }
+    guard last.contains(ask) else {
+        say("ANSWER unmeasured: the ask \(ask) was not on the node's newest page; it last read \(last)")
+        await node.stop()
+        exit(3)
+    }
     try await node.postMessage(room: room, kind: .answer, text: "answer from swift", re: ask)
-    say("ANSWERED")
+    say("ANSWER posted")
     try await node.postMessage(room: room, kind: .ask, text: "ask from swift", re: "")
     say("ASKED")
     // A reply to its own answer, named by the id the daemon read it under.
