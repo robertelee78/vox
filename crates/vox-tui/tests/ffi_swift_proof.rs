@@ -1429,13 +1429,14 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
 }
 
 /// `swift-harness/ios-node`, the iOS app's embedded node, linked against the xcframework's
-/// simulator slice for an iOS 27 simulator (ADR-057 IO-15), built once.
+/// simulator slice, its bindings and the shipped `VoxNetworkObserver.swift` for an iOS 27
+/// simulator (ADR-057 IO-15), built once.
 fn ios_node_harness() -> &'static Path {
     static BUILT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
     &BUILT
         .get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
-            build_xcframework(dir.path(), "ios-sim");
+            build_xcframework(dir.path(), "simulator");
             let slice = dir.path().join("VoxFFI.xcframework/ios-arm64-simulator");
             let harness = dir.path().join("ios-node-harness");
             let sdk = Command::new("xcrun")
@@ -1455,18 +1456,20 @@ fn ios_node_harness() -> &'static Path {
                 .arg(&harness)
                 .arg(root().join("crates/vox-ffi/swift-harness/ios-node/main.swift"))
                 .arg(dir.path().join("swift/vox_ffi.swift"))
+                .arg(dir.path().join("swift/VoxNetworkObserver.swift"))
                 .arg("-I")
                 .arg(slice.join("Headers"))
                 .arg("-L")
                 .arg(&slice)
                 .args(["-lvox_ffi", "-framework", "Security"])
                 .args(["-framework", "SystemConfiguration"])
+                .args(["-framework", "Network", "-framework", "UIKit"])
                 .output()
                 .expect("APPARATUS: could not start swiftc");
             assert!(
                 swiftc.status.success(),
                 "PRODUCT (staging): swiftc refused the ios-node harness against the generated \
-                 bindings: {}",
+                 bindings and VoxNetworkObserver.swift: {}",
                 String::from_utf8_lossy(&swiftc.stderr)
             );
             (dir, harness)
@@ -1555,20 +1558,27 @@ impl Drop for Simulator {
 
 /// **The iOS app's embedded node carries on when its network moves** (ADR-057 IO-4, H-2;
 /// ADR-012 N-51): `swift-harness/ios-node` runs `VoxNode` in an iOS 27 simulator against a real
-/// `vox daemon`. They share a room and a message each way; then, twice, the path the phone's
-/// node holds to the daemon dies, another path is there, and the app says what iOS told it
-/// (`networkChanged()`, from its `NWPathMonitor` handler or its return to the foreground). What
-/// must hold, with the same identity, trust and room, nothing restarted or rejoined:
+/// `vox daemon`, with the shipped `VoxNetworkObserver` started as an app starts it. They share a
+/// room and a message each way; then, twice, the path the phone's node holds to the daemon dies
+/// and another is there. What must hold, with the same identity, trust and room, nothing
+/// restarted or rejoined:
 ///
-/// 1. **A move**: a new message the daemon posts reaches the app's listener within
-///    `IN_USE_SILENCE_IS_LOSS` (8 s) of the move, with nothing sent from the phone meanwhile: the
-///    daemon cannot dial the phone, so the phone's node let the dead path go and dialled the
-///    daemon again by itself, where without hearing the move a dead path is let go of only after
-///    8 s unanswered while in use, or `SILENCE_IS_DEATH` (30 s). The app's listener was told the
-///    change. Then a new post from the app shows in the daemon's `vox room read`.
-/// 2. **A return to the foreground**: the same, after the app's process was suspended (stopped)
-///    while its path moved back, and resumed.
-/// 3. The node never says that network changes are not detected on iOS.
+/// 1. **Observing**: `NWPathMonitor`'s first update, through the observer, reaches the node,
+///    which tells the app's listener of the change before anything moves.
+/// 2. **A move**, reported through the observer's path handler: the daemon posts, and nothing is
+///    sent from the phone. The daemon cannot dial the phone, so its message reaches the phone
+///    only once the phone's node has dialled the daemon again. It must arrive, and before it the
+///    node must have told the app the change, and that the connection on the dead path did not
+///    answer a probe after the network changed and was closed and dialled again: the recovery
+///    was the move's, not the dead connection's eventual end by silence. Then a new post from
+///    the app shows in the daemon's `vox room read`.
+/// 3. **A return to the foreground**, after the app's process was suspended (stopped) while its
+///    path moved back and then resumed: the observer hears
+///    `UIApplication.willEnterForegroundNotification`, and the same must hold.
+/// 4. The node never says that network changes are not detected on iOS.
+///
+/// Nothing here is judged on elapsed time: a message that never comes is CANNOT MEASURE after
+/// `TIMEOUT`, naming what was last seen.
 ///
 /// **The staging.** A simulator shares the Mac's network stack, and nothing here may change the
 /// Mac's interfaces or ask its router for anything. So the paths are two port forwards the proof
@@ -1579,19 +1589,27 @@ impl Drop for Simulator {
 /// `127.0.0.1` and advertises only the two forwards (`VOX_TEST_ADVERTISE`), so neither can reach
 /// the other but through them, as a phone behind carrier NAT reaches a peer only by dialling it.
 /// A move is one forward dropping everything, as an old Wi-Fi path does, and the other carrying.
-/// **What this does not prove:** a real Wi-Fi to cellular move, `NWPathMonitor` itself, a
-/// suspension iOS imposes (it may reclaim sockets; `SIGSTOP` does not), DNS64/NAT64 and a
-/// mapping refused or unavailable on a real network: the physical-iPhone run (ADR-057 SP-3,
-/// H-22) observes those.
+/// The simulator's path never changes, so the move is reported by a new observer, whose
+/// `NWPathMonitor` sends its first update through the handler a real change runs; the foreground
+/// notification is posted as UIKit posts it. **What this does not prove:** a real Wi-Fi to
+/// cellular move and the update `NWPathMonitor` sends for it, a suspension iOS imposes (it may
+/// reclaim sockets; `SIGSTOP` does not), DNS64/NAT64, and a mapping refused on a real network:
+/// the physical-iPhone run (ADR-057 SP-3, H-22) observes those.
 ///
 /// Mutants: `path_changed` saying nothing (`crates/vox-core/src/nat/netwatch.rs`): red PRODUCT,
-/// no new message after the move. iOS's `NetWatch::open` refusing as before: red PRODUCT, the
-/// node says network changes are not detected on ios.
+/// the daemon's message after the move arrives without the node having reported the move or
+/// redialled for it. iOS's `NetWatch::open` refusing as before: red PRODUCT, the node says network
+/// changes are not detected on ios.
 #[test]
 #[ignore = "builds the simulator slice, runs an iOS simulator and a real daemon; run on macOS by hand, with `--features vox-tui/test-knobs`"]
 fn the_ios_node_carries_on_after_its_network_moves() {
     use port_forward::PortForward;
-    use vox_core::node::net::IN_USE_SILENCE_IS_LOSS;
+
+    /// What the node tells the app of a change of path it was told.
+    const REPORTED: &str = "the system reported a change of network path";
+    /// What it tells the app of a connection that the change stranded.
+    const REDIALLED: &str = "did not answer a probe after the network changed; closed, and \
+                             dialled again";
 
     /// Where the paths are: `lo0`'s link-local address (interface 1 on macOS).
     const PATH: &str = "[fe80::1%1]:0";
@@ -1644,6 +1662,7 @@ fn the_ios_node_carries_on_after_its_network_moves() {
     let from_app = lines(app.stdout.take().unwrap());
     let app_err = lines(app.stderr.take().unwrap());
     let app = Proc(app);
+    // Every line the program says, in order: a claim is about what came before what.
     let seen = Arc::new(Mutex::new(Vec::new()));
     let err_said = || app_err.try_iter().collect::<Vec<String>>();
     let mut stderr = Vec::new();
@@ -1656,6 +1675,7 @@ fn the_ios_node_carries_on_after_its_network_moves() {
     let pid = expect(&from_app, &seen, "PID ")[4..].to_owned();
     let app_fp = expect(&from_app, &seen, "FP ")[3..].to_owned();
     expect(&from_app, &seen, "JOINED ");
+    expect(&from_app, &seen, "OBSERVING");
     d.run(&["trust", "add", &app_fp, "--name", "ios"], "");
     writeln!(to_app, "post before the move, from the phone").unwrap();
     expect(&from_app, &seen, "POSTED before the move");
@@ -1676,57 +1696,69 @@ fn the_ios_node_carries_on_after_its_network_moves() {
         wifi.to_host(),
         cellular.to_host()
     );
-    // (3) said at the node's start, if at all.
+    // (4) said at the node's start, if at all.
     stderr.extend(err_said());
     if let Some(line) = undetected(&stderr) {
         panic!("PRODUCT: the iOS node said {line:?}; all it said on stderr: {stderr:?}");
     }
 
-    // The soonest a dead path is let go of without hearing the move: a connection something waits
-    // on is closed after 8 s unanswered, an idle one after `SILENCE_IS_DEATH` (30 s).
-    let bound = IN_USE_SILENCE_IS_LOSS;
-    let exchange = |leg: &str, moved: Instant, to_app: &mut ChildStdin| {
+    let index_of = |line: &str| seen.lock().unwrap().iter().position(|l| l == line);
+    let exchange = |leg: &str, said: &str, to_app: &mut ChildStdin| {
         let (theirs, ours) = (
             format!("after the {leg}, from the daemon"),
             format!("after the {leg}, from the phone"),
         );
+        let from = index_of(said).unwrap_or_default();
+        let reported = Instant::now();
         // The daemon first, and nothing from the phone: the daemon cannot dial the phone, so
         // its message arrives only once the phone's node has dialled the daemon again.
         d.run(&["room", "post", &room, &theirs], "");
         let got = format!("GOT {theirs}");
-        let mut heard = None;
-        while heard.is_none() && Instant::now() < moved + bound {
-            if let Ok(line) = from_app.recv_timeout(Duration::from_millis(100)) {
-                seen.lock().unwrap().push(line.clone());
+        let until = Instant::now() + TIMEOUT;
+        while index_of(&got).is_none() {
+            let Some(left) = until.checked_duration_since(Instant::now()) else {
+                panic!(
+                    "CANNOT MEASURE: the daemon's {theirs:?} reached the app nowhere within the \
+                     proof's {TIMEOUT:?} after the {leg}; the program said, since: {:?}",
+                    &seen.lock().unwrap()[from..]
+                );
+            };
+            if let Ok(line) = from_app.recv_timeout(left.min(Duration::from_millis(200))) {
                 assert!(
                     !line.starts_with("ERROR"),
                     "PRODUCT: a VoxFFI call failed in the Swift program after the {leg}: {line}"
                 );
-                if line == got {
-                    heard = Some(moved.elapsed());
-                }
+                seen.lock().unwrap().push(line);
             }
         }
-        let notices: Vec<String> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|l| l.starts_with("NOTICE "))
-            .cloned()
-            .collect();
-        let Some(heard) = heard else {
-            panic!(
-                "PRODUCT: no new message reached the app's listener within {bound:?} of the {leg}, \
-                 the soonest a dead path is let go of without hearing the move (30 s if \
-                 nothing waits on it): the daemon's {theirs:?} never came; the node told the \
-                 app: {notices:?}"
-            );
+        let arrived = reported.elapsed();
+        let before: Vec<String> = {
+            let seen = seen.lock().unwrap();
+            let at = seen.iter().position(|l| *l == got).unwrap_or(seen.len());
+            seen[from..at].to_vec()
+        };
+        let told = |what: &str| {
+            before
+                .iter()
+                .any(|l| l.starts_with("NOTICE ") && l.contains(what))
         };
         assert!(
-            notices
-                .iter()
-                .any(|n| n.contains("the system reported a change of network path")),
-            "PRODUCT: the app's listener was not told the {leg}: {notices:?}"
+            told(REPORTED) && told(REDIALLED),
+            "PRODUCT: after the {leg} the daemon's new message reached the app, but before it \
+             the node {} the change and {} the connection on the dead path after it, so the \
+             path was recovered some other way (a dead connection's end by silence), not \
+             because the change was heard; the program said, from the {leg} to the message: \
+             {before:?}",
+            if told(REPORTED) {
+                "told the app of"
+            } else {
+                "never told the app of"
+            },
+            if told(REDIALLED) {
+                "redialled"
+            } else {
+                "never redialled"
+            },
         );
         writeln!(to_app, "post {ours}").unwrap();
         expect(&from_app, &seen, &format!("POSTED {ours}"));
@@ -1737,27 +1769,23 @@ fn the_ios_node_carries_on_after_its_network_moves() {
              post: {read}"
         );
         eprintln!(
-            "after the {leg}: the daemon's new message reached the app {heard:?} after it, and \
-             the app's new post read on the daemon {:?} after it",
-            moved.elapsed()
+            "after the {leg}: the daemon's new message reached the app {arrived:?} after the \
+             report, preceded by the node's {REPORTED:?} and {REDIALLED:?}"
         );
-        // The notices of this leg are said; the next leg looks for its own.
-        seen.lock().unwrap().retain(|l| !l.starts_with("NOTICE "));
     };
 
-    // (1) A move: the Wi-Fi path dies, cellular carries, and iOS tells the app.
+    // (2) A move: the Wi-Fi path dies, cellular carries, and the observer reports it.
     cellular.open_and_verify();
     wifi.close();
     writeln!(to_app, "moved").unwrap();
     expect(&from_app, &seen, "MOVED");
-    let moved = Instant::now();
-    exchange("move", moved, &mut to_app);
+    exchange("move", "MOVED", &mut to_app);
     assert!(
         cellular.to_host() > 0,
         "APPARATUS: the exchange after the move did not cross the second path"
     );
 
-    // (2) Suspended while the path moves back, resumed, and back in the foreground.
+    // (3) Suspended while the path moves back, resumed, and back in the foreground.
     let signal = |sig: &str| {
         let sent = Command::new("kill")
             .args([sig, &pid])
@@ -1770,11 +1798,10 @@ fn the_ios_node_carries_on_after_its_network_moves() {
     cellular.close();
     std::thread::sleep(Duration::from_secs(3));
     signal("-CONT");
-    writeln!(to_app, "moved").unwrap();
-    expect(&from_app, &seen, "MOVED");
-    let back = Instant::now();
     let carried = wifi.to_host();
-    exchange("return to the foreground", back, &mut to_app);
+    writeln!(to_app, "foreground").unwrap();
+    expect(&from_app, &seen, "FOREGROUND");
+    exchange("return to the foreground", "FOREGROUND", &mut to_app);
     assert!(
         wifi.to_host() > carried,
         "APPARATUS: the exchange after the return did not cross the first path"
@@ -1784,9 +1811,16 @@ fn the_ios_node_carries_on_after_its_network_moves() {
     expect(&from_app, &seen, "DONE");
     drop(app);
     stderr.extend(app_err.iter());
-    eprintln!(
-        "the app said: {:?}\non stderr: {stderr:?}",
-        seen.lock().unwrap()
+    let said = seen.lock().unwrap().clone();
+    eprintln!("the app said: {said:?}\non stderr: {stderr:?}");
+    // (1) The observer's first update reached the node before the move was reported.
+    let (observing, moved) = (index_of("OBSERVING"), index_of("MOVED"));
+    assert!(
+        observing.zip(moved).is_some_and(|(o, m)| said[o..m]
+            .iter()
+            .any(|l| l.starts_with("NOTICE ") && l.contains(REPORTED))),
+        "PRODUCT: NWPathMonitor's first update, through VoxNetworkObserver, never reached the \
+         node before the move: the node told the app no {REPORTED:?} between OBSERVING and MOVED"
     );
     if let Some(line) = undetected(&stderr) {
         panic!("PRODUCT: the iOS node said {line:?}");

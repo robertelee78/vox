@@ -903,11 +903,11 @@ pub fn dialable_candidates(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) ->
     // nothing: measured through the shipped binary behind two userspace NATs (RP-23), the
     // responder sent not one datagram while the initiator's went unanswered at 1, 2, 4 and 7 s.
     //
-    // **A link-local address is on the socket's own link.** An address carries no scope on the
-    // wire, but the answer to a dial from a socket bound to a link-local address comes back with
-    // that socket's scope, and QUIC drops an answer from an address other than the one it dialled:
-    // measured, two daemons on `[fe80::1%lo0]` never completed a join ("no answer from the room's
-    // host … at /ip6/fe80::1"). Such a socket sends on its own link only, so that is the scope.
+    // **On iOS, a link-local address is on the socket's own link.** An address carries no scope
+    // on the wire, but the answer to a dial from a socket bound to a link-local address comes back
+    // with that socket's scope, and QUIC drops an answer from an address other than the one it
+    // dialled. Such a socket sends on its own link only, so that is the scope. The iOS proof's
+    // paths are link-local (`ffi_swift_proof.rs`); desktop dialing is left as it is.
     candidates
         .iter()
         .map(|c| match (local, c.ip().to_canonical()) {
@@ -915,7 +915,8 @@ pub fn dialable_candidates(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) ->
                 SocketAddr::new(ip, c.port())
             }
             (Some(SocketAddr::V6(l)), IpAddr::V6(ip))
-                if l.ip().is_unicast_link_local()
+                if cfg!(target_os = "ios")
+                    && l.ip().is_unicast_link_local()
                     && ip.is_unicast_link_local()
                     && matches!(c, SocketAddr::V6(v) if v.scope_id() == 0) =>
             {

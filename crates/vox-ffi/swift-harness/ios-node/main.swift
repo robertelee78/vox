@@ -1,7 +1,8 @@
 // The iOS app's embedded node when its network moves (ADR-057 IO-4, H-2): linked against the
-// ios-arm64-simulator slice of VoxFFI.xcframework, calling only the generated bindings, and run
-// in an iOS simulator with `xcrun simctl spawn`. `crates/vox-tui/tests/ffi_swift_proof.rs`
-// builds and drives it.
+// ios-arm64-simulator slice of VoxFFI.xcframework, the generated bindings and the shipped
+// `VoxNetworkObserver.swift`, and run in an iOS simulator with `xcrun simctl spawn`.
+// `crates/vox-tui/tests/ffi_swift_proof.rs` builds and drives it. It never calls
+// `networkChanged()` itself: every report reaches the node through the shipped observer.
 //
 //   ios-node <data-dir> <listen> <vox://link> <room-passphrase> <daemon-fingerprint>
 //
@@ -9,15 +10,22 @@
 //   PID <pid>               this process, which the proof suspends and resumes
 //   FP <fingerprint>        its identity, for the daemon to trust
 //   JOINED <room>           joined the daemon's room
+//   OBSERVING               `VoxNetworkObserver.start(node:)` called, as an app does once its
+//                           node is up; `NWPathMonitor`'s first update reaches the node
 //   GOT <text>              a message arrived through the event listener
 //   NOTICE <text>           anything else the node said to the app
 // then answers one line on stdin at a time:
 //   post <text>   ->  POSTED <text>
-//   moved         ->  MOVED     the app's NWPathMonitor handler, or its return to the
-//                               foreground: `networkChanged()`
+//   moved         ->  MOVED       the simulator shares the Mac's network, whose path the proof
+//                                 may not change; so a new observer is started, and its
+//                                 `NWPathMonitor`'s first update is the one a real change sends
+//                                 through the same handler
+//   foreground    ->  FOREGROUND  `UIApplication.willEnterForegroundNotification` posted, as
+//                                 UIKit posts it when the app returns to the foreground
 //   quit          ->  DONE
 
 import Foundation
+import UIKit
 
 let args = CommandLine.arguments
 guard args.count == 6 else {
@@ -52,6 +60,8 @@ do {
     let room = try await node.joinRoom(link: link, passphrase: roomPassphrase)
     say("JOINED \(room)")
     try await node.trust(fingerprint: daemon, name: "daemon", passphrase: "harness identity")
+    var observer = VoxNetworkObserver.start(node: node)
+    say("OBSERVING")
     while let line = readLine() {
         if line.hasPrefix("post ") {
             let text = String(line.dropFirst(5))
@@ -71,9 +81,14 @@ do {
             guard posted else { throw NotSynced() }
             say("POSTED \(text)")
         } else if line == "moved" {
-            node.networkChanged()
+            observer.cancel()
+            observer = VoxNetworkObserver.start(node: node)
             say("MOVED")
+        } else if line == "foreground" {
+            NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+            say("FOREGROUND")
         } else if line == "quit" {
+            observer.cancel()
             break
         }
     }

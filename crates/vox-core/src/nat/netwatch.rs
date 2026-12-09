@@ -222,6 +222,7 @@ impl NetworkEvents {
         })
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn link_lost(&mut self, index: u32) {
         if self.lost_links.len() < 128 {
             self.lost_links.insert(index);
@@ -230,6 +231,7 @@ impl NetworkEvents {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn route_lost(&mut self, gateway: IpAddr, index: u32) {
         if self.lost_routes.len() < 128 {
             self.lost_routes.insert((gateway, index));
@@ -238,6 +240,7 @@ impl NetworkEvents {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn address_lost(&mut self, address: IpAddr) {
         if self.lost_addrs.len() < 128 {
             self.lost_addrs.insert(address);

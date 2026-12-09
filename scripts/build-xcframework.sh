@@ -12,7 +12,7 @@
 # loaded at run time. There is no Intel macOS slice: on macOS Vox supports Apple Silicon
 # on macOS 13 or later only (ADR-014 M-26a). With XCFRAMEWORK_SLICES=macos only the macOS
 # slice is built, which is all Vox.app links (the release job needs no iOS target); with
-# XCFRAMEWORK_SLICES=ios-sim, the simulator slice and the macOS one the bindings come from.
+# XCFRAMEWORK_SLICES=simulator, the simulator slice and the macOS one the bindings come from.
 #
 # Needs those Rust targets (`rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 # aarch64-apple-darwin`, or only the last for the macOS slice) and Xcode's command-line
@@ -34,9 +34,9 @@ PROFILE=release
 case "${XCFRAMEWORK_SLICES:-all}" in
     all) TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin) ;;
     macos) TARGETS=(aarch64-apple-darwin) ;;
-    ios-sim) TARGETS=(aarch64-apple-ios-sim aarch64-apple-darwin) ;;
+    simulator) TARGETS=(aarch64-apple-ios-sim aarch64-apple-darwin) ;;
     *)
-        echo "build-xcframework: XCFRAMEWORK_SLICES is all, macos or ios-sim, not ${XCFRAMEWORK_SLICES}" >&2
+        echo "build-xcframework: XCFRAMEWORK_SLICES is all, macos or simulator, not ${XCFRAMEWORK_SLICES}" >&2
         exit 1
         ;;
 esac
@@ -72,6 +72,9 @@ CARGO_HOME="$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)" \
 cargo run -q -p vox-ffi --features bindgen --bin uniffi-bindgen -- generate \
     --library "target/aarch64-apple-darwin/$PROFILE/libvox_ffi.a" \
     --language swift --out-dir "$OUT/swift"
+# The iOS app's network observer (ADR-057 IO-4) ships beside the bindings it calls: iOS tells
+# only the app when its path changes or it returns to the foreground.
+cp "$ROOT/crates/vox-ffi/swift/VoxNetworkObserver.swift" "$OUT/swift/"
 
 cp "$OUT/swift/vox_ffiFFI.h" "$OUT/headers/"
 # An xcframework's headers directory carries a `module.modulemap` by that exact name.
