@@ -19,7 +19,8 @@ Nothing in this ADR is built unless a requirement says so.
 Vox.app is the native macOS client for v0.4.0. ADR-028 defines what a person sees and does in it,
 the same as in the TUI; this ADR defines how the app is built, packaged, installed and proved. The
 app is a client of the account's daemon (ADR-026 S-4), like the TUI and every `vox` verb. The iOS
-app (v0.4.1) hosts its own node and is not covered here; calls are v0.5.0.
+app (v0.5.0, ADR-057) hosts its own node and is not covered here; calls are not in v0.5.0.
+*(Amended 2026-12-07 by ADR-057 IO-2, IO-9.)*
 
 ## Requirements
 
@@ -371,8 +372,9 @@ F-9–F-11; RR-1, RR-3, RR-4 (RR-2 is the daemon's); D-3; L-1–L-10; W-1–W-6;
 
 ### 7. Out of scope
 
-The iOS app (v0.5.0), with showing and scanning fingerprint QR codes (ADR-028 K-1, K-5), and calls
-(v0.5.0).
+The iOS app (v0.5.0, ADR-057), with showing and scanning fingerprint QR codes (ADR-028 K-1, K-5),
+and calls (not in v0.5.0, ADR-057 IO-9).
+*(Amended 2026-12-07 by ADR-057 IO-2, IO-9.)*
 
 Dictation of its own (decider, 2026-10-07). The composer is a standard text field, so the
 system's built-in Dictation types into it as into any text field, on the Mac and in the iOS app;

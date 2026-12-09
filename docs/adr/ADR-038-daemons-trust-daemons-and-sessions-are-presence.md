@@ -112,21 +112,39 @@ lessons. It changes neither this record's decision status nor any requirement or
 > two computers so I don't have to fuck around at the individual node level -- Sorry I said
 > computer but really we're talking about daemon level identity/trust."
 
-- **FX-1.** Daemon trust is the intended way two of the person's computers meet. ADR-035 CT-1
+*(Amended 2026-12-07 by ADR-057 IO-17 for the computer-to-phone relationship only;
+FX-1–FX-4 otherwise stand unchanged, including FX-3's agent prohibition.)*
+Beside per-node and mutual daemon trust, a separate computer-to-phone delegation maintains grants
+to an independent phone without enrolling an iOS daemon. A computer's eligible current and future
+agent nodes grant the approved phone read and drive; it grants nothing from the Mac-app-bound node.
+Eligibility follows app binding or explicit operator selection, never an inferred human/agent
+identity. Agent nodes never automatically drive agent nodes: FX-3's prohibition stands. The phone
+reviews the authenticated computer's node names and fingerprints once and grants those nodes read,
+not drive over the phone; the computer keeps the list current, preserving local aliases and treating
+a replacement fingerprint as a new node. **Remove Phone** on any paired computer withdraws the
+phone's delegation and read and drive grants across all paired computers, stops live drive, rotates
+affected Session keys and deletes its push registrations, including at registered senders that are
+not paired steering computers. Removal survives restart and stale rosters, prevents automatic
+regrant, propagates when offline computers return, and shows applied versus pending computers.
+Regrant requires fresh deliberate approval. ADR-057 IO-17 gives the complete scoped requirements;
+existing My computers policy and unrelated grants remain in force.
+
+
+- **FX-1.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* Daemon trust is the intended way two of the person's computers meet. ADR-035 CT-1
   through CT-22 and its accepted technical contract stand; this ADR requires that path to be the
   obvious one and the per-node path to be the exception reserved for other people's nodes
   (CT-2).
-- **FX-2.** Daemon trust MUST be mutual: "You trust daemon A with daemon B once <-- yes and B
+- **FX-2.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* Daemon trust MUST be mutual: "You trust daemon A with daemon B once <-- yes and B
   must trust A once too -- kind of like we were doing at the node level, but at the daemon
   level." One ceremony in each direction; nothing per node afterwards.
-- **FX-3.** Drive follows the app binding, never a name: "special treatment of the node bound to
+- **FX-3.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* Drive follows the app binding, never a name: "special treatment of the node bound to
   the app (for macos) to ensure that node-1 (bound to app) from daemon-A gets drive access for
   the nodes of daemon-B that are not bound to the app from that other computer -- and vice
   versa"; "it's based on node bound to app -- not name". Agent nodes MUST NOT drive agent nodes
   through daemon trust. A headless computer has no app-bound node (ADR-035 CT-13, `vox computer
   personal --clear`): nothing on it drives the paired computer's nodes, and the paired Mac's
   app-bound node drives the headless computer's nodes.
-- **FX-4.** Nodes of a trusted daemon MUST appear under the names their owner gave them, with
+- **FX-4.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* Nodes of a trusted daemon MUST appear under the names their owner gave them, with
   no typing ("yes, should show names owner gave them"); a local rename stays available and is
   the exception (ADR-035 CT-5).
 - **FX-5.** A computer without the app MUST join daemon trust by one command in its own

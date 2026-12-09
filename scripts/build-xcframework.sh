@@ -44,7 +44,7 @@ case "${XCFRAMEWORK_SLICES:-all}" in
 esac
 # The iOS floor. Rust's own default for the ios targets is older; state it once, here,
 # so the objects and the xcframework agree.
-export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
+export IPHONEOS_DEPLOYMENT_TARGET=27.0
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
 cd "$ROOT"
