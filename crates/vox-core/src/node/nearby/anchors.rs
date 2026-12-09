@@ -6,11 +6,17 @@
 //! transport must prove that fingerprint before it is trusted. Neither search nor answering
 //! persists configuration.
 
-use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(not(target_os = "ios"))]
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::time::Duration;
 
-use super::{Nearby, GROUP, PORT};
-use crate::nat::bootstrap::{BootstrapNode, BootstrapSet, MAX_BOOTSTRAP_NODES};
+use super::Nearby;
+#[cfg(not(target_os = "ios"))]
+use super::{GROUP, PORT};
+#[cfg(not(target_os = "ios"))]
+use crate::nat::bootstrap::MAX_BOOTSTRAP_NODES;
+use crate::nat::bootstrap::{BootstrapNode, BootstrapSet};
 
 const QUESTION: &[u8] = b"vox-anchor-search/1";
 const ANSWER: &[u8] = b"vox-anchor-answer/1";
@@ -71,6 +77,16 @@ impl Responder {
 
 /// Ask once on nearby's multicast interfaces and by local IPv4 broadcast, collecting bounded,
 /// nonce-matched answers. Only an explicit search calls this; finding none never blocks create.
+#[cfg(target_os = "ios")]
+pub async fn search() -> std::io::Result<BootstrapSet> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "nearby anchor search is unavailable on iOS; enter an anchor address instead",
+    ))
+}
+
+#[cfg(not(target_os = "ios"))]
+/// Ask once for anchors on the local network.
 pub async fn search() -> std::io::Result<BootstrapSet> {
     let s = socket2::Socket::new(
         socket2::Domain::IPV4,
