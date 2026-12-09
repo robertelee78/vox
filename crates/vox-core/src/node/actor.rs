@@ -47,6 +47,7 @@ use crate::node::paths::Paths;
 use crate::node::store::Store;
 
 mod admission;
+pub(crate) mod anchor_choices;
 mod computer;
 mod computer_removal;
 pub use computer::PolicySupersession;

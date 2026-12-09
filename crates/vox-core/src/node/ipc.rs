@@ -57,8 +57,11 @@ use crate::hash::Digest32;
 use crate::node::actor::{EventStream, EventStreamItem, NodeHandle};
 use crate::node::api::{HistoryCursor, MessageRow, NodeEvent};
 
+#[path = "ipc_in_process.rs"]
+mod in_process;
 #[path = "ipc_omp_media.rs"]
 mod ipc_omp_media;
+pub use in_process::in_process;
 
 /// The only cross-release compatibility guard: package versions do not gate clients.
 /// Bump when an older peer cannot safely honor the contract, including additive tags it
@@ -10609,6 +10612,10 @@ pub struct IpcClient {
     session_gap_supported: Option<bool>,
     connector: Option<std::sync::Arc<dyn NodeConnector>>,
 }
+
+#[path = "ipc_in_process_socket.rs"]
+mod in_process_socket;
+pub use in_process_socket::in_process_socket;
 
 /// Where a client of the daemon reaches its node (ADR-026 C-2): the account's one socket, and the
 /// `Use` every connection to it opens with. A CLI process acts as one node, so every connection it
