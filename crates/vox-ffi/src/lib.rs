@@ -38,6 +38,7 @@ uniffi::setup_scaffolding!();
 mod client;
 mod computer;
 mod network;
+mod reply;
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
     AnchorSummary, ClientListener, DecisionEvent, FfiMessageTag, FileOffer, FileShare,
@@ -53,6 +54,7 @@ pub use computer::{
     ComputerIdentity, ComputerNode, ComputerNodeLifecycle, ComputerNodeObservation,
     ComputerNodeStatus, ComputerStatus, ExchangeRecord, PairingPreview,
 };
+pub use reply::PostType;
 
 /// Anything that went wrong, with the core's reason.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -518,6 +520,39 @@ impl VoxNode {
         let channel_id = digest(&room, "room id")?;
         self.apply("posting", NodeCommand::SendText { channel_id, text })
             .await
+    }
+
+    /// Post a `say`, an `ask` or an `answer` to a room, as a reply to message `re` (its id)
+    /// when that is not empty, by the one set of reply rules [`VoxClient::post`] follows: a reply
+    /// spends a hop of its parent's, joins its parent's thread and carries that thread's tags,
+    /// so every member reads it as if a daemon client had posted it (ADR-057 H-1).
+    ///
+    /// # Errors
+    /// An empty message, a `re` that is not a message id, a parent this node cannot read
+    /// (nothing is posted), or the room not open.
+    pub async fn post_message(
+        &self,
+        room: String,
+        kind: PostType,
+        text: String,
+        re: String,
+    ) -> Result<(), VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let mut env = reply::draft(kind.kind(), &text, &re)?;
+        let mut saved = reply::Saved {
+            history: self.node.history_reader(),
+            channel_id,
+        };
+        let node = self.node.clone();
+        self.on_node(async move {
+            reply::apply(&mut env, &mut saved, "posted").await?;
+            let text = env.to_text();
+            outcome(
+                "posting",
+                node.apply(NodeCommand::SendText { channel_id, text }).await,
+            )
+        })
+        .await
     }
 
     /// Read one bounded display page, newest when `before` is absent. Continue before

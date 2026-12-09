@@ -126,6 +126,12 @@ relies on is ADR-028 K-14.
   6. to send it a slash command (`/compact`, `/clear`, `/rename`);
   7. to send it a file or an image;
   8. to receive files it sends.
+  *(Amended 2026-12-07 by ADR-057 IO-19 for iOS only.)* Final v0.5.0 on the phone MUST offer only
+  approve or reject, answer, type a prompt, interrupt, and read the transcript.
+  Stop, slash commands and file/image exchange stay on desktop. Session lists and selected transcripts MUST
+  be bounded and lazy, show pending or expired history, and retain Details and the whole current
+  turn across pages without silent truncation. Existing forward-only drive access and the
+  two-day default Session-step retention stand; the room's configured retention is honored.
 - **DR-2.** A node MUST be able to drive only Sessions in rooms it is a member of, and only those of
   nodes that trust it with drive.
 - **DR-3.** Both surfaces MUST stay live: the harness's own terminal keeps working, an approval or

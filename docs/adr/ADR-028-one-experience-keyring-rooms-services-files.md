@@ -64,8 +64,8 @@ decider named: read records, the room's shared name, the decision record and the
 
 - **K-1.** A node's identity MUST be shown as its **fingerprint**: the full 52-character base32
   string, grouped for reading, with its fingerprint art (§8 L-9) beside it. `vox id` MUST keep
-  printing the bare fingerprint alone on stdout. Showing a fingerprint as a QR code is v0.4.1,
-  with the iOS app.
+  printing the bare fingerprint alone on stdout. Showing a fingerprint as a QR code is v0.5.0,
+  with the iOS app. *(Amended 2026-12-07 by ADR-057; previously v0.4.1.)*
 - **K-2.** There MUST be exactly one trust state: **in my keyring**, or not. There MUST be no
   "verified", "unverified", TOFU or "key changed" state. A different key is a different node.
 - **K-3.** Adding a fingerprint to the keyring MUST offer the authenticated name the node
@@ -85,7 +85,8 @@ decider named: read records, the room's shared name, the decision record and the
   message from a node not in the keyring, on a member in the member pane, on a join, and on a
   service or file the node cannot reach because the sharer does not trust it. Comparing a
   fingerprint MUST offer paste or typing, and grouped text; a mismatch MUST be its own action that
-  says not to trust the node. Scanning a fingerprint is v0.4.1, with the iOS app.
+  says not to trust the node. Scanning a fingerprint is v0.5.0, with the iOS app.
+  *(Amended 2026-12-07 by ADR-057; previously v0.4.1.)*
 - **K-6.** Removing a node from the keyring (Remove, E-2) MUST be the only way to stop reading and
   being read by it (ADR-007 G-21). There MUST be no separate block. **Proposed v0.4.20 amendment:**
   ADR-007 G-28–G-32 also permit authorized removal of a node from one room, distinct from global
@@ -561,7 +562,8 @@ structure for both clients; the TUI renders the same regions in text.
 
 ### 12. Out of scope
 
-Calls and the iOS app (both v0.5.0).
+The iOS app (v0.5.0, ADR-057) and calls (not in v0.5.0, ADR-057 IO-9).
+*(Amended 2026-12-07 by ADR-057 IO-2, IO-9.)*
 
 ## Amendment (2026-11-28): the terminal app says each trust once, so a join's offer stays on screen
 
