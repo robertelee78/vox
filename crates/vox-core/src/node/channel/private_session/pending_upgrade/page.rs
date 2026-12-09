@@ -533,7 +533,7 @@ impl PageFlow {
                         .map(PagePreparation::Work)
                 }
                 Stage::Cursor => {
-                    let needs_context = self.gap || self.unknown.is_some();
+                    let needs_context = self.unknown.is_some();
                     let mut restored = needs_context
                         && !channel
                             .validated_member_removals(store, &channel.me(), now)?
@@ -553,7 +553,10 @@ impl PageFlow {
                         self.stage = Stage::Done(false);
                         continue;
                     }
-                    let gap = self.gap && restored;
+                    // Every interval this page skipped stays owed as recovery demand, removal
+                    // or not (ADR-057 IO-26). The donor answers that demand only with records
+                    // this member may hold, so it extends no access.
+                    let gap = self.gap;
                     let rediscover = !channel.private_sessions.demands.contains_key(&self.peer)
                         && channel.private_sessions.demands.values().any(|d| {
                             !d.marks.is_empty()
