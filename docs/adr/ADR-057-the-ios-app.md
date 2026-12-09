@@ -3,10 +3,9 @@
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 [RFC 2119] [RFC 8174] when, and only when, they appear in all capitals, as shown here.
 
 *The phone is its own node. It steers the person's agents, chats with people and shares files and
-text in a room. There is no push and no server: a closed phone learns of activity only when iOS
-lets the app refresh in the background while the phone is unlocked. Each computer can delegate
-agent drive to the phone; the phone joins rooms one at a time and has the Mac's Room menu.*
-*(Amended, amendment 1.)*
+text in a room. There is no push, no server and, in v0.5.0, no background work: the app catches up
+when it is opened. Each computer can delegate agent drive to the phone; the phone joins rooms one
+at a time and has the Mac's Room menu.* *(Amended, amendment 1.)*
 
 - **Status**: Accepted (2026-12-07) for v0.5.0 by the decider, who chose "Accept ADR-057 as
   revised; merge it; create the Project, the 6 epics and 26 stories in v0.5.0, Ready" in a question
@@ -16,18 +15,21 @@ agent drive to the phone; the phone joins rooms one at a time and has the Mac's 
   obligations nobody selected) was applied. The final text had no third pass. Nothing here is
   built: implementation, acceptance and delivery are recorded on the source-bound issues,
   separately from this decision status.
-  *(Amended 2026-12-09, amendment 1: the decider's rulings of 2026-12-08 and 2026-12-09, by
-  question form. No Apple push at all: iOS background refresh and a local alert replace the
-  always-on member's push (IO-10, IO-11); there is no typed always-on member (IO-5, IO-12); the
-  phone also shares files and text, has the Mac's Room menu, follows the system's light or dark
-  appearance, shows and scans QR codes and can erase its own node (IO-20 to IO-24); the screen
-  rulings (IO-25); a Session-steps fault in vox-core, found while proving H-17, is to be fixed in
-  v0.5.0 (IO-26); SP-4 ran. All in the section "Amendment 1"; each amended place is marked. The
-  amended text is to be reviewed by an independent model before it is put to the decider.
-  Nothing is built.)*
+  *(Amended 2026-12-09, amendment 1, accepted by the decider the same day by question form (the
+  option he chose: "Accept"), after one independent review (gpt-6.1-sol, accept after fixes)
+  whose 17 text corrections are applied. No Apple push, and in v0.5.0 no background refresh and
+  no local alert: the app catches up when opened (IO-10, IO-11); there is no typed always-on
+  member (IO-5, IO-12); the phone also shares files and text, has the Mac's Room menu, follows
+  the system's light or dark appearance, shows and scans QR codes and can erase its own node
+  (IO-20 to IO-24); the screens, whose design he approved (IO-25, H-5); a Session-steps fault in
+  vox-core (IO-26) and a link-local dial fault (IO-27), each to be fixed in v0.5.0; SP-4 ran.
+  The text as amended for his further answers (the release cut, erasing, dropping background
+  alerts, the Room menu's further actions, the screens' approval, the link-local fault and the
+  local-network prompt) has not itself been reviewed again. All in the section "Amendment 1";
+  each amended place is marked. Nothing is built.)*
 - **Release**: v0.5.0. "one of the biggest wants that I have for v0.5.0 is iOS app" (the decider,
   2026-12-07).
-- **Tags**: ios, app, embedded-node, sessions, drive, anchors, local alerts, files
+- **Tags**: ios, app, embedded-node, sessions, drive, anchors, files *(Amended, amendment 1.)*
 
 ## Context
 
@@ -80,12 +82,13 @@ are not additional rulings of his.
   using existing direct, punch and relay paths. Unavailable or denied discovery or mapping is
   nonfatal; reach still depends on a usable path or known helper (ADR-012 N-51).
 - **IO-5. Delivery while a phone is closed.** *(Amended, amendment 1.)* PRD-001 R11 and ADR-023
-  RL-4.9 stand: a message is held for the phone by a member node that stays on (IO-12) and syncs
-  when the phone's node runs (opened, or in a background refresh, IO-10), or waits until members
-  overlap. "#1 is probably right". A member reads forward from its trust: nothing an author posted
-  before trusting it is delivered to it (ADR-055). The app MUST say this truthfully in one general
-  sentence about delivery, MUST NOT claim per room that a room has a member that stays on, and
-  MUST NOT present itself as a message storage service. See "The relay question".
+  RL-4.9's delivery consequence stand; RL-4.9's per-room CLI status is not an iPhone coverage
+  claim. A message is held for the phone by a member node that stays on (IO-12) and syncs when the
+  app is opened (IO-10), or waits until members overlap. "#1 is probably right". A member reads
+  forward from its trust: nothing an author posted before trusting it is delivered to it
+  (ADR-055). The app MUST say this truthfully in one general sentence about delivery, MUST NOT
+  claim per room that a room has a member that stays on, and MUST NOT present itself as a
+  message storage service. See "The relay question".
 - **IO-6. Several computers.** The phone pairs with more than one of the person's computers
   ("#1 is how tern works"), by the delegation in IO-17.
 - **IO-7. Distribution.** v0.5.0 is to reach testers through a public TestFlight link, subject to
@@ -99,17 +102,18 @@ are not additional rulings of his.
   privacy or trust, the team MUST return to the decider for a distribution decision; no fallback
   is chosen without him (his form choice).
   *(Amended, amendment 1:)* the privacy information MUST state that the app uses no remote push
-  and sends no device token or alert setting to anyone; its alerts are local (IO-10, IO-11).
+  and no background refresh and sends no device token to anyone (IO-10, IO-11).
 - **IO-8. Proof and release.** This is a scoped amendment to ADR-018 §9.1: the real iOS simulator
   app, including its embedded node, is a product participant. The final-v0.5.0 blocking on-demand release journey MUST drive its actual UI/accessibility against a real scratch daemon from the same
   commit, not an FFI harness. It MUST show joining and reading a room, posting and answering an ask,
-  denied-notification guidance, and Session approval at a real peer. Each claim MUST have a mutant that turns it red on that claim's own user-outcome assertion, as
+  and Session approval at a real peer *(amended, amendment 1: denied-notification guidance
+  removed, IO-10)*. Each claim MUST have a mutant that turns it red on that claim's own user-outcome assertion, as
   ADR-018 requires. Mutants MUST NOT add test knobs to the distributed app.
   Reds retain ADR-018's PRODUCT, PRODUCT (staging), CANNOT MEASURE and APPARATUS attribution. An
   apparatus failure or unmet measurement precondition is not a product-red mutant; a failed
   product step MUST NOT be relabelled apparatus. The simulator does not
-  establish device signing, lock, cellular or background refresh *(amended, amendment 1: was "push
-  delivery")*. One physical iPhone run is a reported
+  establish device signing, lock or cellular *(amended, amendment 1: push delivery removed)*. One
+  physical iPhone run is a reported
   spike, not another gate.
   The on-demand release gate is to run the simulator proof; `release.yml` MUST run no proof, as
   ADR-018 requires.
@@ -123,23 +127,17 @@ are not additional rulings of his.
   supersedes ADR-045's fleet, not the other way around.
 - **IO-9. Not in v0.5.0.** Calls ("0.5.0 won't have voice calls .. maybe in v0.5.1 or later") and
   search ("push to v0.5.1"). Android is not a v0.5.0 platform (PRD-001 R31).
-- **IO-10. Told of new activity while closed.** *(Replaced, amendment 1.)* iOS suspends the app;
-  it cannot keep a node and socket running, and Vox uses no remote push of any kind (IO-11). When
-  the system allows background refresh, iOS may wake the app in the background when it chooses:
-  no schedule is promised, and never after the person force-quits the app. A granted wake syncs
-  the rooms and, with notification permission, shows a local alert that says only "New activity",
-  never room, author or text. A wake that arrives while the phone is locked cannot open the store
-  (IO-13), so it syncs nothing and shows nothing; a background sync happens only when iOS grants
-  time while the phone is unlocked. The app MUST say so where alerts are turned on. No alert
-  carries a secret preview or an inline reply or approval, and there is no per-room alert switch
-  (IO-25). Tapping an alert opens the app, which syncs and may still wait for a member. With
-  permission denied, the app MUST say "alerts off; open Vox to sync" and offer Settings, not
-  repeatedly prompt or diagnose a broken room.
+- **IO-10. Nothing arrives while the app is closed in v0.5.0.** *(Replaced, amendment 1.)* iOS
+  suspends the app; it cannot keep a node and socket running. In v0.5.0 the app has no push
+  (IO-11), no background refresh and no local alert, and asks for no notification permission
+  (the option he chose: "Drop background alerts from v0.5.0 now; catch up on open only"). The app
+  MUST say plainly that it catches up when it is opened and tells of nothing while closed.
+  Opening Vox starts a sync; receiving still needs a reachable member that holds what the phone
+  is owed (IO-5).
 - **IO-11. No push and no server.** *(Replaced, amendment 1.)* The app uses no Apple push: no
-  APNs, no device token, no registration exchange, no sender, no push key and no push gateway. No
-  node or server learns whether the phone has alerts on. It is the same for every person, the
-  decider included. *Why:* a push server is "telemetry that nobody wants to share with me" (the
-  decider; Amendment 1 (a)).
+  APNs, no device token, no registration exchange, no sender, no push key and no push gateway. It
+  is the same for every person, the decider included. *Why:* a push server is "telemetry that
+  nobody wants to share with me" (the decider; Amendment 1 (a)).
 - **IO-12. A member that stays on.** *(Amended, amendment 1.)* "there is no typed entity of
   "always on member" -- but yes, you only see messages from your join forward" (the decider). A
   person who wants messages held for a closed phone runs an ordinary member node on a machine that
@@ -152,13 +150,13 @@ are not additional rulings of his.
   in-flight datagrams, not room logs or keys (ADR-023 RL-6.1).
 - **IO-13. Secrets on a locked phone.** The identity vault and room stores live in a file-protected
   profile; the remembered identity unlock credential is in Keychain `WhenUnlockedThisDeviceOnly`,
-  with matching unlocked-only file protection. The node MUST stop secret-using work on lock, and
-  on leaving the foreground except while iOS grants background time with the phone unlocked
-  (IO-10); it MUST zeroize keys and derived material, and clear sensitive UI and caches; it
-  restarts after unlock and foreground return. Suspension or termination during stopping MUST NOT
-  leave secret work running or plaintext exposed on the next launch. Keychain accessibility alone
-  does not lock a running node. Nothing syncs while locked: a background wake on a locked phone
-  finds the store closed, syncs nothing and shows nothing *(amended, amendment 1)*.
+  with NSFileProtectionComplete for the profile's files *(amended, amendment 1: names the
+  protection)*. The node MUST stop secret-using work on lock or
+  background, zeroize keys and derived material, and clear sensitive UI and caches; it restarts
+  after unlock and foreground return. It never runs in the background (IO-10). Suspension or
+  termination during stopping MUST NOT leave
+  secret work running or plaintext exposed on the next launch. Keychain accessibility alone does
+  not lock a running node. Nothing syncs while locked.
   Initial setup offers the optional identity passphrase and explains an empty one. Device unlock
   alone opens the remembered identity, without another Face ID prompt (form choice); keyring
   changes retain ADR-028 K-11–K-13's separate authorization and window. The native app asks for a
@@ -211,7 +209,8 @@ are not additional rulings of his.
   or scanned (IO-23), and a separately entered passphrase, as any member does. It also creates
   rooms (IO-21).
 - **IO-19. Chat first.** *(Amended, amendment 1.)* The first TestFlight build is to have rooms,
-  reading, posting, asks and answers, and the local alerts of IO-10 (push removed). Final v0.5.0
+  reading, posting, and asks and answers (push removed; no alerts, IO-10). Files, the Room menu,
+  light and dark, and QR follow before final v0.5.0 (the option he chose). Final v0.5.0
   MUST also provide only these phone Session controls: approve or reject, answer, type a prompt,
   interrupt, and read the transcript (form choice). A prompt that begins with "/" is sent as
   typed, and the harness may run it as a command (the option he chose); the phone has no
@@ -227,28 +226,41 @@ are not additional rulings of his.
   phone sends and opens files and images in a room as any member does (ADR-028 §5, F-1–F-11): a
   share is a message addressed like one, every pull is verified before it is shown or saved, and
   nothing is saved outside the node's files directory without asking. The embedded node serves a
-  share only while it runs, so a member can pull a phone's share only then. The phone offers no
-  services, forwards or tunnels (ADR-028 §4).
-- **IO-21. The Room menu.** *(Added, amendment 1.)* "Everything the Mac's Room menu has" (the
-  option he chose): ADR-014 M-21's Room menu, exactly Copy Room Link, Rename…, Retention…,
-  Admins…, Leave and End for Everyone…. The phone also creates a room (M-21's New Room) with the
-  anchors the person gives, none required (IO-4; no nearby search, IO-14), and joins one (IO-18).
-  Each action keeps the authority and confirmation it has on the Mac.
+  share only while the app is open, so a member can pull a phone's share only then. The phone
+  offers no services, forwards or tunnels (ADR-028 §4).
+- **IO-21. The Room menu.** *(Added, amendment 1.)* The phone has every action in the Mac's Room
+  menu ("Everything the Mac's Room menu has", the option he chose): ADR-014 M-21's Room menu, Copy
+  Room Link, Rename…, Retention…, Admins…, Leave and End for Everyone…; and, with the Mac's words,
+  the four actions the built Mac app has beyond M-21 (the option he chose;
+  `apps/macos/Vox/Commands.swift`): Pause… and Resume… (ADR-033 PA-1–PA-5; pausing is driving,
+  PA-3), Remove or Readmit Member… (ADR-007 G-28–G-31) and Anchors… (ADR-032 AN-5, AN-8). The
+  phone also creates a room (M-21's New Room) with the anchors the person gives, none required
+  (IO-4), and joins one (IO-18). Setting a room's anchors on the phone offers the field, not the
+  search for an anchor (IO-14). Each action keeps the authority and confirmation it has on the
+  Mac.
 - **IO-22. Appearance follows the system.** *(Added, amendment 1.)* On the phone the app follows
   the system's light or dark appearance (the option he chose). Dark keeps ADR-028 L-2's values;
-  light values for each L-2 token are to be added to the token file `assets/theme/vox-tokens.json`,
-  from which the app takes every value (ADR-028 L-1). Increase Contrast and Reduce Motion are
-  respected in both (L-5). The Mac app and the TUI are unchanged.
+  the light values proposed in the H-5 design and approved with it (IO-25) are to be added for
+  each L-2 token to the token file `assets/theme/vox-tokens.json`, from which Vox-drawn UI takes
+  its values (ADR-028 L-1); system-provided chrome keeps iOS 27's shapes and materials (IO-25).
+  Increase Contrast and Reduce Motion are respected in both (L-5). The Mac app and the TUI are
+  unchanged.
 - **IO-23. QR codes.** *(Added, amendment 1.)* The phone shows its node's fingerprint as a QR code
   (ADR-028 K-1), scans a fingerprint when comparing (K-5; a mismatch stays its own action), and
   scans a room link when joining; the room passphrase is still entered separately, never in a QR
   (IO-13). The camera permission is asked on the first scan; paste and typing remain (K-5).
 - **IO-24. Erase This Phone's Node.** *(Added, amendment 1.)* You holds an Erase This Phone's Node
-  action (the option he chose). After a confirmation it deletes the phone's node and its rooms
-  from the phone. With no identity backup (ADR-028 K-8), a node made afterwards is a new node.
-  Erasing changes nothing held elsewhere: other members' keyrings and a computer's delegation are
-  withdrawn as before (ADR-028 K-6; Remove Phone, IO-17).
-- **IO-25. The screens** (story H-5; the options he chose). *(Added, amendment 1.)*
+  action (the option he chose). After a confirmation it first leaves each room as an ordinary
+  leave does (ADR-023 RL-8.1, RL-8.1a; ADR-052 RG-14), so the rooms it can reach are told this
+  phone is leaving; then it deletes the phone's node and its rooms from the phone, including rooms
+  no member could be reached for, without keeping RL-8.1a's hidden copy (the option he chose).
+  With no identity backup (ADR-028 K-8), a node made afterwards is a new node. Erasing edits no
+  other member's keyring; other members remove the old node from theirs (K-8). A computer's
+  delegation is withdrawn separately, with Remove Phone (IO-17).
+- **IO-25. The screens** (story H-5; the options he chose). *(Added, amendment 1.)* The screens
+  are designed in `docs/design/ios-app-screens.md` (story H-5), which the decider approved by
+  question form (the option he chose: "Approve it, with the proposed light colours; adjust details
+  as screens get built"). Its rulings:
   1. One navigation stack with Rooms as its root and a You button; no tab bar.
   2. A room opens at General, with a waiting Session's tab marked; its tab row is the Mac's:
      General, a tab per open Session the person can drive, and Ended (ADR-033 LY-1, LY-3, LY-4).
@@ -261,20 +273,24 @@ are not additional rulings of his.
   6. A computer's approval first shows as a badge on You and a row under Computers with Review.
   7. After device unlock the person returns to the screen they were on.
   8. The node name is pre-filled "iphone" and editable.
-  9. Vox's buttons and cards keep the Mac's style; system chrome keeps iOS 27's shapes.
+  9. Vox's buttons and cards keep the Mac's style; system-provided chrome keeps iOS 27's shapes
+     and materials.
   10. Dynamic Type scales every screen.
   11. After Remove Phone the phone's own keyring is left as it is, with an offer to remove that
       computer's nodes.
-  12. There is no per-room alert switch.
-- **IO-26. A member receives every Session step it is owed.** *(Added, amendment 1.)* A member
-  that falls more than a page (32 steps) behind, or first reaches a Session after more than a
-  page of steps, MUST still receive every step it is owed, the Session's opening included (ADR-029
-  SC-2a as amended by ADR-031 SA-8: from the later of its join and its gaining drive; IO-19:
-  "without silent truncation"). Found while proving H-17: a member's first private pull after
-  more than 32 steps keeps only the newest 32 and discards the older positions without recording
-  them, so the member never sees the Session ("Room Sessions are following from donor boundary N;
-  earlier coverage is unknown."). Reproduced with two daemon-hosted members: of steps written
-  while the key was on its way, 30 were all read, and 34 or more gave no Session at all. Cause, at
+  12. There are no alerts in v0.5.0 (IO-10), so there is no per-room alert switch.
+- **IO-26. A member receives every Session step it is owed.** *(Added, amendment 1.)* A private
+  pull that skips earlier positions MUST retain recovery demand for the skipped interval through
+  the existing range-demand path, without extending the member's access. A member MUST receive
+  every still-retained Session step it is owed from the later of its join and its gaining drive;
+  this includes the opening only if the opening lies within that entitlement and is still
+  retained (ADR-029 SC-2a as amended by ADR-031 SA-8; IO-19: "without silent truncation"). Found
+  while proving H-17: in the reproduced first pull, the bounded live-tail response omitted earlier
+  positions, including the Session's opening, and the receiver advanced its cursor without
+  recording recovery demand for that skipped interval, so the member did not see the Session
+  ("Room Sessions are following from donor boundary N; earlier coverage is unknown."). Reproduced
+  with two daemon-hosted members: of steps written while the key was on its way, 30 were all
+  read, and 34 or more gave no Session at all. Cause, at
   main `77c18c7fa`: `let gap = self.gap && restored;` in
   `crates/vox-core/src/node/channel/private_session/pending_upgrade/page.rs:556`, the gating added
   with #1188, so `pending_upgrade.rs:2007` never records the skipped interval as range demand. It
@@ -282,6 +298,16 @@ are not additional rulings of his.
   that removes this cause (ADR-052 RG-0), proved by real use of the shipped `vox` binary with a mutant
   (ADR-018). The separate late-key wait of issue #1589 did not reproduce beyond a few seconds and
   is not changed.
+- **IO-27. A node on a link-local address reaches a link-local peer.** *(Added, amendment 1.)* A
+  node bound to a link-local address MUST complete a dial to a link-local peer on its link,
+  directly and without an anchor (ADR-012 N-1, N-2: "the same LAN"). Found on the way to v0.5.0
+  and given its own story by house rule: reproduced on macOS with two scratch daemons listening on
+  `[fe80::1%1]:0`, a join failed with `join did not get in — board (unreached) 30.51s … no answer
+  from the room's host … at /ip6/fe80::1/udp/PORT`. A reading of the cause, not yet traced: the
+  node's addresses carry no scope, the answer comes back with the socket's scope, and QUIC drops it
+  as from another address (`crates/vox-core/src/nat/reachability.rs`, `dialable_candidates`). The
+  cause is to be traced before anything is changed, then removed with the smallest change (ADR-052
+  RG-0) and proved by real use of the shipped `vox` binary with a mutant (ADR-018).
 
 ## Open
 
@@ -318,7 +344,10 @@ No new room store for a headless anchor is proposed.
   anchor and room-link dialing on IPv6-only Wi-Fi with cellular off, and unavailable port mapping
   with successful fallback. With representative rooms and concurrent agents, measure installed
   processed app size, peak and steady RSS, unlock and catch-up responsiveness, battery and thermal
-  observations, and a large Session turn. Record results, not an invented threshold.
+  observations, and a large Session turn. Also observe that no local-network permission prompt
+  appears on first launch, join and use, including when a peer's LAN address is dialled; the
+  simulator cannot show whether iOS would ask (Apple TN3179) *(amended, amendment 1)*. Record
+  results, not an invented threshold.
 - **SP-4. Performed: a member that was away reads on its return** *(amended, amendment 1)*. Run
   2026-12-08 with this staging: a member admitted and trusted had its daemon stopped when a
   message was posted; it read the message on its return from a member that stayed on. It passed.
@@ -360,40 +389,42 @@ SP-2 gave no reason to build the remote. The decider ruled IO-16 to IO-19 on the
 
 ## How this ships
 
+*(Amended, amendment 1: H-4, H-5, H-6, H-9, H-10, H-16, H-19, H-22 and H-26 are
+rewritten; H-11, H-12, H-13 and H-23 are removed and keep their numbers; H-27 to H-34 are added.)*
+
 The work is cut by what a person can use at the end of each part. The order below is the build
 order (IO-19): parts 1 to 3 make the chat beta, parts 4 and 5 complete v0.5.0, and part 6 runs
-beside them. H-28 to H-33, added by amendment 1, are not in the first build the decider ruled
-(IO-19) and complete v0.5.0 with parts 4 and 5; H-11, H-12 and H-23 are removed and keep their
-numbers *(amended, amendment 1)*. Each line is one piece of work; its requirement is the IO it
-names.
+beside them. H-28 to H-33 follow the first build and complete v0.5.0 with parts 4 and 5 (the
+option he chose, IO-19). Each line is one piece of work; its requirement is the IO it names.
 
 ### 1. The embedded node is ready for a phone
 
 - **H-1.** The embedded node posts asks, answers and replies with the same reply rules the daemon client applies (IO-19).
 - **H-2.** The embedded node notices a change of network on iOS and recovers through the existing recovery path, and reaches an anchor and a room link on NAT64 and without port mapping (IO-4).
 - **H-3.** The iOS build of the node runs no nearby multicast and has an iOS 27 floor (IO-14, IO-15).
-- **H-4.** The embedded node stops secret-using work when the phone locks or the app leaves the foreground, except while iOS grants background time with the phone unlocked, restarts after unlock, takes passphrases through zeroizing memory, and keeps its identity out of backups (IO-13).
-- **H-28.** The embedded node shares and pulls files in a room as the daemon does, serving a share while it runs (IO-20).
-- **H-30.** The embedded node creates a room with the anchors given, copies its link, renames it, sets its retention and admins, leaves it and ends it for everyone (IO-21).
+- **H-34.** A node bound to a link-local address completes a dial to a link-local peer: the cause is to be traced, then fixed in vox-core with the smallest change and proved by real use of the shipped `vox` binary with a mutant (IO-27).
+- **H-4.** The embedded node stops secret-using work when the phone locks or the app leaves the foreground, restarts after unlock, takes passphrases through zeroizing memory, and keeps its identity out of backups (IO-13).
+- **H-28.** The embedded node shares and pulls files in a room as the daemon does, serving a share while the app is open (IO-20).
+- **H-30.** The embedded node creates a room with the anchors given and copies its link, pauses and resumes it, renames it, sets its retention, admins and anchors, removes or readmits a member, leaves it and ends it for everyone (IO-21).
 
 ### 2. The iPhone app, for chat
 
-- **H-5.** The app's screens are designed from ADR-028 and the screen rulings before the stories that build them start (IO-25).
-- **H-6.** A person installs the app, makes the phone's node, opens it again after a lock by unlocking the phone, and can erase the phone's node from You after a confirmation (IO-13, IO-15, IO-24).
+- **H-5.** The app's screens are designed in `docs/design/ios-app-screens.md`, approved by the decider, before the stories that build them start (IO-25).
+- **H-6.** A person installs the app, makes the phone's node, opens it again after a lock by unlocking the phone, and can erase the phone's node from You after a confirmation, telling the rooms it can reach that it is leaving (IO-13, IO-15, IO-24).
 - **H-7.** A person joins a room from a link and a separately entered passphrase, reads it and posts to it (IO-18).
 - **H-8.** A person reads an ask and answers it from the phone (IO-1, IO-19).
-- **H-9.** The app says in one general sentence how a room's messages reach a closed phone, names nodes by the person's alias for them, and claims no member that stays on (IO-5, IO-12).
+- **H-9.** The app says in one general sentence how a room's messages reach a closed phone and that it catches up when opened, names nodes by the person's alias for them, and makes no per-room claim that a member stays on (IO-5, IO-10, IO-12).
 - **H-29.** A person sends a file or image to a room from the phone and opens one a member shared (IO-20).
-- **H-31.** A person creates a room with anchors they give and uses the Room menu from the phone: Copy Room Link, Rename, Retention, Admins, Leave, End for Everyone (IO-21).
-- **H-32.** The app follows the system's light or dark appearance, with light values in the token file (IO-22).
+- **H-31.** A person creates a room with anchors they give and uses the Room menu from the phone: Copy Room Link, Pause, Resume, Rename, Retention, Admins, Remove or Readmit Member, Anchors, Leave, End for Everyone (IO-21).
+- **H-32.** The app follows the system's light or dark appearance, with the approved light values in the token file (IO-22).
 - **H-33.** A person shows the phone's fingerprint as a QR code, scans a fingerprint to compare it and scans a room link to join, with the camera permission asked on the first scan (IO-23).
 
-### 3. Alerts while the phone is closed
+### 3. Delivery while the phone is closed
 
 - **H-10.** A member that was away when a message was posted reads it on its return from a member that stayed on, which may run in the anchor's daemon, and a member that joins later reads nothing from before its trust (IO-12, SP-4).
 - **H-11.** Removed by amendment 1: no Apple push (IO-10).
 - **H-12.** Removed by amendment 1: no Apple push (IO-10).
-- **H-13.** On the phone a person turns alerts on and is told that iOS refreshes Vox only when it chooses, never after a force-quit and never while the phone is locked; a granted refresh syncs and shows a local "New activity" alert, a denied permission is guided to Settings, and tapping an alert opens the synced app (IO-10, IO-11).
+- **H-13.** Removed by amendment 1: no background alerts in v0.5.0 (IO-10).
 
 ### 4. A computer delegates to the phone
 
@@ -403,7 +434,7 @@ names.
 
 ### 5. Sessions on the phone
 
-- **H-27.** A member that falls more than a page of Session steps behind, or first reaches a Session after more than a page, receives every step it is owed, the opening included: the fault is fixed in vox-core and proved by real use of the shipped `vox` binary with a mutant (IO-26).
+- **H-27.** A member receives every still-retained Session step it is owed across private-pull pages, including the opening only when it lies within its entitlement and is still retained; the skipped-interval fault is to be fixed in vox-core and proved by real use of the shipped `vox` binary with a mutant (IO-26).
 - **H-17.** The embedded node lists Sessions and pages a Session's transcript, bounded and lazy (IO-19).
 - **H-18.** The embedded node drives a Session: approve or reject, answer, type a prompt, interrupt (IO-19).
 - **H-19.** In the app a person sees the Sessions waiting on them, reads a transcript, and approves, rejects, answers, prompts (a prompt beginning with "/" sent as typed) and interrupts (IO-1, IO-19).
@@ -412,18 +443,21 @@ names.
 
 - **H-20.** A simulator journey drives the chat beta's app against a real scratch daemon, with a mutant for each claim (IO-8).
 - **H-21.** The chat beta reaches testers through a public TestFlight link, after signing, upload, the export-compliance answer and Apple's beta review (IO-7).
-- **H-22.** A physical iPhone run is reported once: cellular through the public anchor, network moves, lock and unlock, NAT64, and the app's size, memory and battery cost (SP-3).
+- **H-22.** One physical iPhone spike, SP-3, is to report cellular through the public anchor, network moves, lock and unlock, NAT64, that no local-network prompt appears, and the app's size, memory and battery cost (IO-8).
 - **H-23.** Removed by amendment 1: no Apple push (IO-10).
 - **H-24.** The simulator journey is extended to Sessions and blocks final v0.5.0 (IO-8).
 - **H-25.** Final v0.5.0, with Sessions, reaches testers through TestFlight (IO-7, IO-19).
-- **H-26.** The ADRs this one amends are amended (the table below).
+- **H-26.** The scoped changes to the existing ADRs are to be applied as listed in the amendment table, without widening the selected phone policies (IO-2, IO-7, IO-8, IO-17, IO-19, IO-20, IO-21, IO-22, IO-23, IO-24, IO-25).
 
 ## What is deliberately not designed here
 
-The screens beyond IO-25's rulings *(amended, amendment 1)*. They follow ADR-028 (one
-experience) and are to be designed before the stories that build them start.
+The screens are designed in `docs/design/ios-app-screens.md` (story H-5), from ADR-028 (one
+experience) and IO-25, not in this ADR *(amended, amendment 1)*.
 
 ## What this ADR is to amend when accepted
+
+*(Amended, amendment 1: the K-1/K-5, F-2 and DR-1 rows are widened; the L-2, L-1b, L-6, ADR-032
+AN-6/AN-8 and ADR-023 RL-8.1a rows are added.)*
 
 | Line | Is | Is to become |
 |---|---|---|
@@ -432,7 +466,10 @@ experience) and are to be designed before the stories that build them start.
 | ADR-028 K-1, K-5 | QR display and scanning in v0.4.1 | v0.5.0 with the iOS app: show the fingerprint as a QR code, scan to compare, scan a room link (IO-23) |
 | ADR-028 L-2 | dark is the default and only theme | on the iPhone, the system's light or dark appearance, with light values in the token file (IO-22); the Mac app and the TUI unchanged |
 | ADR-028 L-1b | text size scales the conversation only | on the iPhone, Dynamic Type scales every screen (IO-25) |
-| ADR-028 F-2 | the daemon serves a share until it ends; no foreground process is needed | on the iPhone, the embedded node serves a share only while it runs (IO-20) |
+| ADR-028 L-6 | all app surfaces use tokens; system glass only on toolbar and menu bar extra | on the iPhone, Vox-drawn content uses the tokens; system-provided chrome keeps iOS 27's shapes and materials (IO-25); the Mac app is unchanged |
+| ADR-028 F-2 | the daemon serves a share until it ends; no foreground process is needed | on the iPhone, the embedded node serves a share only while the app is open (IO-20) |
+| ADR-032 AN-6, AN-8 | New Room and the room's menu offer the anchor field and a search for an anchor | on the iPhone, the field only; no search (IO-14, IO-21) |
+| ADR-023 RL-8.1a | a left room is held hidden until a member echoes the departure | Erase This Phone's Node leaves each room, then deletes every room at once, reached or not (IO-24) |
 | ADR-018 §9.1 | every participant is shipped `vox` | real iOS simulator app exception in IO-8, with product-red mutants |
 | ADR-035 CT-2–CT-5, CT-12, CT-14–CT-18; ADR-038 FX-1–FX-4 | individual node or mutual daemon policy | separate computer-to-phone delegation and removal in IO-17; FX-3's agent prohibition stands |
 | ADR-029 DR-1 | all listed controls in the app | iOS subset in IO-19, with current-turn and Details reading retained; for DR-1.6, no slash-command menu, and a prompt beginning with "/" is sent as typed; DR-1.3's stop and DR-1.7–DR-1.8 stay on desktop |
@@ -458,63 +495,82 @@ was run. The findings this draft uses:
 ## Amendment 1 (2026-12-09): no push, and what the phone also does
 
 *(Added 2026-12-09, amendment 1, from the decider's rulings of 2026-12-08 and 2026-12-09 by
-question form. Where he typed words they are quoted; otherwise the option he chose is described.
-The amended text is to be reviewed by an independent model before it is put to him. Nothing is
-built.)* Each amended place is marked where it stands.
+question form, and accepted by him on 2026-12-09 by question form (the option he chose: "Accept").
+Where he typed words they are quoted; otherwise the option he chose is described. One
+independent review (gpt-6.1-sol, accept after fixes) preceded acceptance; its 17 text corrections
+are applied, as changed by his answers on the acceptance form and after it. The text as amended
+for those answers has not itself been reviewed again. Nothing is built.)* Each amended place is
+marked where it stands.
 
 ### (a) What was found
 
-1. **No sender can know when to alert another person.** Asked how alerts work, the decider
-   observed: "haha -- I think we'll never have notifications then in reality -- because I'll
-   never know when to send one -- the design prevents me from knowing that for other users".
-   Offered a push gateway that members' nodes would call, he refused it: "No I think you
-   misunderstood my concern the entire intent of this tooling is to make it so that there's not a
-   centralized server that's eavesdropping on anything that you're doing it would not make sense
-   at all for our use case for people to have this sort of push server phone home thing that's
-   telemetry that nobody wants to share with me". He then chose the option of no push at all: iOS
-   wakes the app in the background when it chooses, with no schedule promised and never after a
-   force-quit; the app syncs and shows a local alert; there is no server and no Apple push key,
-   and it is the same for everyone. The always-on member's push design is removed.
-2. **There is no typed always-on member.** "there is no typed entity of "always on member" --
+1. **No sender can know when to alert another person, and he wants no push server.** Asked how
+   alerts work, the decider observed: "haha -- I think we'll never have notifications then in
+   reality -- because I'll never know when to send one -- the design prevents me from knowing
+   that for other users". Offered a push gateway that members' nodes would call, he refused it:
+   "No I think you misunderstood my concern the entire intent of this tooling is to make it so
+   that there's not a centralized server that's eavesdropping on anything that you're doing it
+   would not make sense at all for our use case for people to have this sort of push server
+   phone home thing that's telemetry that nobody wants to share with me". The always-on member's
+   push design was removed.
+2. **Background refresh was chosen, then dropped.** He first chose the option of no push at all:
+   iOS wakes the app in the background when it chooses, the app syncs and shows a local alert,
+   with no server and no Apple push key. Then he was told what that costs: each background wake
+   must unlock the node, with its 256 MiB key-stretching step (ADR-010 AR-10); iOS may kill a
+   background task that uses that much memory and grants at most about 30 seconds; and nothing
+   fires while the phone is locked (IO-13). He chose the option "Drop background alerts from
+   v0.5.0 now; catch up on open only". So in v0.5.0 the phone does nothing in the background
+   (IO-10).
+3. **There is no typed always-on member.** "there is no typed entity of "always on member" --
    but yes, you only see messages from your join forward". The accepted text spoke of an
    always-on member as if it were a kind of node, and its H-10 and SP-4 had a later joiner read
    from it, which ADR-055 rules out: a newcomer reads nothing from before an author's trust of it
    (FO-5, FO-6). SP-4 was corrected to a member that was away and ran on 2026-12-08 (Spikes).
-3. **A member that first pulls more than 32 Session steps never sees the Session.** Found while
+4. **A member can miss a Session when its first private pull skips the opening.** Found while
    proving H-17; IO-26 holds the reproduction, the cause and the governing lines. Offered a 0.4.x
    patch, the decider chose the option of fixing it inside v0.5.0.
-4. **What else the phone does.** Files and text, in his words in IO-20; and, as options he chose,
-   the Mac's Room menu, the system's light or dark appearance, QR codes, Erase This Phone's Node,
-   the screens of story H-5, and a Session prompt that begins with "/".
+5. **A node on a link-local address cannot reach a link-local peer.** A desktop fault found on the
+   way; the acceptance form said it gets its own story in v0.5.0 by house rule (IO-27, H-34). Its
+   cause is a reading, to be traced before anything is changed.
+6. **What else the phone does.** Files and text, in his words in IO-20; and, as options he chose:
+   the Mac's Room menu with the four actions the built Mac app adds; the system's light or dark
+   appearance; QR codes; Erase This Phone's Node, which first tells the rooms it can reach; the
+   screens of story H-5, whose design he approved; a Session prompt that begins with "/"; and the
+   release cut, in which files, the Room menu, light and dark, and QR follow the first build.
+   Story H-3's review added that only a physical iPhone can show whether iOS asks for
+   local-network permission (SP-3).
 
 ### (b) The rules
 
 IO-10 and IO-11 are replaced; IO-5, IO-7, IO-8, IO-12, IO-13, IO-17, IO-18 and IO-19 are amended;
-IO-20 to IO-26 are added. In "How this ships", H-11, H-12 and H-23 are removed; H-4, H-5, H-6,
-H-9, H-10, H-13, H-16 and H-19 are rewritten; H-27 to H-33 are added. SP-4 is recorded as run and
-SP-5 is removed. The table of amendments to other records gains ADR-028 L-2, L-1b and F-2 and
-widens its K-1, K-5 and ADR-029 DR-1 rows.
+IO-20 to IO-27 are added. In "How this ships", H-11, H-12, H-13 and H-23 are removed; H-4, H-5,
+H-6, H-9, H-10, H-16, H-19, H-22 and H-26 are rewritten; H-27 to H-34 are added. SP-3 gains the
+local-network observation, SP-4 is recorded as run and SP-5 is removed. The table of amendments
+to other records gains ADR-028 L-2, L-1b and L-6, ADR-032 AN-6/AN-8 and ADR-023 RL-8.1a, and
+widens its K-1/K-5, F-2 and ADR-029 DR-1 rows.
 
 ### (c) What a person sees
 
-- Where alerts are turned on, the phone says that iOS decides when Vox may refresh, never after a
-  force-quit and never while the phone is locked. A refresh that finds activity shows "New
-  activity" and nothing else.
+- The phone tells of nothing while Vox is closed. It says that it catches up when opened; opening
+  it starts a sync, which still needs a reachable member that holds what the phone is owed. It
+  asks for no notification permission.
 - No room claims a member that stays on; the app says once how messages reach a closed phone and
   names nodes by the person's alias for them.
-- In a room, files and images are sent and opened; the Room menu is the Mac's; a new room uses
-  the anchors the person gives.
+- In a room, files and images are sent and opened, and the Room menu is the Mac's, Pause, Resume,
+  Remove or Readmit Member and Anchors included; a new room uses the anchors the person gives.
 - The app is light or dark as the phone is, and Dynamic Type scales every screen.
 - You shows the phone's fingerprint as a QR code and holds Erase This Phone's Node; comparing a
   fingerprint and joining a room can scan.
 - A Session prompt that begins with "/" reaches the harness as typed.
-- A member given drive sees every Session step it is owed, however many were written before its
-  first pull.
+- A member given drive sees every still-retained Session step it is owed, however many were
+  written before its first pull; the opening only when it lies within what it is owed.
+- Two nodes on one link reach each other on link-local addresses.
 
 ### (d) What is deliberately not built
 
 - No Apple push, push gateway, device token, registration exchange or push key, anywhere.
-- No per-room mute or alert switch.
+- No background refresh, no local alert and no notification permission request in v0.5.0, and so
+  no per-room alert switch.
 - No change to how asks are marked or marks clear (ADR-033 MK-1).
 - No services, forwards or tunnels on the phone (IO-20).
 - No slash-command menu on the phone.
@@ -522,10 +578,10 @@ widens its K-1, K-5 and ADR-029 DR-1 rows.
 
 ### (e) What it costs
 
-1. **Alerts are opportunistic.** iOS may wake the app late, rarely or never, and never after a
-   force-quit; a wake on a locked phone syncs nothing and shows nothing. A person learns of
-   activity for certain only by opening Vox.
+1. **A person learns of activity only by opening Vox.** Opening starts a foreground sync;
+   receiving still requires a reachable member holding the messages and keys the phone is owed.
 2. **More work in v0.5.0:** files (H-28, H-29), the Room menu (H-30, H-31), the light appearance
-   with new token values (H-32), QR (H-33), Erase This Phone's Node (H-6), and the Session-steps
-   fix in vox-core (H-27), which changes the shipped macOS and Linux builds.
-3. **A phone's share can be pulled only while the phone's node runs** (IO-20).
+   with new token values (H-32), QR (H-33), Erase This Phone's Node (H-6), the Session-steps fix
+   in vox-core (H-27) and the link-local dial fix (H-34), both of which change the shipped macOS
+   and Linux builds.
+3. **A phone's share can be pulled only while the app is open** (IO-20).
