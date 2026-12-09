@@ -5,7 +5,7 @@
 //! - [`process_args`]: another process's argv (macOS; Linux reads `/proc` without `unsafe`).
 //! - [`process_profile_env`]: only the profile-selection environment of a macOS process.
 //! - [`replacement_directory`] and [`remove_item`]: Foundation replacement storage and removal.
-//! - [`nat64_synthesized`] (iOS): the address an IPv6-only network reaches an IPv4 one at.
+//! - `nat64_synthesized` (iOS): the address an IPv6-only network reaches an IPv4 one at.
 //!
 //! **A UDP socket's own drop count.**
 //! A receiver whose socket buffer fills drops what arrives next, and the kernel counts it per

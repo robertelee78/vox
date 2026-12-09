@@ -317,12 +317,15 @@ fn lines(from: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
     rx
 }
 
-/// Wait for a line starting with `prefix`, keeping every line seen.
+/// Wait for a line starting with `prefix`, keeping every line seen. A line that never comes is
+/// CANNOT MEASURE, never a product verdict on elapsed time (ADR-018 §6); an `ERROR` line is the
+/// product's.
 fn expect(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefix: &str) -> String {
     if let Some(l) = seen.lock().unwrap().iter().find(|l| l.starts_with(prefix)) {
         return l.clone();
     }
     let until = Instant::now() + TIMEOUT;
+    let mut ended = false;
     while Instant::now() < until {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
@@ -335,12 +338,20 @@ fn expect(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefix: &
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                ended = true;
+                break;
+            }
         }
     }
     panic!(
-        "PRODUCT: the Swift program never said {prefix:?} (each line follows a VoxFFI call \
-         answering); it said: {:?}",
+        "CANNOT MEASURE: the Swift program {} without saying {prefix:?} (each line follows a \
+         VoxFFI call answering); it said: {:?}",
+        if ended {
+            "ended".to_owned()
+        } else {
+            format!("gave no answer within the proof's {TIMEOUT:?}")
+        },
         seen.lock().unwrap()
     );
 }
@@ -1682,7 +1693,8 @@ fn the_ios_node_carries_on_after_its_network_moves() {
     let read = d.read_until(&room, "before the move, from the phone");
     assert!(
         read.contains("before the move, from the phone"),
-        "PRODUCT (staging): the daemon never read the app's first post: {read}"
+        "CANNOT MEASURE: the daemon's `vox room read` did not show the app's first post within \
+         the proof's {TIMEOUT:?}; it last showed: {read}"
     );
     d.run(
         &["room", "post", &room, "before the move, from the daemon"],
@@ -1765,8 +1777,8 @@ fn the_ios_node_carries_on_after_its_network_moves() {
         let read = d.read_until(&room, &ours);
         assert!(
             read.contains(&ours),
-            "PRODUCT: after the {leg} the daemon's `vox room read` never showed the app's new \
-             post: {read}"
+            "CANNOT MEASURE: after the {leg} the daemon's `vox room read` did not show the app's \
+             new post within the proof's {TIMEOUT:?}; it last showed: {read}"
         );
         eprintln!(
             "after the {leg}: the daemon's new message reached the app {arrived:?} after the \

@@ -818,7 +818,10 @@ pub async fn connect_direct_within(
     per_attempt: Duration,
 ) -> Result<VoxConnection> {
     #[cfg(target_os = "ios")]
-    let candidates = &nat64(&endpoint, candidates).await;
+    if nat64_applies(&endpoint, candidates) {
+        return connect_through_nat64(endpoint, candidates, expected_peer, now_ms, per_attempt)
+            .await;
+    }
     let candidates = dialable_candidates(&endpoint, candidates);
     if candidates.is_empty() {
         return Err(Error::Unreachable("no direct candidates"));
@@ -826,43 +829,87 @@ pub async fn connect_direct_within(
     connect_dialable(endpoint, candidates, expected_peer, now_ms, per_attempt).await
 }
 
+/// An IPv4 candidate that is on the network: not loopback, and not a circuit's synthetic address.
+#[cfg(target_os = "ios")]
+fn ipv4_on_network(c: &SocketAddr) -> Option<Ipv4Addr> {
+    let IpAddr::V4(v4) = c.ip().to_canonical() else {
+        return None;
+    };
+    let plain = SocketAddr::new(IpAddr::V4(v4), c.port());
+    (!v4.is_loopback() && !crate::transport::mux::in_circuit_range(plain)).then_some(v4)
+}
+
+/// Whether `endpoint`'s socket sends both families (`[::]`) and a candidate is an IPv4 address on
+/// the network: the dial an IPv6-only network may need NAT64 for.
+#[cfg(target_os = "ios")]
+fn nat64_applies(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) -> bool {
+    endpoint
+        .local_addr()
+        .is_ok_and(|l| matches!(l.ip(), IpAddr::V6(a) if a.is_unspecified()))
+        && candidates.iter().any(|c| ipv4_on_network(c).is_some())
+}
+
 /// **IPv4 candidates as an IPv6-only network reaches them** (ADR-057 IO-4): on DNS64/NAT64 an
 /// IPv4 address has no route, and what reaches it is the IPv6 address the system synthesizes
-/// under the network's NAT64 prefix ([`vox_sockdrops::nat64_synthesized`]). A room link and an
-/// anchor are IPv4 literals as often as not. Where the network has IPv4 the system synthesizes
-/// nothing, and the candidate is dialled as it is. Only a dual-stack socket (`[::]`) sends both,
-/// so only its candidates are asked about; loopback and a circuit's synthetic address are not on
-/// the network, and are left alone.
+/// under the network's NAT64 prefix (`vox_sockdrops::nat64_synthesized`). A room link and an
+/// anchor are IPv4 literals as often as not.
+///
+/// The candidates as given are dialled at once, as on any other network; the synthesized ones
+/// are dialled beside them once the system has said them. Asking the resolver may block (it can
+/// ask the network for its prefix), so it runs off the async workers and is given one attempt's
+/// patience, `per_attempt`: a slow resolver holds up no usable candidate, and one that has said
+/// nothing by then adds none. Where the network has IPv4 the system synthesizes nothing.
 #[cfg(target_os = "ios")]
-async fn nat64(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
-    fn on_network(c: &SocketAddr) -> Option<Ipv4Addr> {
-        let IpAddr::V4(v4) = c.ip().to_canonical() else {
-            return None;
+async fn connect_through_nat64(
+    endpoint: Arc<VoxEndpoint>,
+    candidates: &[SocketAddr],
+    expected_peer: Digest32,
+    now_ms: u64,
+    per_attempt: Duration,
+) -> Result<VoxConnection> {
+    let native = dialable_candidates(&endpoint, candidates);
+    let given: Vec<SocketAddr> = candidates.to_vec();
+    let ep = Arc::clone(&endpoint);
+    let synthesized = async move {
+        let asked = tokio::task::spawn_blocking(move || {
+            given
+                .iter()
+                .filter_map(|c| {
+                    ipv4_on_network(c)
+                        .and_then(vox_sockdrops::nat64_synthesized)
+                        .map(|v6| SocketAddr::new(IpAddr::V6(v6), c.port()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let found = match tokio::time::timeout(per_attempt, asked).await {
+            Ok(Ok(found)) => dialable_candidates(&ep, &found),
+            _ => Vec::new(),
         };
-        let plain = SocketAddr::new(IpAddr::V4(v4), c.port());
-        (!v4.is_loopback() && !crate::transport::mux::in_circuit_range(plain)).then_some(v4)
+        if found.is_empty() {
+            return Err(Error::Unreachable("no NAT64 address for an IPv4 candidate"));
+        }
+        connect_dialable(ep, found, expected_peer, now_ms, per_attempt).await
+    };
+    let had_native = !native.is_empty();
+    let native = async move {
+        if native.is_empty() {
+            return Err(Error::Unreachable("no direct candidates"));
+        }
+        connect_dialable(endpoint, native, expected_peer, now_ms, per_attempt).await
+    };
+    tokio::pin!(native, synthesized);
+    // The first connection wins; a side that fails leaves the other to finish. Both failing says
+    // why the candidates as given failed, unless there were none.
+    tokio::select! {
+        r = &mut native => match r {
+            Ok(conn) => Ok(conn),
+            Err(e) => synthesized.await.map_err(|s| if had_native { e } else { s }),
+        },
+        r = &mut synthesized => match r {
+            Ok(conn) => Ok(conn),
+            Err(s) => native.await.map_err(|e| if had_native { e } else { s }),
+        },
     }
-    let dual_stack = endpoint
-        .local_addr()
-        .is_ok_and(|l| matches!(l.ip(), IpAddr::V6(a) if a.is_unspecified()));
-    if !dual_stack || !candidates.iter().any(|c| on_network(c).is_some()) {
-        return candidates.to_vec();
-    }
-    let given = candidates.to_vec();
-    // The resolver may block (it can ask the network for its prefix): off the async workers.
-    tokio::task::spawn_blocking(move || {
-        given
-            .iter()
-            .map(
-                |c| match on_network(c).and_then(vox_sockdrops::nat64_synthesized) {
-                    Some(v6) => SocketAddr::new(IpAddr::V6(v6), c.port()),
-                    None => *c,
-                },
-            )
-            .collect()
-    })
-    .await
-    .unwrap_or_else(|_| candidates.to_vec())
 }
 
 /// The candidates `endpoint`'s socket can send to, an IPv4-mapped address written as IPv4 on an
