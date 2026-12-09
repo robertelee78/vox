@@ -1718,7 +1718,9 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u64, std::time::Sys
 /// 5. **Suspended, then killed, while stopping**: from the moment the program says it is
 ///    stopping, the proof lets it run a few milliseconds at a time (SIGCONT, SIGSTOP) until,
 ///    suspended, the daemon no longer shows it connected (the stop's first step closes every
-///    connection), and kills it there (SIGKILL) — established only if `stop` had not returned.
+///    connection), and kills it there (SIGKILL) — established only if, suspended, it still held
+///    its port (let go only as `stop` returns) and it never said `stop` returned; otherwise
+///    CANNOT MEASURE (NOT ESTABLISHED).
 ///    Then no file of the profile holds a message or a passphrase in the clear, and the next
 ///    launch opens the store, opens the room with no passphrase and reads the message from it.
 ///
@@ -1924,10 +1926,12 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
          bound: {still_bound}; then killed; it said after: {after_kill:?}; gone: {gone}"
     );
     assert!(gone, "APPARATUS: the phone process {pid} outlived SIGKILL");
+    // Mid-stop only if, suspended, it had left the daemon but still held its port (let go only as
+    // `stop` returns), and never said `stop` returned.
     assert!(
-        !after_kill.iter().any(|l| l == "STOPPED"),
-        "CANNOT MEASURE (NOT ESTABLISHED): `stop` returned before the kill landed, so the kill \
-         was not during the stop"
+        still_bound && !after_kill.iter().any(|l| l == "STOPPED"),
+        "CANNOT MEASURE (NOT ESTABLISHED): the kill was not shown to land during the stop: port \
+         still bound when suspended: {still_bound}; it said after: {after_kill:?}"
     );
     let mut clear = Vec::new();
     for path in files(&data).keys() {
