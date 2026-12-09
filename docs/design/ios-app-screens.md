@@ -1,6 +1,7 @@
 # The iPhone app's screens
 
-Authority: [ADR-057](../adr/ADR-057-the-ios-app.md) IO-1–IO-19 and H-5, designed from
+Authority: [ADR-057](../adr/ADR-057-the-ios-app.md) IO-1–IO-19 and H-5, with the decider's rulings
+for ADR-057 Amendment 1 (question forms, 2026-12-08 and 2026-12-09, R1–R9 below), designed from
 [ADR-028](../adr/ADR-028-one-experience-keyring-rooms-services-files.md) (one experience), with
 [ADR-014](../adr/ADR-014-macos-client.md) M-19–M-25 and M-34,
 [ADR-029](../adr/ADR-029-sessions-and-the-repo-room.md) DR-1 and CL-1–CL-3,
@@ -8,131 +9,185 @@ Authority: [ADR-057](../adr/ADR-057-the-ios-app.md) IO-1–IO-19 and H-5, design
 [the decider's interview answers](../ux/v040-ux-interview-decisions.md).
 Work item: [#1622](https://github.com/robertelee78/vox/issues/1622), key
 `robertelee78/vox:ADR-057:S2:H-5`.
-Status: proposed for the decider's review. Not approved; nothing here is built. The questions in
-[Questions for the decider](#questions-for-the-decider) are open, and each screen below is drawn
-with the recommended default.
+Status: revised after the decider's answers to the first draft's 24 questions. Not yet approved;
+nothing here is built. Two new questions remain, in
+[Questions for the decider](#questions-for-the-decider); each screen below is drawn with the
+recommended default.
 
-The mockups are static SVG drawings, 390 × 844 points (a 6.1-inch iPhone's viewport), made from this
-document's words and the token file's colours, in
-[`ios-app-screens/`](ios-app-screens/). They show the look and the words; they are not renders of
-an app and not product proof. No iPhone app exists yet, so ADR-014 M-34's offscreen renders from
-demo data are to be made once the app target exists (H-6), from a scratch data root, and are to
-replace these drawings for the release notes.
+The mockups are static SVG drawings, 390 × 844 points (a 6.1-inch iPhone's viewport), made from
+this document's words and the token file's colours, in [`ios-app-screens/`](ios-app-screens/).
+Every screen is drawn dark; the room list, a room and a Session are drawn light as well, with the
+proposed light values (see [Light appearance](#light-appearance)). They show the look and the
+words; they are not renders of an app and not product proof. No iPhone app exists yet, so
+ADR-014 M-34's offscreen renders from demo data are to be made once the app target exists (H-6),
+from a scratch data root, and are to replace these drawings for the release notes.
+
+## The rulings this design applies
+
+The decider's answers, by question form; where he typed words they are quoted, otherwise "the
+option he chose" is described.
+
+- **R1. No Apple push.** "the entire intent of this tooling is to make it so that there's not a
+  centralized server that's eavesdropping on anything that you're doing". He chose: no push at
+  all; iOS wakes the app in the background when it chooses (no schedule promised, never after a
+  force-quit); the app syncs and shows a local alert that says only "New activity". No server,
+  no device token, no registration, no sender. While the phone is locked Vox cannot open its
+  store, so a wake then syncs and shows nothing. Notification permission is still needed for the
+  local alert, so the denied-permission guidance stays. (S14, S15, S16)
+- **R2. No typed "always-on member".** "there is no typed entity of \"always on member\" -- but
+  yes, you only see messages from your join forward". The app names nodes by the person's alias
+  and gives one general sentence about delivery. (S8, S10)
+- **R3. Screens.** The options he chose: one navigation stack with Rooms as the root and a You
+  button, no tab bar; a room always opens at General, a waiting Session's tab marked; marks clear
+  on read, as every client does today (ADR-033 MK-1 unchanged); the phone grants read only; the
+  passphrase is typed once when reviewing a computer's node list, and that computer's later
+  additions and removals apply without asking; a computer's approval first shows as a badge on
+  You and a row under Computers with Review; after device unlock the person returns to the screen
+  they were on, and a tapped alert opens Rooms; the room's tab row is the Mac's; the words under
+  an unread post are the Mac's; the node name is pre-filled "iphone"; Vox's buttons and cards keep
+  the Mac's style while system chrome keeps iOS 27's shapes; Dynamic Type scales every screen;
+  after Remove Phone the phone's keyring is left as it is, with an offer to remove that computer's
+  nodes; no per-room alert switch.
+- **R4. Files and text.** "the phone should be able to interact over vox, and share files/text
+  but no other services sharing or network sharing." (S6, S26)
+- **R5. Room actions.** He chose "Everything the Mac's Room menu has". Creating a room uses
+  anchors the person gives; no nearby search (IO-14). (S20–S25; question QA)
+- **R6. Appearance.** Follow the system, light and dark. (Light appearance; question QB)
+- **R7. QR.** Show this node's fingerprint as a QR code, scan a fingerprint when comparing, scan a
+  room link when joining; the camera permission is asked on first scan. (S2, S5, S9, S10, S28)
+- **R8. Erase.** An "Erase This Phone's Node" action in You, after a confirmation, deletes the node
+  and its rooms from the phone. (S27)
+- **R9. Slash.** A Session prompt that begins with "/" is sent as typed; the harness may run it as
+  a command. The phone has no slash-command menu. (S18)
 
 ## What the app is, in one paragraph
 
 The phone is its own node (IO-2, IO-16): one node, named at first run, that every screen acts as
-(ADR-028 E-4). It joins rooms one at a time from a link and a separately typed passphrase (IO-18),
-reads and posts in them like a chat app, answers asks, and, once a computer has delegated to it
-(IO-17), steers that computer's agents' Sessions with five controls (IO-19). A closed phone runs
-nothing (IO-10): an always-on member holds its messages (IO-5) and may send a generic "New
-activity" alert (IO-11). Secrets are open only while the phone is unlocked (IO-13).
+(ADR-028 E-4). It joins or creates rooms one at a time (IO-18, R5), reads, posts and shares files
+in them like a chat app (R4), answers asks, and, once a computer has delegated to it (IO-17),
+steers that computer's agents' Sessions with five controls (IO-19). A closed phone runs nothing
+of its own accord: iOS may wake it now and then to sync and show a local "New activity" alert
+(R1). Secrets are open only while the phone is unlocked (IO-13).
 
 What the app does not have in v0.5.0, and so does not show at all (absent, never greyed): calls
-and search (IO-9), nearby search (IO-14), services and forwarding, sending files, a Session's
-Stop, slash commands and file exchange (IO-19), the decision record, and creating a room
-(question Q16).
+and search (IO-9), nearby search (IO-14), sharing services, forwarding, tunnels and the family LAN
+(R4), a Session's Stop and file exchange with a Session (IO-19), and the decision record.
 
 ## Rules every screen follows
 
 - **One experience (ADR-028 E-1, E-2).** The same words as the Mac app and the TUI: node,
-  fingerprint, keyring, alias, room, room link, passphrase, Session, trust, remove. Never
+  fingerprint, keyring, alias, room, room link, passphrase, Session, file, trust, remove. Never
   "contact", "channel", "invite", "verified", "block" or "untrust". Where the Mac already says a
   thing, the phone says it in the same words; the Mac source each sentence comes from is named.
+- **Nodes by alias (K-3, R2).** A keyring node is named by the person's alias for it; a node not
+  in the keyring by its presented name with its fingerprint and "not in keyring".
 - **Glyph and word (E-6, L-4).** Every state is a glyph and a word, never colour alone: `⇄` each
   trusts the other, `→` this node trusts it, `·` not in keyring, `▲` attention, `✕` danger.
 - **One sentence from vox-core (E-7).** A refusal or failure is vox-core's sentence, shown as
   given; the app may capitalise it and end it with a full stop. The examples below are sentences
   vox-core says today (for instance "the passphrase is wrong — check it and type it again").
-  Where vox-core has no sentence yet for a new refusal (computer delegation, alerts), the story
-  that builds the refusal writes it in vox-core, and this design gives the words it is to say.
+  Where vox-core has no sentence yet for a new refusal (computer delegation, Erase), the story
+  that builds it writes it in vox-core, and this design gives the words it is to say.
 - **Tokens (L-1, M-25).** Every colour, face, spacing and motion value comes from
-  `assets/theme/vox-tokens.json` through the generated `VoxTokens`, as on the Mac. Dark only
-  (L-2). No view names a colour of its own.
+  `assets/theme/vox-tokens.json` through the generated `VoxTokens`, as on the Mac. The app follows
+  the system's appearance, light or dark (R6); the light values are a proposal below.
 - **iPhone, iOS 27, system components first.** `NavigationStack`, `List`, sheets with detents,
-  `Menu`, `TextField`, `SecureField`, `confirmationDialog`, `.swipeActions`, `.contextMenu`, the
-  system share and paste controls, and the system's Settings link. iPhone only, portrait and
-  landscape, no iPad layout (IO-7). The Mac's keyboard map and ⌘K palette (M-19, M-20) have no
-  phone equivalent; every action is a visible control instead (question Q20 covers text size).
+  `Menu`, `TextField`, `SecureField`, `confirmationDialog`, `.swipeActions`, `.contextMenu`,
+  `PhotosPicker`, `fileImporter`, `QuickLookPreview`, `DataScannerViewController`, the system
+  share and paste controls, and the system's Settings link. iPhone only, portrait and landscape,
+  no iPad layout (IO-7). The Mac's keyboard map and ⌘K palette (M-19, M-20) have no phone
+  equivalent; every action is a visible control instead.
+- **Text size (R3).** Dynamic Type scales every screen, as iOS does; ADR-028 L-1b's
+  conversation-only scaling is the Mac's.
 - **Accessibility (M-25).** Every control has a label that says its state in words; VoiceOver reads
   a message row as the Mac's `MessageRow.spoken` does ("ann, to you, urgent, at 14:02: …").
   Reduce Motion, Reduce Transparency and Increase Contrast are honoured as `Theme.swift` does.
-- **Truth about reach (ADR-012, IO-4, IO-5).** Nothing waits on, fails on, or blames an anchor
-  that was not needed. Nothing presents delivery as instant or guaranteed.
+- **Truth about reach (ADR-012, IO-4, IO-5, R1, R2).** Nothing waits on, fails on, or blames an
+  anchor that was not needed. Nothing presents delivery as instant or guaranteed, and nothing
+  promises when iOS will wake Vox.
 
 ### Surfaces and tokens
 
 | Surface | Token | Where it comes from |
 |---|---|---|
 | Room list, room timeline, Session transcript | `bg.base` | L-6: the timeline and content panes |
-| Sheets (Join, Trust, passphrase), grouped list cells | `bg.panel` | L-6: the sidebar and sheets |
+| Sheets (Join, New room, Trust, passphrase), grouped list cells | `bg.panel` | L-6: the sidebar and sheets |
 | Navigation bar, tab row, composer bar | `bg.raised` under the system glass material | L-6: the toolbar may use the system material |
 | Composer field | `bg.overlay` with a `line.hair` edge | ADR-033 CO-1 |
 | Hairlines between rows and surfaces | `line.hair` | L-6 |
 | Text | `text.primary`, `text.secondary`, `text.muted` | L-2 |
-| Focus, "live" (connecting, syncing, a key arriving), unread badges, the addressed-to-you bar | `accent`, `accent.deep` | L-3, ADR-033 LY-10, Mac `RoomRow` |
+| Focus, "live" (connecting, syncing, a key arriving, a file verifying), unread badges, the addressed-to-you bar | `accent`, `accent.deep` | L-3, ADR-033 LY-10, Mac `RoomRow` |
 | Something waits on the person | `attention` with `▲` | L-2 |
 | Refused, removed, failed | `danger` with `✕` | L-2 |
 | Running text | SF Pro (`app.text`); a row's time and preview `app.small` | L-7 |
-| Fingerprints, links, commands | SF Mono (`app.mono`), and only those (ADR-033 LY-10) | L-7 |
+| Fingerprints, links, addresses, commands | SF Mono (`app.mono`), and only those (ADR-033 LY-10) | L-7 |
 | Eyebrow labels (`MEMBERS`, `ASK`) | `app.eyebrow` | L-7 |
 | Sheet and screen titles | `app.title` | L-7 |
 | The first-run heading only | Inter Display 800 (`app.heading`) | L-7 |
 | Spacing | 4, 8, 12, 16, 20, 24, 32 | L-1a |
-| Vox's own cards (ask, trust offer, request, fingerprint) | radius 5 with a `text.muted` outline, as the Mac's `CardOutline`; grouped sections and sheets radius 10 | L-1a; question Q19 |
-| Buttons | the Mac's `VoxButtonStyle`, radius 5: a screen's main action filled `text.primary` with its label in `bg.base`; others `bg.overlay` with a `text.muted` edge; destructive labels `danger`. Navigation-bar buttons and the app's tint are `text.primary`, never the accent | L-3, Mac `Theme.swift`; question Q19 |
+| Vox's own cards (ask, trust offer, request, file, fingerprint) | radius 5 with a `text.muted` outline, as the Mac's `CardOutline`; grouped sections and sheets radius 10 | L-1a, R3 |
+| Buttons | the Mac's `VoxButtonStyle`, radius 5: a screen's main action filled `text.primary` with its label in `bg.base`; others `bg.overlay` with a `text.muted` edge; destructive labels `danger`. Navigation-bar buttons and the app's tint are `text.primary`, never the accent | L-3, Mac `Theme.swift`, R3 |
 | Switches | the system switch, tinted `text.primary` | L-3 |
 
 ## Navigation
 
-The app is one navigation stack whose root is **Rooms** (question Q1). Everything else is pushed
-from it or shown as a sheet over it.
+The app is one navigation stack whose root is **Rooms** (R3). Everything else is pushed from it
+or shown as a sheet over it.
 
 ```mermaid
 flowchart TD
     Launch(["Launch"]) --> HasNode{"Phone has a node?"}
     HasNode -->|no| S1["S1 Welcome: make your node"]
-    S1 --> S2["S2 Your node is made"]
+    S1 --> S2["S2 Your node is ready (fingerprint QR)"]
     S2 --> S4
     HasNode -->|yes| S3["S3 Opening after unlock"]
-    S3 --> S4["S4 Rooms"]
+    S3 -->|"the screen the person was on"| S4["S4 Rooms"]
     Lock(["Phone locks or Vox leaves the screen"]) --> Cover["Privacy cover, node stopped"]
     Cover -->|"device unlock and return"| S3
-    Alert(["S16 New activity on the Lock Screen"]) -->|"tap, device unlock"| S3
+    Wake(["iOS wakes Vox while unlocked"]) -->|"sync finds new messages"| S16["S16 Local alert: New activity"]
+    S16 -->|"tap, device unlock if locked"| S4
 
-    S4 -->|"Join Room…"| S5["S5 Join a room (sheet)"]
+    S4 -->|"+ › New Room…"| S20["S20 New room (sheet)"]
+    S4 -->|"+ › Join Room…"| S5["S5 Join a room (sheet)"]
+    S5 -->|Scan| S28["S28 Scan a QR code"]
+    S20 -->|created| S6
     S5 -->|joined| S6
-    S4 -->|"a room"| S6["S6 Room: General"]
-    S4 -->|"a room whose only wait is a Session"| S18
-    S4 -->|"You button"| S10["S10 You"]
+    S4 -->|"a room, always at General"| S6["S6 Room: General"]
+    S4 -->|"You button (badge when a computer waits)"| S10["S10 You"]
 
     S6 -->|"Answer on an ask"| S7["S7 Ask thread and answer"]
     S6 -->|"trust offer: Trust…"| S9["S9 Trust a node (sheet)"]
+    S9 -->|"Compare › Scan"| S28
     S6 -->|"room title"| S8["S8 Room details"]
+    S6 -->|"⋯ Room menu"| S21["S21 Room menu"]
+    S21 --> S22["S22 Rename"]
+    S21 --> S23["S23 Retention"]
+    S21 --> S24["S24 Admins"]
+    S21 --> S25["S25 Leave, End for Everyone"]
+    S6 -->|"paperclip, a file card"| S26["S26 Files"]
     S6 -->|"tab row: a Session"| S18["S18 A Session"]
-    S17["S17 Sessions waiting: marks in Rooms, the room's tab row"] --- S6
-    S17 --- S4
+    S17["S17 Sessions waiting: marks in Rooms, the marked tab"] --- S6
     S8 -->|"a member: Trust…"| S9
-    S8 -->|"Alerts while closed"| S14
 
     S10 --> S11["S11 Keyring"]
     S10 --> S13["S13 Computers"]
     S10 --> S14["S14 Alerts while closed"]
+    S10 -->|"Erase This Phone's Node…"| S27["S27 Erase"]
+    S27 -->|erased| S1
     S13 -->|"Review"| S12["S12 Review a computer's nodes"]
     S14 -->|"permission denied"| S15["S15 Alerts are off"]
-    S15 -->|"Open Settings"| IOS(["iOS Settings › Vox › Notifications"])
+    S15 -->|"Open Settings"| IOS(["iOS Settings › Vox"])
 
     Removed(["A computer runs Remove Phone"]) --> S19["S19 Removed: what the phone shows"]
     S19 --- S13
     S19 --- S18
-    S19 --- S14
 ```
 
 ## Screens
 
 Each screen gives its purpose, its mockup, the words the person sees (labels, empty states, waits
-and refusals), what each control does, the ADR line that governs it, and what is reused from
-`apps/macos/Vox` or new. "Reused" means the SwiftUI view or its words carry over with platform
+and refusals), what each control does, the ADR line or ruling that governs it, and what is reused
+from `apps/macos/Vox` or new. "Reused" means the SwiftUI view or its words carry over with platform
 changes only; "adapted" means the same content laid out for a phone; "new" means the Mac has none.
 
 ---
@@ -148,7 +203,7 @@ passphrase or none, and learns that the phone has no backup (IO-13, ADR-028 K-8,
 |---|---|---|---|
 | Heading (Inter Display 800) | Welcome to Vox | | L-7 |
 | Why | To start, make your node: who you are in every room. Everything you post, trust and share is your node's. | | E-4 |
-| Eyebrow, field | NODE NAME · field pre-filled `iphone`, editable | The name members see by default | K-3; question Q18 |
+| Eyebrow, field | NODE NAME · field pre-filled `iphone`, editable | The name members see by default | K-3, R3 |
 | Field hint | Lowercase letters, digits, dots, dashes and underscores. | Refuses other characters as the Mac does | Mac `RootView` |
 | Eyebrow, secure field | IDENTITY PASSPHRASE (OPTIONAL) | | IO-13, K-11 |
 | Second secure field | Identity passphrase again | Must match before Make Node is enabled | Mac `RootView` |
@@ -164,20 +219,20 @@ pattern (adapted to one scrolling form). **New.** The iPhone-specific empty-pass
 Keychain sentences, and the no-backup line in the phone's terms. There is no "choose a node on
 this machine" step: the phone holds exactly one node (E-4).
 
-### S2. Your node is made
+### S2. Your node is ready
 
-**Purpose.** Show the new node's fingerprint, so the person can give it to the people and
-computers that will trust it (H-6 acceptance: "shows the phone's fingerprint").
+**Purpose.** Show the new node's fingerprint, as text and as a QR code, so the person can give it
+to the people and computers that will trust it (H-6, R7, K-1).
 
-![S2 Your node is made](ios-app-screens/02-node-made.svg)
+![S2 Your node is ready](ios-app-screens/02-node-made.svg)
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
 | Title | Your node is ready | | |
-| Node | iphone | | |
+| Node | iphone · Ready | | |
 | Eyebrow | FINGERPRINT | | K-1 |
 | Fingerprint card | fingerprint art (5×5) beside the grouped 52 characters, four to a group, five groups to a line, SF Mono | Selectable | K-1, L-9 |
-| QR | the fingerprint as a QR code | For a computer or a person to scan | K-1 as amended by ADR-057; question Q17 |
+| QR code | the bare fingerprint as a QR code, dark modules on `text.primary` in dark and on `bg.overlay` in light | For a computer or a person to scan | K-1, R7 |
 | Buttons | Copy Fingerprint · Share… | Copy puts the bare fingerprint on the pasteboard, as `vox id` prints it; Share opens the system share sheet with the same text | K-1 |
 | Hint | People add this fingerprint to their keyring to read what you write. To steer a computer's agents from this phone, approve this phone on that computer with this fingerprint. | | IO-17, H-14 |
 | Primary button | Continue | To S4 | |
@@ -188,16 +243,17 @@ computers that will trust it (H-6 acceptance: "shows the phone's fingerprint").
 ### S3. Opening after unlock, and the privacy cover
 
 **Purpose.** After the phone was locked or Vox left the screen, device unlock alone reopens the
-remembered identity (IO-13, H-6), with no second Face ID prompt.
+remembered identity (IO-13, H-6), with no second Face ID prompt, at the screen the person was on
+(R3).
 
 ![S3 Opening after unlock](ios-app-screens/03-opening.svg)
 
 | State | What the person sees | Governs |
 |---|---|---|
 | Vox leaves the screen or the phone locks | The node stops, keys are zeroized, and every screen is replaced by the **privacy cover**: the Vox mark (L-10) on `bg.base`, nothing else, so the app switcher shows no room, name or text | IO-13 |
-| Returning after device unlock | The cover, then the screen the person was on, its content read again (question Q12). While the node opens, the navigation bar's subtitle reads **Opening your node…** with a system spinner | IO-13 |
-| Syncing | Subtitle **Syncing…** in `accent` (live, L-3) while the node reconnects; it clears when every reachable member has answered | IO-4, IO-10 |
-| No member reachable for a room | That room's row reads **No member online yet; new messages arrive when one is** (never "anchor unreachable") | ADR-012, IO-10 |
+| Returning after device unlock | The cover, then the screen the person was on, its content read again. While the node opens, the navigation bar's subtitle reads **Opening your node…** with a system spinner | IO-13, R3 |
+| Syncing | Subtitle **Syncing…** in `accent` (live, L-3) while the node reconnects; it clears when every reachable member has answered | IO-4 |
+| No member reachable for a room | That room's row reads **No member online yet; new messages arrive when one is** (never "anchor unreachable") | ADR-012 |
 | Remembered credential missing (for example after the Keychain item was removed) | Sheet **Unlock node iphone**: Type node iphone's identity passphrase, or leave it empty for a node made with none. · secure field · **Unlock** · refusal: vox-core's sentence | K-10, Mac `RootView` |
 | Profile unreadable | vox-core's sentence, with **Show Details** and **Copy** | E-7 |
 
@@ -206,37 +262,37 @@ cover, the opening and syncing subtitles, and the no-member-online row line.
 
 ### S4. Rooms
 
-**Purpose.** The rooms this phone has joined, as one chat list, the newest activity first, with
-what waits on the person marked (ADR-028 W-2, ADR-033 MK-1, IO-19, H-7, H-8, H-19).
+**Purpose.** The rooms this phone holds, as one chat list, the newest activity first, with what
+waits on the person marked (ADR-028 W-2, ADR-033 MK-1, IO-19, H-7, H-8, H-19).
 
-![S4 Rooms](ios-app-screens/04-rooms.svg)
+![S4 Rooms](ios-app-screens/04-rooms.svg) ![S4 Rooms, light](ios-app-screens/04-rooms-light.svg)
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
 | Large title | Rooms | | |
-| Leading button | the node's fingerprint art, labelled "You: iphone" | Opens S10 | E-4 |
-| Trailing button | `+` labelled "Join Room…" | Opens S5 | IO-18 |
+| Leading button | the node's fingerprint art, labelled "You: iphone"; with a badge "1" in `accent` and the label "You: iphone, a computer waits for your review" when a computer has approved this phone and its list is not reviewed | Opens S10 | E-4, R3 |
+| Trailing button | `+`, a menu: **New Room…** · **Join Room…** | Opens S20 or S5 | R5, IO-18, Mac Room menu |
 | Subtitle while opening or syncing | Opening your node… · Syncing… | | S3 |
 | Row, line 1 | the room's shared name (semibold), its mark (`@` or `@!`), and the time of its newest message: the time today, "Yesterday", the weekday within the week, else the date | | W-2, MK-1, Mac `RoomRow`, `RoomTime` |
-| Row, line 2 | a one-line preview "sender: text" ("new message" when this node cannot read it); when something waits, what waits instead (below) | | W-2 |
+| Row, line 2 | a one-line preview "sender: text" ("new message" when this node cannot read it; a file previews by its note or name, "ann: menu.pdf"); when something waits, what waits instead (below) | | W-2 |
 | Badge | the count of unread messages, else of what waits; `accent` when something waits on the person, `accent.deep` otherwise | | W-2 |
-| Preview when an ask waits | ask from codex@studio: Tag v0.5.0-beta.1 now? | | H-8; question Q3 |
 | Preview when a Session waits | a Session needs you · or, for several, 2 Session requests need you | | CL-2, Mac `RoomRow` |
 | Preview when a trust offer waits | k2m9… joined · ann trusts it — trust? | | K-15, Mac `NodeModel.offerSaid` |
 | Preview while preparing | Preparing room history · Preparing: waiting for relay | | Mac `RoomRow` |
 | Swipe or long press | Mark as Read · Copy Room Link | Mark as Read acknowledges received messages through the captured arrival boundary; it does not answer asks or Session requests, or accept trust offers | R-8a, LY-9 |
-| Tap a row | Opens S6 at General; a row whose only wait is a Session opens S18 on that Session | | LY-4; question Q2 |
+| Tap a row | Opens S6 at General, a waiting Session's tab marked | | LY-4, R3 |
 
-**Empty state.** Title **You are in no room yet.** and **Join one with the link and passphrase
-someone sent you.** with the button **Join Room…** (Mac `MainWindow` empty state, without New
-Room; question Q16).
+**Empty state.** Title **You are in no room yet.** and **Make a room and share its link, or join
+one with the link and passphrase someone sent you.** with **New Room…** and **Join Room…** (the
+Mac's `MainWindow` empty state, R5).
 
-**Marks.** `@` an unread message addressed to this node, or an unanswered ask addressed to it;
-`@!` that message or ask is urgent, or a Session waits on this node (MK-1; question Q3).
+**Marks.** As on every client today (R3, MK-1): `@` an unread message addressed to this node; `@!`
+that message is urgent, or a Session waits on this node. A mark clears when the message is read;
+an ask is marked as any message is.
 
 **Reused.** `RoomRow`, `RoomTime` and the preview rules (`MainWindow.swift`, `NodeModel.Room`),
-laid out as an iOS `List` row. **New.** The ask preview and the unanswered-ask mark (H-8), the
-swipe actions in place of the Mac's context menu, and the You button.
+laid out as an iOS `List` row; the Mac's empty state. **New.** The swipe actions in place of the
+Mac's context menu, and the You button with its badge.
 
 ### S5. Join a room
 
@@ -249,7 +305,7 @@ passphrase is never read from a link or a QR code (IO-13).
 |---|---|---|---|
 | Sheet title | Join a room | | Mac `RoomForm` |
 | Eyebrow, field | ROOM LINK · placeholder `vox://…` (SF Mono) | | R-4 |
-| Field buttons | Paste · Scan | Paste uses the system paste control (no pasteboard prompt); Scan reads a room link's QR code into the field (question Q17) | R-4 |
+| Field buttons | Paste · Scan | Paste uses the system paste control (no pasteboard prompt); Scan opens S28 and puts a scanned room link in the field | R-4, R7 |
 | Eyebrow, secure field | PASSPHRASE | | R-4 |
 | Hint | The room's passphrase, sent to you another way than its link. | | R-4, Mac `RoomForm` |
 | When the passphrase is empty | No passphrase: anyone with the link can join. | | Mac `RoomForm`, ADR-005 J-2 |
@@ -257,44 +313,55 @@ passphrase is never read from a link or a QR code (IO-13).
 | Wait | Joining the room… | | Mac `RoomForm` |
 | Wait after joining | the room opens at once with **Preparing room history** and, if said, **Waiting for relay.**; "the room is refreshing saved history; retry" is waited on, never shown as a failure | | H-7 |
 | Refusals | vox-core's sentence, for example "the passphrase is wrong — check it and type it again"; "that room has ended — a member or its board said so — so it takes nobody in"; the name clash of R-3 naming the room that holds the name | The sheet stays open with what was typed | E-7, R-3 |
-| A `vox://` link tapped in another app | Opens this sheet with the link filled and the passphrase empty | | question Q17 |
+| A `vox://` link tapped in another app | Opens this sheet with the link filled and the passphrase empty | | Mac `RoomForm` (`joinLink`) |
 
 **Reused.** `Commands.swift`'s `RoomForm` words for joining, adapted to a sheet with a medium
-detent. **New.** Paste and Scan, and the link hand-off from other apps.
+detent. **New.** Paste and Scan.
 
 ### S6. A room: General
 
-**Purpose.** Read and post in a room like a chat app (IO-1, H-7): messages with their authors
-under their names, older pages on demand, the trust offers of members, asks, and the composer.
+**Purpose.** Read, post and share files in a room like a chat app (IO-1, H-7, R4): messages with
+their authors, older pages on demand, the trust offers of members, asks, file cards, and the
+composer.
 
-![S6 Room](ios-app-screens/06-room.svg)
+![S6 Room](ios-app-screens/06-room.svg) ![S6 Room, light](ios-app-screens/06-room-light.svg)
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
 | Title | the room's shared name; under it "5 members · ⏱ 7 days" | Tapping the title opens S8 | R-1, R-7, LY-1 |
-| Tab row (only when the room has a Session this node may drive) | General, then one tab per open Session (see S17) | | LY-1, LY-3 |
+| Trailing button | `⋯`, the Room menu | Opens S21 | R5 |
+| Tab row (only when the room has a Session this node may drive) | General, then one tab per open Session; a waiting one reads "! codex@studio · waiting on you" | The room opens at General with that tab marked (S17) | LY-1, LY-3, LY-4, R3 |
 | Trust offer card, top of General | eyebrow TRUST OFFER; the node's fingerprint art and grouped fingerprint, its name and "· not in keyring"; "ann trusts this phone's node." or, for a newcomer, "k2m9 q7rt joined. ann trusts it."; buttons **Trust…** and **Dismiss** | Trust… opens S9; Dismiss is local and silent | K-7, K-15–K-18, W-2 |
-| Message row | author (bold; `you` for this node), time, `▲ urgent`, `to you`, `arrived late`; the text; under this node's own messages `read by ann, bea`, else `only on this machine` or `on 2 of 4 members' nodes` | Long press: **Reply in Thread**, **Copy**, the author's card (Trust…, Compare…) | R-6, R-9, TH-3, K-5, Mac `MessageRow`; question Q15 |
+| Message row | author by alias (bold; `you` for this node), time, `▲ urgent`, `to you`, `arrived late`; the text; under this node's own messages `read by ann, bea`, else `only on this machine` or `on 2 of 4 members' nodes` | Long press: **Reply in Thread**, **Copy**, the author's card (Trust…, Compare…) | R-6, R-9, TH-3, K-5, Mac `MessageRow`, R3 |
 | Addressed to this node | an `accent` bar at the row's leading edge | | LY-10 |
 | A thread's starting message | "3 replies · ann, bea · 14:20" | Opens the thread as a pushed screen (the phone has no right panel) | TH-2 |
 | Reply quote | "re ann: see you at 7" in italics | Jumps to the quoted message; "re a message this room does not hold yet" when it is not held | R-9 |
-| An ask | its own card: eyebrow **ASK**, "from codex@studio · release-notes · 3f0c25bf", the question, and **Answer**; once answered "answered by you at 14:05", the answer quoted | Answer opens S7 | H-8, ADR-020 4.11 |
-| A file or a service share | its card, shown read-only: name, size, note and thumbnail (F-9) and "Open it on a computer" | No pull or forward on the phone | question Q11 |
+| An ask | its own card: eyebrow **ASK**, "to you" when addressed, "from codex@studio · release-notes · 3f0c25bf", the question, and **Answer**; once answered "answered by you at 14:05", the answer quoted | Answer opens S7 | H-8, ADR-020 4.11 |
+| A file | its card (S26) | Pulled, opened with Quick Look, saved | F-1–F-11, R4 |
+| A service share | a read-only card: eyebrow SERVICE, the service's readable address (SF Mono), "by nas · ssh", and "Reach it from a computer: Vox on iPhone runs no forwards." No copy commands, no readiness ticks | none | S-1a, R4 (see "Services" below) |
 | Older messages | **Earlier messages** at the top | Reads the page before, bounded and lazy | H-7, Mac `Timeline` |
 | Retention line | "ann set retention to 7 days; older messages were removed" | | R-7 |
-| Composer | one slim line: the field, placeholder "Message family", on `bg.overlay`; the To and Urgent menu on the field; **Send** | `@name` addresses a member, a leading `!` marks it urgent, each shown as a removable token; Send posts as this node | W-4, CO-1, CO-2, K-4 |
+| Composer | one slim line: the paperclip on the left, the field, placeholder "Message family", on `bg.overlay`; the To and Urgent menu on the field; **Send** | The paperclip opens **Photos…** and **Files…** (S26); `@name` addresses a member, a leading `!` marks it urgent, each shown as a removable token; Send posts as this node | W-4, CO-1, CO-2, K-4, F-1 |
 | To and Urgent menu | To: the room · To: ann · Urgent | | Mac `ComposerAddress` |
 | Posting | the message appears at once with "sending…", then `only on this machine` until a member has it | | R-6 |
 | Refusal on posting | vox-core's sentence under the composer in `danger` with `✕`; the text stays in the field | | E-7, D13 |
 | Empty General | **Nothing has been said here yet.** | | |
 | Room ended | **This room has ended.** and vox-core's sentence; the composer is gone | | E-7 |
 
+**Services.** R4 gives the phone no services, forwards or tunnels. A service shared in the room is
+still a statement on the room's log that every member's timeline shows (ADR-014 M-14), so the
+phone shows it, read-only, by its readable address (S-1a), and offers nothing to copy or run:
+ADR-028 S-3's commands and readiness ticks would describe a proxy and a forward the phone does not
+have. This is chosen over hiding it so that the phone shows the room as every member sees it; it
+needs S-3 amended for the phone (see the amendments below).
+
 **Reused.** `MessageRow`, `ThreadSummaryLine`, the reply quote, `read by` and whereabouts words
 (`MainWindow.swift`, `NodeModel.swift`), `TimelineItem` and `TimelineTime` (`Timeline.swift`),
 and `ComposerInput.tokens` and `ComposerAddress` (`Composer.swift`) with its popover turned into a
 `Menu`. **Adapted.** The thread opens as a pushed screen instead of the right panel (LY-6), and
 the member pane moves to S8. **New.** The ask card (the Mac shows an ask as an ordinary message,
-with its kind only in the inspector's work rows), and the read-only file and service cards.
+with its kind only in the inspector's work rows), the read-only service card, and the Room menu
+button.
 
 ### S7. An ask and its answer
 
@@ -318,8 +385,8 @@ composer's quote bar.
 
 ### S8. Room details
 
-**Purpose.** Who is in the room and how each trusts this node; how this room's messages reach a
-closed phone; whether it can alert (IO-5, IO-11, H-9, H-13, R-5); the room link.
+**Purpose.** Who is in the room and how each trusts this node; how messages reach this phone; the
+room link (R-5, H-9, R2).
 
 ![S8 Room details](ios-app-screens/08-room-details.svg)
 
@@ -328,25 +395,22 @@ closed phone; whether it can alert (IO-5, IO-11, H-9, H-13, R-5); the room link.
 | Title | the room's shared name | | |
 | Facts | Retention · 7 days | | R-7 |
 | Eyebrow | MEMBERS | | LY-6 |
-| Member row | alias in `text.primary` bold with `⇄` (each trusts the other) or `→` (this node trusts it; "cannot tell yet" while unknown), or in `text.secondary` with `·` and "not in keyring"; role `creator` or `admin`; "says it runs on macOS 27.1 (aarch64)" | Tap: the node's card with fingerprint, **Trust…** (S9), **Compare…**, **Remove…** | L-4, K-5, K-16, ADR-020 4.9b, Mac inspector |
-| What each still has to do | for example "relay: waiting for relay to trust you" | | R-5, K-21 |
-| Eyebrow | WHILE THIS PHONE IS CLOSED | | |
-| Delivery, with an always-on member | Vox keeps no messages on a server. relay is an always-on member of this room: while this phone is closed, new messages wait with relay and reach this phone when you open Vox. | | IO-5, H-9; questions Q9, Q10 |
-| Delivery, without one | Vox keeps no messages on a server, and Vox knows of no always-on member in this room: a new message reaches this phone only while this phone and a member that has it are open at the same time. | | IO-5, H-9, RL-4.9 |
-| Alerts, with an always-on member | Alerts while closed: on · relay sends "New activity" | Opens S14 | IO-11, H-13 |
-| Alerts, without one | ▲ no alerts while closed · Only an always-on member node run by the Vox publisher can alert this phone, and none is in this room. Joining on this phone never adds one; its operator admits it like any member. | Opens S14 | IO-11, H-13; question Q9 |
+| Member row | alias in `text.primary` bold with `⇄` (each trusts the other) or `→` (this node trusts it; "cannot tell yet" while unknown), or presented name in `text.secondary` with `·` and "not in keyring"; role `creator` or `admin`; "says it runs on macOS 27.1 (aarch64)" | Tap: the node's card with fingerprint, **Trust…** (S9), **Compare…**, **Remove…** | L-4, K-3, K-5, K-16, ADR-020 4.9b, Mac inspector |
+| What each still has to do | for example "waiting for claude@studio to trust you" | | R-5, K-21 |
+| Eyebrow, text | HOW MESSAGES REACH THIS PHONE · Vox keeps no messages on a server: a message reaches this phone from a member's node that has it, when Vox is open or syncing and that node is online, and you read messages posted from when you joined onward. | | H-9, R2 |
 | Eyebrow | ROOM LINK | | W-5 |
-| Link | the room link (SF Mono) with **Copy** and "Send the passphrase another way." | | W-5, R-4 |
-| Destructive | **Leave Room…** with a confirmation that says what leaving does | | E-5; question Q16 |
+| Link | the room link (SF Mono), its QR code, **Copy** and **Share…**, and "Send the passphrase another way." | The QR code is for another phone to scan (S28); it never holds the passphrase | W-5, R-4, R7 |
+
+There is no per-room delivery or alert claim (R2, R3).
 
 **Reused.** The inspector's member rows, trust glyphs and "says it runs on" words
 (`MainWindow.swift`), and the node card (`KeyringCard.swift`, `NodeCard.swift`). **New.** The
-delivery and alerts section.
+delivery sentence and the room link's QR.
 
 ### S9. Trust a node
 
 **Purpose.** Accept a trust offer, or trust a member from its card: K-16's second entry point,
-with the keyring passphrase gate (K-11–K-13, IO-13).
+with the keyring passphrase gate (K-11–K-13, IO-13). The phone grants read only (R3).
 
 ![S9 Trust a node](ios-app-screens/09-trust.svg)
 
@@ -357,8 +421,8 @@ with the keyring passphrase gate (K-11–K-13, IO-13).
 | Name it presents | Name it presents: ann | | K-3 |
 | Eyebrow, field | ALIAS · pre-filled with the presented name, editable | | K-3, K-16 |
 | What trusting does | Trusting ann: it may read what you write in every room you share, now and later; you read what it writes once it trusts you too. Removing it undoes this. (The Mac's sentence without its services clause, since the phone binds no service.) | | E-5, Mac `Keyring.swift` `trusting(_:)` |
-| Grant | Grant: read (no read + drive choice: this phone has no Sessions to drive) | | K-14, K-16; question Q5 |
-| Compare | **Compare…** opens the field "Their fingerprint, pasted or typed", or **Scan**; as it is typed: "So far matches 4 of 13 groups."; a match: "✓ Matches ann's fingerprint, all 13 groups."; a mismatch: "✕ Group 5 does not match: you have q7rt, ann's is 2ail. This is not the node you were given: do not trust it." | | K-5, Mac `CompareField`; question Q17 |
+| Grant | Grant: read | No read + drive choice: this phone has no Sessions to drive | K-14, K-16, R3 |
+| Compare | **Compare…** opens the field "Their fingerprint, pasted or typed" with **Scan** (S28); as it is typed: "So far matches 4 of 13 groups."; a match: "✓ Matches ann's fingerprint, all 13 groups."; a mismatch: "✕ Group 5 does not match: you have q7rt, ann's is 2ail. This is not the node you were given: do not trust it." | | K-5, R7, Mac `CompareField` |
 | Keyring window | when closed: "keyring: locked" and "Type your identity passphrase to trust ann." with a secure field; when open: "keyring: open, 23m left" and no field | Asks only for a keyring change; device unlock does not open it | K-9 (ADR-042 TR-9 words), K-11–K-13, IO-13 |
 | Buttons | Cancel · Trust | | |
 | Wait, result | Trusting ann… then "You now trust ann." | | E-5 |
@@ -366,33 +430,33 @@ with the keyring passphrase gate (K-11–K-13, IO-13).
 
 For a node made with no passphrase, no passphrase is asked (K-11).
 
-**Reused.** `Keyring.swift`'s trust words and gate, `Offers.swift`'s offer words.
-**New.** Scan in Compare.
+**Reused.** `Keyring.swift`'s trust words and gate, `Offers.swift`'s offer words,
+`CompareField.swift`'s comparison words. **New.** Scan in Compare.
 
 ### S10. You
 
 **Purpose.** The one node this app acts as, and the places that change what it shares: keyring,
-computers, alerts (E-4, K-9).
+computers, alerts, and erasing it (E-4, K-9, R3, R8).
 
 ![S10 You](ios-app-screens/10-you.svg)
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
 | Title | You | | |
-| Node | iphone, "Ready", with the fingerprint card, the QR code, **Copy Fingerprint**, **Share…** | | K-1, E-4 |
+| Node | iphone, "Ready", with the fingerprint card, the QR code, **Copy Fingerprint**, **Share…** | | K-1, E-4, R7 |
 | Keyring window | keyring: locked; a trust change will ask for your passphrase · or · keyring: open, 23m left | | K-9 (ADR-042 TR-9 words) |
-| Rows | **Keyring** "4 nodes" · **Computers** "studio: kept current" · **Alerts while closed** "On" or "Off" | Push S11, S13, S14 | |
-| Eyebrow, text | HOW MESSAGES REACH THIS PHONE · Vox keeps no messages on a server. While this phone is closed, a message waits with an always-on member of the room, if it has one, and reaches this phone when you open Vox; otherwise it waits until this phone and a member that has it are open at the same time. | | IO-5, H-9 |
+| Rows | **Keyring** "4 nodes" · **Computers** "studio: kept current", or a badge "1" and "mini waits for your review" · **Alerts while closed** "On", "Off" or "▲ alerts off; open Vox to sync" | Push S11, S13, S14 | R3 |
+| Eyebrow, text | HOW MESSAGES REACH THIS PHONE · the sentence of S8 | | H-9, R2 |
 | Version | Vox 0.5.0 (build 17) | | IO-8 |
+| Destructive button, last | **Erase This Phone's Node…** | Opens S27 | R8 |
 
-There is no Sign Out on the phone in v0.5.0: the phone holds one node and deleting the app deletes
-it (question Q24).
+There is no Sign Out: the phone holds one node, and Erase is how it is given up (R8).
 
 **Reused.** The fingerprint card and the keyring window words. **New.** The screen.
 
 ### S11. Keyring
 
-**Purpose.** The nodes this node trusts, with Remove (K-6, M-16).
+**Purpose.** The nodes this node trusts, with Rename and Remove (K-6, M-16).
 
 ![S11 Keyring](ios-app-screens/11-keyring.svg)
 
@@ -402,14 +466,16 @@ it (question Q24).
 | Row | alias, fingerprint art, short fingerprint, grant `read`, and, for a computer's node, "kept current by studio" | Tap: the node's card | K-14, M-16, IO-17 |
 | Empty | This node trusts no one yet: nobody can read what you write until you trust them. | | Mac `Keyring.swift` |
 | Swipe | **Rename…** · **Remove…** | Rename asks for the new alias; Remove confirms with "Removing ann: it reads nothing you write from now on, and you read nothing it writes. What it already read stays read. Your sender key is rotated, and everyone you still trust is re-keyed." Both pass the passphrase gate | K-6, E-5, K-11 |
-| Add | none on the phone: trust is reached from an offer or a member (K-5) | | K-20; question Q5 |
+| Add | none on the phone: trust is reached from an offer or a member (K-5) | | K-20, R3 |
 
 **Reused.** `Keyring.swift` words and gate. **Adapted.** A list with swipe actions.
 
 ### S12. Review a computer's nodes
 
 **Purpose.** Once a computer has approved this phone (H-14), the phone reviews that computer's
-authenticated node names and fingerprints once, and trusts them to read (IO-17, H-15).
+authenticated node names and fingerprints once, and trusts them to read (IO-17, H-15). The
+passphrase is typed here once; the computer's later additions and removals apply without asking
+(R3).
 
 ![S12 Review a computer's nodes](ios-app-screens/12-computer-review.svg)
 
@@ -419,9 +485,9 @@ authenticated node names and fingerprints once, and trusts them to read (IO-17, 
 | Lead | studio approved this phone. Its agent nodes now let this phone read and drive their Sessions. Review the nodes studio lists, then trust them to read what you write. | | IO-17 |
 | Computer | studio, its fingerprint card | | IO-17 |
 | Eyebrow | NODES STUDIO LISTS | | |
-| Node row | the name its owner gave it, fingerprint art and grouped fingerprint | | IO-17, H-15 |
+| Node row | the name its owner gave it, fingerprint art and grouped fingerprint | | IO-17, H-15, K-3 |
 | What trusting does | Trusting these nodes lets each read what you write in every room you share with it, now and later. They get read only: this phone has no Sessions, so there is nothing on it to drive. studio keeps this list current: a node it adds is trusted, a node it removes is removed, and a replaced fingerprint is a new node. Your aliases are kept. | | IO-17, E-5 |
-| Keyring gate | as S9 | | K-11–K-13; question Q6 |
+| Keyring gate | "Type your identity passphrase to trust studio's nodes." and a secure field; not asked again for studio's later changes | | K-11–K-13, R3 |
 | Buttons | Not Now · Trust These Nodes | | |
 | Result | You now trust studio's 3 nodes. Pending: claude@studio is not Ready on studio yet. | | IO-17 "report incomplete application truthfully" |
 
@@ -432,7 +498,8 @@ screen.
 ### S13. Computers
 
 **Purpose.** The computers that have delegated to this phone, the state of each list, and what is
-pending (IO-6, IO-17, H-15, H-16).
+pending (IO-6, IO-17, H-15, H-16). A computer's approval first shows here and as a badge on You
+(R3).
 
 ![S13 Computers](ios-app-screens/13-computers.svg)
 
@@ -442,7 +509,7 @@ pending (IO-6, IO-17, H-15, H-16).
 | Lead | A computer you approve this phone on lets this phone read and drive its agents' Sessions. Its own app's node is never included. | | IO-17 |
 | Row, approved and reviewed | studio · "3 nodes · kept current" | Push the node list (S12 layout, without the review buttons) | IO-17 |
 | Under it, the list's changes | STUDIO'S LIST, KEPT CURRENT · "added omp@studio · 2 Dec" · "renamed codex-old to codex@studio · 1 Dec" · "claude@studio replaced: shown as a new node · 30 Nov" · "removed …" | | IO-17 |
-| Row, waiting for review | ▲ mini approved this phone · Review its nodes before they can read what you write · **Review** | Push S12 | IO-17; question Q7 |
+| Row, waiting for review | ▲ mini approved this phone · Review its nodes before they can read what you write · **Review** | Push S12 | IO-17, R3 |
 | Row, pending | laptop · "1 change pending: laptop is off; it applies when laptop is back" | | IO-17 |
 | Row, removed | ✕ studio removed this phone (see S19) | | IO-17 |
 | Empty | No computer has approved this phone. To steer a computer's agents from here, approve this phone on that computer with this phone's fingerprint (You). | | H-14 |
@@ -451,58 +518,59 @@ pending (IO-6, IO-17, H-15, H-16).
 
 ### S14. Alerts while closed
 
-**Purpose.** Turn alerts on knowing what that reveals, see which rooms cannot alert, and see the
-senders' state (IO-10, IO-11, H-13).
+**Purpose.** Turn on the local "New activity" alert knowing exactly what it can and cannot do
+(R1, H-13). There is no server, no push, no registration and no per-room switch (R1, R3).
 
 ![S14 Alerts](ios-app-screens/14-alerts.svg)
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
 | Title | Alerts while closed | | |
-| What it is | When Vox is closed, iOS stops it and nothing syncs. An always-on member node can then send this phone a generic alert, "New activity", when a room it is in gets a post. The alert never says which room, who, or what. Opening Vox syncs, and a room may still wait for a member. | | IO-10, IO-5 |
-| What it reveals | The always-on member that sends alerts learns this phone's alert registration and when each alert is sent. Apple learns when an alert is sent to this phone. Neither learns a room's name, a sender or a message. | Said before the switch is turned on | IO-11, H-13 |
-| Switch | Alerts while closed | Off → on asks iOS's permission once (system dialog), then registers with each sender | IO-10, IO-11 |
-| Eyebrow | SENDERS | | |
-| Sender row | relay · fingerprint art · "registered" · or "not registered: <vox-core sentence>" · or "registration pending: relay is not reachable yet" | | IO-11 "observed sender failures described truthfully" |
-| Eyebrow | ROOMS | | |
-| Room row | family · "alerts while closed" · or · ▲ release · "no alerts while closed" | Tap: S8 | IO-11, H-13 |
-| Footer | A room without an always-on member of the publisher's says "no alerts while closed" until its operator admits one. Joining on this phone never adds one. | | IO-11 |
+| What it is | When you leave Vox, iOS stops it. iOS may wake Vox for a short time now and then; if this phone is unlocked then, Vox syncs your rooms and, if a member posted something new, shows "New activity". The alert never says which room, who, or what. | | R1 |
+| Eyebrow, limits | WHAT IT CANNOT DO | | R1 |
+| Limit 1 | iOS decides when, and whether, Vox wakes: it may be hours apart, or not at all. Vox cannot choose a time. | | R1 |
+| Limit 2 | After you swipe Vox away in the app switcher, iOS never wakes it until you open it again. | | R1 |
+| Limit 3 | While this phone is locked, Vox cannot open its data, so it syncs nothing and shows nothing. | | R1, IO-13 |
+| Limit 4 | No server is involved and nothing is sent to make an alert: a new message reaches this phone only from a member's node that has it and is online when Vox syncs. | | R1, R2 |
+| Switch | Alerts while closed | Off → on asks iOS's notification permission once (system dialog), then asks iOS for background refresh | R1 |
+| Background App Refresh off (iOS setting) | ▲ Background App Refresh is off for Vox, so iOS never wakes it. · **Open Settings** | Opens iOS Settings › Vox | R1 |
+| Low Power Mode on | ▲ Low Power Mode is on: iOS wakes no app in the background until it is off. | | R1 |
 
-There is no per-room switch (question Q23).
-
-**New.** The screen. The Mac's `Notify.swift` posts local notifications and has no equivalent.
+**New.** The screen. The Mac's `Notify.swift` posts local notifications for its own reasons and
+has no equivalent screen.
 
 ### S15. Alerts are off
 
 **Purpose.** With iOS notification permission denied, say so once and offer Settings, without
-asking again and again (IO-10, H-13).
+asking again and again (R1 keeps this guidance, H-13).
 
 ![S15 Alerts are off](ios-app-screens/15-alerts-off.svg)
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
-| Banner on S14 and a line on S10 | ▲ alerts off; open Vox to sync | | IO-10 exact words |
-| Explanation | iOS has notifications for Vox turned off, so this phone gets no "New activity" alert while Vox is closed. Your rooms are not affected: open Vox to sync. | | IO-10 |
-| Button | Open Settings | Opens iOS Settings at Vox's notification settings; Vox asks nothing again | IO-10 |
-| Switch | Alerts while closed, off; turning it on while permission is denied shows this screen instead of a prompt | | IO-10 |
+| Banner on S14 and the row on S10 | ▲ alerts off; open Vox to sync | | R1 |
+| Explanation | iOS has notifications for Vox turned off, so this phone shows no "New activity" alert. Your rooms are not affected: open Vox to sync. | | R1 |
+| Button | Open Settings | Opens iOS Settings at Vox's notification settings; Vox asks nothing again | R1 |
+| Switch | Alerts while closed, off; turning it on while permission is denied shows this screen instead of a prompt | | R1 |
 
-Nothing in a room says the room is broken because alerts are off (IO-10).
+Nothing in a room says the room is broken because alerts are off.
 
 **New.** The screen.
 
-### S16. "New activity" on the Lock Screen
+### S16. "New activity", a local alert
 
-**Purpose.** What a closed phone shows when an always-on member sends an alert (IO-10, H-12,
-H-13).
+**Purpose.** What the phone shows when a background sync, while the phone was unlocked, found a
+new message from another member (R1). Vox posts it itself; nothing is pushed.
 
 ![S16 New activity](ios-app-screens/16-new-activity.svg)
 
 | Element | Words | Governs |
 |---|---|---|
-| Notification | Vox · New activity | IO-10 |
-| Actions | none: no reply, no approve, no preview, on a locked phone or an unlocked one | IO-10 |
-| Tap | iOS asks for device unlock; Vox opens at S4 with "Syncing…" (question Q12) | IO-10 |
-| Grouping | iOS groups them under Vox; Vox sets no thread or room (the push carries none) | IO-10, R-10 |
+| Notification | Vox · New activity | R1, R-10 |
+| Actions | none: no reply, no approve, no preview | R1 |
+| When | only after a background sync that found new messages from other members; never for read records, this node's own posts or coordination traffic | R1, RR-4, R-8 |
+| Tap | if the phone is locked by then, iOS asks for device unlock; Vox opens at Rooms with "Syncing…" | R3 |
+| Grouping | one alert replaces the last; Vox sets no room or thread | R-10 |
 
 **New.**
 
@@ -515,23 +583,22 @@ Session inside a room (LY-1, LY-3, CL-2).
 
 | Where | Words | Does | Governs |
 |---|---|---|---|
-| Rooms (S4) | the room's mark `@!`, the badge in `accent`, the preview "a Session needs you" or "2 Session requests need you" | Tap opens the waiting Session (question Q2) | CL-2, MK-1 |
-| Room's tab row, under the title | **General**, then one tab per open Session this node may drive, labelled by the node's alias (and the Session's name when the node has several): "! codex@studio · waiting on you", "claude@studio"; then **Ended ▾** | A tab shows that Session (S18); General shows the room | LY-1, LY-3, Mac `RoomTabs` |
+| Rooms (S4) | the room's mark `@!`, the badge in `accent`, the preview "a Session needs you" or "2 Session requests need you" | Tap opens the room at General, the waiting tab marked | CL-2, MK-1, LY-4, R3 |
+| Room's tab row, under the title | **General**, then one tab per open Session this node may drive, labelled by the node's alias (and the Session's name when the node has several): "! codex@studio · waiting on you", "claude@studio"; then **Ended ▾** | A tab shows that Session (S18); General shows the room | LY-1, LY-3, R3, Mac `RoomTabs` |
 | Ended menu | Ended (2 on this page) · Next history page · each ended Session's label | Shows an ended Session's transcript, read only | SE-5, LY-3 |
 | More open Sessions | Open Sessions › More open Sessions | Pages the list, bounded and lazy | IO-19 |
 | A Session this node cannot drive | no tab (CL-3); in General its opening is not drawn (LY-4) | | CL-3 |
 | No Session to drive | no tab row at all | | LY-1 |
 
-**Reused.** `RoomTabs` (`Sessions.swift`) words and order; its horizontal `ScrollView`
-without AppKit scroller arithmetic. **New.** Tapping a room row that waits only on a Session goes
-straight to it.
+**Reused.** `RoomTabs` (`Sessions.swift`) words and order; its horizontal `ScrollView` without
+AppKit scroller arithmetic.
 
 ### S18. A Session
 
 **Purpose.** Read the transcript, and approve or reject, answer, type a prompt, or interrupt: the
 five controls of IO-19 (read the transcript is the fifth), and no others (H-19).
 
-![S18 A Session](ios-app-screens/18-session.svg)
+![S18 A Session](ios-app-screens/18-session.svg) ![S18 A Session, light](ios-app-screens/18-session-light.svg)
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
@@ -542,17 +609,17 @@ five controls of IO-19 (read the transcript is the fifth), and no others (H-19).
 | Approval card | eyebrow **APPROVAL**, what it asks ("Run: git push origin release/v0.5.0-beta.1"), **Approve** · **Reject**, field "Why (optional, told to the model)" | Approve or reject; the outcome replaces the buttons: "approved here", "rejected here", "answered in the terminal: approved", "answered in Vox by robert-mac: approved", "expired: the session moved on before an answer" | DR-1.4, DR-4, Mac `RequestView` |
 | Question card | eyebrow **QUESTION**, each part's text and its options as buttons; **Send answers** for several parts | Answers | DR-1.5, Mac `RequestView` |
 | Wait | Sending your answer… | | Mac `RequestView` |
-| Composer | the field "Prompt to codex@studio", **Send**; above it, **Interrupt** | Send types the text into the session as its operator; Interrupt interrupts the turn it is running | DR-1.2, DR-1.3 (Esc only) |
-| A prompt beginning with "/" | refused before sending: "Slash commands are sent from a computer." | | IO-19; question Q13 |
+| Composer | the field "Prompt to codex@studio", **Send**; above it, **Interrupt** | Send types the text into the session as its operator, exactly as typed: a prompt that begins with "/" is sent as typed and the harness may run it as a command; there is no slash-command menu. Interrupt interrupts the turn it is running | DR-1.2, DR-1.3 (Esc only), R9 |
 | Waits | Sending to codex@studio… · Interrupting codex@studio… | | Mac `SessionComposer` |
 | Outcomes | "codex@studio · release-notes · 3f0c25bf: …" (vox-core's words), "not delivered to …: …", "not sent to …: …", "no answer from …: it may or may not have been delivered" with the text kept in the field | Never resent by itself | DR-6, D13, Mac `driveResult` |
 | No drive | "Only members codex@studio trusts with drive see inside this Session." | | CL-3, Mac `Timeline` |
-| Absent | Stop, the paperclip, slash commands, receiving files | not shown, not greyed | IO-19 |
+| Absent | Stop, the paperclip, receiving files | not shown, not greyed | IO-19 |
 
 **Reused.** `SessionEntryRow` and `PagedSemanticText` (`Sessions.swift`), `RequestView`
 (`SessionDrive.swift`) as is, `SessionPages.swift` as is (Foundation only), and
-`SessionComposer` without the paperclip, Stop and slash commands, its `.onExitCommand` replaced by
-the Interrupt button. **New.** The slash refusal.
+`SessionComposer` without the paperclip and Stop, its `.onExitCommand` replaced by the Interrupt
+button. Its `/`-prefix routing to a slash command is not used: the phone sends every prompt as
+text (R9).
 
 ### S19. Removed: what the phone shows after Remove Phone
 
@@ -565,121 +632,278 @@ see this; it is drawn for the case where the person removed a phone they still h
 | Where | Words | Governs |
 |---|---|---|
 | Computers (S13), the removed computer's row | ✕ studio removed this phone on 7 Dec at 14:02. | IO-17 |
-| Under it | Its nodes and every computer studio is paired with no longer let this phone read or drive. Live drive stopped, and Session keys were changed. Alerts from its always-on members stopped. Approving this phone again needs a fresh approval on a computer. What this phone already read stays here. | IO-17, SC-2b, E-5 |
+| Under it | Its nodes and every computer studio is paired with no longer let this phone read or drive. Live drive stopped, and Session keys were changed. Approving this phone again needs a fresh approval on a computer. What this phone already read stays here. | IO-17, SC-2b, E-5 |
 | Applied versus pending | Applied on: studio, laptop. Pending: mini is off; it applies when mini is back. (from what the phone observes; "Not known yet" when it has not heard) | IO-17, K-21 |
-| This phone's own keyring | Your keyring still trusts studio's 3 nodes, so they can still read what you post in rooms you share. **Remove studio's Nodes from Your Keyring…** (passphrase gate) | K-6, K-11; question Q21 |
+| This phone's own keyring | Your keyring still trusts studio's 3 nodes, so they can still read what you post in rooms you share. **Remove studio's Nodes from Your Keyring…** (passphrase gate) | K-6, K-11, R3 |
 | A Session that was open | its tab disappears from the tab row (CL-3); if open on screen, "You no longer have drive for this Session: studio removed this phone." and the composer and cards are gone | SC-2b, CL-3 |
-| Alerts (S14) | sender row "registration removed by the sender"; the switch stays on only for senders that still hold a registration | IO-17 |
 | Rooms | unchanged: room membership is separate; nothing is evicted | IO-17 |
 
 **New.** The screen state.
+
+### S20. New room
+
+**Purpose.** Create a room on the phone, with its shared name, a passphrase or none, and the
+anchors the person gives (R5, IO-14: no nearby search).
+
+![S20 New room](ios-app-screens/20-new-room.svg)
+
+| Element | Words | Does | Governs |
+|---|---|---|---|
+| Sheet title | New room | | Mac `RoomForm` |
+| Field | placeholder "Its name, as every member sees it" | One DNS label, case-folded; vox-core refuses others | R-1, R-2 |
+| Secure field and hint | A passphrase for the room: send it another way than its link. | | R-4, Mac `RoomForm` |
+| When empty | No passphrase: anyone with the link can join. | | Mac `RoomForm` |
+| Eyebrow | ANCHORS (OPTIONAL) | | Mac `RoomAnchorSearch` |
+| Explanation | Directly reachable peers need no anchor. Give the fingerprints and addresses of the anchors you want this room to use. | | ADR-012, IO-14 (the Mac's sentence without its nearby search) |
+| Field and button | placeholder "fingerprint@address or host:port" (SF Mono) · **Resolve**, then **Keep for This Room** | Adds the anchor to the room's list; each kept anchor has **Remove** | Mac `RoomAnchorSearch` |
+| Preview | Room anchors in this link: relay (k7d2…@vox.example.net:7443) · or · The room link will carry no room anchors. | | Mac `RoomAnchorSearch` |
+| With no anchor | With no anchor, a member reaches this room only when it can reach this phone directly, which a phone on a cellular network rarely allows. | Said, never refused | ADR-012 ("say truthfully what that costs") |
+| Buttons | Cancel · Create | | Mac `RoomForm` |
+| Wait | Creating the room… | | Mac `RoomForm` |
+| Refusal | vox-core's sentence, for example R-3's name clash | The sheet keeps what was typed | E-7, R-3 |
+| After creating | the room opens (S6) with a card at the top of General: the room link, its QR code, **Copy** and **Share…**, and "Send the passphrase another way." | | W-5, R-4 |
+
+**Reused.** `RoomForm` words for creating, and `RoomAnchorSearch`'s choice, kept list and preview
+words (`Network.swift`) without **Search Nearby Now**. **New.** The cellular sentence.
+
+### S21. The Room menu
+
+**Purpose.** The Mac's Room menu, on the phone (R5): every room action of ADR-014 M-21, with the
+Mac's words.
+
+![S21 Room menu](ios-app-screens/21-room-menu.svg)
+
+| Item | Does | Governs |
+|---|---|---|
+| Room Details | S8 | |
+| Copy Room Link | Copies the link; says "Room link copied. Send the passphrase another way." | M-21, W-5 |
+| Mark Room as Read | As S4's swipe | R-8a |
+| Rename… | S22 | M-21, R-1 |
+| Retention… | S23 | M-21, R-7 |
+| Admins… | S24 | M-21 |
+| Leave… | S25 | M-21 |
+| End for Everyone… | S25; shown to everyone, and says why when this node may not end the room | M-21, LY-9 |
+
+New Room… and Join Room… are on Rooms' `+` (S4). The Mac's family LAN items are absent (R4).
+Pause…, Resume…, Remove or Readmit Member… and Anchors… are on the Mac's built Room menu but not
+in M-21: question QA.
+
+**Reused.** `Commands.swift`'s Room menu items and order. **Adapted.** A system `Menu` on the
+room's `⋯` button.
+
+### S22. Rename
+
+![S22 Rename](ios-app-screens/22-rename.svg)
+
+| Element | Words | Governs |
+|---|---|---|
+| Sheet title | Rename the room | Mac `RenameSheet` |
+| Field | placeholder "Its new name", filled with the current name | R-2 |
+| Effect | Every member sees the new name, in their sidebar and in every address of the room's services. Only the room's creator or an admin may rename it. | E-5, Mac `RenameSheet` |
+| Buttons | Cancel · Rename | |
+| Refusal | vox-core's sentence (not the creator or an admin; a name clash, R-3) | E-7 |
+
+No passphrase is asked (ADR-028 K-11; the Mac asks none). **Reused.** `RenameSheet`'s words.
+
+### S23. Retention
+
+![S23 Retention](ios-app-screens/23-retention.svg)
+
+| Element | Words | Governs |
+|---|---|---|
+| Sheet title | Retention | Mac `RetentionSheet` |
+| Picker | Keep messages: 1 day · 7 days · 30 days · 1 year · forever | R-7 |
+| Effect, unchanged | This room keeps messages for 7 days. Choose another to change it. | E-5 |
+| Effect, shorter | Every member deletes each message, with the files it shared and their previews, 1 day after it was sent, and older ones at once. What is deleted cannot be read or opened again. | E-5 |
+| Effect, forever | Every member keeps every message, the files it shared and their previews, for good. | E-5 |
+| Button | Set message retention | |
+| Eyebrow, text | SESSION STEPS · A step is one thing an agent did in its Session: a message, a command it ran, or a file it edited. By default, steps last for two days or the message lifetime, whichever is shorter. | ADR-031 SA-9 |
+| Picker and status | Room keeps steps · This node keeps steps · "Room step rule: 2 days. This node keeps steps for 2 days; message retention may shorten this." | |
+| Button | Set Session step retention | |
+| Wait, refusal | Reading Session step retention… · vox-core's sentence with **Retry** | E-7 |
+
+No passphrase is asked (ADR-010 AR-28 as amended). **Reused.** `RetentionSheet`'s words and
+order, in a grouped form.
+
+### S24. Admins
+
+![S24 Admins](ios-app-screens/24-admins.svg)
+
+| Element | Words | Governs |
+|---|---|---|
+| Sheet title | Admins | Mac `AdminsSheet` |
+| Lead | An admin may end the room and set its retention. | |
+| Rows | robert-mac · creator · codex@studio · admin with **Remove Admin** | |
+| Add | **Make a Member Admin** (a menu of members) | |
+| Confirmation | Make ann an admin? An admin can end this room for everyone and change its retention. · Cancel · Make Admin | E-5 |
+| Pages, waits | First Page · Next Admins · Reading admins… · Reload Admins | |
+
+**Reused.** `AdminsSheet`'s words.
+
+### S25. Leave, and End for Everyone
+
+![S25 Leave and End](ios-app-screens/25-leave-end.svg)
+
+| Element | Words | Governs |
+|---|---|---|
+| Leave, title | Leave this room? | Mac `LeaveSheet` |
+| Leave, effect | You leave at once: this node stops reading and posting here, and the room is gone from this list. The other members are told as they are reached, and go on without you; to come back you need its link and passphrase again. | E-5 |
+| Leave, what goes with it | Your services offered here go with it: 2 shared files. | E-5, Mac `LeaveSheet` |
+| Leave, buttons | Cancel · Leave (destructive); for the creator or an admin also End for Everyone | |
+| End, title | End this room for everyone? | Mac `EndRoomSheet` |
+| End, effect | Every member's copy of the room is deleted, and no one can post in it again. | E-5 |
+| End, buttons | Cancel · End for Everyone (destructive) | |
+| End, wait | Checking whether you are this room's creator or an admin… | |
+| End, refusal | Only this room's creator or an admin can end it for everyone. | LY-9 |
+
+**Reused.** `LeaveSheet` and `EndRoomSheet` words.
+
+### S26. Files
+
+**Purpose.** Send and receive files in a room (R4, ADR-028 §5): attach with a note and To:,
+progress, verification, Quick Look and saving a copy.
+
+![S26 Files](ios-app-screens/26-files.svg) ![S26 Share a file](ios-app-screens/26-share.svg)
+
+| Element | Words | Does | Governs |
+|---|---|---|---|
+| Paperclip menu | Photos… · Files… | The system photo picker or file importer (files and folders) | F-1 |
+| Share sheet, title | Share menu.pdf | | Mac `Attach.swift` |
+| Fields | Note (optional) · To: "For the whole room." or "For the members ticked; the room sees it too." · Urgent | The note, addressees and urgent flag travel in the share itself | F-1, W-4 |
+| Buttons | Cancel · Share | Posts the announcement; the phone hashes and serves the file | F-1, F-2 |
+| This node's own share | the card, then "Served from this phone while Vox is open: members pull it then." and `pulled by ann · read by ann, bea` | | F-2 (phone), F-7 |
+| Pulling | a progress bar and "1.2 MB of 2.4 MB" | Pulled automatically when addressed to this node or to no one and the sharer is in the keyring | F-3 |
+| Waiting | Waiting for ann to come online. | | F-3 |
+| Failed | ✕ Not pulled: <vox-core's sentence> · **Try Again** | | E-7 |
+| Not in keyring | From a node not in your keyring · **Trust…** · **Download Anyway** | | K-5, F-3 |
+| Addressed to others | Addressed to bea · **Download** | | F-3 |
+| Pulled, its size and SHA-256 matched | the thumbnail (F-9) or file glyph, name, size and note; **Quick Look** · **Save a Copy…** (no state words: E-2 keeps "verified" out of what a client says) | Quick Look opens only a copy whose size and SHA-256 matched the announcement; Save a Copy… opens the system share sheet and file exporter, which ask where | F-4, F-11, ADR-020 11.4 |
+| Details | SHA-256 … · Shared by ann (fingerprint) | | Mac `FileCard` |
+| Expiry | the card's copy, thumbnail and preview are deleted with the message | | F-5 |
+
+**Reused.** `FileCard`'s states and words (`MainWindow.swift`) and `Attach.swift`'s words, with
+"Show in Finder" dropped. **New.** The paperclip menu, and the phone's serving sentence: a phone
+runs no daemon, so it serves its share only while Vox is open (see the amendments below).
+
+### S27. Erase This Phone's Node
+
+**Purpose.** Give the phone's node up: delete it and its rooms from the phone, after a confirmation
+(R8).
+
+![S27 Erase](ios-app-screens/27-erase.svg)
+
+| Element | Words | Governs |
+|---|---|---|
+| Confirmation title | Erase node iphone from this iPhone? | R8 |
+| Effect | This deletes the node's identity, its keyring, its rooms and every message and file in them from this iPhone. There is no backup and it cannot be undone. Members keep what you posted, and are not told: this node simply stops answering. On each computer that approved this phone, Remove Phone; people who trust this node should remove it from their keyrings. | E-5, K-8, IO-17 |
+| Buttons | Cancel · Erase This Phone's Node (destructive) | |
+| Wait | Erasing node iphone… | |
+| After | Vox starts again at Welcome (S1) | |
+| Refusal | vox-core's sentence, with what was and was not deleted | E-7 |
+
+No passphrase is asked: it is neither attaching nor a keyring change (K-11). **New.**
+
+### S28. Scan a QR code
+
+**Purpose.** Read a room link (S5) or a fingerprint (S9) from a QR code (R7).
+
+![S28 Scan](ios-app-screens/28-scan.svg)
+
+| Element | Words | Governs |
+|---|---|---|
+| First scan | iOS's camera permission dialog, with Vox's purpose string: "Vox uses the camera only to read a QR code: a room link or a fingerprint. Nothing is recorded or sent." | R7 |
+| Scanner | the camera, a frame, the title "Scan a room link" or "Scan a fingerprint", "Hold the QR code inside the frame.", **Cancel** | R7 |
+| Read | the field fills and the scanner closes | |
+| Not what was asked | This QR code is not a room link. · This QR code is not a fingerprint. | E-7 |
+| Camera denied | The camera is off for Vox. Paste or type instead, or turn the camera on in Settings. · **Open Settings** | R7 |
+
+A QR code never fills the passphrase field (IO-13). **New.**
 
 ## What is reused from `apps/macos/Vox`, adapted, or new
 
 | Mac source | On the phone |
 |---|---|
-| `Theme.swift`, generated `VoxTokens` from `assets/theme/vox-tokens.json` | Reused: the same generator and token names; the AppKit pieces (`NSFont`, accessibility display options) become their UIKit equivalents |
+| `Theme.swift`, generated `VoxTokens` from `assets/theme/vox-tokens.json` | Reused: the same generator and token names, with the light values below; the AppKit pieces (`NSFont`, accessibility display options) become their UIKit equivalents |
 | `Timeline.swift` (`TimelineItem`, `TimelineTime`, `FfiSessionGapStatus` words) | Reused; its `NodeModel` extension is the phone's own model over `VoxNode` |
-| `MainWindow.swift` `RoomRow`, `RoomTime`, `MessageRow`, `ThreadSummaryLine`, empty room state, inspector member rows | Adapted to iOS `List` rows and pushed screens |
+| `MainWindow.swift` `RoomRow`, `RoomTime`, `MessageRow`, `ThreadSummaryLine`, `FileCard`, empty room state, inspector member rows | Adapted to iOS `List` rows, cards and pushed screens |
 | `Composer.swift` `ComposerInput.tokens`, `ComposerAddress` | Reused; the popover becomes a `Menu`; `ShiftReturnAddsLine` (AppKit) is not used |
+| `Attach.swift` | Words reused in the phone's share sheet |
 | `Sessions.swift` `RoomTabs`, `SessionEntryRow`, `PagedSemanticText` | Reused with AppKit removed |
-| `SessionDrive.swift` `RequestView`, `SessionComposer`, `driveResult` words | `RequestView` reused as is; `SessionComposer` adapted to the IO-19 subset |
+| `SessionDrive.swift` `RequestView`, `SessionComposer`, `driveResult` words | `RequestView` reused as is; `SessionComposer` adapted to the IO-19 subset, every prompt sent as text (R9) |
 | `SessionPages.swift` | Reused as is |
 | `Keyring.swift`, `KeyringCard.swift`, `NodeCard.swift`, `Offers.swift`, `CompareField.swift` | Words, comparison and passphrase gate reused; views adapted to sheets and swipe actions |
-| `Commands.swift` `RoomForm` (join) | Adapted to a sheet |
+| `Commands.swift` Room menu, `RoomForm`, `RenameSheet`, `RetentionSheet`, `AdminsSheet`, `LeaveSheet`, `EndRoomSheet` | Items and words reused; sheets adapted to iOS sheets and confirmation dialogs |
+| `Network.swift` `RoomAnchorSearch` | Given anchors and preview reused; nearby search dropped (IO-14) |
 | `RootView.swift` (welcome, new node, unlock) | Words adapted to a phone's single node |
 | `ComputerTrust.swift` | Not reused: it is daemon-to-daemon computer pairing (ADR-035), which the phone does not do |
 | `RoomAsk.swift` | Not reused: it is the "which room is this repo in?" dialog (ADR-031 RM), which a phone never meets. The ask of H-8 is an agent-comms `ask` message, new on the phone |
-| `Notify.swift` | Not reused: local notifications; the phone shows only the remote "New activity" |
-| New on the phone | privacy cover; QR show and scan; the ask card and answer composer; delivery and alerts section; Computers and computer review; Alerts and Alerts are off; the Lock Screen alert; the Removed state; the slash refusal |
+| `Notify.swift` | Not reused; the phone's one local alert is "New activity" |
+| New on the phone | privacy cover; QR show and scan; the ask card and answer composer; the read-only service card; the delivery sentence; Computers and computer review; Alerts while closed and Alerts are off; the local alert; the Removed state; the phone's serving sentence; Erase |
+
+## Light appearance
+
+The app follows the system's appearance (R6). ADR-028 L-2 makes dark "the default and only
+theme"; for the phone it is to be amended to dark and light, following the system. The token file
+holds dark values only. These light values are a **proposal for the decider** (question QB): the
+same warm greys and ice accent as the dark palette, inverted, with the accent and the warning
+colours darkened until they read on light surfaces. Contrast ratios are WCAG 2 ratios against
+`bg.base` / `bg.panel`.
+
+| Token | Dark (today) | Light | Ratio | Light, Increase Contrast | Ratio |
+|---|---|---|---|---|---|
+| bg.base | `#0c0d0f` | `#f7f5f1` | | `#f7f5f1` | |
+| bg.raised | `#131417` | `#efece6` | | `#efece6` | |
+| bg.panel | `#16171a` | `#eae6df` | | `#eae6df` | |
+| bg.overlay | `#1c1d21` | `#ffffff` | | `#ffffff` | |
+| selection | `#45474f` | `#d6d2ca` (text.primary on it 11.89) | | `#c8c3ba` | |
+| selection.secondary | `#dcd7cf` | `#3b3833` (on selection 7.74) | | `#26231f` (8.92) | |
+| line.hair | `#303137` | `#d4cfc6` | 1.42 / 1.25 | `#6f6a63` | 4.92 / 4.31 |
+| text.primary | `#f0ece4` | `#16171a` | 16.46 / 14.41 | `#000000` | 19.29 / 16.88 |
+| text.secondary | `#a8a299` | `#57524b` | 7.11 / 6.22 | `#3d3934` | 10.52 / 9.21 |
+| text.muted | `#8a857f` | `#6c675f` | 5.15 / 4.51 | `#4f4a44` | 8.05 / 7.05 |
+| accent (ice) | `#5ec8ff` | `#0a5f90` (bg.base on it 6.32) | 6.32 / 5.53 | `#084c75` | 8.38 / 7.34 |
+| accent.hover | `#8fdbff` | `#08507a` | 7.91 / 6.92 | `#063d5c` | 10.54 / 9.23 |
+| accent.deep | `#2fa8f0` | `#1270aa` (bg.base on it 4.92) | 4.92 / 4.30 | `#0a5f90` | 6.32 / 5.53 |
+| attention | `#f2b33d` | `#8f5a00` | 5.31 / 4.65 | `#704600` | 7.52 / 6.58 |
+| danger | `#ff5f3a` | `#b0301a` | 5.87 / 5.14 | `#8f2410` | 7.94 / 6.95 |
+
+In light, as in dark, `accent` is the stronger badge (something waits) and `accent.deep` the
+quieter one. The shape of the token file's light entries (for example `light` and `light_hc`
+beside `hex` and `hex_hc`) is for the story that adds them; the Mac stays dark until ADR-028 L-2
+is amended for it too.
+
+## ADR lines this design needs amended
+
+These follow from the rulings and are listed for ADR-057 Amendment 1 (H-26); this document amends
+none of them.
+
+| Line | Is | Is to become |
+|---|---|---|
+| ADR-057 "What is deliberately not designed here" | The screens are not designed | Points at this document (below) |
+| ADR-057 IO-10, IO-11, H-11–H-13, H-23, SP-5 | Apple push from an always-on member | R1: background refresh and a local alert, no push (H-13 rewritten for S14–S16) |
+| ADR-057 IO-13 | the node stops secret-using work on background | also allows the bounded sync iOS grants in the background while the phone is unlocked (R1) |
+| ADR-057 IO-19 | slash commands stay on desktop; no file exchange named for rooms | a prompt beginning with "/" is sent as typed (R9); rooms send and receive files (R4) |
+| ADR-028 L-2 | dark is the only theme | on the phone, light and dark following the system, with light values in the token file (R6) |
+| ADR-028 L-1b | ⌘+ and ⌘− scale the conversation only | on the phone, Dynamic Type scales every screen (R3) |
+| ADR-028 S-3 | both clients offer copy commands for every service | the phone shows a service read-only, with no commands (R4) |
+| ADR-028 F-2 | the daemon serves a share until it expires | the phone, which runs no daemon, serves its share while Vox is open (R4) |
+| ADR-028 E-4 | Sign Out | on the phone, Erase This Phone's Node instead (R8) |
 
 ## Questions for the decider
 
-Each needs his choice; every screen above is drawn with the recommended default.
+The first draft's 24 questions are answered (R1–R9); each answer is recorded on the screen it
+governs. Two remain.
 
-1. **Q1. The app's top level.** (a) One stack: Rooms is the root, You is a button on it
-   (recommended: it mirrors the Mac's one window, W-1, and a chat app's list). (b) A tab bar:
-   Rooms, Sessions, You. (c) A tab bar: Rooms, Keyring, You.
-2. **Q2. Where a waiting Session takes the person.** (a) Tapping a room whose only wait is a
-   Session opens that Session; otherwise the room opens at General (recommended: fewest taps
-   for IO-1's first purpose; it makes a phone exception to ADR-033 LY-4, "A room MUST open at
-   General"). (b) Always open at General (LY-4), the waiting tab marked. (c) A separate
-   "Waiting" list across rooms (against LY-3's "no list of Sessions").
-3. **Q3. Which asks mark a room.** (a) An `ask` addressed to this node keeps its room marked `@`
-   (`@!` when urgent), in the stronger accent with the ask as its preview, until it is answered,
-   read or not; a room-wide ask is shown as an ask card but marks nothing (recommended: H-8 says
-   "unanswered", and a room-wide ask is not the person's alone; it extends ADR-033 MK-1, which
-   marks only unread). (b) Every unanswered ask, addressed or not. (c) As the Mac does today:
-   only while unread.
-4. **Q4. The Mac and the TUI for Q3.** (a) The same rule on the Mac and in the TUI, in a
-   separate story (recommended: ADR-028 E-1). (b) Phone only.
-5. **Q5. The grant the phone gives.** (a) Read only, with no "read + drive" choice and no Add on
-   the keyring, because the phone has no Sessions (recommended). (b) The full K-16 choice, read or
-   read + drive, as on the Mac.
-6. **Q6. The passphrase for a computer's later list changes.** (a) Asked once, at S12's review;
-   later additions and removals by that computer apply without asking (recommended: IO-17's
-   "without another per-node review", like My Computers between daemons). (b) Each later change
-   waits under the computer's row until the person types the passphrase (K-11 strictly).
-7. **Q7. Where a computer's approval first shows.** (a) A badge on the You button and a row
-   under Computers with Review (recommended: the room list rule of W-2 stays as it is). (b) A row
-   at the top of Rooms. (c) In the room it arrived through, like a trust offer (K-15).
-8. **Q8. How the phone knows which nodes may send alerts.** (a) The fingerprints of the
-   publisher's always-on member nodes are part of the signed app build, shown under Senders
-   (recommended: IO-11 names exactly those nodes, and it adds no announcement to the protocol).
-   (b) A member node says in the room that it sends alerts, and the person confirms it once at
-   S14. (c) The person pastes a sender's fingerprint.
-9. **Q9. What the app calls that node.** (a) "always-on member" (recommended: ADR-057's and
-   RL-4.9's term). (b) "alert sender". (c) Its alias only.
-10. **Q10. When a room "has an always-on member" for H-9's delivery sentence.** (a) Only when
-    one of Q8's senders is a member: the app says "Vox knows of no always-on member" otherwise,
-    which stays true (recommended). (b) A member's own claim in its `hello`. (c) No per-room
-    sentence; one general sentence on You.
-11. **Q11. Files, services and link cards on the phone.** (a) Shown read-only: a file's card with
-    its note and the thumbnail carried in the message, a service's name and sharer, a link card
-    as received; "Open it on a computer"; the phone pulls, forwards and fetches nothing, and its
-    own posts carry no link card (recommended: none is in IO-19's chat list). (b) Pull and Quick
-    Look images and files addressed to the phone. (c) Hide them.
-12. **Q12. What returning shows.** (a) After device unlock or a tapped alert, the screen the
-    person was on, read again; a tapped alert opens Rooms (the push names no room) (recommended).
-    (b) Always Rooms.
-13. **Q13. A Session prompt that begins with "/".** (a) Refused before sending: "Slash commands
-    are sent from a computer." (recommended: IO-19 keeps them on the desktop). (b) Sent as typed
-    text, which the harness may run as a command.
-14. **Q14. The room's tab row on the phone.** (a) LY-1 as on the Mac: General, a tab per
-    drivable open Session, Ended (recommended). (b) General and one Sessions list (ADR-029 CL-2's
-    old shape, removed by LY-3).
-15. **Q15. The words under a post nobody has read.** (a) R-6's words, "only on this machine" and
-    "on N of M members' nodes" (recommended: E-1). (b) "only on this phone".
-16. **Q16. Room actions on the phone.** (a) Join and Leave only; no New Room, Rename, Retention,
-    Admins or End (recommended: IO-18 and IO-19's chat list; Leave because a joined room must be
-    leavable, for instance after an R-3 clash). (b) Join only. (c) The Mac's whole Room menu
-    (M-21).
-17. **Q17. QR codes.** ADR-057's amendment table moves ADR-028 K-1 and K-5's QR display and
-    scanning to v0.5.0 with the iOS app, but no H story builds them. (a) Show this node's
-    fingerprint as QR (S2, S10), scan a fingerprint in Compare (S9) and a room link in Join (S5),
-    under a new story; the camera permission is asked on first Scan (recommended). (b) Show only;
-    no camera. (c) Neither; amend the table to a later release.
-18. **Q18. The node name at first run.** (a) Pre-filled "iphone", editable (recommended). (b)
-    Empty, to be typed. (c) The device's model name.
-19. **Q19. Shapes.** (a) Vox's buttons and cards use the Mac's `VoxButtonStyle` and card
-    outline (radius 5), and the system's chrome (navigation bar, sheets, switches, grouped lists)
-    keeps iOS 27's shapes; the token file gives every colour, face and spacing (recommended: the
-    Mac's style reused, L-1a). (b) Everything in iOS 27's own shapes, capsule buttons included.
-    (c) Everything restyled to radius 5 and 10, the grouped lists and sheets included.
-20. **Q20. Text size.** ADR-028 L-1b scales the conversation only, by ⌘+ and ⌘−. (a) On the phone,
-    Dynamic Type scales every screen as iOS does (recommended: accessibility, and the phone has
-    no ⌘). (b) Dynamic Type scales the conversation only.
-21. **Q21. The phone's own keyring after Remove Phone.** (a) Unchanged, with "Remove studio's
-    Nodes from Your Keyring…" offered (recommended: a keyring change is the person's, K-6, K-11).
-    (b) Removed automatically when the phone learns of the removal.
-22. **Q22. Light mode.** (a) Dark always, whatever the system appearance (recommended: L-2). (b)
-    Follow the system with a light theme, which needs light values in the token file.
-23. **Q23. A per-room alerts switch.** (a) None in v0.5.0: every room a sender holds alerts
-    (recommended: KISS, and IO-11 names none). (b) A switch in S8 that removes the room from the
-    registration.
-24. **Q24. Sign Out on the phone.** (a) None: the phone holds one node, and deleting the app
-    deletes it (recommended). (b) ADR-028 E-4's Sign Out, which on a phone would leave a node on
-    the phone that nothing can choose again.
+1. **QA. The rest of the Mac's built Room menu.** He chose "Everything the Mac's Room menu has".
+   ADR-014 M-21 lists Copy Room Link, Rename…, Retention…, Admins…, Leave and End for Everyone…,
+   which S21–S25 design. The Mac app as built also has Pause…, Resume…, Remove or Readmit
+   Member… and Anchors… in that menu (the family LAN items are excluded by R4). (a) Add those four
+   to the phone, with the Mac's sheets and words (recommended: "everything" reads as the menu he
+   uses). (b) M-21's list only.
+2. **QB. The light values.** (a) Accept the light and Increase Contrast values in
+   [Light appearance](#light-appearance) for the token file (recommended: every text colour reads
+   at 4.5:1 or more on every surface it is drawn on). (b) Adjust them after seeing the light
+   mockups.
 
 ## The amendment ADR-057 is to receive
 
@@ -688,7 +912,8 @@ read:
 
 > The screens are designed in
 > [docs/design/ios-app-screens.md](../design/ios-app-screens.md), approved by the decider on
-> <date> on #1622, with his answers to its questions Q1–Q24. They follow ADR-028.
+> <date> on #1622, with his rulings R1–R9 of Amendment 1 and his answers to its questions QA and
+> QB. They follow ADR-028.
 
 and every answer that differs from a recommended default is to be applied to the screen it names
 before the stories that build that screen start. This document does not amend ADR-057 itself.

@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-label="S2 Your node is made">
-<title>S2 Your node is made</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-label="S2 Your node is ready">
+<title>S2 Your node is ready</title>
 <rect width="390" height="844" fill="#0c0d0f"/>
 <text x="48" y="37" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="start">9:41</text>
 <rect x="296" y="29" width="3" height="4" rx="1" fill="#f0ece4"/>
@@ -45,7 +45,7 @@
 <text x="88" y="221" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">eqob 4mhn rbvk jkhu esac</text>
 <text x="88" y="238" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">jprm ugrc d7ux oo2s 4lok</text>
 <text x="88" y="255" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">pci7 6v3r 6om3</text>
-<rect x="112" y="292" width="166" height="166" rx="5" fill="#f0ece4"/>
+<rect x="112" y="292" width="166" height="166" rx="5" fill="#f0ece4" stroke="#303137" stroke-width="1"/>
 <rect x="162.0" y="300.0" width="6.0" height="6.0" rx="0" fill="#0c0d0f"/>
 <rect x="186.0" y="300.0" width="6.0" height="6.0" rx="0" fill="#0c0d0f"/>
 <rect x="204.0" y="300.0" width="6.0" height="6.0" rx="0" fill="#0c0d0f"/>

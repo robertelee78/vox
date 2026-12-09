@@ -21,7 +21,7 @@
 <text x="292" y="73" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="middle">Rooms</text>
 <text x="292" y="91" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a299" text-anchor="middle">Opening your node…</text>
 <text x="292" y="140" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#8a857f" text-anchor="middle">After device unlock:</text>
-<text x="292" y="158" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#8a857f" text-anchor="middle">the same screen, read again</text>
+<text x="292" y="158" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#8a857f" text-anchor="middle">the screen you were on</text>
 <text x="207" y="196" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="start">family</text>
 <text x="207" y="218" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#5ec8ff" text-anchor="start">Syncing…</text>
 <line x1="207" y1="246" x2="390" y2="246" stroke="#303137" stroke-width="1"/>

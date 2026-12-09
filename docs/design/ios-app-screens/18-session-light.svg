@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-label="S18 A Session, light">
+<title>S18 A Session, light</title>
+<rect width="390" height="844" fill="#f7f5f1"/>
+<rect x="0" y="0" width="390" height="100" rx="0" fill="#efece6" fill-opacity="0.94"/>
+<line x1="0" y1="100" x2="390" y2="100" stroke="#d4cfc6" stroke-width="1"/>
+<text x="48" y="37" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#16171a" text-anchor="start">9:41</text>
+<rect x="296" y="29" width="3" height="4" rx="1" fill="#16171a"/>
+<rect x="301" y="27" width="3" height="6" rx="1" fill="#16171a"/>
+<rect x="306" y="25" width="3" height="8" rx="1" fill="#16171a"/>
+<rect x="311" y="22" width="3" height="11" rx="1" fill="#16171a"/>
+<path d="M323 28 a9 9 0 0 1 13 0 M326 31 a5 5 0 0 1 7 0" stroke="#16171a" stroke-width="2" fill="none"/>
+<circle cx="329.5" cy="33" r="1.6" fill="#16171a"/>
+<rect x="342" y="24" width="24" height="12" rx="3.5" fill="none" stroke="#16171a" stroke-width="1"/>
+<rect x="344" y="26" width="18" height="8" rx="2" fill="#16171a"/>
+<rect x="367" y="28" width="1.5" height="4" rx="0.7" fill="#16171a"/>
+<path d="M24 66 l-8 9 l8 9" stroke="#16171a" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="34" y="81" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#16171a" text-anchor="start">vox-dev</text>
+<text x="195.0" y="73" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#16171a" text-anchor="middle">codex@studio</text>
+<text x="195.0" y="91" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#57524b" text-anchor="middle">release-notes · 3f0c25bf · open</text>
+<rect x="0" y="100" width="390" height="40" rx="0" fill="#efece6"/>
+<line x1="0" y1="140" x2="390" y2="140" stroke="#d4cfc6" stroke-width="1"/>
+<text x="16" y="125" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#16171a" text-anchor="start">General</text>
+<line x1="81.69999999999999" y1="110" x2="81.69999999999999" y2="130" stroke="#d4cfc6" stroke-width="1"/>
+<rect x="87.69999999999999" y="106" width="236.1" height="28" rx="5" fill="#d6d2ca"/>
+<rect x="87.69999999999999" y="106" width="3" height="28" rx="1.5" fill="#0a5f90"/>
+<text x="95.69999999999999" y="125" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#16171a" text-anchor="start">! codex@studio · waiting on you</text>
+<line x1="331.79999999999995" y1="110" x2="331.79999999999995" y2="130" stroke="#d4cfc6" stroke-width="1"/>
+<text x="345.79999999999995" y="125" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#16171a" text-anchor="start">claude@studio</text>
+<text x="195" y="166" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#57524b" text-anchor="middle">Earlier entries</text>
+<text x="24" y="196" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#57524b" text-anchor="start">robert-mac · prompt</text>
+<text x="24" y="214" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#16171a" text-anchor="start">Write the beta release notes and tag when CI</text>
+<text x="24" y="234" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#16171a" text-anchor="start">is green.</text>
+<text x="24" y="264" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="400" fill="#16171a" text-anchor="start">▸ Read docs/release/v0.5.0-beta.1.md</text>
+<text x="370" y="264" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#57524b" text-anchor="end">Details</text>
+<text x="24" y="292" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="400" fill="#16171a" text-anchor="start">▸ Bash git status --short</text>
+<text x="370" y="292" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#57524b" text-anchor="end">Details</text>
+<text x="24" y="320" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="400" fill="#16171a" text-anchor="start">▸ Edit docs/release/v0.5.0-beta.1.md</text>
+<text x="370" y="320" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#57524b" text-anchor="end">Details</text>
+<text x="24" y="352" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#16171a" text-anchor="start">The notes are written. CI is green on the</text>
+<text x="24" y="372" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#16171a" text-anchor="start">release branch. Pushing it now.</text>
+<rect x="12" y="400" width="366" height="148" rx="5" fill="#eae6df" stroke="#6c675f" stroke-width="1"/>
+<text x="24" y="422" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#57524b" text-anchor="start" letter-spacing="1.3">APPROVAL</text>
+<text x="24" y="446" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="400" fill="#16171a" text-anchor="start">Run: git push origin release/v0.5.0-beta.1</text>
+<rect x="24" y="462" width="110" height="34" rx="5" fill="#ffffff" stroke="#6c675f" stroke-width="1"/>
+<text x="79.0" y="484.4" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#16171a" text-anchor="middle">Approve</text>
+<rect x="144" y="462" width="110" height="34" rx="5" fill="#ffffff" stroke="#6c675f" stroke-width="1"/>
+<text x="199.0" y="484.4" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#16171a" text-anchor="middle">Reject</text>
+<rect x="24" y="504" width="342" height="34" rx="10" fill="#ffffff" stroke="#d4cfc6" stroke-width="1"/>
+<text x="36" y="527.0" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#6c675f" text-anchor="start">Why (optional, told to the model)</text>
+<text x="24" y="562" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#6c675f" text-anchor="start">Outcome, in place of the buttons: “approved here”, “rejected here”,</text>
+<text x="24" y="577" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#6c675f" text-anchor="start">“answered in the terminal: approved”, “expired: the session moved on…”</text>
+<rect x="0" y="706" width="390" height="138" rx="0" fill="#efece6" fill-opacity="0.96"/>
+<line x1="0" y1="706" x2="390" y2="706" stroke="#d4cfc6" stroke-width="1"/>
+<rect x="12" y="714" width="104" height="30" rx="5" fill="#ffffff" stroke="#6c675f" stroke-width="1"/>
+<text x="64.0" y="734.04" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#16171a" text-anchor="middle">Interrupt</text>
+<text x="128" y="734" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#57524b" text-anchor="start">A prompt starting with / is sent as typed.</text>
+<rect x="12" y="752" width="300" height="40" rx="20" fill="#ffffff" stroke="#d4cfc6" stroke-width="1"/>
+<text x="28" y="778" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#6c675f" text-anchor="start">Prompt to codex@studio</text>
+<rect x="320" y="752" width="58" height="40" rx="5" fill="#16171a"/>
+<text x="349.0" y="777.76" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#f7f5f1" text-anchor="middle">Send</text>
+<rect x="128" y="831" width="134" height="5" rx="2.5" fill="#16171a"/>
+</svg>

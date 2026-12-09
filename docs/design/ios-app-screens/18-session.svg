@@ -53,7 +53,7 @@
 <line x1="0" y1="706" x2="390" y2="706" stroke="#303137" stroke-width="1"/>
 <rect x="12" y="714" width="104" height="30" rx="5" fill="#1c1d21" stroke="#8a857f" stroke-width="1"/>
 <text x="64.0" y="734.04" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="middle">Interrupt</text>
-<text x="128" y="734" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a299" text-anchor="start">Interrupting codex@studio…</text>
+<text x="128" y="734" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#a8a299" text-anchor="start">A prompt starting with / is sent as typed.</text>
 <rect x="12" y="752" width="300" height="40" rx="20" fill="#1c1d21" stroke="#303137" stroke-width="1"/>
 <text x="28" y="778" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#8a857f" text-anchor="start">Prompt to codex@studio</text>
 <rect x="320" y="752" width="58" height="40" rx="5" fill="#f0ece4"/>

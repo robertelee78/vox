@@ -16,70 +16,39 @@
 <path d="M24 66 l-8 9 l8 9" stroke="#f0ece4" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="34" y="81" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#f0ece4" text-anchor="start">You</text>
 <text x="195.0" y="81" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="middle">Alerts while closed</text>
-<text x="20" y="126" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">When Vox is closed, iOS stops it and nothing</text>
-<text x="20" y="145" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">syncs. An always-on member node can then send this</text>
-<text x="20" y="164" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">phone a generic alert, “New activity”, when a room</text>
-<text x="20" y="183" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">it is in gets a post. The alert never says which</text>
-<text x="20" y="202" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">room, who, or what. Opening Vox syncs, and a room</text>
-<text x="20" y="221" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">may still wait for a member.</text>
-<text x="20" y="246" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">The always-on member that sends alerts learns this</text>
-<text x="20" y="265" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">phone's alert registration and when each alert is</text>
-<text x="20" y="284" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">sent. Apple learns when an alert is sent to this</text>
-<text x="20" y="303" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">phone. Neither learns a room's name, a sender or a</text>
-<text x="20" y="322" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">message.</text>
-<rect x="16" y="345" width="358" height="52" rx="10" fill="#16171a"/>
-<text x="32" y="377" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#f0ece4" text-anchor="start">Alerts while closed</text>
-<rect x="307" y="355" width="51" height="31" rx="15.5" fill="#f0ece4"/>
-<circle cx="342.5" cy="370.5" r="13.5" fill="#0c0d0f"/>
-<text x="32" y="425" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#a8a299" text-anchor="start" letter-spacing="1.3">SENDERS</text>
-<rect x="16" y="435" width="358" height="60" rx="10" fill="#16171a"/>
-<rect x="32" y="447" width="36" height="36" rx="2" fill="#a8a299"/>
-<polygon points="32.00,447.00,39.20,454.20,32.00,454.20" fill="#16171a"/>
-<polygon points="39.20,447.00,46.40,454.20,39.20,454.20" fill="#16171a"/>
-<polygon points="46.40,447.00,53.60,447.00,53.60,454.20" fill="#16171a"/>
-<polygon points="53.60,447.00,60.80,447.00,53.60,454.20" fill="#16171a"/>
-<polygon points="60.80,447.00,68.00,447.00,60.80,454.20" fill="#16171a"/>
-<polygon points="32.00,454.20,39.20,454.20,32.00,461.40" fill="#16171a"/>
-<polygon points="46.40,454.20,46.40,461.40,39.20,461.40" fill="#16171a"/>
-<polygon points="46.40,454.20,53.60,454.20,46.40,461.40" fill="#16171a"/>
-<polygon points="53.60,454.20,60.80,461.40,53.60,461.40" fill="#16171a"/>
-<polygon points="60.80,454.20,68.00,454.20,60.80,461.40" fill="#16171a"/>
-<polygon points="32.00,461.40,39.20,468.60,32.00,468.60" fill="#16171a"/>
-<polygon points="39.20,461.40,46.40,461.40,46.40,468.60" fill="#16171a"/>
-<polygon points="53.60,461.40,53.60,468.60,46.40,468.60" fill="#16171a"/>
-<polygon points="53.60,461.40,60.80,461.40,53.60,468.60" fill="#16171a"/>
-<polygon points="60.80,461.40,68.00,468.60,60.80,468.60" fill="#16171a"/>
-<polygon points="32.00,468.60,39.20,468.60,32.00,475.80" fill="#16171a"/>
-<polygon points="39.20,468.60,46.40,468.60,39.20,475.80" fill="#16171a"/>
-<polygon points="46.40,468.60,53.60,468.60,53.60,475.80" fill="#16171a"/>
-<polygon points="53.60,468.60,60.80,475.80,53.60,475.80" fill="#16171a"/>
-<polygon points="68.00,468.60,68.00,475.80,60.80,475.80" fill="#16171a"/>
-<polygon points="39.20,475.80,39.20,483.00,32.00,483.00" fill="#16171a"/>
-<polygon points="46.40,475.80,46.40,483.00,39.20,483.00" fill="#16171a"/>
-<polygon points="46.40,475.80,53.60,483.00,46.40,483.00" fill="#16171a"/>
-<polygon points="53.60,475.80,60.80,475.80,60.80,483.00" fill="#16171a"/>
-<polygon points="60.80,475.80,68.00,475.80,68.00,483.00" fill="#16171a"/>
-<text x="80" y="463" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#f0ece4" text-anchor="start">relay</text>
-<text x="80" y="482" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#a8a299" text-anchor="start">registered</text>
-<text x="32" y="523" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#a8a299" text-anchor="start" letter-spacing="1.3">ROOMS</text>
-<rect x="16" y="533" width="358" height="200" rx="10" fill="#16171a"/>
-<text x="32" y="564" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#f0ece4" text-anchor="start">family</text>
-<text x="338" y="564" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="end">alerts while closed</text>
-<path d="M352 553 l6 6 l-6 6" stroke="#8a857f" stroke-width="2" fill="none" stroke-linecap="round"/>
-<line x1="32" y1="583" x2="374" y2="583" stroke="#303137" stroke-width="1"/>
-<text x="32" y="614" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#f0ece4" text-anchor="start">vox-dev</text>
-<text x="338" y="614" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="end">alerts while closed</text>
-<path d="M352 603 l6 6 l-6 6" stroke="#8a857f" stroke-width="2" fill="none" stroke-linecap="round"/>
-<line x1="32" y1="633" x2="374" y2="633" stroke="#303137" stroke-width="1"/>
-<text x="32" y="664" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#f0ece4" text-anchor="start">release</text>
-<text x="338" y="664" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f2b33d" text-anchor="end">▲ no alerts while closed</text>
-<path d="M352 653 l6 6 l-6 6" stroke="#8a857f" stroke-width="2" fill="none" stroke-linecap="round"/>
-<line x1="32" y1="683" x2="374" y2="683" stroke="#303137" stroke-width="1"/>
-<text x="32" y="714" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#f0ece4" text-anchor="start">ann</text>
-<text x="338" y="714" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f2b33d" text-anchor="end">▲ no alerts while closed</text>
-<path d="M352 703 l6 6 l-6 6" stroke="#8a857f" stroke-width="2" fill="none" stroke-linecap="round"/>
-<text x="20" y="757" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8a857f" text-anchor="start">A room without an always-on member of the publisher's says</text>
-<text x="20" y="773" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8a857f" text-anchor="start">“no alerts while closed” until its operator admits one.</text>
-<text x="20" y="789" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8a857f" text-anchor="start">Joining on this phone never adds one.</text>
+<text x="20" y="126" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">When you leave Vox, iOS stops it. iOS may wake Vox</text>
+<text x="20" y="145" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">for a short time now and then; if this phone is</text>
+<text x="20" y="164" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">unlocked then, Vox syncs your rooms and, if a</text>
+<text x="20" y="183" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">member posted something new, shows “New activity”.</text>
+<text x="20" y="202" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">The alert never says which room, who, or what.</text>
+<rect x="16" y="225" width="358" height="52" rx="10" fill="#16171a"/>
+<text x="32" y="257" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#f0ece4" text-anchor="start">Alerts while closed</text>
+<rect x="307" y="235" width="51" height="31" rx="15.5" fill="#f0ece4"/>
+<circle cx="342.5" cy="250.5" r="13.5" fill="#0c0d0f"/>
+<text x="20" y="309" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#a8a299" text-anchor="start" letter-spacing="1.3">WHAT IT CANNOT DO</text>
+<rect x="16" y="319" width="358" height="262" rx="10" fill="#16171a"/>
+<text x="32" y="343" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">•</text>
+<text x="46" y="343" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">iOS decides when, and whether, Vox wakes: it may</text>
+<text x="46" y="361" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">be hours apart, or not at all. Vox cannot choose</text>
+<text x="46" y="379" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">a time.</text>
+<text x="32" y="405" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">•</text>
+<text x="46" y="405" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">After you swipe Vox away in the app switcher,</text>
+<text x="46" y="423" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">iOS never wakes it until you open it again.</text>
+<text x="32" y="449" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">•</text>
+<text x="46" y="449" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">While this phone is locked, Vox cannot open its</text>
+<text x="46" y="467" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">data, so it syncs nothing and shows nothing.</text>
+<text x="32" y="493" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">•</text>
+<text x="46" y="493" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">No server is involved and nothing is sent to</text>
+<text x="46" y="511" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">make an alert: a new message reaches this phone</text>
+<text x="46" y="529" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">only from a member's node that has it and is</text>
+<text x="46" y="547" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="start">online when Vox syncs.</text>
+<text x="20" y="601" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#a8a299" text-anchor="start" letter-spacing="1.3">WHEN IOS SETTINGS STOP IT</text>
+<rect x="16" y="611" width="358" height="96" rx="5" fill="#16171a" stroke="#8a857f" stroke-width="1"/>
+<text x="32" y="637" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f2b33d" text-anchor="start">▲ Background App Refresh is off for Vox, so</text>
+<text x="32" y="656" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f2b33d" text-anchor="start">iOS never wakes it.</text>
+<rect x="32" y="663" width="150" height="32" rx="5" fill="#1c1d21" stroke="#8a857f" stroke-width="1"/>
+<text x="107.0" y="684.4" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="middle">Open Settings</text>
+<text x="20" y="733" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f2b33d" text-anchor="start">▲ Low Power Mode is on: iOS wakes no app in the</text>
+<text x="20" y="751" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f2b33d" text-anchor="start">background until it is off.</text>
 <rect x="128" y="831" width="134" height="5" rx="2.5" fill="#f0ece4"/>
 </svg>

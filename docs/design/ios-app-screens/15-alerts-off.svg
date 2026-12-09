@@ -19,9 +19,9 @@
 <rect x="16" y="116" width="358" height="200" rx="5" fill="#16171a" stroke="#8a857f" stroke-width="1"/>
 <text x="32" y="146" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f2b33d" text-anchor="start">▲ alerts off; open Vox to sync</text>
 <text x="32" y="174" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="start">iOS has notifications for Vox turned off,</text>
-<text x="32" y="194" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="start">so this phone gets no “New activity” alert</text>
-<text x="32" y="214" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="start">while Vox is closed. Your rooms are not</text>
-<text x="32" y="234" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="start">affected: open Vox to sync.</text>
+<text x="32" y="194" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="start">so this phone shows no “New activity”</text>
+<text x="32" y="214" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="start">alert. Your rooms are not affected: open</text>
+<text x="32" y="234" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="start">Vox to sync.</text>
 <rect x="32" y="258" width="160" height="40" rx="5" fill="#f0ece4"/>
 <text x="112.0" y="283.76" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#0c0d0f" text-anchor="middle">Open Settings</text>
 <rect x="16" y="340" width="358" height="52" rx="10" fill="#16171a"/>

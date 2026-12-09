@@ -64,6 +64,8 @@
 <text x="20" y="442" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#a8a299" text-anchor="start">Grant: read</text>
 <rect x="20" y="458" width="130" height="34" rx="5" fill="#1c1d21" stroke="#8a857f" stroke-width="1"/>
 <text x="85.0" y="480.4" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="middle">Compare…</text>
+<rect x="160" y="458" width="100" height="34" rx="5" fill="#1c1d21" stroke="#8a857f" stroke-width="1"/>
+<text x="210.0" y="480.4" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="middle">Scan</text>
 <line x1="20" y1="518" x2="370" y2="518" stroke="#303137" stroke-width="1"/>
 <text x="20" y="542" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="400" fill="#a8a299" text-anchor="start">keyring: locked</text>
 <text x="20" y="568" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#f0ece4" text-anchor="start">Type your identity passphrase to trust ann.</text>
