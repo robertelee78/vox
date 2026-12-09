@@ -106,8 +106,6 @@
 
 #[path = "support/test_knobs.rs"]
 mod test_knobs;
-#[path = "support/typed.rs"]
-mod typed;
 #[path = "../../vox-core/tests/support/watchdog.rs"]
 mod watchdog;
 
@@ -121,6 +119,8 @@ mod port_forward;
 mod relay;
 #[path = "support/world.rs"]
 mod world;
+// `world.rs` includes `typed.rs`; a second include is a duplicate module.
+use world::typed;
 
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
