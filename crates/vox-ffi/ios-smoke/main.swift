@@ -29,6 +29,33 @@ func nearbySocketOpen() -> Bool {
     }
     return false
 }
+// Redirect test-knobs gateway discovery to a scratch loopback receiver. The smoke
+// script verifies that its library has the proof-only feature before running.
+let gateway = socket(AF_INET, SOCK_DGRAM, 0)
+var gatewayAddress = sockaddr_in()
+gatewayAddress.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+gatewayAddress.sin_family = sa_family_t(AF_INET)
+gatewayAddress.sin_addr.s_addr = inet_addr("127.0.0.1")
+let boundGateway = withUnsafePointer(to: &gatewayAddress) {
+    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        bind(gateway, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+    }
+}
+var gatewayLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+let namedGateway = withUnsafeMutablePointer(to: &gatewayAddress) {
+    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        getsockname(gateway, $0, &gatewayLength)
+    }
+}
+guard gateway >= 0, boundGateway == 0, namedGateway == 0,
+      fcntl(gateway, F_SETFL, O_NONBLOCK) == 0 else {
+    print("APPARATUS: cannot open the scratch gateway receiver")
+    exit(1)
+}
+let gatewayTarget = "127.0.0.1:\(UInt16(bigEndian: gatewayAddress.sin_port))"
+setenv("VOX_TEST_GATEWAY", gatewayTarget, 1)
+setenv("VOX_TEST_UPNP", gatewayTarget, 1)
+
 
 let dir = NSTemporaryDirectory() + "vox-ios-smoke-\(getpid())"
 print("IOS pid: \(getpid())")
@@ -79,12 +106,31 @@ do {
         try await Task.sleep(nanoseconds: 500_000_000)
     }
     guard sawPeer else {
-        print("PRODUCT: iOS node did not read the daemon post")
+        print("CANNOT MEASURE: iOS node did not read the daemon post before the watchdog")
         await node.stop()
         try? FileManager.default.removeItem(atPath: dir)
         exit(1)
     }
     print("IOS peer read: hello from daemon")
+    // The observation ends only after both members have received the other's post.
+    var packet = [UInt8](repeating: 0, count: 2048)
+    let mappingBytes = packet.withUnsafeMutableBytes { recv(gateway, $0.baseAddress, $0.count, 0) }
+    if mappingBytes >= 0 {
+        print("PRODUCT: iOS node sent a gateway mapping datagram (\(mappingBytes) bytes)")
+        await node.stop()
+        close(gateway)
+        try? FileManager.default.removeItem(atPath: dir)
+        exit(1)
+    }
+    guard errno == EAGAIN || errno == EWOULDBLOCK else {
+        print("APPARATUS: cannot read the scratch gateway receiver")
+        await node.stop()
+        close(gateway)
+        try? FileManager.default.removeItem(atPath: dir)
+        exit(1)
+    }
+    print("IOS gateway mapping datagrams through message exchange: 0")
+    close(gateway)
     print("IOS OK fp=\(node.fingerprint()) room=\(room) joined and posted")
     await node.stop()
     try FileManager.default.removeItem(atPath: dir)
