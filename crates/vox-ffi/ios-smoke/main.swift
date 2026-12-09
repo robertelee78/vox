@@ -31,8 +31,10 @@ func nearbySocketOpen() -> Bool {
 }
 
 let dir = NSTemporaryDirectory() + "vox-ios-smoke-\(getpid())"
+print("IOS pid: \(getpid())")
+fflush(stdout)
 do {
-    let node = try await VoxNode.start(dataDir: dir, passphrase: "ios smoke", listen: "127.0.0.1:0")
+    let node = try await VoxNode.start(dataDir: dir, passphrase: "ios smoke", listen: "0.0.0.0:0")
     print("IOS fingerprint: \(node.fingerprint())")
     fflush(stdout)
     guard readLine() == "trust" else {

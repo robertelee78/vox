@@ -836,7 +836,7 @@ fn spawn_mapper(presence: std::sync::Weak<NetPresence>) -> tokio::task::AbortHan
                 let _ = &races;
                 (
                     crate::nat::reachability::routable_endpoints(bound, &leased).await,
-                    Vec::new(),
+                    Vec::<PortMapping>::new(),
                     crate::nat::reachability::GatewayAsks::default(),
                 )
             };
