@@ -256,21 +256,29 @@ vox node list
 ```
 
 The list shows both nodes Ready. The daemon reads that file again to make the holder Ready after
-a restart, so keep it available and protected. If it is unavailable, restore it or unlock the
-holder again. The anchor itself needs no passphrase.
+a restart, so keep it available and protected. If the file was unavailable when the daemon
+started, restoring it alone does not unlock the holder. After restoring it, make the holder Ready
+again by running this in another terminal, or restart the daemon:
+
+```sh
+vox daemon --node holder --keep --passphrase-file ~/.vox-holder-passphrase
+```
+
+The anchor itself needs no passphrase.
 
 Give the holder each room's link and passphrase separately. Construct `vox room join` with the
 actual link and `--node holder`, then enter the room passphrase at the prompt. Exchange Read
-trust with the other members as in [Identity and keyring](keyring.md). A member who joins
-later does not receive earlier messages. A member who was already in the room and was away can
-receive messages posted meanwhile from the always-on member, subject to the room's trust and
+trust with the other members as in [Identity and keyring](keyring.md). A member can read an
+author's messages from when that author trusted it, or from the member's return if it left and
+joined again. No member gives it messages from before that point. A member that was offline,
+but did not leave, can receive messages posted meanwhile from `holder`, subject to trust and
 retention. Without an available member holding them, messages wait until members overlap.
 
 ### Put an anchor in a room link
 
 For the tutorial room `family`, its creator or an admin acts as `robertgpt`. Use the actual
-`FINGERPRINT@ADDRESS` printed by your anchor to construct `vox room anchors family --node robertgpt add`, followed
-by that quoted value. This changes the room's signed anchor set and its
+anchor fingerprint and reachable address to construct `vox room anchors family --node robertgpt add`,
+followed by that quoted value. This changes the room's signed anchor set and its
 links; it does not grant the anchor Read or Drive. To discover a reachable LAN anchor explicitly:
 
 ```sh
