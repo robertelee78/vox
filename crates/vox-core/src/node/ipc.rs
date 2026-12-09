@@ -57,8 +57,11 @@ use crate::hash::Digest32;
 use crate::node::actor::{EventStream, EventStreamItem, NodeHandle};
 use crate::node::api::{HistoryCursor, MessageRow, NodeEvent};
 
+#[path = "ipc_in_process.rs"]
+mod in_process;
 #[path = "ipc_omp_media.rs"]
 mod ipc_omp_media;
+pub use in_process::in_process;
 
 /// The only cross-release compatibility guard: package versions do not gate clients.
 /// Bump when an older peer cannot safely honor the contract, including additive tags it

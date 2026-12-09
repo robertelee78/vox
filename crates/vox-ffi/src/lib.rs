@@ -37,6 +37,7 @@ uniffi::setup_scaffolding!();
 
 mod client;
 mod computer;
+mod node_files;
 mod reply;
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
