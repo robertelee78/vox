@@ -71,7 +71,10 @@ func json(_ object: [String: Any]) -> String {
     return String(data: data, encoding: .utf8)!
 }
 
-/// With `sessions` (ADR-057 H-17), after TRUSTED the harness waits for one line on stdin:
+/// With `sessions` (ADR-057 H-17), after TRUSTED the harness may first be told `HOLD <session-id>`:
+/// it reads that Session until it holds one of its entries (75 s), and says `HELD <n>` with the
+/// number it holds (0 when it never did): this node holds the Session's key. Then it waits for one
+/// line on stdin:
 /// `<listed> <entries> <session-id> <marker>`, the number of Sessions this node should list, the
 /// number of entries the daemon reads in that Session, its id, and a message the daemon posted
 /// once the Session was staged. Once the marker has arrived (this node has synced past the
@@ -87,7 +90,19 @@ func json(_ object: [String: Any]) -> String {
 ///   SESSION <json>          one per listed Session
 ///   LISTED <n>
 func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
-    let parts = (readLine() ?? "").split(separator: " ", maxSplits: 3).map(String.init)
+    var line = readLine() ?? ""
+    if line.hasPrefix("HOLD ") {
+        let session = String(line.dropFirst(5))
+        let until = Date().addingTimeInterval(75)
+        var held = 0
+        while held == 0 && Date() < until {
+            held = (try? await node.sessionRead(room: room, node: daemon, sessionId: session))?.entries.count ?? 0
+            if held == 0 { try await Task.sleep(nanoseconds: 250_000_000) }
+        }
+        say("HELD \(held)")
+        line = readLine() ?? ""
+    }
+    let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
     guard parts.count == 4, let listed = Int(parts[0]), let wanted = Int(parts[1]) else {
         throw HarnessError.notSynced
     }

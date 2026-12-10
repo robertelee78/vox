@@ -2671,10 +2671,11 @@ fn hook_done(
     event: &str,
     extra: serde_json::Value,
 ) {
-    let mut child = Proc(hook_of(d, room, work, session, event, extra));
+    let child = Proc::new(hook_of(d, room, work, session, event, extra));
     let until = Instant::now() + Duration::from_secs(30);
     loop {
-        match child.0.try_wait() {
+        let status = child.0.lock().unwrap().try_wait();
+        match status {
             Ok(Some(st)) => {
                 assert!(
                     st.success(),
@@ -2702,19 +2703,24 @@ struct Shown {
 
 fn shown(from: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>) -> Shown {
     // Read through `DONE` for as long as the harness keeps saying something (each `PROGRESS` is
-    // more of the transcript): only silence for `TIMEOUT` ends the wait, and silence is not a
-    // product verdict (ADR-018 §6).
+    // more of the transcript): only silence for `TIMEOUT` while it runs ends the wait, and that is
+    // not a product verdict (ADR-018 §6).
     while !seen.lock().unwrap().iter().any(|l| l == "DONE") {
         match from.recv_timeout(TIMEOUT) {
             Ok(line) => {
+                gone(&line, "DONE", seen);
                 if line.starts_with("ERROR") {
                     panic!("PRODUCT: a VoxFFI call failed in the Swift program: {line}");
                 }
                 seen.lock().unwrap().push(line);
             }
-            Err(_) => panic!(
-                "CANNOT MEASURE: the Swift program said nothing for {TIMEOUT:?} before DONE; it \
-                 said: {:?}",
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+                "CANNOT MEASURE: the program, still running, said nothing for {TIMEOUT:?} before \
+                 DONE; it said: {:?}",
+                seen.lock().unwrap()
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                "APPARATUS: the reader of the program's output stopped before DONE; it said: {:?}",
                 seen.lock().unwrap()
             ),
         }
@@ -2760,21 +2766,33 @@ fn shown(from: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>) -> Shown
 /// transcript**, through the shipped artifact as an app calls it. The daemon's node opens a
 /// Session through its real hook with Claude Code's own hook JSON (a prompt, a Bash call with its
 /// output, more replies than one page holds, then a call that asks permission and is left
-/// waiting). The daemon's node trusts one embedded node with drive and another with read only.
+/// waiting). The daemon's node trusts two embedded nodes with drive and a third with read only,
+/// before the Session opens.
 ///
-/// 1. The embedded node with drive lists the Session as the daemon's `vox room sessions --json`
-///    lists it, open and drivable, with the one request that waits on a person (`pending` 1, as
-///    many as `vox room session --json` shows waiting).
+/// 1. The embedded node with drive (the driver), which holds the Session's key before the rest of
+///    it is written (it reads the Session's first entries: `HELD`), lists the Session as the
+///    daemon's `vox room sessions --json` lists it, open and drivable, with the one request that
+///    waits on a person (`pending` 1, as many as `vox room session --json` shows waiting).
 /// 2. It pages the transcript (`sessionRead`, then `sessionReadOlder` while there is an older
-///    page): every page bounded, more than one page, and the pages together give the whole
-///    Session line for line, kind for kind, its Details and its waiting request as the daemon's
-///    `vox room session --json --details` gives them; the turn's prompt is on an older page than
-///    the newest. Nothing is silently left out: the oldest page says no older entries remain.
-/// 3. The embedded node with read only, synced past the Session (it reads the daemon's message
+///    page): every page bounded, more than one page, none catching up or hidden, the oldest saying
+///    no older entries remain, and the pages together give the whole Session line for line and in
+///    order, kind for kind, its waiting request as `vox room session --json` gives them.
+/// 3. Each entry's Details carry what `vox room session --details` shows under its line, the Bash
+///    call's output among them.
+/// 4. The embedded node with read only, synced past the Session (it reads the daemon's message
 ///    posted after it), lists no Session and reads no entry of it.
+/// 5. An embedded node with drive whose key comes late (the late app: suspended, as a phone
+///    suspends an app, before the daemon's person gives it drive, and resumed once the whole
+///    Session is written) pages the same set of lines. Their order after a late key is owned by
+///    #1670 (backfilled steps listed after newer ones), not asserted here.
 ///
-/// Mutant for (1): the embedded node's `sessionsOpenPage` leaves out a Session that waits on a
-/// person (`node_sessions.rs`): red PRODUCT on the list assertion.
+/// Mutants, each run once: (1) `sessionsOpenPage` leaves out a Session that waits on a person
+/// (`node_sessions.rs`); (2) the embedded transcript says no page is older than the newest
+/// (`node_sessions.rs`); (3) the embedded transcript drops every entry's Details
+/// (`node_sessions.rs`); (4) the daemon's node releases the drive key to every trusted node
+/// (`drive_holders` in `vox-core/src/node/actor.rs`); (5) a skipped interval is kept only after a
+/// removal (`let gap = self.gap && restored;` in `pending_upgrade/page.rs`). Each is red PRODUCT
+/// on its own assertion.
 #[test]
 #[ignore = "builds the xcframework, compiles Swift, runs a real daemon; CI runs it in release on macOS"]
 fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
@@ -2794,7 +2812,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     let (_daemon, _daemon_out) = d.start("daemon identity\n");
     let (room, link) = d.room();
 
-    // Two embedded nodes, each its own app.
+    // Three embedded nodes, each its own app.
     let app = |name: &str| {
         let mut child = Command::new(harness)
             .args([
@@ -2809,26 +2827,49 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
             .stderr(Stdio::inherit())
             .spawn()
             .expect("APPARATUS: could not start the Swift program");
-        let to = child.stdin.take().unwrap();
-        let from = lines(child.stdout.take().unwrap());
-        (Proc(child), to, from, Arc::new(Mutex::new(Vec::new())))
+        let to = child
+            .stdin
+            .take()
+            .expect("APPARATUS: the program's stdin is not piped");
+        let (proc, from) = watch(child);
+        (proc, to, from, Arc::new(Mutex::new(Vec::new())))
     };
     let (_driver, mut to_driver, from_driver, driver_seen) = app("driver");
+    let (late_app, mut to_late, from_late, late_seen) = app("late");
     let (_reader, mut to_reader, from_reader, reader_seen) = app("reader");
     let driver_fp = expect(&from_driver, &driver_seen, "FP ")[3..].to_owned();
+    let late_fp = expect(&from_late, &late_seen, "FP ")[3..].to_owned();
     let reader_fp = expect(&from_reader, &reader_seen, "FP ")[3..].to_owned();
     let joined = expect(&from_driver, &driver_seen, "JOINED ")[7..].to_owned();
-    expect(&from_reader, &reader_seen, "JOINED ");
-    expect(&from_driver, &driver_seen, "TRUSTED");
-    expect(&from_reader, &reader_seen, "TRUSTED");
-    // The daemon's person gives one app drive and the other read only, as typed at a terminal.
+    for (from, seen) in [
+        (&from_driver, &driver_seen),
+        (&from_late, &late_seen),
+        (&from_reader, &reader_seen),
+    ] {
+        expect(from, seen, "TRUSTED");
+    }
+    // The late app is suspended before it is given drive, so no key can reach it until it resumes.
+    let late_pid = late_app.0.lock().unwrap().id().to_string();
+    let signal = |sig: &str| {
+        let sent = Command::new("kill")
+            .args([sig, late_pid.as_str()])
+            .status()
+            .expect("APPARATUS: could not run kill");
+        assert!(
+            sent.success(),
+            "APPARATUS: kill {sig} {late_pid} failed: {sent}"
+        );
+    };
+    signal("-STOP");
+    // The daemon's person gives two apps drive and the third read only, as typed at a terminal.
     d.run(
         &["trust", "add", &driver_fp, "--name", "driver", "--drive"],
         "",
     );
+    d.run(&["trust", "add", &late_fp, "--name", "late", "--drive"], "");
     d.run(&["trust", "add", &reader_fp, "--name", "reader"], "");
-    // Both apps' posts reach the daemon's room: each is a member the daemon's node has synced
-    // with before its Session is staged.
+    // The running apps' posts reach the daemon's room: each is a member the daemon's node has
+    // synced with before its Session is staged.
     let until = Instant::now() + TIMEOUT;
     let posted_by = |fp: &str| {
         d.run(&["room", "read", &room, "--json"], "")
@@ -2839,7 +2880,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     while !(posted_by(&driver_fp) && posted_by(&reader_fp)) {
         assert!(
             Instant::now() < until,
-            "PRODUCT (staging): the daemon's `vox room read` never showed both apps' posts"
+            "PRODUCT (staging): the daemon's `vox room read` never showed both running apps' posts"
         );
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -2878,6 +2919,14 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
             "tool_name": "Bash", "tool_input": ls, "tool_use_id": "toolu_L",
             "tool_response": { "stdout": "a.txt\nb.txt\n", "stderr": "", "interrupted": false },
         }),
+    );
+    // The driver holds the Session's key before the rest is written: it reads these entries.
+    writeln!(to_driver, "HOLD {session}").unwrap();
+    let held = expect(&from_driver, &driver_seen, "HELD ");
+    assert!(
+        held != "HELD 0",
+        "CANNOT MEASURE (staging not achieved): the driver never read the Session's first \
+         entries, so it did not hold the key before the rest was written: {held}"
     );
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2921,7 +2970,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         serde_json::json!({ "tool_name": "Bash", "tool_input": touch, "tool_use_id": "toolu_T" }),
     );
     // Asks permission, and waits for an answer it is never given: the request stays open.
-    let asking = Proc(hook_of(
+    let asking = Proc::new(hook_of(
         &d,
         &room,
         &work,
@@ -2969,22 +3018,28 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         .unwrap_or_else(|| panic!("PRODUCT (staging): the daemon's `vox room sessions` does not list its own Session: {listing:?}"));
     let waiting = cli.iter().filter(|l| l["waiting"] == true).count();
 
-    // Both apps are told: the drive app expects the Session and its whole transcript; the
-    // read-only app expects none. The daemon's message after the staging is their sync control.
+    // The apps are told: the drive apps expect the Session and its whole transcript; the read-only
+    // app expects none. The daemon's message after the staging is their sync control. The late
+    // app resumes now.
     let marker = "after-the-session-staging";
     d.run(&["room", "post", &room, marker], "");
+    signal("-CONT");
     writeln!(to_driver, "1 {} {session} {marker}", cli.len()).unwrap();
+    writeln!(to_late, "1 {} {session} {marker}", cli.len()).unwrap();
     writeln!(to_reader, "0 0 {session} {marker}").unwrap();
     let driver = shown(&from_driver, &driver_seen);
+    let late = shown(&from_late, &late_seen);
     let reader = shown(&from_reader, &reader_seen);
     drop(asking);
     eprintln!(
         "daemon lists {row}; {waiting} waiting; CLI {} lines\nthe drive app listed {:?}, pages {:?}, {}\n\
-         the read-only app listed {:?}, {}",
+         the late app read {}, pages {:?}; the read-only app listed {:?}, {}",
         cli.len(),
         driver.listed,
         driver.pages,
         driver.read,
+        late.read,
+        late.pages,
         reader.listed,
         reader.read
     );
@@ -3007,20 +3062,19 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         driver.listed
     );
 
-    // (2) The transcript, a page at a time.
-    let sizes: Vec<u64> = driver
-        .pages
-        .iter()
-        .map(|p| p["entries"].as_u64().unwrap_or(0))
-        .collect();
-    assert!(
-        sizes.len() >= 2
-            && sizes.iter().all(|n| *n <= 128)
-            && driver.pages.last().is_some_and(|p| p["older"] == 0)
-            && driver
-                .pages
+    // (2) The transcript, a page at a time, line for line and in order.
+    let bounded = |pages: &[serde_json::Value]| {
+        pages.len() >= 2
+            && pages
                 .iter()
-                .all(|p| p["catching_up"] == false && p["note"].is_null()),
+                .all(|p| p["entries"].as_u64().is_some_and(|n| n <= 128))
+            && pages.last().is_some_and(|p| p["older"] == 0)
+            && pages
+                .iter()
+                .all(|p| p["catching_up"] == false && p["note"].is_null())
+    };
+    assert!(
+        bounded(&driver.pages),
         "PRODUCT: the transcript must come a bounded page at a time, more than one page for this \
          Session, the oldest saying nothing older remains, none catching up or hidden: {:?}",
         driver.pages
@@ -3032,12 +3086,12 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         pick(&driver.entries, "line") == pick(&cli, "line")
             && pick(&driver.entries, "kind") == pick(&cli, "kind")
             && pick(&driver.entries, "waiting") == pick(&cli, "waiting"),
-        "PRODUCT: the embedded node's pages together must give the Session line for line as the \
-         daemon's `vox room session --json` does; the app read {:?}, the CLI printed {:?}",
+        "PRODUCT: the embedded node's pages together must give the Session line for line and in \
+         order as the daemon's `vox room session --json` does; the app read {:?}, the CLI printed {:?}",
         pick(&driver.entries, "line"),
         pick(&cli, "line")
     );
-    // Details: every line of every value the CLI gives under a line is in that entry's Details.
+    // (3) Details: every line of every value the CLI gives under a line is in that entry's Details.
     let details_missing: Vec<String> = cli
         .iter()
         .zip(&driver.entries)
@@ -3065,16 +3119,29 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         "PRODUCT: each entry's Details must carry what the daemon's `vox room session --details` \
          shows under its line, the Bash call's output among them: {details_missing:?}"
     );
-    let newest = sizes[0] as usize;
-    let prompt = driver.entries.iter().position(|e| e["kind"] == "user");
+
+    // (5) The late app: the same set of lines (their order after a late key is #1670's).
+    let set = |entries: &[serde_json::Value]| {
+        let mut lines: Vec<String> = entries
+            .iter()
+            .map(|e| format!("{} {} {}", e["kind"], e["line"], e["waiting"]))
+            .collect();
+        lines.sort();
+        lines
+    };
     assert!(
-        prompt.is_some_and(|at| at < driver.entries.len() - newest),
-        "PRODUCT: the current turn's prompt must be readable on an older page than the newest: \
-         at {prompt:?} of {} entries, the newest page holding {newest}",
-        driver.entries.len()
+        bounded(&late.pages) && set(&late.entries) == set(&cli),
+        "PRODUCT: an embedded node with drive whose key came late must page the same set of lines \
+         as the daemon's `vox room session --json`, a bounded page at a time, none catching up or \
+         hidden: pages {:?}; it lacks {:?}",
+        late.pages,
+        set(&cli)
+            .into_iter()
+            .filter(|l| !set(&late.entries).contains(l))
+            .collect::<Vec<_>>()
     );
 
-    // (3) Read only: nothing of the Session.
+    // (4) Read only: nothing of the Session.
     assert!(
         reader.listed.is_empty()
             && (reader.read == "READ 0" || reader.read.starts_with("READ ERROR ")),
