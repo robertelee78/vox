@@ -72,10 +72,16 @@ extension Phone {
         try await open.readRoom(room: room, before: before)
     }
 
-    /// Post `text` to `room` as this node.
-    func post(_ text: String, to room: String) async throws {
-        try await open.post(room: room, text: text)
+    /// Post `text` to `room` as this node: in reply to the message `re` (in its thread, by the
+    /// one set of reply rules, ADR-057 H-1) when it is not empty.
+    func post(_ text: String, to room: String, re: String = "") async throws {
+        try await open.postMessage(room: room, kind: .say, text: text, re: re)
         heard(room)
+    }
+
+    /// The members of `room`, with this node's names for them: whom the composer can address.
+    func roster(_ room: String) async throws -> [Member] {
+        try await open.roster(room: room)
     }
 
     /// Trust `fingerprint` as `alias`, read only (IO-25 ruling 4). A keyring change: with

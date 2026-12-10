@@ -1,14 +1,16 @@
 // An ask in a room (S6, S7; ADR-057 H-8, ADR-020 4.11): its own card, not a plain message. Eyebrow
 // ASK, "to you" when it is addressed to this node, who asked, the question, and Answer, which opens
-// the ask and its answer (S7). Once answered, "answered by you at 14:05" and the answer quoted.
+// the ask's thread with the answer composer (S7). Once answered, "answered by you at 14:05" and the
+// answer quoted.
 
 import SwiftUI
 
 /// The room a message row is drawn in and the messages held with it: what an ask's card reads its
-/// answers from, and the room its Answer opens in.
+/// answers from, and the room its Answer opens in. `thread` is the thread on the screen, if any.
 struct HeldRoom {
     var id = ""
     var messages: [RoomMessage] = []
+    var thread = ""
 }
 
 extension EnvironmentValues {
@@ -26,8 +28,6 @@ struct AskCard: View {
     let message: RoomMessage
     /// This node's fingerprint.
     let me: String
-    /// On the ask's own screen (S7), which is the answering: no Answer button.
-    var answering = false
     @Environment(\.heldRoom) private var room
 
     /// The answers held in reply to it, oldest first.
@@ -78,8 +78,9 @@ struct AskCard: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("ask-answered-\(answer.id)")
             }
-            if !answering && !answers.contains(where: { $0.author == me }) {
-                NavigationLink(value: Screen.ask(room: room.id, ask: message.id)) {
+            // In its own thread (S7) the answer composer is under it: no Answer.
+            if room.thread != message.id && !answers.contains(where: { $0.author == me }) {
+                NavigationLink(value: Screen.thread(room: room.id, root: message.id)) {
                     Text("Answer")
                 }
                 .buttonStyle(.voxPrimary)

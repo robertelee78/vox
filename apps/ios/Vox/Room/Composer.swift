@@ -9,6 +9,8 @@ struct Composer: View {
     let room: String
     /// The room's name, as the field's placeholder says it.
     let name: String
+    /// The message it replies to, in its thread; empty in General.
+    var re = ""
     @State private var text = ""
     @State private var sending = false
     @State private var refusal: String?
@@ -49,7 +51,7 @@ struct Composer: View {
         let said = text
         Task {
             do {
-                try await phone.post(said, to: room)
+                try await phone.post(said, to: room, re: re)
                 if text == said { text = "" }
             } catch {
                 refusal = sentence(error)
