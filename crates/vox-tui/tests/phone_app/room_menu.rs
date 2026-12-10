@@ -7,10 +7,10 @@
 //!
 //! What must hold, each a claim with its own assertion and its own mutant:
 //!
-//! 1. **New Room with an anchor given in the field** (S20): the field resolves the anchor's host
-//!    and port, Keep for This Room keeps it, and the room created with it has a link that names it
-//!    as an anchor. **Copy Room Link** (S21) puts that link on the phone's pasteboard, read by
-//!    `simctl pbpaste` as another app would paste it; the daemon joins from it.
+//! 1. **New Room with an anchor given in the field** (S20): the field takes the anchor as
+//!    `fingerprint@address`, Keep for This Room keeps it, and the room created with it has a link
+//!    that names it as an anchor. **Copy Room Link** (S21) puts that link on the phone's
+//!    pasteboard, read by `simctl pbpaste` as another app would paste it; the daemon joins from it.
 //! 2. **Rename…**: the daemon's `vox room list` shows the new name.
 //! 3. **Retention…**: the daemon's `vox status --json` shows the room keeping messages 1 year.
 //! 4. **Pause…** and 5. **Resume…** of the daemon's node, which trusts the phone with drive and has
@@ -80,6 +80,7 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
 ) {
     let watch = anchor(dir);
     let (anchor_fp, port) = anchor_spec(&watch);
+    let pinned = format!("{anchor_fp}@127.0.0.1:{port}");
     let d_fp = joined.daemon_fp.clone();
     let mut wait = Waits {
         watch: &watch,
@@ -88,16 +89,14 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
     let d = &joined.daemon;
     app.act("back");
 
-    // (1) New Room with the anchor given by host and port.
+    // (1) New Room with the anchor given in the field as `fingerprint@address`. (A host and port
+    // alone is resolved by asking the address within one second (`anchor_lookup.rs`), which this
+    // proof does not stake a verdict on; H-30's proof resolves one.)
     app.tap("rooms-add", "(1) + menu");
     app.tap("rooms-new", "(1) New Room…");
     app.type_in("new-room-name", ROOM, "(1) the name");
     app.type_in("new-room-passphrase", PASSPHRASE, "(1) the passphrase");
-    app.type_in(
-        "anchor-input",
-        &format!("127.0.0.1:{port}"),
-        "(1) the anchor field",
-    );
+    app.type_in("anchor-input", &pinned, "(1) the anchor field");
     app.tap("anchor-resolve", "(1) Resolve");
     let (step, said_) = first(
         app,
@@ -109,8 +108,7 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
     );
     assert!(
         step != "anchor-problem",
-        "PRODUCT (1): the anchor field 127.0.0.1:{port} did not resolve to the anchor serving \
-         there ({anchor_fp}): {said_}"
+        "PRODUCT (1): the anchor field did not take {pinned}: {said_}"
     );
     app.tap(
         &format!("anchor-keep-{anchor_fp}"),
@@ -263,10 +261,12 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         &format!("anchors-remove-{anchor_fp}"),
         "(6) Remove from Room",
     );
-    let (step, said_) = first(app, &["anchors-none", "anchors-problem"], "(6) removed");
+    let row = format!("anchors-row-{anchor_fp}");
+    let shown = anchors_after_change(app, &row, "(6) removed");
     assert!(
-        step == "anchors-none",
-        "PRODUCT (6): taking the room's anchor off: {said_}"
+        !shown,
+        "PRODUCT (6): Remove from Room is done, yet the phone's own read of the room's anchors \
+         still shows {anchor_fp}"
     );
     let room_anchor = |d: &Daemon| {
         let (ok, out, _) = said(d, &["anchor", "list", "--json"]);
@@ -289,27 +289,17 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         || room_anchor(d),
         |(ok, from_room, _)| *ok && !from_room,
     );
-    app.type_in(
-        "anchor-input",
-        &format!("127.0.0.1:{port}"),
-        "(6) the anchor field",
-    );
+    app.type_in("anchor-input", &pinned, "(6) the anchor field");
     app.tap("anchor-resolve", "(6) Resolve");
     app.tap(
         &format!("anchor-keep-{anchor_fp}"),
         "(6) Keep for This Room",
     );
-    let (step, said_) = first(
-        app,
-        &[
-            format!("anchors-row-{anchor_fp}").as_str(),
-            "anchors-problem",
-        ],
-        "(6) kept",
-    );
+    let shown = anchors_after_change(app, &row, "(6) kept");
     assert!(
-        step != "anchors-problem",
-        "PRODUCT (6): giving the room's anchor again: {said_}"
+        shown,
+        "PRODUCT (6): Keep for This Room is done, yet the phone's own read of the room's anchors \
+         does not show {anchor_fp}"
     );
     app.tap("anchors-done", "(6) Done");
     wait.until(
@@ -427,23 +417,16 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         app.tap(&format!("room-{room}"), "(10) the ended room");
         app.type_in("composer-field", "after the end", "(10) a post");
         app.tap("composer-send", "(10) Send");
-        let refusal = app.ask(serde_json::json!({ "do": "find", "id": "composer-refusal", "within": TIMEOUT.as_secs_f64() }));
         let words = Fault::RoomEnded
             .explain()
             .lines()
             .next()
             .unwrap_or_default();
-        assert!(
-            refusal["ok"] == true,
-            "PRODUCT (10): the app said the room is ended for everyone, yet it showed no refusal of \
-             a post in it within {}s",
-            TIMEOUT.as_secs()
-        );
-        let label = refusal["label"].as_str().unwrap_or_default();
+        let label = sent(app, "after the end", "(10)");
         assert!(
             label.to_lowercase().contains(&words.to_lowercase()),
-            "PRODUCT (10): a post in the ended room must be refused in the node's words {words:?}: \
-             {label:?}"
+            "PRODUCT (10): a post in the room the phone ended for everyone must be refused in the \
+             node's words {words:?}; the app said {label:?}"
         );
         app.act("back");
     }
@@ -631,6 +614,58 @@ fn replacing(app: &mut PhoneApp, id: &str, text: &str, step: &str) {
         value == text,
         "APPARATUS ({step}): the driver's typing into {id} left {value:?}, not {text:?}"
     );
+}
+
+/// Once the Anchors sheet has done a change (its "Checking with Vox…" gone), whether the room's
+/// anchors, as the sheet read them again, show `row`. A change still going on when this stops
+/// waiting is CANNOT MEASURE; the app ending is PRODUCT.
+fn anchors_after_change(app: &mut PhoneApp, row: &str, step: &str) -> bool {
+    let done = app.ask(
+        serde_json::json!({ "do": "gone", "id": "Checking with Vox…", "within": TIMEOUT.as_secs_f64() }),
+    );
+    assert!(
+        done["ok"] == true,
+        "CANNOT MEASURE {step}: the Anchors sheet still said \"Checking with Vox…\" after {}s",
+        TIMEOUT.as_secs()
+    );
+    if let Some(problem) = app
+        .ask(serde_json::json!({ "do": "find", "id": "anchors-problem", "within": 0 }))
+        .get("label")
+        .and_then(|l| l.as_str().map(str::to_owned))
+    {
+        panic!("PRODUCT {step}: the room's anchors were not changed: {problem}");
+    }
+    app.ask(serde_json::json!({ "do": "find", "id": row, "within": 0 }))["ok"] == true
+}
+
+/// What became of `text` sent from the composer of the open room: the refusal the app shows, in
+/// its words. A post the room took (the field cleared, no refusal) is PRODUCT; neither when this
+/// stops waiting is CANNOT MEASURE.
+fn sent(app: &mut PhoneApp, text: &str, step: &str) -> String {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let refusal =
+            app.ask(serde_json::json!({ "do": "find", "id": "composer-refusal", "within": 0 }));
+        if refusal["ok"] == true {
+            return refusal["label"].as_str().unwrap_or_default().to_owned();
+        }
+        let field =
+            app.ask(serde_json::json!({ "do": "find", "id": "composer-field", "within": 0 }));
+        let held = field["value"].as_str().unwrap_or_default();
+        let sending =
+            app.ask(serde_json::json!({ "do": "find", "id": "composer-sending", "within": 0 }));
+        assert!(
+            sending["ok"] == true || held.contains(text),
+            "PRODUCT {step}: the room took the phone's post {text:?}: the composer was cleared and \
+             said no refusal"
+        );
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE {step}: the post {text:?} was still being sent after {}s",
+            TIMEOUT.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// Open the Room menu and choose `item`.
