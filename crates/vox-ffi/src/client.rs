@@ -2114,6 +2114,162 @@ fn file_share(row: vox_core::node::shares::ShareRow) -> FileShare {
     }
 }
 
+/// A share as it is to be posted: its room, its whole path, its announcement as addressed, and
+/// the Sessions that addresses by node.
+pub(crate) struct ShareDraft {
+    channel_id: Digest32,
+    path: std::path::PathBuf,
+    env: vox_agentcomms::envelope::Envelope,
+    sessions: Vec<(Digest32, String)>,
+}
+
+/// The share [`VoxClient::share`] and [`crate::VoxNode::share`] post, addressed like a message
+/// (ADR-028 F-1): `to` members' fingerprints (empty: the room), a `note` (the message's body;
+/// with none, the node says what is shared), `re` the message it answers, and `urgent`.
+///
+/// # Errors
+/// A path that cannot be read, or a malformed id.
+pub(crate) fn share_draft(
+    room: &str,
+    path: &str,
+    to: &[String],
+    note: &str,
+    re: &str,
+    urgent: bool,
+) -> Result<ShareDraft, VoxError> {
+    let channel_id = digest(room, "room id")?;
+    // The node reads the path: made whole here.
+    let path = std::fs::canonicalize(path).map_err(|e| failed(format!("{path}: {e}")))?;
+    let (to_fps, sessions) = addressed(to)?;
+    if !re.is_empty() {
+        digest(re, "message id")?;
+    }
+    let note = note.trim();
+    let mut env = vox_agentcomms::envelope::Envelope::new(vox_core::node::shares::FILE, note);
+    env.to = to_fps;
+    env.urgent = urgent;
+    env.re = (!re.is_empty()).then(|| re.trim().to_owned());
+    if !note.is_empty() {
+        env.data = serde_json::json!({ "note": note });
+    }
+    Ok(ShareDraft {
+        channel_id,
+        path,
+        env,
+        sessions,
+    })
+}
+
+/// Post `draft` and have the node behind `c` hash and serve it, stopping after `count` fetches
+/// or `for_secs` seconds when either is not 0: what it serves.
+///
+/// # Errors
+/// An addressed Session that is not one, a parent this node cannot read, or the node's refusal.
+pub(crate) async fn share_on(
+    c: &mut IpcClient,
+    mut draft: ShareDraft,
+    count: u64,
+    for_secs: u64,
+) -> Result<FileShare, VoxError> {
+    let channel_id = draft.channel_id;
+    sessions_addressable(c, channel_id, &draft.sessions).await?;
+    // **A share is a post, and follows a post's hop rule** (ADR-020 §9), as `vox share`.
+    crate::reply::apply(
+        &mut draft.env,
+        &mut Parents {
+            client: c,
+            channel_id,
+        },
+        "shared",
+    )
+    .await?;
+    let req = Request::Share {
+        channel_id,
+        path: draft.path.to_string_lossy().into_owned(),
+        envelope: draft.env.to_text(),
+        count,
+        for_secs,
+    };
+    match ask(c, &req).await? {
+        Frame::Shares { shares } => shares
+            .into_iter()
+            .next()
+            .map(file_share)
+            .ok_or_else(|| failed("the vox daemon did not say what it shares")),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// The shares a share list or a share stop (`req`) answers with.
+pub(crate) async fn share_rows(
+    c: &mut IpcClient,
+    req: &Request,
+) -> Result<Vec<FileShare>, VoxError> {
+    match ask(c, req).await? {
+        Frame::Shares { shares } => Ok(shares.into_iter().map(file_share).collect()),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// Pull the file the message `entry` of `room` offers, verified, as `vox room get` does: where
+/// the verified copy is.
+pub(crate) async fn pull_on(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    entry: Digest32,
+) -> Result<String, VoxError> {
+    match ask(c, &Request::Pull { channel_id, entry }).await? {
+        Frame::Pulled { path } => Ok(path),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// Where the pulls a pull-states request (`req`) names stand.
+pub(crate) async fn pull_states_on(
+    c: &mut IpcClient,
+    req: &Request,
+) -> Result<Vec<OfferPull>, VoxError> {
+    use vox_core::node::pulls::PullState as P;
+    match ask(c, req).await? {
+        Frame::PullStates { states } => Ok(states
+            .into_iter()
+            .map(|(entry, state)| OfferPull {
+                entry: b32_encode(&entry),
+                state: match state {
+                    P::Pulling { bytes, of } => PullState::Pulling { bytes, of },
+                    P::Waiting { why } => PullState::Waiting { why },
+                    P::Failed { why } => PullState::Failed { why },
+                },
+            })
+            .collect()),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// What the node at `paths` pulled in `room` and verified, oldest first.
+///
+/// # Errors
+/// More receipts than one reply holds.
+pub(crate) fn pulled_in(
+    paths: &vox_core::node::paths::Paths,
+    channel_id: Digest32,
+) -> Result<Vec<PulledFile>, VoxError> {
+    let mut pulled: Vec<PulledFile> = vox_core::node::pulls::recorded(paths)
+        .filter(|p| p.room == channel_id)
+        .take(65)
+        .map(|p| PulledFile {
+            entry: b32_encode(&p.entry),
+            path: p.path.to_string_lossy().into_owned(),
+            created: p.created_ms / 1_000,
+        })
+        .collect();
+    if pulled.len() > 64 {
+        return Err(failed("this room has more saved copies than one reply holds; read the copies of the displayed entries"));
+    }
+    pulled.sort_by_key(|p| p.created);
+    Ok(pulled)
+}
+
 /// Who reads whom in a room: both directions of trust, off the room's log.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct RoomConsents {
@@ -6300,50 +6456,8 @@ impl VoxClient {
         count: u64,
         for_secs: u64,
     ) -> Result<FileShare, VoxError> {
-        let channel_id = digest(&room, "room id")?;
-        // The daemon reads the path: made whole here.
-        let path = std::fs::canonicalize(&path).map_err(|e| failed(format!("{path}: {e}")))?;
-        let (to_fps, one_session) = addressed(&to)?;
-        if !re.is_empty() {
-            digest(&re, "message id")?;
-        }
-        // The note is the message's body; with none, the daemon says what is shared.
-        let note = note.trim().to_owned();
-        let mut env = vox_agentcomms::envelope::Envelope::new(vox_core::node::shares::FILE, &note);
-        env.to = to_fps;
-        env.urgent = urgent;
-        env.re = (!re.is_empty()).then(|| re.trim().to_owned());
-        if !note.is_empty() {
-            env.data = serde_json::json!({ "note": note });
-        }
-        on_held!(self, |c| {
-            sessions_addressable(c, channel_id, &one_session).await?;
-            // **A share is a post, and follows a post's hop rule** (ADR-020 §9), as `vox share`.
-            crate::reply::apply(
-                &mut env,
-                &mut Parents {
-                    client: c,
-                    channel_id,
-                },
-                "shared",
-            )
-            .await?;
-            let req = Request::Share {
-                channel_id,
-                path: path.to_string_lossy().into_owned(),
-                envelope: env.to_text(),
-                count,
-                for_secs,
-            };
-            match ask(c, &req).await? {
-                Frame::Shares { shares } => shares
-                    .into_iter()
-                    .next()
-                    .map(file_share)
-                    .ok_or_else(|| failed("the vox daemon did not say what it shares")),
-                other => Err(unexpected(&other)),
-            }
-        })
+        let draft = share_draft(&room, &path, &to, &note, &re, urgent)?;
+        on_held!(self, |c| share_on(c, draft, count, for_secs).await)
     }
 
     /// The Sessions of `room`, oldest opening first (ADR-029; `vox room sessions`). A page the
@@ -7307,13 +7421,8 @@ impl VoxClient {
     /// A malformed id, or the node's refusal.
     pub async fn shares(&self, room: String) -> Result<Vec<FileShare>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(
-            self,
-            |c| match ask(c, &Request::ShareList { channel_id }).await? {
-                Frame::Shares { shares } => Ok(shares.into_iter().map(file_share).collect()),
-                other => Err(unexpected(&other)),
-            }
-        )
+        on_held!(self, |c| share_rows(c, &Request::ShareList { channel_id })
+            .await)
     }
 
     /// Stop this node's shares in `room` that `selector` names: a name, a tag, or a prefix of a
@@ -7331,10 +7440,7 @@ impl VoxClient {
             channel_id,
             selector,
         };
-        on_held!(self, |c| match ask(c, &req).await? {
-            Frame::Shares { shares } => Ok(shares.into_iter().map(file_share).collect()),
-            other => Err(unexpected(&other)),
-        })
+        on_held!(self, |c| share_rows(c, &req).await)
     }
 
     /// This node's decision record, newest first (ADR-028 §7, D-1, D-2): every event it keeps
@@ -7397,10 +7503,7 @@ impl VoxClient {
             let mut c = IpcClient::open_at(&at)
                 .await
                 .map_err(|e| said(&socket, e))?;
-            match ask(&mut c, &Request::Pull { channel_id, entry }).await? {
-                Frame::Pulled { path } => Ok(path),
-                other => Err(unexpected(&other)),
-            }
+            pull_on(&mut c, channel_id, entry).await
         })
         .await
     }
@@ -7412,24 +7515,12 @@ impl VoxClient {
     /// # Errors
     /// No node attached, a malformed id, or the node's refusal.
     pub async fn pull_states(&self, room: String) -> Result<Vec<OfferPull>, VoxError> {
-        use vox_core::node::pulls::PullState as P;
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| {
-            match ask(c, &Request::PullStates { channel_id }).await? {
-                Frame::PullStates { states } => Ok(states
-                    .into_iter()
-                    .map(|(entry, state)| OfferPull {
-                        entry: b32_encode(&entry),
-                        state: match state {
-                            P::Pulling { bytes, of } => PullState::Pulling { bytes, of },
-                            P::Waiting { why } => PullState::Waiting { why },
-                            P::Failed { why } => PullState::Failed { why },
-                        },
-                    })
-                    .collect()),
-                other => Err(unexpected(&other)),
-            }
-        })
+        on_held!(self, |c| pull_states_on(
+            c,
+            &Request::PullStates { channel_id }
+        )
+        .await)
     }
 
     /// Where the displayed offers stand, without reading older transfers. Read at most 64
@@ -7442,7 +7533,6 @@ impl VoxClient {
         room: String,
         entries: Vec<String>,
     ) -> Result<Vec<OfferPull>, VoxError> {
-        use vox_core::node::pulls::PullState as P;
         if entries.len() > 64 {
             return Err(failed("read at most 64 pull states at a time"));
         }
@@ -7451,30 +7541,14 @@ impl VoxClient {
             .iter()
             .map(|s| digest(s, "offer entry"))
             .collect::<Result<Vec<_>, _>>()?;
-        on_held!(self, |c| {
-            match ask(
-                c,
-                &Request::PullStatesFor {
-                    channel_id,
-                    entries,
-                },
-            )
-            .await?
-            {
-                Frame::PullStates { states } => Ok(states
-                    .into_iter()
-                    .map(|(entry, state)| OfferPull {
-                        entry: b32_encode(&entry),
-                        state: match state {
-                            P::Pulling { bytes, of } => PullState::Pulling { bytes, of },
-                            P::Waiting { why } => PullState::Waiting { why },
-                            P::Failed { why } => PullState::Failed { why },
-                        },
-                    })
-                    .collect()),
-                other => Err(unexpected(&other)),
-            }
-        })
+        on_held!(self, |c| pull_states_on(
+            c,
+            &Request::PullStatesFor {
+                channel_id,
+                entries,
+            },
+        )
+        .await)
     }
 
     /// What this node pulled by itself in `room` and verified, oldest first, each where `vox room
@@ -7499,20 +7573,7 @@ impl VoxClient {
             let paths = account
                 .node_paths(&node)
                 .map_err(|e| failed(format!("node {node}: {e}")))?;
-            let mut pulled: Vec<PulledFile> = vox_core::node::pulls::recorded(&paths)
-                .filter(|p| p.room == channel_id)
-                .take(65)
-                .map(|p| PulledFile {
-                    entry: b32_encode(&p.entry),
-                    path: p.path.to_string_lossy().into_owned(),
-                    created: p.created_ms / 1_000,
-                })
-                .collect();
-            if pulled.len() > 64 {
-                return Err(failed("this room has more saved copies than one reply holds; read the copies of the displayed entries"));
-            }
-            pulled.sort_by_key(|p| p.created);
-            Ok(pulled)
+            pulled_in(&paths, channel_id)
         })
         .await
     }
