@@ -2802,6 +2802,36 @@ fn drove(
     }
 }
 
+/// [`drove`] for an answer to a waiting request, tried again for as long as the session's node
+/// says to, as a person would: it refuses an answer until it has read the request's transcript to
+/// its end ("retry when observation catches up"). Still refused so at the bound is CANNOT MEASURE.
+fn answer_drove(
+    to: &mut std::process::ChildStdin,
+    from: &mpsc::Receiver<String>,
+    seen: &Arc<Mutex<Vec<String>>>,
+    drive: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let answer = drove(to, from, seen, drive);
+        let catching_up = answer.as_ref().is_ok_and(|a| {
+            a["ok"] == false
+                && a["said"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("retry when observation catches up"))
+        });
+        if !catching_up {
+            return answer;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE: the session's node was still reading the request's transcript after \
+             {TIMEOUT:?}: {answer:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// What a waiting `PermissionRequest` hook gave Claude Code once it ended: its decision. A hook
 /// still waiting at the bound is CANNOT MEASURE.
 fn decision(hook: Proc) -> serde_json::Value {
@@ -3058,10 +3088,10 @@ impl StandIn {
 ///    and the pane is given that line alone;
 /// 10. a prompt that begins with "/" is typed as it is, not refused;
 /// 11. it interrupts: the pane is given Esc alone;
-/// 12. the read-only app is refused, told no open Session it may drive has that id, and the pane
-///     is given nothing;
-/// 13. once that Session has ended, the driver is refused the same way, and the pane is given
-///     nothing.
+/// 12. the read-only app is refused, told it cannot read that Session, and the pane is given
+///     nothing;
+/// 13. once that Session has ended, the driver is refused, told no open Session in the room has
+///     that id, and the pane is given nothing.
 ///
 /// What a pane was given is read once a line typed into it after the drive, as apparatus, has
 /// arrived (its input is read in order), so no verdict rests on elapsed time. The harness is the
@@ -3445,11 +3475,16 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         .and_then(|l| l["ref"].as_str())
         .unwrap_or_default()
         .to_owned();
-    let approved = drove(
+    let approved = answer_drove(
         &mut to_driver,
         &from_driver,
         &driver_seen,
         &serde_json::json!({ "session": session, "act": "approve", "ref": waiting_ref }),
+    );
+    eprintln!("approve {waiting_ref}: {approved:?}");
+    assert!(
+        approved.as_ref().is_ok_and(|a| a["ok"] == true),
+        "PRODUCT: the embedded node's approval must be delivered and say so: it said {approved:?}"
     );
     let given = decision(asking);
     eprintln!("approve {waiting_ref}: {approved:?}; the hook gave {given}");
@@ -3458,6 +3493,19 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         "PRODUCT: the embedded node's approval must reach Claude Code through its waiting hook \
          and say it did: it said {approved:?}; the hook gave {given}"
     );
+    // The harness takes each answer as Claude Code does: its transcript records the call's
+    // result (apparatus, as the desktop drive proofs write it).
+    let took = |id: &str, content: &str, is_error: bool| {
+        let line = serde_json::json!({ "type": "user", "sessionId": session,
+            "message": { "role": "user", "content": [ { "type": "tool_result",
+            "tool_use_id": id, "content": content, "is_error": is_error } ] } });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(work.join(format!("{session}.jsonl")))
+            .expect("APPARATUS: the session's transcript");
+        writeln!(f, "{line}").expect("APPARATUS: the session's transcript");
+    };
+    took(&waiting_ref, "", false);
     // A request the Session waits on: the call starts, the hook asks, and the daemon's own CLI
     // shows it waiting.
     let request = |id: &str, tool: &str, input: &serde_json::Value| -> Proc {
@@ -3478,11 +3526,17 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
             serde_json::json!({ "tool_name": tool, "tool_input": input, "permission_suggestions": [] }),
         ));
         let until = Instant::now() + TIMEOUT;
-        while !d
-            .run(&["room", "session", &room, session, "--json"], "")
-            .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .any(|l| l["ref"] == id && l["waiting"] == true)
+        // A read the CLI refuses while the Session changes under it is read again.
+        while !String::from_utf8_lossy(
+            &d.command(&["room", "session", &room, session, "--json"])
+                .stdin(Stdio::null())
+                .output()
+                .expect("APPARATUS: could not run vox room session")
+                .stdout,
+        )
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .any(|l| l["ref"] == id && l["waiting"] == true)
         {
             assert!(
                 Instant::now() < until,
@@ -3498,11 +3552,16 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         "Bash",
         &serde_json::json!({ "command": "touch e2" }),
     );
-    let rejected = drove(
+    let rejected = answer_drove(
         &mut to_driver,
         &from_driver,
         &driver_seen,
         &serde_json::json!({ "session": session, "act": "reject", "ref": "toolu_R", "why": "not now" }),
+    );
+    eprintln!("reject toolu_R: {rejected:?}");
+    assert!(
+        rejected.as_ref().is_ok_and(|a| a["ok"] == true),
+        "PRODUCT: the embedded node's rejection must be delivered and say so: it said {rejected:?}"
     );
     let given = decision(hook);
     eprintln!("reject toolu_R: {rejected:?}; the hook gave {given}");
@@ -3515,17 +3574,27 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         "PRODUCT: the embedded node's rejection must reach Claude Code with its reason and say it \
          did: it said {rejected:?}; the hook gave {given}"
     );
+    took(
+        "toolu_R",
+        given["message"].as_str().unwrap_or_default(),
+        true,
+    );
     // (8) Answer a question.
     let question = serde_json::json!({ "questions": [ { "question": "Which colour?",
         "header": "Colour", "multiSelect": false, "options": [
         { "label": "Red", "description": "red" }, { "label": "Blue", "description": "blue" } ] } ] });
     let hook = request("toolu_Q", "AskUserQuestion", &question);
-    let answered = drove(
+    let answered = answer_drove(
         &mut to_driver,
         &from_driver,
         &driver_seen,
         &serde_json::json!({ "session": session, "act": "answer", "ref": "toolu_Q",
             "answers": { "Which colour?": "Blue" } }),
+    );
+    eprintln!("answer toolu_Q: {answered:?}");
+    assert!(
+        answered.as_ref().is_ok_and(|a| a["ok"] == true),
+        "PRODUCT: the embedded node's answer must be delivered and say so: it said {answered:?}"
     );
     let given = decision(hook);
     eprintln!("answer toolu_Q: {answered:?}; the hook gave {given}");
@@ -3535,6 +3604,11 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
             && given["updatedInput"]["answers"]["Which colour?"] == "Blue",
         "PRODUCT: the embedded node's answer must reach Claude Code as the question's answers and \
          say it did: it said {answered:?}; the hook gave {given}"
+    );
+    took(
+        "toolu_Q",
+        "User has answered your questions: \"Which colour?\"=\"Blue\".",
+        false,
     );
 
     // A second Session, of a stand-in Claude Code in a pane of a scratch tmux server: what is
@@ -3599,11 +3673,10 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     assert!(
         refused
             .as_ref()
-            .is_err_and(|e| e.contains("no open Session in this room has that id"))
+            .is_err_and(|e| e.contains("this node cannot read that Session"))
             && given.is_empty(),
-        "PRODUCT: an embedded node trusted with read only must be refused, told no open Session \
-         it may drive has that id, and nothing sent: it said {refused:?}; the session was given \
-         {given:?}"
+        "PRODUCT: an embedded node trusted with read only must be refused, told it cannot read \
+         that Session, and nothing sent: it said {refused:?}; the session was given {given:?}"
     );
     // (13) A Session no longer open is refused, and nothing is sent.
     standin.hook(&hook_event(
