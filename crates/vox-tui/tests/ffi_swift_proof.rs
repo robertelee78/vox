@@ -3728,7 +3728,7 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         cfg: tmp.path().join("daemon/cfg"),
         identity: "daemon identity",
     };
-    d.id();
+    let daemon_fp = d.id();
     let (daemon, daemon_out) = d.start("daemon identity\n");
     let watch: Watch = std::cell::RefCell::new(vec![Watched {
         name: "the daemon (`vox daemon`)",
@@ -3813,7 +3813,15 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     // the phone is the product's, read once, with no clock in the verdict.
     d.run(&["room", "post", &room, "MARK after the erase"], "");
     holds(&watch, &d, &room, "MARK after the erase");
-    let (_, roster, _) = said(&d, &["room", "roster", &room]);
+    // The read must be a roster before an absence in it means anything: a failed read says
+    // nothing of the phone (an empty stdout is no roster), and a roster names the daemon itself.
+    let (ok, roster, err) = said(&d, &["room", "roster", &room]);
+    assert!(
+        ok && roster.contains(&daemon_fp),
+        "PRODUCT (staging): the daemon's `vox room roster` after the erase is no roster of the \
+         room (it succeeded: {ok}; it does not name the daemon {daemon_fp}), so it says nothing \
+         of the phone: stdout {roster:?}, stderr {err:?}"
+    );
     assert!(
         !roster.contains(&fp),
         "PRODUCT: the app said the room was told and erased the phone's node, yet the daemon, its \
