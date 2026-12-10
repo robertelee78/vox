@@ -3132,10 +3132,15 @@ impl Drop for PhoneApp {
 ///    the app shows the room again and the daemon sees the node again, with no passphrase or
 ///    Face ID asked.
 /// 5. **Erase** (S10, S27): Erase This Phone's Node… in You, confirmed; the app tells the room and
-///    comes back to Welcome saying the node was erased. Once the app says the room was told and
-///    the node is gone, the daemon's roster no longer names the phone. Nothing of the node is left
-///    in the app's container (no hidden copy), and Make Node then makes a node with another
-///    fingerprint, in no room.
+///    comes back to Welcome saying the node was erased, naming no room it could not tell. The
+///    daemon then posts a message; once its read holds it with the room folded, its roster no
+///    longer names the phone. Nothing of the node is left in the app's container (no hidden
+///    copy), and Make Node then makes a node with another fingerprint, in no room.
+///
+/// The daemon's departure evidence is its roster, not `vox room read`: `room read` prints messages
+/// and, with `--notices`, only renames and retention changes (`notice_value`,
+/// `crates/vox-tui/src/room_cli.rs:1740`; the notice kinds, `crates/vox-core/src/node/channel/
+/// governance/view.rs:1689-1709`), never a member's departure.
 ///
 /// **Staging, not product:** the join screen is H-7's, so the room is joined through the app's
 /// node owner by `App/ProofStaging.swift`, compiled only into this proof build (VOX_PROOF), from
@@ -3143,13 +3148,16 @@ impl Drop for PhoneApp {
 ///
 /// **Precondition:** the Mac is unlocked (the simulator takes Complete protection from the Mac's
 /// keybag; see [`mac_locked`]). A give-up with the app running is CANNOT MEASURE; the app ending,
-/// or an alert on the screen, is PRODUCT. After the erase the phone's node is gone, so the
-/// daemon's roster still naming it once the app said the room was told is PRODUCT: no participant
-/// is left that could still tell it.
+/// or an alert on the screen, is PRODUCT. The erase's verdict is the daemon's roster read once,
+/// after the app said the room was told and the daemon's folded read holds a later message.
 ///
 /// Mutants, each red PRODUCT on its own assertion: Erase reports every room told without leaving
-/// it (`leaveEveryRoom` replaced by the room list, `waiting: false`) — (5)'s roster; the app asks
-/// `UNUserNotificationCenter` for authorization at launch — (1)'s alert.
+/// it (`leaveEveryRoom` replaced by the room list, `waiting: false`) — (5)'s roster; the app
+/// declares a background mode (`INFOPLIST_KEY_UIBackgroundModes = remote-notification`) — (1)'s
+/// Info.plist. Not measured: an app that asks `UNUserNotificationCenter` for authorization. In the
+/// iOS 27.2 simulator that request showed no prompt and left no record of the app in the
+/// simulator's BulletinBoard (run 2026-12-10), so (1)'s alert check cannot see it; that the app
+/// asks for none rests on its source, which imports no UserNotifications, and on H-22's device run.
 #[test]
 #[ignore = "builds the simulator xcframework and the iPhone app, makes and boots a simulator of its own, runs a real daemon, drives the app with XCUITest; run on macOS by hand"]
 fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
@@ -3207,7 +3215,14 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         identity: "daemon identity",
     };
     d.id();
-    let (_daemon, _daemon_out) = d.start("daemon identity\n");
+    let (daemon, daemon_out) = d.start("daemon identity\n");
+    let watch: Watch = std::cell::RefCell::new(vec![Running {
+        name: "the daemon (`vox daemon`)",
+        proc: daemon,
+        out: vec![daemon_out],
+        said: Vec::new(),
+        unread: false,
+    }]);
     let (room, link) = d.room();
     let log = tmp.path().join("xcodebuild-test.log");
     let mut app = PhoneApp::drive(&xctestrun, &sim, &log);
@@ -3244,6 +3259,7 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     let row = "calls";
     app.see(row, "launched again, the room joined");
     until_shown(
+        &watch,
         "the daemon's roster naming the phone's node",
         || said(&d, &["room", "roster", &room]),
         |(ok, out, _)| *ok && out.contains(&fp),
@@ -3278,25 +3294,20 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         "CANNOT MEASURE (NOT ESTABLISHED): the app could not tell the daemon's room within its \
          bound, with the daemon running beside it; it says {note:?}"
     );
-    // The app said the room was told and erased its node: nothing is left that could still tell
-    // the daemon, so a roster still naming the phone is the product's.
-    let until = Instant::now() + TIMEOUT;
-    let roster = loop {
-        let (_, roster, _) = said(&d, &["room", "roster", &room]);
-        if !roster.contains(&fp) {
-            break roster;
-        }
-        assert!(
-            Instant::now() < until,
-            "PRODUCT: the app said every room was told and erased the phone's node, yet {}s later \
-             the daemon's roster still names the phone ({fp}): the leave did not reach the \
-             room: {roster}",
-            TIMEOUT.as_secs()
-        );
-        std::thread::sleep(Duration::from_millis(250));
-    };
-    let read = d.run(&["room", "read", &room], "");
-    eprintln!("the daemon's roster after the erase: {roster}\nits read: {read}");
+    // The app said the room was told: a member, the daemon, took the phone's departure (ADR-049
+    // LE-3: told only on a member's receipt). Once the daemon's read holds a message it posts now
+    // with its room folded, every control entry it holds is in its roster, so a roster still naming
+    // the phone is the product's, read once, with no clock in the verdict.
+    d.run(&["room", "post", &room, "MARK after the erase"], "");
+    holds(&watch, &d, &room, "MARK after the erase");
+    let (_, roster, _) = said(&d, &["room", "roster", &room]);
+    assert!(
+        !roster.contains(&fp),
+        "PRODUCT: the app said the room was told and erased the phone's node, yet the daemon, its \
+         room folded, still names the phone ({fp}) in its roster: the leave did not reach the \
+         room: {roster}"
+    );
+    eprintln!("the daemon's roster after the erase: {roster}");
 
     let container = simctl(&["get_app_container", &sim.udid, "us.vox.app.proof", "data"]);
     let profile = PathBuf::from(String::from_utf8_lossy(&container.stdout).trim())
