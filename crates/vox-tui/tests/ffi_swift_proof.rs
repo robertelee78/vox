@@ -1187,15 +1187,17 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
             .spawn()
             .expect("APPARATUS: could not start the peer's vox forward");
         let (_fwd, fwd_out) = watch(fwd);
-        let at = fwd_out
-            .recv_timeout(TIMEOUT)
-            .ok()
-            .and_then(|l| {
-                l.strip_prefix("vox: forwarding ")
-                    .and_then(|r| r.split_whitespace().next())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
+        // Its end or an unreadable output is said by `expect` (`gone`), not read as no address.
+        let forwarding = expect(
+            &fwd_out,
+            &Arc::new(Mutex::new(Vec::new())),
+            "vox: forwarding ",
+        );
+        let at = forwarding
+            .strip_prefix("vox: forwarding ")
+            .and_then(|r| r.split_whitespace().next())
+            .unwrap_or_default()
+            .to_owned();
         if let Ok(mut s) = std::net::TcpStream::connect(&at) {
             let _ = s.set_read_timeout(Some(TIMEOUT));
             let _ = s.write_all(b"shared in one step\n");
@@ -1999,10 +2001,22 @@ fn the_ios_node_carries_on_after_its_network_moves() {
     writeln!(to_app, "quit").unwrap();
     expect(&from_app, &seen, "DONE");
     // Its end, once it has said all it will on stderr.
-    let ended = from_app
-        .iter()
-        .find(|l| l.starts_with(ENDED))
-        .unwrap_or_else(|| panic!("APPARATUS: the reader of the program's output stopped"));
+    let ended = loop {
+        match from_app.recv_timeout(TIMEOUT) {
+            Ok(line) if line.starts_with(ENDED) => break line,
+            Ok(line) if line.starts_with(UNREADABLE) => {
+                panic!("APPARATUS: the program's output could not be read after DONE: {line:?}")
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+                "CANNOT MEASURE: the program, still running, did not end within the proof's \
+                 {TIMEOUT:?} of saying DONE"
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("APPARATUS: the reader of the program's output stopped after DONE")
+            }
+        }
+    };
     let stderr = err_said();
     drop(app);
     let said = seen.lock().unwrap().clone();
@@ -2541,6 +2555,11 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
          bound: {still_bound}; then killed; it said after: {after_kill:?}; gone: {gone}"
     );
     assert!(gone, "APPARATUS: the phone process {pid} outlived SIGKILL");
+    // Its end after the kill is expected; an output that could not be read cannot say whether
+    // `stop` returned.
+    if let Some(line) = after_kill.iter().find(|l| l.starts_with(UNREADABLE)) {
+        panic!("APPARATUS: the phone program's output could not be read after the kill: {line:?}");
+    }
     // Mid-stop only if, suspended, it had left the daemon but still held its port (let go only as
     // `stop` returns), and never said `stop` returned.
     assert!(
