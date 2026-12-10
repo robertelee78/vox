@@ -228,6 +228,8 @@ do {
     // A message addressed to the daemon alone, urgent.
     try await node.postMessage(room: room, kind: .say, text: "for you, urgent", re: "", to: [daemon], urgent: true)
     say("ADDRESSED")
+    // Running until the daemon has it: the proof says when.
+    _ = readLine()
     say("DONE")
     await node.stop()
 } catch {

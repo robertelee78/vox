@@ -993,6 +993,7 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         "PRODUCT: the phone's message addressed to the daemon, urgent, must arrive so: \
          {addressed}"
     );
+    writeln!(to_app).unwrap();
     expect(&from_app, &seen, "DONE");
     eprintln!(
         "{counted}\n{marked}\nthe daemon read: {read_there}\n{own}\n{read_by}\n{whereabouts}\n\
