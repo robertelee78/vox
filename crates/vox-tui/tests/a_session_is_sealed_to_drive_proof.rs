@@ -109,6 +109,10 @@
 //! - **A skipped interval kept only after a removal** (claim 7): `let gap = self.gap &&
 //!   restored;` in `pending_upgrade/page.rs`, as #1188 left it. The away member reads only the
 //!   newest page of what was written while she was away: red PRODUCT.
+//! - **A donor that serves a member below its grant floor** (claim 7): in `permitted_to`
+//!   (`pending_upgrade.rs`) the iteration floor `header.iteration < iteration` is checked only
+//!   when the recipient is the donor itself. Alice's node lists and serves dave, at her wire, the
+//!   steps from before his grant: red PRODUCT, though dave's own node still shows him none.
 #![cfg(unix)]
 
 #[path = "../../vox-core/tests/support/watchdog.rs"]
@@ -1830,6 +1834,216 @@ fn readmitted_member_keeps_read_private_history_but_cannot_backfill_unseen_histo
     eprintln!("[proof] FX62 private history: retained read row, excluded unseen old rows, delivered forward row");
 }
 
+/// A private Session archive ask, as `sessionstream::Query` puts it on the wire.
+enum ArchiveAsk {
+    /// `ArchiveInventory { lo, hi, before: hi + 1 }`: the positions in `lo..=hi` the donor lists.
+    Inventory { lo: u64, hi: u64 },
+    /// `ArchiveRecords { lo, hi, positions }`: the exact records at those positions.
+    Records {
+        lo: u64,
+        hi: u64,
+        positions: Vec<(u64, [u8; 32])>,
+    },
+}
+
+/// What a donor answered one [`ArchiveAsk`]: the positions it listed and the records it served
+/// (position, SHA-256 of the record's wire bytes), or the code it refused the ask with.
+type ArchiveAnswer = Result<(Vec<(u64, [u8; 32])>, Vec<(u64, [u8; 32])>), String>;
+
+/// Ask `donor`'s node, as `member` and over the wire, the private Session archive asks
+/// `plan` makes of what `member` holds of that donor: the donor incarnation and position its own
+/// node saved for it (`SEG_PRIVATE_PULLS`). `member`'s daemon is stopped for the asks (its node's
+/// identity signs them) and started again after. A test-side attacker: apparatus (ADR-018).
+fn raw_archive(
+    member: &mut Member,
+    donor: &Member,
+    room: [u8; 32],
+    anchor: &str,
+    plan: impl Fn(u64) -> Vec<ArchiveAsk>,
+) -> (u64, Vec<ArchiveAnswer>) {
+    use vox_core::atrest::idfactor::SignatureIdentityFactor;
+    use vox_core::atrest::store::{open_segment, SegmentKind};
+    use vox_core::cbor::{Decoder, Encoder};
+    use vox_core::node::link::b32_decode;
+    use vox_core::node::paths::Paths;
+    use vox_core::node::profile::Profile;
+    use vox_core::transport::framing::{read_frame, write_frame};
+    use vox_core::transport::quic::VoxEndpoint;
+    use vox_core::transport::streams::{open_typed, StreamKind};
+
+    let (_, status, _) = donor.vox(&["status", "--json"], None);
+    let addr = ports::loopback_listen(&status).expect("APPARATUS: donor address");
+    let donor_fp = b32_decode(&donor.fp, "donor").expect("APPARATUS: donor fingerprint");
+    drop(member._daemon.take());
+    let paths = Paths::resolve(
+        "default",
+        Some(&member.data),
+        Some(&member.data.join("cfg")),
+    )
+    .expect("APPARATUS: stopped member paths");
+    let mut profile = Profile::open(paths).expect("APPARATUS: stopped member opens");
+    profile
+        .unlock(ID_PASS.as_bytes())
+        .expect("APPARATUS: stopped member unlocks");
+    let (incarnation, told) = {
+        let store = profile.store();
+        let sek = store
+            .get_sek_wrap(&room)
+            .expect("APPARATUS: member room key reads")
+            .expect("APPARATUS: member room key")
+            .unwrap_sek(
+                &SignatureIdentityFactor::new(profile.signer().expect("APPARATUS: member signs")),
+                &room,
+                ROOM_PASS.as_bytes(),
+            )
+            .expect("APPARATUS: member room key unwraps");
+        let segment = store
+            .get_segment(&room, SegmentKind::KeyMaterial, 23)
+            .expect("APPARATUS: member private pull cursor reads")
+            .unwrap_or_else(|| {
+                panic!(
+                    "CANNOT MEASURE: {}'s node saved no private pull cursor",
+                    member.name
+                )
+            });
+        let bytes = open_segment(&sek, SegmentKind::KeyMaterial, 23, &segment)
+            .expect("APPARATUS: member private pull cursor opens");
+        let mut d = Decoder::new(&bytes);
+        d.array().expect("APPARATUS: private pull cursor");
+        d.uint().expect("APPARATUS: private pull cursor version");
+        d.bytes().expect("APPARATUS: own private incarnation");
+        d.bytes().expect("APPARATUS: private pull binding");
+        let mut told = None;
+        for _ in 0..d.array().expect("APPARATUS: private pull peers") {
+            d.array().expect("APPARATUS: private pull peer cursor");
+            let peer: [u8; 32] = d.bytes().expect("APPARATUS: donor").try_into().unwrap();
+            let incarnation: [u8; 32] = d
+                .bytes()
+                .expect("APPARATUS: donor incarnation")
+                .try_into()
+                .unwrap();
+            let position = d.uint().expect("APPARATUS: donor position");
+            if peer == donor_fp {
+                told = Some((incarnation, position));
+            }
+        }
+        told.unwrap_or_else(|| {
+            panic!(
+                "CANNOT MEASURE: {}'s node holds no cursor of {}'s private steps",
+                member.name, donor.name
+            )
+        })
+    };
+    let signer = profile.signer_arc().expect("APPARATUS: member signs");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("APPARATUS: raw peer runtime");
+    let endpoint = rt.block_on(async {
+        VoxEndpoint::bind(signer, "127.0.0.1:0".parse().unwrap())
+            .expect("APPARATUS: raw peer binds")
+    });
+    let connection = rt
+        .block_on(endpoint.connect(addr, donor_fp, raw_sync::now()))
+        .expect("APPARATUS: raw peer connects to the donor");
+    let mut answers = Vec::new();
+    for ask in plan(told) {
+        // The private Session ask, version 2 (`sessionstream::Ask::wire`): the room, its epoch,
+        // the asker's cursor under the donor incarnation it holds, and the query.
+        let mut e = Encoder::new();
+        e.array(6)
+            .uint(2)
+            .bytes(&room)
+            .uint(0)
+            .bytes(&incarnation)
+            .uint(told);
+        match &ask {
+            ArchiveAsk::Inventory { lo, hi } => {
+                e.array(4).uint(2).uint(*lo).uint(*hi).uint(hi + 1);
+            }
+            ArchiveAsk::Records { lo, hi, positions } => {
+                e.array(4)
+                    .uint(3)
+                    .uint(*lo)
+                    .uint(*hi)
+                    .array(positions.len());
+                for (id, hash) in positions {
+                    e.array(2).uint(*id).bytes(hash);
+                }
+            }
+        }
+        let body = e.finish();
+        let answer = rt.block_on(async {
+            let (mut send, mut recv) = open_typed(&connection, StreamKind::Session)
+                .await
+                .map_err(|e| format!("{e:?}"))?;
+            write_frame(&mut send, &body)
+                .await
+                .map_err(|e| format!("{e:?}"))?;
+            send.finish().expect("APPARATUS: raw peer finishes its ask");
+            read_frame(&mut recv, 4 * 1024 * 1024)
+                .await
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or_else(|| "no answer".to_owned())
+        });
+        answers.push(answer.map(|bytes| {
+            // The answer, version 2 (`sessionstream::answer`): cursor, more, the records each with
+            // its position, and the locator hints.
+            let mut d = Decoder::new(&bytes);
+            assert!(
+                d.array().ok() == Some(6) && d.uint().ok() == Some(2),
+                "PRODUCT: malformed private Session page"
+            );
+            d.bytes().expect("PRODUCT: page incarnation");
+            d.uint().expect("PRODUCT: page cursor");
+            d.uint().expect("PRODUCT: page continuation");
+            let mut records = Vec::new();
+            for _ in 0..d.array().expect("PRODUCT: page records") {
+                d.array().expect("PRODUCT: page record pair");
+                let id = d.uint().expect("PRODUCT: record position");
+                records.push((
+                    id,
+                    vox_core::hash::sha256(d.bytes().expect("PRODUCT: record bytes")),
+                ));
+            }
+            let mut hints = Vec::new();
+            for _ in 0..d.array().expect("PRODUCT: page hints") {
+                d.array().expect("PRODUCT: page hint pair");
+                let id = d.uint().expect("PRODUCT: hint position");
+                let hash: [u8; 32] = d
+                    .bytes()
+                    .expect("PRODUCT: hint hash")
+                    .try_into()
+                    .expect("PRODUCT: hint hash length");
+                hints.push((id, hash));
+            }
+            d.finish()
+                .expect("PRODUCT: extra bytes in private Session page");
+            (hints, records)
+        }));
+    }
+    drop(connection);
+    drop(endpoint);
+    drop(rt);
+    drop(profile);
+    let log = member.data.join("after-raw.err");
+    restart(member, anchor, &log);
+    (told, answers)
+}
+
+/// [`ArchiveAsk::Inventory`] windows covering `1..=through`, each at most one page wide.
+fn inventory_of(through: u64) -> Vec<ArchiveAsk> {
+    use vox_core::node::channel::PRIVATE_PAGE_RECORDS;
+    let width = PRIVATE_PAGE_RECORDS as u64;
+    (0..through.div_ceil(width))
+        .map(|w| ArchiveAsk::Inventory {
+            lo: w * width + 1,
+            hi: ((w + 1) * width).min(through),
+        })
+        .collect()
+}
+
 /// Restart `m`'s daemon on its own data root, as a person starts it again after it was away.
 fn restart(m: &mut Member, anchor: &str, log: &Path) {
     let child = vox_cmd(&m.data)
@@ -1909,6 +2123,10 @@ fn session_lines(m: &Member, room: &str) -> Vec<(String, String)> {
 /// 3. **A member whose join and drive came after the opening** (dave) receives neither the
 ///    opening's prompt nor any step written before his grant, though his first pull skips the
 ///    whole earlier interval: he reads only the steps written after his grant (ADR-031 SA-8).
+///    At alice's wire (a raw peer signing as dave, apparatus): asked for the inventory of every
+///    position before his grant, the interval his node now owes itself as recovery demand, and
+///    for the exact records an entitled member (bob, asked the same way) is listed there, alice's
+///    node lists him no position and serves him no record: each ask is refused or answered empty.
 ///
 /// Waiting: each member's reads are taken in rounds. In every round alice posts one ordinary
 /// message and appends one Session step, and the round counts only once the member has read that
@@ -1918,7 +2136,9 @@ fn session_lines(m: &Member, room: &str) -> Vec<(String, String)> {
 ///
 /// Mutant: restore `&& restored` in `let gap = self.gap;` (`pending_upgrade/page.rs`, the gating
 /// added with #1188). Carol reads only the newest page of the steps written while she was away,
-/// and bob lists no Session: red PRODUCT.
+/// and bob lists no Session: red PRODUCT. Mutant for the donor's wire: the iteration floor in
+/// `permitted_to` checked only for the donor itself; alice lists and serves dave his pre-grant
+/// steps: red PRODUCT.
 ///
 /// [`PRIVATE_PAGE_RECORDS`]: vox_core::node::channel::PRIVATE_PAGE_RECORDS
 /// [`PRIVATE_PULL_MARKS`]: vox_core::node::channel::PRIVATE_PULL_MARKS
@@ -2077,9 +2297,21 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         bob_has.len()
     );
 
-    // (3) Dave joins and gains drive after the opening and every step so far.
+    // (3) Dave joins and gains drive after the opening and every step so far. First what an
+    // entitled member is listed of that interval at alice's wire: bob, asked as dave will be.
+    let (pre_grant, bob_answers) = raw_archive(&mut bob, &alice, id, &spec, inventory_of);
+    let listed: Vec<(u64, [u8; 32])> = bob_answers
+        .iter()
+        .flat_map(|answer| answer.iter().flat_map(|(hints, _)| hints.iter().copied()))
+        .collect();
+    assert!(
+        bob_answers.iter().all(Result::is_ok) && listed.len() > EXTRA,
+        "CANNOT MEASURE: alice's wire did not list bob, an entitled member, the {EXTRA}+ steps of          positions 1..={pre_grant}: {} listed, answers {:?}",
+        listed.len(),
+        bob_answers.iter().map(|a| a.as_ref().map(|(h, r)| (h.len(), r.len()))).collect::<Vec<_>>()
+    );
     let before: Vec<(String, String)> = session_lines(&alice, &room);
-    let dave = member(tmp.path(), "dave", &spec);
+    let mut dave = member(tmp.path(), "dave", &spec);
     let (ok, o, e) = dave.vox(
         &["room", "join", "--passphrase-file", "-", link.trim()],
         Some(&format!("{ROOM_PASS}\n")),
@@ -2120,5 +2352,72 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         earlier.is_empty() && !dave_has.iter().any(|(kind, _)| kind == "user"),
         "PRODUCT: dave, whose join and drive came after the opening, must receive neither the \
          opening's prompt nor any step written before his grant: he reads {earlier:?}"
+    );
+    // At alice's wire: dave asks for the inventory of the whole pre-grant interval, which his
+    // first pull skipped and his node now owes itself as recovery demand (positions 1 to his
+    // first cursor), and for the exact records bob was listed there. Alice lists him nothing and
+    // serves him nothing (SA-8): every ask is refused, or answered empty.
+    let width = vox_core::node::channel::PRIVATE_PAGE_RECORDS as u64;
+    let (dave_cursor, dave_answers) = raw_archive(&mut dave, &alice, id, &spec, |_| {
+        let mut asks = inventory_of(pre_grant);
+        let mut windows: std::collections::BTreeMap<u64, Vec<(u64, [u8; 32])>> =
+            std::collections::BTreeMap::new();
+        for (position, hash) in &listed {
+            windows
+                .entry((position - 1) / width)
+                .or_default()
+                .push((*position, *hash));
+        }
+        asks.extend(
+            windows
+                .into_iter()
+                .map(|(w, positions)| ArchiveAsk::Records {
+                    lo: w * width + 1,
+                    hi: (w + 1) * width,
+                    positions,
+                }),
+        );
+        asks
+    });
+    let served: Vec<_> = dave_answers
+        .iter()
+        .filter_map(|answer| answer.as_ref().ok())
+        .filter(|(hints, records)| !hints.is_empty() || !records.is_empty())
+        .collect();
+    let refusals: std::collections::BTreeSet<&String> = dave_answers
+        .iter()
+        .filter_map(|answer| answer.as_ref().err())
+        .collect();
+    eprintln!(
+        "[proof] dave (cursor {dave_cursor}) asked alice's wire {} times for positions \
+         1..={pre_grant} and bob's {} listed records: {} refused ({refusals:?}), {} answered \
+         empty, {} answered with something",
+        dave_answers.len(),
+        listed.len(),
+        dave_answers.iter().filter(|a| a.is_err()).count(),
+        dave_answers
+            .iter()
+            .filter(|a| a.as_ref().is_ok_and(|(h, r)| h.is_empty() && r.is_empty()))
+            .count(),
+        served.len()
+    );
+    assert!(
+        dave_cursor >= pre_grant,
+        "CANNOT MEASURE: dave's node never pulled past the pre-grant interval ({dave_cursor} < \
+         {pre_grant})"
+    );
+    let listed_to_dave: Vec<u64> = served
+        .iter()
+        .flat_map(|(hints, _)| hints.iter().map(|(id, _)| *id))
+        .collect();
+    let served_to_dave: Vec<u64> = served
+        .iter()
+        .flat_map(|(_, records)| records.iter().map(|(id, _)| *id))
+        .collect();
+    assert!(
+        served.is_empty(),
+        "PRODUCT: alice's node listed dave positions {listed_to_dave:?} and served him records at \
+         positions {served_to_dave:?}, all from before his grant (1..={pre_grant}), though his \
+         join and drive came after the opening"
     );
 }
