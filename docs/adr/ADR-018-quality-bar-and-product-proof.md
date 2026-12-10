@@ -131,12 +131,14 @@ MUST be reproduced by the harness when its fix is reverted.
    including its embedded node, is a product participant. The final v0.5.0 blocking on-demand
    release journey MUST drive its actual UI/accessibility against a real scratch daemon from the
    same commit, not an FFI harness, and show joining and reading a room, posting and answering an
-   ask, denied-notification guidance, and Session approval at a real peer. Each claim MUST have a
+   ask, and Session approval at a real peer *(amended 2026-12-09 by ADR-057 amendment 1, IO-8:
+   denied-notification guidance removed)*. Each claim MUST have a
    mutant that turns it red on its own user-outcome assertion; mutants MUST NOT add test knobs to
    the distributed app. Reds retain §10's PRODUCT, PRODUCT (staging), CANNOT MEASURE and APPARATUS
    attribution: an apparatus failure or unmet measurement precondition is not a product-red
    mutant, and a failed product step MUST NOT be relabelled apparatus. The simulator does not
-   establish device signing, lock, cellular or push delivery. One physical iPhone run is a
+   establish device signing, lock or cellular *(amended 2026-12-09 by ADR-057 amendment 1, IO-8:
+   push delivery removed)*. One physical iPhone run is a
    reported spike, not another gate. The on-demand release gate is to run the simulator proof;
    `release.yml` MUST run no proof. The earlier chat beta does not wait for Session features or a
    Session-approval proof; its evidence covers the features it offers.

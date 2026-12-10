@@ -128,7 +128,11 @@ relies on is ADR-028 K-14.
   8. to receive files it sends.
   *(Amended 2026-12-07 by ADR-057 IO-19 for iOS only.)* Final v0.5.0 on the phone MUST offer only
   approve or reject, answer, type a prompt, interrupt, and read the transcript.
-  Stop, slash commands and file/image exchange stay on desktop. Session lists and selected transcripts MUST
+  For DR-1.6, the phone has no slash-command menu: a prompt that begins with "/" is sent as typed,
+  and the harness may run it as a command; the phone never refuses typed text for starting with "/".
+  DR-1.3's stop and a Session's file and image exchange (DR-1.7, DR-1.8) stay on desktop.
+  *(Amended 2026-12-09 by ADR-057 amendment 1, IO-19, for iOS only: it said slash commands stay on
+  desktop.)* Session lists and selected transcripts MUST
   be bounded and lazy, show pending or expired history, and retain Details and the whole current
   turn across pages without silent truncation. Existing forward-only drive access and the
   two-day default Session-step retention stand; the room's configured retention is honored.

@@ -112,7 +112,7 @@ impl Passphrase {
 
 impl Passphrase {
     /// A copy for one request, itself wiped when dropped.
-    fn copy(&self) -> Zeroizing<String> {
+    pub(crate) fn copy(&self) -> Zeroizing<String> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

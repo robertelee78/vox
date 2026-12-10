@@ -817,6 +817,11 @@ pub async fn connect_direct_within(
     now_ms: u64,
     per_attempt: Duration,
 ) -> Result<VoxConnection> {
+    #[cfg(target_os = "ios")]
+    if nat64_applies(&endpoint, candidates) {
+        return connect_through_nat64(endpoint, candidates, expected_peer, now_ms, per_attempt)
+            .await;
+    }
     let candidates = dialable_candidates(&endpoint, candidates);
     if candidates.is_empty() {
         return Err(Error::Unreachable("no direct candidates"));
@@ -824,10 +829,119 @@ pub async fn connect_direct_within(
     connect_dialable(endpoint, candidates, expected_peer, now_ms, per_attempt).await
 }
 
+/// An IPv4 candidate that is on the network: not loopback, and not a circuit's synthetic address.
+#[cfg(target_os = "ios")]
+fn ipv4_on_network(c: &SocketAddr) -> Option<Ipv4Addr> {
+    let IpAddr::V4(v4) = c.ip().to_canonical() else {
+        return None;
+    };
+    let plain = SocketAddr::new(IpAddr::V4(v4), c.port());
+    (!v4.is_loopback() && !crate::transport::mux::in_circuit_range(plain)).then_some(v4)
+}
+
+/// Whether `endpoint`'s socket sends both families (`[::]`) and a candidate is an IPv4 address on
+/// the network: the dial an IPv6-only network may need NAT64 for.
+#[cfg(target_os = "ios")]
+fn nat64_applies(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) -> bool {
+    endpoint
+        .local_addr()
+        .is_ok_and(|l| matches!(l.ip(), IpAddr::V6(a) if a.is_unspecified()))
+        && candidates.iter().any(|c| ipv4_on_network(c).is_some())
+}
+
+/// Whether a NAT64 lookup is running in this process (see [`connect_through_nat64`]).
+#[cfg(target_os = "ios")]
+static NAT64_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Held by the one running NAT64 lookup; its drop, when the lookup ends or never runs, lets the
+/// next one start.
+#[cfg(target_os = "ios")]
+struct Nat64Asking;
+
+#[cfg(target_os = "ios")]
+impl Drop for Nat64Asking {
+    fn drop(&mut self) {
+        NAT64_ASKING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// **IPv4 candidates as an IPv6-only network reaches them** (ADR-057 IO-4): on DNS64/NAT64 an
+/// IPv4 address has no route, and what reaches it is the IPv6 address the system synthesizes
+/// under the network's NAT64 prefix (`vox_sockdrops::nat64_synthesized`). A room link and an
+/// anchor are IPv4 literals as often as not.
+///
+/// The candidates as given are dialled at once, as on any other network; the synthesized ones
+/// are dialled beside them once the system has said them. Asking the resolver may block (it can
+/// ask the network for its prefix), so it runs off the async workers and is given one attempt's
+/// patience, `per_attempt`: a slow resolver holds up no usable candidate, and one that has said
+/// nothing by then adds none. Where the network has IPv4 the system synthesizes nothing.
+///
+/// A lookup that has started cannot be stopped, so at most one runs in the process
+/// ([`NAT64_ASKING`]): a dial that finds one running dials the candidates as given alone, and a
+/// resolver that never answers holds one thread, however many dials there are.
+#[cfg(target_os = "ios")]
+async fn connect_through_nat64(
+    endpoint: Arc<VoxEndpoint>,
+    candidates: &[SocketAddr],
+    expected_peer: Digest32,
+    now_ms: u64,
+    per_attempt: Duration,
+) -> Result<VoxConnection> {
+    let native = dialable_candidates(&endpoint, candidates);
+    let given: Vec<SocketAddr> = candidates.to_vec();
+    let ep = Arc::clone(&endpoint);
+    let synthesized = async move {
+        if NAT64_ASKING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err(Error::Unreachable("a NAT64 lookup is already running"));
+        }
+        let asking = Nat64Asking;
+        let asked = tokio::task::spawn_blocking(move || {
+            let _asking = asking;
+            given
+                .iter()
+                .filter_map(|c| {
+                    ipv4_on_network(c)
+                        .and_then(vox_sockdrops::nat64_synthesized)
+                        .map(|v6| SocketAddr::new(IpAddr::V6(v6), c.port()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let found = match tokio::time::timeout(per_attempt, asked).await {
+            Ok(Ok(found)) => dialable_candidates(&ep, &found),
+            _ => Vec::new(),
+        };
+        if found.is_empty() {
+            return Err(Error::Unreachable("no NAT64 address for an IPv4 candidate"));
+        }
+        connect_dialable(ep, found, expected_peer, now_ms, per_attempt).await
+    };
+    let had_native = !native.is_empty();
+    let native = async move {
+        if native.is_empty() {
+            return Err(Error::Unreachable("no direct candidates"));
+        }
+        connect_dialable(endpoint, native, expected_peer, now_ms, per_attempt).await
+    };
+    tokio::pin!(native, synthesized);
+    // The first connection wins; a side that fails leaves the other to finish. Both failing says
+    // why the candidates as given failed, unless there were none.
+    tokio::select! {
+        r = &mut native => match r {
+            Ok(conn) => Ok(conn),
+            Err(e) => synthesized.await.map_err(|s| if had_native { e } else { s }),
+        },
+        r = &mut synthesized => match r {
+            Ok(conn) => Ok(conn),
+            Err(s) => native.await.map_err(|e| if had_native { e } else { s }),
+        },
+    }
+}
+
 /// The candidates `endpoint`'s socket can send to, an IPv4-mapped address written as IPv4 on an
-/// IPv4 socket: what [`connect_direct_within`] dials, and what a reach counts as a direct rung
-/// (V210-122). A reach whose candidates are all outside this has no direct path, so it asks for its
-/// circuit at once rather than after a dial that could only fail.
+/// IPv4 socket and a link-local one given a link-local socket's scope: what
+/// [`connect_direct_within`] dials, and what a reach counts as a direct rung (V210-122). A reach
+/// whose candidates are all outside this has no direct path, so it asks for its circuit at once
+/// rather than after a dial that could only fail.
 #[must_use]
 pub fn dialable_candidates(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
     // A candidate the socket cannot even address is not a candidate: quinn refuses
@@ -861,11 +975,28 @@ pub fn dialable_candidates(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) ->
     // stands, an IPv4-bound node dropped the only address its peer can be punched at, and fired
     // nothing: measured through the shipped binary behind two userspace NATs (RP-23), the
     // responder sent not one datagram while the initiator's went unanswered at 1, 2, 4 and 7 s.
+    //
+    // **A link-local address is on a link-local socket's own link** (ADR-057 IO-27). An address
+    // carries no scope on the wire (a multiaddr's `/ip6/fe80::…` has no zone), so a peer's
+    // link-local address arrives with scope 0, while the answer to a dial from a socket bound to
+    // a link-local address is received with that socket's scope. QUIC drops a client's datagram
+    // from any address but the one it dialled (quinn-proto `Connection::handle_event`,
+    // "discarding packet from unrecognized peer"), and `[fe80::1]:P` is not `[fe80::1%1]:P`:
+    // traced, every answer of the host was dropped so, and the join said `board (unreached)`.
+    // Such a socket sends on its own link only, so that is the scope, whatever the peer's own
+    // number for that link is. A candidate that names its scope keeps it.
     candidates
         .iter()
         .map(|c| match (local, c.ip().to_canonical()) {
             (Some(SocketAddr::V4(_)), ip @ std::net::IpAddr::V4(_)) => {
                 SocketAddr::new(ip, c.port())
+            }
+            (Some(SocketAddr::V6(l)), IpAddr::V6(ip))
+                if l.ip().is_unicast_link_local()
+                    && ip.is_unicast_link_local()
+                    && matches!(c, SocketAddr::V6(v) if v.scope_id() == 0) =>
+            {
+                SocketAddr::V6(SocketAddrV6::new(ip, c.port(), 0, l.scope_id()))
             }
             _ => *c,
         })
