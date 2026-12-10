@@ -96,7 +96,19 @@ struct Composer: View {
         }
         .padding(Space.s8)
         .raisedSurface()
-        .task(id: phone.rooms.first { $0.id == room }?.open) { await readMembers() }
+        // The members, and the names they are shown by, are read again when they may have changed:
+        // an arrival (a member joining), a trust given (an alias), the node opening.
+        .task(id: [phone.arrivals[room, default: 0], phone.offers.count, phone.generation]) {
+            await readMembers()
+        }
+        // Stopped: the draft and its addresses are cleared, not only covered (IO-13).
+        .onChange(of: phone.generation) {
+            text = ""
+            to = []
+            urgent = false
+            refusal = nil
+            members = []
+        }
     }
 
     /// A removable token: the effect chosen, never a second copy of syntax that Send reads again.
@@ -120,7 +132,8 @@ struct Composer: View {
 
     /// The room's other members, by the person's names for them, else the names they present.
     private func readMembers() async {
-        guard let roster = try? await phone.roster(room) else { return }
+        let generation = phone.generation
+        guard let roster = try? await phone.roster(room), generation == phone.generation else { return }
         members = roster.filter { $0.fingerprint != phone.fingerprint }.map {
             Addressee(id: $0.fingerprint,
                       name: !$0.name.isEmpty ? $0.name
@@ -142,15 +155,18 @@ struct Composer: View {
         guard !empty else { return }
         sending = true
         refusal = nil
+        let draft = text
         let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let addressed = to.sorted()
         let marked = urgent
         Task {
             do {
                 try await phone.post(said, to: room, re: re, addressed: addressed, urgent: marked)
-                text = ""
-                to = []
-                urgent = false
+                // Only what was sent is cleared, as the Mac clears it: what the person changed
+                // while it was sending stays.
+                if text == draft { text = "" }
+                if to.sorted() == addressed { to = [] }
+                if urgent == marked { urgent = false }
             } catch {
                 refusal = sentence(error)
             }

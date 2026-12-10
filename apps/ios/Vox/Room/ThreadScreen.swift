@@ -22,27 +22,39 @@ struct ThreadSummaryLine: View {
     }
 }
 
+/// A thread: its start and its replies, read a bounded window at a time from the thread itself
+/// (`Phone.thread`), never the room's history around it. `root` is the thread's start, its
+/// canonical id: a reply opens its thread's start (`message.thread`), never itself. Replies seen
+/// are marked read, and under this node's own the words say who read them, as in General.
 struct ThreadScreen: View {
     @ObservedObject var phone: Phone
     let room: String
-    /// The thread's starting message, in General.
+    /// The thread's start, in General.
     let root: String
-    /// The room's rows read from the newest back to the thread's start, oldest first.
-    @State private var held: [RoomMessage] = []
+    @State private var start: RoomMessage?
+    /// The windows read, oldest first.
+    @State private var replies: [RoomMessage] = []
+    /// Where later replies continue, when there are more than the windows read.
+    @State private var later: String?
+    @State private var instance = Data()
+    @State private var footers: [String: MessageFooter] = [:]
     @State private var failure: String?
 
-    private var start: RoomMessage? { held.first { $0.id == root } }
-    private var replies: [RoomMessage] { held.filter { $0.thread == root && $0.isConversation } }
+    private var rows: [RoomMessage] { (start.map { [$0] } ?? []) + replies }
 
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: Space.s16) {
                     if let start {
-                        MessageRow(message: start, me: phone.fingerprint)
+                        row(start)
                         Hairline()
                     }
-                    ForEach(replies, id: \.id) { MessageRow(message: $0, me: phone.fingerprint) }
+                    ForEach(replies, id: \.id) { row($0) }
+                    if later != nil {
+                        Button("Later replies") { Task { await readLater() } }
+                            .accessibilityIdentifier("thread-later")
+                    }
                     if let failure {
                         StateMark(kind: .danger, words: failure).accessibilityIdentifier("thread-failure")
                     }
@@ -51,35 +63,85 @@ struct ThreadScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom)
+            .marksSeen(phone: phone, room: room, rows: rows)
             Composer(phone: phone, room: room, name: "thread", re: root)
         }
         .contentSurface()
         .navigationTitle("Thread")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: phone.arrivals[room, default: 0]) { await read() }
+        .task(id: [phone.arrivals[room, default: 0], phone.generation]) { await read() }
+        .task(id: phone.generation) {
+            // Read records arrive with no callback: the words are read again every two seconds.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                await readFooters()
+            }
+        }
+        // Stopped: what the thread showed is cleared, the route kept (IO-13, IO-25 ruling 7).
+        .onChange(of: phone.generation) {
+            start = nil
+            replies = []
+            later = nil
+            instance = Data()
+            footers = [:]
+            failure = nil
+        }
     }
 
-    /// Read the room from its newest page back until the thread's start is held: every reply
-    /// follows it, so the rows from it to the newest hold them all.
+    private func row(_ message: RoomMessage) -> some View {
+        MessageRow(message: message, me: phone.fingerprint,
+                   readBy: footers[message.id]?.readBy ?? [], whereabouts: footers[message.id]?.whereabouts)
+            .timelineRow(message.id)
+    }
+
+    /// Read the thread's start and its first window, then as many later windows as were read
+    /// before, so an arrival keeps what the person paged to.
     private func read() async {
-        var rows: [RoomMessage] = []
-        var before: String?
+        let generation = phone.generation
+        guard phone.phase == .open else { return }
         do {
-            while !Task.isCancelled {
-                let page = try await phone.read(room, before: before)
-                if page.refreshing {
-                    try? await Task.sleep(for: .seconds(1))
-                    continue
-                }
-                rows = page.messages + rows
-                if rows.contains(where: { $0.id == root }) || page.older == 0 { break }
-                guard let first = page.messages.first?.id else { break }
-                before = first
+            let first = try await phone.threadRoot(room, root: root)
+            var window = try await phone.thread(room, root: root)
+            var read = window.messages
+            while let next = window.after, read.count < max(replies.count, 1) {
+                window = try await phone.thread(room, root: root, after: next)
+                read += window.messages
             }
-            held = rows
+            guard generation == phone.generation else { return }
+            start = first
+            replies = read.filter(\.isConversation)
+            later = window.after
+            instance = window.instance
             failure = nil
+            await readFooters()
         } catch {
+            guard generation == phone.generation else { return }
             failure = sentence(error)
         }
+    }
+
+    /// The window after the replies held.
+    private func readLater() async {
+        let generation = phone.generation
+        guard let after = later else { return }
+        do {
+            let window = try await phone.thread(room, root: root, after: after)
+            guard generation == phone.generation else { return }
+            replies += window.messages.filter(\.isConversation)
+            later = window.after
+            await readFooters()
+        } catch {
+            guard generation == phone.generation else { return }
+            failure = sentence(error)
+        }
+    }
+
+    /// The words under this node's own messages here, read exactly for them (R-6).
+    private func readFooters() async {
+        let generation = phone.generation
+        guard !instance.isEmpty,
+              let read = try? await phone.footers(room, instance: instance, of: rows),
+              generation == phone.generation else { return }
+        if read != footers { footers = read }
     }
 }

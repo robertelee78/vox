@@ -18,6 +18,7 @@
 //                                     what the field holds first, as a person clears it)
 //   {"do":"first","ids":[ID…],"within":S}  wait up to S seconds for any of the elements; which
 //   {"do":"labeled","text":T,"within":S}   wait up to S seconds for an element whose label holds T
+//   {"do":"press","id":ID,"within":S}   find it, then press and hold it, as a long press
 //   {"do":"back"}                     the navigation bar's back button, as a person goes back
 //   {"do":"done"}                     end
 //
@@ -92,6 +93,10 @@ final class Driven: XCTestCase {
                                                  object: element(id))
             let ok = XCTWaiter().wait(for: [gone], timeout: within) == .completed
             return ok ? ["ok": true] : ["ok": false, "screen": screen()]
+        case "press":
+            var answer = seen(element(id), within)
+            if answer["ok"] as? Bool == true { element(id).press(forDuration: 1.2) }
+            return answer
         case "back":
             let back = app.navigationBars.buttons.firstMatch
             guard back.waitForExistence(timeout: within) else { return ["ok": false, "screen": screen()] }
