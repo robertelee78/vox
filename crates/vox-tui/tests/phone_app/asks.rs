@@ -3,33 +3,42 @@
 //! app's journey, driven through the app's screen, against the real scratch `vox daemon` H-7's leg
 //! ([`super::chat`]) joined the phone to. It starts in that room, open on the phone.
 //!
-//! What must hold, each a claim with its own assertion:
+//! The daemon posts a message R and a reply F in its thread, then two asks with `vox room post
+//! --type ask`: one to another member (its own node), in General, and one to the phone, A, in R's
+//! thread as a reply to F. What must hold, each a claim with its own assertion:
 //!
-//! 1. **An ask shows as an ask, with who asked**: the daemon posts `vox room post --type ask` to
-//!    the phone's node, and one to another member (its own node); each shows as its own card (S6:
-//!    "Ask from studio"), the phone's saying "to you", the other's not.
+//! 1. **An ask shows as an ask, with who asked**: each is its own card ("Ask from studio"), the
+//!    phone's saying "to you" (in R's thread), the other's not (in General).
 //! 2. **The room is marked in Rooms for the ask to the person, not for the other** (W-2): its row
 //!    says one thing waits on the person, and that it is the phone's ask.
-//! 3. **Answering posts a typed answer in reply to that ask**: the person opens it with Answer
-//!    (S7), types and sends; the daemon's own `vox room read --json` shows an `answer` by the
-//!    phone's node whose `re` is the ask, in the ask's thread. The phone's card then reads
-//!    "answered by you".
-//! 4. **The mark clears**: the room's row no longer says anything waits on the person.
+//! 3. **Answering keeps the thread the ask is in**: Answer on A opens R's thread with the answer
+//!    composer, and F, already in that thread, is on the screen with A's card.
+//! 4. **Answering posts a typed answer in reply to that ask**: the person types and sends; the
+//!    daemon's own `vox room read --json` shows an `answer` by the phone's node whose `re` is A,
+//!    in R's thread. The phone's card then reads "answered by you".
+//! 5. **The mark clears**: Send gives the field back empty only once the answer is posted and the
+//!    room's asks are read again after it (`Phone.answer`); from then the room's row says nothing
+//!    waits on the person.
 //!
 //! Attribution: the app ending, a refusal or a wrong value on its screen, or a wrong row in the
 //! daemon's read is PRODUCT. A daemon read that has not shown the answer while the phone sent it
-//! with no refusal, a row not marked, or a mark not cleared, each within [`TIMEOUT`] with the app
-//! running, is CANNOT MEASURE (ADR-018 §6): nothing wrong was observed, only nothing yet.
+//! with no refusal, a row not marked, or a field not given back, each within [`TIMEOUT`] with the
+//! app running, is CANNOT MEASURE (ADR-018 §6): nothing wrong was observed, only nothing yet.
 //!
-//! Mutants, each run once, each red PRODUCT on its claim's assertion: (3) the answer is posted as
-//! a plain message (`Phone.answer` calls `post(room:text:)`); (2) an ask to another member marks
-//! the room (`asks_for_you` keeps every ask).
+//! Mutants, each run once, each red PRODUCT on its claim's assertion: (2) an ask to another member
+//! marks the room (`asks_for_you` keeps every ask); (3) Answer opens the thread the ask starts
+//! rather than the one it is in (`root: message.id`); (4) the answer is posted as a plain message
+//! (`Phone.answer` calls `post(room:text:)`); (5) an answer does not clear the room's asks
+//! (`readAsks` keeps an ask once counted).
 
 use std::time::{Duration, Instant};
 
 use super::chat::{full_id, Joined, ALIAS};
 use super::{Daemon, PhoneApp, TIMEOUT};
 
+/// The thread the phone's ask is posted in: its starting message and a reply already in it.
+const ROOT: &str = "Release checklist for v0.5.0-beta.1";
+const EARLIER: &str = "CI is green on the release branch.";
 /// The ask the daemon addresses to the phone, and the one to its own node.
 const FOR_PHONE: &str = "Tag v0.5.0-beta.1 now, or wait for the device spike?";
 const FOR_OTHER: &str = "Did the nightly build pass?";
@@ -43,18 +52,27 @@ const WAITING: &str = "waiting on you";
 /// The leg. `phone_fp` is the phone's node; the app shows `joined`'s room, open.
 pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &str) {
     let d = &joined.daemon;
-    let full = full_id(d, &joined.room);
+    let room = joined.room.as_str();
+    let full = full_id(d, room);
     let row = format!("room-{full}");
 
-    // (1) Two asks: one to another member (the daemon's own node), then one to the phone.
-    let other = ask(d, &joined.room, &joined.daemon_fp, FOR_OTHER);
-    let mine = ask(d, &joined.room, phone_fp, FOR_PHONE);
-    let label = card(app, &mine, "(1) the ask to the phone");
-    assert!(
-        label.starts_with(&format!("Ask from {ALIAS}, to you,")) && label.contains(FOR_PHONE),
-        "PRODUCT (1): the daemon's ask to the phone shows as {label:?}, not as an ask from \
-         {ALIAS:?} to you saying {FOR_PHONE:?}"
+    // The thread, then the two asks: the other member's in General, the phone's in the thread.
+    let root = post(d, room, &[], ROOT);
+    let earlier = post(d, room, &["--re", &root], EARLIER);
+    let other = post(
+        d,
+        room,
+        &["--type", "ask", "--to", &joined.daemon_fp],
+        FOR_OTHER,
     );
+    let mine = post(
+        d,
+        room,
+        &["--type", "ask", "--to", phone_fp, "--re", &earlier],
+        FOR_PHONE,
+    );
+
+    // (1) The other's ask in General; the phone's in the thread.
     let label = card(app, &other, "(1) the ask to another member");
     assert!(
         label.starts_with(&format!("Ask from {ALIAS},"))
@@ -63,9 +81,17 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
         "PRODUCT (1): the daemon's ask to its own node shows as {label:?}, not as an ask from \
          {ALIAS:?} to someone else saying {FOR_OTHER:?}"
     );
+    app.tap(&format!("thread-summary-{root}"), "(1) opening the thread");
+    let label = card(app, &mine, "(1) the ask to the phone");
+    assert!(
+        label.starts_with(&format!("Ask from {ALIAS}, to you,")) && label.contains(FOR_PHONE),
+        "PRODUCT (1): the daemon's ask to the phone shows as {label:?}, not as an ask from \
+         {ALIAS:?} to you saying {FOR_PHONE:?}"
+    );
     eprintln!("(1) both asks show as asks from {ALIAS}, the phone's to you: {label}");
 
     // (2) Rooms marks the room for the phone's ask alone.
+    app.act("back");
     app.act("back");
     let marked = until(app, &row, "(2) the room's row marked", |l| {
         l.contains(WAITING)
@@ -77,59 +103,72 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
     );
     eprintln!("(2) the room's row: {marked}");
 
-    // (3) Answer, from the room's ask card; the daemon reads a typed answer to that ask.
+    // (3) Answer on the ask opens the thread it is in: the reply before it is on the screen with
+    // it, from the same read.
     app.tap(&row, "(3) opening the room");
+    app.tap(&format!("thread-summary-{root}"), "(3) opening the thread");
     app.tap(&format!("ask-answer-{mine}"), "(3) Answer");
-    app.type_in("answer-field", ANSWER, "(3) the answer");
-    app.tap("answer-send", "(3) Send");
-    let read = daemon_reads(app, d, &joined.room);
+    app.see("answer-field", "(3) the answer composer");
+    app.see(&format!("ask-{mine}"), "(3) the ask, answering");
+    let kept = app
+        .ask(serde_json::json!({ "do": "find", "id": format!("message-{earlier}"), "within": 0 }));
+    assert!(
+        kept["ok"] == true,
+        "PRODUCT (3): answering the ask, which is in the thread of {ROOT:?}, the screen shows \
+         the ask but not {EARLIER:?}, the reply before it in that thread; screen: {}",
+        kept["screen"]
+    );
+    eprintln!("(3) answering keeps the thread: {}", kept["label"]);
+
+    // (4) Send; the daemon reads a typed answer to that ask, in its thread.
+    app.type_in("answer-field", ANSWER, "(4) the answer");
+    app.tap("answer-send", "(4) Send");
+    let given_back = until_value(app, "answer-field", "(4) Send done", |v| v != ANSWER);
+    let read = daemon_reads(app, d, room);
     let env = &read["envelope"];
     assert!(
         read["author"] == phone_fp && env["type"] == "answer" && env["re"] == mine.as_str(),
-        "PRODUCT (3): the daemon read the phone's answer as {}, re {}, by {}: not an answer by \
+        "PRODUCT (4): the daemon read the phone's answer as {}, re {}, by {}: not an answer by \
          the phone's node to the ask {mine}: {read}",
         env["type"],
         env["re"],
         read["author"]
     );
     assert!(
-        env["thread"] == mine.as_str(),
-        "PRODUCT (3): the phone's answer to {mine} is not in the ask's thread: {read}"
+        env["thread"] == root.as_str(),
+        "PRODUCT (4): the phone's answer to {mine} is not in the thread of {root}, the ask's: \
+         {read}"
     );
     let answer = read["entry_hash"].as_str().unwrap_or_default();
-    let said = app.see(&format!("ask-answered-{answer}"), "(3) the ask answered");
+    let said = app.see(&format!("ask-answered-{answer}"), "(4) the ask answered");
     assert!(
         said.starts_with("answered by you at") && said.contains(ANSWER),
-        "PRODUCT (3): once answered, the ask's card says {said:?}"
+        "PRODUCT (4): once answered, the ask's card says {said:?}"
     );
-    eprintln!("(3) the daemon's `vox room read` shows the answer to {mine}: {read}");
+    eprintln!("(4) the daemon's `vox room read` shows the answer to {mine}: {read}");
 
-    // (4) The mark clears.
+    // (5) Send gave the field back: the asks were read after the answer. The
+    // room's row, read once, must not count it.
     app.act("back");
     app.act("back");
-    let cleared = until(app, &row, "(4) the room's mark cleared", |l| {
-        !l.contains(WAITING)
-    });
-    eprintln!("(4) the room's row, answered: {cleared}");
+    app.act("back");
+    let cleared = app.see(&row, "(5) the room's row");
+    assert!(
+        !cleared.contains(WAITING),
+        "PRODUCT (5): the phone answered the ask (Send gave the field back as {given_back:?}), \
+         and the room's row still says {cleared:?}"
+    );
+    eprintln!("(5) the room's row, answered: {cleared}");
 }
 
-/// An ask saying `text`, posted by the daemon's node to `to` from the session [`SESSION`], as a
-/// person posts one in their own terminal (a structured post names its sending session): its
-/// entry hash.
-fn ask(d: &Daemon, room: &str, to: &str, text: &str) -> String {
-    let mut post = d.command(&[
-        "room",
-        "post",
-        room,
-        "--json",
-        "--type",
-        "ask",
-        "--session",
-        SESSION,
-        "--to",
-        to,
-        text,
-    ]);
+/// `text` posted by the daemon's node with `extra` flags, from the session [`SESSION`], as a
+/// person posts in their own terminal (a structured post names its sending session): its entry
+/// hash.
+fn post(d: &Daemon, room: &str, extra: &[&str], text: &str) -> String {
+    let mut args = vec!["room", "post", room, "--json", "--session", SESSION];
+    args.extend_from_slice(extra);
+    args.push(text);
+    let mut post = d.command(&args);
     // No harness's own session marks: in a harness's environment the session is the harness's.
     for mark in [
         "VOX_SESSION",
@@ -150,16 +189,17 @@ fn ask(d: &Daemon, room: &str, to: &str, text: &str) -> String {
     let posted = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
-        "PRODUCT (staging): `vox room post --type ask` failed: {posted}{}",
+        "PRODUCT (staging): `vox room post {}` failed: {posted}{}",
+        extra.join(" "),
         String::from_utf8_lossy(&out.stderr)
     );
     let row: serde_json::Value = serde_json::from_str(&posted).unwrap_or_else(|e| {
-        panic!("PRODUCT (staging): `vox room post --type ask --json` said {posted:?}: {e}")
+        panic!("PRODUCT (staging): `vox room post --json` said {posted:?}: {e}")
     });
     row["entry_hash"]
         .as_str()
         .unwrap_or_else(|| {
-            panic!("PRODUCT (staging): `vox room post --type ask --json` gave no entry_hash: {row}")
+            panic!("PRODUCT (staging): `vox room post --json` gave no entry_hash: {row}")
         })
         .to_owned()
 }
@@ -198,6 +238,31 @@ fn until(app: &mut PhoneApp, id: &str, step: &str, holds: impl Fn(&str) -> bool)
     }
 }
 
+/// The value of the field `id` once `holds` holds of it. Never within [`TIMEOUT`], with the app
+/// running, is CANNOT MEASURE, unless the app said why: a refusal under the composer is PRODUCT.
+fn until_value(app: &mut PhoneApp, id: &str, step: &str, holds: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let value = app.value(id, step);
+        if holds(&value) {
+            return value;
+        }
+        if Instant::now() >= deadline {
+            let refused = app.ask(serde_json::json!({ "do": "find", "id": "answer-refusal" }));
+            assert!(
+                refused["ok"] != true,
+                "PRODUCT {step}: the phone refused to send the answer: {}",
+                refused["label"]
+            );
+            panic!(
+                "CANNOT MEASURE {step}: within {}s the field still held {value:?}",
+                TIMEOUT.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// The daemon's `vox room read --json` row of the phone's answer. Not read within [`TIMEOUT`] is
 /// PRODUCT when the phone said why it did not send, else CANNOT MEASURE.
 fn daemon_reads(app: &mut PhoneApp, d: &Daemon, room: &str) -> serde_json::Value {
@@ -216,11 +281,11 @@ fn daemon_reads(app: &mut PhoneApp, d: &Daemon, room: &str) -> serde_json::Value
     let refused = app.ask(serde_json::json!({ "do": "find", "id": "answer-refusal" }));
     assert!(
         refused["ok"] != true,
-        "PRODUCT (3): the phone refused to send the answer: {}",
+        "PRODUCT (4): the phone refused to send the answer: {}",
         refused["label"]
     );
     panic!(
-        "CANNOT MEASURE (3): the phone sent its answer with no refusal, and the daemon's `vox \
+        "CANNOT MEASURE (4): the phone sent its answer with no refusal, and the daemon's `vox \
          room read` had not shown it within {}s",
         TIMEOUT.as_secs()
     );

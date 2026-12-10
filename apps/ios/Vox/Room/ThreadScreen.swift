@@ -27,6 +27,9 @@ struct ThreadScreen: View {
     let room: String
     /// The thread's starting message, in General.
     let root: String
+    /// The ask being answered here (S7, H-8), from its card's Answer: the answer composer, not the
+    /// reply composer.
+    var answering: RoomMessage? = nil
     /// The room's rows read from the newest back to the thread's start, oldest first.
     @State private var held: [RoomMessage] = []
     @State private var failure: String?
@@ -47,13 +50,13 @@ struct ThreadScreen: View {
                         StateMark(kind: .danger, words: failure).accessibilityIdentifier("thread-failure")
                     }
                 }
-                .environment(\.heldRoom, HeldRoom(id: room, messages: held, thread: root))
+                .environment(\.heldRoom, HeldRoom(id: room, messages: held, answering: answering?.id ?? ""))
                 .padding(Space.s16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom)
-            if let start, start.kind == "ask" {
-                AnswerComposer(phone: phone, room: room, ask: start)
+            if let answering {
+                AnswerComposer(phone: phone, room: room, ask: answering)
             } else {
                 Composer(phone: phone, room: room, name: "thread", re: root)
             }
