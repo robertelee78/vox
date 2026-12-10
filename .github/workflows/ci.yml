@@ -126,8 +126,12 @@ jobs:
       - name: Build VoxFFI.xcframework (simulator slice)
         # Xcode 27's strip corrupts release proc-macro dylibs (scripts/build-xcframework.sh): seen
         # here as "can't find crate for `zeroize_derive`".
+        # It builds the library for the app; the lint of Rust is build-lint's. vox-core has dead code
+        # on iOS only (nat/netwatch.rs: link_lost, route_lost, address_lost), which the workflow's
+        # -D warnings would make this build's failure.
         env:
           CARGO_PROFILE_RELEASE_STRIP: none
+          RUSTFLAGS: ""
         run: XCFRAMEWORK_SLICES=simulator scripts/build-xcframework.sh
       - name: Build the iPhone app for the simulator
         run: >-
