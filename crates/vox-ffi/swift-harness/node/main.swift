@@ -140,7 +140,8 @@ func unmeasured(_ node: VoxNode, _ line: String) async -> Never {
 // The same app, opened again on the same data directory.
 if args.count == 6 {
     do {
-        let node = try await VoxNode.start(dataDir: dataDir, passphrase: "harness identity", listen: "127.0.0.1:0")
+        let identity = try Passphrase(bytes: Data("harness identity".utf8))
+        let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
         let room = args[5]
         // The node opens its saved rooms by itself, no passphrase asked; for up to a minute.
         for _ in 0..<240 where !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
@@ -154,7 +155,7 @@ if args.count == 6 {
         }
         say("REOPENED")
         _ = readLine()
-        try await node.untrust(fingerprint: daemon, passphrase: "harness identity")
+        try await node.untrust(fingerprint: daemon, passphrase: identity)
         say("UNTRUSTED")
         _ = readLine()
         say("DONE")
