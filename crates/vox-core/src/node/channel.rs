@@ -144,6 +144,13 @@ mod retention_clock;
 pub(crate) mod semantic_projection;
 pub(crate) mod session_gap;
 pub(crate) use private_session::{pending_control, pending_session, pending_upgrade};
+
+/// The most private Session records one live pull page carries, and the most records a reader
+/// holds back per donor while their key or Session opening is on its way. Exported only so proofs
+/// derive their staging from them (ADR-018 §8).
+pub const PRIVATE_PAGE_RECORDS: usize = crate::node::sessionstream::PAGE_RECORDS;
+/// See [`PRIVATE_PAGE_RECORDS`].
+pub const PRIVATE_PULL_MARKS: usize = private_session::PULL_MARKS_PER_DONOR;
 pub(crate) use private_session::{PrivateAsk, SessionAdvance, SessionRefresh};
 pub(crate) mod held_history;
 mod own_historical_keys;
