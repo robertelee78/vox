@@ -3827,8 +3827,8 @@ final class NodeModel: ObservableObject {
             pendingReadIDs.removeAll()
             readMarkEpoch = nodeObservationEpoch
         }
-        guard case .room(room) = selection, byID[message.id] != nil, message.author != me,
-              !message.owed, let instance = roomInstance else { return }
+        guard case .room(room) = selection, byID[message.id] != nil,
+              ReadRule.marks(message, me: me), let instance = roomInstance else { return }
         let context = ReadContext(room: room, actor: me, instance: instance)
         let mark = ReadMark(context: context, id: message.id)
         guard !marked.contains(mark), !pendingReadIDs.contains(mark) else { return }
