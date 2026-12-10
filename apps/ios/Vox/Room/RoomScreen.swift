@@ -34,10 +34,16 @@ struct RoomScreen: View {
     }
     private var preparing: Bool { refreshing || room?.preparing == true }
 
-    /// What General shows: every conversational message held, in the room's order.
-    private var shown: [RoomMessage] {
+    /// Every row held, in the room's order.
+    private var held: [RoomMessage] {
         let newer = Set(newest.map(\.id))
-        return (earlier.filter { !newer.contains($0.id) } + newest).filter(\.isConversation)
+        return earlier.filter { !newer.contains($0.id) } + newest
+    }
+
+    /// What General shows (ADR-033 TH-2): every conversational message held that is not a reply
+    /// in a thread, in the room's order; replies are under their thread's summary.
+    private var shown: [RoomMessage] {
+        held.filter { $0.thread.isEmpty && $0.isConversation }
     }
 
     private var offers: [OfferInfo] {
@@ -98,6 +104,9 @@ struct RoomScreen: View {
                     }
                     ForEach(shown, id: \.id) { message in
                         MessageRow(message: message, me: phone.fingerprint)
+                        ThreadSummaryLine(summary: .of(message, in: held, me: phone.fingerprint)) {
+                            path.append(.thread(room: id, root: message.id))
+                        }
                     }
                     // The general sentence on how messages reach this phone (H-9) goes here, under
                     // the newest message.

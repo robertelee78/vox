@@ -3269,7 +3269,7 @@ private struct ThreadSummaryLine: View {
         VStack(alignment: .leading, spacing: Space.s4) {
             if let summary = model.threadSummaries[message.id], summary.replyCount > 0 {
                 Button { model.showThread(message) } label: {
-                    Text("\(summary.replyCount) \(summary.replyCount == 1 ? "reply" : "replies") · \(authors(summary)) · \(TimelineTime.short(summary.lastReplyMillis))")
+                    Text(summary.words)
                         .caption().fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
@@ -3301,11 +3301,6 @@ private struct ThreadSummaryLine: View {
                 }
             }
         }
-    }
-
-    private func authors(_ summary: ThreadSummary) -> String {
-        let names = summary.authors.map { $0.name.isEmpty ? String($0.fingerprint.prefix(12)) : $0.name }
-        return names.joined(separator: ", ") + (summary.nextAuthor == nil ? "" : ", …")
     }
 }
 
