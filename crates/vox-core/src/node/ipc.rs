@@ -10613,6 +10613,10 @@ pub struct IpcClient {
     connector: Option<std::sync::Arc<dyn NodeConnector>>,
 }
 
+#[path = "ipc_in_process_socket.rs"]
+mod in_process_socket;
+pub use in_process_socket::in_process_socket;
+
 /// Where a client of the daemon reaches its node (ADR-026 C-2): the account's one socket, and the
 /// `Use` every connection to it opens with. A CLI process acts as one node, so every connection it
 /// makes carries the same `Use`.

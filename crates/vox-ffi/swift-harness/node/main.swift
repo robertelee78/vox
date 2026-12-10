@@ -89,6 +89,13 @@ func json(_ object: [String: Any]) -> String {
 ///   READ <n> | READ ERROR <error>
 ///   SESSION <json>          one per listed Session
 ///   LISTED <n>
+/// Then it drives Sessions (ADR-057 H-18), one line on stdin each, until `quit`:
+///   DRIVE <json>            {"session", "act": text|interrupt|approve|reject|answer, "text",
+///                           "ref", "why", "answers": {question: answer}, "after": a message the
+///                           daemon posted, read before it drives (75 s)}
+///   DROVE <json>            what the drive answered: ok, said, delivery
+///   DROVE ERROR <error>     the call failed
+///   DROVE UNSYNCED <after>  the message never came
 func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
     var line = readLine() ?? ""
     if line.hasPrefix("HOLD ") {
@@ -186,6 +193,47 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
     say("LISTED \(rows.count)")
 }
 
+func drives(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
+    while let line = readLine(), line != "quit" {
+        guard line.hasPrefix("DRIVE "),
+              let o = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any],
+              let session = o["session"] as? String, let act = o["act"] as? String else {
+            say("DROVE ERROR unreadable: \(line)")
+            continue
+        }
+        if let after = o["after"] as? String {
+            let until = Date().addingTimeInterval(75)
+            var synced = false
+            while !synced && Date() < until {
+                synced = try await node.readPage(room: room, before: nil).messages.contains(where: { $0.text.contains(after) })
+                if !synced { try await Task.sleep(nanoseconds: 250_000_000) }
+            }
+            if !synced {
+                say("DROVE UNSYNCED \(after)")
+                continue
+            }
+        }
+        let reference = o["ref"] as? String ?? ""
+        let action: NodeDriveAction
+        switch act {
+        case "text": action = .text(text: o["text"] as? String ?? "")
+        case "interrupt": action = .interrupt
+        case "approve": action = .approve(reference: reference)
+        case "reject": action = .reject(reference: reference, why: o["why"] as? String)
+        case "answer": action = .answer(reference: reference, answers: o["answers"] as? [String: String] ?? [:])
+        default:
+            say("DROVE ERROR unknown act \(act)")
+            continue
+        }
+        do {
+            let a = try await node.drive(room: room, node: daemon, sessionId: session, action: action)
+            say("DROVE " + json(["ok": a.ok, "said": a.said, "delivery": "\(a.delivery)"]))
+        } catch {
+            say("DROVE ERROR \(error)")
+        }
+    }
+}
+
 do {
     let identity = try Passphrase(bytes: Data("harness identity".utf8))
     let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
@@ -214,6 +262,7 @@ do {
     if args.count == 6 {
         say("TRUSTED")
         try await sessions(node, room, daemon)
+        try await drives(node, room, daemon)
         say("DONE")
         await node.stop()
         exit(0)

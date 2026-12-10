@@ -1715,6 +1715,117 @@ async fn exact_session(
     }
 }
 
+/// Where a drive goes, as this node's open Sessions name it: the Session's node, whether this
+/// node trusts that node, how that node is shown here, and whether its harness is OMP.
+pub(crate) struct DriveTarget {
+    pub(crate) node: Digest32,
+    pub(crate) trusted: bool,
+    shown: String,
+    omp: bool,
+}
+
+/// The open Session `session` of `node` in `channel_id`, to drive it, as [`VoxClient::drive`]
+/// and [`crate::VoxNode::drive`] find it.
+///
+/// # Errors
+/// No open Session with that id, or the node's refusal to list them.
+pub(crate) async fn drive_target(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    node: Digest32,
+    session: &str,
+) -> Result<DriveTarget, VoxError> {
+    let names = names(c).await?;
+    let (sessions, _) = exact_session(c, channel_id, node, session).await?;
+    let row = sessions
+        .into_iter()
+        .find(|s| s.id == session && s.open)
+        .ok_or_else(|| failed("no open Session in this room has that id"))?;
+    Ok(DriveTarget {
+        node: row.node,
+        // This node's own Sessions it drives as their operator (SC-2), over its own socket.
+        trusted: names.contains_key(&row.node) || c.me() == Some(row.node),
+        // The session's node as this node knows it: its alias, or its short fingerprint.
+        shown: names
+            .get(&row.node)
+            .filter(|a| !a.is_empty())
+            .cloned()
+            .unwrap_or_else(|| b32_encode(&row.node).chars().take(12).collect()),
+        omp: row.harness == "omp",
+    })
+}
+
+/// Send `action` to `target`'s Session `session` from the node behind `at`, and say what came
+/// of it (DR-6): the session's node's answer, or why none is known.
+pub(crate) async fn drive_send(
+    at: &NodeSocket,
+    channel_id: Digest32,
+    target: &DriveTarget,
+    session: String,
+    action: vox_agentcomms::drive::Action,
+    operation: String,
+) -> DriveAnswer {
+    use vox_agentcomms::drive::{Action, Request as Drive};
+    use vox_core::node::drive_input::{send, Unsent};
+    let omp_text = target.omp && matches!(&action, Action::Text { .. });
+    // The app gate opens a stream only between nodes that trust each other; a member with drive
+    // trusts the session's node already, since it reads the Session only through that node's
+    // drive key (#543).
+    if !target.trusted {
+        return DriveAnswer {
+            ok: false,
+            said: format!(
+                "you do not trust {}, so you cannot drive or read its Sessions",
+                target.shown
+            ),
+            delivery: DriveDelivery::Unreachable,
+            operation,
+            phase: omp_text.then_some(FfiDrivePhase::Refused),
+        };
+    }
+    let request = Drive {
+        v: 1,
+        session,
+        operation: Some(operation.clone()),
+        action,
+    };
+    match send(at, channel_id, target.node, &request).await {
+        Ok(a) => DriveAnswer {
+            ok: a.ok,
+            said: a.said_to(&target.shown),
+            delivery: if a.code.as_deref() == Some("drive-unknown") {
+                DriveDelivery::NoAnswer
+            } else {
+                DriveDelivery::Answered
+            },
+            operation,
+            phase: if omp_text {
+                Some(match a.code.as_deref() {
+                    Some("drive-queued") => FfiDrivePhase::Queued,
+                    Some("drive-unknown") => FfiDrivePhase::Unconfirmed,
+                    _ => FfiDrivePhase::Refused,
+                })
+            } else {
+                None
+            },
+        },
+        Err(Unsent::Unreachable(said)) => DriveAnswer {
+            ok: false,
+            said,
+            delivery: DriveDelivery::Unreachable,
+            operation,
+            phase: omp_text.then_some(FfiDrivePhase::Refused),
+        },
+        Err(Unsent::NoAnswer(said)) => DriveAnswer {
+            ok: false,
+            said,
+            delivery: DriveDelivery::NoAnswer,
+            operation,
+            phase: omp_text.then_some(FfiDrivePhase::Unconfirmed),
+        },
+    }
+}
+
 /// One indexed page of a room's open Sessions this node may drive, as
 /// [`VoxClient::sessions_open_page`] and [`crate::VoxNode::sessions_open_page`] give it.
 pub(crate) async fn open_sessions_page(
@@ -7108,7 +7219,7 @@ impl VoxClient {
         session: String,
         action: DriveAction,
     ) -> Result<DriveAnswer, VoxError> {
-        use vox_agentcomms::drive::{Action, Request as Drive};
+        use vox_agentcomms::drive::Action;
         let channel_id = digest(&room, "room id")?;
         let node = input_fingerprint(&node)?;
         let operation = vox_core::node::drive_input::operation_id().map_err(failed)?;
@@ -7136,28 +7247,15 @@ impl VoxClient {
         };
         let held = Arc::clone(&self.held);
         self.on_rt(async move {
-            let (at, attachment, node, trusted, action, shown, omp_text) = {
+            let (at, attachment, target, action) = {
                 let mut slot = held.lock().await;
                 let h = slot.as_mut().ok_or_else(not_attached)?;
                 h.mend().await?;
-                let names = names(&mut h.client).await?;
-                let (sessions, _) =
-                    exact_session(&mut h.client, channel_id, node, &session).await?;
-                let row = sessions
-                    .into_iter()
-                    .find(|s| s.id == session && s.open)
-                    .ok_or_else(|| failed("no open Session in this room has that id"))?;
-                // This node's own Sessions it drives as their operator (SC-2), over its own socket.
-                let trusted = names.contains_key(&row.node) || h.client.me() == Some(row.node);
-                // The session's node as this node knows it: its alias, or its short fingerprint.
-                let shown = names
-                    .get(&row.node)
-                    .filter(|a| !a.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| b32_encode(&row.node).chars().take(12).collect());
+                let target = drive_target(&mut h.client, channel_id, node, &session).await?;
                 let action = match file {
-                    Some((path, note)) if trusted => {
-                        match start_file_for(&mut h.client, channel_id, row.node, &path, note).await
+                    Some((path, note)) if target.trusted => {
+                        match start_file_for(&mut h.client, channel_id, target.node, &path, note)
+                            .await
                         {
                             Ok(a) => a,
                             Err(said) => {
@@ -7173,77 +7271,13 @@ impl VoxClient {
                     }
                     _ => action,
                 };
-                let omp_text = row.harness == "omp" && matches!(&action, Action::Text { .. });
-                (
-                    h.at.clone(),
-                    Arc::clone(&h.attachment),
-                    row.node,
-                    trusted,
-                    action,
-                    shown,
-                    omp_text,
-                )
+                (h.at.clone(), Arc::clone(&h.attachment), target, action)
             };
-            // The app gate opens a stream only between nodes that trust each other; a member
-            // with drive trusts the session's node already, since it reads the Session only
-            // through that node's drive key (#543).
-            if !trusted {
-                return Ok(DriveAnswer {
-                    ok: false,
-                    said: format!(
-                        "you do not trust {shown}, so you cannot drive or read its Sessions"
-                    ),
-                    delivery: DriveDelivery::Unreachable,
-                    operation: operation.clone(),
-                    phase: omp_text.then_some(FfiDrivePhase::Refused),
-                });
-            }
-            let request = Drive {
-                v: 1,
-                session,
-                operation: Some(operation.clone()),
-                action,
-            };
-            let file_tag = match &request.action {
-                Action::File { tag, .. } => Some(tag.clone()),
+            let file_tag = match &action {
+                Action::File { tag, .. } if target.trusted => Some(tag.clone()),
                 _ => None,
             };
-            let answer =
-                match vox_core::node::drive_input::send(&at, channel_id, node, &request).await {
-                    Ok(a) => DriveAnswer {
-                        ok: a.ok,
-                        said: a.said_to(&shown),
-                        delivery: if a.code.as_deref() == Some("drive-unknown") {
-                            DriveDelivery::NoAnswer
-                        } else {
-                            DriveDelivery::Answered
-                        },
-                        operation: operation.clone(),
-                        phase: if omp_text {
-                            Some(match a.code.as_deref() {
-                                Some("drive-queued") => FfiDrivePhase::Queued,
-                                Some("drive-unknown") => FfiDrivePhase::Unconfirmed,
-                                _ => FfiDrivePhase::Refused,
-                            })
-                        } else {
-                            None
-                        },
-                    },
-                    Err(vox_core::node::drive_input::Unsent::Unreachable(said)) => DriveAnswer {
-                        ok: false,
-                        said,
-                        delivery: DriveDelivery::Unreachable,
-                        operation: operation.clone(),
-                        phase: omp_text.then_some(FfiDrivePhase::Refused),
-                    },
-                    Err(vox_core::node::drive_input::Unsent::NoAnswer(said)) => DriveAnswer {
-                        ok: false,
-                        said,
-                        delivery: DriveDelivery::NoAnswer,
-                        operation: operation.clone(),
-                        phase: omp_text.then_some(FfiDrivePhase::Unconfirmed),
-                    },
-                };
+            let answer = drive_send(&at, channel_id, &target, session, action, operation).await;
             // A file not taken is served to no one, so not served at all.
             if let (Some(tag), false) = (file_tag, answer.ok) {
                 if let Some(h) = held

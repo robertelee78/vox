@@ -36,6 +36,7 @@ use vox_core::node::paths::Paths;
 
 uniffi::setup_scaffolding!();
 
+mod node_drive;
 mod node_sessions;
 
 mod client;
