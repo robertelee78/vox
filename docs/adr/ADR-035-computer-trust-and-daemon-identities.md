@@ -56,8 +56,10 @@ access; incomplete application, including offline computers, is reported truthfu
 My computers policy remains in force between enrolled daemons and unrelated grants do not change.
 
 **Remove Phone** on any paired computer MUST withdraw the phone's delegation and its read and
-drive grants across all paired computers, stop live drive, rotate affected Session keys and delete
-its push registrations, including at registered senders that are not paired steering computers.
+drive grants across all paired computers, stop live drive and rotate affected Session keys.
+*(Amended 2026-12-09 by ADR-057 amendment 1, IO-17: it no longer names push registrations, of
+which there are none.)* On the phone, the person's own keyring is left as it is, with an offer to
+remove that computer's nodes.
 Removal MUST survive restart and stale rosters, prevent automatic regrant, propagate when offline
 computers return, and show applied versus pending computers. Regrant requires fresh deliberate
 approval. Room eviction remains separately authorized; content already disclosed cannot be recalled.
