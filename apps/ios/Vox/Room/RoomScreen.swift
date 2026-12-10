@@ -95,8 +95,9 @@ struct RoomScreen: View {
                     ForEach(shown, id: \.id) { message in
                         MessageRow(message: message, me: phone.fingerprint)
                     }
-                    // The general sentence on how messages reach this phone (H-9) goes here, under
-                    // the newest message.
+                    // The general sentence on how messages reach this phone (H-9), under the
+                    // newest message.
+                    DeliverySentence().padding(.top, Space.s8)
                 }
                 .padding(Space.s16)
                 .frame(maxWidth: .infinity, alignment: .leading)

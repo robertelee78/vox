@@ -18,6 +18,8 @@
 //                                     what the field holds first, as a person clears it)
 //   {"do":"first","ids":[ID…],"within":S}  wait up to S seconds for any of the elements; which
 //   {"do":"back"}                     the navigation bar's back button, as a person goes back
+//   {"do":"labels"}                   every element on the screen with an identifier or a label:
+//                                     `shown`, [{"id","label"}] (what VoiceOver says of each)
 //   {"do":"done"}                     end
 //
 // Every answer carries `ok`, the app's state (XCUIApplication.State: 1 not running, 4 running in
@@ -84,6 +86,19 @@ final class Driven: XCTestCase {
                                                  object: element(id))
             let ok = XCTWaiter().wait(for: [gone], timeout: within) == .completed
             return ok ? ["ok": true] : ["ok": false, "screen": screen()]
+        case "labels":
+            guard app.state == .runningForeground, let root = try? app.snapshot() else {
+                return ["ok": false, "screen": screen()]
+            }
+            var shown: [[String: String]] = []
+            var left: [any XCUIElementSnapshot] = [root]
+            while let next = left.popLast() {
+                if !next.identifier.isEmpty || !next.label.isEmpty {
+                    shown.append(["id": next.identifier, "label": next.label])
+                }
+                left += next.children
+            }
+            return ["ok": true, "shown": shown]
         case "back":
             let back = app.navigationBars.buttons.firstMatch
             guard back.waitForExistence(timeout: within) else { return ["ok": false, "screen": screen()] }

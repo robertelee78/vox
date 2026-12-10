@@ -131,6 +131,8 @@ mod lan_standin;
 
 #[path = "phone_app/chat.rs"]
 mod chat;
+#[path = "phone_app/delivery.rs"]
+mod delivery;
 
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -3204,6 +3206,8 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
 
     // ADR-057 H-7: join a room by its link and passphrase, trust, read and post
     // (`phone_app/chat.rs`).
-    let _chat =
+    let chat =
         chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
+    // ADR-057 H-9: a post waits for a member, and the app says how (`phone_app/delivery.rs`).
+    let _chat = delivery::a_post_waits_for_a_member_and_the_app_says_how(&mut app, chat, &again);
 }
