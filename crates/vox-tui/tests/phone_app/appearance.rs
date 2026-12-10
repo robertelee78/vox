@@ -235,7 +235,8 @@ pub(super) fn the_room_screen_follows_the_system(
         (
             "the composer's bar",
             "bg.raised",
-            Probe::At(field[0] / 2.0, mid(field)),
+            // The bar's leading edge: the field's edge (line.hair) is drawn half way to it.
+            Probe::At(2.0, mid(field)),
         ),
         (
             "the composer's field",
