@@ -115,7 +115,9 @@ pub fn a_post_waits_for_a_member_and_the_app_says_how(
     // (2, 3) Rooms, with the room's row.
     app.act("back");
     let row = format!("room-{room}");
-    let shown = screen(app, "(2, 3) Rooms", |s| s.iter().any(|e| e.id.starts_with(&row)));
+    let shown = screen(app, "(2, 3) Rooms", |s| {
+        s.iter().any(|e| e.id.starts_with(&row))
+    });
     claims_nothing(&shown, "(2, 3) Rooms");
     let full = shown
         .iter()
