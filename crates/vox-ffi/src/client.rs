@@ -2471,7 +2471,11 @@ fn shown_name(s: &str) -> String {
     vox_agentcomms::envelope::reveal_keeping(s, |_| false)
 }
 
-fn rendered(row: &MessageRow, names: &HashMap<Digest32, String>, me: Option<&str>) -> RoomMessage {
+pub(crate) fn rendered(
+    row: &MessageRow,
+    names: &HashMap<Digest32, String>,
+    me: Option<&str>,
+) -> RoomMessage {
     use vox_agentcomms::attention::{unread_level, UnreadLevel as L};
     let reveal = |s: &str| vox_agentcomms::envelope::reveal_keeping(s, |c| c == '\n' || c == '\t');
     let (kind, text, to, re, thread, urgent, file, image, card, platform) =
@@ -2660,14 +2664,20 @@ async fn names(client: &mut IpcClient) -> Result<HashMap<Digest32, String>, VoxE
         .into_iter()
         .map(|(fp, name, _)| (fp, name))
         .collect();
-    Ok(entries
+    Ok(shown_names(&entries))
+}
+
+/// [`names`] from the keyring's `(fingerprint, alias)` entries, wherever they were read: the
+/// daemon's, or the embedded node's own view (ADR-057 H-7).
+pub(crate) fn shown_names(entries: &[(Digest32, String)]) -> HashMap<Digest32, String> {
+    entries
         .iter()
         .map(|(fp, name)| {
             let shown =
-                vox_text::alias::alias_of(&entries, fp, b32_encode).unwrap_or_else(|| name.clone());
+                vox_text::alias::alias_of(entries, fp, b32_encode).unwrap_or_else(|| name.clone());
             (*fp, shown)
         })
-        .collect())
+        .collect()
 }
 
 /// The keyring's entries: fingerprint, name as shown, and whether the entry grants drive.
@@ -5408,28 +5418,7 @@ impl VoxClient {
             match ask(c, &Request::Offers).await? {
                 Frame::Offers { offers } => Ok(offers
                     .into_iter()
-                    .map(|o| OfferInfo {
-                        presented_name: presented.get(&o.member).cloned().unwrap_or_default(),
-                        fingerprint: b32_encode(&o.member),
-                        rooms: o
-                            .rooms
-                            .into_iter()
-                            .map(|r| OfferRoom {
-                                id: b32_encode(&r.id),
-                                name: r.name,
-                            })
-                            .collect(),
-                        why: o
-                            .why
-                            .into_iter()
-                            .map(|w| match w {
-                                vox_core::node::api::OfferWhy::Joined => OfferWhy::Joined,
-                                vox_core::node::api::OfferWhy::TrustsYou => OfferWhy::TrustsYou,
-                            })
-                            .collect(),
-                        trusted_by: o.trusted_by.iter().map(b32_encode).collect(),
-                        said: o.said,
-                    })
+                    .map(|o| offer_info(o, &presented))
                     .collect()),
                 other => Err(unexpected(&other)),
             }
@@ -8161,6 +8150,36 @@ impl VoxClient {
             Ok(())
         })
         .await
+    }
+}
+
+/// An offer as the app is given it, with the name its node presents (`presented`, by
+/// fingerprint): the daemon's, or the embedded node's own (ADR-057 H-7).
+pub(crate) fn offer_info(
+    o: vox_core::node::api::Offer,
+    presented: &HashMap<Digest32, String>,
+) -> OfferInfo {
+    OfferInfo {
+        presented_name: presented.get(&o.member).cloned().unwrap_or_default(),
+        fingerprint: b32_encode(&o.member),
+        rooms: o
+            .rooms
+            .into_iter()
+            .map(|r| OfferRoom {
+                id: b32_encode(&r.id),
+                name: r.name,
+            })
+            .collect(),
+        why: o
+            .why
+            .into_iter()
+            .map(|w| match w {
+                vox_core::node::api::OfferWhy::Joined => OfferWhy::Joined,
+                vox_core::node::api::OfferWhy::TrustsYou => OfferWhy::TrustsYou,
+            })
+            .collect(),
+        trusted_by: o.trusted_by.iter().map(b32_encode).collect(),
+        said: o.said,
     }
 }
 

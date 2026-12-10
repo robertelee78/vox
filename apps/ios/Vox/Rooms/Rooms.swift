@@ -1,11 +1,21 @@
-// Rooms (S4), the stack's root: the rooms the phone's node holds, and the You button. While the
-// node opens after an unlock the subtitle says so (S3).
+// Rooms (S4), the stack's root: the rooms the phone's node holds, as one chat list, the newest
+// activity first, the You button, and + with New Room… and Join Room…. While the node opens after
+// an unlock the subtitle says so (S3). A room opens at General (IO-25 ruling 2).
 
 import SwiftUI
 
 struct Rooms: View {
     @ObservedObject var phone: Phone
     @Binding var path: [Screen]
+    /// Join a room (S5), open over the list.
+    @State private var joining = false
+
+    /// Newest activity first; a room with nothing read yet after those that have.
+    private var ordered: [Room] {
+        phone.rooms.sorted {
+            (phone.latest[$0.id]?.createdMillis ?? 0) > (phone.latest[$1.id]?.createdMillis ?? 0)
+        }
+    }
 
     var body: some View {
         Group {
@@ -17,16 +27,27 @@ struct Rooms: View {
                         Text("Make a room and share its link, or join one with the link and "
                             + "passphrase someone sent you.")
                             .secondaryText()
+                        HStack(spacing: Space.s8) {
+                            // New Room… is H-31's (S20): it goes here and in the + menu.
+                            Button("Join Room…") { joining = true }
+                                .buttonStyle(.voxPrimary)
+                                .accessibilityIdentifier("rooms-empty-join")
+                        }
                     }
                     Spacer()
                 }
                 .padding(Space.s20)
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                List(phone.rooms, id: \.id) { room in
-                    Text(room.name.isEmpty ? room.id : room.name)
-                        .accessibilityIdentifier("room-\(room.id)")
-                        .listRowBackground(VoxTokens.Colors.bgBase)
+                List(ordered, id: \.id) { room in
+                    Button { path.append(.room(room.id)) } label: {
+                        RoomRow(room: room, latest: phone.latest[room.id],
+                                offers: phone.offers.filter { $0.rooms.contains { $0.id == room.id } },
+                                me: phone.fingerprint)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("room-\(room.id)")
+                    .listRowBackground(VoxTokens.Colors.bgBase)
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
@@ -42,6 +63,25 @@ struct Rooms: View {
                 }
                 .accessibilityLabel("You: \(phone.name ?? "")")
                 .accessibilityIdentifier("you-button")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                // The Mac's Room menu's first two items (R5): New Room… (S20, H-31) is to be added
+                // here, above Join Room….
+                Menu {
+                    Button("Join Room…") { joining = true }
+                        .accessibilityIdentifier("rooms-join")
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("New Room or Join Room")
+                .accessibilityIdentifier("rooms-add")
+                .disabled(phone.phase != .open)
+            }
+        }
+        .sheet(isPresented: $joining) {
+            Join(phone: phone) { room in
+                joining = false
+                path.append(.room(room))
             }
         }
         .refreshable { phone.refresh() }

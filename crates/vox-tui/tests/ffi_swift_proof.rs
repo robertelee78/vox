@@ -131,6 +131,9 @@ mod lan_standin;
 #[path = "phone_app/appearance.rs"]
 mod phone_appearance;
 
+#[path = "phone_app/chat.rs"]
+mod chat;
+
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -3351,4 +3354,9 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     );
     app.tap("node-ready-continue", "a node made afterwards");
     app.see("rooms-empty", "a node made afterwards");
+
+    // ADR-057 H-7: join a room by its link and passphrase, trust, read and post
+    // (`phone_app/chat.rs`).
+    let _chat =
+        chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
 }

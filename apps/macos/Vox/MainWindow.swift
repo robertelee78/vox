@@ -729,21 +729,6 @@ private struct RoomRow: View {
     }
 }
 
-/// When a room's newest message came, as its row says it, as a chat list does: the time today,
-/// "Yesterday", the weekday within the week, else the date.
-enum RoomTime {
-    static func words(_ millis: UInt64, now: Date = Date()) -> String {
-        let when = TimelineTime.date(millis)
-        let calendar = Calendar.current
-        if calendar.isDate(when, inSameDayAs: now) { return TimelineTime.short(millis) }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
-           calendar.isDate(when, inSameDayAs: yesterday) { return "Yesterday" }
-        if let week = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now)),
-           when >= week { return when.formatted(.dateTime.weekday(.wide)) }
-        return when.formatted(date: .numeric, time: .omitted)
-    }
-}
-
 /// **The timeline's keyboard** (WCAG 2.1.1, 2.4.7): an AppKit view behind the timeline that
 /// takes first responder and its keys. SwiftUI's own focus would not do: a `.focusable()` scroll
 /// view on macOS 13 and 14 did not take focus set from a menu while the sidebar's list held it,
@@ -1069,7 +1054,7 @@ private struct OfferBanner: View {
                 HStack(spacing: Space.s8) {
                     Circle().fill(VoxTokens.Colors.accent).frame(width: 6, height: 6)
                         .accessibilityHidden(true)
-                    Text("\(offer.short)… \(offer.whyWords) — trust?")
+                    Text(offer.waiting)
                     Spacer()
                     Text(open ? "Hide" : "Review…").foregroundStyle(VoxTokens.Colors.accent)
                 }
@@ -2467,33 +2452,13 @@ private struct MessageRow: View {
 
     /// The row as one sentence: who, to whom, how, what, and what became of it.
     private var spoken: String {
-        var parts = [author]
-        if message.to.contains(me) { parts.append("to you") }
-        if message.urgent { parts.append("urgent") }
-        if message.late { parts.append("arrived late") }
-        parts.append("at \(TimelineTime.full(message.createdMillis))")
-        var said = parts.joined(separator: ", ") + ": "
-        if let file = message.file {
-            said += "\(file.folder ? "folder" : "file") \(file.name)"
-            if !file.note.isEmpty { said += ", \(file.note)" }
-        } else {
-            said += message.owed ? "not received yet" : message.text
-        }
-        if let card = message.card, !card.title.isEmpty { said += ", link: \(card.title)" }
-        if !message.tags.isEmpty { said += ", tagged \(message.tags.joined(separator: ", "))" }
-        if !pulledBy.isEmpty { said += ", pulled by \(pulledBy.joined(separator: ", "))" }
-        if !readBy.isEmpty {
-            said += ", read by \(readBy.joined(separator: ", "))"
-        } else if let whereabouts, message.author == me {
-            said += ", \(whereabouts)"
-        }
-        return said
+        message.spoken(me: me, pulledBy: pulledBy, readBy: readBy, whereabouts: whereabouts)
     }
 
     /// A share's text is its note.
     private var shownText: String { message.file?.note ?? message.text }
 
-    private var author: String { NodeModel.author(message, me: me) }
+    private var author: String { message.writer(me: me) }
 }
 
 /// The clock observes an in-flight read; it never changes node state or retires content.
@@ -3418,7 +3383,7 @@ private struct ThreadPanel: View {
                     copied: {
                         guard model.threadSelectionIsCurrent(room: room, root: root, generation: generation) else { return nil }
                         return model.threadReplies.filter { model.selectedMessages.contains($0.id) }
-                            .map { "\(NodeModel.author($0, me: model.me)), \(NodeModel.copiedTime($0.createdMillis)): \(NodeModel.body($0))" }
+                            .map { "\($0.writer(me: model.me)), \(NodeModel.copiedTime($0.createdMillis)): \($0.shownBody)" }
                             .joined(separator: "\n")
                     }))
                 .id(focusNotification)
