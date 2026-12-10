@@ -3240,7 +3240,7 @@ final class NodeModel: ObservableObject {
                   rooms.contains(where: { $0.id == id }) else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(link.url, forType: .string)
-            report(operation: operation, done: link.note.isEmpty ? "Room link copied." : "Room link copied. \(link.note)")
+            report(operation: operation, done: link.note.isEmpty ? RoomMenuWords.linkCopied : "\(RoomMenuWords.linkCopied) \(link.note)")
         } catch {
             guard nodeObservationEpoch == epoch, me == actor else { return }
             report(error, operation: operation)
@@ -3279,7 +3279,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return "No room is on screen to leave." }
         do {
             if endingIt { try await client.end(room: id) } else { try await client.leave(room: id) }
-            report(operation: operation, done: endingIt ? "The room is ended for everyone." : "You left the room.")
+            report(operation: operation, done: endingIt ? RoomMenuWords.ended : RoomMenuWords.left)
             selection = nil
             await refresh()
             return nil
@@ -3297,8 +3297,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return false }
         do {
             try await client.setRetention(room: id, ttlSecs: seconds)
-            report(operation: operation, done: seconds == 0 ? "Messages here are kept for good."
-                : "Messages here are kept for \(Retention.words(seconds)), then deleted everywhere.")
+            report(operation: operation, done: Retention.set(seconds))
             return true
         } catch {
             report(error, operation: operation)
@@ -3476,8 +3475,7 @@ final class NodeModel: ObservableObject {
             stepRetentionRead = UUID()
             stepRetentionLoading = false
             await loadStepRetention()
-            let scope = stepRetentionAdmin ? "The room's Session step rule is" : "This node's Session step rule is"
-            report(operation: operation, done: "\(scope) \(Retention.words(seconds)). Message retention still applies.")
+            report(operation: operation, done: Retention.stepSet(seconds, admin: stepRetentionAdmin))
             return true
         } catch {
             report(error, operation: operation)
@@ -3496,7 +3494,7 @@ final class NodeModel: ObservableObject {
             let entry = try await client.renameRoom(room: id, name: name)
             report(
                 operation: operation,
-                done: "The room is now \(name) for every member. Entry \(entry).")
+                done: RoomMenuWords.renamed(name, entry: entry))
             await refresh()
             return true
         } catch {
@@ -3545,12 +3543,12 @@ final class NodeModel: ObservableObject {
         guard current() else { return nil }
         do {
             guard try await canEndRoom(room) else {
-                return "Only this room's creator or an admin can end it for everyone."
+                return RoomMenuWords.endRefused
             }
             guard current() else { return nil }
             try await client.end(room: room)
             guard current() else { return nil }
-            report(operation: operation, done: "The room is ended for everyone.")
+            report(operation: operation, done: RoomMenuWords.ended)
             sheet = nil
             select(nil)
             await refresh()
@@ -3577,7 +3575,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return }
         do {
             try await client.setAdmin(room: id, member: member, admin: admin)
-            report(operation: operation, done: admin ? "Made the member an admin." : "Removed the member's admin role.")
+            report(operation: operation, done: RoomMenuWords.admin(admin))
         } catch {
             report(error, operation: operation)
         }

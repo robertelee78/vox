@@ -17,8 +17,9 @@ use vox_core::node::ipc::{IpcClient, NodeSocket};
 use vox_core::node::link::b32_encode;
 
 use crate::client::{
-    room_menu, Passphrase, RoomAdmins, RoomAnchorConfiguration, RoomAnchorEndpoint, RoomLink,
-    RoomLinkPreview, RoomPauseContinuation, RoomPausePage, RoomPauseSelection, RoomPauseState,
+    retention, room_menu, FfiStepRetention, Passphrase, RoomAdmins, RoomAnchorConfiguration,
+    RoomAnchorEndpoint, RoomLink, RoomLinkPreview, RoomPauseContinuation, RoomPausePage,
+    RoomPauseSelection, RoomPauseState,
 };
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
@@ -148,6 +149,36 @@ impl VoxNode {
         let node = self.node.clone();
         self.on_node(async move {
             room_menu::set_step_retention(&mut asking(&node)?, channel_id, seconds).await
+        })
+        .await
+    }
+
+    /// How long the room keeps messages here, in seconds; 0 for forever (ADR-028 R-7, F-5): what
+    /// the Retention sheet opens at, as the daemon client reads it (ADR-057 H-31).
+    ///
+    /// # Errors
+    /// A malformed id, the room preparing or not open.
+    pub async fn retention_secs(&self, room: String) -> Result<u64, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let node = self.node.clone();
+        self.on_node(async move {
+            let reply = retention::snapshot(&mut asking(&node)?).await?;
+            retention::retention_secs(retention::open_room(&reply, channel_id)?.0)
+        })
+        .await
+    }
+
+    /// The room's configured, capped and effective Session-step lifetime, as the daemon client
+    /// reads it (ADR-031 SA-9; ADR-057 H-31).
+    ///
+    /// # Errors
+    /// A malformed id, the room preparing or not open.
+    pub async fn step_retention(&self, room: String) -> Result<FfiStepRetention, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let node = self.node.clone();
+        self.on_node(async move {
+            let reply = retention::snapshot(&mut asking(&node)?).await?;
+            retention::step_retention(retention::open_room(&reply, channel_id)?.0)
         })
         .await
     }

@@ -12,7 +12,7 @@ struct RoomPauseSheet: View {
     @State private var selected: Set<String> = []
     @State private var states: [String: RoomPauseState] = [:]
     @State private var stateErrors: [String: String] = [:]
-    @State private var outcomes: [String: PauseOutcome] = [:]
+    @State private var outcomes: [String: RoomPauseOutcome] = [:]
     @State private var failure: String?
     @State private var loading = false
     @State private var working = false
@@ -20,22 +20,10 @@ struct RoomPauseSheet: View {
     @State private var action = UUID()
     @State private var operation: Task<Void, Never>?
 
-    private struct PauseOutcome {
-        var state: RoomPauseState?
-        var interrupted: UInt64 = 0
-        var unconfirmed: UInt64 = 0
-        var incomplete = false
-        var finished = false
-        var issue = ""
-        var phase = "Waiting"
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s12) {
-            Text(pausing ? "Pause room agents" : "Resume room agents").font(.headline)
-            Text(pausing
-                 ? "Pause holds this room’s news and wakes, and interrupts the selected nodes’ sessions. Your own input still reaches them."
-                 : "Resume releases held news at each session’s next turn. It does not start an ordinary turn; an urgent addressed message may wake it.")
+            Text(pausing ? RoomMenuWords.pauseTitle : RoomMenuWords.resumeTitle).font(.headline)
+            Text(pausing ? RoomMenuWords.pauseEffect : RoomMenuWords.resumeEffect)
                 .fixedSize(horizontal: false, vertical: true)
             if loading { ProgressView("Reading the room’s current members…") }
             if !members.isEmpty {
@@ -57,7 +45,7 @@ struct RoomPauseSheet: View {
                                 Text(stateText(member)).secondaryText()
                                     .accessibilityIdentifier("pause-state-\(member)")
                                 if let outcome = outcomes[member] {
-                                    Text(outcomeText(outcome)).textSelection(.enabled)
+                                    Text(outcome.words).textSelection(.enabled)
                                         .fixedSize(horizontal: false, vertical: true)
                                         .accessibilityIdentifier("pause-outcome-\(member)")
                                 }
@@ -89,7 +77,7 @@ struct RoomPauseSheet: View {
         .onChange(of: model.roomPauseContext) { value in
             guard !context.isEmpty, value != context else { return }
             invalidate()
-            failure = "The room or node connection changed. Showing last known state; reload targets before another action."
+            failure = RoomMenuWords.pauseChanged
         }
         .onDisappear { invalidate() }
         .interactiveDismissDisabled(working)
@@ -160,29 +148,9 @@ struct RoomPauseSheet: View {
 
     private func stateText(_ member: String) -> String {
         let stale = stateErrors[member] != nil || capture == nil
-        var words = "Current pause state not yet read"
-        if let state = states[member] {
-            if state.atMillis == 0 {
-                words = "No pause recorded"
-            } else {
-                let when = Date(timeIntervalSince1970: Double(state.atMillis) / 1000)
-                    .formatted(date: .abbreviated, time: .shortened)
-                words = "\(state.paused ? "Paused" : "Resumed") by \(model.roomPauseName(state.by)) at \(when)"
-            }
-            if stale { words = "Last known: \(words)" }
-        }
+        var words = states[member].map { $0.words(by: model.roomPauseName($0.by), stale: stale) }
+            ?? "Current pause state not yet read"
         if let error = stateErrors[member] { words += ". State unavailable: \(error)" }
-        return words
-    }
-
-    private func outcomeText(_ outcome: PauseOutcome) -> String {
-        var words = outcome.phase
-        if let state = outcome.state, state.paused {
-            words += ". \(outcome.interrupted) session interruptions confirmed"
-            if outcome.unconfirmed > 0 { words += "; \(outcome.unconfirmed) not confirmed" }
-            if outcome.incomplete { words += "; interruption pass incomplete" }
-        }
-        if !outcome.issue.isEmpty { words += ". First interruption issue: \(outcome.issue)" }
         return words
     }
 
@@ -196,7 +164,7 @@ struct RoomPauseSheet: View {
         let captured = context, token = UUID()
         action = token
         statusEpoch = UUID() // Retire any status read begun before this mutation.
-        outcomes = Dictionary(uniqueKeysWithValues: targets.map { ($0, PauseOutcome()) })
+        outcomes = Dictionary(uniqueKeysWithValues: targets.map { ($0, RoomPauseOutcome()) })
         working = true
         failure = nil
         operation = Task { @MainActor in
@@ -217,7 +185,7 @@ struct RoomPauseSheet: View {
     }
 
     private func change(_ capture: RoomPauseSelection, member: String, token: UUID, context captured: String) async {
-        var outcome = PauseOutcome()
+        var outcome = RoomPauseOutcome()
         outcome.phase = pausing ? "Pausing" : "Resuming"
         var next: RoomPauseContinuation?
         while current(token, captured) {
@@ -226,35 +194,16 @@ struct RoomPauseSheet: View {
                 let page = try await model.changeRoomPause(capture, member: member, paused: pausing,
                                                            next: next, context: captured)
                 guard current(token, captured) else { return }
-                switch page.delivery {
-                case .confirmed:
-                    outcome.state = page.state
-                    outcome.interrupted += UInt64(page.interrupted)
-                    outcome.unconfirmed += UInt64(page.unconfirmed)
-                    if outcome.issue.isEmpty { outcome.issue = page.interruptionError ?? page.said }
-                    outcome.incomplete = outcome.incomplete || page.interruptionError != nil
-                    if let state = page.state { states[member] = state; stateErrors.removeValue(forKey: member) }
-                    outcome.phase = pausing ? "Pause saved" : "Resumed; held news will arrive at the next turn"
-                    next = page.next
-                    if next == nil { outcome.finished = true; outcomes[member] = outcome; return }
-                case .refused, .notSent, .unknown:
-                    let label: String
-                    switch page.delivery {
-                    case .refused: label = "Refused"
-                    case .notSent: label = "Not sent"
-                    default: label = "Outcome unknown"
-                    }
-                    outcome.incomplete = outcome.state != nil
-                    outcome.finished = true
-                    outcome.phase = "\(outcome.state == nil ? "" : "Pause was saved; continuation ")\(label): \(page.said)"
-                    outcomes[member] = outcome
-                    return
+                let done = outcome.take(page, pausing: pausing)
+                if page.delivery == .confirmed, let state = page.state {
+                    states[member] = state
+                    stateErrors.removeValue(forKey: member)
                 }
+                next = page.next
+                if done { outcomes[member] = outcome; return }
             } catch {
                 guard current(token, captured) else { return }
-                outcome.incomplete = outcome.state != nil
-                outcome.finished = true
-                outcome.phase = "\(outcome.state == nil ? "" : "Pause was saved; continuation ")Outcome unknown: \(sentence(error))"
+                outcome.failed(error)
                 outcomes[member] = outcome
                 return
             }

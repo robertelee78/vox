@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 use crate::{digest, failed, input_fingerprint, VoxError};
 
+pub(crate) mod retention;
 pub(crate) mod room_menu;
 
 /// A read under the room's fence: `$body` runs with `$fence` bound and yields the read's value;
@@ -3432,31 +3433,13 @@ impl VoxClient {
         VoxError,
     > {
         let channel_id = digest(room, "room id")?;
-        let body = vox_core::node::snapshot::request_body();
         let (reply, names) = on_held!(self, |c| {
             let names = names(c).await?;
-            let reply = c.exchange(&body).await.map_err(|e| {
-                read_interrupted(e, |e| format!("the vox daemon stopped answering: {e}"))
-            })?;
+            let reply = retention::snapshot(c).await?;
             Ok((reply, names))
         })?;
-        let Ok(Some(snap)) = vox_core::node::snapshot::NodeSnapshot::from_bytes(&reply) else {
-            return Err(failed(
-                "the vox daemon did not answer with the node's state",
-            ));
-        };
-        if snap
-            .rooms
-            .iter()
-            .any(|r| r.channel_id == channel_id && r.preparing)
-        {
-            return Err(failed(vox_core::node::api::Fault::RoomPreparing.explain()));
-        }
-        Ok((
-            snap.open.into_iter().find(|o| o.channel_id == channel_id),
-            names,
-            snap.me,
-        ))
+        let (open, me) = retention::open_room(&reply, channel_id)?;
+        Ok((open, names, me))
     }
 
     async fn footers_read(
@@ -7782,10 +7765,7 @@ impl VoxClient {
     /// # Errors
     /// A malformed id, the room not open, or the daemon's refusal.
     pub async fn retention_secs(&self, room: String) -> Result<u64, VoxError> {
-        match self.open_snap(&room).await?.0 {
-            Some(open) => Ok(open.retention),
-            None => Err(failed("the room is not open on this node")),
-        }
+        retention::retention_secs(self.open_snap(&room).await?.0)
     }
 
     /// The configured, capped and effective Session-step lifetime of this open room.
@@ -7793,18 +7773,7 @@ impl VoxClient {
     /// # Errors
     /// A malformed room, a room that is not open, or the daemon's refusal.
     pub async fn step_retention(&self, room: String) -> Result<FfiStepRetention, VoxError> {
-        match self.open_snap(&room).await?.0 {
-            Some(open) => Ok(FfiStepRetention {
-                room_seconds: open.room_step_retention,
-                room_cap_seconds: vox_core::node::retention::shortest(
-                    open.room_step_retention,
-                    open.room_retention,
-                ),
-                effective_seconds: open.step_retention,
-                local_seconds: open.local_step_retention,
-            }),
-            None => Err(failed("the room is not open on this node")),
-        }
+        retention::step_retention(self.open_snap(&room).await?.0)
     }
 
     /// Who has pulled this node's own shares in `room` whole and verified them (ADR-028 F-7), from

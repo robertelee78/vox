@@ -1,0 +1,115 @@
+// Leave, and End for Everyone (S25; ADR-014 M-21; ADR-033 LY-9): each says what it does before it
+// is done (E-5). Leaving is an ordinary leave (ADR-023 RL-8.1, RL-8.1a): gone from this phone at
+// once, the other members told as they are reached. End for Everyone first checks whether this node
+// is the room's creator or an admin and, when it is not, says so and is not offered. The words are
+// the Mac's `LeaveSheet` and `EndRoomSheet` (`Commands.swift`, shared as `RoomMenuWords`).
+
+import SwiftUI
+
+struct Leave: View {
+    @ObservedObject var phone: Phone
+    let room: String
+    /// The room is left and the person has read so: back to Rooms.
+    let done: () -> Void
+    var body: some View {
+        Departure(phone: phone, room: room, ending: false, done: done)
+    }
+}
+
+struct End: View {
+    @ObservedObject var phone: Phone
+    let room: String
+    /// The room is ended and the person has read so: back to Rooms.
+    let done: () -> Void
+    var body: some View {
+        Departure(phone: phone, room: room, ending: true, done: done)
+    }
+}
+
+private struct Departure: View {
+    @ObservedObject var phone: Phone
+    let room: String
+    let ending: Bool
+    let done: () -> Void
+    /// End for Everyone only: whether this node may, `nil` while it is checked.
+    @State private var mayEnd: Bool?
+    @State private var reason: String?
+    @State private var working = false
+    @State private var failed: String?
+    @State private var gone = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: Space.s16) {
+                    Text(ending ? RoomMenuWords.endTitle : RoomMenuWords.leaveTitle).title()
+                    Text(ending ? RoomMenuWords.endEffect : RoomMenuWords.leaveEffect)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if ending && !gone {
+                        if mayEnd == nil {
+                            Text(RoomMenuWords.endChecking).accessibilityIdentifier("end-reason")
+                        } else if let reason {
+                            StateMark(kind: .attention, words: reason)
+                                .accessibilityIdentifier("end-reason")
+                        }
+                    }
+                    if gone {
+                        StateMark(kind: .plain, words: ending ? RoomMenuWords.ended : RoomMenuWords.left)
+                            .accessibilityIdentifier("departure-done")
+                        Button("Done") { done() }
+                            .buttonStyle(.voxPrimary)
+                            .accessibilityIdentifier("departure-close")
+                    } else {
+                        Button(ending ? "End for Everyone" : "Leave", role: .destructive) { go() }
+                            .buttonStyle(VoxButtonStyle())
+                            .disabled(working || (ending && mayEnd != true))
+                            .accessibilityIdentifier(ending ? "end-confirm" : "leave-confirm")
+                        if working { ProgressView() }
+                    }
+                    if let failed {
+                        StateMark(kind: .danger, words: failed).accessibilityIdentifier("departure-failed")
+                    }
+                }
+                .padding(Space.s20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .panelSurface()
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !gone {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { dismiss() }.accessibilityIdentifier("departure-cancel")
+                    }
+                }
+            }
+        }
+        .interactiveDismissDisabled(working || gone)
+        .task {
+            guard ending else { return }
+            do {
+                let may = try await phone.isAdmin(room)
+                reason = may ? nil : RoomMenuWords.endRefused
+                mayEnd = may
+            } catch {
+                reason = "Cannot check who may end this room. " + sentence(error)
+                mayEnd = false
+            }
+        }
+    }
+
+    /// Leave, or end: the sheet stays with the reason when it was not done.
+    private func go() {
+        working = true
+        failed = nil
+        Task {
+            do {
+                try await phone.leave(room, ending: ending)
+                gone = true
+            } catch {
+                failed = sentence(error)
+            }
+            working = false
+        }
+    }
+}

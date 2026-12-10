@@ -57,6 +57,8 @@ struct RoomScreen: View {
                 // Not lazy: every message held is on the screen's page, as the Mac's timeline
                 // keeps it, and bounded by the pages the person asked for.
                 VStack(alignment: .leading, spacing: Space.s16) {
+                    // A room this phone has just created opens with its link (S20, H-31).
+                    if createdRooms.contains(id) { RoomLinkCard(phone: phone, room: id) }
                     ForEach(offers, id: \.fingerprint) { offer in
                         TrustOfferCard(phone: phone, offer: offer) { trusting = Trusting(offer: offer) }
                     }
@@ -111,8 +113,8 @@ struct RoomScreen: View {
         .contentSurface()
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
-        // The title opening Room details (S8) and the trailing ⋯ Room menu (S21) are to be added
-        // here as toolbar items (H-31).
+        // The title opening Room details (S8) and the trailing ⋯ Room menu (S21) (H-31).
+        .roomMenu(phone: phone, room: id, name: name, path: $path)
         .task(id: Reload(arrivals: phone.arrivals[id, default: 0], preparing: room?.preparing == true,
                          open: room?.open == true)) {
             await readNewest()

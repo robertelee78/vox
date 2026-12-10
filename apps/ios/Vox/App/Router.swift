@@ -10,6 +10,8 @@ enum Screen: Hashable {
     case you
     /// A room, at General (S6): its id.
     case room(String)
+    /// A room's details (S8, H-31): its id.
+    case roomDetails(String)
 
     /// The view for this screen.
     @MainActor @ViewBuilder
@@ -17,6 +19,7 @@ enum Screen: Hashable {
         switch self {
         case .you: You(phone: phone)
         case let .room(id): RoomScreen(phone: phone, id: id, path: path)
+        case let .roomDetails(id): RoomDetails(phone: phone, id: id)
         }
     }
 }

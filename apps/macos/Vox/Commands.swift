@@ -77,7 +77,7 @@ extension VoxAction {
             VoxAction("File", "Share Service…", enabled: live) {
                 Task { await node?.show(.services) }
             },
-            VoxAction("Room", "Copy Room Link", "l", enabled: inRoom) {
+            VoxAction("Room", RoomMenuTitle.copyLink, "l", enabled: inRoom) {
                 Task { await node?.copyRoomLink() }
             },
             VoxAction("Room", "Mark Room as Read", "u", [.command, .shift],
@@ -89,13 +89,13 @@ extension VoxAction {
                     await node.markRoomRead(room)
                 }
             },
-            VoxAction("Room", "Pause…", enabled: inRoom) { node?.sheet = .pause },
-            VoxAction("Room", "Resume…", enabled: inRoom) { node?.sheet = .resume },
-            VoxAction("Room", "Rename…", enabled: inRoom) { node?.sheet = .rename },
-            VoxAction("Room", "Retention…", enabled: inRoom) { node?.sheet = .retention },
-            VoxAction("Room", "Admins…", enabled: inRoom) { node?.sheet = .admins },
-            VoxAction("Room", "Remove or Readmit Member…", enabled: inRoom) { node?.sheet = .membership },
-            VoxAction("Room", "Anchors…", enabled: inRoom) {
+            VoxAction("Room", RoomMenuTitle.pause, enabled: inRoom) { node?.sheet = .pause },
+            VoxAction("Room", RoomMenuTitle.resume, enabled: inRoom) { node?.sheet = .resume },
+            VoxAction("Room", RoomMenuTitle.rename, enabled: inRoom) { node?.sheet = .rename },
+            VoxAction("Room", RoomMenuTitle.retention, enabled: inRoom) { node?.sheet = .retention },
+            VoxAction("Room", RoomMenuTitle.admins, enabled: inRoom) { node?.sheet = .admins },
+            VoxAction("Room", RoomMenuTitle.membership, enabled: inRoom) { node?.sheet = .membership },
+            VoxAction("Room", RoomMenuTitle.anchors, enabled: inRoom) {
                 Task { await node?.openRoomAnchors() }
             },
             VoxAction("Room", "Reply in Thread", "r",
@@ -134,8 +134,8 @@ extension VoxAction {
             VoxAction("Room", "Remove the LAN Helper", enabled: node?.lanHelperReady == true) {
                 Task { await node?.removeLanHelper() }
             },
-            VoxAction("Room", "Leave…", enabled: inRoom) { node?.sheet = .leave },
-            VoxAction("Room", "End for Everyone…", enabled: inRoom) { node?.sheet = .end },
+            VoxAction("Room", RoomMenuTitle.leave, enabled: inRoom) { node?.sheet = .leave },
+            VoxAction("Room", RoomMenuTitle.end, enabled: inRoom) { node?.sheet = .end },
             VoxAction("Node", "Show Fingerprint", "i", enabled: live) { node?.sheet = .fingerprint },
             VoxAction("Keyring", "Add…", enabled: live) { node?.askKeyring(.add) },
             VoxAction("Keyring", "Compare…", enabled: picked) { node?.askKeyring(.compare) },
@@ -431,18 +431,6 @@ private struct FingerprintSheet: View {
     }
 }
 
-/// How long a room keeps messages, in words.
-enum Retention {
-    static let choices: [(String, UInt64)] = [
-        ("1 day", 86_400), ("7 days", 7 * 86_400), ("30 days", 30 * 86_400),
-        ("1 year", 365 * 86_400), ("forever", 0),
-    ]
-
-    static func words(_ seconds: UInt64) -> String {
-        choices.first { $0.1 == seconds }?.0 ?? "\(seconds) seconds"
-    }
-}
-
 /// Retention, saying what it does before it is set (E-5); no passphrase (ADR-028 K-11).
 ///
 /// **It opens at what the room keeps, and Return never sets it** (D14): it opened at 30 days
@@ -457,23 +445,11 @@ private struct RetentionSheet: View {
     @State private var stepsOpened = false
 
     private var stepCurrent: UInt64? {
-        guard let value = model.stepRetention else { return nil }
-        return model.stepRetentionAdmin ? value.roomSeconds : (value.localSeconds ?? value.roomCapSeconds)
+        model.stepRetention.map { Retention.stepCurrent($0, admin: model.stepRetentionAdmin) }
     }
 
     private var stepChoices: [(String, UInt64)] {
-        guard let value = model.stepRetention else { return [] }
-        var choices = Retention.choices
-        if !model.stepRetentionAdmin {
-            choices = choices.filter {
-                $0.1 != value.roomCapSeconds && (value.roomCapSeconds == 0 || ($0.1 > 0 && $0.1 < value.roomCapSeconds))
-            }
-            choices.insert(("Use room rule (\(Retention.words(value.roomCapSeconds)))", value.roomCapSeconds), at: 0)
-        }
-        if let stepCurrent, !choices.contains(where: { $0.1 == stepCurrent }) {
-            choices.append((Retention.words(stepCurrent), stepCurrent))
-        }
-        return choices
+        model.stepRetention.map { Retention.stepChoices($0, admin: model.stepRetentionAdmin) } ?? []
     }
 
     /// What the room keeps now, `nil` until it is known.
@@ -507,20 +483,20 @@ private struct RetentionSheet: View {
                 .accessibilityIdentifier("retention-submit")
             Divider()
             Text("Session steps").font(.headline)
-            Text("A step is one thing an agent did in its Session: a message, a command it ran, or a file it edited.")
+            Text(Retention.stepMeaning)
                 .secondaryText()
                 .accessibilityIdentifier("step-retention-meaning")
-            Text("By default, steps last for two days or the message lifetime, whichever is shorter.")
+            Text(Retention.stepDefault)
                 .secondaryText()
             if let value = model.stepRetention {
-                Picker(model.stepRetentionAdmin ? "Room keeps steps" : "This node keeps steps", selection: $stepSeconds) {
+                Picker(Retention.stepPicker(admin: model.stepRetentionAdmin), selection: $stepSeconds) {
                     ForEach(stepChoices, id: \.1) { Text($0.0).tag($0.1) }
                 }
                 .accessibilityIdentifier("step-retention-choice")
-                Text("Room step rule: \(Retention.words(value.roomSeconds)). This node keeps steps for \(Retention.words(value.effectiveSeconds)); message retention may shorten this.")
+                Text(Retention.stepStatus(value))
                     .secondaryText()
                     .accessibilityIdentifier("step-retention-current")
-                Text(stepEffect).secondaryText().accessibilityIdentifier("step-retention-effect")
+                Text(Retention.stepEffect(admin: model.stepRetentionAdmin)).secondaryText().accessibilityIdentifier("step-retention-effect")
                 if let progress = model.progress(of: "step-retention") { ProgressView(progress) }
                 Button("Set Session step retention", role: stepSeconds == 0 ? nil : .destructive) {
                     let chosen = stepSeconds
@@ -554,30 +530,13 @@ private struct RetentionSheet: View {
         .onChange(of: stepCurrent) { _ in openSteps() }
     }
 
-    private var stepEffect: String {
-        let scope = model.stepRetentionAdmin ? "This changes the room rule for every member." : "This changes only this node; it cannot keep steps longer than the room rule."
-        return scope + " Older Session steps are deleted at once when the lifetime is shortened. Messages and shared files keep their own retention. Deleted steps cannot be restored."
-    }
+    /// What the choice does, said before it is set (F-5).
+    private var effect: String { Retention.effect(seconds, current: current) }
 
     private func openSteps() {
         guard !stepsOpened, let stepCurrent else { return }
         stepSeconds = stepCurrent
         stepsOpened = true
-    }
-
-    /// What the choice does, said before it is set: the text, the files it shared and their
-    /// previews go together (F-5).
-    private var effect: String {
-        if current != nil, seconds == current {
-            return seconds == 0 ? "This room keeps every message for good. Choose another to change it."
-                : "This room keeps messages for \(Retention.words(seconds)). Choose another to change it."
-        }
-        if seconds == 0 {
-            return "Every member keeps every message, the files it shared and their previews, for good."
-        }
-        return "Every member deletes each message, with the files it shared and their previews, "
-            + "\(Retention.words(seconds)) after it was sent, and older ones at once. What is "
-            + "deleted cannot be read or opened again."
     }
 
     /// The sheet starts at what the room keeps, once that is known.
@@ -605,8 +564,7 @@ private struct RenameSheet: View {
             TextField("Its new name", text: $name).onSubmit { submit() }
                 .accessibilityLabel("New room name")
                 .accessibilityIdentifier("rename-name")
-            Text("Every member sees the new name, in their sidebar and in every address of the "
-                + "room's services. Only the room's creator or an admin may rename it.")
+            Text(RoomMenuWords.renameEffect)
                 .secondaryText()
                 .accessibilityIdentifier("rename-effect")
             OutcomeMark(outcome: model.failure(of: "rename"), id: "rename-said")
@@ -647,7 +605,7 @@ private struct AdminsSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s12) {
             Text("Admins").title()
-            Text("An admin may end the room and set its retention.").secondaryText()
+            Text(RoomMenuWords.adminsLead).secondaryText()
             if let page {
                 Text("\(name(page.creator)) · creator").fontWeight(.bold)
                 ScrollView {
@@ -677,7 +635,7 @@ private struct AdminsSheet: View {
                     .accessibilityIdentifier("room-admin-member-menu")
             } else { ProgressView("Reading admins…") }
             if let member = asking {
-                StateMark(kind: .attention, words: "Make \(member.name) an admin? An admin can end this room for everyone and change its retention.")
+                StateMark(kind: .attention, words: RoomMenuWords.makeAdmin(member.name))
                     .accessibilityIdentifier("admin-confirm")
                 HStack {
                     Button("Cancel") { asking = nil }.accessibilityIdentifier("admin-confirm-cancel")
@@ -715,12 +673,12 @@ private struct RoomMembershipSheet: View {
         VStack(alignment: .leading, spacing: Space.s12) {
             Text("Room membership").title()
             Text("Room: \(roomName)\n\(room)").textSelection(.enabled)
-            Text("Removal affects this room only, not global trust or other rooms. Already readable history remains; information and keys already disclosed cannot be recalled. Readmission does not restore history. A different fingerprint is a different node, even if its name is the same.")
+            Text(RoomMenuWords.membershipEffect)
                 .fixedSize(horizontal: false, vertical: true)
             if !current {
                 Text("The room or acting node changed. Close this sheet and select the room again.")
             } else if !confirming {
-                Text("Select the exact member to remove:")
+                Text(RoomMenuWords.membershipSelect)
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.s8) {
                         ForEach(model.members) { row in
@@ -740,7 +698,7 @@ private struct RoomMembershipSheet: View {
                         }
                     }
                 }.frame(maxHeight: Theme.scaled(180))
-                Text("Creator only: readmit an exact removed fingerprint. Readmission does not restore history or automatically grant access; ordinary authorization and trust checks still apply.")
+                Text(RoomMenuWords.readmitLead)
                     .fixedSize(horizontal: false, vertical: true)
                 TextField("Full fingerprint", text: $member)
                     .accessibilityIdentifier("room-readmit-fingerprint")
@@ -752,11 +710,9 @@ private struct RoomMembershipSheet: View {
                 }
                 .disabled(member.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             } else {
-                Text("\(readmit ? "Readmit" : "Remove") this exact fingerprint in \(roomName)?")
+                Text(RoomMenuWords.membershipConfirm(readmit: readmit, room: roomName))
                 Text(member).textSelection(.enabled)
-                Text(readmit
-                     ? "Only the creator can readmit. Readmission does not restore history; access still requires independent authorization and trust checks."
-                     : "Only the creator or an authorized admin can remove a non-creator. Prior disclosures cannot be recalled; other rooms and global trust are unchanged.")
+                Text(RoomMenuWords.membershipWho(readmit: readmit))
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Back") { confirming = false }.disabled(working)
@@ -797,10 +753,10 @@ private struct RoomMembershipSheet: View {
             do {
                 try await model.changeRoomMembership(room: selectedRoom, member: target,
                                                      readmit: restoring, context: captured)
-                result = "\(restoring ? "Readmission" : "Removal") of \(target) in \(selectedName) (\(selectedRoom)) was applied on this node. Propagation to other nodes is unknown. \(restoring ? "Readmission does not restore history; access still requires ordinary authorization and trust checks." : "Other rooms and global trust are unchanged; prior disclosures cannot be recalled.")"
+                result = RoomMenuWords.membershipApplied(readmit: restoring, member: target, room: selectedName, id: selectedRoom)
                 confirming = false
             } catch {
-                result = "Could not confirm \(restoring ? "readmission" : "removal") of \(target) in \(selectedName) (\(selectedRoom)): \(sentence(error)). If the connection failed after sending, the outcome may be unknown."
+                result = RoomMenuWords.membershipFailed(readmit: restoring, member: target, room: selectedName, id: selectedRoom, why: sentence(error))
             }
         }
     }
@@ -816,13 +772,13 @@ private struct EndRoomSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s12) {
-            Text("End this room for everyone?").title()
-            Text("Every member's copy of the room is deleted, and no one can post in it again.")
+            Text(RoomMenuWords.endTitle).title()
+            Text(RoomMenuWords.endEffect)
             if let offered = LeaveSheet.offeredWords(model.roomOffered) {
                 Text(offered).accessibilityIdentifier("end-room-offered")
             }
             if checking {
-                Text("Checking whether you are this room's creator or an admin…")
+                Text(RoomMenuWords.endChecking)
                     .accessibilityIdentifier("end-room-reason")
             } else if let reason {
                 Text(reason).textSelection(.enabled)
@@ -855,7 +811,7 @@ private struct EndRoomSheet: View {
             guard let room = model.roomOnScreen else { reason = "No room is selected."; return }
             do {
                 if try await model.canEndRoom(room) { authorizedRoom = room }
-                else { reason = "Only this room's creator or an admin can end it for everyone." }
+                else { reason = RoomMenuWords.endRefused }
             } catch { if !Task.isCancelled { reason = "Cannot check who may end this room. " + sentence(error) } }
         }
     }
@@ -871,13 +827,10 @@ private struct LeaveSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s12) {
-            Text(ending ? "End this room for everyone?" : "Leave this room?").title()
+            Text(ending ? RoomMenuWords.endTitle : RoomMenuWords.leaveTitle).title()
             Text(ending
-                ? "Every member's copy of the room is deleted, and no one can post in it again. "
-                    + "Only its creator or an admin can do this."
-                : "You leave at once: this node stops reading and posting here, and the room is "
-                    + "gone from this list. The other members are told as they are reached, and go "
-                    + "on without you; to come back you need its link and passphrase again.")
+                ? RoomMenuWords.endEffect + " Only its creator or an admin can do this."
+                : RoomMenuWords.leaveEffect)
             if let offered = Self.offeredWords(model.roomOffered) {
                 Text(offered).accessibilityIdentifier("leave-offered")
             }
