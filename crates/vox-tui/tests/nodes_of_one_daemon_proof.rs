@@ -1811,8 +1811,10 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
         )
     };
     let refused = |said: &str| {
+        // Said by agent-a, by the phone's own listing of it, or by the Session it no longer reads.
         said.contains(&vox_agentcomms::drive::no_drive("agent-a"))
             || said.contains("agent-a has not given you drive")
+            || said.contains("this node cannot read that Session")
     };
     let (_, out, err) = say();
     assert!(

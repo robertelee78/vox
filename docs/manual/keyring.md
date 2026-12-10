@@ -489,6 +489,25 @@ Vox's control socket.
 phone or kept it to read, which stands) or `personal`. If you bind Vox.app to another node, that
 node withdraws what the approval gave the phone and keeps any read you gave it yourself.
 
+To take the phone's access back, for example when it is lost, remove it on any of your paired
+computers, or use **Remove Phone…** beside it in Vox.app:
+
+```sh
+vox computer phone <phone-fingerprint> --remove
+```
+
+Vox shows what removing does and asks you to confirm. The approval is withdrawn on this computer
+and on every computer paired with it: their nodes take back the read and drive the approval gave
+the phone, its drive of their Sessions stops, and the Session keys it held are changed. A grant a
+node's person gave the phone themselves stays, as does read they gave it before the approval. A
+paired computer that is off applies the removal when it is back; `vox computer status` and
+**My Computers** show each computer as `removal applied` or `removal pending` until then. A
+restart or an old copy of a computer's state does not bring the approval back: only a fresh
+approval on a computer gives the phone access there again.
+
+Removing the phone does not remove it from your rooms; do that separately. What the phone has
+already read cannot be recalled. On the phone, your own keyring is left as it is.
+
 ## Trust from the TUI
 
 In the terminal interface, the members pane shows trust in glyphs and words:
