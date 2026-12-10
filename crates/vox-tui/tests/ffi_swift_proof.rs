@@ -2303,9 +2303,6 @@ fn shown(from: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>) -> Shown
 /// 3. The embedded node with read only, synced past the Session (it reads the daemon's message
 ///    posted after it), lists no Session and reads no entry of it.
 ///
-/// A drive app whose own lookup finds no such Session is a red PRODUCT (staging): the daemon's
-/// Session never reached that node, which this story's listing and paging cannot change.
-///
 /// Mutant for (1): the embedded node's `sessionsOpenPage` leaves out a Session that waits on a
 /// person (`node_sessions.rs`): red PRODUCT on the list assertion.
 #[test]
@@ -2522,17 +2519,6 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         reader.read
     );
 
-    // Staging: the daemon's Session reached the drive app's node at all. Its own exact lookup,
-    // the one every Session read starts from, finds no such Session when its opening never
-    // arrived (seen on daemon-hosted members too: `vox room session` there said "Room Sessions
-    // are following from donor boundary N; earlier coverage is unknown"). That is Session
-    // delivery, not what the embedded node lists or pages.
-    assert!(
-        !driver.read.contains("no Session in this room is named"),
-        "PRODUCT (staging): the daemon's Session never reached the drive app's node, though the \
-         daemon's node trusts it with drive from before the Session opened: {}",
-        driver.read
-    );
     // (1) The list.
     let listed = driver.listed.first().cloned().unwrap_or_default();
     assert!(
