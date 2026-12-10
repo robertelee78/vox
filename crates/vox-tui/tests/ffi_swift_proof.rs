@@ -120,10 +120,11 @@ mod typed;
 #[path = "../../vox-core/tests/support/watchdog.rs"]
 mod watchdog;
 
-#[path = "phone_app/chat.rs"]
-mod chat;
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
+
+#[path = "phone_app/chat.rs"]
+mod chat;
 
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};

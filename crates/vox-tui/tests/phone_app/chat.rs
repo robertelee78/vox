@@ -8,14 +8,15 @@
 //!
 //! 1. **Join** takes the room's link and its passphrase as two entries (S5): the room opens. A
 //!    refusal on the screen is PRODUCT, in the app's words.
-//! 2. **The daemon member's post is read**, under its author's name, and it appears **while the
-//!    room is open**: the daemon trusts the phone's node (`vox trust add`, as a person does),
-//!    posts, and the open room shows the post (the node's subscription).
-//! 3. **Trust through the screen** (S6's offer card, S9): the person trusts the daemon's node,
+//! 2. **Trust through the screen** (S6's offer card, S9): once the daemon trusts the phone's node
+//!    (`vox trust add`, as a person does), its offer shows in the room; the person trusts it,
 //!    read only, under an alias they type, giving the identity passphrase when the keyring is
-//!    locked (ADR-028 K-11 – K-13). The daemon's next post shows under that alias.
+//!    locked (ADR-028 K-11 – K-13).
+//! 3. **The daemon member's post is read under the person's name for its author**, and it
+//!    appears **while the room is open** (the node's subscription).
 //! 4. **The phone's post is read by the daemon member**: typed in the composer and sent, the
-//!    daemon's own `vox room read --json` shows it, authored by the phone's node.
+//!    daemon's own `vox room read --json` shows it, authored by the phone's node; the daemon's
+//!    next post appears on the phone while the room is open.
 //! 5. **Pages back on demand**: with more than a page of posts ([`PAGE_ENTRIES`]), Earlier
 //!    messages shows the room's first.
 //!
@@ -27,8 +28,9 @@
 //! hold it either is PRODUCT: Send made no post.
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Join passes an empty
-//! passphrase; (2) the open room does not read again on an arrival; (3) Trust is not applied;
-//! (4) Send does not post; (5) Earlier messages shows none of the page it read.
+//! passphrase; (2, 3) Trust is not applied, so the author shows by fingerprint; (3, 4) the open
+//! room does not read again on an arrival; (4) Send does not post; (5) Earlier messages shows
+//! none of the page it read.
 
 use std::path::Path;
 use std::time::Instant;
@@ -42,7 +44,9 @@ const ROOM_PASSPHRASE: &str = "room passphrase";
 /// The alias the person gives the daemon's node.
 const ALIAS: &str = "studio";
 
-/// What the leg leaves for the journey's next leg: the daemon, running, and its room.
+/// What the leg leaves for the journey's next leg: the daemon, running, and its room. Held
+/// until the journey ends; the next legs (H-8, H-20) read it.
+#[allow(dead_code)]
 pub struct Joined {
     pub daemon: Daemon,
     pub process: Proc,
@@ -66,6 +70,7 @@ pub fn a_person_joins_a_room_reads_and_posts(
     let daemon_fp = d.id();
     let (process, _said) = d.start("daemon identity\n");
     let (room, link) = d.room();
+    let full = full_id(&d, &room);
     assert!(
         !link.contains(ROOM_PASSPHRASE),
         "PRODUCT (staging): `vox room link` printed the passphrase in the link: {link}"
@@ -82,65 +87,67 @@ pub fn a_person_joins_a_room_reads_and_posts(
         opened == "composer-field",
         "PRODUCT (1): joining with the link and the passphrase was refused: {said}"
     );
-    eprintln!("(1) joined {room} with its link and its passphrase typed apart");
+    eprintln!("(1) joined {full} with its link and its passphrase typed apart");
 
-    // (2) The daemon trusts the phone's node, as a person does, then posts more than a page:
-    // the newest shows while the room is open.
+    // (2) The daemon trusts the phone's node, as a person does; its offer shows in the room, and
+    // the person trusts it back, read only, under an alias.
     d.run(&["trust", "add", phone_fp, "--name", "phone"], "");
-    let first = post(&d, &room, "earlier 1");
-    for i in 2..=PAGE_ENTRIES + 1 {
-        post(&d, &room, &format!("earlier {i}"));
-    }
-    let hello = post(&d, &room, "hello from the daemon");
-    let label = shows_while_open(app, &room, &hello, "hello from the daemon", "(2)");
-    eprintln!("(2) the daemon's post, shown while the room is open: {label}");
-
-    // (3) Trust the daemon's node from its offer, read only, under an alias.
     let offer = &daemon_fp[..12];
-    app.tap(&format!("offer-trust-{offer}"), "(3) the offer's Trust…");
-    app.type_replacing("trust-alias", ALIAS, "(3) the alias");
-    app.tap("trust-submit", "(3) Trust");
+    app.tap(&format!("offer-trust-{offer}"), "(2) the offer's Trust…");
+    app.type_replacing("trust-alias", ALIAS, "(2) the alias");
+    app.tap("trust-submit", "(2) Trust");
     let (step, said) = app.first(
         &["keyring-passphrase", "trust-done", "trust-refusal"],
-        "(3)",
+        "(2)",
     );
     assert!(
         step != "trust-refusal",
-        "PRODUCT (3): trusting the daemon's node was refused: {said}"
+        "PRODUCT (2): trusting the daemon's node was refused: {said}"
     );
     if step == "keyring-passphrase" {
         app.type_in(
             "keyring-passphrase",
             identity,
-            "(3) the identity passphrase",
+            "(2) the identity passphrase",
         );
-        app.tap("trust-submit", "(3) Trust, with the passphrase");
+        app.tap("trust-submit", "(2) Trust, with the passphrase");
     }
-    let (step, said) = app.first(&["trust-done", "trust-refusal"], "(3) trusted");
+    let (step, said) = app.first(&["trust-done", "trust-refusal"], "(2) trusted");
     assert!(
         step == "trust-done",
-        "PRODUCT (3): trusting the daemon's node with the identity passphrase was refused: {said}"
+        "PRODUCT (2): trusting the daemon's node with the identity passphrase was refused: {said}"
     );
-    app.tap("trust-close", "(3) Done");
-    let named = post(&d, &room, "named by the phone");
-    shows_while_open(app, &room, &named, "named by the phone", "(3)");
-    let author = app.see(&format!("author-{named}"), "(3) its author");
+    app.tap("trust-close", "(2) Done");
+    eprintln!("(2) trusted the daemon's node from its offer as {ALIAS:?}");
+
+    // (3) The daemon posts more than a page; the newest shows while the room is open, under the
+    // alias.
+    let first = post(&d, &room, "earlier 1");
+    for i in 2..=PAGE_ENTRIES + 1 {
+        post(&d, &room, &format!("earlier {i}"));
+    }
+    let hello = post(&d, &room, "hello from the daemon");
+    let label = shows_while_open(app, &d, &full, &hello, "hello from the daemon", "(3)");
+    let author = app.see(&format!("author-{hello}"), "(3) its author");
     assert!(
         author == ALIAS,
         "PRODUCT (3): the daemon's post, after the person trusted its node as {ALIAS:?}, shows \
          its author as {author:?}"
     );
-    eprintln!("(3) trusted from the offer; its post shows under the alias {author:?}");
+    eprintln!("(3) the daemon's post, shown while the room is open: {label}");
 
-    // (4) The phone posts; the daemon reads it.
+    // (4) The phone posts; the daemon reads it; the daemon's answer shows while the room is open.
     app.type_in("composer-field", "hello from the phone", "(4) the composer");
     app.tap("composer-send", "(4) Send");
-    let read = daemon_reads(app, &d, &room, "hello from the phone");
+    let read = daemon_reads(app, &d, &room, &full, "hello from the phone");
     assert!(
         read["author"] == phone_fp,
         "PRODUCT (4): the daemon read the phone's post as another node's: {read}"
     );
     eprintln!("(4) the daemon's `vox room read` shows the phone's post: {read}");
+    let again = post(&d, &room, "read you, phone");
+    let label = shows_while_open(app, &d, &full, &again, "read you, phone", "(4)");
+    eprintln!("(4) the daemon's next post, shown while the room is open: {label}");
 
     // (5) Earlier messages, until the room's first post shows.
     pages_back_to(app, &first);
@@ -168,9 +175,32 @@ fn post(d: &Daemon, room: &str, text: &str) -> String {
         .to_owned()
 }
 
-/// The open room shows the message `id`, saying `text`: its spoken label. Not shown while open
-/// but shown on opening the room again is PRODUCT; not shown either way is CANNOT MEASURE.
-fn shows_while_open(app: &mut PhoneApp, room: &str, id: &str, text: &str, step: &str) -> String {
+/// The whole id of the room `vox room list` names by `short`, as the daemon's `vox status --json`
+/// gives it: the id the phone holds the room by.
+fn full_id(d: &Daemon, short: &str) -> String {
+    let status: serde_json::Value = serde_json::from_str(&d.run(&["status", "--json"], ""))
+        .expect("PRODUCT (staging): `vox status --json` must print JSON");
+    status["rooms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["id"].as_str())
+        .find(|id| id.starts_with(short))
+        .unwrap_or_else(|| panic!("PRODUCT (staging): `vox status --json` lists no room {short}"))
+        .to_owned()
+}
+
+/// The open room `room` (its whole id) shows the message `id`, saying `text`: its spoken label.
+/// Not shown while open but shown on opening the room again is PRODUCT; not shown either way is
+/// CANNOT MEASURE, with what the daemon's `vox status` says of the room.
+fn shows_while_open(
+    app: &mut PhoneApp,
+    d: &Daemon,
+    room: &str,
+    id: &str,
+    text: &str,
+    step: &str,
+) -> String {
     let row = format!("message-{id}");
     let answer =
         app.ask(serde_json::json!({ "do": "find", "id": row, "within": TIMEOUT.as_secs_f64() }));
@@ -187,6 +217,7 @@ fn shows_while_open(app: &mut PhoneApp, room: &str, id: &str, text: &str, step: 
         "PRODUCT {step}: the app ended while the open room was to show {text:?}; screen: {}",
         answer["screen"]
     );
+    let open = answer["screen"].clone();
     app.act("back");
     app.tap(
         &format!("room-{room}"),
@@ -203,15 +234,22 @@ fn shows_while_open(app: &mut PhoneApp, room: &str, id: &str, text: &str, step: 
     );
     panic!(
         "CANNOT MEASURE {step}: the daemon's post {text:?} did not reach the phone within {}s, \
-         open or opened again; screen: {}",
+         open or opened again; the open room's screen: {open}\nthe daemon's `vox status`: {}",
         TIMEOUT.as_secs(),
-        again["screen"]
+        d.run(&["status"], "")
     );
 }
 
-/// The daemon's `vox room read --json` row of the phone's post saying `text`. Not read while the
-/// phone's own room holds its post is CANNOT MEASURE; not held by the phone either is PRODUCT.
-fn daemon_reads(app: &mut PhoneApp, d: &Daemon, room: &str, text: &str) -> serde_json::Value {
+/// The daemon's `vox room read --json` row of the phone's post saying `text` (`room` as the daemon
+/// names it, `full` its whole id). Not read while the phone's own room holds its post is CANNOT
+/// MEASURE; not held by the phone either is PRODUCT.
+fn daemon_reads(
+    app: &mut PhoneApp,
+    d: &Daemon,
+    room: &str,
+    full: &str,
+    text: &str,
+) -> serde_json::Value {
     let until = Instant::now() + TIMEOUT;
     while Instant::now() < until {
         let rows = d.run(&["room", "read", room, "--json"], "");
@@ -226,10 +264,10 @@ fn daemon_reads(app: &mut PhoneApp, d: &Daemon, room: &str, text: &str) -> serde
     }
     // Does the phone hold its own post? Its room, opened again, then its row in Rooms.
     app.act("back");
-    app.tap(&format!("room-{room}"), "(4) opening the room again");
+    app.tap(&format!("room-{full}"), "(4) opening the room again");
     app.see("composer-field", "(4) the room open again");
     app.act("back");
-    let preview = app.see(&format!("room-preview-{room}"), "(4) the room's row");
+    let preview = app.see(&format!("room-preview-{full}"), "(4) the room's row");
     let mine = format!("you: {text}");
     assert!(
         preview == mine,
