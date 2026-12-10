@@ -3152,9 +3152,8 @@ impl Drop for PhoneApp {
 /// after the app said the room was told and the daemon's folded read holds a later message.
 ///
 /// Mutants, each red PRODUCT on its own assertion: Erase reports every room told without leaving
-/// it (`leaveEveryRoom` replaced by the room list, `waiting: false`) — (5)'s roster; the app
-/// declares a background mode (`INFOPLIST_KEY_UIBackgroundModes = remote-notification`) — (1)'s
-/// Info.plist. Not measured: an app that asks `UNUserNotificationCenter` for authorization. In the
+/// it (`leaveEveryRoom` replaced by the room list, `waiting: false`) — (5)'s roster; the app is
+/// signed with an `aps-environment` entitlement (`CODE_SIGN_ENTITLEMENTS`) — (1)'s declaration. Not measured: an app that asks `UNUserNotificationCenter` for authorization. In the
 /// iOS 27.2 simulator that request showed no prompt and left no record of the app in the
 /// simulator's BulletinBoard (run 2026-12-10), so (1)'s alert check cannot see it; that the app
 /// asks for none rests on its source, which imports no UserNotifications, and on H-22's device run.

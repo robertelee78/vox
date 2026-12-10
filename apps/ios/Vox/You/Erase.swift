@@ -37,6 +37,16 @@ struct Erasing: View {
     @ObservedObject var phone: Phone
 
     var body: some View {
+        // Scrolls: at the largest text sizes, or with many rooms, the rows outgrow the screen.
+        ScrollView {
+            content
+                .padding(Space.s20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contentSurface()
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: Space.s16) {
             Text("Erasing node \(phone.name ?? "")").title()
             if phone.erasingNow {
@@ -69,10 +79,6 @@ struct Erasing: View {
                 }
                 .accessibilityIdentifier("erase-room-\(room.room)")
             }
-            Spacer()
         }
-        .padding(Space.s20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentSurface()
     }
 }
