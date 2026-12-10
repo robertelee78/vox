@@ -11,7 +11,11 @@ pub(crate) enum GrantCommand {
 
 pub(crate) enum GrantSource {
     Command(GrantCommand),
-    Local { capability: Capability },
+    /// The daemon's own grant: its local trust rule, or a phone approved on this computer.
+    Local {
+        capability: Capability,
+        phone: bool,
+    },
 }
 
 impl Node {
@@ -148,6 +152,7 @@ impl Node {
         fingerprint: Digest32,
         name: String,
         capability: Capability,
+        phone: bool,
         lifetime: Lifetime,
         reply: Reply,
     ) {
@@ -162,7 +167,7 @@ impl Node {
             },
             PolicyContinuation::Grant {
                 lifetime,
-                source: GrantSource::Local { capability },
+                source: GrantSource::Local { capability, phone },
             },
             reply,
         )
@@ -184,13 +189,22 @@ impl Node {
         };
         self.publish().await;
         let decision = match &source {
-            GrantSource::Local { capability } => Some(crate::node::decisions::Decision {
-                asked: "to trust a node of this computer",
+            GrantSource::Local { capability, phone } => Some(crate::node::decisions::Decision {
+                asked: if *phone {
+                    "to trust a phone approved on this computer"
+                } else {
+                    "to trust a node of this computer"
+                },
                 by: grant.target,
                 alias: self.trust.petname(&grant.target).map(str::to_owned),
                 decided: crate::node::decisions::Decided::Trusted,
                 why: format!(
-                    "the daemon applied this computer's local trust rule: {}",
+                    "the daemon applied this computer's {}: {}",
+                    if *phone {
+                        "phone approval"
+                    } else {
+                        "local trust rule"
+                    },
                     capability.words()
                 ),
                 room: None,

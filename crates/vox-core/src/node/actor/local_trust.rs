@@ -26,6 +26,24 @@ impl NodeHandle {
         name: String,
         capability: Capability,
     ) -> Outcome {
+        self.trust_by_daemon(fingerprint, name, capability, false)
+            .await
+    }
+
+    /// Grant a phone approved on this computer read and drive (ADR-057 IO-17), as the daemon's
+    /// own grant: a person's earlier removal of it from this node stands, and so does its alias.
+    pub async fn trust_phone(&self, fingerprint: Digest32, name: String) -> Outcome {
+        self.trust_by_daemon(fingerprint, name, Capability::ReadDrive, true)
+            .await
+    }
+
+    async fn trust_by_daemon(
+        &self,
+        fingerprint: Digest32,
+        name: String,
+        capability: Capability,
+        phone: bool,
+    ) -> Outcome {
         let (reply, rx) = oneshot::channel();
         if self
             .net_tx
@@ -33,6 +51,7 @@ impl NodeHandle {
                 fingerprint,
                 name,
                 capability,
+                phone,
                 reply,
             })
             .await

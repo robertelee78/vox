@@ -312,6 +312,12 @@ pub struct ComputerStatus {
     pub selected_node: Option<String>,
     /// Local name captured from the same verified actor as the selection.
     pub selected_name: Option<String>,
+    /// What approving a phone gives it, shown before the person approves one (ADR-057 IO-17).
+    #[serde(default)]
+    pub phone_policy: String,
+    /// Phones approved here: this computer's agent nodes grant each read and drive.
+    #[serde(default)]
+    pub phones: Vec<super::ComputerPhone>,
     /// Managed nodes still needing attach/unlock or policy reconciliation.
     pub pending_nodes: Vec<String>,
     /// Latest durable local application miss per managed node. Successful late completion clears
@@ -2196,6 +2202,8 @@ impl Management {
             frontier: frontier(&s),
             selected_node: s.selected.as_ref().map(text_id),
             selected_name: s.selected.map(|_| s.selected_name.clone()),
+            phone_policy: super::PHONE_POLICY.into(),
+            phones: Computer::phones_shown(&s),
             pending_nodes,
             application_misses,
             problem: if storage_failed {

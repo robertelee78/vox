@@ -503,8 +503,9 @@ impl Node {
                 fingerprint,
                 name,
                 capability,
+                phone,
             } => {
-                self.begin_owned_local_grant(fingerprint, name, capability, lifetime, reply)
+                self.begin_owned_local_grant(fingerprint, name, capability, phone, lifetime, reply)
                     .await
             }
             PolicyResume::Grant {
@@ -785,12 +786,16 @@ impl Node {
         fingerprint: Digest32,
         name: String,
         capability: crate::node::trust::Capability,
+        phone: bool,
         reply: oneshot::Sender<Outcome>,
     ) {
-        if self
-            .computer
-            .as_ref()
-            .is_some_and(|computer| computer.grouped())
+        // Computer mode owns trust between managed nodes; a phone approved here is no managed
+        // node (ADR-057 IO-17), so its grant stands beside computer mode.
+        if !phone
+            && self
+                .computer
+                .as_ref()
+                .is_some_and(|computer| computer.grouped())
         {
             let _ = reply.send(Outcome::Done);
             return;
@@ -812,6 +817,7 @@ impl Node {
                 fingerprint,
                 name,
                 capability,
+                phone,
                 Lifetime {
                     save: None,
                     transition: None,
@@ -835,6 +841,7 @@ impl Node {
                 fingerprint,
                 name,
                 capability,
+                phone,
             },
             Some(reply),
         )

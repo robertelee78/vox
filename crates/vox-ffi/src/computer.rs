@@ -260,6 +260,14 @@ impl From<core::ComputerBindingAction> for ComputerBindingAction {
         }
     }
 }
+/// A phone approved on this computer: its agent nodes grant it read and drive (ADR-057 IO-17).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ComputerPhone {
+    /// Full node fingerprint of the phone.
+    pub fingerprint: String,
+    /// The name the agent nodes give it.
+    pub name: String,
+}
 /// Public daemon-wide pairing state, independent of any selected chat node.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ComputerStatus {
@@ -301,6 +309,10 @@ pub struct ComputerStatus {
     pub selected_node: Option<String>,
     /// Saved authenticated local selection name.
     pub selected_name: Option<String>,
+    /// What approving a phone gives it, shown before the person approves.
+    pub phone_policy: String,
+    /// Phones approved on this computer.
+    pub phones: Vec<ComputerPhone>,
     /// Nodes still requiring normal attach or policy reconciliation.
     pub pending_nodes: Vec<String>,
     /// Reachability or protocol problem; never evidence of success.
@@ -328,6 +340,15 @@ impl From<core::ComputerStatus> for ComputerStatus {
             frontier: v.frontier,
             selected_node: v.selected_node,
             selected_name: v.selected_name,
+            phone_policy: v.phone_policy,
+            phones: v
+                .phones
+                .into_iter()
+                .map(|p| ComputerPhone {
+                    fingerprint: p.fingerprint,
+                    name: p.name,
+                })
+                .collect(),
             pending_nodes: v.pending_nodes,
             problem: v.problem,
         }

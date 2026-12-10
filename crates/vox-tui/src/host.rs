@@ -30,6 +30,7 @@ mod attention;
 mod computer;
 mod diagnostics;
 mod local_trust;
+mod phone;
 pub(crate) mod room_pause;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -6260,6 +6261,7 @@ impl Dispatch for Router {
             | DaemonRequest::ComputerPersonal { .. }
             | DaemonRequest::ComputerBinding { .. }
             | DaemonRequest::ComputerRemove { .. } => self.computer_request(request).await,
+            DaemonRequest::ComputerPhone { phone, name } => self.approve_phone(&phone, &name).await,
             DaemonRequest::Nodes => {
                 let computer = Arc::clone(&self.inner.defaults.computer.computer);
                 tokio::task::spawn_blocking(move || {

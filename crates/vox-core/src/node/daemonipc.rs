@@ -51,6 +51,7 @@ const T_REQ_COMPUTER_PERSONAL: u64 = 4145;
 const T_REQ_COMPUTER_REMOVE: u64 = 4146;
 const T_REQ_COMPUTER_BINDING: u64 = 4147;
 const T_REQ_COMPUTER_NODE_STATUS: u64 = 4148;
+const T_REQ_COMPUTER_PHONE: u64 = 4160;
 const T_COMPUTER_NODE_STATUS: u64 = 4042;
 const T_DAEMON_EVENT: u64 = 4007;
 const T_METRICS: u64 = 4008;
@@ -291,6 +292,14 @@ pub enum DaemonRequest {
     ComputerPersonal {
         /// Local node name; resolved only through an attached actor.
         node: String,
+    },
+    /// Approve a phone, after the person was shown [`crate::node::computer::PHONE_POLICY`]: this
+    /// computer's agent nodes, current and future, grant it read and drive (ADR-057 IO-17).
+    ComputerPhone {
+        /// The phone's full node fingerprint.
+        phone: String,
+        /// The name the agent nodes give it.
+        name: String,
     },
     /// Operator confirms removal of this exact computer at the displayed policy frontier.
     ComputerRemove {
@@ -1581,6 +1590,9 @@ impl Opening {
                 DaemonRequest::ComputerPersonal { node } => {
                     e.array(2).uint(T_REQ_COMPUTER_PERSONAL).text(node);
                 }
+                DaemonRequest::ComputerPhone { phone, name } => {
+                    e.array(3).uint(T_REQ_COMPUTER_PHONE).text(phone).text(name);
+                }
                 DaemonRequest::ComputerRemove {
                     computer,
                     frontier,
@@ -1817,6 +1829,10 @@ impl Opening {
             }),
             (T_REQ_COMPUTER_PERSONAL, 2) => Opening::Daemon(DaemonRequest::ComputerPersonal {
                 node: text(&mut d, "selected node")?,
+            }),
+            (T_REQ_COMPUTER_PHONE, 3) => Opening::Daemon(DaemonRequest::ComputerPhone {
+                phone: text(&mut d, "phone fingerprint")?,
+                name: text(&mut d, "phone name")?,
             }),
             (T_REQ_COMPUTER_REMOVE, 5) => Opening::Daemon(DaemonRequest::ComputerRemove {
                 computer: text(&mut d, "computer fingerprint")?,

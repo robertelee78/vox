@@ -1038,6 +1038,258 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
     close_expired_pairing();
 }
 
+/// ADR-057 IO-17, H-14 (#1631): one `vox computer phone` approves a phone on a computer. Its
+/// agent nodes, the ones it has and one made after the daemon restarts, grant the phone read and
+/// drive; the personal node, staged exactly as Vox.app saves its binding (`vox computer personal`
+/// and `app/node`), grants it nothing; and no agent node gets drive over another (ADR-038 FX-3).
+/// The phone is a node on a scratch account of its own, standing in for the iPhone's embedded
+/// node; the read trust it is to give the computer's nodes from one review (H-15) is typed here
+/// as `vox trust add`. The computer's keyrings are read within the source-owned
+/// `COMPUTER_CHANGE_SHOWN_WITHIN`; the phone's own Session listing (`can_drive`) has no product
+/// bound, so a give-up there with both daemons alive is CANNOT MEASURE.
+/// Mutants: drop the daemon's standing pass (`reconcile_phones` in `follow_local_trust`), so only
+/// the nodes Ready at approval grant: the later node's keyring assertion is red PRODUCT. Drop the
+/// personal node's skip in `reconcile_phones`: the personal keyring assertion is red PRODUCT.
+#[test]
+#[ignore = "real binaries with production Argon2id; run in release"]
+fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
+    use vox_core::node::computer::PHONE_POLICY;
+    watchdog::arm();
+    let pc = Account::new();
+    let phone = Account::new();
+    let names = ["personal", "agent-one", "agent-two", "agent-three"];
+    let mut fps: Vec<String> = names[..3].iter().map(|n| pc.make_node(n)).collect();
+    let phone_fp = phone.make_node("phone");
+    let attach = |a: &Account, node: &str| {
+        let (ok, out, err) = a.run(&["node", "attach", node, "--passphrase-file", "-"], PASS);
+        assert!(ok, "APPARATUS: attach {node}: {out}{err}");
+    };
+    for name in &names[..3] {
+        attach(&pc, name);
+    }
+    attach(&phone, "phone");
+    // What Vox.app saves when the person binds it to their node (AppModel.remember).
+    computer(&pc, &["personal", names[0]]);
+    std::fs::create_dir_all(pc.cfg.join("app")).expect("APPARATUS: app choice directory");
+    std::fs::write(pc.cfg.join("app/node"), format!("{}\n", names[0]))
+        .expect("APPARATUS: saved personal-node choice");
+
+    // One room of the phone's, joined by every node of the computer.
+    let room = make_room(&phone, "phone");
+    let (ok, link, err) = phone.run(&["room", "link", &room, "--node", "phone"], "");
+    assert!(ok, "APPARATUS: the phone's room link: {err}");
+    let link = link
+        .lines()
+        .find(|line| line.starts_with("vox://"))
+        .expect("APPARATUS: the phone printed no room link")
+        .to_owned();
+    let join = |node: &str, fp: &str| {
+        let (ok, out, err) = pc.run(
+            &[
+                "room",
+                "join",
+                &link,
+                "--node",
+                node,
+                "--passphrase-file",
+                "-",
+            ],
+            ROOM_PASS,
+        );
+        assert!(
+            ok,
+            "APPARATUS: {node} could not join the phone's room: {out}{err}"
+        );
+        let (ok, out, err) =
+            phone.run(&["trust", "add", fp, "--name", node, "--node", "phone"], "");
+        assert!(
+            ok,
+            "APPARATUS: the phone could not trust {node} to read: {out}{err}"
+        );
+    };
+    for (name, fp) in names.iter().zip(&fps) {
+        join(name, fp);
+    }
+    let ring = |node: &str| {
+        let (ok, out, err) = pc.run(&["trust", "list", "--node", node], "");
+        assert!(
+            ok,
+            "PRODUCT: {node}'s keyring could not be read: {out}{err}"
+        );
+        out
+    };
+    let drives = |node: &str, fp: &str| {
+        ring(node)
+            .lines()
+            .any(|line| line.contains(fp) && line.contains("read + drive"))
+    };
+
+    // A node of this computer is no phone: every other agent node would drive it.
+    let (ok, out, err) = pc.run(
+        &["computer", "phone", &fps[1], "--name", "not-a-phone"],
+        "y\n",
+    );
+    assert!(
+        !ok && err.contains("is a node of this computer"),
+        "PRODUCT: an agent node was approved as a phone: {out}{err}"
+    );
+
+    let (ok, out, err) = pc.run(
+        &["computer", "phone", &phone_fp, "--name", "my-phone"],
+        "y\n",
+    );
+    let approved = Instant::now();
+    assert!(ok, "PRODUCT: vox computer phone failed: {out}{err}");
+    let told = err.find(PHONE_POLICY);
+    let asked = err.find("Approve this phone?");
+    assert!(
+        told.zip(asked).is_some_and(|(told, asked)| told < asked),
+        "PRODUCT: the person was not told what drive gives the phone before approving: {err}"
+    );
+    assert!(
+        computer(&pc, &["status"])["phones"]
+            .to_string()
+            .contains(&phone_fp),
+        "PRODUCT: computer status does not show the approved phone"
+    );
+    for node in &names[1..3] {
+        assert!(
+            wait_until(
+                (approved + CHANGE_SHOWN_WITHIN).saturating_duration_since(Instant::now()),
+                || drives(node, &phone_fp)
+            ),
+            "PRODUCT: agent node {node} did not grant the approved phone read and drive within \
+             COMPUTER_CHANGE_SHOWN_WITHIN ({CHANGE_SHOWN_WITHIN:?}): {}",
+            ring(node)
+        );
+    }
+    let (ok, out, err) = pc.run(&["decisions", "--node", names[1], "--json"], "");
+    assert!(
+        ok && out.contains("phone approval"),
+        "PRODUCT: agent-one's decision record does not say the phone's trust came from the \
+         phone approval: {out}{err}"
+    );
+
+    // Later: the daemon restarts, and an agent node made afterwards grants without approval.
+    stop_pid(
+        pc.lock_pid()
+            .expect("APPARATUS: the computer's scratch daemon"),
+    );
+    for name in &names[..3] {
+        attach(&pc, name);
+    }
+    let late = names[3];
+    fps.push(pc.make_node(late));
+    attach(&pc, late);
+    let ready = Instant::now();
+    assert!(
+        wait_until(
+            (ready + CHANGE_SHOWN_WITHIN).saturating_duration_since(Instant::now()),
+            || drives(late, &phone_fp)
+        ),
+        "PRODUCT: {late}, made after the approval, did not grant the phone read and drive within \
+         COMPUTER_CHANGE_SHOWN_WITHIN ({CHANGE_SHOWN_WITHIN:?}) of being Ready: {}",
+        ring(late)
+    );
+    join(late, &fps[3]);
+
+    // Each node of the computer opens a Session in the room, as its harness's hook does.
+    for (n, name) in names.iter().enumerate() {
+        let session = format!("14141414-aaaa-4bbb-8ccc-00000000000{n}");
+        let transcript = pc._tmp.path().join(format!("{name}.jsonl"));
+        std::fs::write(&transcript, "").expect("APPARATUS: Session transcript");
+        let payload = serde_json::json!({
+            "session_id": session,
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": pc._tmp.path(),
+            "transcript_path": transcript,
+            "prompt": "steered from the phone",
+        });
+        let mut hook = pc
+            .cmd(&[
+                "agent", "hook", "--node", name, "--room", &room, "--format", "text",
+            ])
+            .env("CLAUDE_CODE_ENTRYPOINT", "cli")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("APPARATUS: start Session hook");
+        hook.stdin
+            .take()
+            .expect("APPARATUS: hook stdin")
+            .write_all(payload.to_string().as_bytes())
+            .expect("APPARATUS: write Session hook");
+        let output = hook.wait_with_output().expect("APPARATUS: Session hook");
+        assert!(
+            output.status.success(),
+            "APPARATUS: {name}'s Session hook failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // From the phone: it may drive every agent node's Session, old and new.
+    let listed = || {
+        let (ok, out, err) = phone.run(
+            &["room", "sessions", &room, "--json", "--node", "phone"],
+            "",
+        );
+        assert!(
+            ok,
+            "PRODUCT: the phone's Session listing failed: {out}{err}"
+        );
+        out.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .unwrap_or_else(|e| panic!("PRODUCT: malformed Session listing: {line}; {e}"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let drivable = |rows: &[serde_json::Value], fp: &str| {
+        rows.iter()
+            .any(|row| row["node"] == fp && row["can_drive"] == true)
+    };
+    let mut rows = Vec::new();
+    let all = wait_until(RETURN_WITHIN, || {
+        rows = listed();
+        fps[1..].iter().all(|fp| drivable(&rows, fp))
+    });
+    if !all {
+        let alive_now = |a: &Account| a.lock_pid().is_some_and(alive);
+        assert!(
+            alive_now(&pc) && alive_now(&phone),
+            "PRODUCT: a daemon ended before the phone could drive every agent node: {rows:?}; \
+             computer log: {}; phone log: {}",
+            pc.log(),
+            phone.log()
+        );
+        panic!(
+            "CANNOT MEASURE: both daemons are alive, but the phone's listing did not show every \
+             agent node's Session as drivable after {RETURN_WITHIN:?}: {rows:?}"
+        );
+    }
+    assert!(
+        !drivable(&rows, &fps[0]),
+        "PRODUCT: the phone may drive the personal node's Session: {rows:?}"
+    );
+    assert!(
+        !ring(names[0]).contains(&phone_fp),
+        "PRODUCT: the personal node, the one Vox.app is bound to, granted the phone: {}",
+        ring(names[0])
+    );
+    for (i, node) in names.iter().enumerate().skip(1) {
+        for (j, other) in fps.iter().enumerate().skip(1) {
+            assert!(
+                i == j || !drives(node, other),
+                "PRODUCT: agent node {node} gave agent node {} drive: {}",
+                names[j],
+                ring(node)
+            );
+        }
+    }
+}
+
 /// #799 extends the same real account/keyring/room journey: computer mode is explicit, consumes
 /// covered individual grants, and survives restart without changing any room membership.
 fn computer(a: &Account, args: &[&str]) -> serde_json::Value {

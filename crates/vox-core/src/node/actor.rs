@@ -1400,6 +1400,8 @@ enum NetEvent {
         fingerprint: Digest32,
         name: String,
         capability: crate::node::trust::Capability,
+        /// The grant is to a phone approved on this computer (ADR-057 IO-17).
+        phone: bool,
         reply: oneshot::Sender<Outcome>,
     },
     /// A held room's address was given again and a member answered there (V210-167).
@@ -13729,9 +13731,10 @@ impl Node {
                 fingerprint,
                 name,
                 capability,
+                phone,
                 reply,
             } => {
-                self.begin_owned_local_trust(fingerprint, name, capability, reply)
+                self.begin_owned_local_trust(fingerprint, name, capability, phone, reply)
                     .await;
             }
             NetEvent::MemberDialer(reply) => {

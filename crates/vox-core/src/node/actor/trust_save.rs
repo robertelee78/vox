@@ -692,6 +692,7 @@ pub(super) enum PolicyContinuation {
         fingerprint: Digest32,
         name: String,
         capability: Capability,
+        phone: bool,
     },
     Managed {
         lifetime: Lifetime,
@@ -758,6 +759,7 @@ pub(super) enum PolicyResume {
         fingerprint: Digest32,
         name: String,
         capability: Capability,
+        phone: bool,
     },
     FinishedUntrust {
         lifetime: Lifetime,
@@ -888,6 +890,7 @@ impl Node {
                     fingerprint,
                     name,
                     capability,
+                    phone,
                 },
             ) => {
                 self.install_owned_policy(saved);
@@ -897,6 +900,7 @@ impl Node {
                     fingerprint,
                     name,
                     capability,
+                    phone,
                 }
             }
             (

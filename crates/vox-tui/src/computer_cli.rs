@@ -47,6 +47,19 @@ pub enum ComputerCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Approve a phone: this computer's agent nodes, now and later, grant it read and drive; the
+    /// personal node grants it nothing. Shows what that gives the phone and asks first.
+    Phone {
+        /// The phone's full node fingerprint, as the phone shows it.
+        fingerprint: String,
+        /// The name this computer's agent nodes give the phone.
+        #[arg(long, default_value = "phone")]
+        name: String,
+        #[command(flatten)]
+        account: AccountArgs,
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove all trust in a computer's nodes, including earlier individual grants.
     Remove {
         /// Full computer fingerprint from computer status.
@@ -163,6 +176,31 @@ pub async fn run(command: ComputerCmd) -> Result<(), AppError> {
             },
             false,
         ),
+        ComputerCmd::Phone {
+            fingerprint,
+            name,
+            account,
+            json,
+        } => {
+            // Before approval, in the words Vox.app shows too (ADR-057 IO-17).
+            vox_core::node::link::fingerprint_input(&fingerprint, "phone fingerprint")?;
+            eprintln!("{}", vox_core::node::computer::PHONE_POLICY);
+            eprintln!("Phone {name}: {fingerprint}");
+            if !confirm("Approve this phone? [y/N] ").await? {
+                return Err(AppError::Usage(
+                    "the phone was not approved; no trust was changed".into(),
+                ));
+            }
+            (
+                account,
+                json,
+                DaemonRequest::ComputerPhone {
+                    phone: fingerprint,
+                    name,
+                },
+                false,
+            )
+        }
         ComputerCmd::Remove {
             computer,
             confirm,
@@ -598,6 +636,12 @@ fn show(
         );
     }
     println!("{}", status.policy);
+    for phone in &status.phones {
+        println!(
+            "phone {}  {}: approved; each agent node of this computer grants it read and drive once Ready; the personal node grants it nothing",
+            phone.name, phone.fingerprint
+        );
+    }
     for removal in &status.removals {
         if removal.keep_rooms {
             println!(
