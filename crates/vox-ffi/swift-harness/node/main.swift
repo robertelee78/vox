@@ -25,6 +25,13 @@
 import CryptoKit
 import Foundation
 
+// `harness rooms <data-dir> <room-passphrase>` takes the Room menu's calls instead, a line at a
+// time (rooms.swift, ADR-057 H-30).
+if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "rooms" {
+    await roomsJourney(dataDir: CommandLine.arguments[2], roomPassphrase: CommandLine.arguments[3])
+    exit(0)
+}
+
 let args = CommandLine.arguments
 guard args.count == 5 else {
     FileHandle.standardError.write("usage: harness <dir> <link> <room-passphrase> <daemon-fp>\n".data(using: .utf8)!)

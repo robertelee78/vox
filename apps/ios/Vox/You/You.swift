@@ -1,5 +1,5 @@
-// You (S10): the one node this app acts as (ADR-028 E-4), its fingerprint to give, and the
-// version. There is no Sign Out: the phone holds one node.
+// You (S10): the one node this app acts as (ADR-028 E-4), its fingerprint to give, the version,
+// and Erase This Phone's Node (S27). There is no Sign Out: the phone holds one node.
 
 import SwiftUI
 
@@ -14,6 +14,7 @@ struct You: View {
                     .accessibilityIdentifier("you-node")
                 FingerprintView(fingerprint: phone.fingerprint)
                 Text(Self.version).secondaryText().accessibilityIdentifier("you-version")
+                EraseButton(phone: phone)
             }
             .padding(Space.s20)
             .frame(maxWidth: .infinity, alignment: .leading)

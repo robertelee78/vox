@@ -38,6 +38,7 @@ uniffi::setup_scaffolding!();
 mod chat;
 mod client;
 mod computer;
+mod node_rooms;
 mod phone;
 mod reply;
 pub use chat::RoomPage;

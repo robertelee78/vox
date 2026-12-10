@@ -5,10 +5,10 @@
 import Foundation
 
 extension Phone {
-    /// Hear what `node` tells as it happens, and keep the room list and the offers current while
-    /// it is open (called once each time the node opens).
+    /// Keep the room list, the offers and the rooms' previews current while `node` is open
+    /// (called once each time the node opens; its listener, `Heard` in `Phone.swift`, tells of
+    /// arrivals through `heard(_:)`).
     func hear(_ node: VoxNode) {
-        node.subscribe(listener: Heard(phone: self))
         for room in rooms where room.open { preview(room.id) }
         Task { [weak self] in
             // The node's view changes (a room done preparing, an offer, a room's name) with no
@@ -100,18 +100,3 @@ extension Phone {
 /// The rooms whose preview is being read, and those to read again once it is.
 @MainActor private var previewing: Set<String> = []
 @MainActor private var previewAgain: Set<String> = []
-
-/// The node's listener: what it tells, from its own threads, handed to the phone on the main actor.
-private final class Heard: EventListener, @unchecked Sendable {
-    private weak var phone: Phone?
-
-    init(phone: Phone) { self.phone = phone }
-
-    func onMessage(room: String, message: Message) {
-        Task { @MainActor [weak phone] in phone?.heard(room) }
-    }
-
-    func onNotice(text: String) {
-        Task { @MainActor [weak phone] in phone?.refresh() }
-    }
-}
