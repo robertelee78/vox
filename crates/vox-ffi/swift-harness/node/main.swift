@@ -76,9 +76,11 @@ func json(_ object: [String: Any]) -> String {
 /// number of entries the daemon reads in that Session, its id, and a message the daemon posted
 /// once the Session was staged. Once the marker has arrived (this node has synced past the
 /// staging), it pages the Session's transcript, newest page first, until it holds `entries`
-/// entries and none of its pages is catching up (within 75 s; once when the number is 0), then
+/// entries and none of its pages is catching up (75 s for the marker; then as long as each
+/// minute adds entries, saying `PROGRESS <n>` when it does; once when the number is 0), then
 /// lists the room's open Sessions it may drive until it lists `listed` of them with one waiting
 /// on a person (within 25 s more; once when the number is 0). What it has is printed either way:
+///   PROGRESS <n>            the transcript now holds n entries
 ///   PAGE <json>             one per transcript page, newest first
 ///   ENTRY <json>            that page's entries, oldest first
 ///   READ <n> | READ ERROR <error>
@@ -100,6 +102,8 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
 
     var pages: [FfiSessionRead] = []
     var failed: Error? = nil
+    var best = 0
+    var progressed = Date()
     while true {
         pages = []
         failed = nil
@@ -114,7 +118,13 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
             failed = error
         }
         let held = pages.reduce(0) { $0 + $1.entries.count }
-        if wanted == 0 || (failed == nil && held >= wanted && !pages.contains(where: { $0.catchingUp })) || Date() >= deadline {
+        if held > best {
+            best = held
+            progressed = Date()
+            say("PROGRESS \(held)")
+        }
+        if wanted == 0 || (failed == nil && held >= wanted && !pages.contains(where: { $0.catchingUp }))
+            || Date().timeIntervalSince(progressed) > 60 {
             break
         }
         try await Task.sleep(nanoseconds: 250_000_000)

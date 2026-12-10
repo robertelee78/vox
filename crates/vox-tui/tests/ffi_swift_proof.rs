@@ -2248,7 +2248,24 @@ struct Shown {
 }
 
 fn shown(from: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>) -> Shown {
-    expect(from, seen, "DONE");
+    // Read through `DONE` for as long as the harness keeps saying something (each `PROGRESS` is
+    // more of the transcript): only silence for `TIMEOUT` ends the wait, and silence is not a
+    // product verdict (ADR-018 §6).
+    while !seen.lock().unwrap().iter().any(|l| l == "DONE") {
+        match from.recv_timeout(TIMEOUT) {
+            Ok(line) => {
+                if line.starts_with("ERROR") {
+                    panic!("PRODUCT: a VoxFFI call failed in the Swift program: {line}");
+                }
+                seen.lock().unwrap().push(line);
+            }
+            Err(_) => panic!(
+                "CANNOT MEASURE: the Swift program said nothing for {TIMEOUT:?} before DONE; it \
+                 said: {:?}",
+                seen.lock().unwrap()
+            ),
+        }
+    }
     let said = seen.lock().unwrap().clone();
     let parse = |line: &str| -> serde_json::Value {
         serde_json::from_str(line)
