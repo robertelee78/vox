@@ -134,7 +134,10 @@ final class Driven: XCTestCase {
             var answer = seen(element(id), within)
             guard answer["ok"] as? Bool == true else { return answer }
             let target = element(id)
-            for _ in 0..<10 where !target.isHittable { app.swipeUp() }
+            // Until it is wholly on the screen: a row far down a long page is "hittable" before.
+            for _ in 0..<40 where !(target.isHittable && app.frame.contains(target.frame)) {
+                app.swipeUp()
+            }
             answer = seen(target, within)
             answer["hittable"] = target.isHittable
             answer.merge(words(in: target.screenshot().image)) { $1 }

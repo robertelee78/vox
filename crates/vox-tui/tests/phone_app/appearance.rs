@@ -208,6 +208,11 @@ pub(super) fn the_room_screen_follows_the_system(
         step,
     );
     let (row, window) = (frame(&shown, "frame"), frame(&shown, "window"));
+    assert!(
+        row[1] >= 0.0 && row[1] + row[3] <= window[1],
+        "CANNOT MEASURE ({step}): the driver did not scroll the new message onto the screen: at \
+         {row:?} on a screen of {window:?}"
+    );
     let field = frame(
         &app.on(
             serde_json::json!({ "do": "find", "id": "composer-field" }),
