@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use vox_core::node::api::{NodeCommand, HISTORY_REFRESHING};
 use vox_core::node::link::b32_encode;
 
-use crate::client::{offer_info, rendered, shown_names, OfferInfo, RoomMessage};
+use crate::client::{offer_info, rendered, roster_of, shown_names, Member, OfferInfo, RoomMessage};
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
 /// One bounded page of a room ([`vox_core::node::ipc::PAGE_ENTRIES`] rows at most), as
@@ -99,5 +99,21 @@ impl VoxNode {
         let member = input_fingerprint(&fingerprint)?;
         self.apply("dismissing the offer", NodeCommand::DismissOffer { member })
             .await
+    }
+
+    /// The members of `room`, with this node's names for them, as `vox room roster` gives them:
+    /// whom the composer can address (ADR-028 K-4).
+    ///
+    /// # Errors
+    /// A malformed room id, or the node's refusal.
+    pub async fn roster(&self, room: String) -> Result<Vec<Member>, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let node = self.node.clone();
+        self.on_node(async move {
+            let mut c =
+                vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
+            roster_of(&mut c, channel_id).await
+        })
+        .await
     }
 }

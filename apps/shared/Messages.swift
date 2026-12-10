@@ -133,3 +133,28 @@ enum TimelineTime {
         return when.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
     }
 }
+
+extension ThreadSummary {
+    /// Under a thread's starting message (ADR-033 TH-2): "3 replies · ann, bea · 14:20", its
+    /// repliers by the person's names for them, "…" when more were not read.
+    var words: String {
+        let names = authors.map { $0.name.isEmpty ? String($0.fingerprint.prefix(12)) : $0.name }
+        let who = names.joined(separator: ", ") + (nextAuthor == nil ? "" : ", …")
+        return "\(replyCount) \(replyCount == 1 ? "reply" : "replies") · \(who) · "
+            + TimelineTime.short(lastReplyMillis)
+    }
+
+    /// The replies to `root` among `held`, a contiguous run of a room's rows from `root` on: every
+    /// reply follows its root, so a room held from a root to its newest row holds its replies.
+    /// Repliers in the order they first replied; this node as "you".
+    static func of(_ root: RoomMessage, in held: [RoomMessage], me: String) -> ThreadSummary {
+        let replies = held.filter { $0.thread == root.id && !$0.owed }
+        var authors: [ThreadAuthor] = []
+        for reply in replies where !authors.contains(where: { $0.fingerprint == reply.author }) {
+            authors.append(ThreadAuthor(fingerprint: reply.author, name: reply.writer(me: me)))
+        }
+        return ThreadSummary(root: root.id, replyCount: UInt64(replies.count),
+                             lastReplyMillis: replies.map(\.createdMillis).max() ?? 0,
+                             authors: authors, nextAuthor: nil)
+    }
+}

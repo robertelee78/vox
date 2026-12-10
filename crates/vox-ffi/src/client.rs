@@ -4082,50 +4082,7 @@ impl VoxClient {
     /// A malformed room id, or the node's refusal.
     pub async fn roster(&self, room: String) -> Result<Vec<Member>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| {
-            let names = names(c).await?;
-            let presented: HashMap<_, _> = c
-                .presented_names()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let software = c.peer_software().await.ok().flatten();
-            let members = match ask(c, &Request::Roster { channel_id }).await? {
-                Frame::Members { members } => members,
-                other => return Err(unexpected(&other)),
-            };
-            let waits: std::collections::HashMap<Digest32, String> =
-                match ask(c, &Request::KeyWaits { channel_id }).await {
-                    Ok(Frame::KeyWaits { waits }) => waits.into_iter().collect(),
-                    _ => std::collections::HashMap::new(),
-                };
-            Ok(members
-                .into_iter()
-                .map(|m| {
-                    let metadata = software
-                        .as_ref()
-                        .and_then(|observation| observation.peer(&m));
-                    Member {
-                        presented_name: presented.get(&m).cloned().unwrap_or_default(),
-                        fingerprint: b32_encode(&m),
-                        name: names.get(&m).cloned().unwrap_or_default(),
-                        key_waits: waits.get(&m).cloned(),
-                        software_release: metadata.and_then(|s| s.application.release.clone()),
-                        software_history_protocol: metadata.map(|s| s.history_protocol),
-                        software_claim_rules: metadata
-                            .and_then(|s| s.application.claim_rules.clone()),
-                        software_observation_supported: software.is_some(),
-                        software_warning: vox_core::node::api::version_warning(
-                            software
-                                .as_ref()
-                                .and_then(|observation| observation.application_release.as_deref()),
-                            metadata.and_then(|s| s.application.release.as_deref()),
-                        ),
-                    }
-                })
-                .collect())
-        })
+        on_held!(self, |c| roster_of(c, channel_id).await)
     }
 
     /// Read roster, reciprocal room consent and key status from one room publication.
@@ -8151,6 +8108,55 @@ impl VoxClient {
         })
         .await
     }
+}
+
+/// The members of `channel_id`, with this node's names for them, as the node `c` reaches says
+/// them: the daemon's, or the embedded node's own in this process (ADR-057 H-7).
+pub(crate) async fn roster_of(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+) -> Result<Vec<Member>, VoxError> {
+    let names = names(c).await?;
+    let presented: HashMap<_, _> = c
+        .presented_names()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let software = c.peer_software().await.ok().flatten();
+    let members = match ask(c, &Request::Roster { channel_id }).await? {
+        Frame::Members { members } => members,
+        other => return Err(unexpected(&other)),
+    };
+    let waits: std::collections::HashMap<Digest32, String> =
+        match ask(c, &Request::KeyWaits { channel_id }).await {
+            Ok(Frame::KeyWaits { waits }) => waits.into_iter().collect(),
+            _ => std::collections::HashMap::new(),
+        };
+    Ok(members
+        .into_iter()
+        .map(|m| {
+            let metadata = software
+                .as_ref()
+                .and_then(|observation| observation.peer(&m));
+            Member {
+                presented_name: presented.get(&m).cloned().unwrap_or_default(),
+                fingerprint: b32_encode(&m),
+                name: names.get(&m).cloned().unwrap_or_default(),
+                key_waits: waits.get(&m).cloned(),
+                software_release: metadata.and_then(|s| s.application.release.clone()),
+                software_history_protocol: metadata.map(|s| s.history_protocol),
+                software_claim_rules: metadata.and_then(|s| s.application.claim_rules.clone()),
+                software_observation_supported: software.is_some(),
+                software_warning: vox_core::node::api::version_warning(
+                    software
+                        .as_ref()
+                        .and_then(|observation| observation.application_release.as_deref()),
+                    metadata.and_then(|s| s.application.release.as_deref()),
+                ),
+            }
+        })
+        .collect())
 }
 
 /// An offer as the app is given it, with the name its node presents (`presented`, by
