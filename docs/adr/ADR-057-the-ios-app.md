@@ -27,7 +27,9 @@ at a time and has the Mac's Room menu.* *(Amended, amendment 1.)*
   alerts, the Room menu's further actions, the screens' approval, the link-local fault and the
   local-network prompt) has not itself been reviewed again. All in the section "Amendment 1";
   each amended place is marked. Nothing is built.)*
-  *(Amendment 2, proposed 2026-12-10, not yet accepted by the decider: the delivery words he chose
+  *(Amended 2026-12-10, amendment 2, accepted by the decider the same day by question form (the
+  option he chose: "Accept it; merge it to main"), after an independent review (gpt-6.1-sol) whose
+  six corrections are applied and which then accepted it: the delivery words he chose
   (IO-5, IO-10, IO-12, H-9); approving a phone is one computer-level trust relationship protected
   by the login account (IO-17, H-14, H-16); what story H-7 holds; Erase's wait is bounded (IO-24,
   H-6); how H-18 is proved. All in the section "Amendment 2"; each amended place is marked.
@@ -610,10 +612,10 @@ widens its K-1/K-5, F-2 and ADR-029 DR-1 rows.
 
 ## Amendment 2 (2026-12-10): the delivery words, the phone approval's protection, and three clarifications
 
-*(Proposed 2026-12-10, amendment 2, from the decider's answers of 2026-12-10 and the reviews of
-stories H-6, H-7 and H-18. Not yet accepted; acceptance remains the decider's decision. Where he typed words they are
-quoted; otherwise the option he chose is described. Nothing is built.)* Each amended place is
-marked where it stands.
+*(Added 2026-12-10, amendment 2, from the decider's answers of 2026-12-10 and the reviews of
+stories H-6, H-7 and H-18, and accepted by him on 2026-12-10 by question form (the option he chose:
+"Accept it; merge it to main"). Where he typed words they are quoted; otherwise the option he chose
+is described. Nothing is built.)* Each amended place is marked where it stands.
 
 ### (a) What was found
 
