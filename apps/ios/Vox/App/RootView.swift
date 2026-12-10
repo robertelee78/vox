@@ -20,6 +20,10 @@ struct RootView: View {
             }
         }
         .task { phone.foreground() }
+        // A node erased leaves nothing to return to: the next node starts at Rooms.
+        .onChange(of: phone.phase) { _, now in
+            if now == .welcome { path = [] }
+        }
     }
 
     @ViewBuilder private var content: some View {
@@ -30,6 +34,8 @@ struct RootView: View {
             NodeReady(phone: phone)
         case let .unopenable(said):
             Unopenable(phone: phone, said: said)
+        case .erasing:
+            Erasing(phone: phone)
         case .stopped, .opening, .open, .unlockNeeded:
             NavigationStack(path: $path) {
                 Rooms(phone: phone, path: $path)

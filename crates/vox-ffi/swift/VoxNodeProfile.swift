@@ -80,6 +80,21 @@ public enum VoxNodeProfile {
         guard status == errSecSuccess else { throw VoxNodeProfileError.keychain(status) }
     }
 
+    /// Erase the phone's node (ADR-057 IO-24): delete the profile directory, and with it the
+    /// identity, the keyring and every room the node held, left or still hidden for its departure
+    /// (no RL-8.1a copy is kept), then the remembered identity passphrase. Call it once
+    /// `VoxNode.stop` has returned. With no identity backup (ADR-028 K-8), a node made afterwards
+    /// is a new node.
+    public static func erase(dataDir: URL) throws {
+        if FileManager.default.fileExists(atPath: dataDir.path) {
+            try FileManager.default.removeItem(at: dataDir)
+        }
+        let status = SecItemDelete(item as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw VoxNodeProfileError.keychain(status)
+        }
+    }
+
     /// The remembered identity passphrase, as a handle Rust wipes. Private: it starts the node and
     /// nothing else, so it can never stand for the passphrase a keyring change asks the person for.
     private static func rememberedIdentityPassphrase() throws -> Passphrase {

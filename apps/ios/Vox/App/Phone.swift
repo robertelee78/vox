@@ -12,6 +12,8 @@
 //   (IO-10).
 // - The remembered credential only opens the node: `VoxNodeProfile` never hands it out, so a
 //   keyring change asks for the passphrase as ADR-028 K-11–K-13 say.
+// - Erase (IO-24, S27): leave every room as an ordinary leave does, say which rooms were told,
+//   then stop the node and delete its profile and the remembered credential.
 //
 // Every transition runs one at a time, in the order asked (`serially`): a lock that arrives while
 // the node is still opening stops it once it has opened.
@@ -38,6 +40,8 @@ final class Phone: ObservableObject {
         case open
         /// The node could not be opened, in the core's sentence (S3's profile unreadable).
         case unopenable(String)
+        /// Erasing the node (S27).
+        case erasing
     }
 
     /// What the app holds and where it is (S1–S3, S10, S27).
@@ -50,17 +54,26 @@ final class Phone: ObservableObject {
     @Published private(set) var rooms: [Room] = []
     /// A refusal to show where it was asked for (Make Node, Unlock), in the core's sentence.
     @Published var refusal: String?
+    /// While erasing, each room and whether a member has taken its departure (S27).
+    @Published private(set) var departures: [RoomDeparture] = []
+    /// While erasing, telling is over and the node is being deleted (S27's "Erasing node …").
+    @Published private(set) var erasingNow = false
+    /// After an erase: the node's name and the rooms that could not be told, said once at Welcome
+    /// and kept in memory only (S27).
+    @Published private(set) var erased: (name: String, untold: [String])?
 
     /// The profile directory: in the app's own container, kept out of backups and readable only
     /// while the phone is unlocked (`VoxNodeProfile.prepare`).
     let dataDir: URL
-    private var node: VoxNode?
+    /// The node, while it is open. Read by extensions of this owner only; set only here.
+    private(set) var node: VoxNode?
     private var queue: Task<Void, Never>?
     private var wasShowingMade = false
 
-    /// Where the node listens: every IPv4 interface, on a port the system picks, as `vox daemon`
-    /// does by default (`DEFAULT_LISTEN`).
-    static let listen = "0.0.0.0:0"
+    /// Where the node listens: every interface of both families, on a port the system picks. One
+    /// socket for IPv4 and IPv6 is what an iPhone on an IPv6-only (NAT64) network needs to reach
+    /// anyone, and on IPv4-only Wi-Fi it sends IPv4 as ever (ADR-057 IO-4, H-2's `VoxNode.start`).
+    static let listen = "[::]:0"
 
     init() {
         dataDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -120,8 +133,14 @@ final class Phone: ObservableObject {
     private func adopt(_ node: VoxNode) {
         self.node = node
         fingerprint = node.fingerprint()
+        node.subscribe(listener: Heard(phone: self))
+        // H-2 (IO-4): `VoxNetworkObserver.start(node: node)` is to start here once it is on the
+        // integration branch, and be cancelled in `stop()` before `node.stop()`.
         refresh()
         phase = .open
+        #if VOX_PROOF
+        stageProofJoin()
+        #endif
     }
 
     /// Read the node's rooms again.
@@ -135,6 +154,7 @@ final class Phone: ObservableObject {
         serially {
             guard self.phase == .welcome else { return }
             self.refusal = nil
+            self.erased = nil
             self.phase = .making
             let bytes = Data(passphrase.utf8)
             do {
@@ -180,5 +200,79 @@ final class Phone: ObservableObject {
                 self.refusal = sentence(error)
             }
         }
+    }
+
+    /// Erase This Phone's Node (IO-24, S27): leave every room as an ordinary leave does (ADR-023
+    /// RL-8.1, ADR-052 RG-14), wait while a room's departure still waits for a member to take it,
+    /// at most `telling`, then stop the node and delete its profile, every room in it, told or
+    /// not, and the remembered passphrase. The rooms not told are said at Welcome.
+    func erase() {
+        serially {
+            guard self.phase == .open, let node = self.node, let name = self.name else { return }
+            self.phase = .erasing
+            self.erasingNow = false
+            var untold: [String]
+            do {
+                self.departures = try await node.leaveEveryRoom()
+                let until = Date().addingTimeInterval(Self.telling)
+                while self.departures.contains(where: { $0.waiting }), Date() < until {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    let leaving = Set(node.leavingRooms().map(\.room))
+                    self.departures = self.departures.map {
+                        var room = $0
+                        room.waiting = room.waiting && leaving.contains(room.room)
+                        return room
+                    }
+                }
+                untold = self.departures.filter { $0.waiting || $0.refused != nil }.map(Self.named)
+            } catch {
+                // The node could not be asked to leave: no room was told; it is erased all the same.
+                untold = self.rooms.map { $0.name.isEmpty ? String($0.id.prefix(8)) : $0.name }
+            }
+            self.erasingNow = true
+            self.node = nil
+            self.rooms = []
+            await node.stop()
+            do {
+                try VoxNodeProfile.erase(dataDir: self.dataDir)
+            } catch {
+                self.refusal = "\(sentence(error)) Node \(name) may be partly erased: erase it again."
+            }
+            self.name = nodeOnDisk(dataDir: self.dataDir.path)
+            self.fingerprint = ""
+            self.departures = []
+            self.erasingNow = false
+            self.erased = (name, untold)
+            self.phase = self.name == nil ? .welcome : .stopped
+            if self.name != nil { await self.open() }
+        }
+    }
+
+    /// A room as S27 names it: its name, else the start of its id.
+    private static func named(_ room: RoomDeparture) -> String {
+        room.name.isEmpty ? String(room.room.prefix(8)) : room.name
+    }
+
+    /// How long Erase waits for the rooms to take the phone's departure before it erases anyway:
+    /// the bound a node keeps passing an ended room's end on for before it deletes the room
+    /// (vox-core's `WIND_DOWN`, 60 s, the decider's, 2026-10-03). Every room told ends it sooner.
+    static let telling: TimeInterval = 60
+}
+
+/// What the node tells the app. Each notice (a room opened, a member joined) or message reads the
+/// rooms again, so a room that finishes opening after an unlock shows its name.
+private final class Heard: EventListener, @unchecked Sendable {
+    private weak var phone: Phone?
+
+    init(phone: Phone) {
+        self.phone = phone
+    }
+
+    func onMessage(room: String, message: Message) { changed() }
+
+    func onNotice(text: String) { changed() }
+
+    private func changed() {
+        Task { @MainActor [weak phone] in phone?.refresh() }
     }
 }

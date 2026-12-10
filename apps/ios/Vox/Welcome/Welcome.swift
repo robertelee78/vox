@@ -17,6 +17,10 @@ struct Welcome: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Space.s16) {
+                if let erased = phone.erased {
+                    Text(Self.erased(erased.name, untold: erased.untold))
+                        .accessibilityIdentifier("erased-note")
+                }
                 Text("Welcome to Vox").heading()
                     .accessibilityIdentifier("welcome-heading")
                 Text("To start, make your node: who you are in every room. Everything you post, "
@@ -79,6 +83,14 @@ struct Welcome: View {
         }
         .contentSurface()
         .disabled(making)
+    }
+
+    /// Said once above the heading after Erase This Phone's Node (S27), naming the rooms that could
+    /// not be told.
+    static func erased(_ name: String, untold: [String]) -> String {
+        untold.isEmpty ? "Node \(name) was erased."
+            : "Node \(name) was erased. These rooms could not be told it was leaving: "
+                + untold.joined(separator: ", ") + ". Their members see it stop answering."
     }
 
     /// The empty passphrase, explained where it is given (S1; ADR-028 K-11, ADR-057 IO-13).

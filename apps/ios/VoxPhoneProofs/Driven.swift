@@ -6,7 +6,8 @@
 // It connects to the proof on 127.0.0.1:$VOX_PROOF_PORT (given to xcodebuild as
 // TEST_RUNNER_VOX_PROOF_PORT) and answers one JSON line for each JSON line it is sent:
 //
-//   {"do":"launch"}                   launch the app afresh
+//   {"do":"launch"}                   launch the app afresh (`"env"`: its launch environment, which
+//                                     only a proof build reads, App/ProofStaging.swift)
 //   {"do":"terminate"} {"do":"activate"}
 //   {"do":"home"}                     press the Home button: Vox leaves the screen
 //   {"do":"lock"} {"do":"unlock"}     lock the simulated phone; wake and unlock it
@@ -55,6 +56,7 @@ final class Driven: XCTestCase {
         switch what {
         case "launch":
             app = XCUIApplication()
+            app.launchEnvironment = request["env"] as? [String: String] ?? [:]
             app.launch()
             return ["ok": true]
         case "terminate":
@@ -118,8 +120,11 @@ final class Driven: XCTestCase {
         }
     }
 
+    /// The element whose identifier is `id`, else whose label is: a system sheet's button (a
+    /// confirmation dialog's) carries no identifier the app gave it.
     private func element(_ id: String) -> XCUIElement {
-        app.descendants(matching: .any).matching(identifier: id).firstMatch
+        app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier == %@ OR label == %@", id, id)).firstMatch
     }
 
     /// The element once it exists, by its label and value and where it is on the screen (its
@@ -155,7 +160,9 @@ final class Driven: XCTestCase {
 
     /// Every alert on the screen: the app's and the system's.
     private func alerts() -> [String] {
-        (app.alerts.allElementsBoundByIndex + springboard.alerts.allElementsBoundByIndex).map(\.label)
+        // A query of an app that is not running fails the test: ask it only while it runs.
+        let own = app.state == .runningForeground ? app.alerts.allElementsBoundByIndex : []
+        return (own + springboard.alerts.allElementsBoundByIndex).map(\.label)
     }
 }
 
