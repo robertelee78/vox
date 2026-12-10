@@ -129,8 +129,9 @@
 //! PRODUCT, the changed file is kept.
 //! Mutant for (5a): the embedded node stops serving its share as soon as it is posted: red
 //! PRODUCT, the daemon's `vox room get` is refused in the product's words.
-//! Mutant for (5a): the embedded node's share posts no announcement: red PRODUCT on `share`'s
-//! own answer.
+//! Mutant for (5a): the share posts no offer, its announcement going out as a plain `say`
+//! (`announce` in `vox-core`'s `shares.rs`) while `share` still answers with its entry: red
+//! PRODUCT, the daemon's `vox room get` says no offer in the room matches.
 
 #![cfg(target_os = "macos")]
 
