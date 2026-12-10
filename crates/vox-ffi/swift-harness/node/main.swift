@@ -2,7 +2,7 @@
 // linked against the macOS slice of VoxFFI.xcframework, calling only the generated
 // bindings. `crates/vox-tui/tests/ffi_swift_proof.rs` builds and drives it.
 //
-//   harness <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint>
+//   harness <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint> [<room>]
 //
 // It prints one line per step, which the proof reads:
 //   FP <fingerprint>        its identity, for the daemon to trust
@@ -20,14 +20,44 @@
 //   REPLIED                 posted a `say` replying to its answer
 //   (waits for a line on stdin: the id of a message this node cannot read)
 //   REFUSED <error>         the reply to it, refused (or REFUSED none, posted)
+//   (waits for a line on stdin: the path of a file to share to the daemon)
+//   SHARED_FILE <name> <sha256> <entry>
+//                           `share` addressed to the daemon, with a note, once it is served
+//   LISTED_FILES <n> <names> `shares`: this node's shares in the room
+//   (waits for a line on stdin: the id of a file the daemon shared, addressed to itself)
+//   OFFER shown             the node's newest page shows it (OFFER unmeasured: … when it did
+//                           not within a minute, with what the page last held; then it ends)
+//   PROGRESS <reads> <pulling> <bytes> <of>
+//                           `pullStates` read again and again while `get` pulled it: how many
+//                           reads were made and answered while it was pulling, how many of them
+//                           said it was being pulled, and the most bytes and the size they said
+//   FETCHED <path>          `get`: where the verified copy landed
+//   STATES <n>              pull states left for it once it landed
+//   PULLED_LISTED <bool>    whether `pulled` lists it
+//   (waits for a line on stdin: the id of a file the daemon shared and then changed one byte of)
+//   CHANGED shown           the node's newest page shows it (or CHANGED unmeasured: …, as above)
+//   CORRUPT_REFUSED <error> `get` refused it (or CORRUPT_TAKEN <path>, kept)
+//   CORRUPT_KEPT <bool>     whether `pulled` lists it
+//   (waits for a line on stdin: the path of a file to share to the room)
+//   SHARED_LATER <name> <sha256>
+//   (waits for a line on stdin: the daemon read it; the app closes)
+//   DONE
+//
+// Given <room>, it is the same app opened again on the same data directory: once the node has
+// opened the room again by itself, it posts "back from swift" once the room has synced.
+//   REOPENED                (REOPENED unmeasured: … when the room was not open, or not synced,
+//                           within a minute, with what the node last said; then it ends)
+//   (waits for a line on stdin: it stops trusting the daemon)
+//   UNTRUSTED
+//   (waits for a line on stdin)
 //   DONE
 
 import CryptoKit
 import Foundation
 
 let args = CommandLine.arguments
-guard args.count == 5 else {
-    FileHandle.standardError.write("usage: harness <dir> <link> <room-passphrase> <daemon-fp>\n".data(using: .utf8)!)
+guard args.count == 5 || args.count == 6 else {
+    FileHandle.standardError.write("usage: harness <dir> <link> <room-passphrase> <daemon-fp> [<room>]\n".data(using: .utf8)!)
     exit(2)
 }
 let (dataDir, link, roomPassphrase, daemon) = (args[1], args[2], args[3], args[4])
@@ -58,6 +88,83 @@ final class Seen: @unchecked Sendable {
     private var set = Set<Data>()
     func add(_ d: Data) { lock.lock(); set.insert(d); lock.unlock() }
     var count: Int { lock.lock(); defer { lock.unlock() }; return set.count }
+}
+
+/// Whether a task has finished, read from another.
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.lock(); value = true; lock.unlock() }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+}
+
+/// Post `text` once the room has synced with a member. A room just opened is written to only
+/// then (V210-164): the node says RoomNotSynced until then, and asks to be tried again. So the
+/// app tries again, for up to a minute, as an app would. Nil once posted; otherwise what the node
+/// last said when the harness stopped trying, which measures nothing.
+func unposted(_ node: VoxNode, _ room: String, _ text: String) async throws -> String? {
+    var last = ""
+    for _ in 0..<240 {
+        do {
+            try await node.post(room: room, text: text)
+            return nil
+        } catch {
+            guard "\(error)".contains("RoomNotSynced") else { throw error }
+            last = "\(error)"
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+    }
+    return last
+}
+
+/// Wait until the node's newest page shows the message `id`, as a person acts only on what the
+/// app shows; for up to a minute. Nil once shown; otherwise the ids the page last held when the
+/// harness stopped waiting, which measures nothing.
+func unshown(_ node: VoxNode, _ room: String, _ id: String) async throws -> [String]? {
+    var last: [String] = []
+    for _ in 0..<240 {
+        last = try await node.readPage(room: room, before: nil).messages.map { $0.id }
+        if last.contains(id) { return nil }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    return last
+}
+
+/// Say that a wait ran out with the node alive, and end: nothing was measured.
+func unmeasured(_ node: VoxNode, _ line: String) async -> Never {
+    say(line)
+    await node.stop()
+    exit(3)
+}
+
+// The same app, opened again on the same data directory.
+if args.count == 6 {
+    do {
+        let identity = try Passphrase(bytes: Data("harness identity".utf8))
+        let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+        let room = args[5]
+        // The node opens its saved rooms by itself, no passphrase asked; for up to a minute.
+        for _ in 0..<240 where !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        if !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
+            await unmeasured(node, "REOPENED unmeasured: the node had not opened the room by itself; it lists \(node.rooms())")
+        }
+        if let last = try await unposted(node, room, "back from swift") {
+            await unmeasured(node, "REOPENED unmeasured: the room had not synced; the node last said \(last)")
+        }
+        say("REOPENED")
+        _ = readLine()
+        try await node.untrust(fingerprint: daemon, passphrase: identity)
+        say("UNTRUSTED")
+        _ = readLine()
+        say("DONE")
+        await node.stop()
+        exit(0)
+    } catch {
+        say("ERROR \(error)")
+        exit(1)
+    }
 }
 
 func hex(_ digest: SHA256.Digest) -> String {
@@ -165,6 +272,68 @@ do {
     } catch {
         say("REFUSED \(error)")
     }
+
+    // Files (ADR-057 H-28): a file to the daemon, addressed like a message.
+    let toShare = readLine() ?? ""
+    let mine = try await node.share(
+        room: room, path: toShare, to: [daemon], note: "from the phone", re: "", urgent: false,
+        count: 0, forSecs: 0)
+    say("SHARED_FILE \(mine.name) \(mine.sha256) \(mine.entry)")
+    let listed = try await node.shares(room: room)
+    say("LISTED_FILES \(listed.count) \(listed.map { $0.name }.joined(separator: ","))")
+
+    // The daemon's file, pulled when asked, with how it goes read while it comes.
+    let offered = readLine() ?? ""
+    if let last = try await unshown(node, room, offered) {
+        await unmeasured(node, "OFFER unmeasured: \(offered) was not on the node's newest page; it last held \(last)")
+    }
+    say("OFFER shown")
+    let landed = Flag()
+    let pulling = Task { () throws -> String in
+        defer { landed.set() }
+        return try await node.get(room: room, entry: offered)
+    }
+    var (reads, saidPulling, most, of): (Int, Int, UInt64, UInt64) = (0, 0, 0, 0)
+    while !landed.isSet {
+        let states = try await node.pullStates(room: room)
+        // Counted only when the pull was still under way once the read was answered.
+        guard !landed.isSet else { break }
+        reads += 1
+        for s in states where s.entry == offered {
+            if case let .pulling(bytes, total) = s.state {
+                saidPulling += 1
+                most = max(most, bytes)
+                of = total
+            }
+        }
+    }
+    let fetched = try await pulling.value
+    say("PROGRESS \(reads) \(saidPulling) \(most) \(of)")
+    say("FETCHED \(fetched)")
+    say("STATES \(try await node.pullStates(room: room).filter { $0.entry == offered }.count)")
+    say("PULLED_LISTED \(try await node.pulled(room: room).contains { $0.entry == offered })")
+
+    // A file whose bytes are not what was announced.
+    let corrupt = readLine() ?? ""
+    if let last = try await unshown(node, room, corrupt) {
+        await unmeasured(node, "CHANGED unmeasured: \(corrupt) was not on the node's newest page; it last held \(last)")
+    }
+    say("CHANGED shown")
+    do {
+        let taken = try await node.get(room: room, entry: corrupt)
+        say("CORRUPT_TAKEN \(taken)")
+    } catch {
+        say("CORRUPT_REFUSED \(error)")
+    }
+    say("CORRUPT_KEPT \(try await node.pulled(room: room).contains { $0.entry == corrupt })")
+
+    // A file to the room, served while the app is open; then the app closes.
+    let later = readLine() ?? ""
+    let laterShare = try await node.share(
+        room: room, path: later, to: [], note: "while the app is open", re: "", urgent: false,
+        count: 0, forSecs: 0)
+    say("SHARED_LATER \(laterShare.name) \(laterShare.sha256)")
+    _ = readLine()
     say("DONE")
     await node.stop()
 } catch {

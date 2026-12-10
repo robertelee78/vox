@@ -107,9 +107,31 @@
 //!    daemon client's post reads: its type, its reply target, its thread (the ask, where the
 //!    conversation starts) and the ask's tags, a hop spent for each reply. A reply to a message
 //!    the embedded node cannot read is refused in the words `vox room post` gives for it.
+//! 5. **Files** (ADR-057 H-28, IO-20; ADR-028 F-1–F-4), random bytes each. (a) The embedded node
+//!    shares a file addressed to the daemon, with a note: `share` answers with its name, SHA-256
+//!    and announcement, `shares` lists it, the daemon's `vox room read --json` reads one `file`
+//!    message by the app carrying the note, the addressee, the name and the SHA-256, and the
+//!    daemon's `vox room get` pulls the same bytes. (b) The daemon shares a file addressed to
+//!    itself; the embedded node's `get` pulls it when asked into its own files directory, the
+//!    same bytes, `pullStates` said it was being pulled (and of what size) while it came and
+//!    says nothing of it once it landed, and `pulled` lists it. (c) One byte of a file the daemon
+//!    shared changes after it was announced: the embedded node's `get` is refused for not
+//!    matching the announcement, and nothing of it is kept. (d) The embedded node shares a file
+//!    to the room and the app closes: the daemon's `vox room get` says the sharer could not be
+//!    reached and may be offline, and nothing is written. The app opens again on the
+//!    same data directory: once the daemon reads its post, `vox room get` pulls the same bytes.
+//!    (e) The app stops trusting the daemon: the daemon's `vox room get` of that share is
+//!    refused, and nothing is written.
 //!
 //! Mutant for (4): the embedded node's post drops its reply target (`env.re = None` before it
 //! is sent): red PRODUCT, the daemon reads the answer replying to nothing.
+//! Mutant for (5c): the pull skips its SHA-256 check (`receive` in `vox-core`'s `pulls.rs`): red
+//! PRODUCT, the changed file is kept.
+//! Mutant for (5a): the embedded node stops serving its share as soon as it is posted: red
+//! PRODUCT, the daemon's `vox room get` is refused in the product's words.
+//! Mutant for (5a): the share posts no offer, its announcement going out as a plain `say`
+//! (`announce` in `vox-core`'s `shares.rs`) while `share` still answers with its entry: red
+//! PRODUCT, the daemon's `vox room get` says no offer in the room matches.
 
 #![cfg(target_os = "macos")]
 
@@ -555,6 +577,46 @@ fn row(rows: &[serde_json::Value], body: &str) -> serde_json::Value {
         .unwrap_or_default()
 }
 
+/// How a [`watch`]ed program that said `said` then ended, from [`watch`]'s last line: its exit
+/// status and the last of its stderr. Its output unreadable is APPARATUS ([`gone`]); one still
+/// running when this stops waiting is CANNOT MEASURE (ADR-018 §6).
+fn ended(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, said: &str) -> String {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if let Some(how) = line.strip_prefix(ENDED) {
+                    return how.to_owned();
+                }
+                gone(&line, "its end", seen);
+                seen.lock().unwrap().push(line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => assert!(
+                Instant::now() < until,
+                "CANNOT MEASURE: the program said {said:?} and was still running when this proof \
+                 stopped waiting ({TIMEOUT:?}); it said: {:?}",
+                seen.lock().unwrap()
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                "APPARATUS: the reader of the program's output stopped before it ended; it said: \
+                 {:?}",
+                seen.lock().unwrap()
+            ),
+        }
+    }
+}
+
+/// The node harness said `said`, its `unmeasured` line: it stopped waiting with its node alive,
+/// and is to stop its node and exit 3. Only that end is CANNOT MEASURE; any other is the
+/// program's own, PRODUCT, quoted with its status and the last of its stderr.
+fn unmeasured(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, said: &str) -> ! {
+    let how = ended(rx, seen, said);
+    if how.starts_with("exit status: 3;") {
+        panic!("CANNOT MEASURE: {said}");
+    }
+    panic!("PRODUCT: the Swift program said {said:?}, then ended {how}");
+}
+
 /// A `vox app listen` on the daemon whose output is fed straight back into it: an echo.
 /// `limit` bytes are echoed, then its input ends.
 fn echo_listener(d: &Daemon, room: &str, label: &str, limit: Option<usize>) -> Proc {
@@ -669,7 +731,7 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut to_app = app.stdin.take().unwrap();
@@ -836,7 +898,274 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         "PRODUCT: the app's reply to a message it cannot read was not refused in the words \
          `vox room post` gives ({words:?}): {app_refused}"
     );
+
+    // (5) Files (ADR-057 H-28; ADR-028 F-1–F-4), random bytes each.
+    let random = |n: usize| {
+        let mut bytes = vec![0u8; n];
+        vox_core::identity::rng::fill_random(&mut bytes).expect("APPARATUS: random bytes");
+        bytes
+    };
+    let sha = |bytes: &[u8]| {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    // `vox room get` on the daemon, as a person types it, into `out`: whether it succeeded,
+    // and what it said.
+    let room_get = |selector: &str, out: &Path| {
+        let got = d
+            .command(&[
+                "room",
+                "get",
+                &room,
+                selector,
+                "--out",
+                out.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .expect("APPARATUS: could not run vox room get");
+        (
+            got.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&got.stdout),
+                String::from_utf8_lossy(&got.stderr)
+            ),
+        )
+    };
+    let entry_of = |rows: &[serde_json::Value], body: &str| {
+        row(rows, body)["entry_hash"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mib = 1 << 20;
+
+    // (5a) The app shares a file addressed to the daemon; the daemon's `vox room get` pulls it.
+    let phone_bytes = random(4 * mib);
+    let phone_file = tmp.path().join("from-phone.bin");
+    std::fs::write(&phone_file, &phone_bytes).unwrap();
+    writeln!(to_app, "{}", phone_file.display()).unwrap();
+    let shared_file = expect(&from_app, &seen, "SHARED_FILE ");
+    let listed_files = expect(&from_app, &seen, "LISTED_FILES ");
+    // The node answers once it serves the share and has its announcement (ADR-028 F-2): an
+    // answer without the announcement's id is a share that posted nothing.
+    assert!(
+        shared_file.starts_with(&format!(
+            "SHARED_FILE from-phone.bin {} ",
+            sha(&phone_bytes)
+        )) && shared_file.split_whitespace().count() == 4,
+        "PRODUCT: `share` must answer with the name, the SHA-256 and the announcement's id: \
+         {shared_file}"
+    );
+    let rows = d.rows_until(&room, &["from the phone"]);
+    let announced = row(&rows, "from the phone");
+    let daemon_got = tmp.path().join("daemon-got.bin");
+    let (pulled, said) = room_get(&sha(&phone_bytes)[..16], &daemon_got);
+    assert!(
+        pulled && std::fs::read(&daemon_got).ok().as_deref().map(sha) == Some(sha(&phone_bytes)),
+        "PRODUCT: the daemon's `vox room get` must pull the app's file, the same bytes, while \
+         the app runs; it said: {said}"
+    );
+    assert!(
+        announced["author"] == app_fp
+            && announced["envelope"]["type"] == "file"
+            && announced["envelope"]["to"] == serde_json::json!([daemon_fp])
+            && announced["envelope"]["data"]["name"] == "from-phone.bin"
+            && announced["envelope"]["data"]["sha256"] == sha(&phone_bytes)
+            && shared_file
+                == format!(
+                    "SHARED_FILE from-phone.bin {} {}",
+                    sha(&phone_bytes),
+                    entry_of(&rows, "from the phone")
+                )
+            && listed_files == "LISTED_FILES 1 from-phone.bin",
+        "PRODUCT: the app's share must be one message, addressed to the daemon, carrying the \
+         note, the name and the SHA-256, as `share` and `shares` said it: {shared_file}; \
+         {listed_files}; the daemon read {announced}"
+    );
+
+    // (5b) The daemon shares a file addressed to itself, so the app's node leaves it be; the app
+    // pulls it when asked, reading how it goes meanwhile.
+    let daemon_bytes = random(8 * mib);
+    let daemon_file = tmp.path().join("from-daemon.bin");
+    std::fs::write(&daemon_file, &daemon_bytes).unwrap();
+    d.run(
+        &[
+            "share",
+            &room,
+            daemon_file.to_str().unwrap(),
+            "--to",
+            &daemon_fp,
+            "-m",
+            "from the daemon",
+        ],
+        "",
+    );
+    let rows = d.rows_until(&room, &["from the daemon"]);
+    writeln!(to_app, "{}", entry_of(&rows, "from the daemon")).unwrap();
+    let offer_shown = expect(&from_app, &seen, "OFFER ");
+    if offer_shown != "OFFER shown" {
+        unmeasured(&from_app, &seen, &offer_shown);
+    }
+    let progress = expect(&from_app, &seen, "PROGRESS ");
+    let fetched = expect(&from_app, &seen, "FETCHED ")[8..].to_owned();
+    let states_left = expect(&from_app, &seen, "STATES ");
+    let pulled_listed = expect(&from_app, &seen, "PULLED_LISTED ");
+    let app_dir = tmp.path().join("app");
+    let same = std::fs::read(&fetched).ok().as_deref().map(sha) == Some(sha(&daemon_bytes));
+    // Its node's files directory for the room, the room as the app names it (`JOINED <room>`).
+    let files_dir = Path::new("files").join(&joined[7..]);
+    let in_files = Path::new(&fetched)
+        .parent()
+        .is_some_and(|p| p.starts_with(&app_dir) && p.ends_with(&files_dir));
+    assert!(
+        same && in_files && states_left == "STATES 0" && pulled_listed == "PULLED_LISTED true",
+        "PRODUCT: `get` must pull the daemon's file, verified, the same bytes (same: {same}), \
+         into the node's files directory (there: {in_files}), leave no pull of it pending, and \
+         `pulled` must list it: FETCHED {fetched}; {states_left}; {pulled_listed}"
+    );
+    let counts: Vec<u64> = progress
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let [reads, said_pulling, bytes, of] = counts[..] else {
+        panic!("APPARATUS: the harness said {progress:?}");
+    };
+    assert!(
+        reads > 0,
+        "CANNOT MEASURE: the pull ended before one `pullStates` read was answered while it ran: \
+         {progress}"
+    );
+    assert!(
+        said_pulling > 0 && of == daemon_bytes.len() as u64 && bytes <= of,
+        "PRODUCT: `pullStates`, read {reads} times while `get` pulled the daemon's file, must say \
+         it is being pulled, of its {} bytes: {progress}",
+        daemon_bytes.len()
+    );
+
+    // (5c) The daemon shares a file and one byte of it changes after it was announced: what is
+    // served is not what was announced, and the app's pull must refuse it.
+    let changed_bytes = random(mib);
+    let changed_file = tmp.path().join("changed.bin");
+    std::fs::write(&changed_file, &changed_bytes).unwrap();
+    d.run(
+        &[
+            "share",
+            &room,
+            changed_file.to_str().unwrap(),
+            "--to",
+            &daemon_fp,
+            "-m",
+            "changed after sharing",
+        ],
+        "",
+    );
+    let mut corrupted = changed_bytes.clone();
+    corrupted[mib / 2] ^= 0xff;
+    std::fs::write(&changed_file, &corrupted).unwrap();
+    let rows = d.rows_until(&room, &["changed after sharing"]);
+    writeln!(to_app, "{}", entry_of(&rows, "changed after sharing")).unwrap();
+    let changed_shown = expect(&from_app, &seen, "CHANGED ");
+    if changed_shown != "CHANGED shown" {
+        unmeasured(&from_app, &seen, &changed_shown);
+    }
+    let corrupt = expect(&from_app, &seen, "CORRUPT_");
+    let corrupt_kept = expect(&from_app, &seen, "CORRUPT_KEPT ");
+    let landed_changed = std::fs::read_dir(Path::new(&fetched).parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|f| f.file_name().to_string_lossy().contains("changed"));
+    assert!(
+        corrupt.starts_with("CORRUPT_REFUSED ")
+            && corrupt.contains("the transfer does not match what was announced")
+            && corrupt_kept == "CORRUPT_KEPT false"
+            && !landed_changed,
+        "PRODUCT: a pull whose bytes are not the announced SHA-256 must be refused, and nothing \
+         of it kept where the app looks: {corrupt}; {corrupt_kept}; in the files directory: \
+         {landed_changed}"
+    );
+
+    // (5d) The app shares a file to the room, then closes: a member's pull is told the sharer
+    // cannot be reached. Opened again, the app serves it, and the pull completes.
+    let later_bytes = random(2 * mib);
+    let later_file = tmp.path().join("later.bin");
+    std::fs::write(&later_file, &later_bytes).unwrap();
+    writeln!(to_app, "{}", later_file.display()).unwrap();
+    expect(&from_app, &seen, "SHARED_LATER ");
+    d.rows_until(&room, &["while the app is open"]);
+    writeln!(to_app).unwrap();
     expect(&from_app, &seen, "DONE");
+    // It stops its node and exits.
+    let closed = ended(&from_app, &seen, "DONE");
+    let later = &sha(&later_bytes)[..16];
+    let (pulled_closed, said_closed) = room_get(later, &tmp.path().join("later-closed.bin"));
+    assert!(
+        closed.starts_with("exit status: 0;")
+            && !pulled_closed
+            && !tmp.path().join("later-closed.bin").exists()
+            && said_closed.contains("cannot reach the offer: the peer could not be reached")
+            && said_closed.contains("it may be offline"),
+        "PRODUCT: while the app is closed ({closed}), the daemon's `vox room get` of its share \
+         must say the sharer could not be reached and may be offline, and write nothing; it said: \
+         {said_closed}"
+    );
+    let mut again = Command::new(harness)
+        .args([
+            app_dir.to_str().unwrap(),
+            &link,
+            "room passphrase",
+            &daemon_fp,
+            &joined[7..],
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to_again = again.stdin.take().unwrap();
+    let (_again, from_again) = watch(again);
+    let seen_again = Arc::new(Mutex::new(Vec::new()));
+    let reopened = expect(&from_again, &seen_again, "REOPENED");
+    if reopened != "REOPENED" {
+        unmeasured(&from_again, &seen_again, &reopened);
+    }
+    // The daemon has the app's post from after it opened again: they are connected.
+    d.rows_until(&room, &["back from swift"]);
+    let later_back = tmp.path().join("later-back.bin");
+    let (pulled_back, said_back) = room_get(later, &later_back);
+    assert!(
+        pulled_back
+            && std::fs::read(&later_back).ok().as_deref().map(sha) == Some(sha(&later_bytes)),
+        "PRODUCT: opened again, the app must serve its share, and the daemon's `vox room get` \
+         pull the same bytes; it said: {said_back}"
+    );
+
+    // (5e) The app stops trusting the daemon: the daemon is no longer one the share is served
+    // to, and its pull is refused.
+    writeln!(to_again).unwrap();
+    expect(&from_again, &seen_again, "UNTRUSTED");
+    let refused_at = tmp.path().join("later-refused.bin");
+    let (pulled_refused, said_refused) = room_get(later, &refused_at);
+    // Reached, and refused by the sharer: not "could not be reached" as in (5d).
+    assert!(
+        !pulled_refused
+            && !refused_at.exists()
+            && said_refused.contains("the offer of later.bin is gone: swift no longer serves it"),
+        "PRODUCT: a member the app no longer trusts must be refused its share, and nothing \
+         written; the daemon's `vox room get` said: {said_refused}"
+    );
+    eprintln!(
+        "{shared_file}\n{listed_files}\n`vox room get` of it: {said}\n{progress}\nFETCHED \
+         {fetched}\n{corrupt}\nwhile closed: {said_closed}\nopened again: {said_back}\nno longer \
+         trusted: {said_refused}"
+    );
+    writeln!(to_again).unwrap();
+    expect(&from_again, &seen_again, "DONE");
 
     eprintln!(
         "{joined}\ndaemon's read shows the app's post: {}\n{stream}\n{dgrams}\n{got}\nall the \
