@@ -34,6 +34,8 @@ use zeroize::Zeroizing;
 
 use crate::{digest, failed, input_fingerprint, VoxError};
 
+pub(crate) mod room_menu;
+
 /// A read under the room's fence: `$body` runs with `$fence` bound and yields the read's value;
 /// if the fence or the acting node changed meanwhile, the read is refused with `$message`. The
 /// fence moves only when the room it reads was replaced, never because a message arrived, a
@@ -2840,7 +2842,9 @@ async fn keyring(client: &mut IpcClient) -> Result<Vec<(Digest32, String, bool)>
     }
 }
 
-fn anchor_endpoints(anchors: &vox_core::nat::bootstrap::BootstrapSet) -> Vec<RoomAnchorEndpoint> {
+pub(crate) fn anchor_endpoints(
+    anchors: &vox_core::nat::bootstrap::BootstrapSet,
+) -> Vec<RoomAnchorEndpoint> {
     anchors
         .nodes()
         .iter()
@@ -2856,7 +2860,7 @@ fn anchor_endpoints(anchors: &vox_core::nat::bootstrap::BootstrapSet) -> Vec<Roo
         .collect()
 }
 
-fn pinned_anchor_set(
+pub(crate) fn pinned_anchor_set(
     anchors: Vec<RoomAnchorEndpoint>,
 ) -> Result<vox_core::nat::bootstrap::BootstrapSet, VoxError> {
     use vox_core::nat::bootstrap::{BootstrapSet, MAX_BOOTSTRAP_NODES};
@@ -5044,42 +5048,7 @@ impl VoxClient {
                     "the selected node changed; review the room before creating it",
                 ));
             }
-            match ask(c, &Request::LinkPreview { anchors }).await? {
-                Frame::LinkPreview {
-                    node,
-                    routes,
-                    omitted,
-                } if node == expected => {
-                    let mut anchors = Vec::new();
-                    let mut direct = None;
-                    for route in routes {
-                        let endpoint = RoomAnchorEndpoint {
-                            fingerprint: b32_encode(&route.id),
-                            addresses: route
-                                .endpoints
-                                .addrs()
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect(),
-                        };
-                        if route.id == node {
-                            direct = Some(endpoint);
-                        } else {
-                            anchors.push(endpoint);
-                        }
-                    }
-                    Ok(RoomLinkPreview {
-                        node: b32_encode(&node),
-                        anchors,
-                        direct,
-                        omitted: omitted as u32,
-                    })
-                }
-                Frame::LinkPreview { .. } => Err(failed(
-                    "the selected node changed; review the room before creating it",
-                )),
-                other => Err(unexpected(&other)),
-            }
+            room_menu::link_preview(c, anchors, expected).await
         })
     }
 
@@ -5101,24 +5070,7 @@ impl VoxClient {
                     "the selected node changed; review the room before creating it",
                 ));
             }
-            let before = room_ids(c).await?;
-            done(
-                c,
-                &Request::Create {
-                    name: name.clone(),
-                    passphrase: passphrase.copy(),
-                    anchors,
-                },
-            )
-            .await?;
-            room_ids(c)
-                .await?
-                .into_iter()
-                .find(|(id, held, ..)| held == &name && !before.iter().any(|(old, ..)| old == id))
-                .map(|(id, ..)| b32_encode(&id))
-                .ok_or_else(|| {
-                    failed("the room was created, but it is not listed on the creating node")
-                })
+            room_menu::create(c, name, &passphrase, anchors).await
         })
     }
 
@@ -5171,14 +5123,8 @@ impl VoxClient {
     /// A malformed id, or the node's refusal in its own words (this node may not rename the
     /// room; the name is not one DNS label).
     pub async fn rename_room(&self, room: String, name: String) -> Result<String, VoxError> {
-        let req = Request::RenameRoom {
-            channel_id: digest(&room, "room id")?,
-            name,
-        };
-        on_held!(self, |c| match ask(c, &req).await? {
-            Frame::Appended { entry } => Ok(b32_encode(&entry)),
-            other => Err(unexpected(&other)),
-        })
+        let channel_id = digest(&room, "room id")?;
+        on_held!(self, |c| room_menu::rename(c, channel_id, name).await)
     }
 
     /// A room link, for someone else to join with.
@@ -5187,13 +5133,7 @@ impl VoxClient {
     /// The node's refusal (a closed room, or no address to put in it).
     pub async fn link(&self, room: String) -> Result<RoomLink, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(
-            self,
-            |c| match ask(c, &Request::Invite { channel_id }).await? {
-                Frame::Link { url, note } => Ok(RoomLink { url, note }),
-                other => Err(unexpected(&other)),
-            }
-        )
+        on_held!(self, |c| room_menu::link(c, channel_id).await)
     }
 
     /// Leave a room: answered once another member has that and the room is deleted here.
@@ -5202,7 +5142,7 @@ impl VoxClient {
     /// The node's refusal.
     pub async fn leave(&self, room: String) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| done(c, &Request::Leave { channel_id }).await)
+        on_held!(self, |c| room_menu::leave(c, channel_id).await)
     }
 
     /// End a room for everyone; its creator only.
@@ -5211,7 +5151,7 @@ impl VoxClient {
     /// The node's refusal.
     pub async fn end(&self, room: String) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| done(c, &Request::End { channel_id }).await)
+        on_held!(self, |c| room_menu::end(c, channel_id).await)
     }
 
     /// Apply a signed room-member removal on the held node. Propagation is not confirmed.
@@ -5233,10 +5173,7 @@ impl VoxClient {
                     "The acting node changed before removing the member.",
                 ));
             }
-            match ask(c, &Request::RemoveRoomMember { channel_id, member }).await? {
-                Frame::Appended { .. } => Ok(()),
-                other => Err(unexpected(&other)),
-            }
+            room_menu::remove_member(c, channel_id, member).await
         })
     }
 
@@ -5259,10 +5196,7 @@ impl VoxClient {
                     "The acting node changed before readmitting the member.",
                 ));
             }
-            match ask(c, &Request::ReadmitRoomMember { channel_id, member }).await? {
-                Frame::Appended { .. } => Ok(()),
-                other => Err(unexpected(&other)),
-            }
+            room_menu::readmit_member(c, channel_id, member).await
         })
     }
 
@@ -5273,14 +5207,9 @@ impl VoxClient {
     /// # Errors
     /// A malformed id, or the node's refusal (not the creator or an admin).
     pub async fn set_retention(&self, room: String, ttl_secs: u64) -> Result<(), VoxError> {
-        let req = Request::SetRetention {
-            channel_id: digest(&room, "room id")?,
-            ttl: ttl_secs,
-        };
-        on_held!(self, |c| match ask(c, &req).await? {
-            Frame::Ok | Frame::OwnRetention { .. } => Ok(()),
-            other => Err(unexpected(&other)),
-        })
+        let channel_id = digest(&room, "room id")?;
+        on_held!(self, |c| room_menu::set_retention(c, channel_id, ttl_secs)
+            .await)
     }
 
     /// Set the room's Session-step lifetime, or this member's shorter local lifetime.
@@ -5289,14 +5218,11 @@ impl VoxClient {
     /// # Errors
     /// A malformed room, a choice above the room cap by a member, or the daemon's refusal.
     pub async fn set_step_retention(&self, room: String, seconds: u64) -> Result<(), VoxError> {
-        let req = Request::SetStepRetention {
-            channel_id: digest(&room, "room id")?,
-            seconds,
-        };
-        on_held!(self, |c| match ask(c, &req).await? {
-            Frame::Ok | Frame::OwnRetention { .. } => Ok(()),
-            other => Err(unexpected(&other)),
-        })
+        let channel_id = digest(&room, "room id")?;
+        on_held!(self, |c| room_menu::set_step_retention(
+            c, channel_id, seconds
+        )
+        .await)
     }
 
     /// `room`'s admins, its creator first, as fingerprints.
@@ -5418,34 +5344,12 @@ impl VoxClient {
         after: Option<String>,
         revision: Option<u64>,
     ) -> Result<RoomAdmins, VoxError> {
-        use vox_core::node::api::{GovernancePage, GovernanceQuery};
         let channel_id = digest(&room, "room id")?;
         let after = after.map(|v| digest(&v, "admin cursor")).transpose()?;
-        on_held!(self, |c| match ask(
-            c,
-            &Request::GovernancePage {
-                channel_id,
-                query: GovernanceQuery::Admins { after, revision }
-            }
+        on_held!(self, |c| room_menu::admins_page(
+            c, channel_id, after, revision
         )
-        .await?
-        {
-            Frame::GovernancePage {
-                page:
-                    GovernancePage::Admins {
-                        creator,
-                        members,
-                        next,
-                        revision,
-                    },
-            } => Ok(RoomAdmins {
-                creator: b32_encode(&creator),
-                members: members.iter().map(b32_encode).collect(),
-                next: next.as_ref().map(b32_encode),
-                revision
-            }),
-            other => Err(unexpected(&other)),
-        })
+        .await)
     }
 
     /// Read creator/admin authority for the currently held node and exact room.
@@ -5496,26 +5400,7 @@ impl VoxClient {
         let channel_id = digest(&room, "room id")?;
         on_held!(self, |c| {
             let me = c.me().ok_or_else(not_attached)?;
-            match ask(c, &Request::RoomAnchors { channel_id }).await? {
-                Frame::RoomAnchors { anchors } => Ok(RoomAnchorConfiguration {
-                    room: b32_encode(&channel_id),
-                    node: b32_encode(&me),
-                    anchors: anchors
-                        .nodes()
-                        .iter()
-                        .map(|anchor| RoomAnchorEndpoint {
-                            fingerprint: b32_encode(&anchor.id),
-                            addresses: anchor
-                                .endpoints
-                                .addrs()
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect(),
-                        })
-                        .collect(),
-                }),
-                other => Err(unexpected(&other)),
-            }
+            room_menu::anchor_configuration(c, channel_id, me).await
         })
     }
 
@@ -5532,27 +5417,7 @@ impl VoxClient {
         on_held!(self, |c| {
             // Hold the selected actor across DNS parsing and mutation: switching this client
             // during the await must never submit the old intent as the newly selected node.
-            let add = tokio::task::spawn_blocking(move || {
-                let mut add = vox_core::nat::bootstrap::BootstrapSet::new();
-                vox_core::node::link::merge_anchor_spec(&mut add, &spec)
-                    .map_err(|error| failed(error.to_string()))?;
-                Ok::<_, VoxError>(add)
-            })
-            .await
-            .map_err(|error| {
-                failed(format!(
-                    "the pinned room anchor could not be parsed: {error}"
-                ))
-            })??;
-            done(
-                c,
-                &Request::ChangeRoomAnchors {
-                    channel_id,
-                    add,
-                    remove: None,
-                },
-            )
-            .await
+            room_menu::add_anchor_pinned(c, channel_id, spec).await
         })
     }
 
@@ -5567,16 +5432,9 @@ impl VoxClient {
         fingerprint: String,
     ) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let remove = Some(input_fingerprint(&fingerprint)?);
-        on_held!(self, |c| done(
-            c,
-            &Request::ChangeRoomAnchors {
-                channel_id,
-                add: vox_core::nat::bootstrap::BootstrapSet::new(),
-                remove,
-            }
-        )
-        .await)
+        let remove = input_fingerprint(&fingerprint)?;
+        on_held!(self, |c| room_menu::remove_anchor(c, channel_id, remove)
+            .await)
     }
 
     /// Make `member` an admin of `room`, or (`admin` false) take it back; its creator only.
@@ -5589,12 +5447,9 @@ impl VoxClient {
         member: String,
         admin: bool,
     ) -> Result<(), VoxError> {
-        let req = Request::SetAdmin {
-            channel_id: digest(&room, "room id")?,
-            member: input_fingerprint(&member)?,
-            admin,
-        };
-        on_held!(self, |c| done(c, &req).await)
+        let (channel_id, member) = (digest(&room, "room id")?, input_fingerprint(&member)?);
+        on_held!(self, |c| room_menu::set_admin(c, channel_id, member, admin)
+            .await)
     }
 
     /// A remote name authenticated by this node's current connection, or missing-name fallback.
@@ -7092,18 +6947,13 @@ impl VoxClient {
         capture: Arc<RoomPauseSelection>,
         member: String,
     ) -> Result<RoomPauseState, VoxError> {
-        let peer = input_fingerprint(&member)?;
-        if !capture.selected.members.contains(&peer) {
-            return Err(failed("The node was not in the captured room roster."));
-        }
+        let peer = room_menu::pause_target(&capture, &member)?;
         let held = Arc::clone(&self.held);
         self.on_rt(async move {
             let at = pause_socket(&held, &capture).await?;
-            let state = vox_core::node::room_pause::status(&at, capture.selected.room, peer)
-                .await
-                .map_err(|e| failed(e.to_string()))?;
+            let state = room_menu::pause_status(&at, &capture, peer).await?;
             pause_socket(&held, &capture).await?;
-            Ok(state.into())
+            Ok(state)
         })
         .await
     }
@@ -7121,70 +6971,16 @@ impl VoxClient {
         paused: bool,
         next: Option<Arc<RoomPauseContinuation>>,
     ) -> Result<RoomPausePage, VoxError> {
-        use vox_core::node::room_pause::{self, Failure};
         let peer = input_fingerprint(&member)?;
-        let continuation = match next {
-            Some(next) if Arc::ptr_eq(&capture, &next.capture) && peer == next.peer && paused => {
-                Some((next.after.clone(), next.expected))
-            }
-            Some(_) => {
-                return Err(failed(
-                    "This interruption continuation belongs to another pause selection.",
-                ))
-            }
-            None => None,
-        };
+        let continuation = room_menu::pause_continuation(&capture, peer, paused, next)?;
         let held = Arc::clone(&self.held);
         self.on_rt(async move {
             let at = pause_socket(&held, &capture).await?;
-            let answer =
-                room_pause::change(&at, &capture.selected, peer, paused, continuation).await;
+            let page =
+                room_menu::pause_change(&at, Arc::clone(&capture), peer, paused, continuation)
+                    .await;
             pause_socket(&held, &capture).await?;
-            match answer {
-                Ok(report) => {
-                    let interrupted =
-                        report.interrupts.iter().filter(|i| i.delivered).count() as u32;
-                    let unconfirmed = report.interrupts.len() as u32 - interrupted;
-                    let said = report
-                        .interrupts
-                        .iter()
-                        .find(|i| !i.delivered)
-                        .map(|i| format!("Session {}: {}", i.session, i.said))
-                        .unwrap_or_default();
-                    Ok(RoomPausePage {
-                        delivery: RoomPauseDelivery::Confirmed,
-                        state: Some(report.selection.state.into()),
-                        interrupted,
-                        unconfirmed,
-                        interruption_error: report.interrupt_error,
-                        said,
-                        next: report.next.map(|after| {
-                            Arc::new(RoomPauseContinuation {
-                                capture,
-                                peer,
-                                after,
-                                expected: report.selection,
-                            })
-                        }),
-                    })
-                }
-                Err(error) => {
-                    let delivery = match error {
-                        Failure::Refused(_) => RoomPauseDelivery::Refused,
-                        Failure::NotSent(_) => RoomPauseDelivery::NotSent,
-                        Failure::Unknown(_) => RoomPauseDelivery::Unknown,
-                    };
-                    Ok(RoomPausePage {
-                        delivery,
-                        state: None,
-                        interrupted: 0,
-                        unconfirmed: 0,
-                        interruption_error: None,
-                        said: error.to_string(),
-                        next: None,
-                    })
-                }
-            }
+            Ok(page)
         })
         .await
     }

@@ -132,6 +132,12 @@
 //! Mutant for (5a): the share posts no offer, its announcement going out as a plain `say`
 //! (`announce` in `vox-core`'s `shares.rs`) while `share` still answers with its entry: red
 //! PRODUCT, the daemon's `vox room get` says no offer in the room matches.
+//!
+//! 6. **The Room menu** (ADR-057 IO-21, H-30): the embedded node creates a room with an anchor
+//!    given by host and port, and the daemon joins from its link; rename, retention, admins,
+//!    pause and resume, the room's anchors, removal and readmission, leaving and ending each
+//!    show in the daemon's own `vox`, and an ordinary member is refused in the node's words.
+//!    `a_swift_app_runs_the_room_menu_from_its_embedded_node` says how, and its mutants.
 
 #![cfg(target_os = "macos")]
 
@@ -267,11 +273,20 @@ fn build_harnesses(out: &Path) -> Harnesses {
     let lib = out.join("VoxFFI.xcframework/macos-arm64");
     let swiftc = |program: &str| {
         let harness = out.join(format!("{program}-harness"));
+        // Every Swift file of the program: its `main.swift` and the files it calls into (the
+        // node's `rooms.swift`).
+        let dir = root().join(format!("crates/vox-ffi/swift-harness/{program}"));
+        let mut sources: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("APPARATUS: could not list the harness's Swift files")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "swift"))
+            .collect();
+        sources.sort();
         let swiftc = Command::new("swiftc")
             .arg("-O")
             .arg("-o")
             .arg(&harness)
-            .arg(root().join(format!("crates/vox-ffi/swift-harness/{program}/main.swift")))
+            .args(&sources)
             .arg(out.join("swift/vox_ffi.swift"))
             .arg("-I")
             .arg(lib.join("Headers"))
@@ -1185,6 +1200,723 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     );
     assert_eq!(dgrams, "DGRAMS 100", "all 100 datagrams must come back");
     assert_eq!(got, "GOT hello from daemon");
+}
+
+/// The Swift node program in `rooms` mode (`swift-harness/node/rooms.swift`): it makes one
+/// VoxNode call per line it is sent and answers each in one line.
+struct Calls {
+    to: ChildStdin,
+    /// Its stdout, read by [`watch`].
+    from: mpsc::Receiver<String>,
+    seen: Arc<Mutex<Vec<String>>>,
+    _app: Proc,
+}
+
+impl Calls {
+    /// Make the call `cmd` names: its result, or the node's words when it threw. A call is
+    /// waited on for as long as it takes (ADR-018 §6); only the program going ends the wait, as
+    /// [`gone`] judges it: it ended while answering (PRODUCT, with its exit status and stderr),
+    /// or its output could not be read (APPARATUS).
+    fn call(&mut self, cmd: &str) -> Result<serde_json::Value, String> {
+        writeln!(self.to, "{cmd}").expect("APPARATUS: could not write to the Swift program");
+        let verb = cmd.split_whitespace().next().unwrap_or_default();
+        loop {
+            let Ok(line) = self.from.recv() else {
+                panic!(
+                    "APPARATUS: the reader of the Swift program's output stopped without its \
+                     last word, answering `{cmd}`; it said: {:?}",
+                    self.seen.lock().unwrap()
+                );
+            };
+            gone(&line, &format!("its answer to `{cmd}`"), &self.seen);
+            self.seen.lock().unwrap().push(line.clone());
+            let Some((ok, json)) = line
+                .strip_prefix(&format!("OK {verb} "))
+                .map(|j| (true, j))
+                .or_else(|| {
+                    line.strip_prefix(&format!("NO {verb} "))
+                        .map(|j| (false, j))
+                })
+            else {
+                continue;
+            };
+            let value: serde_json::Value = serde_json::from_str(json).unwrap_or_else(|e| {
+                panic!("APPARATUS: the Swift program answered `{cmd}` with {json:?}: {e}")
+            });
+            return if ok {
+                Ok(value)
+            } else {
+                Err(value.as_str().unwrap_or_default().to_owned())
+            };
+        }
+    }
+
+    /// `cmd`, which must answer: a throw is the product's (`what` says what it was to do), but
+    /// for a post the program stopped retrying while the room had not synced yet, which it
+    /// gives up on after a minute and is not measured (ADR-018 §6).
+    fn ok(&mut self, cmd: &str, what: &str) -> serde_json::Value {
+        self.call(cmd).unwrap_or_else(|said| {
+            assert!(
+                !said.contains("RoomNotSynced"),
+                "CANNOT MEASURE: {what}: `{cmd}`: the room had not synced with a member when the \
+                 program stopped retrying: {said}"
+            );
+            panic!("PRODUCT: {what}: `{cmd}` threw: {said}")
+        })
+    }
+}
+
+/// A program a wait depends on, read through [`watch`].
+struct Watched {
+    name: &'static str,
+    proc: Proc,
+    out: mpsc::Receiver<String>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+/// The programs a wait depends on.
+type Watch = std::cell::RefCell<Vec<Watched>>;
+
+/// Take what each program said so far; one that is gone is judged by [`gone`] (ended:
+/// PRODUCT; unreadable: APPARATUS).
+fn read_watched(watch: &Watch, what: &str) {
+    for w in watch.borrow().iter() {
+        loop {
+            match w.out.try_recv() {
+                Ok(line) => {
+                    gone(&line, &format!("{what} ({} still needed)", w.name), &w.seen);
+                    w.seen.lock().unwrap().push(line);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => panic!(
+                    "APPARATUS: the reader of {}'s output stopped without its last word, \
+                     waiting for {what}; it said: {:?}",
+                    w.name,
+                    w.seen.lock().unwrap()
+                ),
+            }
+        }
+    }
+}
+
+/// Run `vox` on `d`'s data root: whether it succeeded, its stdout and its stderr.
+fn said(d: &Daemon, args: &[&str]) -> (bool, String, String) {
+    let out = d
+        .command(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("APPARATUS: could not run vox");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Look with `look` until `shown` holds of what it saw, and return that. A program in `watch`
+/// that is gone is judged by [`gone`]; otherwise what had not been shown when this stops
+/// waiting is not measured either way (ADR-018 §6): CANNOT MEASURE, saying what was looked for
+/// and what was last seen.
+fn until_shown<T: std::fmt::Debug>(
+    watch: &Watch,
+    what: &str,
+    mut look: impl FnMut() -> T,
+    shown: impl Fn(&T) -> bool,
+) -> T {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        read_watched(watch, what);
+        let seen = look();
+        if shown(&seen) {
+            return seen;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE: {what} had not been shown when this proof stopped waiting \
+             ({TIMEOUT:?}), every program it needs still running; last seen: {seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Wait until the daemon's `vox room read` shows `marker`, which the embedded node posted right
+/// after an action, with the room's control entries folded (no provisional page): from then on
+/// the daemon holds the action, and what its `vox` shows of the room is measured.
+fn holds(watch: &Watch, d: &Daemon, room: &str, marker: &str) {
+    until_shown(
+        watch,
+        &format!("the daemon's read of {marker:?}, its room folded"),
+        || said(d, &["room", "read", room]),
+        |(ok, out, err)| *ok && out.contains(marker) && !err.contains("still folding"),
+    );
+}
+
+/// Start a real headless `vox node` anchor on loopback at `dir`, read through [`watch`] and kept
+/// in `running` as `name`: its fingerprint and UDP port, from the spec it says it serves at.
+fn start_anchor(running: &Watch, dir: &Path, name: &'static str) -> (String, String) {
+    std::fs::create_dir_all(dir.join("cfg")).expect("APPARATUS: make the anchor's root");
+    let child = Command::new(VOX)
+        .args(["node", "--listen", "127.0.0.1:0"])
+        .env("VOX_DATA_DIR", dir)
+        .env("VOX_CONFIG_DIR", dir.join("cfg"))
+        .env_remove("VOX_ROOM")
+        .env_remove("VOX_ANCHORS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("APPARATUS: could not start vox node");
+    let (proc, out) = watch(child);
+    running.borrow_mut().push(Watched {
+        name,
+        proc,
+        out,
+        seen: Arc::default(),
+    });
+    let at = running.borrow().len() - 1;
+    let spec = until_shown(
+        running,
+        &format!("{name}'s spec"),
+        || {
+            let w = &running.borrow()[at];
+            let (stdout, stderr) = (w.seen.lock().unwrap(), w.proc.1.lock().unwrap());
+            stdout
+                .iter()
+                .chain(stderr.iter())
+                .flat_map(|l| l.split_whitespace())
+                .find(|w| w.contains("@/ip4/127.0.0.1/udp/"))
+                .map(str::to_owned)
+        },
+        Option::is_some,
+    )
+    .unwrap_or_default();
+    let (fp, at) = spec.split_once('@').unwrap_or_default();
+    let port = at
+        .split("/udp/")
+        .nth(1)
+        .unwrap_or_default()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    (fp.to_owned(), port)
+}
+
+/// ADR-057 IO-21 (H-30): **the iPhone's embedded node has the Mac's Room menu**, each action
+/// reaching a real daemon member as the daemon client's does, and refused in the daemon's words
+/// where the node lacks the authority. Three embedded nodes run in one Swift program against a
+/// real `vox daemon` and two real headless anchors (`vox node`), all on loopback:
+///
+/// 1. The phone resolves the anchor field from the anchor's host and port, as the daemon resolves
+///    its own (the anchor that serves there, proved), previews the link, creates the room with
+///    it, and its link names it as an anchor, not a member. The daemon joins from that link.
+/// 2. Rename, retention (messages and Session steps) and Make Admin: once the daemon's read holds
+///    a message the phone posted right after each, the daemon's `vox room list`, `vox status
+///    --json` and `vox room admin list` show the change.
+/// 3. Pause and resume (pausing is driving, PA-3): the daemon trusts the phone with drive and has
+///    a Session through its real hook. The member confirms each change, and its own `vox room
+///    session` says `Paused by phone`, and then does not.
+/// 4. Anchors: the phone pins a second anchor, then takes it off. Once the daemon's read holds a
+///    message the phone posted after each, the link the daemon's own `vox room link` hands out
+///    (its room's live anchors, read under the room's lock) names it as an anchor, then does not;
+///    the phone's own read agrees.
+/// 5. The phone removes a member and readmits it: the daemon's roster shows it gone, then back.
+///    An ordinary member's node asking to remove a member is refused in the node's words
+///    (`Fault::NotAdmin`).
+/// 6. A node leaves a room, and a third leaves every room it holds (Erase This Phone's Node,
+///    IO-24): each room is reported left and is gone from the leaving node at once. The daemon's
+///    roster no longer naming it is a wait only (CANNOT MEASURE when given up): the leaving node
+///    stops naming a room as leaving both when a member took the departure and when its bound
+///    passed unheard (`node/actor.rs` `finish_leave_if_heard`, `finish_leave_unheard`), and the
+///    shipped product says neither apart, so a departure reaching a member rests on review and
+///    on the green run's observation.
+/// 7. The phone ends the room for everyone: its own next post is refused in the node's words
+///    (`Fault::RoomEnded`). The room leaving the daemon's `vox room list` is a wait only (CANNOT
+///    MEASURE when given up): nothing the shipped product shows says that a given member has
+///    taken an end. The ending node deletes the room once every member synced past it or after
+///    `WIND_DOWN` (60 s, `node/actor.rs` `tend_lifecycle`), whichever comes first, and says
+///    neither.
+///
+/// Mutants, each run once, each red PRODUCT on its own claim's assertion. In
+/// `crates/vox-ffi/src/node_rooms.rs`:
+/// - (1) `create_room_with_anchors` creates with no anchor: the link names none.
+/// - (2) `rename_room` answers without asking the node: the daemon keeps the old name.
+/// - (2) `set_retention` answers without asking: the daemon's retention is not the phone's.
+/// - (2) `set_step_retention` answers without asking: the daemon's step retention is not it.
+/// - (2) `set_admin` answers without asking: the daemon's admin list lacks it.
+/// - (3) `room_pause_change` sends every pause as a resume: the pause is not confirmed paused.
+/// - (3) `room_pause_change` sends every resume as a pause: the resume is not confirmed.
+/// - (4) `add_room_anchor_pinned` answers without asking: the daemon's link lacks it.
+/// - (4) `remove_room_anchor` answers without asking: the daemon's link still names it.
+/// - (5) `remove_room_member` answers without asking: the daemon's roster still names it.
+/// - (5) `readmit_room_member` answers without asking: the daemon's roster lacks it.
+/// - (5) `remove_room_member` answers a non-admin with success: no refusal.
+/// - (6) `leave` answers without asking: the member's node still lists the room.
+/// - (6) `leave_every_room` reports each room without leaving it: the node still lists it.
+/// - (7) `end` answers without asking: the phone's next post is taken.
+#[test]
+#[ignore = "builds the xcframework, compiles Swift, runs a real daemon and anchor; CI runs it in release on macOS"]
+fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
+    use vox_core::node::api::Fault;
+    let tmp = tempfile::tempdir().unwrap();
+    // Built before optional emergency cleanup is armed, as above.
+    let harness = &harnesses().node;
+    watchdog::arm();
+
+    let watch: Watch = std::cell::RefCell::new(Vec::new());
+    let (anchor_fp, port) = start_anchor(&watch, &tmp.path().join("anchor"), "the anchor");
+    let (other_fp, other_port) =
+        start_anchor(&watch, &tmp.path().join("anchor2"), "the second anchor");
+
+    let d = Daemon {
+        data: tmp.path().join("daemon/data"),
+        cfg: tmp.path().join("daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let d_fp = d.id();
+    let (daemon, daemon_out) = d.start("daemon identity\n");
+    watch.borrow_mut().push(Watched {
+        name: "the daemon (`vox daemon`)",
+        proc: daemon,
+        out: daemon_out,
+        seen: Arc::default(),
+    });
+
+    let mut app = Command::new(harness)
+        .args([
+            "rooms",
+            tmp.path().join("app").to_str().unwrap(),
+            "room passphrase",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("APPARATUS: could not start the Swift program");
+    let to = app.stdin.take().unwrap();
+    let (app, from) = crate::watch(app);
+    let mut app = Calls {
+        to,
+        from,
+        seen: Arc::default(),
+        _app: app,
+    };
+    let fp = |v: serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+    let phone = fp(app.ok("start phone", "starting the phone's node"));
+    let member = fp(app.ok("start member", "starting a member's node"));
+    let leaver = fp(app.ok("start leaver", "starting a leaving node's node"));
+
+    // (1) The field, a host and port: the anchor serving there, proved, as the daemon resolves.
+    let resolved = app.ok(
+        &format!("resolve phone 127.0.0.1:{port}"),
+        "resolving the anchor field",
+    );
+    assert!(
+        resolved.as_array().is_some_and(|a| a.len() == 1)
+            && resolved[0]["fingerprint"] == anchor_fp.as_str(),
+        "PRODUCT: the anchor field 127.0.0.1:{port} must resolve to the anchor serving there, \
+         {anchor_fp}: {resolved}"
+    );
+    let preview = app.ok("preview phone", "previewing the room's link");
+    assert!(
+        preview["anchors"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| e["fingerprint"] == anchor_fp.as_str())),
+        "PRODUCT: the link preview must name the anchor given: {preview}"
+    );
+    let room = fp(app.ok("create phone calls", "creating the room with its anchor"));
+    let link = app.ok(&format!("link phone {room}"), "copying the room's link");
+    let url = link["url"].as_str().unwrap_or_default().to_owned();
+    let parsed = vox_core::node::link::InviteLink::parse(&url)
+        .unwrap_or_else(|e| panic!("PRODUCT: the room's link {url:?} does not parse: {e}"));
+    let anchor_id = vox_core::node::link::b32_decode(&anchor_fp, "anchor").unwrap_or_else(|e| {
+        panic!("PRODUCT: the anchor said a malformed fingerprint {anchor_fp:?}: {e}")
+    });
+    assert!(
+        parsed.anchors.iter().any(|a| a.id == anchor_id) && !parsed.members.contains(&anchor_id),
+        "PRODUCT: a room created with an anchor must name it, as an anchor, in its link: {url} \
+         (note: {})",
+        link["note"]
+    );
+    d.run(
+        &["room", "join", "--passphrase-file", "-", &url],
+        "room passphrase\n",
+    );
+    app.ok(&format!("join member {url}"), "joining a member's node");
+    app.ok(&format!("join leaver {url}"), "joining a leaving node");
+    // The phone lets the daemon read it; the daemon lets the phone drive it (PA-3).
+    app.ok(&format!("trust phone {d_fp} daemon"), "trusting the daemon");
+    d.run(&["trust", "add", &phone, "--name", "phone", "--drive"], "");
+    until_shown(
+        &watch,
+        "the daemon's roster with all three embedded nodes",
+        || said(&d, &["room", "roster", &room]),
+        |(ok, out, _)| *ok && [&phone, &member, &leaver].iter().all(|f| out.contains(*f)),
+    );
+
+    // (2) Rename, retention and an admin, each held by the daemon before it is read.
+    let renamed = app.ok(&format!("rename phone {room} phone-renamed"), "renaming");
+    app.ok(
+        &format!("post phone {room} MARK-renamed"),
+        "posting a marker",
+    );
+    holds(&watch, &d, &room, "MARK-renamed");
+    let (_, list, _) = said(&d, &["room", "list"]);
+    assert!(
+        list.lines().any(|l| {
+            let mut w = l.split_whitespace();
+            w.next().is_some_and(|s| room.starts_with(s)) && w.next() == Some("phone-renamed")
+        }),
+        "PRODUCT: the phone renamed the room (entry {renamed}), and the daemon holds what the \
+         phone posted after, yet its `vox room list` does not show the new name: {list}"
+    );
+    const MESSAGES: u64 = 3 * 86_400;
+    const STEPS: u64 = 3_600;
+    app.ok(
+        &format!("retention phone {room} {MESSAGES}"),
+        "setting retention",
+    );
+    app.ok(
+        &format!("steps phone {room} {STEPS}"),
+        "setting step retention",
+    );
+    app.ok(
+        &format!("admin phone {room} {d_fp} true"),
+        "making the daemon an admin",
+    );
+    app.ok(
+        &format!("post phone {room} MARK-governed"),
+        "posting a marker",
+    );
+    holds(&watch, &d, &room, "MARK-governed");
+    let (_, status, _) = said(&d, &["status", "--json"]);
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
+    let held = status["rooms"]
+        .as_array()
+        .and_then(|rooms| {
+            rooms
+                .iter()
+                .find(|r| r["id"].as_str().is_some_and(|id| room.starts_with(id)))
+        })
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        held["retention"] == MESSAGES && held["step_retention"] == STEPS,
+        "PRODUCT: the phone set messages to {MESSAGES} s and steps to {STEPS} s, yet the daemon's \
+         `vox status --json` says of the room: {held}"
+    );
+    let (_, admins, _) = said(&d, &["room", "admin", "list", &room]);
+    assert!(
+        admins.contains(&d_fp),
+        "PRODUCT: the phone made the daemon an admin, yet its `vox room admin list` says: {admins}"
+    );
+
+    // (3) Pause and resume a Session of the daemon's node, opened through its real hook as Claude
+    // Code runs it: with Claude Code's environment for a session a person is at, and none of
+    // this process's.
+    const SESSION: &str = "a30a30a3-0000-4aaa-8bbb-5e55fe550530";
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).expect("APPARATUS: make the session's working directory");
+    let transcript = work.join(format!("{SESSION}.jsonl"));
+    std::fs::write(&transcript, "").expect("APPARATUS: make the session's transcript");
+    let payload = serde_json::json!({
+        "session_id": SESSION,
+        "transcript_path": transcript.display().to_string(),
+        "cwd": work.display().to_string(),
+        "permission_mode": "default",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "Work while the phone may pause this room.",
+    });
+    let mut hook = d.command(&["agent", "hook", "--node", "default", "--room", &room]);
+    for v in [
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "VOX_SESSION",
+        "VOX_HARNESS",
+        "VOX_OPENCODE_WAKE_SOCKET",
+        "VOX_OPENCODE_WAKE_TOKEN",
+    ] {
+        hook.env_remove(v);
+    }
+    let mut hook = hook
+        .env("CLAUDE_CODE_ENTRYPOINT", "cli")
+        .current_dir(&work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("APPARATUS: could not start `vox agent hook`");
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .expect("APPARATUS: could not give the hook its JSON");
+    let hooked = hook
+        .wait_with_output()
+        .expect("APPARATUS: `vox agent hook` did not finish");
+    assert!(
+        hooked.status.success(),
+        "PRODUCT (staging): the UserPromptSubmit hook exited {}: {}",
+        hooked.status,
+        String::from_utf8_lossy(&hooked.stderr)
+    );
+    until_shown(
+        &watch,
+        "the daemon's Session",
+        || said(&d, &["room", "sessions", &room, "--json"]),
+        |(ok, out, _)| *ok && out.contains(SESSION),
+    );
+    let mut pause = |paused: bool| {
+        // A capture whose roster does not hold the daemon yet sends nothing; taken again.
+        let page = until_shown(
+            &watch,
+            "the phone's pause capture holding the daemon",
+            || app.ok(&format!("pause phone {room} {d_fp} {paused}"), "pausing"),
+            |page| {
+                page["members"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|f| f == d_fp.as_str()))
+            },
+        );
+        assert!(
+            page["delivery"] == "confirmed" && page["paused"] == paused,
+            "PRODUCT: the daemon must confirm the phone's {} of it: {page}",
+            if paused { "pause" } else { "resume" }
+        );
+        // Only a read that gave the Session's activity says anything of its pause; one that has
+        // not yet (its pages still arriving) is read again, and never taken as "not paused".
+        let (_, out, err) = until_shown(
+            &watch,
+            "the daemon's read of its own Session",
+            || said(&d, &["room", "session", &room, SESSION, "--json"]),
+            |(ok, out, err)| *ok && !out.trim().is_empty() && !err.contains("Pause status unknown"),
+        );
+        format!("{out}{err}")
+    };
+    let shown = pause(true);
+    assert!(
+        shown.contains("Paused by phone"),
+        "PRODUCT: the daemon confirmed the phone's pause, yet its own `vox room session` does not \
+         say it is paused by the phone: {shown}"
+    );
+    let shown = pause(false);
+    assert!(
+        !shown.contains("Paused by"),
+        "PRODUCT: the daemon confirmed the phone's resume, yet its own `vox room session` still \
+         says it is paused: {shown}"
+    );
+
+    // (4) The room's anchors: a second anchor pinned, then taken off. Each change is followed by
+    // a marker the phone posts: its feed is one hash chain (`log/entry.rs` EntrySkeleton `seq`,
+    // `prev_hash`), so a daemon whose read holds the marker, folded, holds the change. The link
+    // the daemon then hands out carries the room's live anchors, read under the room's lock when
+    // the link is minted (`node/actor.rs`, the `Invite` command), so it must show the change.
+    let other_id = vox_core::node::link::b32_decode(&other_fp, "anchor")
+        .unwrap_or_else(|e| panic!("PRODUCT: the second anchor said a malformed fingerprint: {e}"));
+    let daemon_link_names = |d: &Daemon| {
+        let url = d.run(&["room", "link", &room], "").trim().to_owned();
+        let parsed = vox_core::node::link::InviteLink::parse(&url)
+            .unwrap_or_else(|e| panic!("PRODUCT: the daemon's link {url:?} does not parse: {e}"));
+        (
+            parsed.anchors.iter().any(|a| a.id == other_id) && !parsed.members.contains(&other_id),
+            url,
+        )
+    };
+    let phone_anchors = |app: &mut Calls| {
+        let read = until_shown(
+            &watch,
+            "the phone's read of the room's anchors",
+            || app.call(&format!("anchors phone {room}")),
+            |read| {
+                read.as_ref()
+                    .map_or_else(|e| !e.contains("try again"), |_| true)
+            },
+        )
+        .unwrap_or_else(|e| panic!("PRODUCT: the phone could not read the room's anchors: {e}"));
+        let mut named: Vec<String> = read
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["fingerprint"].as_str().map(str::to_owned))
+            .collect();
+        named.sort();
+        named
+    };
+    let pinned = format!("{other_fp}@127.0.0.1:{other_port}");
+    app.ok(
+        &format!("anchor-add phone {room} {pinned}"),
+        "pinning a second anchor",
+    );
+    app.ok(
+        &format!("post phone {room} MARK-anchor-added"),
+        "posting a marker",
+    );
+    holds(&watch, &d, &room, "MARK-anchor-added");
+    let (named, url) = daemon_link_names(&d);
+    assert!(
+        named,
+        "PRODUCT: the phone pinned {pinned}, and the daemon holds what the phone posted after it, \
+         yet the link its `vox room link` hands out does not name it as an anchor: {url}"
+    );
+    let mut both = vec![anchor_fp.clone(), other_fp.clone()];
+    both.sort();
+    let read = phone_anchors(&mut app);
+    assert_eq!(
+        read, both,
+        "PRODUCT: the phone pinned {pinned}, yet reads the room's anchors as {read:?}"
+    );
+    app.ok(
+        &format!("anchor-remove phone {room} {other_fp}"),
+        "taking the second anchor off",
+    );
+    app.ok(
+        &format!("post phone {room} MARK-anchor-removed"),
+        "posting a marker",
+    );
+    holds(&watch, &d, &room, "MARK-anchor-removed");
+    let (named, url) = daemon_link_names(&d);
+    assert!(
+        !named,
+        "PRODUCT: the phone took {other_fp} off the room's anchors, and the daemon holds what the \
+         phone posted after it, yet the link its `vox room link` hands out still names it: {url}"
+    );
+    let read = phone_anchors(&mut app);
+    assert_eq!(
+        read,
+        vec![anchor_fp.clone()],
+        "PRODUCT: the phone took {other_fp} off, yet reads the room's anchors as {read:?}"
+    );
+
+    // (5) The phone removes a member and readmits it. Then who may remove: an ordinary member
+    // (one never removed) is refused in the node's words.
+    app.ok(
+        &format!("remove phone {room} {member}"),
+        "removing a member",
+    );
+    app.ok(
+        &format!("post phone {room} MARK-removed"),
+        "posting a marker",
+    );
+    holds(&watch, &d, &room, "MARK-removed");
+    let (_, roster, _) = said(&d, &["room", "roster", &room]);
+    assert!(
+        !roster.contains(&member),
+        "PRODUCT: the phone removed {member}, yet the daemon's roster still names it: {roster}"
+    );
+    app.ok(
+        &format!("readmit phone {room} {member}"),
+        "readmitting a member",
+    );
+    app.ok(
+        &format!("post phone {room} MARK-readmitted"),
+        "posting a marker",
+    );
+    holds(&watch, &d, &room, "MARK-readmitted");
+    let (_, roster, _) = said(&d, &["room", "roster", &room]);
+    assert!(
+        roster.contains(&member),
+        "PRODUCT: the phone readmitted {member}, yet the daemon's roster does not name it: \
+         {roster}"
+    );
+    let words = Fault::NotAdmin.explain();
+    match app.call(&format!("remove leaver {room} {d_fp}")) {
+        Err(said) if said.contains(words) => {}
+        other => panic!(
+            "PRODUCT: an ordinary member's node asking to remove a member must be refused in the \
+             node's words {words:?}: {other:?}"
+        ),
+    }
+
+    // (6) Leaving, each in a room of the daemon's. The room is gone from the leaving node at
+    // once (RL-8.1a); the daemon's roster dropping it is a wait only (see the test's doc).
+    let d_room = |name: &str| {
+        d.run(
+            &["room", "create", "--passphrase-file", "-", "--name", name],
+            "room passphrase\n",
+        );
+        let list = d.run(&["room", "list"], "");
+        let short = list
+            .lines()
+            .find(|l| l.split_whitespace().nth(1) == Some(name))
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap_or_else(|| panic!("PRODUCT (staging): `vox room list` lacks {name}: {list}"))
+            .to_owned();
+        let link = d.run(&["room", "link", &short], "").trim().to_owned();
+        (short, link)
+    };
+    let (alone, alone_link) = d_room("leave-one");
+    let (every, every_link) = d_room("leave-every");
+    let alone_id = fp(app.ok(&format!("join member {alone_link}"), "joining"));
+    let every_id = fp(app.ok(&format!("join leaver {every_link}"), "joining"));
+    for (short, node) in [(&alone, &member), (&every, &leaver)] {
+        until_shown(
+            &watch,
+            "the daemon's roster with the node that is to leave",
+            || said(&d, &["room", "roster", short]),
+            |(ok, out, _)| *ok && out.contains(node.as_str()),
+        );
+    }
+    let gone_from = |short: &str, fp: &str| {
+        until_shown(
+            &watch,
+            &format!("the daemon's roster of {short} without the node that left"),
+            || said(&d, &["room", "roster", short]),
+            |(ok, out, _)| *ok && !out.contains(fp),
+        );
+    };
+    app.ok(&format!("leave member {alone_id}"), "leaving the room");
+    let rooms = app.ok("rooms member", "listing the member's rooms");
+    assert!(
+        !rooms.to_string().contains(&alone_id),
+        "PRODUCT: a node that left the room still lists it: {rooms}"
+    );
+    gone_from(&alone, &member);
+    let left = app.ok("leave-all leaver", "leaving every room");
+    let reported: Vec<&str> = left
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["refused"].is_null())
+        .filter_map(|r| r["room"].as_str())
+        .collect();
+    assert!(
+        reported.contains(&room.as_str()) && reported.contains(&every_id.as_str()),
+        "PRODUCT: leaving every room must report both rooms it held, left: {left}"
+    );
+    let rooms = app.ok("rooms leaver", "listing the leaving node's rooms");
+    assert!(
+        !rooms.to_string().contains(&room) && !rooms.to_string().contains(&every_id),
+        "PRODUCT: a node that left every room still lists one: {rooms}"
+    );
+    gone_from(&every, &leaver);
+
+    // (7) End for everyone.
+    app.ok(&format!("end phone {room}"), "ending the room");
+    let words = Fault::RoomEnded.explain();
+    match app.call(&format!("post phone {room} after the end")) {
+        Err(said) if said.contains(words) => {}
+        other => panic!(
+            "PRODUCT: a post after the phone ended the room must be refused in the node's words \
+             {words:?}: {other:?}"
+        ),
+    }
+    until_shown(
+        &watch,
+        "the daemon's room list without the ended room",
+        || said(&d, &["room", "list"]),
+        |(ok, out, _)| {
+            *ok && !out
+                .lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .any(|s| room.starts_with(s))
+        },
+    );
+    app.ok("stop", "stopping the nodes");
+    eprintln!(
+        "the Room menu, as the Swift program answered it: {:?}",
+        app.seen.lock().unwrap()
+    );
 }
 
 #[test]
