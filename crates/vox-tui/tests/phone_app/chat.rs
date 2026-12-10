@@ -187,7 +187,7 @@ fn post(d: &Daemon, room: &str, text: &str) -> String {
 
 /// The whole id of the room `vox room list` names by `short`, as the daemon's `vox status --json`
 /// gives it: the id the phone holds the room by.
-fn full_id(d: &Daemon, short: &str) -> String {
+pub(super) fn full_id(d: &Daemon, short: &str) -> String {
     let status: serde_json::Value = serde_json::from_str(&d.run(&["status", "--json"], ""))
         .expect("PRODUCT (staging): `vox status --json` must print JSON");
     status["rooms"]

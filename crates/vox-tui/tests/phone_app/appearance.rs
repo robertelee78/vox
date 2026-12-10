@@ -175,7 +175,8 @@ pub(super) fn the_first_run_screen_follows_the_system(
 /// The second leg, on a room (S6) the journey has joined and is showing (H-7's leg): in light and
 /// in dark, the messages' background in `bg.base`, a message's text in `text.primary`, the
 /// composer's bar in `bg.raised` and its field in `bg.overlay`, each the token file's value. The
-/// room's daemon member posts one message first, so a row is on the screen to read.
+/// room's daemon member posts one message first, and the person opens the room again from Rooms,
+/// so the newest row is on the screen to read.
 pub(super) fn the_room_screen_follows_the_system(
     app: &mut PhoneApp,
     sim: &Simulator,
@@ -202,16 +203,18 @@ pub(super) fn the_room_screen_follows_the_system(
             panic!("PRODUCT (staging): `vox room post --json` gave no entry_hash: {posted:?}")
         });
     let step = "the room";
-    // Scrolled to, as a person scrolls to the newest message.
-    let shown = app.on(
-        serde_json::json!({ "do": "read", "id": format!("message-{id}") }),
-        step,
-    );
+    // Opened again from Rooms, as a person returns to a room: it opens at its newest message.
+    let full = super::chat::full_id(&joined.daemon, &joined.room);
+    let row = format!("message-{id}");
+    app.see(&row, step);
+    app.act("back");
+    app.tap(&format!("room-{full}"), step);
+    let shown = app.on(serde_json::json!({ "do": "find", "id": row }), step);
     let (row, window) = (frame(&shown, "frame"), frame(&shown, "window"));
     assert!(
         row[1] >= 0.0 && row[1] + row[3] <= window[1],
-        "CANNOT MEASURE ({step}): the driver did not scroll the new message onto the screen: at \
-         {row:?} on a screen of {window:?}"
+        "CANNOT MEASURE ({step}): the room opened again does not have its newest message on the \
+         screen to read: at {row:?} on a screen of {window:?}"
     );
     let field = frame(
         &app.on(
