@@ -116,6 +116,11 @@ pub struct Color {
     /// the app's colour set carries it as the high-contrast appearance. The TUI draws in the
     /// terminal's colours and does not use it.
     pub rgb_hc: Option<[u8; 3]>,
+    /// Its value in the iPhone's light appearance (`light`, ADR-057 IO-22), and that under Increase
+    /// Contrast (`light_hc`): the values approved with the iPhone's screens. The Mac app and the
+    /// TUI are dark only and do not use them.
+    pub light: [u8; 3],
+    pub light_hc: [u8; 3],
     pub xterm256: u8,
     pub ansi16: Ansi16,
 }
@@ -215,10 +220,18 @@ pub fn parse(text: &str) -> Result<Tokens, String> {
                 &format!("color {name:?} hex_hc"),
             )?),
         };
+        let light = |key: &str| {
+            hex(
+                v.get(key).and_then(Value::as_str).unwrap_or(""),
+                &format!("color {name:?} {key}"),
+            )
+        };
         colors.push(Color {
             name: name.clone(),
             rgb,
             rgb_hc,
+            light: light("light")?,
+            light_hc: light("light_hc")?,
             xterm256: u8::try_from(xterm256).map_err(|e| e.to_string())?,
             ansi16,
         });
@@ -399,18 +412,26 @@ pub fn write_swift(t: &Tokens, out: &Path) -> std::io::Result<()> {
         let set = catalog.join(format!("{}.colorset", camel(&c.name, false)));
         std::fs::create_dir_all(&set)?;
         // The colour, and under Increase Contrast its `hex_hc`, which macOS picks by itself.
-        let entry = |[r, g, b]: [u8; 3], appearance: &str| {
+        let entry = |idiom: &str, [r, g, b]: [u8; 3], appearance: &str| {
             format!(
-                "{{ \"idiom\" : \"universal\",{appearance} \"color\" : {{ \"color-space\" : \"srgb\", \"components\" : {{ \"red\" : \"0x{r:02X}\", \"green\" : \"0x{g:02X}\", \"blue\" : \"0x{b:02X}\", \"alpha\" : \"1.000\" }} }} }}"
+                "{{ \"idiom\" : \"{idiom}\",{appearance} \"color\" : {{ \"color-space\" : \"srgb\", \"components\" : {{ \"red\" : \"0x{r:02X}\", \"green\" : \"0x{g:02X}\", \"blue\" : \"0x{b:02X}\", \"alpha\" : \"1.000\" }} }} }}"
             )
         };
-        let mut entries = vec![entry(c.rgb, "")];
+        let high = " \"appearances\" : [ { \"appearance\" : \"contrast\", \"value\" : \"high\" } ],";
+        let dark = " \"appearances\" : [ { \"appearance\" : \"luminosity\", \"value\" : \"dark\" } ],";
+        let dark_high = " \"appearances\" : [ { \"appearance\" : \"luminosity\", \"value\" : \"dark\" }, { \"appearance\" : \"contrast\", \"value\" : \"high\" } ],";
+        let mut entries = vec![entry("universal", c.rgb, "")];
         if let Some(hc) = c.rgb_hc {
-            entries.push(entry(
-                hc,
-                " \"appearances\" : [ { \"appearance\" : \"contrast\", \"value\" : \"high\" } ],",
-            ));
+            entries.push(entry("universal", hc, high));
         }
+        // The iPhone follows the system's light or dark appearance (ADR-057 IO-22): its own
+        // entries, which iOS picks over the universal ones, light and dark, each with its
+        // Increase Contrast value. macOS compiles only the universal ones, so the Mac app's
+        // compiled catalogue is what it was, dark only, byte for byte.
+        entries.push(entry("iphone", c.light, ""));
+        entries.push(entry("iphone", c.light_hc, high));
+        entries.push(entry("iphone", c.rgb, dark));
+        entries.push(entry("iphone", c.rgb_hc.unwrap_or(c.rgb), dark_high));
         std::fs::write(
             set.join("Contents.json"),
             format!(
