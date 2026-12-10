@@ -1846,6 +1846,9 @@ enum ArchiveAsk {
     },
 }
 
+/// Positions, each with a SHA-256: the locators a donor lists, or the records it serves.
+type Positions = [(u64, [u8; 32])];
+
 /// What a donor answered one [`ArchiveAsk`]: the positions it listed and the records it served
 /// (position, SHA-256 of the record's wire bytes), or its refusal.
 enum ArchiveAnswer {
@@ -1857,7 +1860,7 @@ enum ArchiveAnswer {
 
 impl ArchiveAnswer {
     /// The positions listed and the records served, unless the ask was refused.
-    fn answered(&self) -> Option<(&[(u64, [u8; 32])], &[(u64, [u8; 32])])> {
+    fn answered(&self) -> Option<(&Positions, &Positions)> {
         match self {
             Self::Answered(hints, records) => Some((hints, records)),
             Self::Refused => None,
