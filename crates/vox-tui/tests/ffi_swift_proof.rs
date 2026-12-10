@@ -3013,7 +3013,10 @@ fn hook_done(
                 return;
             }
             Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
-            _ => panic!("PRODUCT (staging): the {event} hook did not finish within 30 s"),
+            Ok(None) => panic!(
+                "CANNOT MEASURE: the {event} hook, still running, had not finished within 30 s"
+            ),
+            Err(e) => panic!("APPARATUS: the {event} hook's status could not be read: {e}"),
         }
     }
 }
@@ -3030,16 +3033,41 @@ struct Shown {
     read: String,
 }
 
-fn shown(from: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>) -> Shown {
-    // Read through `DONE` for as long as the harness keeps saying something (each `PROGRESS` is
-    // more of the transcript): only silence for `TIMEOUT` while it runs ends the wait, and that is
-    // not a product verdict (ADR-018 §6).
+/// Read the `sessions` harness through `DONE`. Each time it says it has not yet been shown what it
+/// waits for (`SHORT`, `SHORT-LIST`), the daemon posts a round message, which the app reads before
+/// it looks again (`ROUND`): up to `rounds` turns its node took part in, then `FINAL`, and what it
+/// holds is the verdict's. Never a span of time: a marker the app never read (`UNSYNCED`), or its
+/// silence at the bound while it runs, is CANNOT MEASURE (ADR-018 §6).
+fn shown(
+    from: &mpsc::Receiver<String>,
+    seen: &Arc<Mutex<Vec<String>>>,
+    to: &mut std::process::ChildStdin,
+    (d, room, name): (&Daemon, &str, &str),
+    rounds: usize,
+) -> Shown {
+    let mut round = 0;
     while !seen.lock().unwrap().iter().any(|l| l == "DONE") {
         match from.recv_timeout(TIMEOUT) {
             Ok(line) => {
                 gone(&line, "DONE", seen);
                 if line.starts_with("ERROR") {
                     panic!("PRODUCT: a VoxFFI call failed in the Swift program: {line}");
+                }
+                if let Some(marker) = line.strip_prefix("UNSYNCED ") {
+                    panic!(
+                        "CANNOT MEASURE: the {name} app never read {marker:?}, the daemon's \
+                         message it was to read before looking again"
+                    );
+                }
+                if line.starts_with("SHORT") {
+                    if round < rounds {
+                        round += 1;
+                        let marker = format!("round {name} {round}");
+                        d.run(&["room", "post", room, &marker], "");
+                        writeln!(to, "ROUND {marker}").expect("APPARATUS: the program's stdin");
+                    } else {
+                        writeln!(to, "FINAL").expect("APPARATUS: the program's stdin");
+                    }
                 }
                 seen.lock().unwrap().push(line);
             }
@@ -3104,30 +3132,41 @@ fn shown(from: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>) -> Shown
 ///    waits on a person (`pending` 1, as many as `vox room session --json` shows waiting).
 /// 2. It pages the transcript (`sessionRead`, then `sessionReadOlder` while there is an older
 ///    page): every page bounded, more than one page, none catching up or hidden, the oldest saying
-///    no older entries remain, and the pages together give the whole Session line for line and in
-///    order, kind for kind, its waiting request as `vox room session --json` gives them.
+///    no older entries remain. The pages together hold the whole turn as it was staged, known
+///    apart from any rendering (the prompt, then every reply in order); and, checked apart, they
+///    give the Session line for line and in order, kind for kind, its waiting request as
+///    `vox room session --json` gives them.
 /// 3. Each entry's Details carry what `vox room session --details` shows under its line, the Bash
 ///    call's output among them.
 /// 4. The embedded node with read only, synced past the Session (it reads the daemon's message
 ///    posted after it), lists no Session and reads no entry of it.
 /// 5. An embedded node with drive whose key comes late (the late app: suspended, as a phone
 ///    suspends an app, before the daemon's person gives it drive, and resumed once the whole
-///    Session is written) pages the same set of lines. Their order after a late key is owned by
-///    #1670 (backfilled steps listed after newer ones), not asserted here.
+///    Session is written) pages every staged line and the same set of lines as the CLI. Their
+///    order after a late key is owned by #1670 (backfilled steps listed after newer ones), not
+///    asserted here.
+///
+/// Waiting is in turns, never in time: an app not yet shown what it waits for says so, and the
+/// daemon posts a round message the app reads before it looks again, up to as many rounds as
+/// recovering every line takes at most; then what it holds is judged. A hook still running at
+/// its bound, a message an app never reads, or silence at the bound is CANNOT MEASURE.
 ///
 /// Mutants, each run once: (1) `sessionsOpenPage` leaves out a Session that waits on a person
 /// (`node_sessions.rs`); (2) the embedded transcript says no page is older than the newest
-/// (`node_sessions.rs`); (3) the embedded transcript drops every entry's Details
-/// (`node_sessions.rs`); (4) the daemon's node releases the drive key to every trusted node
-/// (`drive_holders` in `vox-core/src/node/actor.rs`); (5) a skipped interval is kept only after a
-/// removal (`let gap = self.gap && restored;` in `pending_upgrade/page.rs`). Each is red PRODUCT
-/// on its own assertion.
+/// (`node_sessions.rs`); (2b) the Session renderer leaves out the turn's prompt (the `"user"`
+/// arm of `session_view::lines` skipped, so the CLI omits it too); (3) the embedded transcript
+/// drops every entry's Details (`node_sessions.rs`); (4) the daemon's node releases the drive key
+/// to every trusted node (`drive_holders` in `vox-core/src/node/actor.rs`); (5) a skipped interval
+/// is kept only after a removal (`let gap = self.gap && restored;` in `pending_upgrade/page.rs`).
+/// Each is red PRODUCT on its own assertion.
 #[test]
 #[ignore = "builds the xcframework, compiles Swift, runs a real daemon; CI runs it in release on macOS"]
 fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     use vox_core::node::ipc::{Frame, IpcClient, NodeSocket, Request};
     // More replies than one embedded transcript page holds (128 origins).
     const REPLIES: usize = 140;
+    // The turn's prompt, as the hook is given it.
+    const PROMPT: &str = "List the files, then make e1.";
     let tmp = tempfile::tempdir().unwrap();
     let harness = &harnesses().node;
     watchdog::arm();
@@ -3209,7 +3248,8 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     while !(posted_by(&driver_fp) && posted_by(&reader_fp)) {
         assert!(
             Instant::now() < until,
-            "PRODUCT (staging): the daemon's `vox room read` never showed both running apps' posts"
+            "CANNOT MEASURE: the daemon's `vox room read` had not shown both running apps' posts \
+             within {TIMEOUT:?}"
         );
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -3227,7 +3267,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         &work,
         session,
         "UserPromptSubmit",
-        serde_json::json!({ "prompt": "List the files, then make e1." }),
+        serde_json::json!({ "prompt": PROMPT }),
     );
     let ls = serde_json::json!({ "command": "ls", "description": "List the files" });
     hook_done(
@@ -3325,7 +3365,8 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         }
         assert!(
             Instant::now() < until,
-            "PRODUCT (staging): the daemon's `vox room session` never showed the request waiting: {lines:?}"
+            "CANNOT MEASURE: the daemon's `vox room session` had not shown the request waiting \
+             within {TIMEOUT:?}: {lines:?}"
         );
         std::thread::sleep(Duration::from_millis(250));
     };
@@ -3356,9 +3397,33 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     writeln!(to_driver, "1 {} {session} {marker}", cli.len()).unwrap();
     writeln!(to_late, "1 {} {session} {marker}", cli.len()).unwrap();
     writeln!(to_reader, "0 0 {session} {marker}").unwrap();
-    let driver = shown(&from_driver, &driver_seen);
-    let late = shown(&from_late, &late_seen);
-    let reader = shown(&from_reader, &reader_seen);
+    // Each app may take as many turns as recovering every line takes at most: one inventory turn
+    // per page of positions, twice, and one record turn per line (as H-27's proof counts them).
+    let rounds = {
+        use vox_core::node::channel::PRIVATE_PAGE_RECORDS;
+        2 * (cli.len() + 2).div_ceil(PRIVATE_PAGE_RECORDS) + cli.len() + 2
+    };
+    let driver = shown(
+        &from_driver,
+        &driver_seen,
+        &mut to_driver,
+        (&d, &room, "driver"),
+        rounds,
+    );
+    let late = shown(
+        &from_late,
+        &late_seen,
+        &mut to_late,
+        (&d, &room, "late"),
+        rounds,
+    );
+    let reader = shown(
+        &from_reader,
+        &reader_seen,
+        &mut to_reader,
+        (&d, &room, "reader"),
+        rounds,
+    );
     drop(asking);
     eprintln!(
         "daemon lists {row}; {waiting} waiting; CLI {} lines\nthe drive app listed {:?}, pages {:?}, {}\n\
@@ -3407,6 +3472,34 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         "PRODUCT: the transcript must come a bounded page at a time, more than one page for this \
          Session, the oldest saying nothing older remains, none catching up or hidden: {:?}",
         driver.pages
+    );
+    // The whole turn as it was staged, known apart from any rendering: the prompt, then every
+    // reply in order, each in an entry of its own.
+    let staged: Vec<String> = std::iter::once(PROMPT.to_owned())
+        .chain((1..=REPLIES).map(|n| format!("reply {n} of {REPLIES}")))
+        .collect();
+    let lines_of = |entries: &[serde_json::Value]| -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| e["line"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let mut at = 0;
+    let mut out_of_turn = Vec::new();
+    let driver_lines = lines_of(&driver.entries);
+    for text in &staged {
+        match driver_lines[at..]
+            .iter()
+            .position(|l| l.contains(text.as_str()))
+        {
+            Some(found) => at += found + 1,
+            None => out_of_turn.push(text.clone()),
+        }
+    }
+    assert!(
+        out_of_turn.is_empty(),
+        "PRODUCT: the embedded node's pages together must hold the whole turn as it was staged, \
+         the prompt then every reply in order; missing or out of order: {out_of_turn:?}"
     );
     let pick = |entries: &[serde_json::Value], key: &str| -> Vec<serde_json::Value> {
         entries.iter().map(|e| e[key].clone()).collect()
@@ -3458,11 +3551,17 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         lines.sort();
         lines
     };
+    let late_lines = lines_of(&late.entries);
+    let late_lacks: Vec<&String> = staged
+        .iter()
+        .filter(|text| !late_lines.iter().any(|l| l.contains(text.as_str())))
+        .collect();
     assert!(
-        bounded(&late.pages) && set(&late.entries) == set(&cli),
-        "PRODUCT: an embedded node with drive whose key came late must page the same set of lines \
-         as the daemon's `vox room session --json`, a bounded page at a time, none catching up or \
-         hidden: pages {:?}; it lacks {:?}",
+        bounded(&late.pages) && late_lacks.is_empty() && set(&late.entries) == set(&cli),
+        "PRODUCT: an embedded node with drive whose key came late must page every staged line and \
+         the same set of lines as the daemon's `vox room session --json`, a bounded page at a time, \
+         none catching up or hidden: pages {:?}; of the staged turn it lacks {late_lacks:?}; of the \
+         CLI's lines it lacks {:?}",
         late.pages,
         set(&cli)
             .into_iter()
