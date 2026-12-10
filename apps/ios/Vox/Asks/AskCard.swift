@@ -52,12 +52,18 @@ struct AskCard: View {
         return said
     }
 
+    @ViewBuilder private var marks: some View {
+        Text("Ask").eyebrow().secondaryText()
+        if forMe { Text("to you").eyebrow() }
+        if message.urgent { StateMark(kind: .attention, words: "urgent") }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
-            HStack(spacing: Space.s8) {
-                Text("Ask").eyebrow().secondaryText()
-                if forMe { Text("to you").eyebrow() }
-                if message.urgent { StateMark(kind: .attention, words: "urgent") }
+            // Side by side, or one above the other where they do not fit (Dynamic Type, IO-25).
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.s8) { marks }
+                VStack(alignment: .leading, spacing: Space.s4) { marks }
             }
             Text("from \(message.writer(me: me))")
                 .font(Theme.small).secondaryText()

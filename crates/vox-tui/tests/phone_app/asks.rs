@@ -35,6 +35,8 @@ const FOR_PHONE: &str = "Tag v0.5.0-beta.1 now, or wait for the device spike?";
 const FOR_OTHER: &str = "Did the nightly build pass?";
 /// What the person answers.
 const ANSWER: &str = "Wait for the device spike, then tag.";
+/// The daemon's sending session (`vox room post --session`).
+const SESSION: &str = "release-notes";
 /// What a room's row says while something waits on the person (`Rooms/RoomRow.swift`).
 const WAITING: &str = "waiting on you";
 
@@ -107,11 +109,33 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
     eprintln!("(4) the room's row, answered: {cleared}");
 }
 
-/// An ask saying `text`, posted by the daemon's node to `to`: its entry hash.
+/// An ask saying `text`, posted by the daemon's node to `to` from the session [`SESSION`], as a
+/// person posts one in their own terminal (a structured post names its sending session): its
+/// entry hash.
 fn ask(d: &Daemon, room: &str, to: &str, text: &str) -> String {
-    let posted = d.run(
-        &["room", "post", room, "--json", "--type", "ask", "--to", to, text],
-        "",
+    let mut post = d.command(&[
+        "room", "post", room, "--json", "--type", "ask", "--session", SESSION, "--to", to, text,
+    ]);
+    // No harness's own session marks: in a harness's environment the session is the harness's.
+    for mark in [
+        "VOX_SESSION",
+        "CODEX_THREAD_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "OPENCODE_SESSION_ID",
+        "PI_SESSION_ID",
+        "VOX_HARNESS",
+        "VOX_OPENCODE_WAKE_SOCKET",
+        "VOX_OPENCODE_MIRROR_SOCKET",
+    ] {
+        post.env_remove(mark);
+    }
+    let out = post.output().expect("APPARATUS: could not start vox room post");
+    let posted = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "PRODUCT (staging): `vox room post --type ask` failed: {posted}{}",
+        String::from_utf8_lossy(&out.stderr)
     );
     let row: serde_json::Value = serde_json::from_str(&posted).unwrap_or_else(|e| {
         panic!("PRODUCT (staging): `vox room post --type ask --json` said {posted:?}: {e}")
