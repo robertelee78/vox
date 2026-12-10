@@ -323,6 +323,12 @@ impl Keyring {
         &self.local_removals
     }
 
+    /// Undo the blacklisting [`Self::untrust`] and [`Self::set_capability`] record, for a change
+    /// the daemon made rather than the node's person (a phone approval's grant withdrawn).
+    pub fn forget_local_removal(&mut self, fingerprint: &Digest32) {
+        self.local_removals.remove(fingerprint);
+    }
+
     /// Whether the retained decision history has already been imported.
     #[must_use]
     pub fn local_history_imported(&self) -> bool {

@@ -19,6 +19,9 @@ pub(super) use startup::{
 enum PolicyWrite {
     Untrust {
         target: Digest32,
+        /// The node's person removed it; otherwise the daemon withdrew a grant it made, which
+        /// leaves no removal of the person's behind.
+        person: bool,
     },
     Managed {
         denied: Vec<Digest32>,
@@ -33,6 +36,7 @@ enum PolicyWrite {
 pub(super) enum Policy {
     Untrust {
         target: Digest32,
+        person: bool,
     },
     Managed(Managed),
     Grant {
@@ -67,8 +71,8 @@ pub(super) enum PolicyCompleted {
 impl Policy {
     pub(super) fn run(self, store: &Store, signer: &VaultRootSigner) -> PolicyCompleted {
         match self {
-            Self::Untrust { target } => {
-                PolicyCompleted::Saved(PolicyWrite::Untrust { target }.run(store, signer))
+            Self::Untrust { target, person } => {
+                PolicyCompleted::Saved(PolicyWrite::Untrust { target, person }.run(store, signer))
             }
             Self::ImportBlacklist { history } => {
                 PolicyCompleted::Saved(PolicyWrite::ImportBlacklist { history }.run(store, signer))
@@ -176,10 +180,14 @@ impl PolicyWrite {
         let mut newly = Vec::new();
         let mut changed_drive = Vec::new();
         let mut pending_changed = false;
+        let mut withdrawn = None;
         let (denied, grants, floor) = match self {
-            Self::Untrust { target } => {
+            Self::Untrust { target, person } => {
                 if !trust.is_trusted(&target) {
                     return Err(Error::Profile("identity is not trusted"));
+                }
+                if !person {
+                    withdrawn = Some(target);
                 }
                 (vec![target], Vec::new(), 0)
             }
@@ -205,6 +213,9 @@ impl PolicyWrite {
             changed_drive.push((target, trust.has_drive(&target)));
             trust.untrust(&target);
             removed.push(target);
+        }
+        if let Some(target) = withdrawn {
+            trust.forget_local_removal(&target);
         }
         for (target, alias, capability) in grants {
             locks.forget(&target);
@@ -682,6 +693,7 @@ pub(super) enum PolicyContinuation {
         lifetime: Lifetime,
         target: Digest32,
         alias: Option<String>,
+        person: bool,
     },
     Blacklist {
         lifetime: Lifetime,
@@ -719,6 +731,7 @@ pub(super) enum PolicyContinuation {
 pub(super) struct Untrust {
     pub(super) target: Digest32,
     pub(super) alias: Option<String>,
+    pub(super) person: bool,
 }
 
 impl PolicyContinuation {
@@ -833,12 +846,17 @@ impl Node {
                     lifetime,
                     target,
                     alias,
+                    person,
                 },
             ) => {
                 self.install_owned_policy(saved);
                 PolicyResume::Untrusted {
                     lifetime,
-                    operation: Untrust { target, alias },
+                    operation: Untrust {
+                        target,
+                        alias,
+                        person,
+                    },
                 }
             }
             (

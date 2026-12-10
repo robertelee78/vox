@@ -27,7 +27,7 @@ pub use diagnostics::{
 };
 mod pairing;
 mod phone;
-pub use phone::{ComputerPhone, PHONE_POLICY};
+pub use phone::{ComputerPhone, ComputerPhoneNode, PhoneApproval, PHONE_POLICY};
 mod publication_gate;
 mod removal;
 pub use pairing::{
@@ -1158,9 +1158,9 @@ pub(crate) struct State {
     aliases: BTreeMap<Digest32, BTreeMap<Digest32, String>>,
     selected: Option<Digest32>,
     selected_name: String,
-    /// Phones approved on this computer (ADR-057 IO-17), by fingerprint, with the name its
-    /// agent nodes give it. Local to this computer: never exchanged and no group policy.
-    phones: BTreeMap<Digest32, String>,
+    /// Phones approved on this computer (ADR-057 IO-17). Local to this computer: never
+    /// exchanged and no group policy.
+    phones: phone::Phones,
     binding_approvals: BTreeMap<Digest32, BindingApproval>,
     retired_groups: BTreeMap<Digest32, Enrollment>,
     /// Local room results: None is done; Some(creator) names missing removal authority.
@@ -1939,10 +1939,7 @@ impl State {
             e.array(2).bytes(event);
             choice.put(&mut e);
         }
-        e.array(self.phones.len());
-        for (phone, name) in &self.phones {
-            e.array(2).bytes(phone).text(name);
-        }
+        self.phones.put(&mut e);
         e.finish()
     }
     fn read(vault: Vec<u8>, body: &[u8]) -> Result<Self> {
@@ -2363,17 +2360,11 @@ impl State {
                 }
             }
         }
-        let mut phones = BTreeMap::new();
-        if fields >= 37 {
-            for _ in 0..count(&mut d)? {
-                arity(&mut d, 2)?;
-                let phone = digest(&mut d)?;
-                let name = d.text()?.to_owned();
-                if !super::presentation::safe_name(&name) || phones.insert(phone, name).is_some() {
-                    return Err(bad());
-                }
-            }
-        }
+        let phones = if fields >= 37 {
+            phone::Phones::read(&mut d)?
+        } else {
+            phone::Phones::default()
+        };
         d.finish()?;
         let mut s = Self {
             removal_choice,
@@ -4460,7 +4451,7 @@ impl Computer {
         let state = State {
             removal_choice: BTreeMap::new(),
             removal_pending: false,
-            phones: BTreeMap::new(),
+            phones: phone::Phones::default(),
             suppression: BTreeMap::new(),
             removal_done: BTreeMap::new(),
             removal_local: BTreeMap::new(),

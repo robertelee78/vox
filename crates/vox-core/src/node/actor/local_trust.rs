@@ -37,6 +37,27 @@ impl NodeHandle {
             .await
     }
 
+    /// Withdraw what a phone approval granted this node (ADR-057 IO-17): back to the read its
+    /// person had given (`keep_read`), or out of the keyring, with the lost drive's key turned
+    /// over as any loss of drive turns it (ADR-029 SC-2b). Not the person's removal: it leaves
+    /// nothing that stops a later grant.
+    pub async fn withdraw_phone(&self, fingerprint: Digest32, keep_read: bool) -> Outcome {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .net_tx
+            .send(NetEvent::WithdrawPhone {
+                fingerprint,
+                keep_read,
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return Outcome::Failed(Fault::Internal);
+        }
+        rx.await.unwrap_or(Outcome::Failed(Fault::Internal))
+    }
+
     async fn trust_by_daemon(
         &self,
         fingerprint: Digest32,

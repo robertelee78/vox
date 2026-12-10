@@ -260,6 +260,15 @@ impl From<core::ComputerBindingAction> for ComputerBindingAction {
         }
     }
 }
+/// One node's part in a phone approval: `granted`, `pending`, `needs-passphrase`, `failed`,
+/// `declined` or `personal`, and why.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ComputerPhoneNode {
+    pub node: String,
+    pub name: String,
+    pub state: String,
+    pub why: Option<String>,
+}
 /// A phone approved on this computer: its agent nodes grant it read and drive (ADR-057 IO-17).
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ComputerPhone {
@@ -267,6 +276,10 @@ pub struct ComputerPhone {
     pub fingerprint: String,
     /// The name the agent nodes give it.
     pub name: String,
+    /// The approval's generation on this computer.
+    pub generation: u64,
+    /// Each node of this computer: what it grants the phone, or why not yet.
+    pub nodes: Vec<ComputerPhoneNode>,
 }
 /// Public daemon-wide pairing state, independent of any selected chat node.
 #[derive(Debug, Clone, uniffi::Record)]
@@ -347,6 +360,17 @@ impl From<core::ComputerStatus> for ComputerStatus {
                 .map(|p| ComputerPhone {
                     fingerprint: p.fingerprint,
                     name: p.name,
+                    generation: p.generation,
+                    nodes: p
+                        .nodes
+                        .into_iter()
+                        .map(|n| ComputerPhoneNode {
+                            node: n.node,
+                            name: n.name,
+                            state: n.state,
+                            why: n.why,
+                        })
+                        .collect(),
                 })
                 .collect(),
             pending_nodes: v.pending_nodes,

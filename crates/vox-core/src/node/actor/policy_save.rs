@@ -186,7 +186,10 @@ impl Node {
         let managed = matches!(&policy, Policy::Managed(_));
         let needs_publication = matches!(&policy, Policy::Untrust { .. } | Policy::Grant { .. });
         let choice_target = match &policy {
-            Policy::Untrust { target } => Some(*target),
+            Policy::Untrust {
+                target,
+                person: true,
+            } => Some(*target),
             Policy::Grant { change, .. } if change.individual_choice() => Some(change.target()),
             _ => None,
         };
@@ -254,7 +257,19 @@ impl Node {
                             )?;
                         }
                     }
-                    Ok(policy.run(&save.store, save.signer.as_ref()))
+                    let completed = policy.run(&save.store, save.signer.as_ref());
+                    // A grant a phone approval made, changed by this node's person, is theirs
+                    // from now on: no withdrawal of the approval touches it.
+                    if let (Some(target), Some(node), Some(computer)) =
+                        (choice_target, node, computer.as_ref())
+                    {
+                        if matches!(&completed, PolicyCompleted::Saved(Ok(_))) {
+                            if let Err(error) = computer.phone_person_choice(node, target) {
+                                eprintln!("vox daemon: phone approval record not updated: {error}");
+                            }
+                        }
+                    }
+                    Ok(completed)
                 }))
                 .unwrap_or_else(|_| Err(Error::Profile("native policy worker stopped")));
                 Returned {
@@ -450,18 +465,22 @@ impl Node {
         reply: Reply,
     ) {
         self.publish().await;
-        let bases = self
-            .view_tx
-            .borrow()
-            .open_channels
-            .iter()
-            .flat_map(|room| {
-                room.offer_bases
-                    .iter()
-                    .filter(|basis| basis.member == operation.target)
-                    .map(|basis| (room.channel_id, *basis))
-            })
-            .collect();
+        // A grant the daemon withdrew leaves the person's offers as they were.
+        let bases = if operation.person {
+            self.view_tx
+                .borrow()
+                .open_channels
+                .iter()
+                .flat_map(|room| {
+                    room.offer_bases
+                        .iter()
+                        .filter(|basis| basis.member == operation.target)
+                        .map(|basis| (room.channel_id, *basis))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let decision = operation.alias.as_ref().map(|alias| {
             (
                 self.decisions.clone(),
@@ -471,9 +490,14 @@ impl Node {
                     by: operation.target,
                     alias: Some(alias.clone()),
                     decided: crate::node::decisions::Decided::Untrusted,
-                    why: "this node's person removed them from the keyring: they read \
-                      nothing new from it and reach none of its services"
-                        .to_owned(),
+                    why: if operation.person {
+                        "this node's person removed them from the keyring: they read \
+                         nothing new from it and reach none of its services"
+                    } else {
+                        "the daemon withdrew what this computer's phone approval granted: this \
+                         node may no longer grant the phone anything"
+                    }
+                    .to_owned(),
                     room: None,
                 },
             )
@@ -736,11 +760,15 @@ impl Node {
             journal,
         };
         self.begin_pending_policy(
-            Policy::Untrust { target },
+            Policy::Untrust {
+                target,
+                person: true,
+            },
             PolicyContinuation::Untrust {
                 lifetime,
                 target,
                 alias,
+                person: true,
             },
             Some(reply),
         )
@@ -842,6 +870,59 @@ impl Node {
                 name,
                 capability,
                 phone,
+            },
+            Some(reply),
+        )
+        .await;
+    }
+
+    /// Withdraw what a phone approval granted (ADR-057 IO-17): back to the read its person had
+    /// given (`keep_read`), or out of the keyring. Neither leaves a removal of the person's.
+    pub(super) async fn begin_owned_phone_withdrawal(
+        &mut self,
+        fingerprint: Digest32,
+        keep_read: bool,
+        reply: oneshot::Sender<Outcome>,
+    ) {
+        if !self.trust.has_drive(&fingerprint)
+            && (keep_read || !self.trust.is_trusted(&fingerprint))
+        {
+            let _ = reply.send(Outcome::Done);
+            return;
+        }
+        let lifetime = Lifetime {
+            save: None,
+            transition: None,
+            journal: None,
+        };
+        if keep_read {
+            self.begin_pending_policy(
+                Policy::Grant {
+                    change: trust_save::GrantChange::Narrow {
+                        target: fingerprint,
+                    },
+                    floor: 0,
+                },
+                PolicyContinuation::Grant {
+                    lifetime,
+                    source: GrantSource::PhoneNarrowed,
+                },
+                Some(reply),
+            )
+            .await;
+            return;
+        }
+        let alias = self.trust.petname(&fingerprint).map(str::to_owned);
+        self.begin_pending_policy(
+            Policy::Untrust {
+                target: fingerprint,
+                person: false,
+            },
+            PolicyContinuation::Untrust {
+                lifetime,
+                target: fingerprint,
+                alias,
+                person: false,
             },
             Some(reply),
         )
@@ -1050,7 +1131,7 @@ async fn finish_detached_policy(returned: Returned, reply: Reply) {
             Ok(PolicyCompleted::Saved(Ok(saved))),
             PolicyContinuation::Grant {
                 lifetime,
-                source: GrantSource::Local { .. },
+                source: GrantSource::Local { .. } | GrantSource::PhoneNarrowed,
             },
         ) if saved.grant.is_none() => {
             if let Some(reply) = reply {

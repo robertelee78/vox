@@ -16,6 +16,8 @@ pub(crate) enum GrantSource {
         capability: Capability,
         phone: bool,
     },
+    /// The daemon took back the drive a phone approval added to its person's read grant.
+    PhoneNarrowed,
 }
 
 impl Node {
@@ -207,6 +209,17 @@ impl Node {
                     },
                     capability.words()
                 ),
+                room: None,
+            }),
+            GrantSource::PhoneNarrowed => Some(crate::node::decisions::Decision {
+                asked: "to trust a phone approved on this computer",
+                by: grant.target,
+                alias: self.trust.petname(&grant.target).map(str::to_owned),
+                decided: crate::node::decisions::Decided::Trusted,
+                why: "the daemon withdrew the drive this computer's phone approval added: this \
+                      node may no longer grant the phone anything, and keeps the read its person \
+                      gave"
+                    .to_owned(),
                 room: None,
             }),
             GrantSource::Command(kind) => {

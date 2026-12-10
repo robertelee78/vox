@@ -282,6 +282,11 @@ passphrase; the computer commands start the daemon when needed. Run them in your
 not through an agent. Ready managed nodes apply the policy; Locked nodes need unlocking before
 they can apply it.
 
+Computer trust is protected by your login account on each computer, and by nothing more: any
+program running under that login can pair a computer or change computer trust just as you can,
+whether or not it uses the app or these commands. Vox accepts that boundary. If you do not want a
+program to be able to do this, run it under another login or in a container.
+
 Computer trust is an operator choice shared by the enrolled daemons. Either computer may create
 the pairing code: in Vox.app use Add Computer, or run `vox computer pair` on one computer and
 `vox computer pair` with that code on the other. If one is already enrolled and the other is individual, the
@@ -452,6 +457,34 @@ binding. No command guesses ownership from a name or copied fingerprint. If the 
 manager is lost, remove it first, then explicitly approve recovery on the destination with
 `vox computer binding recover` with the actual node fingerprint and the current destination
 frontier in `--confirm`. Recovery retains the old binding and removal evidence. If a node key was compromised, use a new node identity instead.
+
+### A phone (development build for v0.5.0)
+
+This section describes the development build for Vox v0.5.0, not v0.4.31. A phone running Vox
+is its own node. Approving it on a computer lets it read and drive that computer's agent nodes,
+the ones it has now and the ones it gets later. Drive shows the phone their private Session
+activity and lets it type into, interrupt and approve those Sessions in the rooms they share.
+The personal node, the one Vox.app is bound to, grants the phone nothing, and agent nodes still
+never drive each other. Approving joins no room and copies no passphrase.
+
+Run this in your own terminal with the fingerprint the phone shows, or use **Approve Phone…**
+under **Phones** in Vox.app's **My Computers**:
+
+```sh
+vox computer phone <phone-fingerprint> --name my-phone
+```
+
+Vox shows what approving gives the phone and asks you to confirm. Every agent node of this
+computer then grants the phone read and drive, including nodes made or made Ready later; the
+personal node grants it nothing. Approving a phone is computer trust, protected the same way: any
+program running under your login can approve a phone just as you can, and so give it drive over
+your agent nodes' private Session activity. If you do not want a program to be able to do this,
+run it under another login or in a container.
+
+`vox computer status` lists each approved phone with every node's state: `granted`, `pending`
+(the node is not Ready yet), `failed` with the reason, `declined` (that node's person removed the
+phone or kept it to read, which stands) or `personal`. If you bind Vox.app to another node, that
+node withdraws what the approval gave the phone and keeps any read you gave it yourself.
 
 ## Trust from the TUI
 

@@ -939,6 +939,7 @@ fn net_event_name(e: &NetEvent) -> &'static str {
         NetEvent::ConstructorPolicyFailed { .. } => "retiring a failed constructor policy",
         NetEvent::LocalTrustBlacklist(_) => "reading local trust removal decisions",
         NetEvent::TrustLocalNode { .. } => "applying the daemon's local trust policy",
+        NetEvent::WithdrawPhone { .. } => "withdrawing a phone approval's grant",
     }
 }
 
@@ -1402,6 +1403,13 @@ enum NetEvent {
         capability: crate::node::trust::Capability,
         /// The grant is to a phone approved on this computer (ADR-057 IO-17).
         phone: bool,
+        reply: oneshot::Sender<Outcome>,
+    },
+    /// Withdraw what a phone approval granted this node (ADR-057 IO-17); daemon-only.
+    WithdrawPhone {
+        fingerprint: Digest32,
+        /// Its person had given the phone read before the approval added drive.
+        keep_read: bool,
         reply: oneshot::Sender<Outcome>,
     },
     /// A held room's address was given again and a member answered there (V210-167).
@@ -13735,6 +13743,14 @@ impl Node {
                 reply,
             } => {
                 self.begin_owned_local_trust(fingerprint, name, capability, phone, reply)
+                    .await;
+            }
+            NetEvent::WithdrawPhone {
+                fingerprint,
+                keep_read,
+                reply,
+            } => {
+                self.begin_owned_phone_withdrawal(fingerprint, keep_read, reply)
                     .await;
             }
             NetEvent::MemberDialer(reply) => {

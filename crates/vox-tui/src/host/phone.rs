@@ -1,91 +1,314 @@
-//! A phone approved on this computer (ADR-057 IO-17): the daemon grants it read and drive from
-//! every Ready agent node, the ones attached now and the ones attached later. The personal node,
-//! the one Vox.app is bound to (`vox computer personal`), grants it nothing.
+//! A phone approved on this computer (ADR-057 IO-17, ruling R23): one computer-level trust
+//! relationship. The daemon grants the phone read and drive from every Ready agent node, the ones
+//! attached now and later. The personal node, the one Vox.app is bound to (`vox computer
+//! personal`), grants it nothing; a node that becomes personal, or a phone that turns out to be a
+//! node of this computer or of a paired one, has what the approval granted withdrawn. The
+//! approval's record (`vox_core::node::computer::PhoneApproval`) names every grant it made, so a
+//! withdrawal never touches one the node's person made.
 use super::*;
+use vox_core::node::api::NodeView;
+use vox_core::node::computer::{ComputerPhoneNode, ComputerStatus};
+
+/// What the phone passes could not do, kept while the daemon runs; one pass at a time.
+#[derive(Default)]
+pub(super) struct PhoneWork {
+    /// `(phone, node)`: why the last grant or withdrawal there failed.
+    failed: BTreeMap<(Digest32, Digest32), String>,
+    /// The policy revision at which the paired computers' nodes were last read, and those nodes.
+    paired: Option<(u64, BTreeSet<String>)>,
+}
+
+/// A Ready node of this daemon.
+struct Ready {
+    name: String,
+    node: Digest32,
+    handle: NodeHandle,
+    view: NodeView,
+}
+
+fn refused(why: impl Into<String>) -> DaemonFrame {
+    DaemonFrame::ComputerFailed(why.into())
+}
 
 impl Router {
-    /// Save the person's approval of `phone`, then apply it at once. Refuses a node of this
-    /// computer or of a paired computer: a phone given drive by every agent node must not be an
-    /// agent node itself (ADR-038 FX-3).
+    fn ready_nodes(&self) -> Vec<Ready> {
+        lock(&self.inner.slots)
+            .iter()
+            .filter_map(|(name, slot)| {
+                let Slot::Attached(a) = slot else {
+                    return None;
+                };
+                let view = a.handle.view();
+                if view.locked || view.locking {
+                    return None;
+                }
+                Some(Ready {
+                    name: name.as_str().to_owned(),
+                    node: view.identity.as_ref()?.fingerprint,
+                    handle: a.handle.clone(),
+                    view,
+                })
+            })
+            .collect()
+    }
+
+    /// Save the approval of `phone` and apply it at once. Refuses, changing nothing, a phone that
+    /// is a node of this computer or of a paired one: every agent node would drive it.
     pub(super) async fn approve_phone(&self, phone: &str, name: &str) -> DaemonFrame {
         let management = &self.inner.defaults.computer;
         let phone = match vox_core::node::link::fingerprint_input(phone, "phone fingerprint") {
             Ok(phone) => phone,
-            Err(e) => return DaemonFrame::ComputerFailed(e.to_string()),
+            Err(e) => return refused(e.to_string()),
         };
         if self.nodes().iter().any(|n| n.fingerprint == Some(phone)) {
-            return DaemonFrame::ComputerFailed(
-                "that fingerprint is a node of this computer, not a phone".into(),
-            );
+            return refused("that fingerprint is a node of this computer, not a phone");
         }
         let shown = vox_core::node::link::b32_encode(&phone);
-        let result = management.status().and_then(|status| {
-            if status.nodes.iter().any(|n| n.fingerprint == shown) {
-                return Err(vox_core::error::Error::Profile(
-                    "that fingerprint is a node of a paired computer, not a phone",
-                ));
+        match management.status() {
+            Ok(status) if status.nodes.iter().any(|n| n.fingerprint == shown) => {
+                return refused("that fingerprint is a node of a paired computer, not a phone");
             }
-            management.computer.approve_phone(phone, name)?;
-            management.status()
-        });
-        match result {
-            Ok(status) => {
-                if let Err(why) = self.reconcile_phones().await {
-                    eprintln!("vox daemon: phone approval waits: {why}");
-                }
+            Ok(_) => {}
+            Err(e) => return refused(e.to_string()),
+        }
+        let mut work = self.inner.phones.lock().await;
+        if let Err(e) = management.computer.approve_phone(phone, name) {
+            return refused(e.to_string());
+        }
+        if let Err(why) = self.reconcile_phones_with(&mut work).await {
+            eprintln!("vox daemon: phone approval waits: {why}");
+        }
+        match management.status() {
+            Ok(mut status) => {
+                self.describe_phones_with(&mut status, &work).await;
                 match serde_json::to_string(&status) {
                     Ok(json) => DaemonFrame::ComputerStatus(json),
-                    Err(e) => DaemonFrame::ComputerFailed(e.to_string()),
+                    Err(e) => refused(e.to_string()),
                 }
             }
-            Err(e) => DaemonFrame::ComputerFailed(e.to_string()),
+            Err(e) => refused(e.to_string()),
         }
     }
 
-    /// Every Ready node but the personal one grants each approved phone read and drive. A node
-    /// whose person removed the phone, or narrowed it to read, keeps that choice (ADR-031 LT-6).
-    /// A node that cannot grant yet does not hold up the others; the first reason is returned.
+    async fn grant_phone(&self, work: &mut PhoneWork, phone: Digest32, name: &str, r: &Ready) {
+        let had_read = r.view.trusted.iter().any(|(fp, _)| *fp == phone);
+        let why = match r.handle.trust_phone(phone, name.to_owned()).await {
+            Outcome::Done | Outcome::TrustedKeyPending
+                if r.handle.view().drive.contains(&phone) =>
+            {
+                match self
+                    .inner
+                    .defaults
+                    .computer
+                    .computer
+                    .phone_granted(phone, r.node, had_read)
+                {
+                    Ok(()) => None,
+                    Err(e) => Some(format!("the grant was made but not recorded: {e}")),
+                }
+            }
+            Outcome::Done | Outcome::TrustedKeyPending => {
+                Some("the node kept its person's choice and did not grant it".to_owned())
+            }
+            other => Some(other.to_string()),
+        };
+        match why {
+            None => {
+                work.failed.remove(&(phone, r.node));
+            }
+            Some(why) => {
+                eprintln!(
+                    "vox daemon: node {} did not grant the approved phone: {why}",
+                    r.name
+                );
+                work.failed.insert((phone, r.node), why);
+            }
+        }
+    }
+
+    async fn withdraw_phone(
+        &self,
+        work: &mut PhoneWork,
+        phone: Digest32,
+        had_read: bool,
+        r: &Ready,
+    ) {
+        match r.handle.withdraw_phone(phone, had_read).await {
+            Outcome::Done => {
+                work.failed.remove(&(phone, r.node));
+                if let Err(e) = self
+                    .inner
+                    .defaults
+                    .computer
+                    .computer
+                    .phone_released(phone, r.node)
+                {
+                    work.failed
+                        .insert((phone, r.node), format!("withdrawn but not recorded: {e}"));
+                }
+            }
+            other => {
+                let why = format!("withdrawal failed: {other}");
+                eprintln!("vox daemon: node {}: phone approval {why}", r.name);
+                work.failed.insert((phone, r.node), why);
+            }
+        }
+    }
+
+    /// Bring every Ready node in line with the approvals: grant where [`may_grant`] allows, and
+    /// withdraw what an approval granted from a node that may no longer grant it.
     pub(super) async fn reconcile_phones(&self) -> Result<(), String> {
-        let (phones, personal) = self.inner.defaults.computer.computer.phone_delegation();
-        if phones.is_empty() {
+        let mut work = self.inner.phones.lock().await;
+        self.reconcile_phones_with(&mut work).await
+    }
+
+    async fn reconcile_phones_with(&self, work: &mut PhoneWork) -> Result<(), String> {
+        let computer = &self.inner.defaults.computer.computer;
+        let (approvals, personal) = computer.phone_approvals();
+        if approvals.is_empty() {
             return Ok(());
         }
-        let mut first = Ok(());
-        for (name, handle) in self.attached_handles() {
-            let view = handle.view();
-            if view.locked || view.locking {
-                continue;
+        let here: BTreeSet<Digest32> = self.nodes().iter().filter_map(|n| n.fingerprint).collect();
+        let paired = if computer.grouped() {
+            let revision = computer.policy_revision();
+            if work.paired.as_ref().is_none_or(|(at, _)| *at != revision) {
+                let status = self
+                    .inner
+                    .defaults
+                    .computer
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                let nodes = status.nodes.into_iter().map(|n| n.fingerprint).collect();
+                work.paired = Some((revision, nodes));
             }
-            let Some(node) = view.identity.as_ref().map(|i| i.fingerprint) else {
-                continue;
-            };
-            if personal == Some(node) {
-                continue;
-            }
-            for (phone, phone_name) in &phones {
-                if *phone == node || view.drive.contains(phone) {
+            work.paired
+                .as_ref()
+                .map(|(_, nodes)| nodes.clone())
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
+        let ready = self.ready_nodes();
+        for (phone, approval) in approvals {
+            let is_node =
+                here.contains(&phone) || paired.contains(&vox_core::node::link::b32_encode(&phone));
+            for r in ready.iter().filter(|r| r.node != phone) {
+                if let Some(had_read) = approval.granted.get(&r.node) {
+                    if is_node || personal == Some(r.node) {
+                        self.withdraw_phone(work, phone, *had_read, r).await;
+                    }
                     continue;
                 }
-                let removed = match handle.local_trust_blacklist().await {
-                    Ok(Some(removed)) => removed,
-                    Ok(None) => continue,
+                if is_node || personal == Some(r.node) || r.view.drive.contains(&phone) {
+                    continue;
+                }
+                match r.handle.local_trust_blacklist().await {
+                    Ok(Some(removed)) if !removed.contains(&phone) => {
+                        self.grant_phone(work, phone, &approval.name, r).await;
+                    }
+                    Ok(_) => {}
                     Err(e) => {
-                        first = first.and(Err(format!("{name}: {e}")));
-                        continue;
+                        work.failed.insert((phone, r.node), e.to_string());
                     }
-                };
-                if removed.contains(phone) {
-                    continue;
                 }
-                match handle.trust_phone(*phone, phone_name.clone()).await {
-                    Outcome::Done | Outcome::TrustedKeyPending => {}
-                    other => {
-                        first =
-                            first.and(Err(format!("{name} could not trust {phone_name}: {other}")));
-                    }
+            }
+            if is_node {
+                let (now, _) = computer.phone_approvals();
+                let left = now
+                    .iter()
+                    .find(|(p, _)| *p == phone)
+                    .is_some_and(|(_, a)| !a.granted.is_empty());
+                if !left {
+                    computer.retire_phone(phone).map_err(|e| e.to_string())?;
+                    eprintln!(
+                        "vox daemon: approved phone {} is a node of this computer or of a paired one: its approval is withdrawn",
+                        approval.name
+                    );
                 }
             }
         }
-        first
+        match work.failed.values().next() {
+            Some(why) => Err(why.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Say, for each approved phone, what each node of this computer grants it, or why not yet.
+    pub(super) async fn describe_phones(&self, status: &mut ComputerStatus) {
+        let work = self.inner.phones.lock().await;
+        self.describe_phones_with(status, &work).await;
+    }
+
+    async fn describe_phones_with(&self, status: &mut ComputerStatus, work: &PhoneWork) {
+        let (approvals, personal) = self.inner.defaults.computer.computer.phone_approvals();
+        let ready = self.ready_nodes();
+        let nodes = self.nodes();
+        for shown in &mut status.phones {
+            let Some((phone, approval)) = approvals
+                .iter()
+                .find(|(p, _)| vox_core::node::link::b32_encode(p) == shown.fingerprint)
+            else {
+                continue;
+            };
+            shown.nodes.clear();
+            for info in &nodes {
+                let Some(node) = info.fingerprint.filter(|n| n != phone) else {
+                    continue;
+                };
+                let granted = approval.granted.contains_key(&node);
+                let r = ready.iter().find(|r| r.node == node);
+                let (state, why) = if let Some(why) = work.failed.get(&(*phone, node)) {
+                    ("failed", Some(why.clone()))
+                } else if personal == Some(node) {
+                    if granted {
+                        (
+                            "pending",
+                            Some("the personal node: what the approval granted is withdrawn once it is Ready".to_owned()),
+                        )
+                    } else {
+                        (
+                            "personal",
+                            Some(
+                                "the node Vox.app is bound to grants the phone nothing".to_owned(),
+                            ),
+                        )
+                    }
+                } else if let Some(r) = r {
+                    if r.view.drive.contains(phone) {
+                        if granted {
+                            ("granted", None)
+                        } else {
+                            ("granted", Some("its person granted it".to_owned()))
+                        }
+                    } else if matches!(
+                        r.handle.local_trust_blacklist().await,
+                        Ok(Some(removed)) if removed.contains(phone)
+                    ) {
+                        (
+                            "declined",
+                            Some("its person removed the phone or kept it to read".to_owned()),
+                        )
+                    } else {
+                        ("pending", Some("not applied yet".to_owned()))
+                    }
+                } else if granted {
+                    (
+                        "granted",
+                        Some("not Ready; it keeps what it granted".to_owned()),
+                    )
+                } else {
+                    (
+                        "pending",
+                        Some(format!("not Ready: it is applied when the node is made Ready (vox node attach {})", info.name)),
+                    )
+                };
+                shown.nodes.push(ComputerPhoneNode {
+                    node: vox_core::node::link::b32_encode(&node),
+                    name: info.name.as_str().to_owned(),
+                    state: state.to_owned(),
+                    why,
+                });
+            }
+        }
     }
 }

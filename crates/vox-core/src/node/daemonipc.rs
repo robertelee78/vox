@@ -294,7 +294,8 @@ pub enum DaemonRequest {
         node: String,
     },
     /// Approve a phone, after the person was shown [`crate::node::computer::PHONE_POLICY`]: this
-    /// computer's agent nodes, current and future, grant it read and drive (ADR-057 IO-17).
+    /// computer's agent nodes, current and future, grant it read and drive (ADR-057 IO-17). Like
+    /// every computer-trust request it is the login account's to make (ADR-035, ruling R23).
     ComputerPhone {
         /// The phone's full node fingerprint.
         phone: String,

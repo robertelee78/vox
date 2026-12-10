@@ -195,8 +195,9 @@ impl Account {
                 let out = child.wait_with_output().unwrap_or_else(|e| {
                     panic!("APPARATUS: collect timed-out shipped vox {args:?}: {e}")
                 });
+                // Still running is not a wrong answer (ADR-018 §6): the command was alive.
                 panic!(
-                    "PRODUCT: shipped `vox {}` was still running after its source-owned \
+                    "CANNOT MEASURE: shipped `vox {}` was still running after its source-owned \
                      {bound:?} {} contract; stdout: {}; stderr: {}",
                     args.join(" "),
                     if bound == PAIR_WITHIN {
@@ -1038,18 +1039,36 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
     close_expired_pairing();
 }
 
-/// ADR-057 IO-17, H-14 (#1631): one `vox computer phone` approves a phone on a computer. Its
-/// agent nodes, the ones it has and one made after the daemon restarts, grant the phone read and
-/// drive; the personal node, staged exactly as Vox.app saves its binding (`vox computer personal`
-/// and `app/node`), grants it nothing; and no agent node gets drive over another (ADR-038 FX-3).
-/// The phone is a node on a scratch account of its own, standing in for the iPhone's embedded
-/// node; the read trust it is to give the computer's nodes from one review (H-15) is typed here
-/// as `vox trust add`. The computer's keyrings are read within the source-owned
-/// `COMPUTER_CHANGE_SHOWN_WITHIN`; the phone's own Session listing (`can_drive`) has no product
-/// bound, so a give-up there with both daemons alive is CANNOT MEASURE.
-/// Mutants: drop the daemon's standing pass (`reconcile_phones` in `follow_local_trust`), so only
-/// the nodes Ready at approval grant: the later node's keyring assertion is red PRODUCT. Drop the
-/// personal node's skip in `reconcile_phones`: the personal keyring assertion is red PRODUCT.
+/// ADR-057 IO-17, H-14 (#1631): one `vox computer phone` approves a phone on a computer: one
+/// computer-level trust relationship (the decider's ruling R23). The phone is a node on a scratch
+/// account of its own, standing in for the iPhone's embedded node; the read trust it is to give
+/// the computer's nodes from one review (H-15) is typed here as `vox trust add`. Every verdict
+/// below reads what a finished command left: the keyring a node shows, the status the daemon gives
+/// and the decision it recorded, right after the command that made the change returned. Only the
+/// phone's Session listing waits on the network, and a give-up there with both daemons alive is
+/// CANNOT MEASURE.
+///
+/// Not a claim here, and not a gap: a program of the same login reaching the daemon's socket
+/// directly can approve a phone, as it can pair a computer. That is inside the stated boundary:
+/// ADR-035 says of computer trust "Its protection is the OS-account boundary; it does not protect
+/// against a copied data root or a compromised account", and the decider confirmed it for phone
+/// approval (rulings R23 and R24, 2026-12-10). The manual says so where it describes both.
+///
+/// 1. Declining the confirmation approves nothing, and a node of this computer is no phone.
+/// 2. Approving: the policy is shown before the person is asked; the agent nodes grant read and
+///    drive and the status and decision record say so; the personal node, staged exactly as
+///    Vox.app saves its binding (`vox computer personal` and `app/node`), grants nothing.
+/// 3. After a restart, agent nodes made later, one with no passphrase and one with one, grant
+///    when each is Ready, before its attach returns.
+/// 4. From the phone, every agent node's Session is drivable and the personal node's is not; no
+///    agent node gives another drive.
+/// 5. Vox.app bound to agent-one instead: agent-one withdraws what the approval gave the phone.
+///
+/// Mutants, each red PRODUCT on its own assertion: the refusal of a node of this computer as a
+/// phone dropped (claim 1); `reconcile_phones` dropped from the Ready attach (claim 3); the
+/// personal node's skip in `reconcile_phones_with` dropped (claim 2); the withdrawal there dropped
+/// (claim 5); `describe_phones_with` describing no node (claim 2, status); the decision's "phone
+/// approval" words changed (claim 2, decision).
 #[test]
 #[ignore = "real binaries with production Argon2id; run in release"]
 fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
@@ -1057,31 +1076,40 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
     watchdog::arm();
     let pc = Account::new();
     let phone = Account::new();
-    let names = ["personal", "agent-one", "agent-two", "agent-three"];
+    let names = [
+        "personal",
+        "agent-one",
+        "agent-two",
+        "agent-three",
+        "agent-four",
+    ];
     let mut fps: Vec<String> = names[..3].iter().map(|n| pc.make_node(n)).collect();
     let phone_fp = phone.make_node("phone");
     let attach = |a: &Account, node: &str| {
         let (ok, out, err) = a.run(&["node", "attach", node, "--passphrase-file", "-"], PASS);
-        assert!(ok, "APPARATUS: attach {node}: {out}{err}");
+        assert!(ok, "PRODUCT (staging): attach {node}: {out}{err}");
     };
     for name in &names[..3] {
         attach(&pc, name);
     }
     attach(&phone, "phone");
     // What Vox.app saves when the person binds it to their node (AppModel.remember).
-    computer(&pc, &["personal", names[0]]);
-    std::fs::create_dir_all(pc.cfg.join("app")).expect("APPARATUS: app choice directory");
-    std::fs::write(pc.cfg.join("app/node"), format!("{}\n", names[0]))
-        .expect("APPARATUS: saved personal-node choice");
+    let bind_app = |node: &str| {
+        computer(&pc, &["personal", node]);
+        std::fs::create_dir_all(pc.cfg.join("app")).expect("APPARATUS: app choice directory");
+        std::fs::write(pc.cfg.join("app/node"), format!("{node}\n"))
+            .expect("APPARATUS: saved personal-node choice");
+    };
+    bind_app(names[0]);
 
     // One room of the phone's, joined by every node of the computer.
     let room = make_room(&phone, "phone");
     let (ok, link, err) = phone.run(&["room", "link", &room, "--node", "phone"], "");
-    assert!(ok, "APPARATUS: the phone's room link: {err}");
+    assert!(ok, "PRODUCT (staging): the phone's room link: {err}");
     let link = link
         .lines()
         .find(|line| line.starts_with("vox://"))
-        .expect("APPARATUS: the phone printed no room link")
+        .expect("PRODUCT (staging): the phone printed no room link")
         .to_owned();
     let join = |node: &str, fp: &str| {
         let (ok, out, err) = pc.run(
@@ -1098,13 +1126,13 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
         );
         assert!(
             ok,
-            "APPARATUS: {node} could not join the phone's room: {out}{err}"
+            "PRODUCT (staging): {node} could not join the phone's room: {out}{err}"
         );
         let (ok, out, err) =
             phone.run(&["trust", "add", fp, "--name", node, "--node", "phone"], "");
         assert!(
             ok,
-            "APPARATUS: the phone could not trust {node} to read: {out}{err}"
+            "PRODUCT (staging): the phone could not trust {node} to read: {out}{err}"
         );
     };
     for (name, fp) in names.iter().zip(&fps) {
@@ -1123,22 +1151,54 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
             .lines()
             .any(|line| line.contains(fp) && line.contains("read + drive"))
     };
+    let approve = |fingerprint: &str, answer: &str| {
+        pc.run(
+            &["computer", "phone", fingerprint, "--name", "my-phone"],
+            answer,
+        )
+    };
+    // Each node's state for the phone, as `vox computer status --json` gives it.
+    let states = || {
+        let status = computer(&pc, &["status"]);
+        status["phones"]
+            .as_array()
+            .and_then(|phones| {
+                phones
+                    .iter()
+                    .find(|p| p["fingerprint"] == phone_fp.as_str())
+            })
+            .map(|p| {
+                p["nodes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|n| {
+                        (
+                            n["name"].as_str().unwrap_or_default().to_owned(),
+                            n["state"].as_str().unwrap_or_default().to_owned(),
+                        )
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+    };
+    let state_of = |node: &str| states().and_then(|s| s.get(node).cloned());
 
-    // A node of this computer is no phone: every other agent node would drive it.
-    let (ok, out, err) = pc.run(
-        &["computer", "phone", &fps[1], "--name", "not-a-phone"],
-        "y\n",
+    // 1. Declined, or not a phone: nothing is approved.
+    let (ok, out, err) = approve(&phone_fp, "n\n");
+    assert!(
+        !ok && states().is_none() && !ring(names[1]).contains(&phone_fp),
+        "PRODUCT: a declined approval approved the phone: {out}{err}; {}",
+        ring(names[1])
     );
+    let (ok, out, err) = approve(&fps[1], "y\n");
     assert!(
         !ok && err.contains("is a node of this computer"),
         "PRODUCT: an agent node was approved as a phone: {out}{err}"
     );
 
-    let (ok, out, err) = pc.run(
-        &["computer", "phone", &phone_fp, "--name", "my-phone"],
-        "y\n",
-    );
-    let approved = Instant::now();
+    // 2. Approving.
+    let (ok, out, err) = approve(&phone_fp, "y\n");
     assert!(ok, "PRODUCT: vox computer phone failed: {out}{err}");
     let told = err.find(PHONE_POLICY);
     let asked = err.find("Approve this phone?");
@@ -1146,23 +1206,27 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
         told.zip(asked).is_some_and(|(told, asked)| told < asked),
         "PRODUCT: the person was not told what drive gives the phone before approving: {err}"
     );
+    let now = states();
     assert!(
-        computer(&pc, &["status"])["phones"]
-            .to_string()
-            .contains(&phone_fp),
-        "PRODUCT: computer status does not show the approved phone"
+        now.as_ref().is_some_and(|s| {
+            s.get(names[1]).map(String::as_str) == Some("granted")
+                && s.get(names[2]).map(String::as_str) == Some("granted")
+                && s.get(names[0]).map(String::as_str) == Some("personal")
+        }),
+        "PRODUCT: computer status does not say which nodes granted the approved phone: {now:?}"
     );
     for node in &names[1..3] {
         assert!(
-            wait_until(
-                (approved + CHANGE_SHOWN_WITHIN).saturating_duration_since(Instant::now()),
-                || drives(node, &phone_fp)
-            ),
-            "PRODUCT: agent node {node} did not grant the approved phone read and drive within \
-             COMPUTER_CHANGE_SHOWN_WITHIN ({CHANGE_SHOWN_WITHIN:?}): {}",
+            drives(node, &phone_fp),
+            "PRODUCT: agent node {node} did not grant the approved phone read and drive: {}",
             ring(node)
         );
     }
+    assert!(
+        !ring(names[0]).contains(&phone_fp),
+        "PRODUCT: the personal node, the one Vox.app is bound to, granted the phone: {}",
+        ring(names[0])
+    );
     let (ok, out, err) = pc.run(&["decisions", "--node", names[1], "--json"], "");
     assert!(
         ok && out.contains("phone approval"),
@@ -1170,7 +1234,7 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
          phone approval: {out}{err}"
     );
 
-    // Later: the daemon restarts, and an agent node made afterwards grants without approval.
+    // 3. Later: the daemon restarts, and agent nodes are made afterwards.
     stop_pid(
         pc.lock_pid()
             .expect("APPARATUS: the computer's scratch daemon"),
@@ -1178,22 +1242,43 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
     for name in &names[..3] {
         attach(&pc, name);
     }
-    let late = names[3];
-    fps.push(pc.make_node(late));
-    attach(&pc, late);
-    let ready = Instant::now();
-    assert!(
-        wait_until(
-            (ready + CHANGE_SHOWN_WITHIN).saturating_duration_since(Instant::now()),
-            || drives(late, &phone_fp)
-        ),
-        "PRODUCT: {late}, made after the approval, did not grant the phone read and drive within \
-         COMPUTER_CHANGE_SHOWN_WITHIN ({CHANGE_SHOWN_WITHIN:?}) of being Ready: {}",
-        ring(late)
+    let (ok, out, err) = pc.run_env(
+        &["id", "--node", names[3]],
+        "",
+        &[("VOX_IDENTITY_PASSPHRASE", "")],
     );
-    join(late, &fps[3]);
+    assert!(ok, "PRODUCT (staging): vox id for {}: {out}{err}", names[3]);
+    fps.push(out.trim().to_owned());
+    let empty = pc._tmp.path().join("empty-passphrase");
+    std::fs::write(&empty, "\n").expect("APPARATUS: empty passphrase file");
+    let empty = empty.to_str().expect("APPARATUS: UTF-8 path").to_owned();
+    let (ok, out, err) = pc.run(
+        &["node", "attach", names[3], "--passphrase-file", &empty],
+        "",
+    );
+    assert!(ok, "PRODUCT (staging): attach {}: {out}{err}", names[3]);
+    assert!(
+        drives(names[3], &phone_fp) && state_of(names[3]).as_deref() == Some("granted"),
+        "PRODUCT: {}, made after the approval with no passphrase, did not grant the phone read \
+         and drive when it was Ready: {}; {:?}",
+        names[3],
+        ring(names[3]),
+        states()
+    );
+    fps.push(pc.make_node(names[4]));
+    attach(&pc, names[4]);
+    assert!(
+        drives(names[4], &phone_fp) && state_of(names[4]).as_deref() == Some("granted"),
+        "PRODUCT: {}, made after the approval with a passphrase, did not grant the phone read \
+         and drive when it was Ready: {}; {:?}",
+        names[4],
+        ring(names[4]),
+        states()
+    );
+    join(names[3], &fps[3]);
+    join(names[4], &fps[4]);
 
-    // Each node of the computer opens a Session in the room, as its harness's hook does.
+    // 4. Each node of the computer opens a Session in the room, as its harness's hook does.
     for (n, name) in names.iter().enumerate() {
         let session = format!("14141414-aaaa-4bbb-8ccc-00000000000{n}");
         let transcript = pc._tmp.path().join(format!("{name}.jsonl"));
@@ -1223,12 +1308,10 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
         let output = hook.wait_with_output().expect("APPARATUS: Session hook");
         assert!(
             output.status.success(),
-            "APPARATUS: {name}'s Session hook failed: {}",
+            "PRODUCT (staging): {name}'s Session hook failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
-
-    // From the phone: it may drive every agent node's Session, old and new.
     let listed = || {
         let (ok, out, err) = phone.run(
             &["room", "sessions", &room, "--json", "--node", "phone"],
@@ -1273,11 +1356,6 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
         !drivable(&rows, &fps[0]),
         "PRODUCT: the phone may drive the personal node's Session: {rows:?}"
     );
-    assert!(
-        !ring(names[0]).contains(&phone_fp),
-        "PRODUCT: the personal node, the one Vox.app is bound to, granted the phone: {}",
-        ring(names[0])
-    );
     for (i, node) in names.iter().enumerate().skip(1) {
         for (j, other) in fps.iter().enumerate().skip(1) {
             assert!(
@@ -1288,6 +1366,15 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
             );
         }
     }
+
+    // 5. Vox.app bound to agent-one: it may no longer grant the phone anything.
+    bind_app(names[1]);
+    assert!(
+        !ring(names[1]).contains(&phone_fp) && state_of(names[1]).as_deref() == Some("personal"),
+        "PRODUCT: agent-one, now the node Vox.app is bound to, kept the phone's grant: {}; {:?}",
+        ring(names[1]),
+        states()
+    );
 }
 
 /// #799 extends the same real account/keyring/room journey: computer mode is explicit, consumes

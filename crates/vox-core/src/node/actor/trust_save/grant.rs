@@ -20,6 +20,10 @@ pub(crate) enum GrantChange {
         name: String,
         capability: Capability,
     },
+    /// The daemon takes back the drive a phone approval added to a read grant its person made.
+    Narrow {
+        target: Digest32,
+    },
 }
 impl GrantChange {
     pub(in crate::node::actor) fn target(&self) -> Digest32 {
@@ -27,7 +31,8 @@ impl GrantChange {
             Self::Trust { target, .. }
             | Self::Capability { target, .. }
             | Self::Rename { target, .. }
-            | Self::Local { target, .. } => *target,
+            | Self::Local { target, .. }
+            | Self::Narrow { target } => *target,
         }
     }
     pub(in crate::node::actor) fn individual_choice(&self) -> bool {
@@ -51,7 +56,10 @@ pub(super) fn run(
     let target = change.target();
     let was = trust.is_trusted(&target);
     let had_drive = trust.has_drive(&target);
-    let capability_only = matches!(&change, GrantChange::Capability { .. });
+    let capability_only = matches!(
+        &change,
+        GrantChange::Capability { .. } | GrantChange::Narrow { .. }
+    );
     match change {
         GrantChange::Trust {
             petname,
@@ -104,6 +112,19 @@ pub(super) fn run(
             }
             let name = trust.petname(&target).unwrap_or(&name).to_owned();
             trust.trust_as(target, &name, capability)?;
+        }
+        GrantChange::Narrow { .. } => {
+            if !trust.has_drive(&target) {
+                return Ok(PolicySaved {
+                    trust,
+                    incarnation: loaded,
+                    removed: Vec::new(),
+                    changed_drive: Vec::new(),
+                    grant: None,
+                });
+            }
+            trust.set_capability(&target, Capability::Read);
+            trust.forget_local_removal(&target);
         }
     }
     // The stamp and keyring cannot be separated by a crash. Read order and locks only AFTER

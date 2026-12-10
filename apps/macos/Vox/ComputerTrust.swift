@@ -522,8 +522,12 @@ struct ComputerTrustView: View {
                 Text(phone.name).font(.headline)
                 Text(phone.fingerprint).font(Theme.mono).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Approved · agent nodes grant read and drive once Ready; your node grants nothing")
-                    .secondaryText()
+                ForEach(phone.nodes, id: \.node) { node in
+                    Text(node.name + " · " + node.state + (node.why.map { ": " + $0 } ?? ""))
+                        .secondaryText()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("computer-phone-node-" + node.node)
+                }
             }
             .accessibilityIdentifier("computer-phone-" + phone.fingerprint)
         }
