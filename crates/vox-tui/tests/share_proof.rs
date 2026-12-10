@@ -13,13 +13,14 @@
 //! her daemon, the command that shared it long gone. mallory is in the same room and is not
 //! trusted: she can neither read the announcement nor open the service, and her attempts are not
 //! fetches. A share alice addresses to carol is pulled by carol's node, and shows on bob as a card
-//! naming carol until bob pulls it with `vox room get`. After three fetches (`--count 3`) the daemon stops serving it by itself, and a late pull is told
-//! the offer is gone. A folder of ten files is shared listed, not packed (ADR-028 F-8): bob's first
+//! naming carol until bob pulls it with `vox room get`. After three fetches (`--count 3`) the daemon
+//! stops serving it by itself, and a late pull is told it may be gone. A folder of ten files is
+//! shared listed, not packed (ADR-028 F-8): bob's first
 //! get fetches all ten; after one changes and alice shares it again, his get fetches that one
 //! alone; a file he changed in his copy is kept and said to be; a get cut short with two of six
 //! large files landed resumes with the other four; a folder of more than 100,000 files is refused.
 //! After `vox share
-//! stop` a pull is told it is gone. A share alice leaves behind when she leaves the room ends.
+//! stop` a pull is told it may be gone. A share alice leaves behind when she leaves the room ends.
 //!
 //! The folder is shared as a reply to the report's announcement (`--re`): it carries that entry
 //! and spends a hop of its budget, as a `vox room post` reply does (ADR-020 §9).
@@ -945,16 +946,18 @@ fn a_share_is_pulled_by_the_trusted_and_by_nobody_else() {
         ended,
         "PRODUCT: the daemon must stop serving the share by itself after --count 3"
     );
-    let gone = |ok: bool, said: &str, name: &str| {
-        !ok && said.contains(&format!("the offer of {name} is gone"))
-            && said.contains("no longer serves it")
+    let unavailable = |ok: bool, said: &str, name: &str| {
+        !ok && said.contains(name)
+            && said.contains("refused to serve it to this node")
+            && said.contains("may be gone")
             && !said.contains("reset by peer")
+            && !said.contains("is gone")
     };
     assert!(
-        gone(late_ok, &late_said, "report.bin"),
-        "PRODUCT: a collector of an offer whose share has ended must be told the offer is gone \
-         (ADR-020 11.8), not a transport error; bob's `vox room get` said (ok {late_ok}): \
-         {late_said}"
+        unavailable(late_ok, &late_said, "report.bin"),
+        "PRODUCT: a collector of an ended share must hear the host's refusal and that the offer \
+         may be gone, not an unproved cause or a transport error; bob's `vox room get` said \
+         (ok {late_ok}): {late_said}"
     );
     let folder_env = folder_row.map(|r| r["envelope"].clone());
     assert!(
@@ -1021,14 +1024,14 @@ fn a_share_is_pulled_by_the_trusted_and_by_nobody_else() {
         "PRODUCT: `vox share stop` must stop the folder share; it said: {stop_said}"
     );
     assert!(
-        gone(stopped_get_ok, &stopped_get_said, "photos"),
-        "PRODUCT: a pull after `vox share stop` must be told the offer is gone; bob's `vox room \
-         get` said (ok {stopped_get_ok}): {stopped_get_said}"
+        unavailable(stopped_get_ok, &stopped_get_said, "photos"),
+        "PRODUCT: a pull after `vox share stop` must explain that the refused offer may be gone; \
+         bob's `vox room get` said (ok {stopped_get_ok}): {stopped_get_said}"
     );
     assert!(
-        left_ended && gone(after_leave_ok, &after_leave_said, "notes.txt"),
+        left_ended && unavailable(after_leave_ok, &after_leave_said, "notes.txt"),
         "PRODUCT: leaving the room must end the share (ended {left_ended}); bob's `vox room get` \
-         after alice left said (ok {after_leave_ok}): {after_leave_said}"
+         after alice left must explain its refusal, and said (ok {after_leave_ok}): {after_leave_said}"
     );
     drop((alice, bob, mallory, carol, anchor));
 }
@@ -1153,4 +1156,118 @@ fn the_last_fetch_is_delivered_before_the_share_ends() {
         "PRODUCT: the daemon must still stop serving the share by itself after --count 2"
     );
     drop((alice, bob, anchor));
+}
+
+/// A readable announcement is not current access: removing bob's trust leaves carol's access
+/// intact. A stopped share produces the same uniform dial refusal, not evidence of its cause.
+#[test]
+#[ignore = "an anchor, three scratch daemons and typed trust changes; run in release"]
+fn a_share_refusal_does_not_mistake_withdrawn_trust_for_a_gone_offer() {
+    watchdog::arm();
+    let tmp = tempfile::tempdir().expect("APPARATUS: tempdir").keep();
+    eprintln!("[proof] retained scratch profiles: {}", tmp.display());
+    let anchor_dir = tmp.join("anchor");
+    std::fs::create_dir_all(anchor_dir.join("cfg")).expect("APPARATUS: anchor config");
+    let mut anchor = VoxProc::spawn(
+        "anchor",
+        &anchor_dir,
+        &args(&["node", "--listen", "127.0.0.1:0"]),
+    );
+    let spec = anchor
+        .expect_line("an --anchor spec", |l| {
+            l.trim_start().contains("@/ip4/127.0.0.1/udp/")
+        })
+        .trim()
+        .to_owned();
+    let mut alice = member(&tmp, "alice");
+    let mut bob = member(&tmp, "bob");
+    let mut carol = member(&tmp, "carol");
+    alice.trust(&bob, "bob");
+    alice.trust(&carol, "carol");
+    bob.trust(&alice, "alice");
+    carol.trust(&alice, "alice");
+    for m in [&mut alice, &mut bob, &mut carol] {
+        m.start(&spec);
+    }
+    let (ok, out, err) = vox(
+        &alice.dir,
+        &[
+            "room",
+            "create",
+            "--passphrase-file",
+            "-",
+            "--name",
+            "files",
+        ],
+        Some(&format!("{ROOM_PASS}\n")),
+    );
+    assert!(ok, "PRODUCT (staging): create files: {out}{err}");
+    let (ok, list) = alice.run(&["room", "list"]);
+    assert!(ok, "PRODUCT (staging): list files: {list}");
+    let room = list
+        .lines()
+        .find(|l| l.split_whitespace().nth(1) == Some("files"))
+        .and_then(|l| l.split_whitespace().next())
+        .expect("PRODUCT (staging): files must be listed")
+        .to_owned();
+    let (ok, link, err) = vox(&alice.dir, &["room", "link", &room], None);
+    assert!(ok, "PRODUCT (staging): link files: {link}{err}");
+    for who in [&bob, &carol] {
+        let (ok, out, err) = vox(
+            &who.dir,
+            &["room", "join", "--passphrase-file", "-", link.trim()],
+            Some(&format!("{ROOM_PASS}\n")),
+        );
+        assert!(ok, "PRODUCT (staging): {} joins: {out}{err}", who.name);
+    }
+    let file = tmp.join("still-shared.txt");
+    let payload = b"still shared with carol after bob loses access";
+    std::fs::write(&file, payload).expect("APPARATUS: write shared file");
+    let (ok, said) = alice.run(&["share", &room, file.to_str().unwrap(), "--to", "carol"]);
+    assert!(ok, "PRODUCT (staging): share: {said}");
+    let tag = tag_of(&said);
+    bob.sees(&room, "still-shared.txt");
+    carol.sees(&room, "still-shared.txt");
+    let (ok, said) = alice.run(&["trust", "remove", &bob.fp]);
+    assert!(ok, "PRODUCT (staging): remove bob's trust: {said}");
+    let (bob_ok, bob_said) = bob.run(&["room", "get", &room, &tag]);
+    let (carol_ok, carol_said) = carol.run(&["room", "get", &room, &tag]);
+    eprintln!(
+        "[proof] bob after trust removal (ok {bob_ok}): {bob_said}\n\
+         [proof] carol still collects (ok {carol_ok}): {carol_said}"
+    );
+    assert!(
+        carol_ok
+            && arrives(
+                &files_of(&carol, &room).join("still-shared.txt"),
+                &sha(payload),
+                TIMEOUT
+            ),
+        "PRODUCT: alice must still serve carol after removing bob's trust: {carol_said}"
+    );
+    assert!(
+        !bob_ok
+            && bob_said.contains("withdrew trust")
+            && !bob_said.contains("is gone")
+            && !bob_said.contains("no longer serves it")
+            && !bob_said.contains("share it again"),
+        "PRODUCT: bob must hear the authenticated trust withdrawal, not a gone offer or advice \
+         to reshare while carol still collects it; bob's get \
+         (ok {bob_ok}) said: {bob_said}"
+    );
+    // Stop the actual offer. Carol still has trust, but a dial refusal does not prove why.
+    let (ok, said) = alice.run(&["share", "stop", &room, &tag]);
+    assert!(ok, "PRODUCT (staging): stop the actual offer: {said}");
+    let (ok, said) = carol.run(&["room", "get", &room, &tag]);
+    eprintln!("[proof] carol after actual stop (ok {ok}): {said}");
+    assert!(
+        !ok && said.contains("refused to serve it to this node")
+            && said.contains("may be gone")
+            && !said.contains("is gone")
+            && !said.contains("withdrew trust")
+            && !said.contains("share it again"),
+        "PRODUCT: a uniform refusal of the stopped offer must explain possible disappearance \
+         without inventing withdrawn trust or a known cause; carol's get (ok {ok}) said: {said}"
+    );
+    drop((alice, bob, carol, anchor));
 }

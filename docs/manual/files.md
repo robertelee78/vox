@@ -99,8 +99,10 @@ the sharer stops serving it. Copies put elsewhere with `--dir` or `--out` stay.
 
 ## When a pull fails
 
-- `the offer of report.txt is gone: robertGPT no longer serves it`: the sharer stopped. Ask them to
-  share it again.
+- `withdrew trust in this node`: the sharer's signed withdrawal has reached your node. The old
+  announcement stays readable, but does not grant access. Speak with the sharer about access.
+- `refused to serve it to this node`: the offer may be gone, your node may no longer have access,
+  or the service may not have answered. Ask the sharer whether it is still available to you.
 - `the offer of report.txt cannot be collected now`, with a reason: the sharer cannot be reached
   now.
 - A share from a node not in your keyring is not pulled by itself. Trust the node, or pull the one

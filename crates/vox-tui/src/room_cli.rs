@@ -4897,10 +4897,9 @@ async fn board_page(
 //     collector may find the offer gone. It is then told so, which is better than a
 //     reference that silently resolves to nothing.
 //
-// **Nobody is granted anything.** Reach is gated on the offering node's trust
-// keyring plus room authorship, and reading the announcement requires exactly the
-// same ring entry — so the audience of the announcement *is* the audience of the
-// transfer, by construction rather than by coincidence.
+// **Nobody is granted anything.** Reach is gated on the offering node's current trust
+// keyring plus room authorship. A readable announcement proves past access, not current
+// trust: it remains readable after the sharer withdraws trust (ADR-055).
 //
 // The hash earns its place for a reason unrelated to secrecy: `cat | nc` **truncates
 // silently**. The connection drops, the receiver gets a partial file, and `nc` exits
@@ -5348,16 +5347,17 @@ async fn collect_offer(
         })
         .await;
     match result {
-        // **An offer its sharer no longer serves is gone, and is said to be** (ADR-020 11.8): the
-        // announcement stays on the log, the bytes were live only while it was shared. A transfer
-        // the sharer refused says that, not the socket's error ("Connection reset by peer"). One
-        // that sent the wrong bytes says that, whatever the node said.
+        // Say what the node knows about the refusal, not the socket's error ("Connection reset
+        // by peer"). Reading an announcement does not establish current access (ADR-055).
+        // One that sent the wrong bytes says that, whatever the node said.
         Err(e)
             if !e.to_string().contains("announced")
                 && !e.to_string().contains("profile directory") =>
         {
             match events.as_mut() {
-                Some(ev) => Err(why_not_collected(ev, offer, started).await.unwrap_or(e)),
+                Some(ev) => Err(why_not_collected(client, ev, channel_id, offer, started)
+                    .await
+                    .unwrap_or(e)),
                 None => Err(e),
             }
         }
@@ -5534,9 +5534,15 @@ async fn collect_folder(
                     e
                 } else {
                     match events.as_mut() {
-                        Some(ev) => why_not_collected(ev, offer, !done.fetched.is_empty())
-                            .await
-                            .unwrap_or(e),
+                        Some(ev) => why_not_collected(
+                            client,
+                            ev,
+                            channel_id,
+                            offer,
+                            !done.fetched.is_empty(),
+                        )
+                        .await
+                        .unwrap_or(e),
                         None => e,
                     }
                 },
@@ -5562,23 +5568,18 @@ async fn collect_folder(
     Ok(())
 }
 
-/// What the node said about a transfer of `offer` that failed, within a moment of it: the
-/// sharer withdrew it mid-transfer (the transfer's stream was reset; this says why), refused it
-/// (it no longer serves the offer: this node reads the announcement, so the sharer trusted it),
-/// or could not be reached. `None` if it said none of these.
+/// Explain a failed transfer from the node's refusal and existing authenticated consent facts.
+/// A signed withdrawal can name withdrawn trust. A uniform host refusal cannot distinguish a
+/// missing offer from withdrawn access or a service that did not answer (ADR-017 3.7, 10.6).
+/// Even a live stream reset establishes withdrawn access, not that the offer ended for everyone.
 ///
-/// **The words follow the cause, not the first refusal heard.** A transfer cut mid-way is
-/// retried, and the host refuses the retry once the offer is gone: that refusal can arrive before
-/// the one saying the host withdrew access, and the person was told the offer "is gone" rather
-/// than "withdrawn while it was being collected" (2 of 30 transfers). So every refusal for the
-/// offer within the moment is read, and the withdrawal, which explains the others, wins. And the
-/// host does not always say it withdrew access: a cut that lands early ends the transfer some
-/// other way, and the one refusal heard is the retry's. A refusal of a transfer that had `started`
-/// (some of the offer came) is said as what is known, never as a withdrawal: it stopped partway,
-/// served to this node no more, for the host's own reason, which may be the sharer stopping it, its count or time
-/// running out, its trust in this node ending, or a restart without it.
+/// Read every refusal within a moment: a retry's generic denial can precede the reset's more
+/// specific withdrawal. Neither a readable old announcement nor some bytes received establishes
+/// that the sharer still trusts this node (ADR-055).
 async fn why_not_collected(
+    client: &mut IpcClient,
     events: &mut IpcClient,
+    channel_id: Digest32,
     offer: &Offer,
     started: bool,
 ) -> Option<AppError> {
@@ -5601,28 +5602,48 @@ async fn why_not_collected(
             other.get_or_insert(reason);
         }
     }
+    let trust_withdrawn = if withdrew.is_some() || refused.is_some() {
+        // Absence of consent is not a withdrawal: only the existing signed-withdrawal
+        // projection establishes it. Failure to obtain that evidence leaves the reason unknown.
+        match client
+            .exchange(&vox_core::node::snapshot::request_body())
+            .await
+        {
+            Ok(reply) => vox_core::node::snapshot::NodeSnapshot::from_bytes(&reply)
+                .ok()
+                .flatten()
+                .filter(|snap| snap.me == client.me())
+                .and_then(|snap| snap.open.into_iter().find(|r| r.channel_id == channel_id))
+                .is_some_and(|room| room.withdrawn.contains(&offer.author)),
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
     let who = crate::ident::name_of(&offer.author);
-    Some(AppError::Usage(if let Some(reason) = withdrew {
-        // Reached, and serving it a moment ago: the sharer stopped sharing mid-transfer.
+    Some(AppError::Usage(if trust_withdrawn {
         format!(
-            "the offer of {} was withdrawn while it was being collected: {who} stopped sharing it \
-             ({reason}). The file is served only while {who} shares it; ask them to share it again",
+            "the offer of {} cannot be collected: {who} withdrew trust in this node. \
+             The announcement remains readable, but it does not grant access to the file",
             offer.name
         )
-    } else if let Some(reason) = refused.as_ref().filter(|_| started) {
-        // Served a moment ago, refused now: all that is known is that it stopped being served to
-        // this node partway. The sharer may have stopped sharing it, or its count or time may
-        // have run out, or it may no longer trust this node, or it restarted without it: the
-        // host's own reason says which.
+    } else if let Some(reason) = withdrew {
         format!(
-            "the offer of {} stopped partway: {who} stopped serving it to this node ({reason}). \
-             The file is served only while {who} shares it with you; ask them to share it again",
+            "access to the offer of {} was withdrawn while it was being collected: \
+             {who} cut this node's access ({reason}). This does not say whether the offer \
+             is still shared with others",
             offer.name
         )
-    } else if refused.is_some() {
+    } else if let Some(reason) = refused {
+        let when = if started {
+            "stopped partway"
+        } else {
+            "cannot be collected"
+        };
         format!(
-            "the offer of {} is gone: {who} no longer serves it. The announcement stays in the \
-             room, but the file is served only while {who} shares it; ask them to share it again",
+            "the offer of {} {when}: {who} refused to serve it to this node ({reason}). \
+             The offer may be gone, this node may no longer have access, or the service \
+             may not have answered; ask {who} whether it is still available to you",
             offer.name
         )
     } else {
