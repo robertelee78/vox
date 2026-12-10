@@ -1,6 +1,6 @@
 //! ADR-057 H-32 — **the iPhone app follows the system's light or dark appearance, and Dynamic Type
 //! scales it** (IO-22, IO-25 ruling 10; ADR-028 L-1b, L-2, L-5, L-6 as amended for the iPhone),
-//! a leg of the iPhone app's journey ([`super::a_person_makes_the_phones_node_in_the_iphone_app`]),
+//! a leg of the iPhone app's journey ([`super::the_iphone_app_makes_reopens_and_erases_the_phones_node`]),
 //! run on the first-run screen (Welcome, S1).
 //!
 //! The person sets the phone's appearance and Increase Contrast as in Settings (`simctl ui`), and
