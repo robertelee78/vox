@@ -10,7 +10,10 @@ use std::collections::HashMap;
 use vox_core::node::api::{NodeCommand, HISTORY_REFRESHING};
 use vox_core::node::link::b32_encode;
 
-use crate::client::{offer_info, rendered, roster_of, shown_names, Member, OfferInfo, RoomMessage};
+use crate::client::{
+    footers_of, offer_info, rendered, roster_of, shown_name, shown_names, thread_root_row,
+    thread_rows, Member, MessageFooters, OfferInfo, RoomMessage,
+};
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
 /// One bounded page of a room ([`vox_core::node::ipc::PAGE_ENTRIES`] rows at most), as
@@ -27,6 +30,38 @@ pub struct RoomPage {
     /// The room is refreshing its saved history (just joined, or its retention changed) and
     /// answered nothing: read again in a moment. A wait, never a failure (ADR-057 H-7).
     pub refreshing: bool,
+    /// The saved room instance the page was read from, 16 bytes: what an exact-message footer
+    /// read ([`VoxNode::message_footers`]) is asked against.
+    pub instance: Vec<u8>,
+}
+
+/// One bounded window of a thread ([`VoxNode::thread_page`]), its replies rendered.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ThreadWindow {
+    /// The replies, in the thread's order.
+    pub messages: Vec<RoomMessage>,
+    /// Pass as `before` for the replies before these; none at the thread's first.
+    pub before: Option<String>,
+    /// Pass as `after` for the replies after these; none at the thread's newest.
+    pub after: Option<String>,
+    /// The saved room instance the window was read from, as [`RoomPage::instance`].
+    pub instance: Vec<u8>,
+}
+
+/// This node's keyring names as every reader is shown them: each alias made safe to show, as the
+/// daemon client makes it ([`shown_name`]), then told apart ([`shown_names`]); and this node.
+fn names_and_me(
+    view: &vox_core::node::api::NodeView,
+) -> (HashMap<vox_core::hash::Digest32, String>, Option<String>) {
+    let entries: Vec<_> = view
+        .trusted
+        .iter()
+        .map(|(fp, name)| (*fp, shown_name(name)))
+        .collect();
+    (
+        shown_names(&entries),
+        view.identity.as_ref().map(|i| b32_encode(&i.fingerprint)),
+    )
 }
 
 #[uniffi::export]
@@ -48,8 +83,13 @@ impl VoxNode {
             .map(|h| digest(h, "message id"))
             .transpose()?;
         let view = self.node.view();
-        let names = shown_names(&view.trusted);
-        let me = view.identity.map(|i| b32_encode(&i.fingerprint));
+        let (names, me) = names_and_me(&view);
+        let instance = view
+            .open_channels
+            .iter()
+            .find(|r| r.channel_id == channel_id)
+            .map(|r| r.history_instance.to_vec())
+            .unwrap_or_default();
         let history = self.node.history_reader();
         self.on_node(async move {
             // The largest page a read is given (`read_page` asks 64, the same bound).
@@ -66,12 +106,14 @@ impl VoxNode {
                     older: page.older,
                     provisional: page.provisional,
                     refreshing: false,
+                    instance,
                 }),
                 Err(e) if e.contains(HISTORY_REFRESHING) => Ok(RoomPage {
                     messages: Vec::new(),
                     older: 0,
                     provisional: false,
                     refreshing: true,
+                    instance,
                 }),
                 Err(e) => Err(failed(e)),
             }
@@ -113,6 +155,120 @@ impl VoxNode {
             let mut c =
                 vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
             roster_of(&mut c, channel_id).await
+        })
+        .await
+    }
+
+    /// One bounded window of the thread starting at `root` (its first replies when neither
+    /// cursor is given), as the daemon client pages it: what a thread screen reads, never the
+    /// room's history between the thread and the newest (ADR-033 TH-2).
+    ///
+    /// # Errors
+    /// A malformed id or cursor, or the node's refusal.
+    pub async fn thread_page(
+        &self,
+        room: String,
+        root: String,
+        before: Option<String>,
+        after: Option<String>,
+    ) -> Result<ThreadWindow, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let root = digest(&root, "thread root")?;
+        let before = before
+            .as_deref()
+            .map(|id| digest(id, "thread reply"))
+            .transpose()?;
+        let after = after
+            .as_deref()
+            .map(|id| digest(id, "thread reply"))
+            .transpose()?;
+        let view = self.node.view();
+        let (names, me) = names_and_me(&view);
+        let instance = view
+            .open_channels
+            .iter()
+            .find(|r| r.channel_id == channel_id)
+            .map(|r| r.history_instance.to_vec())
+            .unwrap_or_default();
+        let node = self.node.clone();
+        self.on_node(async move {
+            let mut c =
+                vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
+            let (rows, before, after) =
+                thread_rows(&mut c, channel_id, root, before, after).await?;
+            Ok(ThreadWindow {
+                messages: rows
+                    .iter()
+                    .map(|r| rendered(r, &names, me.as_deref()))
+                    .collect(),
+                before: before.as_ref().map(b32_encode),
+                after: after.as_ref().map(b32_encode),
+                instance,
+            })
+        })
+        .await
+    }
+
+    /// The thread's starting message `root`, found by its id alone; none when it is missing,
+    /// expired or not readable.
+    ///
+    /// # Errors
+    /// A malformed id, or the node's refusal.
+    pub async fn thread_root(
+        &self,
+        room: String,
+        root: String,
+    ) -> Result<Option<RoomMessage>, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let root = digest(&root, "thread root")?;
+        let (names, me) = names_and_me(&self.node.view());
+        let node = self.node.clone();
+        self.on_node(async move {
+            let mut c =
+                vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
+            Ok(thread_root_row(&mut c, channel_id, root)
+                .await?
+                .map(|r| rendered(&r, &names, me.as_deref())))
+        })
+        .await
+    }
+
+    /// The exact footers of this node's own displayed messages `ids` (at most 128) in `room`'s
+    /// saved `instance` ([`RoomPage::instance`]): who read each, else where it is (ADR-028 R-6),
+    /// as the daemon client reads them for the messages a timeline shows.
+    ///
+    /// # Errors
+    /// More than 128 ids, a malformed id or instance, or the node's refusal.
+    pub async fn message_footers(
+        &self,
+        room: String,
+        instance: Vec<u8>,
+        ids: Vec<String>,
+    ) -> Result<MessageFooters, VoxError> {
+        if ids.len() > 128 {
+            return Err(failed(
+                "A footer selection may contain at most 128 messages.",
+            ));
+        }
+        let channel_id = digest(&room, "room id")?;
+        let instance: [u8; 16] = instance
+            .try_into()
+            .map_err(|_| failed("The saved room identity must contain exactly 16 bytes."))?;
+        let entries = ids
+            .iter()
+            .map(|id| {
+                Ok(vox_core::node::api::FooterSelection {
+                    entry: digest(id, "message id")?,
+                    read_after: None,
+                    pulled_after: None,
+                })
+            })
+            .collect::<Result<Vec<_>, VoxError>>()?;
+        let node = self.node.clone();
+        self.on_node(async move {
+            let mut c =
+                vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
+            footers_of(&mut c, channel_id, instance, entries, 8).await
         })
         .await
     }
