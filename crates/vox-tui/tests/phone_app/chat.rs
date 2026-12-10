@@ -30,6 +30,12 @@
 //! 7. **An addressed, urgent post** (ADR-028 K-4; ADR-033 CO-2): a leading `!` and `@studio`
 //!    typed in the composer become removable tokens, and the daemon reads the post addressed to
 //!    its node and urgent.
+//! 8. **A message seen is marked read** (ADR-028 RR-1, IO-25 ruling 3): the daemon, holding the
+//!    phone's post sent after the phone showed the daemon's, reads that the phone read it.
+//! 9. **Read-by words under the phone's own post** (R-6): once the phone's node says the daemon
+//!    read it, the words under it read "read by studio".
+//! 10. **An unread count in the room list** (W-2): a post that arrives while the person is in
+//!    Rooms shows in the row's preview with its unread count, both read from the node together.
 //! 6. **Replies are not in General but under their thread** (ADR-033 TH-2): the daemon replies to
 //!    its post; General shows the summary "1 reply · studio · …" under it, not the reply, and the
 //!    summary opens the thread, which shows the reply.
@@ -37,7 +43,8 @@
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Join passes an empty
 //! passphrase; (2) Trust is not applied; (3, 4) the open room does not read again on an arrival;
 //! (4) Send does not post; (5) Earlier messages shows none of the page it read; (6) General shows
-//! replies; (7) Send drops the address and the urgency.
+//! replies; (7) Send drops the address and the urgency; (8) nothing seen is marked read; (9) the
+//! words under an own post leave out who read it; (10) the row leaves out the unread count.
 
 use std::path::Path;
 use std::time::Instant;
@@ -162,9 +169,42 @@ pub fn a_person_joins_a_room_reads_and_posts(
         "PRODUCT (4): the daemon read the phone's post as another node's: {read}"
     );
     eprintln!("(4) the daemon's `vox room read` shows the phone's post: {read}");
+
+    // (8) The daemon's post, seen on the phone, was marked read: the daemon, holding the phone's
+    // post sent after the phone saw its own, reads that the phone read it.
+    let rows = d.run(&["room", "read", &room, "--json"], "");
+    let seen = rows
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|r| r["entry_hash"] == hello.as_str())
+        .unwrap_or_default();
+    assert!(
+        seen["read_by"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == "phone")),
+        "PRODUCT (8): the phone showed the daemon's post, then posted, and the daemon, holding that \
+         later post, does not read that the phone read it: {seen}"
+    );
+    eprintln!(
+        "(8) the daemon reads that the phone read its post: {}",
+        seen["read_by"]
+    );
+
+    // (9) Once the daemon has read the phone's post, the words under it on the phone say so.
+    let mine = read["entry_hash"].as_str().unwrap_or_default().to_owned();
     let again = post(&d, &room, "read you, phone");
     let label = shows_while_open(app, &d, &full, &again, "read you, phone", "(4)");
     eprintln!("(4) the daemon's next post, shown while the room is open: {label}");
+    let said = until_label(app, &format!("message-{mine}"), "read by ", "(9)");
+    let words =
+        app.ask(serde_json::json!({ "do": "find", "id": format!("read-by-{mine}"), "within": 0 }));
+    assert!(
+        words["ok"] == true && words["label"] == format!("read by {ALIAS}"),
+        "PRODUCT (9): the phone's node says its post was read ({said:?}), but the words under it \
+         are: {}",
+        words["label"]
+    );
+    eprintln!("(9) under the phone's post: {}", words["label"]);
 
     // (7) An addressed, urgent post: typed as a person types it, `!` first and `@studio`, each
     // becomes a token; the daemon reads it addressed to its node and urgent.
@@ -209,6 +249,30 @@ pub fn a_person_joins_a_room_reads_and_posts(
     app.act("back");
     eprintln!("(6) General shows the summary {summary:?}; the thread shows {label:?}");
 
+    // (10) Away from the room, a new post counts as unread in its row: the row's preview and its
+    // unread state are read together, so a row showing the post shows its count.
+    app.act("back");
+    let away = post(&d, &room, "while you were away");
+    let preview = until_label(
+        app,
+        &format!("room-preview-{full}"),
+        "while you were away",
+        "(10)",
+    );
+    let badge = app
+        .ask(serde_json::json!({ "do": "find", "id": format!("room-badge-{full}"), "within": 0 }));
+    assert!(
+        badge["ok"] == true
+            && badge["label"]
+                .as_str()
+                .is_some_and(|l| l.ends_with("unread")),
+        "PRODUCT (10): the room's row shows the new post ({preview:?}) and no unread count: {}",
+        badge["label"]
+    );
+    eprintln!("(10) the room's row: {preview:?}, {}", badge["label"]);
+    app.tap(&format!("room-{full}"), "(10) opening the room again");
+    app.see(&format!("message-{away}"), "(10) the room open again");
+
     // (5) Earlier messages, until the room's first post shows.
     pages_back_to(app, &first);
     eprintln!("(5) Earlier messages showed the room's first post");
@@ -218,6 +282,24 @@ pub fn a_person_joins_a_room_reads_and_posts(
         process,
         room,
         daemon_fp,
+    }
+}
+
+/// The label of the element `id` once it holds `text`: the app ending is PRODUCT; not so within
+/// [`TIMEOUT`], with the app running, is CANNOT MEASURE (it waits on the network).
+fn until_label(app: &mut PhoneApp, id: &str, text: &str, step: &str) -> String {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let label = app.see(id, step);
+        if label.contains(text) {
+            return label;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE {step}: {id} did not come to say {text:?} within {}s; it says {label:?}",
+            TIMEOUT.as_secs()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 

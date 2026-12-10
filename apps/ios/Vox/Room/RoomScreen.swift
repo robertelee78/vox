@@ -26,6 +26,14 @@ struct RoomScreen: View {
     @State private var failure: String?
     /// The offer the Trust sheet (S9) is open for.
     @State private var trusting: Trusting?
+    /// Who read this node's own messages, and where the unread ones are, by id (R-6).
+    @State private var readBy: [String: [String]] = [:]
+    @State private var whereabouts: [String: String] = [:]
+    /// Each row's frame in the visible timeline, and the timeline's size: what is seen.
+    @State private var frames: [String: CGRect] = [:]
+    @State private var viewport: CGSize = .zero
+    /// The messages already told to the node as read on this screen.
+    @State private var marked: Set<String> = []
 
     private var room: Room? { phone.rooms.first { $0.id == id } }
     private var name: String {
@@ -103,7 +111,11 @@ struct RoomScreen: View {
                             .accessibilityIdentifier("room-empty")
                     }
                     ForEach(shown, id: \.id) { message in
-                        MessageRow(message: message, me: phone.fingerprint)
+                        MessageRow(message: message, me: phone.fingerprint,
+                                   readBy: readBy[message.id] ?? [], whereabouts: whereabouts[message.id])
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("timeline")) } action: {
+                                frames[message.id] = $0
+                            }
                         ThreadSummaryLine(summary: .of(message, in: held, me: phone.fingerprint)) {
                             path.append(.thread(room: id, root: message.id))
                         }
@@ -115,6 +127,11 @@ struct RoomScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom)
+            .coordinateSpace(.named("timeline"))
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { viewport = $0 }
+            .onChange(of: frames) { markSeen() }
+            .onChange(of: viewport) { markSeen() }
+            .onChange(of: phone.phase) { markSeen() }
             Composer(phone: phone, room: id, name: name)
         }
         .contentSurface()
@@ -125,6 +142,17 @@ struct RoomScreen: View {
         .task(id: Reload(arrivals: phone.arrivals[id, default: 0], preparing: room?.preparing == true,
                          open: room?.open == true)) {
             await readNewest()
+        }
+        .task {
+            // A read record arrives with no callback to hear (the listener tells of messages): what
+            // is said under this node's own messages is read again every two seconds while open.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                if let said = try? await phone.receipts(id) {
+                    if said.readBy != readBy { readBy = said.readBy }
+                    if said.whereabouts != whereabouts { whereabouts = said.whereabouts }
+                }
+            }
         }
         .sheet(item: $trusting) { TrustSheet(phone: phone, offer: $0.offer) }
     }
@@ -149,6 +177,12 @@ struct RoomScreen: View {
                     earlierLeft = page.older
                 } else {
                     earlier += newest.filter { !ids.contains($0.id) }
+                }
+                // What is said under this node's own messages is read with the page, and shown
+                // with it.
+                if let said = try? await phone.receipts(id) {
+                    readBy = said.readBy
+                    whereabouts = said.whereabouts
                 }
                 newest = page.messages
                 read = true
@@ -191,4 +225,26 @@ struct RoomScreen: View {
 private struct Trusting: Identifiable {
     let offer: OfferInfo
     var id: String { offer.fingerprint }
+}
+
+extension RoomScreen {
+    /// The messages a person sees on the screen (`ReadRule`, the Mac's rule) are marked read, once
+    /// each, while the node is open on the screen (ADR-028 RR-1; ADR-057 IO-25 ruling 3).
+    fileprivate func markSeen() {
+        guard phone.phase == .open, viewport != .zero else { return }
+        let seen = ReadRule.seen(frames, in: CGRect(origin: .zero, size: viewport))
+        let ids = held.filter {
+            seen.contains($0.id) && ReadRule.marks($0, me: phone.fingerprint) && !marked.contains($0.id)
+        }.map(\.id)
+        guard !ids.isEmpty else { return }
+        marked.formUnion(ids)
+        Task {
+            do {
+                try await phone.markRead(id, ids)
+            } catch {
+                // Not marked: seen again, they are told again.
+                marked.subtract(ids)
+            }
+        }
+    }
 }

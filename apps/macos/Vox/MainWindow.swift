@@ -656,12 +656,11 @@ private struct RoomRow: View {
     private var unread: Int { room.addressed + room.new }
     private var waits: Bool { room.need == .needsYou }
     /// The badge's number: what is unread, else what waits.
-    private var count: Int { unread > 0 ? unread : room.waiting + room.offered }
+    private var count: Int { RoomMarks.badge(unread: unread, waiting: room.waiting + room.offered) }
 
     /// MK-1: the mark supplements the count. A trust offer alone is not an addressed message.
     private var attention: String? {
-        if room.waiting > 0 || (room.addressed > 0 && room.urgent > 0) { return "@!" }
-        return room.addressed > 0 ? "@" : nil
+        RoomMarks.mark(addressed: room.addressed, urgent: room.urgent, waiting: room.waiting)
     }
 
     private var preview: String {

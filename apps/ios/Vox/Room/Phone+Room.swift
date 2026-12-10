@@ -38,10 +38,12 @@ extension Phone {
         Task {
             repeat {
                 previewAgain.remove(room)
-                if let page = try? await node?.readRoom(room: room, before: nil),
-                   let newest = page.messages.last(where: \.isConversation) {
-                    latest[room] = newest
-                }
+                // The newest message and the unread state, read together: a row that shows a
+                // message shows the unread state read after it.
+                let page = try? await node?.readRoom(room: room, before: nil)
+                let state = try? await node?.unreadSummary(room: room)
+                if let newest = page?.messages.last(where: \.isConversation) { latest[room] = newest }
+                if let state { unread[room] = state }
             } while previewAgain.contains(room)
             previewing.remove(room)
         }
@@ -79,6 +81,23 @@ extension Phone {
         try await open.postMessage(room: room, kind: .say, text: text, re: re, to: addressed,
                                    urgent: urgent)
         heard(room)
+    }
+
+    /// The messages `ids` of `room` were seen (`ReadRule`, apps/shared): marked read (ADR-028 RR-1),
+    /// then the room's unread state is read again for its row.
+    func markRead(_ room: String, _ ids: [String]) async throws {
+        try await open.markRead(room: room, ids: ids)
+        unread[room] = try await open.unreadSummary(room: room)
+    }
+
+    /// Who has read this node's own recent messages in `room`, and where those nobody read are
+    /// (R-6), by id: the words under them.
+    func receipts(_ room: String) async throws -> (readBy: [String: [String]], whereabouts: [String: String]) {
+        let node = try open
+        let read = try await node.readBy(room: room)
+        let where_ = try await node.whereabouts(room: room)
+        return (Dictionary(read.map { ($0.id, $0.names) }, uniquingKeysWith: { a, _ in a }),
+                Dictionary(where_.map { ($0.id, $0.words) }, uniquingKeysWith: { a, _ in a }))
     }
 
     /// The members of `room`, with this node's names for them: whom the composer can address.
