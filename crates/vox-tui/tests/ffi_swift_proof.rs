@@ -946,7 +946,13 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     };
 
     // The phone's own message: the daemon's agent is given it (its turn reads the room), and
-    // the phone says who read it and where it is, in the product's words.
+    // the phone says who read it and where it is, in the product's words. Read-by exists only
+    // under a node's own messages, from other members' read records (`read_by_own`, vox-core
+    // channel.rs), and a node never marks its own messages read (pending_text/read.rs skips
+    // `author_id == me`): no local step makes it name a reader. So the phone's read-by waits on
+    // the daemon's read record, which arrives on no clock this proof can see (RR-2 batches it):
+    // that wait can only give up as CANNOT MEASURE, and a read-by that says nothing ends there,
+    // never as PRODUCT.
     let own = expect(&from_app, &seen, "OWN ");
     if own.starts_with("OWN unmeasured") {
         unmeasured(&from_app, &seen, &own);
