@@ -67,7 +67,9 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
 
     // (2) Rooms marks the room for the phone's ask alone.
     app.act("back");
-    let marked = until(app, &row, "(2) the room's row marked", |l| l.contains(WAITING));
+    let marked = until(app, &row, "(2) the room's row marked", |l| {
+        l.contains(WAITING)
+    });
     assert!(
         marked.contains(&format!("{ALIAS}: {FOR_PHONE}, 1 {WAITING}")),
         "PRODUCT (2): with one ask to the phone and one to another member, the room's row says \
@@ -105,7 +107,9 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
     // (4) The mark clears.
     app.act("back");
     app.act("back");
-    let cleared = until(app, &row, "(4) the room's mark cleared", |l| !l.contains(WAITING));
+    let cleared = until(app, &row, "(4) the room's mark cleared", |l| {
+        !l.contains(WAITING)
+    });
     eprintln!("(4) the room's row, answered: {cleared}");
 }
 
@@ -114,7 +118,17 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
 /// entry hash.
 fn ask(d: &Daemon, room: &str, to: &str, text: &str) -> String {
     let mut post = d.command(&[
-        "room", "post", room, "--json", "--type", "ask", "--session", SESSION, "--to", to, text,
+        "room",
+        "post",
+        room,
+        "--json",
+        "--type",
+        "ask",
+        "--session",
+        SESSION,
+        "--to",
+        to,
+        text,
     ]);
     // No harness's own session marks: in a harness's environment the session is the harness's.
     for mark in [
@@ -130,7 +144,9 @@ fn ask(d: &Daemon, room: &str, to: &str, text: &str) -> String {
     ] {
         post.env_remove(mark);
     }
-    let out = post.output().expect("APPARATUS: could not start vox room post");
+    let out = post
+        .output()
+        .expect("APPARATUS: could not start vox room post");
     let posted = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -152,7 +168,10 @@ fn ask(d: &Daemon, room: &str, to: &str, text: &str) -> String {
 /// PRODUCT.
 fn card(app: &mut PhoneApp, id: &str, step: &str) -> String {
     let (card, plain) = (format!("ask-{id}"), format!("message-{id}"));
-    let answer = app.on(serde_json::json!({ "do": "first", "ids": [card, plain] }), step);
+    let answer = app.on(
+        serde_json::json!({ "do": "first", "ids": [card, plain] }),
+        step,
+    );
     let label = answer["label"].as_str().unwrap_or_default().to_owned();
     assert!(
         answer["id"] == card.as_str(),

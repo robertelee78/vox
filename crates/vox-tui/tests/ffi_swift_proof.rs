@@ -129,10 +129,10 @@ mod watchdog;
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
 
-#[path = "phone_app/chat.rs"]
-mod chat;
 #[path = "phone_app/asks.rs"]
 mod asks;
+#[path = "phone_app/chat.rs"]
+mod chat;
 
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
