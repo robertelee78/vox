@@ -849,6 +849,22 @@ fn nat64_applies(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) -> bool {
         && candidates.iter().any(|c| ipv4_on_network(c).is_some())
 }
 
+/// Whether a NAT64 lookup is running in this process (see [`connect_through_nat64`]).
+#[cfg(target_os = "ios")]
+static NAT64_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Held by the one running NAT64 lookup; its drop, when the lookup ends or never runs, lets the
+/// next one start.
+#[cfg(target_os = "ios")]
+struct Nat64Asking;
+
+#[cfg(target_os = "ios")]
+impl Drop for Nat64Asking {
+    fn drop(&mut self) {
+        NAT64_ASKING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// **IPv4 candidates as an IPv6-only network reaches them** (ADR-057 IO-4): on DNS64/NAT64 an
 /// IPv4 address has no route, and what reaches it is the IPv6 address the system synthesizes
 /// under the network's NAT64 prefix (`vox_sockdrops::nat64_synthesized`). A room link and an
@@ -859,6 +875,10 @@ fn nat64_applies(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) -> bool {
 /// ask the network for its prefix), so it runs off the async workers and is given one attempt's
 /// patience, `per_attempt`: a slow resolver holds up no usable candidate, and one that has said
 /// nothing by then adds none. Where the network has IPv4 the system synthesizes nothing.
+///
+/// A lookup that has started cannot be stopped, so at most one runs in the process
+/// ([`NAT64_ASKING`]): a dial that finds one running dials the candidates as given alone, and a
+/// resolver that never answers holds one thread, however many dials there are.
 #[cfg(target_os = "ios")]
 async fn connect_through_nat64(
     endpoint: Arc<VoxEndpoint>,
@@ -871,7 +891,12 @@ async fn connect_through_nat64(
     let given: Vec<SocketAddr> = candidates.to_vec();
     let ep = Arc::clone(&endpoint);
     let synthesized = async move {
+        if NAT64_ASKING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err(Error::Unreachable("a NAT64 lookup is already running"));
+        }
+        let asking = Nat64Asking;
         let asked = tokio::task::spawn_blocking(move || {
+            let _asking = asking;
             given
                 .iter()
                 .filter_map(|c| {

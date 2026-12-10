@@ -145,13 +145,21 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// A child, killed by its PID however the test ends.
-struct Proc(Child);
+/// A child, killed by its PID however the test ends, and what it said on stderr when [`watch`]
+/// read it.
+struct Proc(Arc<Mutex<Child>>, Arc<Mutex<Vec<String>>>);
+
+impl Proc {
+    fn new(child: Child) -> Self {
+        Self(Arc::new(Mutex::new(child)), Arc::default())
+    }
+}
 
 impl Drop for Proc {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let mut child = self.0.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -312,32 +320,100 @@ fn build_xcframework(out: &Path, slices: &str) {
     }
 }
 
-/// Read a child's stdout on a thread, as lines.
-fn lines(from: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+/// What [`watch`] sends last once the program has ended: how (its exit status), and the last of
+/// what it said on stderr.
+const ENDED: &str = "\0ended: ";
+/// What [`watch`] sends last when the program's output could not be read.
+const UNREADABLE: &str = "\0unreadable: ";
+
+/// Read a child's stdout on a thread, as lines, and its stderr if that is piped. Once its stdout
+/// ends and the child has exited, the last line is [`ENDED`]; if its output cannot be read, it is
+/// [`UNREADABLE`].
+fn watch(mut child: Child) -> (Proc, mpsc::Receiver<String>) {
+    let out = child
+        .stdout
+        .take()
+        .expect("APPARATUS: the program's stdout is not piped");
+    let err = child.stderr.take();
+    let proc = Proc::new(child);
+    let err = err.map(|err| {
+        let said = Arc::clone(&proc.1);
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                said.lock().unwrap().push(line);
+            }
+        })
+    });
+    let (child, said) = (Arc::clone(&proc.0), Arc::clone(&proc.1));
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        for line in std::io::BufReader::new(from).lines() {
-            let Ok(line) = line else { return };
-            if tx.send(line).is_err() {
-                return;
+        for line in std::io::BufReader::new(out).lines() {
+            match line {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(format!("{UNREADABLE}{e}"));
+                    return;
+                }
             }
         }
+        let status = loop {
+            match child.lock().unwrap().try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => {
+                    let _ = tx.send(format!("{UNREADABLE}waiting for it to end: {e}"));
+                    return;
+                }
+            }
+        };
+        let tail = match err {
+            Some(err) => {
+                let _ = err.join();
+                let said = said.lock().unwrap();
+                format!("{:?}", &said[said.len().saturating_sub(20)..])
+            }
+            None => "not kept (inherited, above in this test's output, or discarded)".to_owned(),
+        };
+        let _ = tx.send(format!("{ENDED}{status}; the last of its stderr: {tail}"));
     });
-    rx
+    (proc, rx)
 }
 
-/// Wait for a line starting with `prefix`, keeping every line seen. A line that never comes is
-/// CANNOT MEASURE, never a product verdict on elapsed time (ADR-018 §6); an `ERROR` line is the
-/// product's.
+/// The verdict on a [`watch`] line that says the program is gone, waiting for `what`: it ended
+/// without saying it (PRODUCT), or its output could not be read (APPARATUS).
+fn gone(line: &str, what: &str, seen: &Arc<Mutex<Vec<String>>>) {
+    if let Some(how) = line.strip_prefix(ENDED) {
+        panic!(
+            "PRODUCT: the program ended without saying {what:?}: {how}; it said: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+    if let Some(why) = line.strip_prefix(UNREADABLE) {
+        panic!(
+            "APPARATUS: the program's output could not be read ({why}) before it said {what:?}; \
+             it said: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+}
+
+/// Wait for a line starting with `prefix`, keeping every line seen. An `ERROR` line, or the
+/// program ending without saying it, is the product's; its output unreadable is the apparatus's;
+/// a line that never comes while it runs is CANNOT MEASURE, never a product verdict on elapsed
+/// time (ADR-018 §6).
 fn expect(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefix: &str) -> String {
     if let Some(l) = seen.lock().unwrap().iter().find(|l| l.starts_with(prefix)) {
         return l.clone();
     }
     let until = Instant::now() + TIMEOUT;
-    let mut ended = false;
     while Instant::now() < until {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
+                gone(&line, prefix, seen);
                 seen.lock().unwrap().push(line.clone());
                 if line.starts_with("ERROR") {
                     panic!("PRODUCT: a VoxFFI call failed in the Swift program: {line}");
@@ -347,20 +423,16 @@ fn expect(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefix: &
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                ended = true;
-                break;
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                "APPARATUS: the reader of the program's output stopped before it said \
+                 {prefix:?}; it said: {:?}",
+                seen.lock().unwrap()
+            ),
         }
     }
     panic!(
-        "CANNOT MEASURE: the Swift program {} without saying {prefix:?} (each line follows a \
-         VoxFFI call answering); it said: {:?}",
-        if ended {
-            "ended".to_owned()
-        } else {
-            format!("gave no answer within the proof's {TIMEOUT:?}")
-        },
+        "CANNOT MEASURE: the program, still running, gave no {prefix:?} within the proof's \
+         {TIMEOUT:?} (each line follows a VoxFFI call answering); it said: {:?}",
         seen.lock().unwrap()
     );
 }
@@ -393,8 +465,7 @@ impl Daemon {
             .unwrap()
             .write_all(stdin.as_bytes())
             .unwrap();
-        let out = lines(daemon.stdout.take().unwrap());
-        let daemon = Proc(daemon);
+        let (daemon, out) = watch(daemon);
         let seen = Arc::new(Mutex::new(Vec::new()));
         expect(&out, &seen, "vox daemon: control socket");
         (daemon, out)
@@ -511,7 +582,7 @@ fn echo_listener(d: &Daemon, room: &str, label: &str, limit: Option<usize>) -> P
             }
         }
     });
-    Proc(child)
+    Proc::new(child)
 }
 
 /// A local web server answering `/page` with a page naming a title, a description and an image,
@@ -601,8 +672,7 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         .spawn()
         .unwrap();
     let mut to_app = app.stdin.take().unwrap();
-    let from_app = lines(app.stdout.take().unwrap());
-    let _app = Proc(app);
+    let (_app, from_app) = watch(app);
     let seen = Arc::new(Mutex::new(Vec::new()));
 
     let app_fp = expect(&from_app, &seen, "FP ")[3..].to_owned();
@@ -836,8 +906,7 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
         .spawn()
         .expect("APPARATUS: could not start the Swift program");
     let mut to_app = app.stdin.take().unwrap();
-    let from_app = lines(app.stdout.take().unwrap());
-    let _app = Proc(app);
+    let (_app, from_app) = watch(app);
     let seen = Arc::new(Mutex::new(Vec::new()));
 
     let app_fp = expect(&from_app, &seen, "FP ")[3..].to_owned();
@@ -1110,14 +1179,13 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
     }
     let mut reached = String::new();
     if !peer_address.is_empty() {
-        let mut fwd = peer
+        let fwd = peer
             .command(&["forward", &peer_address, "127.0.0.1:0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .expect("APPARATUS: could not start the peer's vox forward");
-        let fwd_out = lines(fwd.stdout.take().unwrap());
-        let _fwd = Proc(fwd);
+        let (_fwd, fwd_out) = watch(fwd);
         let at = fwd_out
             .recv_timeout(TIMEOUT)
             .ok()
@@ -1358,7 +1426,7 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
         serde_json::json!({ "tool_name": "Bash", "tool_input": touch, "tool_use_id": "toolu_T" }),
     );
     // Asks permission, and waits for an answer it is never given: the request stays open.
-    let asking = Proc(hook(
+    let asking = Proc::new(hook(
         "PermissionRequest",
         serde_json::json!({ "tool_name": "Bash", "tool_input": touch, "permission_suggestions": [] }),
     ));
@@ -1851,13 +1919,10 @@ fn the_ios_node_carries_on_after_its_network_moves() {
         .spawn()
         .expect("APPARATUS: could not spawn the harness in the simulator");
     let mut to_app = app.stdin.take().unwrap();
-    let from_app = lines(app.stdout.take().unwrap());
-    let app_err = lines(app.stderr.take().unwrap());
-    let app = Proc(app);
+    let (app, from_app) = watch(app);
     // Every line the program says, in order: a claim is about what came before what.
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let err_said = || app_err.try_iter().collect::<Vec<String>>();
-    let mut stderr = Vec::new();
+    let err_said = || app.1.lock().unwrap().clone();
     let undetected = |said: &[String]| {
         said.iter()
             .find(|l| l.contains("network changes are not detected"))
@@ -1890,7 +1955,7 @@ fn the_ios_node_carries_on_after_its_network_moves() {
         cellular.to_host()
     );
     // (4) said at the node's start, if at all.
-    stderr.extend(err_said());
+    let stderr = err_said();
     if let Some(line) = undetected(&stderr) {
         panic!("PRODUCT: the iOS node said {line:?}; all it said on stderr: {stderr:?}");
     }
@@ -1916,12 +1981,22 @@ fn the_ios_node_carries_on_after_its_network_moves() {
                     &seen.lock().unwrap()[from..]
                 );
             };
-            if let Ok(line) = from_app.recv_timeout(left.min(Duration::from_millis(200))) {
-                assert!(
-                    !line.starts_with("ERROR"),
-                    "PRODUCT: a VoxFFI call failed in the Swift program after the {leg}: {line}"
-                );
-                seen.lock().unwrap().push(line);
+            match from_app.recv_timeout(left.min(Duration::from_millis(200))) {
+                Ok(line) => {
+                    gone(&line, &got, &seen);
+                    assert!(
+                        !line.starts_with("ERROR"),
+                        "PRODUCT: a VoxFFI call failed in the Swift program after the {leg}: \
+                         {line}"
+                    );
+                    seen.lock().unwrap().push(line);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                    "APPARATUS: the reader of the program's output stopped after the {leg}; it \
+                     said: {:?}",
+                    seen.lock().unwrap()
+                ),
             }
         }
         let arrived = reported.elapsed();
@@ -2002,10 +2077,15 @@ fn the_ios_node_carries_on_after_its_network_moves() {
 
     writeln!(to_app, "quit").unwrap();
     expect(&from_app, &seen, "DONE");
+    // Its end, once it has said all it will on stderr.
+    let ended = from_app
+        .iter()
+        .find(|l| l.starts_with(ENDED))
+        .unwrap_or_else(|| panic!("APPARATUS: the reader of the program's output stopped"));
+    let stderr = err_said();
     drop(app);
-    stderr.extend(app_err.iter());
     let said = seen.lock().unwrap().clone();
-    eprintln!("the app said: {said:?}\non stderr: {stderr:?}");
+    eprintln!("the app said: {said:?}\non stderr: {stderr:?}\n{ended:?}");
     // (1) The observer's first update reached the node before the move was reported.
     let (observing, moved) = (index_of("OBSERVING"), index_of("MOVED"));
     assert!(
