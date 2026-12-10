@@ -68,6 +68,10 @@ struct RoomScreen: View {
                             Task { await readEarlier() }
                         }
                         .accessibilityIdentifier("room-earlier")
+                    } else if read && !preparing && !shown.isEmpty {
+                        // Nothing earlier to read: every row this node holds of the room is shown.
+                        Text("This is the beginning of the room.").secondaryText()
+                            .accessibilityIdentifier("room-beginning")
                     }
                     if preparing {
                         VStack(alignment: .leading, spacing: Space.s4) {

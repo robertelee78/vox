@@ -110,3 +110,31 @@ jobs:
       - name: Build Vox.app (unsigned)
         if: matrix.os == 'macos-26'
         run: scripts/build-macos-app.sh "$RUNNER_TEMP/app-build" >/dev/null
+
+  ios-app:
+    name: iPhone app builds
+    # The iPhone app (apps/ios, ADR-057) needs the iOS 27 SDK. The macos-26 image above has Xcode
+    # 26.x only (iOS 26.5 at most); GitHub's xcode-27 image has Xcode 27. It builds the target, as
+    # the Mac app's step does, and runs nothing.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Rust targets
+        run: rustup target add aarch64-apple-ios-sim aarch64-apple-darwin
+      - name: Build VoxFFI.xcframework (simulator slice)
+        # Xcode 27's strip corrupts release proc-macro dylibs (scripts/build-xcframework.sh): seen
+        # here as "can't find crate for `zeroize_derive`".
+        # It builds the library for the app; the lint of Rust is build-lint's. vox-core has dead code
+        # on iOS only (nat/netwatch.rs: link_lost, route_lost, address_lost), which the workflow's
+        # -D warnings would make this build's failure.
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
+          RUSTFLAGS: ""
+        run: XCFRAMEWORK_SLICES=simulator scripts/build-xcframework.sh
+      - name: Build the iPhone app for the simulator
+        run: >-
+          xcodebuild -quiet build -project apps/ios/Vox.xcodeproj -scheme Vox
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/ios"
+          CODE_SIGNING_ALLOWED=NO

@@ -825,9 +825,10 @@ pub async fn connect_direct_within(
 }
 
 /// The candidates `endpoint`'s socket can send to, an IPv4-mapped address written as IPv4 on an
-/// IPv4 socket: what [`connect_direct_within`] dials, and what a reach counts as a direct rung
-/// (V210-122). A reach whose candidates are all outside this has no direct path, so it asks for its
-/// circuit at once rather than after a dial that could only fail.
+/// IPv4 socket and a link-local one given a link-local socket's scope: what
+/// [`connect_direct_within`] dials, and what a reach counts as a direct rung (V210-122). A reach
+/// whose candidates are all outside this has no direct path, so it asks for its circuit at once
+/// rather than after a dial that could only fail.
 #[must_use]
 pub fn dialable_candidates(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
     // A candidate the socket cannot even address is not a candidate: quinn refuses
@@ -861,11 +862,28 @@ pub fn dialable_candidates(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) ->
     // stands, an IPv4-bound node dropped the only address its peer can be punched at, and fired
     // nothing: measured through the shipped binary behind two userspace NATs (RP-23), the
     // responder sent not one datagram while the initiator's went unanswered at 1, 2, 4 and 7 s.
+    //
+    // **A link-local address is on a link-local socket's own link** (ADR-057 IO-27). An address
+    // carries no scope on the wire (a multiaddr's `/ip6/fe80::…` has no zone), so a peer's
+    // link-local address arrives with scope 0, while the answer to a dial from a socket bound to
+    // a link-local address is received with that socket's scope. QUIC drops a client's datagram
+    // from any address but the one it dialled (quinn-proto `Connection::handle_event`,
+    // "discarding packet from unrecognized peer"), and `[fe80::1]:P` is not `[fe80::1%1]:P`:
+    // traced, every answer of the host was dropped so, and the join said `board (unreached)`.
+    // Such a socket sends on its own link only, so that is the scope, whatever the peer's own
+    // number for that link is. A candidate that names its scope keeps it.
     candidates
         .iter()
         .map(|c| match (local, c.ip().to_canonical()) {
             (Some(SocketAddr::V4(_)), ip @ std::net::IpAddr::V4(_)) => {
                 SocketAddr::new(ip, c.port())
+            }
+            (Some(SocketAddr::V6(l)), IpAddr::V6(ip))
+                if l.ip().is_unicast_link_local()
+                    && ip.is_unicast_link_local()
+                    && matches!(c, SocketAddr::V6(v) if v.scope_id() == 0) =>
+            {
+                SocketAddr::V6(SocketAddrV6::new(ip, c.port(), 0, l.scope_id()))
             }
             _ => *c,
         })

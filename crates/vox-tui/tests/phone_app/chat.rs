@@ -118,7 +118,17 @@ pub fn a_person_joins_a_room_reads_and_posts(
         "PRODUCT (2): trusting the daemon's node with the identity passphrase was refused: {said}"
     );
     app.tap("trust-close", "(2) Done");
-    eprintln!("(2) trusted the daemon's node from its offer as {ALIAS:?}");
+    // The app said "You now trust studio.": its node no longer offers that node (K-15: offered
+    // until trusted), read at once from the room on the screen, with nothing to wait for.
+    let still = app.ask(
+        serde_json::json!({ "do": "find", "id": format!("offer-trust-{offer}"), "within": 0 }),
+    );
+    assert!(
+        still["ok"] != true,
+        "PRODUCT (2): the app said the person now trusts {ALIAS:?}, yet the room still offers \
+         that node for trust"
+    );
+    eprintln!("(2) trusted the daemon's node from its offer as {ALIAS:?}; its offer is gone");
 
     // (3) The daemon posts more than a page; the newest shows while the room is open, under the
     // alias.
@@ -282,15 +292,20 @@ fn daemon_reads(
     );
 }
 
-/// Earlier messages, as often as it is offered, until the message `id` shows. Each read shows at
-/// least one row, so more reads than the room has rows without it is PRODUCT.
+/// Earlier messages, as often as it is offered, until the message `id` shows. The app saying the
+/// room begins here while that message is not shown is PRODUCT; so is more reads than the room
+/// has rows without it, since each read shows at least one.
 fn pages_back_to(app: &mut PhoneApp, id: &str) {
     let row = format!("message-{id}");
     for _ in 0..=PAGE_ENTRIES + 2 {
-        let (seen, _) = app.first(&[row.as_str(), "room-earlier"], "(5)");
+        let (seen, said) = app.first(&[row.as_str(), "room-earlier", "room-beginning"], "(5)");
         if seen == row {
             return;
         }
+        assert!(
+            seen == "room-earlier",
+            "PRODUCT (5): the app says {said:?} and the room's first post is not shown"
+        );
         app.tap("room-earlier", "(5) Earlier messages");
     }
     panic!(
