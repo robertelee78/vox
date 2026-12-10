@@ -27,6 +27,9 @@
 //! (its Earlier messages or beginning shown), does not hold it either. Every other unresolved wait
 //! is CANNOT MEASURE (ADR-018 §6): delivery was not observed.
 //!
+//! 7. **An addressed, urgent post** (ADR-028 K-4; ADR-033 CO-2): a leading `!` and `@studio`
+//!    typed in the composer become removable tokens, and the daemon reads the post addressed to
+//!    its node and urgent.
 //! 6. **Replies are not in General but under their thread** (ADR-033 TH-2): the daemon replies to
 //!    its post; General shows the summary "1 reply · studio · …" under it, not the reply, and the
 //!    summary opens the thread, which shows the reply.
@@ -34,7 +37,7 @@
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Join passes an empty
 //! passphrase; (2) Trust is not applied; (3, 4) the open room does not read again on an arrival;
 //! (4) Send does not post; (5) Earlier messages shows none of the page it read; (6) General shows
-//! replies.
+//! replies; (7) Send drops the address and the urgency.
 
 use std::path::Path;
 use std::time::Instant;
@@ -162,6 +165,25 @@ pub fn a_person_joins_a_room_reads_and_posts(
     let again = post(&d, &room, "read you, phone");
     let label = shows_while_open(app, &d, &full, &again, "read you, phone", "(4)");
     eprintln!("(4) the daemon's next post, shown while the room is open: {label}");
+
+    // (7) An addressed, urgent post: typed as a person types it, `!` first and `@studio`, each
+    // becomes a token; the daemon reads it addressed to its node and urgent.
+    app.type_tokens(
+        "composer-field",
+        "! @studio are you there ",
+        "(7) the composer",
+    );
+    app.see("composer-token-urgent", "(7) the urgent token");
+    app.see(&format!("composer-token-{offer}"), "(7) the address token");
+    app.tap("composer-send", "(7) Send");
+    let read = daemon_reads(app, &d, &room, &full, "are you there");
+    assert!(
+        read["envelope"]["to"] == serde_json::json!([daemon_fp])
+            && read["envelope"]["urgent"] == true,
+        "PRODUCT (7): the phone's post, addressed to {ALIAS:?} and urgent on its screen, reached the \
+         daemon as: {read}"
+    );
+    eprintln!("(7) the daemon reads the phone's post addressed to it and urgent: {read}");
 
     // (6) The daemon replies in the thread of its post: General shows the summary, not the reply,
     // and the thread shows the reply.
@@ -326,7 +348,7 @@ fn daemon_reads(
         held["ok"] == true
             && held["label"]
                 .as_str()
-                .is_some_and(|l| l.starts_with("you, at ")),
+                .is_some_and(|l| l.starts_with("you, ")),
         "PRODUCT (4): Send left no post: the daemon did not read {text:?} within {}s, and the \
          phone's own room, read again, does not hold it either",
         TIMEOUT.as_secs()
@@ -370,6 +392,15 @@ impl PhoneApp {
             answer["id"].as_str().unwrap_or_default().to_owned(),
             answer["label"].as_str().unwrap_or_default().to_owned(),
         )
+    }
+
+    /// Type `text` into the field `id` as a person does, where the field turns some of it into
+    /// tokens as it is typed: what it then holds is the screen's to say, not this.
+    fn type_tokens(&mut self, id: &str, text: &str, step: &str) {
+        self.on(
+            serde_json::json!({ "do": "type", "id": id, "text": text }),
+            step,
+        );
     }
 
     /// Clear the field `id` and type `text` into it, as a person replaces what it holds.
