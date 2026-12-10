@@ -1,7 +1,8 @@
 // Comparing a fingerprint, group by group, as it is typed or pasted (ADR-028 K-5, ADR-014 M-16;
 // P16, #624): a partial entry says how many groups match so far, a mismatch names its group and
 // says not to trust the node, and only then is Remove offered; a whole match is marked as one.
-// The same field on a keyring row, on a node's card, and, collapsed, on every offer.
+// The same field on a keyring row, on a node's card, and, collapsed, on every offer; shared by the
+// Mac app and the iPhone app's Trust sheet (apps/shared).
 
 import SwiftUI
 

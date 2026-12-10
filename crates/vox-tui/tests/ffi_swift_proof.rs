@@ -120,6 +120,8 @@ mod typed;
 #[path = "../../vox-core/tests/support/watchdog.rs"]
 mod watchdog;
 
+#[path = "phone_app/chat.rs"]
+mod chat;
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
 
@@ -2413,4 +2415,10 @@ fn a_person_makes_the_phones_node_in_the_iphone_app() {
         vox_core::node::link::B32_DIGEST_LEN,
         "PRODUCT: Your node is ready (S2) must show the whole fingerprint; it shows {shown:?}"
     );
+
+    // ADR-057 H-7: join a room by its link and passphrase, read it, trust and post
+    // (`phone_app/chat.rs`).
+    app.tap("node-ready-continue", "the node made: Continue");
+    let _chat =
+        chat::a_person_joins_a_room_reads_and_posts(&mut app, &fp, "phone identity", tmp.path());
 }

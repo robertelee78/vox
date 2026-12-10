@@ -1,0 +1,117 @@
+// What the room screens ask of the phone's one node (ADR-057 H-7, IO-18): join a room from its link
+// and a separately typed passphrase, read and post, hear arrivals while the app is open, and trust
+// a member (ADR-028 K-11 – K-16). The node stays `Phone`'s: these only ask it.
+
+import Foundation
+
+extension Phone {
+    /// Hear what `node` tells as it happens, and keep the room list and the offers current while
+    /// it is open (called once each time the node opens).
+    func hear(_ node: VoxNode) {
+        node.subscribe(listener: Heard(phone: self))
+        for room in rooms where room.open { preview(room.id) }
+        Task { [weak self] in
+            // The node's view changes (a room done preparing, an offer, a room's name) with no
+            // callback to hear: the listener tells of arrivals and notices only. So while this
+            // node is open its view is read again every two seconds, as the node's own
+            // subscription rereads its arrivals.
+            while let phone = self, phone.node === node {
+                phone.refresh()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    /// The node told of an arrival in `room`.
+    func heard(_ room: String) {
+        arrivals[room, default: 0] += 1
+        preview(room)
+    }
+
+    /// Read `room`'s newest page again for its row's preview, one read at a time a room.
+    func preview(_ room: String) {
+        guard !previewing.contains(room) else {
+            previewAgain.insert(room)
+            return
+        }
+        previewing.insert(room)
+        Task {
+            repeat {
+                previewAgain.remove(room)
+                if let page = try? await node?.readRoom(room: room, before: nil),
+                   let newest = page.messages.last(where: \.isConversation) {
+                    latest[room] = newest
+                }
+            } while previewAgain.contains(room)
+            previewing.remove(room)
+        }
+    }
+
+    private var open: VoxNode {
+        get throws {
+            guard let node else { throw VoxError.Failed(reason: "your node is not open") }
+            return node
+        }
+    }
+
+    /// Join the room `link` names with `passphrase` (empty for none), typed apart from the link
+    /// (IO-13, IO-18): its id.
+    func join(link: String, passphrase: String) async throws -> String {
+        let node = try open
+        let handle = try Passphrase(bytes: Data(passphrase.utf8))
+        defer { handle.wipe() }
+        let room = try await node.joinRoom(link: link.trimmingCharacters(in: .whitespacesAndNewlines),
+                                           passphrase: handle)
+        refresh()
+        return room
+    }
+
+    /// One page of `room`, newest when `before` is nil.
+    func read(_ room: String, before: String?) async throws -> RoomPage {
+        try await open.readRoom(room: room, before: before)
+    }
+
+    /// Post `text` to `room` as this node.
+    func post(_ text: String, to room: String) async throws {
+        try await open.post(room: room, text: text)
+        heard(room)
+    }
+
+    /// Trust `fingerprint` as `alias`, read only (IO-25 ruling 4). A keyring change: with
+    /// `passphrase` nil it is made only within the keyring window, else it throws
+    /// `VoxError.PassphraseNeeded` and the person types it (ADR-028 K-11 – K-13).
+    func trust(_ fingerprint: String, as alias: String, passphrase: String?) async throws {
+        let node = try open
+        let handle = try passphrase.map { try Passphrase(bytes: Data($0.utf8)) }
+        defer { handle?.wipe() }
+        try await node.trust(fingerprint: fingerprint, name: alias, passphrase: handle)
+        refresh()
+        // Its messages are now shown under the alias: each room on the screen reads them again.
+        for room in rooms { arrivals[room.id, default: 0] += 1 }
+    }
+
+    /// Dismiss `fingerprint`'s offer, on this node alone (K-18).
+    func dismiss(_ fingerprint: String) async throws {
+        try await open.dismissOffer(fingerprint: fingerprint)
+        refresh()
+    }
+}
+
+/// The rooms whose preview is being read, and those to read again once it is.
+@MainActor private var previewing: Set<String> = []
+@MainActor private var previewAgain: Set<String> = []
+
+/// The node's listener: what it tells, from its own threads, handed to the phone on the main actor.
+private final class Heard: EventListener, @unchecked Sendable {
+    private weak var phone: Phone?
+
+    init(phone: Phone) { self.phone = phone }
+
+    func onMessage(room: String, message: Message) {
+        Task { @MainActor [weak phone] in phone?.heard(room) }
+    }
+
+    func onNotice(text: String) {
+        Task { @MainActor [weak phone] in phone?.refresh() }
+    }
+}

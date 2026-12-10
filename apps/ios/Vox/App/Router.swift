@@ -8,12 +8,15 @@ import SwiftUI
 enum Screen: Hashable {
     /// You (S10).
     case you
+    /// A room, at General (S6): its id.
+    case room(String)
 
     /// The view for this screen.
     @MainActor @ViewBuilder
     func view(phone: Phone, path: Binding<[Screen]>) -> some View {
         switch self {
         case .you: You(phone: phone)
+        case let .room(id): RoomScreen(phone: phone, id: id, path: path)
         }
     }
 }

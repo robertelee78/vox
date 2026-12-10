@@ -13,7 +13,10 @@
 //   {"do":"find","id":ID,"within":S} wait up to S seconds for the element; its label and value
 //   {"do":"gone","id":ID,"within":S} wait up to S seconds for the element to be gone
 //   {"do":"tap","id":ID,"within":S}  find it, then tap it
-//   {"do":"type","id":ID,"text":T,"within":S}   find it, tap it, type T
+//   {"do":"type","id":ID,"text":T,"within":S}   find it, tap it, type T ("replace":true: delete
+//                                     what the field holds first, as a person clears it)
+//   {"do":"first","ids":[ID…],"within":S}  wait up to S seconds for any of the elements; which
+//   {"do":"back"}                     the navigation bar's back button, as a person goes back
 //   {"do":"done"}                     end
 //
 // Every answer carries `ok`, the app's state (XCUIApplication.State: 1 not running, 4 running in
@@ -79,6 +82,23 @@ final class Driven: XCTestCase {
                                                  object: element(id))
             let ok = XCTWaiter().wait(for: [gone], timeout: within) == .completed
             return ok ? ["ok": true] : ["ok": false, "screen": screen()]
+        case "back":
+            let back = app.navigationBars.buttons.firstMatch
+            guard back.waitForExistence(timeout: within) else { return ["ok": false, "screen": screen()] }
+            back.tap()
+            return ["ok": true]
+        case "first":
+            let ids = request["ids"] as? [String] ?? []
+            let until = Date().addingTimeInterval(within)
+            repeat {
+                if let found = ids.first(where: { element($0).exists }) {
+                    var answer = seen(element(found), 0)
+                    answer["id"] = found
+                    return answer
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            } while Date() < until
+            return ["ok": false, "screen": screen()]
         case "tap":
             var answer = seen(element(id), within)
             if answer["ok"] as? Bool == true { element(id).tap() }
@@ -94,6 +114,10 @@ final class Driven: XCTestCase {
                 // One key at a time: a secure field in the iOS 27 simulator took only the first
                 // key of a string typed at once (seen 2026-12-10), as a person never types.
                 let text = request["text"] as? String ?? ""
+                if request["replace"] as? Bool == true {
+                    let held = "\(field.value ?? "")"
+                    field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: held.count))
+                }
                 for key in text { field.typeText(String(key)) }
                 let value = "\(field.value ?? "")"
                 answer["value"] = value

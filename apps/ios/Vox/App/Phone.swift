@@ -48,13 +48,22 @@ final class Phone: ObservableObject {
     @Published private(set) var fingerprint = ""
     /// The rooms the node holds, while it is open.
     @Published private(set) var rooms: [Room] = []
+    /// The members offered to the keyring, while it is open (H-7).
+    @Published private(set) var offers: [OfferInfo] = []
+    /// Each room's newest message, for its row's preview (kept by `Room/Phone+Room.swift`, H-7).
+    @Published var latest: [String: RoomMessage] = [:]
+    /// How many arrivals the node has told of in each room since it opened: a room on the screen
+    /// reads its newest page again when its count moves (`Room/Phone+Room.swift`, H-7).
+    @Published var arrivals: [String: Int] = [:]
     /// A refusal to show where it was asked for (Make Node, Unlock), in the core's sentence.
     @Published var refusal: String?
 
     /// The profile directory: in the app's own container, kept out of backups and readable only
     /// while the phone is unlocked (`VoxNodeProfile.prepare`).
     let dataDir: URL
-    private var node: VoxNode?
+    /// Asked by the screens' extensions (`Room/Phone+Room.swift`); started, held and stopped only
+    /// here.
+    private(set) var node: VoxNode?
     private var queue: Task<Void, Never>?
     private var wasShowingMade = false
 
@@ -108,6 +117,8 @@ final class Phone: ObservableObject {
 
     private func stop() async {
         rooms = []
+        offers = []
+        latest = [:]
         guard let node else { return }
         self.node = nil
         // The fingerprint shown once after making the node is shown again after the unlock: the
@@ -121,12 +132,17 @@ final class Phone: ObservableObject {
         self.node = node
         fingerprint = node.fingerprint()
         refresh()
+        hear(node)
         phase = .open
     }
 
-    /// Read the node's rooms again.
+    /// Read the node's rooms and offers again.
     func refresh() {
-        rooms = node?.rooms() ?? []
+        // Assigned only when changed: the room screens read it again every two seconds.
+        let rooms = node?.rooms() ?? []
+        if rooms != self.rooms { self.rooms = rooms }
+        let offers = node?.offers() ?? []
+        if offers != self.offers { self.offers = offers }
     }
 
     /// Make the phone's node `name` with `passphrase` (empty for none), and remember the

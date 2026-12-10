@@ -109,15 +109,7 @@ final class NodeModel: ObservableObject {
         @MainActor init(_ m: RoomMessage, me: String) {
             id = m.id
             millis = m.createdMillis
-            let said = m.owed ? "" : NodeModel.body(m)
-                .split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-            words = said.isEmpty ? "new message" : "\(NodeModel.author(m, me: me)): \(said)"
-        }
-
-        /// Conversation can be previewed and drawn in General. Reserved Session announcements
-        /// and node plumbing remain available to their own readers, never matched by body text.
-        static func shows(_ m: RoomMessage) -> Bool {
-            !["hello", "bye", "session", "session-end", "ping", "pong"].contains(m.kind)
+            words = m.preview(me: me)
         }
     }
 
@@ -1399,7 +1391,7 @@ final class NodeModel: ObservableObject {
                     throw VoxError.Failed(reason: "The saved room changed while reading its preview.")
                 }
                 let current = previewArrivals[room, default: 0] == arrivals
-                if let shown = page.messages.last(where: Preview.shows) {
+                if let shown = page.messages.last(where: \.isConversation) {
                     guard let i = rooms.firstIndex(where: { $0.id == room }),
                           current || shown.createdMillis >= rooms[i].last?.millis ?? 0 else { return }
                     let preview = Preview(shown, me: me)
@@ -2030,7 +2022,7 @@ final class NodeModel: ObservableObject {
         for i in rooms.indices {
             let here = offers.filter { $0.rooms.contains { $0.id == rooms[i].id } }
             if rooms[i].offered != here.count { rooms[i].offered = here.count }
-            let said = here.first.map { "\($0.short)… \($0.whyWords) — trust?" } ?? ""
+            let said = here.first?.waiting ?? ""
             if rooms[i].offerSaid != said { rooms[i].offerSaid = said }
         }
         await readHealth()
@@ -4335,7 +4327,7 @@ final class NodeModel: ObservableObject {
             notifier.post(message, room: room, roomName: name, me: me)
         }
         // The room's row previews it.
-        if Preview.shows(message) {
+        if message.isConversation {
             previewArrivals[room, default: 0] += 1
             if let i = rooms.firstIndex(where: { $0.id == room }),
                message.createdMillis >= rooms[i].last?.millis ?? 0 {

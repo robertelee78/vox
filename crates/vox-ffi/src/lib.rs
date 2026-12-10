@@ -35,10 +35,12 @@ use vox_core::node::link::{b32_decode, b32_encode};
 
 uniffi::setup_scaffolding!();
 
+mod chat;
 mod client;
 mod computer;
 mod phone;
 mod reply;
+pub use chat::RoomPage;
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
     AnchorSummary, ClientListener, DecisionEvent, FfiMessageTag, FileOffer, FileShare,
@@ -133,7 +135,15 @@ fn outcome(_what: &str, out: Outcome) -> Result<(), VoxError> {
         // A saved trust whose key is still being delivered: the request succeeded.
         | Outcome::TrustedKeyPending => Ok(()),
         // The one sentence vox-core writes for the fault (ADR-028 E-7), never its variant's name
-        // and never prefixed with the call's.
+        // and never prefixed with the call's. The passphrase gate's is typed, as the daemon
+        // client's is, so the app asks for the passphrase and makes the same change again (D1).
+        Outcome::Failed(vox_core::node::api::Fault::PassphraseNeeded) => {
+            Err(VoxError::PassphraseNeeded {
+                reason: vox_core::node::api::Fault::PassphraseNeeded
+                    .explain()
+                    .to_owned(),
+            })
+        }
         Outcome::Failed(f) => Err(failed(f.explain())),
     }
 }
