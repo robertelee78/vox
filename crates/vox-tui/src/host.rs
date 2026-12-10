@@ -6277,6 +6277,7 @@ impl Dispatch for Router {
                 answer
             }
             DaemonRequest::ComputerPhone { phone, name } => self.approve_phone(&phone, &name).await,
+            DaemonRequest::ComputerPhoneRemove { phone } => self.remove_phone(&phone).await,
             DaemonRequest::Nodes => {
                 let computer = Arc::clone(&self.inner.defaults.computer.computer);
                 tokio::task::spawn_blocking(move || {

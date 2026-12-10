@@ -53,7 +53,7 @@ pub use computer::{
     ComputerApplication, ComputerBindingAction, ComputerGroupConflict, ComputerGroupRetirement,
     ComputerIdentity, ComputerNode, ComputerNodeLifecycle, ComputerNodeObservation,
     ComputerNodeStatus, ComputerPhone, ComputerPhoneNode, ComputerStatus, ExchangeRecord,
-    PairingPreview,
+    PairingPreview, PhoneRemovalComputer,
 };
 pub use reply::PostType;
 

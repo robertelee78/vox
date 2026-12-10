@@ -48,13 +48,17 @@ pub enum ComputerCmd {
         json: bool,
     },
     /// Approve a phone: this computer's agent nodes, now and later, grant it read and drive; the
-    /// personal node grants it nothing. Shows what that gives the phone and asks first.
+    /// personal node grants it nothing. Shows what that gives the phone and asks first. With
+    /// --remove, Remove Phone: the approval is withdrawn here and on every paired computer.
     Phone {
         /// The phone's full node fingerprint, as the phone shows it.
         fingerprint: String,
         /// The name this computer's agent nodes give the phone.
-        #[arg(long, default_value = "phone")]
+        #[arg(long, default_value = "phone", conflicts_with = "remove")]
         name: String,
+        /// Remove the phone: shows what that does and asks first.
+        #[arg(long)]
+        remove: bool,
         #[command(flatten)]
         account: AccountArgs,
         #[arg(long)]
@@ -179,10 +183,11 @@ pub async fn run(command: ComputerCmd) -> Result<(), AppError> {
         ComputerCmd::Phone {
             fingerprint,
             name,
+            remove,
             account,
             json,
         } => {
-            return phone(fingerprint, name, account, json).await;
+            return phone(fingerprint, name, remove, account, json).await;
         }
         ComputerCmd::Remove {
             computer,
@@ -407,10 +412,12 @@ async fn remove(
 }
 /// Approve a phone (ADR-057 IO-17, ruling R23): one computer-level trust relationship. The person
 /// is told what that gives the phone and confirms once; the status then says what each node
-/// granted, or why not yet.
+/// granted, or why not yet. Removing it is the same: told, confirmed, then which computers have
+/// applied it and which have not yet.
 async fn phone(
     fingerprint: String,
     name: String,
+    remove: bool,
     account: AccountArgs,
     json: bool,
 ) -> Result<(), AppError> {
@@ -418,13 +425,25 @@ async fn phone(
         &fingerprint,
         "phone fingerprint",
     )?);
-    eprintln!("{}", vox_core::node::computer::PHONE_POLICY);
-    eprintln!("Phone {name}: {phone}");
-    if !confirm("Approve this phone? [y/N] ").await? {
-        return Err(AppError::Usage(
-            "the phone was not approved; no trust was changed".into(),
-        ));
-    }
+    let request = if remove {
+        eprintln!("{}", vox_core::node::computer::PHONE_REMOVAL);
+        eprintln!("Phone: {phone}");
+        if !confirm("Remove this phone? [y/N] ").await? {
+            return Err(AppError::Usage(
+                "the phone was not removed; no trust was changed".into(),
+            ));
+        }
+        DaemonRequest::ComputerPhoneRemove { phone }
+    } else {
+        eprintln!("{}", vox_core::node::computer::PHONE_POLICY);
+        eprintln!("Phone {name}: {phone}");
+        if !confirm("Approve this phone? [y/N] ").await? {
+            return Err(AppError::Usage(
+                "the phone was not approved; no trust was changed".into(),
+            ));
+        }
+        DaemonRequest::ComputerPhone { phone, name }
+    };
     let root = vox_core::node::paths::Account::of(
         account.data_dir.as_deref(),
         account.config_dir.as_deref(),
@@ -432,7 +451,7 @@ async fn phone(
     vox_core::node::layout::refuse_old_layout(&root)?;
     crate::daemon_client::ensure_daemon(&root, account.listen, &account.anchors).await?;
     let mut client = crate::account_client::AccountClient::open(&root, None).await?;
-    let status = ask(&mut client, DaemonRequest::ComputerPhone { phone, name }).await?;
+    let status = ask(&mut client, request).await?;
     show(&status, json, false, false, false)
 }
 
@@ -651,15 +670,31 @@ fn show(
     }
     println!("{}", status.policy);
     for phone in &status.phones {
-        println!(
-            "phone {}  {}: approved (generation {})",
-            phone.name, phone.fingerprint, phone.generation
-        );
+        if phone.removed {
+            println!("phone {}  {}: removed", phone.name, phone.fingerprint);
+        } else {
+            println!(
+                "phone {}  {}: approved (generation {})",
+                phone.name, phone.fingerprint, phone.generation
+            );
+        }
         for node in &phone.nodes {
             match &node.why {
                 Some(why) => println!("  {}  {}: {why}", node.name, node.state),
                 None => println!("  {}  {}", node.name, node.state),
             }
+        }
+        for computer in &phone.computers {
+            println!(
+                "  computer {}  {}: {}",
+                computer.name,
+                computer.fingerprint,
+                if computer.applied {
+                    "removal applied"
+                } else {
+                    "removal pending: applied when it next exchanges computer trust"
+                }
+            );
         }
     }
     for removal in &status.removals {

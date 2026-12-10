@@ -3690,6 +3690,17 @@ impl VoxClient {
         })
         .await
     }
+    /// Remove Phone after the person was shown `ComputerStatus.phone_removal`: the approval is
+    /// withdrawn here and on every paired computer (ADR-057 IO-17). The same daemon request
+    /// `vox computer phone --remove` makes.
+    pub async fn remove_phone(
+        &self,
+        fingerprint: String,
+    ) -> Result<crate::ComputerStatus, VoxError> {
+        vox_core::node::computer::operator_only().map_err(|e| failed(e.to_string()))?;
+        self.computer_request(DaemonRequest::ComputerPhoneRemove { phone: fingerprint })
+            .await
+    }
     /// Remove the exact displayed computer and policy frontier after operator confirmation.
     pub async fn remove_computer(
         &self,

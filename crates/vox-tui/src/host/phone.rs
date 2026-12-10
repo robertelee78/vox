@@ -108,8 +108,36 @@ impl Router {
         }
     }
 
+    /// Remove Phone: retire the approval here and, in a group, on every paired computer, then
+    /// withdraw what it granted from every Ready node at once.
+    pub(super) async fn remove_phone(&self, phone: &str) -> DaemonFrame {
+        let management = &self.inner.defaults.computer;
+        let phone = match vox_core::node::link::fingerprint_input(phone, "phone fingerprint") {
+            Ok(phone) => phone,
+            Err(e) => return refused(e.to_string()),
+        };
+        let mut work = self.inner.phones.lock().await;
+        if let Err(e) = management.computer.remove_phone(phone) {
+            return refused(e.to_string());
+        }
+        if let Err(why) = self.reconcile_phones_with(&mut work).await {
+            eprintln!("vox daemon: phone removal waits: {why}");
+        }
+        match management.status() {
+            Ok(mut status) => {
+                self.describe_phones_with(&mut status, &work).await;
+                match serde_json::to_string(&status) {
+                    Ok(json) => DaemonFrame::ComputerStatus(json),
+                    Err(e) => refused(e.to_string()),
+                }
+            }
+            Err(e) => refused(e.to_string()),
+        }
+    }
+
     /// Bring every Ready node in line with the approvals: grant where the approval applies, and
-    /// withdraw what an approval granted from a node that may no longer grant it.
+    /// withdraw what an approval granted from a node that may no longer grant it, or of a phone
+    /// that was removed.
     pub(super) async fn reconcile_phones(&self) -> Result<(), String> {
         let mut work = self.inner.phones.lock().await;
         self.reconcile_phones_with(&mut work).await
@@ -118,7 +146,8 @@ impl Router {
     async fn reconcile_phones_with(&self, work: &mut PhoneWork) -> Result<(), String> {
         let computer = &self.inner.defaults.computer.computer;
         let (approvals, personal) = computer.phone_approvals();
-        if approvals.is_empty() {
+        let removed = computer.removed_phones();
+        if approvals.is_empty() && removed.is_empty() {
             return Ok(());
         }
         let here: BTreeSet<Digest32> = self.nodes().iter().filter_map(|n| n.fingerprint).collect();
@@ -142,6 +171,15 @@ impl Router {
             BTreeSet::new()
         };
         for r in self.ready_nodes() {
+            for phone in &removed {
+                if r.view.trusted.iter().any(|(fp, _)| fp == phone) {
+                    let why = match r.handle.withdraw_phone(*phone).await {
+                        Outcome::Done => None,
+                        other => Some(format!("withdrawal failed: {other}")),
+                    };
+                    Self::noted(work, *phone, &r, why);
+                }
+            }
             for (phone, approval) in &approvals {
                 if r.node == *phone {
                     continue;
@@ -194,23 +232,31 @@ impl Router {
         }
     }
 
-    /// Say, for each approved phone, what each node of this computer grants it, or why not yet.
+    /// Say, for each approved or removed phone, what each node of this computer grants it, or why
+    /// not yet.
     pub(super) async fn describe_phones(&self, status: &mut ComputerStatus) {
         let work = self.inner.phones.lock().await;
         self.describe_phones_with(status, &work).await;
     }
 
     async fn describe_phones_with(&self, status: &mut ComputerStatus, work: &PhoneWork) {
-        let (approvals, personal) = self.inner.defaults.computer.computer.phone_approvals();
+        let computer = &self.inner.defaults.computer.computer;
+        let (approvals, personal) = computer.phone_approvals();
+        let removed = computer.removed_phones();
+        let revision = computer.policy_revision();
         let ready = self.ready_nodes();
         let nodes = self.nodes();
         for shown in &mut status.phones {
-            let Some((phone, _)) = approvals
+            let Some(phone) = approvals
                 .iter()
-                .find(|(p, _)| vox_core::node::link::b32_encode(p) == shown.fingerprint)
+                .map(|(p, _)| p)
+                .chain(&removed)
+                .find(|p| vox_core::node::link::b32_encode(p) == shown.fingerprint)
+                .copied()
             else {
                 continue;
             };
+            let phone = &phone;
             shown.nodes.clear();
             for info in &nodes {
                 let Some(node) = info.fingerprint.filter(|n| n != phone) else {
@@ -218,6 +264,23 @@ impl Router {
                 };
                 let (state, why) = if let Some(why) = work.failed.get(&(*phone, node)) {
                     ("failed", Some(why.clone()))
+                } else if shown.removed {
+                    // A grouped node has withdrawn it once it applied this policy revision; a
+                    // node out of a group, once the pass made it Ready.
+                    if ready.iter().any(|r| r.node == node)
+                        && (!computer.grouped() || computer.applied(&node, revision))
+                    {
+                        ("removed", None)
+                    } else {
+                        (
+                            "pending",
+                            Some(format!(
+                                "withdrawn when the node is Ready and applies computer trust \
+                                 (vox node attach {})",
+                                info.name
+                            )),
+                        )
+                    }
                 } else if personal == Some(node) {
                     (
                         "personal",

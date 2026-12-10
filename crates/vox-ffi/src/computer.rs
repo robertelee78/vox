@@ -261,7 +261,7 @@ impl From<core::ComputerBindingAction> for ComputerBindingAction {
     }
 }
 /// One node's part in a phone approval: `granted`, `pending`, `failed`,
-/// `declined` or `personal`, and why.
+/// `declined` or `personal`, and why; for a removed phone `removed`, `pending` or `failed`.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ComputerPhoneNode {
     pub node: String,
@@ -278,8 +278,22 @@ pub struct ComputerPhone {
     pub name: String,
     /// The approval's generation on this computer.
     pub generation: u64,
+    /// Remove Phone withdrew the approval, here or on a paired computer.
+    pub removed: bool,
     /// Each node of this computer: what it grants the phone, or why not yet.
     pub nodes: Vec<ComputerPhoneNode>,
+    /// For a removed phone, each computer of the group: applied or pending.
+    pub computers: Vec<PhoneRemovalComputer>,
+}
+/// One computer of the group, and whether it has applied a phone's removal (ADR-057 IO-17).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PhoneRemovalComputer {
+    /// Its presented name.
+    pub name: String,
+    /// Its full management fingerprint.
+    pub fingerprint: String,
+    /// Its signed receipt covers the removal; otherwise it is pending there.
+    pub applied: bool,
 }
 /// Public daemon-wide pairing state, independent of any selected chat node.
 #[derive(Debug, Clone, uniffi::Record)]
@@ -324,6 +338,8 @@ pub struct ComputerStatus {
     pub selected_name: Option<String>,
     /// What approving a phone gives it, shown before the person approves.
     pub phone_policy: String,
+    /// What removing a phone does, shown before the person removes it.
+    pub phone_removal: String,
     /// Phones approved on this computer.
     pub phones: Vec<ComputerPhone>,
     /// Nodes still requiring normal attach or policy reconciliation.
@@ -354,6 +370,7 @@ impl From<core::ComputerStatus> for ComputerStatus {
             selected_node: v.selected_node,
             selected_name: v.selected_name,
             phone_policy: v.phone_policy,
+            phone_removal: v.phone_removal,
             phones: v
                 .phones
                 .into_iter()
@@ -361,6 +378,7 @@ impl From<core::ComputerStatus> for ComputerStatus {
                     fingerprint: p.fingerprint,
                     name: p.name,
                     generation: p.generation,
+                    removed: p.removed,
                     nodes: p
                         .nodes
                         .into_iter()
@@ -369,6 +387,15 @@ impl From<core::ComputerStatus> for ComputerStatus {
                             name: n.name,
                             state: n.state,
                             why: n.why,
+                        })
+                        .collect(),
+                    computers: p
+                        .computers
+                        .into_iter()
+                        .map(|c| PhoneRemovalComputer {
+                            name: c.name,
+                            fingerprint: c.fingerprint,
+                            applied: c.applied,
                         })
                         .collect(),
                 })

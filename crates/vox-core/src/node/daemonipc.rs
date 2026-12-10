@@ -52,6 +52,7 @@ const T_REQ_COMPUTER_REMOVE: u64 = 4146;
 const T_REQ_COMPUTER_BINDING: u64 = 4147;
 const T_REQ_COMPUTER_NODE_STATUS: u64 = 4148;
 const T_REQ_COMPUTER_PHONE: u64 = 4160;
+const T_REQ_COMPUTER_PHONE_REMOVE: u64 = 4161;
 const T_COMPUTER_NODE_STATUS: u64 = 4042;
 const T_DAEMON_EVENT: u64 = 4007;
 const T_METRICS: u64 = 4008;
@@ -301,6 +302,13 @@ pub enum DaemonRequest {
         phone: String,
         /// The name the agent nodes give it.
         name: String,
+    },
+    /// Remove Phone, after the person was shown [`crate::node::computer::PHONE_REMOVAL`]: the
+    /// approval is withdrawn here and on every paired computer (ADR-057 IO-17); the login
+    /// account's to make, like approving it.
+    ComputerPhoneRemove {
+        /// The phone's full node fingerprint.
+        phone: String,
     },
     /// Operator confirms removal of this exact computer at the displayed policy frontier.
     ComputerRemove {
@@ -1594,6 +1602,9 @@ impl Opening {
                 DaemonRequest::ComputerPhone { phone, name } => {
                     e.array(3).uint(T_REQ_COMPUTER_PHONE).text(phone).text(name);
                 }
+                DaemonRequest::ComputerPhoneRemove { phone } => {
+                    e.array(2).uint(T_REQ_COMPUTER_PHONE_REMOVE).text(phone);
+                }
                 DaemonRequest::ComputerRemove {
                     computer,
                     frontier,
@@ -1835,6 +1846,11 @@ impl Opening {
                 phone: text(&mut d, "phone fingerprint")?,
                 name: text(&mut d, "phone name")?,
             }),
+            (T_REQ_COMPUTER_PHONE_REMOVE, 2) => {
+                Opening::Daemon(DaemonRequest::ComputerPhoneRemove {
+                    phone: text(&mut d, "phone fingerprint")?,
+                })
+            }
             (T_REQ_COMPUTER_REMOVE, 5) => Opening::Daemon(DaemonRequest::ComputerRemove {
                 computer: text(&mut d, "computer fingerprint")?,
                 frontier: text(&mut d, "computer frontier")?,

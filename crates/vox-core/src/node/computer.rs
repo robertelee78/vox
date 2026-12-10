@@ -27,7 +27,10 @@ pub use diagnostics::{
 };
 mod pairing;
 mod phone;
-pub use phone::{ComputerPhone, ComputerPhoneNode, PhoneApproval, PHONE_POLICY};
+pub use phone::{
+    ComputerPhone, ComputerPhoneNode, PhoneApproval, PhoneRemovalComputer, PHONE_POLICY,
+    PHONE_REMOVAL,
+};
 mod publication_gate;
 mod removal;
 pub use pairing::{
@@ -829,6 +832,7 @@ impl Control {
         let (mut personal, mut bindings, mut addition, mut reach) = (None, Vec::new(), None, None);
         let mut removal = None;
         let mut release = None;
+        let mut phone = None;
         let (mut roster_revision, mut previous_roster) = (0, [0; 32]);
         match kind {
             "roster" => {
@@ -882,6 +886,11 @@ impl Control {
                 arity(&mut body, 1)?;
                 reach = Some(Reach::decode(body.bytes()?)?);
             }
+            // Remove Phone (ADR-057 IO-17): the phone every member withdraws its approval of.
+            "phone" => {
+                arity(&mut body, 1)?;
+                phone = Some(digest(&mut body)?);
+            }
             _ => return Err(bad()),
         }
         body.finish()?;
@@ -902,6 +911,7 @@ impl Control {
             removal,
             release,
             reach,
+            phone,
         })
     }
     fn verify(&self, group: &Digest32) -> Result<ControlEvent> {
@@ -960,6 +970,7 @@ struct ControlEvent {
     removal: Option<Removal>,
     release: Option<Release>,
     reach: Option<Reach>,
+    phone: Option<Digest32>,
 }
 #[derive(Clone)]
 struct Release {
@@ -1107,6 +1118,9 @@ pub(crate) struct State {
     group_genesis: Option<Enrollment>,
     members: BTreeMap<Digest32, Grant>,
     reaches: BTreeMap<Digest32, Reach>,
+    /// Each phone removed in the group, with the event that removed it (ADR-057 IO-17). Read
+    /// from the history on load and on every fold, like `reaches`; never serialized.
+    phone_removals: BTreeSet<(Digest32, Digest32)>,
     pub cancelled_links: Vec<Zeroizing<String>>,
     pub cancelled: BTreeMap<Digest32, Enrollment>,
     pub history: History,
@@ -1638,6 +1652,10 @@ impl State {
                 .filter_map(|(k, id)| events[&id].reach.clone().map(|reach| (k, reach)))
                 .collect(),
             complete: pending.is_empty(),
+            phone_removals: accepted
+                .iter()
+                .filter_map(|id| events[id].phone.map(|phone| (phone, *id)))
+                .collect(),
             accepted,
             binding_owners,
             valid_releases,
@@ -1659,7 +1677,8 @@ impl State {
         let folded = first_activation
             || self.members != next.members
             || self.rosters != next.rosters
-            || self.quarantined != next.quarantined;
+            || self.quarantined != next.quarantined
+            || self.phone_removals != next.phone_removals;
         // Pending rosters authenticate pairing, but do not change the active operator policy.
         let policy_changed = self.genesis.is_some() && folded;
         if folded || self.reaches != next.reaches {
@@ -1750,6 +1769,7 @@ impl State {
             self.rosters = next.rosters;
             self.quarantined = next.quarantined;
             self.reaches = next.reaches;
+            self.phone_removals = next.phone_removals;
             self.revision = revision;
             if policy_changed {
                 self.policy_revision = revision;
@@ -2391,6 +2411,7 @@ impl State {
             group_genesis,
             members: BTreeMap::new(),
             reaches: BTreeMap::new(),
+            phone_removals: BTreeSet::new(),
             cancelled_links,
             cancelled,
             history: History::from(history),
@@ -2431,6 +2452,7 @@ impl State {
             }
             s.members = derived.members;
             s.reaches = derived.reaches;
+            s.phone_removals = derived.phone_removals;
         } else if !s.rosters.is_empty() {
             return Err(bad());
         }
@@ -2514,6 +2536,7 @@ struct Authority {
     rosters: BTreeMap<Digest32, Control>,
     reaches: BTreeMap<Digest32, Reach>,
     quarantined: std::collections::BTreeSet<Digest32>,
+    phone_removals: BTreeSet<(Digest32, Digest32)>,
     complete: bool,
     accepted: BTreeSet<Digest32>,
     binding_owners: BTreeMap<Digest32, Digest32>,
@@ -2818,6 +2841,9 @@ pub struct PolicyPlan {
     pub grants: Vec<(Digest32, String, crate::node::trust::Capability)>,
     /// Covered grants that must be purged before networking.
     pub denied: Vec<Digest32>,
+    /// Phones whose approval here was removed: each grant an approval made is withdrawn in the
+    /// same keyring write that applies this plan (ADR-057 IO-17).
+    pub phones: Vec<Digest32>,
     /// This revision missed its causal convergence boundary. The plan is revocation-only and
     /// must never be recorded as an ordinary applied policy.
     pub(crate) expired: bool,
@@ -3553,6 +3579,7 @@ impl Computer {
                 revision: s.policy_revision,
                 grants: Vec::new(),
                 denied: denied.into_iter().collect(),
+                phones: Self::removed_phones_in(&s),
                 expired: true,
             }));
         }
@@ -3693,6 +3720,7 @@ impl Computer {
             revision: s.policy_revision,
             grants,
             denied,
+            phones: Self::removed_phones_in(s),
             expired: false,
         })
     }
@@ -4467,6 +4495,7 @@ impl Computer {
             group_genesis: None,
             members: BTreeMap::new(),
             reaches: BTreeMap::new(),
+            phone_removals: BTreeSet::new(),
             cancelled_links: Vec::new(),
             cancelled: BTreeMap::new(),
             history: History::default(),

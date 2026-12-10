@@ -141,6 +141,7 @@ struct ComputerTrustView: View {
     @State private var phoneFingerprint = ""
     @State private var phoneName = "iPhone"
     @State private var phoneChoice: PhoneChoice?
+    @State private var phoneRemoval: PhoneChoice?
 
     private struct BindingChoice {
         let binding: ComputerBindingAction
@@ -476,6 +477,25 @@ struct ComputerTrustView: View {
                 )
             }
         }
+        .sheet(isPresented: Binding(get: { phoneRemoval != nil }, set: { if !$0 { phoneRemoval = nil } })) {
+            if let choice = phoneRemoval {
+                ComputerTrustConfirmation(
+                    title: "Remove Phone?",
+                    message: choice.policy,
+                    affected: ["\(choice.name) · \(choice.fingerprint)"],
+                    confirmLabel: "Remove Phone",
+                    confirmIdentifier: "computer-phone-remove-confirm",
+                    cancelIdentifier: "computer-phone-remove-decline",
+                    cancel: { phoneRemoval = nil },
+                    confirm: {
+                        phoneRemoval = nil
+                        Task { await model.perform {
+                            try await $0.removePhone(fingerprint: choice.fingerprint)
+                        } }
+                    }
+                )
+            }
+        }
         .sheet(isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } })) {
             if let choice = removal {
                 ComputerTrustConfirmation(
@@ -509,7 +529,7 @@ struct ComputerTrustView: View {
                     ? "Release only to \(choice.destination). This computer relinquishes the binding and automatic policy for this node. The destination must approve and unlock it."
                     : "Approve \(choice.binding.action) to this computer using the retained signed evidence. No trust is applied until the node signs with its unlocked local vault. If its key was compromised, create a fresh node instead."))
         }
-        .onDisappear { link = ""; copied = nil; removal = nil; bindingChoice = nil; replacement = nil; retirement = nil; handoff = nil; phoneChoice = nil }
+        .onDisappear { link = ""; copied = nil; removal = nil; bindingChoice = nil; replacement = nil; retirement = nil; handoff = nil; phoneChoice = nil; phoneRemoval = nil }
     }
 
     // One approval lets a phone read and drive this computer's agent nodes, now and later; the
@@ -527,6 +547,23 @@ struct ComputerTrustView: View {
                         .secondaryText()
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("computer-phone-node-" + node.node)
+                }
+                if phone.removed {
+                    // Remove Phone travels to every paired computer; one that is off is pending
+                    // until it applies it (ADR-057 IO-17).
+                    Text("Removed").secondaryText()
+                    ForEach(phone.computers, id: \.fingerprint) { computer in
+                        Text(computer.name + " · " + (computer.applied ? "removal applied" : "removal pending"))
+                            .secondaryText()
+                            .accessibilityIdentifier("computer-phone-removal-" + computer.fingerprint)
+                    }
+                } else {
+                    Button("Remove Phone…") {
+                        phoneRemoval = PhoneChoice(
+                            fingerprint: phone.fingerprint, name: phone.name, policy: status.phoneRemoval)
+                    }
+                    .disabled(model.busy || !model.reachable)
+                    .accessibilityIdentifier("computer-phone-remove-" + phone.fingerprint)
                 }
             }
             .accessibilityIdentifier("computer-phone-" + phone.fingerprint)

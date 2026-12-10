@@ -8,11 +8,22 @@
 //! another approval, which IO-17 rules out. The approval itself must persist so the daemon can
 //! grant from every later agent node; its generation orders a stale approval against a fresh one.
 //! It is one more field of this computer's existing policy state: one record per approved phone,
-//! replaced in place, no history. It is not exchanged with paired computers and adds no protocol.
+//! replaced in place, no history.
 //!
 //! Which grants an approval made is not kept here but on each node's keyring entry, written in the
 //! grant's own keyring transaction (`Keyring::phone_origin`): a record in another store could not
 //! be kept in step with the grant through every crash.
+//!
+//! **Remove Phone** (IO-17) on any computer of a group withdraws the approval on every computer
+//! of it. The approvals stay local; the removal travels as one more kind of record in the group's
+//! existing signed history ("phone"), the history that already carries a computer's removal to
+//! every member, to one that was off when it returns, and that no restart or stale roster can
+//! take back (ADR-035 CT-16 to CT-18). An approval is retired by a removal it did not come after:
+//! one made before the removal, here or on any member, by an old state or not. An approval made
+//! after it names the removals it came after, so only a fresh approval grants again. Each member
+//! applies the removal to its nodes in the keyring write that applies its policy revision, so its
+//! signed receipt says it was applied, and the person sees which computers have and which have
+//! not. A computer in no group keeps the removal on the approval itself.
 //!
 //! Its protection is computer trust's (ADR-035): the login account. The state file is signed by
 //! the computer-management key, whose vault has an empty passphrase and is kept in the same file,
@@ -23,6 +34,9 @@ use serde::{Deserialize, Serialize};
 /// What a person is told before approving a phone, in the command's and the app's words alike.
 pub const PHONE_POLICY: &str = "Approving a phone lets it read and drive this computer's agent nodes, the ones it has now and the ones it gets later. Drive shows the phone their private Session activity and lets it type into, interrupt and approve those Sessions in the rooms they share. The personal node, the one Vox.app is bound to, grants the phone nothing, and agent nodes still never drive each other. Approving joins no room and copies no passphrase. Like computer trust, this approval is protected by your login account: any program running under it can do what you can.";
 
+/// What a person is told before removing a phone, in the command's and the app's words alike.
+pub const PHONE_REMOVAL: &str = "Removing the phone withdraws its approval on this computer and on every computer paired with it: their nodes take back the read and drive the approval gave it, its drive stops, and the Session keys it held are changed. A grant a node's person gave the phone themselves stays. The phone stays in its rooms until it is removed from them, and what it has already read cannot be recalled. A paired computer that is off applies the removal when it is back, and is shown as pending until then. Only a fresh approval gives the phone access again.";
+
 /// One approved phone, as this computer keeps it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhoneApproval {
@@ -30,6 +44,10 @@ pub struct PhoneApproval {
     pub name: String,
     /// This approval's generation on this computer: a later approval has a larger one.
     pub generation: u64,
+    /// Remove Phone was confirmed here.
+    pub removed: bool,
+    /// The group's removals of this phone that this approval came after: they do not retire it.
+    pub known: BTreeSet<Digest32>,
 }
 
 /// Every approval and the last generation given.
@@ -43,7 +61,15 @@ impl Phones {
     pub(super) fn put(&self, e: &mut Encoder) {
         e.array(2).uint(self.generation).array(self.approved.len());
         for (phone, a) in &self.approved {
-            e.array(3).bytes(phone).text(&a.name).uint(a.generation);
+            e.array(5)
+                .bytes(phone)
+                .text(&a.name)
+                .uint(a.generation)
+                .uint(u64::from(a.removed))
+                .array(a.known.len());
+            for removal in &a.known {
+                e.bytes(removal);
+            }
         }
     }
 
@@ -52,10 +78,21 @@ impl Phones {
         let generation = d.uint()?;
         let mut approved = BTreeMap::new();
         for _ in 0..count(d)? {
-            arity(d, 3)?;
+            arity(d, 5)?;
             let phone = digest(d)?;
             let name = d.text()?.to_owned();
             let at = d.uint()?;
+            let removed = match d.uint()? {
+                0 => false,
+                1 => true,
+                _ => return Err(bad()),
+            };
+            let mut known = BTreeSet::new();
+            for _ in 0..count(d)? {
+                if !known.insert(digest(d)?) {
+                    return Err(bad());
+                }
+            }
             if !crate::node::presentation::safe_name(&name)
                 || at == 0
                 || at > generation
@@ -65,6 +102,8 @@ impl Phones {
                         PhoneApproval {
                             name,
                             generation: at,
+                            removed,
+                            known,
                         },
                     )
                     .is_some()
@@ -87,13 +126,25 @@ pub struct ComputerPhoneNode {
     /// The node's name on this computer.
     pub name: String,
     /// `granted`, `pending` (not Ready, or not applied yet), `failed`, `declined` (its person
-    /// removed the phone or kept it to read) or `personal` (it grants nothing).
+    /// removed the phone or kept it to read) or `personal` (it grants nothing); for a removed
+    /// phone `removed`, `pending` or `failed`.
     pub state: String,
-    /// Why, for anything but a plain grant.
+    /// Why, for anything but a plain grant or removal.
     pub why: Option<String>,
 }
 
-/// One approved phone, as status shows it.
+/// One computer of the group, and whether it has applied a phone's removal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneRemovalComputer {
+    /// Its presented name.
+    pub name: String,
+    /// Its full management fingerprint.
+    pub fingerprint: String,
+    /// Its signed receipt covers the removal; otherwise the removal is pending there.
+    pub applied: bool,
+}
+
+/// One phone approved on this computer, or removed, as status shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputerPhone {
     /// Full node fingerprint of the phone.
@@ -102,14 +153,21 @@ pub struct ComputerPhone {
     pub name: String,
     /// The approval's generation on this computer.
     pub generation: u64,
+    /// Remove Phone withdrew the approval, here or on a paired computer.
+    #[serde(default)]
+    pub removed: bool,
     /// Each node of this computer: what it grants the phone, or why not yet.
     #[serde(default)]
     pub nodes: Vec<ComputerPhoneNode>,
+    /// For a removed phone, each computer of the group: applied or pending.
+    #[serde(default)]
+    pub computers: Vec<PhoneRemovalComputer>,
 }
 
 impl Computer {
-    /// Save the person's approval of `phone`. A phone approved already keeps its generation.
-    /// Returns the approval's generation.
+    /// Save the person's approval of `phone`. A phone approved already keeps its generation; one
+    /// removed gets a fresh approval, which no removal before it retires. Returns the approval's
+    /// generation.
     ///
     /// # Errors
     /// The name is not a keyring name, or computer storage failed.
@@ -120,45 +178,126 @@ impl Computer {
             ));
         }
         self.change(|s| {
-            if !s.phones.approved.contains_key(&phone) {
-                s.phones.generation += 1;
-            }
-            let next = s.phones.generation;
-            let a = s
+            let live = s
                 .phones
                 .approved
-                .entry(phone)
-                .or_insert_with(|| PhoneApproval {
-                    generation: next,
-                    ..PhoneApproval::default()
-                });
+                .get(&phone)
+                .filter(|a| !Self::retired_in(s, &phone, a))
+                .is_some();
+            if !live {
+                s.phones.generation += 1;
+                let known = s
+                    .phone_removals
+                    .iter()
+                    .filter(|(p, _)| *p == phone)
+                    .map(|(_, removal)| *removal)
+                    .collect();
+                s.phones.approved.insert(
+                    phone,
+                    PhoneApproval {
+                        name: String::new(),
+                        generation: s.phones.generation,
+                        removed: false,
+                        known,
+                    },
+                );
+            }
+            let a = s.phones.approved.get_mut(&phone).ok_or_else(bad)?;
             a.name = name.to_owned();
             Ok(a.generation)
         })
     }
 
-    /// The approvals, and the personal node, which grants them nothing.
+    /// Remove Phone: retire the approval of `phone` here and, in a group, on every member, by a
+    /// signed removal in the group's history.
+    ///
+    /// # Errors
+    /// The phone is approved neither here nor, out of a group, anywhere this computer can reach;
+    /// or computer storage failed.
+    pub fn remove_phone(&self, phone: Digest32) -> Result<()> {
+        let local = self.signer.fingerprint();
+        self.change(|s| {
+            let grouped = s.genesis.is_some() && s.grant(&local).is_some();
+            match s.phones.approved.get_mut(&phone) {
+                Some(a) => a.removed = true,
+                None if !grouped => {
+                    return Err(Error::Profile(
+                        "that phone is not approved on this computer",
+                    ))
+                }
+                None => {}
+            }
+            if grouped {
+                let mut body = Encoder::new();
+                body.array(1).bytes(&phone);
+                let event = Control::sign(s, "phone", body.finish(), self.signer.as_ref())?;
+                s.retain_roster(event)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn retired_in(s: &State, phone: &Digest32, a: &PhoneApproval) -> bool {
+        a.removed
+            || s.phone_removals
+                .iter()
+                .any(|(p, removal)| p == phone && !a.known.contains(removal))
+    }
+
+    pub(super) fn removed_phones_in(s: &State) -> Vec<Digest32> {
+        s.phones
+            .approved
+            .iter()
+            .filter(|(phone, a)| Self::retired_in(s, phone, a))
+            .map(|(phone, _)| *phone)
+            .collect()
+    }
+
+    /// The approvals in force, and the personal node, which grants them nothing.
     pub fn phone_approvals(&self) -> (Vec<(Digest32, PhoneApproval)>, Option<Digest32>) {
         let s = lock(&self.state);
         (
             s.phones
                 .approved
                 .iter()
+                .filter(|(phone, a)| !Self::retired_in(&s, phone, a))
                 .map(|(p, a)| (*p, a.clone()))
                 .collect(),
             s.selected,
         )
     }
 
-    pub(super) fn phones_shown(s: &State) -> Vec<ComputerPhone> {
+    /// The phones whose approval here was removed: what any approval of theirs granted is
+    /// withdrawn.
+    pub fn removed_phones(&self) -> Vec<Digest32> {
+        Self::removed_phones_in(&lock(&self.state))
+    }
+
+    pub(super) fn phones_shown(
+        s: &State,
+        applications: &[super::ComputerApplication],
+    ) -> Vec<ComputerPhone> {
         s.phones
             .approved
             .iter()
-            .map(|(phone, a)| ComputerPhone {
-                fingerprint: crate::node::link::b32_encode(phone),
-                name: a.name.clone(),
-                generation: a.generation,
-                nodes: Vec::new(),
+            .map(|(phone, a)| {
+                let removed = Self::retired_in(s, phone, a);
+                ComputerPhone {
+                    fingerprint: crate::node::link::b32_encode(phone),
+                    name: a.name.clone(),
+                    generation: a.generation,
+                    removed,
+                    nodes: Vec::new(),
+                    computers: applications
+                        .iter()
+                        .filter(|_| removed)
+                        .map(|application| PhoneRemovalComputer {
+                            name: application.computer.name.clone(),
+                            fingerprint: application.computer.fingerprint.clone(),
+                            applied: application.confirmed,
+                        })
+                        .collect(),
+                }
             })
             .collect()
     }

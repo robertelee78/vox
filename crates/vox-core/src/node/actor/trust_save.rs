@@ -27,6 +27,8 @@ enum PolicyWrite {
         denied: Vec<Digest32>,
         grants: Vec<(Digest32, String, Capability)>,
         floor: u64,
+        /// Phones whose approval was removed (ADR-057 IO-17).
+        phones: Vec<Digest32>,
     },
     ImportBlacklist {
         history: crate::node::decisions::DecisionLog,
@@ -180,8 +182,8 @@ impl PolicyWrite {
         let mut newly = Vec::new();
         let mut changed_drive = Vec::new();
         let mut pending_changed = false;
-        let mut withdrawn = None;
-        let (denied, grants, floor) = match self {
+        let mut withdrawn = Vec::new();
+        let (mut denied, mut grants, floor, phones) = match self {
             Self::Untrust { target, person } => {
                 if !trust.is_trusted(&target) {
                     return Err(Error::Profile("identity is not trusted"));
@@ -194,19 +196,36 @@ impl PolicyWrite {
                             "the entry is its person's; the approval made nothing to withdraw",
                         ));
                     }
-                    withdrawn = Some(target);
+                    withdrawn.push(target);
                 }
-                (vec![target], Vec::new(), 0)
+                (vec![target], Vec::new(), 0, Vec::new())
             }
             Self::Managed {
                 denied,
                 grants,
                 floor,
-            } => (denied, grants, floor),
+                phones,
+            } => (denied, grants, floor, phones),
             Self::ImportBlacklist { .. } => {
                 return Err(Error::Profile("blacklist import entered grant preparation"));
             }
         };
+        // A removed phone: what its approval granted goes back to the read the entry had, or out
+        // of the keyring, read from this same keyring; what computer policy gives a peer it
+        // covers is the policy's, and an entry its person made is left as it is.
+        for phone in phones {
+            if denied.contains(&phone) || grants.iter().any(|(id, _, _)| *id == phone) {
+                continue;
+            }
+            match trust.phone_origin(&phone) {
+                Some((_, true)) => grants.push((phone, String::new(), Capability::Read)),
+                Some((_, false)) => {
+                    denied.push(phone);
+                    withdrawn.push(phone);
+                }
+                None => {}
+            }
+        }
         for target in denied {
             if !trust.is_trusted(&target) {
                 continue;
@@ -221,8 +240,8 @@ impl PolicyWrite {
             trust.untrust(&target);
             removed.push(target);
         }
-        if let Some(target) = withdrawn {
-            trust.forget_local_removal(&target);
+        for target in &withdrawn {
+            trust.forget_local_removal(target);
         }
         for (target, alias, capability) in grants {
             locks.forget(&target);
@@ -360,6 +379,7 @@ impl Managed {
                         denied: self.plan.denied.clone(),
                         grants,
                         floor: self.floor,
+                        phones: self.plan.phones.clone(),
                     }
                     .run_checked(store, signer, || self.guard.active(Some(&self.computer)))
                 },
