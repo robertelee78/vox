@@ -1279,7 +1279,14 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
             "PRODUCT: the daemon must confirm the phone's {} of it: {page}",
             if paused { "pause" } else { "resume" }
         );
-        let (_, out, err) = said(&d, &["room", "session", &room, SESSION]);
+        // Only a read that gave the Session's activity says anything of its pause; one that has
+        // not yet (its pages still arriving) is read again, and never taken as "not paused".
+        let (_, out, err) = until_shown(
+            &watch,
+            "the daemon's read of its own Session",
+            || said(&d, &["room", "session", &room, SESSION, "--json"]),
+            |(ok, out, err)| *ok && !out.trim().is_empty() && !err.contains("Pause status unknown"),
+        );
         format!("{out}{err}")
     };
     let shown = pause(true);
