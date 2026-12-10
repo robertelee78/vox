@@ -54,12 +54,13 @@ struct NotSynced: Error {}
 
 do {
     say("PID \(getpid())")
-    let node = try await VoxNode.start(dataDir: dataDir, passphrase: "harness identity", listen: listen)
+    let identity = try Passphrase(bytes: Data("harness identity".utf8))
+    let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: listen)
     say("FP \(node.fingerprint())")
     node.subscribe(listener: Listener())
-    let room = try await node.joinRoom(link: link, passphrase: roomPassphrase)
+    let room = try await node.joinRoom(link: link, passphrase: try Passphrase(bytes: Data(roomPassphrase.utf8)))
     say("JOINED \(room)")
-    try await node.trust(fingerprint: daemon, name: "daemon", passphrase: "harness identity")
+    try await node.trust(fingerprint: daemon, name: "daemon", passphrase: identity)
     var observer = VoxNetworkObserver.start(node: node)
     say("OBSERVING")
     while let line = readLine() {
