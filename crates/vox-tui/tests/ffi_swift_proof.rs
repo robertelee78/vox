@@ -3329,11 +3329,15 @@ fn phone_app(out: &Path) -> PathBuf {
 /// `xcodebuild test-without-building` runs and which connects back here.
 struct PhoneApp {
     _xcodebuild: Proc,
-    to: std::net::TcpStream,
-    from: std::io::BufReader<std::net::TcpStream>,
+    /// xcodebuild's stdout through [`watch`]: its last line says if it ended or went unreadable.
+    runner: mpsc::Receiver<String>,
+    /// What xcodebuild said, for a reader of a red.
+    runner_said: Vec<String>,
+    to: Option<std::net::TcpStream>,
+    from: Option<std::io::BufReader<std::net::TcpStream>>,
     /// Every request and answer, for a reader of a red.
     said: Vec<String>,
-    /// xcodebuild's output, which says why the driver ended if it did.
+    /// xcodebuild's stderr.
     log: PathBuf,
 }
 
@@ -3350,11 +3354,20 @@ impl PhoneApp {
             .arg("-destination")
             .arg(format!("id={}", sim.udid))
             .env("TEST_RUNNER_VOX_PROOF_PORT", port.to_string())
-            .stdout(log_file.try_clone().unwrap())
+            .stdout(Stdio::piped())
             .stderr(log_file)
             .spawn()
             .expect("APPARATUS: could not start xcodebuild test-without-building");
-        let xcodebuild = Proc(xcodebuild);
+        let (xcodebuild, runner) = watch(xcodebuild);
+        let mut app = Self {
+            _xcodebuild: xcodebuild,
+            runner,
+            runner_said: Vec::new(),
+            to: None,
+            from: None,
+            said: Vec::new(),
+            log: log.to_path_buf(),
+        };
         listener
             .set_nonblocking(true)
             .expect("APPARATUS: could not poll the listener");
@@ -3363,6 +3376,7 @@ impl PhoneApp {
             match listener.accept() {
                 Ok((s, _)) => break s,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    app.runner_ended("connecting");
                     assert!(
                         Instant::now() < until,
                         "CANNOT MEASURE: the XCUITest driver did not connect within {}s; \
@@ -3378,12 +3392,32 @@ impl PhoneApp {
         stream
             .set_nonblocking(false)
             .expect("APPARATUS: could not block on the driver");
-        Self {
-            _xcodebuild: xcodebuild,
-            to: stream.try_clone().unwrap(),
-            from: std::io::BufReader::new(stream),
-            said: Vec::new(),
-            log: log.to_path_buf(),
+        app.to = Some(stream.try_clone().unwrap());
+        app.from = Some(std::io::BufReader::new(stream));
+        app
+    }
+
+    /// If xcodebuild, which runs the driver, has ended or cannot be read: APPARATUS, since the
+    /// driver is the proof's own (the app ending is the driver's `state`, PRODUCT, in [`Self::on`]).
+    fn runner_ended(&mut self, step: &str) {
+        while let Ok(line) = self.runner.try_recv() {
+            let gone = line
+                .strip_prefix(ENDED)
+                .map(|how| format!("ended ({how})"))
+                .or_else(|| {
+                    line.strip_prefix(UNREADABLE)
+                        .map(|why| format!("could not be read ({why})"))
+                });
+            if let Some(gone) = gone {
+                panic!(
+                    "APPARATUS ({step}): xcodebuild, which runs the XCUITest driver, {gone}; it \
+                     said last: {:?}; its stderr is in {}; the driver was told: {:?}",
+                    &self.runner_said[self.runner_said.len().saturating_sub(30)..],
+                    self.log.display(),
+                    self.said
+                );
+            }
+            self.runner_said.push(line);
         }
     }
 
@@ -3391,31 +3425,38 @@ impl PhoneApp {
     /// PRODUCT: the app shows none in v0.5.0, and asks for no permission (ADR-057 IO-10).
     fn ask(&mut self, request: serde_json::Value) -> serde_json::Value {
         let within = request["within"].as_f64().unwrap_or(0.0);
-        self.from
-            .get_ref()
+        let (Some(to), Some(from)) = (self.to.as_mut(), self.from.as_mut()) else {
+            panic!("APPARATUS: the driver is not connected");
+        };
+        from.get_ref()
             .set_read_timeout(Some(Duration::from_secs_f64(within) + TIMEOUT))
             .unwrap();
-        writeln!(self.to, "{request}").expect("APPARATUS: the driver is gone");
+        writeln!(to, "{request}").expect("APPARATUS: the driver is gone");
         let mut line = String::new();
-        match self.from.read_line(&mut line) {
+        let read = from.read_line(&mut line);
+        match read {
             Ok(n) if n > 0 => {}
-            Ok(_) => panic!(
-                "APPARATUS: the XCUITest driver ended before answering {request}; it was told: \
-                 {:?}; xcodebuild's log ends: {}",
-                self.said,
-                std::fs::read_to_string(&self.log)
-                    .unwrap_or_default()
-                    .lines()
-                    .rev()
-                    .take(40)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-            Err(e) => panic!(
-                "CANNOT MEASURE: the XCUITest driver did not answer {request} ({e}); it was told: \
-                 {:?}",
-                self.said
-            ),
+            Ok(_) => {
+                // The driver closed its end: xcodebuild says how it went, once it has.
+                let until = Instant::now() + TIMEOUT;
+                while Instant::now() < until {
+                    self.runner_ended(&format!("answering {request}"));
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                panic!(
+                    "APPARATUS: the XCUITest driver closed before answering {request}; it was \
+                     told: {:?}",
+                    self.said
+                );
+            }
+            Err(e) => {
+                self.runner_ended(&format!("answering {request}"));
+                panic!(
+                    "CANNOT MEASURE: the XCUITest driver, xcodebuild still running, did not \
+                     answer {request} ({e}); it was told: {:?}",
+                    self.said
+                );
+            }
         }
         let answer: serde_json::Value =
             serde_json::from_str(&line).expect("APPARATUS: the driver answered no JSON");
@@ -3513,7 +3554,9 @@ impl PhoneApp {
 
 impl Drop for PhoneApp {
     fn drop(&mut self) {
-        let _ = writeln!(self.to, "{}", serde_json::json!({ "do": "done" }));
+        if let Some(to) = self.to.as_mut() {
+            let _ = writeln!(to, "{}", serde_json::json!({ "do": "done" }));
+        }
     }
 }
 
@@ -3621,12 +3664,11 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     };
     d.id();
     let (daemon, daemon_out) = d.start("daemon identity\n");
-    let watch: Watch = std::cell::RefCell::new(vec![Running {
+    let watch: Watch = std::cell::RefCell::new(vec![Watched {
         name: "the daemon (`vox daemon`)",
         proc: daemon,
-        out: vec![daemon_out],
-        said: Vec::new(),
-        unread: false,
+        out: daemon_out,
+        seen: Arc::default(),
     }]);
     let (room, link) = d.room();
     let log = tmp.path().join("xcodebuild-test.log");
