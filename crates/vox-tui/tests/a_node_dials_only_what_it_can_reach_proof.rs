@@ -851,7 +851,32 @@ fn two_daemons_on_a_link_local_address_join_and_read_each_other() {
         let (ok, out, err) = vox_once(dir, &args(&["room", "post", &room, text]));
         assert!(ok, "PRODUCT: room post {text:?}: {out}\n{err}");
     }
-    let reads = |dir: &std::path::Path| vox_once(dir, &args(&["room", "read", &room])).1;
+    // `vox room read` as `vox_once` runs it while a daemon holds the root, keeping how it ended: a
+    // read that refuses or crashes is the product's answer at once, not a read still to come.
+    let reads = |dir: &std::path::Path| {
+        let out = std::process::Command::new(world::VOX)
+            .args(["room", "read", &room])
+            .env("VOX_TEST_KEYCHAIN", world::attach::keychain(dir))
+            .env("VOX_PROXY", world::proxy())
+            .env("VOX_DATA_DIR", dir)
+            .env("VOX_CONFIG_DIR", dir.join("cfg"))
+            .env("VOX_IDENTITY_PASSPHRASE", world::IDENTITY)
+            .env_remove("VOX_ROOM_PASSPHRASE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("APPARATUS: could not run vox room read: {e}"));
+        let (said, err) = (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        );
+        assert!(
+            out.status.success(),
+            "PRODUCT: `vox room read` in {} ended {}:\nstdout:\n{said}\nstderr:\n{err}",
+            dir.display(),
+            out.status
+        );
+        said
+    };
     let t0 = Instant::now();
     let (mut host_read, mut guest_read) = (String::new(), String::new());
     while t0.elapsed() < READ_WITHIN {
