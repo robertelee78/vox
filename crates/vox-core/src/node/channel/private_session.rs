@@ -20,7 +20,7 @@ const SEG_PRIVATE_PULLS: u64 = 23;
 const WORK_ROWS: usize = 32;
 const WORK_BYTES: usize = 1024 * 1024;
 const TRUST_CHANGED: &str = "private trust incarnation changed";
-const PULL_MARKS_PER_DONOR: usize = 32;
+pub(super) const PULL_MARKS_PER_DONOR: usize = 32;
 const PULL_CHECKPOINT_BYTES: usize = AUTHORS_HARD_LIMIT * (2048 + PULL_MARKS_PER_DONOR * 256) + 256;
 const PROJECTION_UNAVAILABLE: Digest32 = [0; 32];
 
