@@ -84,7 +84,7 @@ pub fn a_post_waits_for_a_member_and_the_app_says_how(
         s.iter().any(|e| e.id.starts_with("message-"))
     });
     says_how(&shown, words, "(1) the room screen");
-    claims_nothing(&shown, "(2) the room screen");
+    claims_nothing(&shown, "(2, 3) the room screen");
     eprintln!("(1, 2) the room screen says {words:?} and claims no member that stays on");
 
     // (3) The daemon stopped, by its PID; the phone posts.
@@ -103,8 +103,8 @@ pub fn a_post_waits_for_a_member_and_the_app_says_how(
             refusal.label
         );
     }
-    says_how(&shown, words, "(3) the room screen after the post");
-    claims_nothing(&shown, "(3) the room screen after the post");
+    says_how(&shown, words, "(1) the room screen after the post");
+    claims_nothing(&shown, "(2, 3) the room screen after the post");
     let post = shown
         .iter()
         .find(|e| e.id.starts_with("message-") && e.label.contains(POSTED))
@@ -115,8 +115,8 @@ pub fn a_post_waits_for_a_member_and_the_app_says_how(
     // (2, 3) Rooms, with the room's row.
     app.act("back");
     let row = format!("room-{room}");
-    let shown = screen(app, "(2) Rooms", |s| s.iter().any(|e| e.id.starts_with(&row)));
-    claims_nothing(&shown, "(2) Rooms");
+    let shown = screen(app, "(2, 3) Rooms", |s| s.iter().any(|e| e.id.starts_with(&row)));
+    claims_nothing(&shown, "(2, 3) Rooms");
     let full = shown
         .iter()
         .find(|e| e.id.starts_with(&row))
