@@ -5,14 +5,16 @@
 #   scripts/build-xcframework.sh            # -> target/xcframework/
 #   OUT=/some/dir scripts/build-xcframework.sh
 #
-#   XCFRAMEWORK_SLICES=macos scripts/build-xcframework.sh   # the macOS slice only
+#   XCFRAMEWORK_SLICES=macos scripts/build-xcframework.sh       # the macOS slice only
+#   XCFRAMEWORK_SLICES=simulator scripts/build-xcframework.sh   # simulator and macOS slices
 #
 # Slices: aarch64-apple-ios (devices), aarch64-apple-ios-sim (Apple-silicon simulators),
 # and aarch64-apple-darwin. Each is a static library: an app links the node in, nothing is
 # loaded at run time. There is no Intel macOS slice: on macOS Vox supports Apple Silicon
 # on macOS 13 or later only (ADR-014 M-26a). With XCFRAMEWORK_SLICES=macos only the macOS
-# slice is built, which is all Vox.app links (the release job needs no iOS target); with
-# XCFRAMEWORK_SLICES=simulator, the simulator slice and the macOS one the bindings come from.
+# slice is built, which is all Vox.app links (the release job needs no iOS target). With
+# XCFRAMEWORK_SLICES=simulator the device slice is left out: the phone proof runs in a simulator
+# (the macOS slice is where the bindings are generated from).
 #
 # Needs those Rust targets (`rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 # aarch64-apple-darwin`, or only the last for the macOS slice) and Xcode's command-line
@@ -75,6 +77,9 @@ cargo run -q -p vox-ffi --features bindgen --bin uniffi-bindgen -- generate \
 # The iOS app's network observer (ADR-057 IO-4) ships beside the bindings it calls: iOS tells
 # only the app when its path changes or it returns to the foreground.
 cp "$ROOT/crates/vox-ffi/swift/VoxNetworkObserver.swift" "$OUT/swift/"
+# The iOS app's profile helper (ADR-057 IO-13) ships beside the bindings it calls: backup
+# exclusion, data protection and the Keychain item, which Rust cannot set.
+cp "$ROOT/crates/vox-ffi/swift/VoxNodeProfile.swift" "$OUT/swift/"
 
 cp "$OUT/swift/vox_ffiFFI.h" "$OUT/headers/"
 # An xcframework's headers directory carries a `module.modulemap` by that exact name.
