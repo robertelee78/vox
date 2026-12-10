@@ -777,23 +777,44 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
 struct Calls {
     to: ChildStdin,
     from: mpsc::Receiver<String>,
+    stderr: mpsc::Receiver<String>,
     seen: Vec<String>,
-    _app: Proc,
+    app: Proc,
 }
 
 impl Calls {
     /// Make the call `cmd` names: its result, or the node's words when it threw. A call is
-    /// waited on for as long as it takes (ADR-018 §6); only the program ending ends the wait.
+    /// waited on for as long as it takes (ADR-018 §6); only the program's output ending ends the
+    /// wait: the program ended while answering (PRODUCT, with its exit status and stderr), or,
+    /// running still, its reader stopped (APPARATUS).
     fn call(&mut self, cmd: &str) -> Result<serde_json::Value, String> {
         writeln!(self.to, "{cmd}").expect("APPARATUS: could not write to the Swift program");
         let verb = cmd.split_whitespace().next().unwrap_or_default();
         loop {
             let Ok(line) = self.from.recv() else {
-                panic!(
-                    "PRODUCT: the embedded node's program ended before answering `{cmd}` (what it \
-                     printed on stderr is above); it said: {:?}",
-                    self.seen
-                );
+                // The output ends just before the program does; a second is given for the end to
+                // be seen, to tell the two apart, never as a verdict on the call.
+                let mut ended = self.app.0.try_wait();
+                if matches!(ended, Ok(None)) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    ended = self.app.0.try_wait();
+                }
+                let stderr: Vec<String> = self.stderr.try_iter().collect();
+                match ended {
+                    Ok(Some(status)) => panic!(
+                        "PRODUCT: the embedded node's program ended ({status}) while answering \
+                         `{cmd}`; its stderr: {stderr:?}; it said: {:?}",
+                        self.seen
+                    ),
+                    Ok(None) => panic!(
+                        "APPARATUS: the reader of the Swift program's output stopped while the \
+                         program runs, answering `{cmd}`; it said: {:?}",
+                        self.seen
+                    ),
+                    Err(e) => {
+                        panic!("APPARATUS: could not ask whether the Swift program still runs: {e}")
+                    }
+                }
             };
             self.seen.push(line.clone());
             let Some((ok, json)) = line
@@ -817,11 +838,69 @@ impl Calls {
         }
     }
 
-    /// `cmd`, which must answer: a throw is the product's (`what` says what it was to do).
+    /// `cmd`, which must answer: a throw is the product's (`what` says what it was to do), but
+    /// for a post the program stopped retrying while the room had not synced yet, which it
+    /// gives up on after a minute and is not measured (ADR-018 §6).
     fn ok(&mut self, cmd: &str, what: &str) -> serde_json::Value {
-        self.call(cmd)
-            .unwrap_or_else(|said| panic!("PRODUCT: {what}: `{cmd}` threw: {said}"))
+        self.call(cmd).unwrap_or_else(|said| {
+            assert!(
+                !said.contains("RoomNotSynced"),
+                "CANNOT MEASURE: {what}: `{cmd}`: the room had not synced with a member when the \
+                 program stopped retrying: {said}"
+            );
+            panic!("PRODUCT: {what}: `{cmd}` threw: {said}")
+        })
     }
+}
+
+/// A program this proof started and keeps running, and what it has said on its piped output.
+struct Running {
+    name: &'static str,
+    proc: Proc,
+    out: Vec<mpsc::Receiver<String>>,
+    said: Vec<String>,
+    /// One of its readers stopped (its output ended, or could not be read).
+    unread: bool,
+}
+
+/// The programs a wait depends on.
+type Watch = std::cell::RefCell<Vec<Running>>;
+
+/// Take what each program said, and what ended any of them: a program that ended is
+/// PRODUCT (staging), with its exit status and its last words.
+fn ended(watch: &Watch) -> Option<String> {
+    for r in watch.borrow_mut().iter_mut() {
+        for rx in &r.out {
+            loop {
+                match rx.try_recv() {
+                    Ok(line) => r.said.push(line),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        r.unread = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let tail = &r.said[r.said.len().saturating_sub(20)..];
+        match r.proc.0.try_wait() {
+            Ok(Some(status)) => {
+                return Some(format!(
+                    "PRODUCT (staging): {} ended ({status}) while this proof still needed it; it \
+                     last said: {tail:?}",
+                    r.name
+                ))
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Some(format!(
+                    "APPARATUS: could not ask whether {} still runs: {e}",
+                    r.name
+                ))
+            }
+        }
+    }
+    None
 }
 
 /// Run `vox` on `d`'s data root: whether it succeeded, its stdout and its stderr.
@@ -838,25 +917,39 @@ fn said(d: &Daemon, args: &[&str]) -> (bool, String, String) {
     )
 }
 
-/// Look with `look` until `shown` holds of what it saw, and return that. What had not been shown
-/// when this stops waiting is not measured either way (ADR-018 §6): CANNOT MEASURE, saying what
-/// was looked for and what was last seen.
+/// Look with `look` until `shown` holds of what it saw, and return that. A program in `watch`
+/// that ended is PRODUCT (staging) ([`ended`]); one still running whose output could no longer
+/// be read when this stops waiting is APPARATUS; otherwise what had not been shown is not
+/// measured either way (ADR-018 §6): CANNOT MEASURE, saying what was looked for and what was
+/// last seen.
 fn until_shown<T: std::fmt::Debug>(
+    watch: &Watch,
     what: &str,
     mut look: impl FnMut() -> T,
     shown: impl Fn(&T) -> bool,
 ) -> T {
     let until = Instant::now() + TIMEOUT;
     loop {
+        if let Some(why) = ended(watch) {
+            panic!("{why} (waiting for {what})");
+        }
         let seen = look();
         if shown(&seen) {
             return seen;
         }
-        assert!(
-            Instant::now() < until,
-            "CANNOT MEASURE: {what} had not been shown when this proof stopped waiting \
-             ({TIMEOUT:?}); last seen: {seen:?}"
-        );
+        if Instant::now() >= until {
+            if let Some(r) = watch.borrow().iter().find(|r| r.unread) {
+                panic!(
+                    "APPARATUS: the reader of {}'s output stopped while it runs, waiting for \
+                     {what}; last seen: {seen:?}",
+                    r.name
+                );
+            }
+            panic!(
+                "CANNOT MEASURE: {what} had not been shown when this proof stopped waiting \
+                 ({TIMEOUT:?}), every program it needs still running; last seen: {seen:?}"
+            );
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
 }
@@ -864,8 +957,9 @@ fn until_shown<T: std::fmt::Debug>(
 /// Wait until the daemon's `vox room read` shows `marker`, which the embedded node posted right
 /// after an action, with the room's control entries folded (no provisional page): from then on
 /// the daemon holds the action, and what its `vox` shows of the room is measured.
-fn holds(d: &Daemon, room: &str, marker: &str) {
+fn holds(watch: &Watch, d: &Daemon, room: &str, marker: &str) {
     until_shown(
+        watch,
         &format!("the daemon's read of {marker:?}, its room folded"),
         || said(d, &["room", "read", room]),
         |(ok, out, err)| *ok && out.contains(marker) && !err.contains("still folding"),
@@ -886,21 +980,36 @@ fn holds(d: &Daemon, room: &str, marker: &str) {
 /// 3. Pause and resume (pausing is driving, PA-3): the daemon trusts the phone with drive and has
 ///    a Session through its real hook. The member confirms each change, and its own `vox room
 ///    session` says `Paused by phone`, and then does not.
-/// 4. Anchors: the phone takes the room's anchor off and pins it again; the daemon's `vox anchor
-///    list --json` shows the room's anchor gone and back, and the phone's own reads agree.
-/// 5. An ordinary member's node asking to remove a member is refused in the node's words
-///    (`Fault::NotAdmin`). The phone removes that member and readmits it: the daemon's roster
-///    shows it gone, then back.
+/// 4. Anchors: the phone takes the room's anchor off and pins it again, and reads the room's
+///    anchors so at once; the daemon's `vox anchor list --json` then shows the room's anchor gone
+///    and back (a wait: giving up on it is CANNOT MEASURE, never a verdict).
+/// 5. The phone removes a member and readmits it: the daemon's roster shows it gone, then back.
+///    An ordinary member's node asking to remove a member is refused in the node's words
+///    (`Fault::NotAdmin`).
 /// 6. That member leaves: the room is gone from its node at once. A third node leaves every room
-///    it holds, as Erase This Phone's Node does (IO-24): the room is reported left and gone at
-///    once, the daemon's roster shows it gone, and its departure stops waiting once a member has
-///    taken it.
+///    it holds, as Erase This Phone's Node does (IO-24): the room is reported left and gone from
+///    it at once; the daemon's roster showing it gone, and its departure no longer waiting, are
+///    waits (CANNOT MEASURE when given up).
 /// 7. The phone ends the room for everyone: its own next post is refused in the node's words
-///    (`Fault::RoomEnded`), and the room is gone from the daemon's `vox room list`.
+///    (`Fault::RoomEnded`); the room leaving the daemon's `vox room list` is a wait.
 ///
-/// Mutants, each red PRODUCT on its own assertion: `create_room_with_anchors` creating with no
-/// anchor (the link names none: (1)); `remove_room_member` answering a non-admin with success
-/// ((5)); `rename_room` answering without asking the node (the daemon keeps the old name: (2)).
+/// Mutants, each in `crates/vox-ffi/src/node_rooms.rs`, each run once and red PRODUCT on its own
+/// claim's assertion:
+/// - (1) `create_room_with_anchors` creates with no anchor: the link names none.
+/// - (2) `rename_room` answers without asking the node: the daemon keeps the old name.
+/// - (2) `set_retention` answers without asking: the daemon's retention is not the phone's.
+/// - (2) `set_step_retention` answers without asking: the daemon's step retention is not it.
+/// - (2) `set_admin` answers without asking: the daemon's admin list lacks it.
+/// - (3) `room_pause_change` sends every pause as a resume: the pause is not confirmed paused.
+/// - (3) `room_pause_change` sends every resume as a pause: the resume is not confirmed.
+/// - (4) `remove_room_anchor` answers without asking: the phone still reads the anchor.
+/// - (4) `add_room_anchor_pinned` answers without asking: the phone reads no anchor.
+/// - (5) `remove_room_member` answers without asking: the daemon's roster still names it.
+/// - (5) `readmit_room_member` answers without asking: the daemon's roster lacks it.
+/// - (5) `remove_room_member` answers a non-admin with success: no refusal.
+/// - (6) `leave` answers without asking: the member's node still lists the room.
+/// - (6) `leave_every_room` reports each room without leaving it: the node still lists it.
+/// - (7) `end` answers without asking: the phone's next post is taken.
 #[test]
 #[ignore = "builds the xcframework, compiles Swift, runs a real daemon and anchor; CI runs it in release on macOS"]
 fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
@@ -928,13 +1037,19 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         lines(anchor.stdout.take().unwrap()),
         lines(anchor.stderr.take().unwrap()),
     );
-    let _anchor = Proc(anchor);
-    let mut anchor_said = Vec::new();
+    let watch: Watch = std::cell::RefCell::new(vec![Running {
+        name: "the anchor (`vox node`)",
+        proc: Proc(anchor),
+        out: vec![anchor_out, anchor_err],
+        said: Vec::new(),
+        unread: false,
+    }]);
     let spec = until_shown(
+        &watch,
         "the anchor's spec",
         || {
-            anchor_said.extend(anchor_out.try_iter().chain(anchor_err.try_iter()));
-            anchor_said
+            watch.borrow()[0]
+                .said
                 .iter()
                 .flat_map(|l| l.split_whitespace())
                 .find(|w| w.contains("@/ip4/127.0.0.1/udp/"))
@@ -959,7 +1074,14 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         identity: "daemon identity",
     };
     let d_fp = d.id();
-    let (_daemon, _daemon_out) = d.start("daemon identity\n");
+    let (daemon, daemon_out) = d.start("daemon identity\n");
+    watch.borrow_mut().push(Running {
+        name: "the daemon (`vox daemon`)",
+        proc: daemon,
+        out: vec![daemon_out],
+        said: Vec::new(),
+        unread: false,
+    });
 
     let mut app = Command::new(harness)
         .args([
@@ -969,14 +1091,15 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("APPARATUS: could not start the Swift program");
     let mut app = Calls {
         to: app.stdin.take().unwrap(),
         from: lines(app.stdout.take().unwrap()),
+        stderr: lines(app.stderr.take().unwrap()),
         seen: Vec::new(),
-        _app: Proc(app),
+        app: Proc(app),
     };
     let fp = |v: serde_json::Value| v.as_str().unwrap_or_default().to_owned();
     let phone = fp(app.ok("start phone", "starting the phone's node"));
@@ -1024,6 +1147,7 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
     app.ok(&format!("trust phone {d_fp} daemon"), "trusting the daemon");
     d.run(&["trust", "add", &phone, "--name", "phone", "--drive"], "");
     until_shown(
+        &watch,
         "the daemon's roster with all three embedded nodes",
         || said(&d, &["room", "roster", &room]),
         |(ok, out, _)| *ok && [&phone, &member, &leaver].iter().all(|f| out.contains(*f)),
@@ -1035,7 +1159,7 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         &format!("post phone {room} MARK-renamed"),
         "posting a marker",
     );
-    holds(&d, &room, "MARK-renamed");
+    holds(&watch, &d, &room, "MARK-renamed");
     let (_, list, _) = said(&d, &["room", "list"]);
     assert!(
         list.lines().any(|l| {
@@ -1063,7 +1187,7 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         &format!("post phone {room} MARK-governed"),
         "posting a marker",
     );
-    holds(&d, &room, "MARK-governed");
+    holds(&watch, &d, &room, "MARK-governed");
     let (_, status, _) = said(&d, &["status", "--json"]);
     let status: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
     let held = status["rooms"]
@@ -1138,6 +1262,7 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         String::from_utf8_lossy(&hooked.stderr)
     );
     until_shown(
+        &watch,
         "the daemon's Session",
         || said(&d, &["room", "sessions", &room, "--json"]),
         |(ok, out, _)| *ok && out.contains(SESSION),
@@ -1145,6 +1270,7 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
     let mut pause = |paused: bool| {
         // A capture whose roster does not hold the daemon yet sends nothing; taken again.
         let page = until_shown(
+            &watch,
             "the phone's pause capture holding the daemon",
             || app.ok(&format!("pause phone {room} {d_fp} {paused}"), "pausing"),
             |page| {
@@ -1158,7 +1284,14 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
             "PRODUCT: the daemon must confirm the phone's {} of it: {page}",
             if paused { "pause" } else { "resume" }
         );
-        let (_, out, err) = said(&d, &["room", "session", &room, SESSION]);
+        // Only a read that gave the Session's activity says anything of its pause; one that has
+        // not yet (its pages still arriving) is read again, and never taken as "not paused".
+        let (_, out, err) = until_shown(
+            &watch,
+            "the daemon's read of its own Session",
+            || said(&d, &["room", "session", &room, SESSION, "--json"]),
+            |(ok, out, err)| *ok && !out.trim().is_empty() && !err.contains("Pause status unknown"),
+        );
         format!("{out}{err}")
     };
     let shown = pause(true);
@@ -1193,6 +1326,7 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
     };
     let phone_anchors = |app: &mut Calls| {
         until_shown(
+            &watch,
             "the phone's read of the room's anchors",
             || app.call(&format!("anchors phone {room}")),
             |read| {
@@ -1202,29 +1336,26 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         )
         .unwrap_or_else(|e| panic!("PRODUCT: the phone could not read the room's anchors: {e}"))
     };
+    // The phone's own read first: a change it acknowledged is what it reads at once.
     app.ok(
         &format!("anchor-remove phone {room} {anchor_fp}"),
         "removing the anchor",
-    );
-    until_shown(
-        "the daemon's anchor list without the room's anchor",
-        || room_anchor(&d),
-        |(ok, from_room, ..)| *ok && !from_room,
     );
     let read = phone_anchors(&mut app);
     assert!(
         read.as_array().is_some_and(Vec::is_empty),
         "PRODUCT: the phone took the room's anchor off, yet reads the room's anchors as {read}"
     );
+    until_shown(
+        &watch,
+        "the daemon's anchor list without the room's anchor",
+        || room_anchor(&d),
+        |(ok, from_room, ..)| *ok && !from_room,
+    );
     let pinned = format!("{anchor_fp}@127.0.0.1:{port}");
     app.ok(
         &format!("anchor-add phone {room} {pinned}"),
         "pinning the anchor",
-    );
-    until_shown(
-        "the daemon's anchor list with the room's anchor again",
-        || room_anchor(&d),
-        |(ok, from_room, ..)| *ok && *from_room,
     );
     let read = phone_anchors(&mut app);
     assert!(
@@ -1232,17 +1363,15 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
             .is_some_and(|a| a.len() == 1 && a[0]["fingerprint"] == anchor_fp.as_str()),
         "PRODUCT: the phone pinned {pinned}, yet reads the room's anchors as {read}"
     );
+    until_shown(
+        &watch,
+        "the daemon's anchor list with the room's anchor again",
+        || room_anchor(&d),
+        |(ok, from_room, ..)| *ok && *from_room,
+    );
 
-    // (5) Who may remove: an ordinary member is refused in the node's words. Then the phone
-    // removes and readmits that member.
-    let words = Fault::NotAdmin.explain();
-    match app.call(&format!("remove member {room} {d_fp}")) {
-        Err(said) if said.contains(words) => {}
-        other => panic!(
-            "PRODUCT: an ordinary member's node asking to remove a member must be refused in the \
-             node's words {words:?}: {other:?}"
-        ),
-    }
+    // (5) The phone removes a member and readmits it. Then who may remove: an ordinary member
+    // (one never removed) is refused in the node's words.
     app.ok(
         &format!("remove phone {room} {member}"),
         "removing a member",
@@ -1251,7 +1380,7 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         &format!("post phone {room} MARK-removed"),
         "posting a marker",
     );
-    holds(&d, &room, "MARK-removed");
+    holds(&watch, &d, &room, "MARK-removed");
     let (_, roster, _) = said(&d, &["room", "roster", &room]);
     assert!(
         !roster.contains(&member),
@@ -1265,13 +1394,21 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         &format!("post phone {room} MARK-readmitted"),
         "posting a marker",
     );
-    holds(&d, &room, "MARK-readmitted");
+    holds(&watch, &d, &room, "MARK-readmitted");
     let (_, roster, _) = said(&d, &["room", "roster", &room]);
     assert!(
         roster.contains(&member),
         "PRODUCT: the phone readmitted {member}, yet the daemon's roster does not name it: \
          {roster}"
     );
+    let words = Fault::NotAdmin.explain();
+    match app.call(&format!("remove leaver {room} {d_fp}")) {
+        Err(said) if said.contains(words) => {}
+        other => panic!(
+            "PRODUCT: an ordinary member's node asking to remove a member must be refused in the \
+             node's words {words:?}: {other:?}"
+        ),
+    }
 
     // (6) Leaving: at once for the node that leaves; the others are told as they are reached.
     app.ok(&format!("leave member {room}"), "leaving the room");
@@ -1293,11 +1430,13 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         "PRODUCT: a node that left every room still lists one: {rooms}"
     );
     until_shown(
+        &watch,
         "the daemon's roster without the node that left every room",
         || said(&d, &["room", "roster", &room]),
         |(ok, out, _)| *ok && !out.contains(&leaver),
     );
     until_shown(
+        &watch,
         "the leaving node's departure taken by a member",
         || app.ok("leaving leaver", "listing rooms still leaving"),
         |leaving| leaving.as_array().is_some_and(Vec::is_empty),
@@ -1314,6 +1453,7 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
         ),
     }
     until_shown(
+        &watch,
         "the daemon's room list without the ended room",
         || said(&d, &["room", "list"]),
         |(ok, out, _)| {
