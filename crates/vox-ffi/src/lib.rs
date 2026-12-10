@@ -10,8 +10,9 @@
 //!
 //! What crosses the boundary, and what does not:
 //!
-//! - **In:** a data root or profile directory, passphrases (consumed by the core and never
-//!   returned), room links, text, labels, bytes for app streams.
+//! - **In:** a data root or profile directory, passphrases (as a [`Passphrase`] handle whose bytes
+//!   Rust holds and wipes, consumed by the core and never returned), room links, text, labels,
+//!   bytes for app streams.
 //! - **Out:** fingerprints and room ids as base32 text, rendered messages, event notices, and the
 //!   bytes of app streams and datagrams. **No key material**: signing, sealing and unsealing stay
 //!   inside the core (ADR-014's FFI contract).
@@ -39,6 +40,7 @@ mod node_sessions;
 
 mod client;
 mod computer;
+mod reply;
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
     AnchorSummary, ClientListener, DecisionEvent, FfiMessageTag, FileOffer, FileShare,
@@ -54,6 +56,7 @@ pub use computer::{
     ComputerIdentity, ComputerNode, ComputerNodeLifecycle, ComputerNodeObservation,
     ComputerNodeStatus, ComputerStatus, ExchangeRecord, PairingPreview,
 };
+pub use reply::PostType;
 
 /// Anything that went wrong, with the core's reason.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -147,6 +150,11 @@ fn input_fingerprint(text: &str) -> Result<Digest32, VoxError> {
     vox_core::node::link::copied_identity(text)
         .map(|(fp, _)| fp)
         .map_err(|e| failed(e.to_string()))
+}
+
+/// A passphrase handle's bytes for one command, wiped when the core drops them (ADR-057 IO-13).
+fn secret(passphrase: &Passphrase) -> Secret {
+    Secret::new(passphrase.copy().as_bytes().to_vec())
 }
 
 /// A node's fingerprint as a person reads it (ADR-028 K-1, L-9): what the app draws wherever it
@@ -283,7 +291,7 @@ impl VoxNode {
         &self,
         what: &'static str,
         change: NodeCommand,
-        passphrase: Option<String>,
+        passphrase: Option<Arc<Passphrase>>,
     ) -> Result<(), VoxError> {
         let Some(passphrase) = passphrase else {
             return self.apply(what, change).await;
@@ -291,7 +299,7 @@ impl VoxNode {
         self.apply(
             "checking the identity passphrase",
             NodeCommand::VerifyPassphrase {
-                passphrase: Secret::new(passphrase.into_bytes()),
+                passphrase: secret(&passphrase),
             },
         )
         .await?;
@@ -308,14 +316,20 @@ impl VoxNode {
 #[uniffi::export]
 impl VoxNode {
     /// Start a node on `data_dir`, creating its identity under `passphrase` on first use
-    /// and unlocking it afterwards, listening on `listen` (e.g. `0.0.0.0:0`).
+    /// and unlocking it afterwards, listening on `listen` (e.g. `0.0.0.0:0`). Every room it
+    /// held open when it last stopped opens again with no passphrase asked (ADR-010 AR-25); a
+    /// room closed on purpose stays closed until [`Self::open_room`] (AR-26).
+    ///
+    /// The iOS app starts it through `VoxNodeProfile.start` (`swift/VoxNodeProfile.swift`), which
+    /// first keeps the directory out of backups and readable only while the device is unlocked
+    /// (ADR-057 IO-13).
     ///
     /// # Errors
     /// A wrong passphrase, an unusable directory, or an address that will not bind.
     #[uniffi::constructor]
     pub async fn start(
         data_dir: String,
-        passphrase: String,
+        passphrase: Arc<Passphrase>,
         listen: String,
     ) -> Result<Arc<Self>, VoxError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -336,7 +350,7 @@ impl VoxNode {
                     .map_err(|e| failed(format!("node directory: {e}")))?;
                 let node = Node::spawn_networked(paths, bind)
                     .map_err(|e| failed(format!("starting the node: {e}")))?;
-                let secret = Secret::new(passphrase.into_bytes());
+                let secret = secret(&passphrase);
                 let out = if node.view().identity.is_none() {
                     node.apply(NodeCommand::CreateIdentity { passphrase: secret })
                         .await
@@ -365,8 +379,11 @@ impl VoxNode {
             .unwrap_or_default()
     }
 
-    /// Stop the node: every room is locked and the network torn down. The object is
-    /// unusable afterwards.
+    /// Stop the node: what the app calls when the phone locks or the app leaves the foreground
+    /// (ADR-057 IO-13). Secret-using work stops, every room is locked and its key wiped, the
+    /// identity's keys and derived material are wiped, and the network is torn down; it returns
+    /// once the store is closed. Rooms open now stay remembered, and open again at the next
+    /// [`Self::start`]. The object is unusable afterwards.
     pub async fn stop(&self) {
         let node = self.node.clone();
         let _ = self
@@ -411,7 +428,11 @@ impl VoxNode {
     ///
     /// # Errors
     /// If the node refuses.
-    pub async fn create_room(&self, name: String, passphrase: String) -> Result<String, VoxError> {
+    pub async fn create_room(
+        &self,
+        name: String,
+        passphrase: Arc<Passphrase>,
+    ) -> Result<String, VoxError> {
         let before: Vec<Digest32> = self
             .node
             .view()
@@ -424,7 +445,7 @@ impl VoxNode {
             NodeCommand::CreateChannel {
                 name,
                 anchors: vox_core::nat::bootstrap::BootstrapSet::new(),
-                passphrase: Secret::new(passphrase.into_bytes()),
+                passphrase: secret(&passphrase),
             },
         )
         .await?;
@@ -437,27 +458,47 @@ impl VoxNode {
             .ok_or_else(|| failed("the room was created but is not listed"))
     }
 
-    /// Open a room this node already holds, after a restart.
+    /// Open a room this node holds but has closed: one closed on purpose, or one that did not
+    /// open again at start.
     ///
     /// # Errors
     /// A wrong passphrase, or no such room.
-    pub async fn open_room(&self, room: String, passphrase: String) -> Result<(), VoxError> {
+    pub async fn open_room(
+        &self,
+        room: String,
+        passphrase: Arc<Passphrase>,
+    ) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
         self.apply(
             "opening the room",
             NodeCommand::OpenChannel {
                 channel_id,
-                passphrase: Secret::new(passphrase.into_bytes()),
+                passphrase: secret(&passphrase),
             },
         )
         .await
+    }
+
+    /// Close a room on purpose: its key is wiped and it is no longer opened at
+    /// [`Self::start`]; opening it again asks for its passphrase (ADR-010 AR-26).
+    ///
+    /// # Errors
+    /// No such open room.
+    pub async fn close_room(&self, room: String) -> Result<(), VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        self.apply("closing the room", NodeCommand::CloseChannel { channel_id })
+            .await
     }
 
     /// Join a room from a `vox://` link; returns its id.
     ///
     /// # Errors
     /// A wrong passphrase, or no member could be reached.
-    pub async fn join_room(&self, link: String, passphrase: String) -> Result<String, VoxError> {
+    pub async fn join_room(
+        &self,
+        link: String,
+        passphrase: Arc<Passphrase>,
+    ) -> Result<String, VoxError> {
         let before: Vec<Digest32> = self
             .node
             .view()
@@ -469,7 +510,7 @@ impl VoxNode {
             "joining the room",
             NodeCommand::JoinChannel {
                 link,
-                passphrase: Secret::new(passphrase.into_bytes()),
+                passphrase: secret(&passphrase),
             },
         )
         .await?;
@@ -518,6 +559,39 @@ impl VoxNode {
         let channel_id = digest(&room, "room id")?;
         self.apply("posting", NodeCommand::SendText { channel_id, text })
             .await
+    }
+
+    /// Post a `say`, an `ask` or an `answer` to a room, as a reply to message `re` (its id)
+    /// when that is not empty, by the one set of reply rules [`VoxClient::post`] follows: a reply
+    /// spends a hop of its parent's, joins its parent's thread and carries that thread's tags,
+    /// so every member reads it as if a daemon client had posted it (ADR-057 H-1).
+    ///
+    /// # Errors
+    /// An empty message, a `re` that is not a message id, a parent this node cannot read
+    /// (nothing is posted), or the room not open.
+    pub async fn post_message(
+        &self,
+        room: String,
+        kind: PostType,
+        text: String,
+        re: String,
+    ) -> Result<(), VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let mut env = reply::draft(kind.kind(), &text, &re)?;
+        let mut saved = reply::Saved {
+            history: self.node.history_reader(),
+            channel_id,
+        };
+        let node = self.node.clone();
+        self.on_node(async move {
+            reply::apply(&mut env, &mut saved, "posted").await?;
+            let text = env.to_text();
+            outcome(
+                "posting",
+                node.apply(NodeCommand::SendText { channel_id, text }).await,
+            )
+        })
+        .await
     }
 
     /// Read one bounded display page, newest when `before` is absent. Continue before
@@ -626,7 +700,7 @@ impl VoxNode {
         &self,
         fingerprint: String,
         name: String,
-        passphrase: Option<String>,
+        passphrase: Option<Arc<Passphrase>>,
     ) -> Result<(), VoxError> {
         let fingerprint = input_fingerprint(&fingerprint)?;
         self.keyring_change(
@@ -648,7 +722,7 @@ impl VoxNode {
     pub async fn untrust(
         &self,
         fingerprint: String,
-        passphrase: Option<String>,
+        passphrase: Option<Arc<Passphrase>>,
     ) -> Result<(), VoxError> {
         let fingerprint = input_fingerprint(&fingerprint)?;
         self.keyring_change(

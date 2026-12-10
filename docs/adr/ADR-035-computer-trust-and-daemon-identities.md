@@ -39,6 +39,29 @@ A headless computer such as Beast can be enrolled without a personal node; the s
 nodes on the Macs can drive its other nodes. No node is to be guessed to be personal from its name.
 
 ## Requirements
+*(Amended 2026-12-07 by ADR-057 IO-17 for the computer-to-phone relationship only;
+CT-2–CT-5, CT-12 and CT-14–CT-18 otherwise stand unchanged.)* Beside individual per-node trust and mutual daemon trust, a
+separate named, persistent computer-to-phone delegation maintains grants to an independent
+phone without enrolling an iOS daemon. One command or Mac button approves it on a computer:
+its eligible current and future agent nodes grant the phone read and drive, but the delegation
+grants nothing from the Mac-app-bound node. Eligibility follows app binding or explicit operator
+selection, not an inferred human/agent identity; agent nodes never automatically drive agent
+nodes. Before approval the person sees that drive exposes private Session activity and permits
+prompts, interrupts and approvals in joined rooms. Delegation does not join rooms, copy
+passphrases or bypass Session bindings. The phone reviews the authenticated computer's node names
+and fingerprints once and grants those nodes read, not drive over the phone; the computer keeps
+the authenticated list current without another per-node review. Local aliases are preserved and
+a replacement fingerprint is a new node. Restart or stale information MUST NOT restore withdrawn
+access; incomplete application, including offline computers, is reported truthfully. Existing
+My computers policy remains in force between enrolled daemons and unrelated grants do not change.
+
+**Remove Phone** on any paired computer MUST withdraw the phone's delegation and its read and
+drive grants across all paired computers, stop live drive, rotate affected Session keys and delete
+its push registrations, including at registered senders that are not paired steering computers.
+Removal MUST survive restart and stale rosters, prevent automatic regrant, propagate when offline
+computers return, and show applied versus pending computers. Regrant requires fresh deliberate
+approval. Room eviction remains separately authorized; content already disclosed cannot be recalled.
+
 
 ### 1. Identity and the two trust modes
 
@@ -47,24 +70,24 @@ nodes on the Macs can drive its other nodes. No node is to be guessed to be pers
   A computer name or network address MUST NOT stand in for that identity. The daemon's identity
   MUST NOT turn it into a chat node or a member of a room; existing node identities remain the
   identities used for room communication and drive.
-- **CT-2.** Individual node trust MUST remain available without computer pairing, with its existing
+- **CT-2.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* Individual node trust MUST remain available without computer pairing, with its existing
   read and read + drive choices. Trusting a node MUST NOT imply trust in its daemon, other nodes
   of that daemon, or other computers.
-- **CT-3.** Computer trust MUST cover all current and future nodes managed by the enrolled daemon.
+- **CT-3.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* Computer trust MUST cover all current and future nodes managed by the enrolled daemon.
   For the computer group, every node MUST have read trust in every other node; every personal
   node MUST receive drive over the other, non-personal nodes. Other nodes MUST NOT receive drive
   automatically. The personal selections of all computers, not just this Mac's, determine this
   policy. Computer mode MUST have no per-node exclusions or individual permission overrides.
   Read trust still applies within the existing room protocol: it MUST NOT give an unjoined node
   access to a room or bypass a session's repository binding.
-- **CT-4.** The app and operator CLI MUST say whether trust comes from computer mode or individual
+- **CT-4.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* The app and operator CLI MUST say whether trust comes from computer mode or individual
   node mode. A per-node action that contradicts an active computer policy MUST explain that the
   person must stop trusting the computer before choosing individual nodes. Changing modes MUST
   show the resulting permission changes before confirmation; it MUST NOT hide leftover individual
   grants as exceptions to the computer policy. While computer mode is active, CT-3 MUST be the
   effective policy even where an earlier individual grant was stronger. How the previous records
   are represented is a storage-design choice; their retention MUST NOT preserve extra permissions.
-- **CT-5.** A daemon MUST provide an authenticated roster of its managed node fingerprints and
+- **CT-5.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* A daemon MUST provide an authenticated roster of its managed node fingerprints and
   presented names, and its saved personal-node selection. Enrollment and roster changes MUST be
   bound to the correct daemon identity; a node name, copied fingerprint, proximity or shared
   room membership alone MUST NOT establish management of a node. Local aliases follow #796:
@@ -100,7 +123,7 @@ nodes on the Macs can drive its other nodes. No node is to be guessed to be pers
 
 ### 3. Keep trust current as nodes change
 
-- **CT-12.** Creating or removing a managed node MUST update the authenticated roster and the
+- **CT-12.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* Creating or removing a managed node MUST update the authenticated roster and the
   computer policy on the other enrolled computers without another operator trust decision.
   Removing a managed node MUST remove the grants supplied by that roster membership. Renaming
   one MUST preserve its fingerprint and the person's local aliases; a replacement fingerprint
@@ -110,7 +133,7 @@ nodes on the Macs can drive its other nodes. No node is to be guessed to be pers
   daemon MUST communicate the change and move the automatic drive permissions to the newly
   selected personal node. The previous selection MUST lose those automatic drive permissions;
   CT-3's read policy remains. Multiple Macs may each have their own personal node.
-- **CT-14.** Updates MUST be authenticated, ordered and applied idempotently. A stale roster or
+- **CT-14.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* Updates MUST be authenticated, ordered and applied idempotently. A stale roster or
   personal-node announcement MUST NOT restore removed membership or old drive privileges.
   Restarting either daemon MUST NOT undo the last accepted policy. Interrupted reconciliation
   MUST be recoverable without requiring the person to repeat fingerprint-by-fingerprint trust,
@@ -118,7 +141,7 @@ nodes on the Macs can drive its other nodes. No node is to be guessed to be pers
   yet holds its own trust debt: it encrypts no new content and releases no key of its chains
   until the debt is paid, and it does not stop the other rooms or keep the node from becoming
   current (ADR-048 TC-3, TC-5). *(Amended 2026-11-13 by ADR-048.)*
-- **CT-15.** The app MUST show which computers and nodes participate, which personal nodes have
+- **CT-15.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* The app MUST show which computers and nodes participate, which personal nodes have
   drive, and whether the requested changes have reached each computer. An unavailable computer
   MUST NOT be shown as having acknowledged an update. The operator CLI MUST expose the same
   effective policy and pending state for a computer such as Beast: the pending state and next
@@ -127,16 +150,16 @@ nodes on the Macs can drive its other nodes. No node is to be guessed to be pers
 
 ### 4. Stop trusting a computer
 
-- **CT-16.** Removing a computer from My computers MUST remove all trust in its managed nodes
+- **CT-16.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* Removing a computer from My computers MUST remove all trust in its managed nodes
   across the remaining group, including individual node grants the person made before pairing.
   It MUST NOT preserve those earlier grants as exceptions. The confirmation MUST state this
   effect plainly, name the affected computer and nodes, list the rooms where those nodes are
   members with what will happen in each, and save the person's choices with the removal (ADR-043
   CJ-10, CJ-12). *(Amended 2026-11-13 by ADR-043.)*
-- **CT-17.** A removed computer MUST NOT return through a stale roster, restart, reconnect or
+- **CT-17.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* A removed computer MUST NOT return through a stale roster, restart, reconnect or
   another existing member's old view. Including it again requires a new deliberate enrollment.
   Once computer trust is absent, the person MAY instead establish individual node trust again.
-- **CT-18.** Remaining members MUST enforce removal when they receive it; the app MUST show
+- **CT-18.** *(Amended 2026-12-07 by ADR-057 IO-17; see above.)* Remaining members MUST enforce removal when they receive it; the app MUST show
   removal as pending at an offline member until confirmed. It MUST NOT claim that it erased
   data already held by the removed computer or changed the keyring of an unreachable computer.
   Existing read/drive revocation behavior applies to connections and Sessions, rather than

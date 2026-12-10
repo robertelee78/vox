@@ -14,6 +14,14 @@
 //   GOT <text>              a message arrived through the event stream
 //   STREAM <n> <sha256>     the 1 MiB app-stream round trip came back
 //   DGRAMS <n>              datagrams echoed back of 100 sent
+//   (waits for a line on stdin: the id of an ask the daemon posted)
+//   ANSWER posted           posted an `answer` replying to that ask, once its page showed it
+//   ANSWER unmeasured: ...  the ask had not arrived when it stopped waiting; what it last read
+//   ASKED                   posted an `ask` of its own
+//   (waits for a line on stdin: its answer's id, as the daemon read it)
+//   REPLIED                 posted a `say` replying to its answer
+//   (waits for a line on stdin: the id of a message this node cannot read)
+//   REFUSED <error>         the reply to it, refused (or REFUSED none, posted)
 //   DONE
 
 import CryptoKit
@@ -154,13 +162,14 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
 }
 
 do {
-    let node = try await VoxNode.start(dataDir: dataDir, passphrase: "harness identity", listen: "127.0.0.1:0")
+    let identity = try Passphrase(bytes: Data("harness identity".utf8))
+    let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
     say("FP \(node.fingerprint())")
     node.subscribe(listener: Listener())
 
-    let room = try await node.joinRoom(link: link, passphrase: roomPassphrase)
+    let room = try await node.joinRoom(link: link, passphrase: try Passphrase(bytes: Data(roomPassphrase.utf8)))
     say("JOINED \(room)")
-    try await node.trust(fingerprint: daemon, name: "daemon", passphrase: "harness identity")
+    try await node.trust(fingerprint: daemon, name: "daemon", passphrase: identity)
     // A room just joined is written to only once it has synced with a member (V210-164): the
     // node says RoomNotSynced until then, and asks to be tried again. So the app tries again,
     // for up to a minute, as an app would.
@@ -229,8 +238,37 @@ do {
     let echoed = seen.count
     say("DGRAMS \(echoed)")
 
-    // Hold on until the proof has its answer about the event stream.
-    _ = readLine()
+    // The proof names an ask the daemon posted. The node answers it once its own page shows
+    // the ask, as a person answers only what the app shows. Not shown when it stops waiting is
+    // not measured: it says so with what it last read, and ends.
+    let ask = readLine() ?? ""
+    var last: [String] = []
+    for _ in 0..<240 {
+        last = try await node.readPage(room: room, before: nil).messages.map { $0.id }
+        if last.contains(ask) { break }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    guard last.contains(ask) else {
+        say("ANSWER unmeasured: the ask \(ask) was not on the node's newest page; it last read \(last)")
+        await node.stop()
+        exit(3)
+    }
+    try await node.postMessage(room: room, kind: .answer, text: "answer from swift", re: ask)
+    say("ANSWER posted")
+    try await node.postMessage(room: room, kind: .ask, text: "ask from swift", re: "")
+    say("ASKED")
+    // A reply to its own answer, named by the id the daemon read it under.
+    let answer = readLine() ?? ""
+    try await node.postMessage(room: room, kind: .say, text: "reply from swift", re: answer)
+    say("REPLIED")
+    // A reply to a message this node cannot read is refused, and nothing is posted.
+    let unreadable = readLine() ?? ""
+    do {
+        try await node.postMessage(room: room, kind: .say, text: "never posted", re: unreadable)
+        say("REFUSED none")
+    } catch {
+        say("REFUSED \(error)")
+    }
     say("DONE")
     await node.stop()
 } catch {

@@ -112,7 +112,7 @@ impl Passphrase {
 
 impl Passphrase {
     /// A copy for one request, itself wiped when dropped.
-    fn copy(&self) -> Zeroizing<String> {
+    pub(crate) fn copy(&self) -> Zeroizing<String> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2860,38 +2860,27 @@ async fn done(client: &mut IpcClient, req: &Request) -> Result<(), VoxError> {
     }
 }
 
-/// The texts up the `re` chain from entry `re`, by entry hash, fetched one at a time
-/// (`Request::Find`), at most [`vox_agentcomms::envelope::DEFAULT_HOPS`] + 1 of them.
-async fn reply_chain(
-    client: &mut IpcClient,
+/// The held node's room, as [`crate::reply::apply`] reads a reply's parents: by entry hash
+/// (`Request::Find`).
+struct Parents<'c> {
+    client: &'c mut IpcClient,
     channel_id: Digest32,
-    re: &str,
-) -> Result<HashMap<Digest32, String>, VoxError> {
-    let mut chain = HashMap::new();
-    let mut next = vox_core::node::link::b32_decode(re.trim(), "re").ok();
-    while let Some(hash) = next.take() {
-        if chain.len() > vox_agentcomms::envelope::DEFAULT_HOPS as usize {
-            break;
-        }
+}
+
+impl crate::reply::Entries for Parents<'_> {
+    async fn readable(&mut self, hash: Digest32) -> Result<Option<String>, VoxError> {
         let req = Request::Find {
-            channel_id,
+            channel_id: self.channel_id,
             entries: vec![hash],
         };
-        let rows = match ask(client, &req).await? {
-            Frame::Rows { rows } => rows,
-            other => return Err(unexpected(&other)),
-        };
-        let Some(row) = rows.into_iter().find(|r| r.entry_hash == hash && !r.owed) else {
-            break;
-        };
-        next = vox_agentcomms::envelope::Envelope::parse(&row.text)
-            .ok()
-            .and_then(|e| e.re)
-            .and_then(|r| vox_core::node::link::b32_decode(r.trim(), "re").ok())
-            .filter(|h| !chain.contains_key(h));
-        chain.insert(hash, row.text);
+        match ask(self.client, &req).await? {
+            Frame::Rows { rows } => Ok(rows
+                .into_iter()
+                .find(|r| r.entry_hash == hash && !r.owed)
+                .map(|r| r.text)),
+            other => Err(unexpected(&other)),
+        }
     }
-    Ok(chain)
 }
 
 /// Run `$body` on the client's runtime with `$c` the held node's connection.
@@ -3054,16 +3043,9 @@ impl VoxClient {
         selected: Option<(Digest32, [u8; 16])>,
     ) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        if text.trim().is_empty() {
-            return Err(failed("refusing to post an empty message"));
-        }
+        let mut env = crate::reply::draft(vox_agentcomms::envelope::SAY, &text, &re)?;
         let (to_fps, one_session) = addressed(&to)?;
-        if !re.is_empty() {
-            digest(&re, "message id")?;
-        }
-        let mut env = vox_agentcomms::envelope::Envelope::say(&text);
         env.to = to_fps;
-        env.re = (!re.is_empty()).then(|| re.trim().to_owned());
         env.urgent = urgent;
         on_held!(self, |c| {
             if selected.is_some_and(|(actor, _)| c.me() != Some(actor)) {
@@ -3072,47 +3054,17 @@ impl VoxClient {
                 ));
             }
             sessions_addressable(c, channel_id, &one_session).await?;
-            // **A reply spends a hop** (ADR-020 §9), by the one rule the CLI follows: its
-            // parent's budget less one, read up the `re` chain from the log.
-            if let Some(re) = env.re.clone() {
-                let chain = reply_chain(c, channel_id, &re).await?;
-                let parent = |h: &str| {
-                    let hash = vox_core::node::link::b32_decode(h.trim(), "re").ok()?;
-                    chain.get(&hash).cloned()
-                };
-                env.hops = vox_agentcomms::envelope::reply_hops_by(&re, parent);
-                env.thread = Some(
-                    vox_agentcomms::envelope::reply_thread_by(&re, parent).ok_or_else(|| {
-                        failed(format!(
-                            "cannot reply to {re}: this node cannot read that message; nothing was posted"
-                        ))
-                    })?,
-                );
-                if let Some(root) = env.thread.as_deref().and_then(|h| digest(h, "thread").ok()) {
-                    match ask(
-                        c,
-                        &Request::Find {
-                            channel_id,
-                            entries: vec![root],
-                        },
-                    )
-                    .await?
-                    {
-                        Frame::Rows { rows } => {
-                            if let Some(starting) =
-                                rows.iter().find(|r| r.entry_hash == root && !r.owed)
-                            {
-                                env.tags = vox_agentcomms::envelope::inherit_thread_tags(
-                                    &env.tags,
-                                    &starting.text,
-                                )
-                                .map_err(failed)?;
-                            }
-                        }
-                        other => return Err(unexpected(&other)),
-                    }
-                }
-            }
+            // **A reply spends a hop** (ADR-020 §9) and joins its parent's thread, by the one
+            // rule the embedded node follows too.
+            crate::reply::apply(
+                &mut env,
+                &mut Parents {
+                    client: c,
+                    channel_id,
+                },
+                "posted",
+            )
+            .await?;
             let text = env.to_text();
             // A link card, fetched by this node (ADR-028 F-10).
             let request = match selected {
@@ -6256,45 +6208,15 @@ impl VoxClient {
         on_held!(self, |c| {
             sessions_addressable(c, channel_id, &one_session).await?;
             // **A share is a post, and follows a post's hop rule** (ADR-020 §9), as `vox share`.
-            if let Some(re) = env.re.clone() {
-                let chain = reply_chain(c, channel_id, &re).await?;
-                let parent = |h: &str| {
-                    let hash = vox_core::node::link::b32_decode(h.trim(), "re").ok()?;
-                    chain.get(&hash).cloned()
-                };
-                env.hops = vox_agentcomms::envelope::reply_hops_by(&re, parent);
-                env.thread = Some(
-                    vox_agentcomms::envelope::reply_thread_by(&re, parent).ok_or_else(|| {
-                        failed(format!(
-                            "cannot reply to {re}: this node cannot read that message; nothing was shared"
-                        ))
-                    })?,
-                );
-                if let Some(root) = env.thread.as_deref().and_then(|h| digest(h, "thread").ok()) {
-                    match ask(
-                        c,
-                        &Request::Find {
-                            channel_id,
-                            entries: vec![root],
-                        },
-                    )
-                    .await?
-                    {
-                        Frame::Rows { rows } => {
-                            if let Some(starting) =
-                                rows.iter().find(|r| r.entry_hash == root && !r.owed)
-                            {
-                                env.tags = vox_agentcomms::envelope::inherit_thread_tags(
-                                    &env.tags,
-                                    &starting.text,
-                                )
-                                .map_err(failed)?;
-                            }
-                        }
-                        other => return Err(unexpected(&other)),
-                    }
-                }
-            }
+            crate::reply::apply(
+                &mut env,
+                &mut Parents {
+                    client: c,
+                    channel_id,
+                },
+                "shared",
+            )
+            .await?;
             let req = Request::Share {
                 channel_id,
                 path: path.to_string_lossy().into_owned(),
