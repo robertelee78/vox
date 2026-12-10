@@ -15,13 +15,14 @@
 //!    to, taller than at the standard size, and its label drawn whole: the words recognised in its
 //!    pixels are its label, not cut short.
 //!
-//! A value is judged once the system has drawn its own chrome in the appearance set (the status
-//! bar's ink, dark on light or light on dark, in the same screenshot) and the screen has settled:
-//! the same value read three times running is what the app draws. A wrong settled value is
-//! PRODUCT; one that never settles within [`TIMEOUT`] is CANNOT MEASURE (ADR-018 §6). Each step
-//! turns the appearance over, so the chrome shows that the step's settings reached the app;
-//! Increase Contrast is set before the appearance. A screenshot that cannot be taken, a setting
-//! `simctl ui` refuses, or chrome that never turns, is APPARATUS.
+//! A value is judged once the system has the setting (`simctl ui` reads it back) and the screen
+//! has settled: the same value read three times running, a second apart, is what the app draws
+//! (a structural observation, not a deadline: an app given a new appearance draws it in its next
+//! frame). A wrong settled value is PRODUCT; a screen that never settles within [`TIMEOUT`] is
+//! CANNOT MEASURE (ADR-018 §6). (The status bar is no witness of the appearance: on iOS 27 its ink
+//! follows the content beneath it, light over a dark screen in the light appearance.) A
+//! screenshot that cannot be taken, or a setting `simctl ui` refuses or does not keep, is
+//! APPARATUS.
 //!
 //! Mutants: the generator writing no light entries for the iPhone (`vox-theme`'s `write_swift`,
 //! the `"iphone"` entries without an appearance and with only `high`): light draws the dark values,
@@ -55,8 +56,6 @@ pub(super) fn the_first_run_screen_follows_the_system(
     let standard = find(app, "new-node-make");
     let (button, window) = (frame(&standard, "frame"), frame(&standard, "window"));
     let name_field = frame(&find(app, "new-node-name"), "frame");
-    // The status bar: the screen above the heading.
-    let chrome_bottom = frame(&find(app, "welcome-heading"), "frame")[1];
     // Where each surface is, in points: Make Node's fill beside its label, the screen right of
     // Make Node (which sits at the leading edge), and the name field's fill right of its text.
     let mid = |f: [f64; 4]| f[1] + f[3] / 2.0;
@@ -78,22 +77,17 @@ pub(super) fn the_first_run_screen_follows_the_system(
         "APPARATUS: no screen is right of Make Node to read the background at: {button:?} in {window:?}"
     );
 
-    // (1) Each appearance, with and without Increase Contrast, each step turning it over.
-    let (first, second) = if was.0 == "dark" {
-        ("light", "dark")
-    } else {
-        ("dark", "light")
-    };
+    // (1) Each appearance, with and without Increase Contrast.
     let mut shot = 0;
     for (style, high) in [
-        (first, false),
-        (second, false),
-        (first, true),
-        (second, true),
+        ("light", false),
+        ("dark", false),
+        ("light", true),
+        ("dark", true),
     ] {
         let contrast = if high { "enabled" } else { "disabled" };
-        ui(sim, &["increase_contrast", contrast]);
-        ui(sim, &["appearance", style]);
+        set(sim, "increase_contrast", contrast);
+        set(sim, "appearance", style);
         let want: Vec<[u8; 3]> = surfaces
             .iter()
             .map(|(_, token, _)| value(&tokens, token, style, high))
@@ -109,17 +103,13 @@ pub(super) fn the_first_run_screen_follows_the_system(
                 // Points to pixels: the screenshot is the screen at its scale.
                 let scale = f64::from(pixels.width()) / window[0];
                 let px = |v: f64| (v * scale) as u32;
-                let (gx, gy) = surfaces[0].2;
-                let ground = *pixels.get_pixel(px(gx), px(gy));
-                (chrome(&pixels, px(chrome_bottom), ground) == style).then(|| {
-                    surfaces
-                        .iter()
-                        .map(|(_, _, (x, y))| {
-                            let p = pixels.get_pixel(px(*x), px(*y));
-                            [p[0], p[1], p[2]]
-                        })
-                        .collect()
-                })
+                surfaces
+                    .iter()
+                    .map(|(_, _, (x, y))| {
+                        let p = pixels.get_pixel(px(*x), px(*y));
+                        [p[0], p[1], p[2]]
+                    })
+                    .collect()
             },
         );
         for (((surface, token, _), got), want) in surfaces.iter().zip(&seen).zip(&want) {
@@ -141,11 +131,11 @@ pub(super) fn the_first_run_screen_follows_the_system(
                 .join(", ")
         );
     }
-    ui(sim, &["increase_contrast", &was.1]);
-    ui(sim, &["appearance", &was.0]);
+    set(sim, "increase_contrast", &was.1);
+    set(sim, "appearance", &was.0);
 
     // (2) The largest text size: Make Node grows, is on the screen and says all of its label.
-    ui(sim, &["content_size", LARGEST]);
+    set(sim, "content_size", LARGEST);
     let step = "the largest text size";
     let read = |app: &mut PhoneApp| {
         app.on(
@@ -160,7 +150,7 @@ pub(super) fn the_first_run_screen_follows_the_system(
         || {
             last = read(app);
             // Whole points, so a layout that has settled reads the same each time.
-            Some(frame(&last, "frame")[3].round())
+            frame(&last, "frame")[3].round()
         },
     );
     assert!(
@@ -209,7 +199,7 @@ pub(super) fn the_first_run_screen_follows_the_system(
         "{step}: Make Node is {height} points tall (standard {}) at {at:?}, and shows {shown:?}",
         button[3]
     );
-    ui(sim, &["content_size", &was.2]);
+    set(sim, "content_size", &was.2);
 }
 
 /// `simctl ui <device> <args>`: the setting made, or read.
@@ -226,66 +216,44 @@ fn ui(sim: &Simulator, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// Set the simulator's `option` to `value`, as a person does in Settings, and read it back: a
+/// setting the simulator does not keep is the apparatus's staging not achieved.
+fn set(sim: &Simulator, option: &str, value: &str) {
+    ui(sim, &[option, value]);
+    let kept = ui(sim, &[option]);
+    assert!(
+        kept == value,
+        "APPARATUS (staging not achieved): the simulator's {option} was set to {value} and reads \
+         {kept}"
+    );
+}
+
 /// Read `sample` until it `holds`, or until it has read the same three times running, a second
-/// apart: what the screen settled on. `sample` gives `None` while the system has not yet drawn
-/// the step's settings. Returns the last value read. The settings never drawn within [`TIMEOUT`]
-/// is APPARATUS (staging not achieved); a screen that never settles, CANNOT MEASURE (ADR-018 §6).
+/// apart: what the screen settled on. Returns the last value read; a screen that never settles
+/// within [`TIMEOUT`] is CANNOT MEASURE (ADR-018 §6).
 fn settled<T: PartialEq + std::fmt::Debug>(
     step: &str,
     holds: impl Fn(&T) -> bool,
-    mut sample: impl FnMut() -> Option<T>,
+    mut sample: impl FnMut() -> T,
 ) -> T {
     let until = Instant::now() + TIMEOUT;
     let mut seen: Vec<T> = Vec::new();
     loop {
-        if let Some(now) = sample() {
-            if holds(&now) {
-                return now;
-            }
-            seen.push(now);
-            if seen.len() >= 3 && seen[seen.len() - 3..].windows(2).all(|w| w[0] == w[1]) {
-                return seen.pop().unwrap();
-            }
+        let now = sample();
+        if holds(&now) {
+            return now;
+        }
+        seen.push(now);
+        if seen.len() >= 3 && seen[seen.len() - 3..].windows(2).all(|w| w[0] == w[1]) {
+            return seen.pop().unwrap();
         }
         assert!(
             Instant::now() < until,
-            "{} ({step}): within {}s {}",
-            if seen.is_empty() {
-                "APPARATUS (staging not achieved)"
-            } else {
-                "CANNOT MEASURE"
-            },
+            "CANNOT MEASURE ({step}): the app's screen did not settle within {}s; it read {:?}",
             TIMEOUT.as_secs(),
-            if seen.is_empty() {
-                "the system never drew its chrome in the appearance set".to_owned()
-            } else {
-                format!(
-                    "the app's screen did not settle; it read {:?}",
-                    &seen[seen.len().saturating_sub(3)..]
-                )
-            }
+            &seen[seen.len().saturating_sub(3)..]
         );
         std::thread::sleep(Duration::from_secs(1));
-    }
-}
-
-/// The appearance the system drew its chrome in: the status bar's ink, in the rows above
-/// `bottom`, is light on a dark appearance and dark on a light one. The ink is the pixel furthest
-/// in lightness from `ground`, the app's own background, which the status bar is drawn over.
-/// (Not the screen's corner: with Increase Contrast the simulator's screenshot has it black.)
-fn chrome(pixels: &image::RgbImage, bottom: u32, ground: image::Rgb<u8>) -> &'static str {
-    let light =
-        |p: &image::Rgb<u8>| u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114;
-    let ground = light(&ground);
-    let ink = (0..bottom.min(pixels.height()))
-        .flat_map(|y| (0..pixels.width()).map(move |x| (x, y)))
-        .map(|(x, y)| light(pixels.get_pixel(x, y)))
-        .max_by_key(|l| l.abs_diff(ground))
-        .unwrap_or(ground);
-    if ink > ground {
-        "dark"
-    } else {
-        "light"
     }
 }
 
