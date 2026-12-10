@@ -38,6 +38,7 @@ uniffi::setup_scaffolding!();
 mod client;
 mod computer;
 mod network;
+mod node_files;
 mod node_rooms;
 mod phone;
 mod reply;
