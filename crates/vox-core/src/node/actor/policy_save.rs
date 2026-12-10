@@ -257,19 +257,6 @@ impl Node {
                             )?;
                         }
                     }
-                    // A grant a phone approval made, changed now by this node's person, is
-                    // theirs from now on. Released before their save and under their own journal
-                    // admission; if it cannot be released, their change is not made, so the
-                    // approval never owns what the person chose.
-                    if let (Some(target), Some(node), Some(computer)) =
-                        (choice_target, node, computer.as_ref())
-                    {
-                        computer.phone_person_choice(
-                            node,
-                            target,
-                            continuation.lifetime().journal.as_ref(),
-                        )?;
-                    }
                     Ok(policy.run(&save.store, save.signer.as_ref()))
                 }))
                 .unwrap_or_else(|_| Err(Error::Profile("native policy worker stopped")));
@@ -818,16 +805,21 @@ impl Node {
         phone: local_trust::PhoneGrant,
         reply: oneshot::Sender<Outcome>,
     ) {
-        // Computer mode owns trust between managed nodes; a phone approved here is no managed
-        // node (ADR-057 IO-17), so its grant stands beside computer mode.
-        if phone.is_none()
-            && self
-                .computer
-                .as_ref()
-                .is_some_and(|computer| computer.grouped())
-        {
-            let _ = reply.send(Outcome::Done);
-            return;
+        // Computer mode owns trust between managed nodes. A phone approved here is no managed
+        // node (ADR-057 IO-17), so its grant stands beside computer mode, but never for a peer
+        // computer policy covers: that would give an agent node drive over another (FX-3).
+        if let Some(computer) = self.computer.as_ref().filter(|c| c.grouped()) {
+            let covered = phone.is_none()
+                || self.profile.as_ref().is_none_or(|profile| {
+                    !matches!(
+                        computer.capability(profile.fingerprint(), &fingerprint),
+                        Ok(None)
+                    )
+                });
+            if covered {
+                let _ = reply.send(Outcome::Done);
+                return;
+            }
         }
         let Some(profile) = self.profile.as_ref() else {
             let _ = reply.send(Outcome::Failed(Fault::NoIdentity));
@@ -877,20 +869,19 @@ impl Node {
         .await;
     }
 
-    /// Withdraw what a phone approval granted (ADR-057 IO-17): back to the read its person had
-    /// given (`keep_read`), or out of the keyring. Neither leaves a removal of the person's.
+    /// Withdraw what a phone approval granted (ADR-057 IO-17), as the entry itself records it:
+    /// back to the read its person had given before, or out of the keyring. An entry with no
+    /// approval origin is its person's and is left alone. Neither leaves a removal of the
+    /// person's.
     pub(super) async fn begin_owned_phone_withdrawal(
         &mut self,
         fingerprint: Digest32,
-        keep_read: bool,
         reply: oneshot::Sender<Outcome>,
     ) {
-        if !self.trust.has_drive(&fingerprint)
-            && (keep_read || !self.trust.is_trusted(&fingerprint))
-        {
+        let Some((_, keep_read)) = self.trust.phone_origin(&fingerprint) else {
             let _ = reply.send(Outcome::Done);
             return;
-        }
+        };
         let lifetime = Lifetime {
             save: None,
             transition: None,

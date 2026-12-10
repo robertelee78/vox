@@ -1,12 +1,16 @@
 //! A phone approved on this computer (ADR-057 IO-17, ruling R23): one computer-level trust
 //! relationship. The daemon grants the phone read and drive from every Ready agent node, the ones
 //! attached now and later. The personal node, the one Vox.app is bound to (`vox computer
-//! personal`), grants it nothing, and a node that becomes personal has what the approval granted
-//! withdrawn. A phone fingerprint that is a node of this computer or of a paired one is refused
-//! at approval and granted nothing more afterwards; on a paired computer's node, computer policy
-//! already replaces any individual grant, drive included (ADR-035 CT-4). The approval's record
-//! (`vox_core::node::computer::PhoneApproval`) names every grant it made, so a withdrawal never
-//! touches one the node's person made.
+//! personal`), grants it nothing. A phone fingerprint that is a node of this computer or of a
+//! paired one is refused at approval, and if it becomes one later every grant the approval made
+//! is withdrawn and none is made again (ADR-038 FX-3); so is a node's grant when it becomes the
+//! personal node.
+//!
+//! Which grants the approval made is written on each node's keyring entry in the grant's own
+//! keyring write (`Keyring::phone_origin`): a crash leaves either no grant or a grant that names
+//! its approval and the read it found before; a person's own change to the entry clears that in
+//! the same write. A withdrawal reads it there and restores exactly that baseline, so it never
+//! touches what the node's person made.
 use super::*;
 use vox_core::node::api::NodeView;
 use vox_core::node::computer::{ComputerPhoneNode, ComputerStatus};
@@ -92,92 +96,19 @@ impl Router {
         }
     }
 
-    /// Grant `phone` from `r`. The approval records the grant BEFORE the node's keyring changes
-    /// (`recorded` when an earlier pass already did), as keeping the person's read until settled,
-    /// then settles it with what the grant's own transaction found. The interleavings with a
-    /// crash or a failed save: before the record, nothing; after the record and before the
-    /// keyring commit, a record with no grant, which the next pass grants again (or releases, if
-    /// the node's person removed or narrowed the phone meanwhile); after the commit and before
-    /// the settlement, a grant the record names, which a withdrawal narrows to read rather than
-    /// removes, so it never takes away read the person had given. No interleaving leaves a grant
-    /// the record does not name.
-    async fn grant_phone(
-        &self,
-        work: &mut PhoneWork,
-        phone: Digest32,
-        name: &str,
-        r: &Ready,
-        recorded: bool,
-    ) {
-        let computer = &self.inner.defaults.computer.computer;
-        let intent = if recorded {
-            Ok(())
-        } else {
-            computer.phone_granted(phone, r.node, true)
-        };
-        let why = if let Err(e) = intent {
-            Some(format!(
-                "the grant could not be recorded, so it was not made: {e}"
-            ))
-        } else {
-            let (outcome, found) = r.handle.trust_phone(phone, name.to_owned()).await;
-            match outcome {
-                Outcome::Done | Outcome::TrustedKeyPending => {
-                    match computer.phone_grant_settled(phone, r.node, found) {
-                        Err(e) => Some(format!("the grant's record could not be settled: {e}")),
-                        Ok(()) if found.is_none() => Some(
-                            "the node kept its person's choice and did not grant it".to_owned(),
-                        ),
-                        Ok(()) => None,
-                    }
-                }
-                other => Some(other.to_string()),
-            }
-        };
+    fn noted(work: &mut PhoneWork, phone: Digest32, r: &Ready, why: Option<String>) {
         match why {
             None => {
                 work.failed.remove(&(phone, r.node));
             }
             Some(why) => {
-                eprintln!(
-                    "vox daemon: node {} did not grant the approved phone: {why}",
-                    r.name
-                );
+                eprintln!("vox daemon: node {}: phone approval: {why}", r.name);
                 work.failed.insert((phone, r.node), why);
             }
         }
     }
 
-    async fn withdraw_phone(
-        &self,
-        work: &mut PhoneWork,
-        phone: Digest32,
-        had_read: bool,
-        r: &Ready,
-    ) {
-        match r.handle.withdraw_phone(phone, had_read).await {
-            Outcome::Done => {
-                work.failed.remove(&(phone, r.node));
-                if let Err(e) = self
-                    .inner
-                    .defaults
-                    .computer
-                    .computer
-                    .phone_released(phone, r.node)
-                {
-                    work.failed
-                        .insert((phone, r.node), format!("withdrawn but not recorded: {e}"));
-                }
-            }
-            other => {
-                let why = format!("withdrawal failed: {other}");
-                eprintln!("vox daemon: node {}: phone approval {why}", r.name);
-                work.failed.insert((phone, r.node), why);
-            }
-        }
-    }
-
-    /// Bring every Ready node in line with the approvals: grant where [`may_grant`] allows, and
+    /// Bring every Ready node in line with the approvals: grant where the approval applies, and
     /// withdraw what an approval granted from a node that may no longer grant it.
     pub(super) async fn reconcile_phones(&self) -> Result<(), String> {
         let mut work = self.inner.phones.lock().await;
@@ -210,46 +141,51 @@ impl Router {
         } else {
             BTreeSet::new()
         };
-        let ready = self.ready_nodes();
-        for (phone, approval) in approvals {
-            let is_node =
-                here.contains(&phone) || paired.contains(&vox_core::node::link::b32_encode(&phone));
-            for r in ready.iter().filter(|r| r.node != phone) {
-                if let Some(had_read) = approval.granted.get(&r.node) {
-                    if personal == Some(r.node) {
-                        self.withdraw_phone(work, phone, *had_read, r).await;
-                    } else if !r.view.drive.contains(&phone) {
-                        // Recorded, not yet granted: a crash or a failed save came between.
-                        match r.handle.local_trust_blacklist().await {
-                            Ok(Some(removed)) if removed.contains(&phone) => {
-                                if let Err(e) = computer.phone_released(phone, r.node) {
-                                    work.failed.insert((phone, r.node), e.to_string());
-                                }
+        for r in self.ready_nodes() {
+            for (phone, approval) in &approvals {
+                if r.node == *phone {
+                    continue;
+                }
+                let is_node = here.contains(phone)
+                    || paired.contains(&vox_core::node::link::b32_encode(phone));
+                if is_node || personal == Some(r.node) {
+                    // The entry itself says whether the approval made it; one its person made
+                    // is left as it is.
+                    if r.view.trusted.iter().any(|(fp, _)| fp == phone) {
+                        let why = match r.handle.withdraw_phone(*phone).await {
+                            Outcome::Done => None,
+                            other => Some(format!("withdrawal failed: {other}")),
+                        };
+                        Self::noted(work, *phone, &r, why);
+                    }
+                    continue;
+                }
+                if r.view.drive.contains(phone) {
+                    continue;
+                }
+                let why = match r.handle.local_trust_blacklist().await {
+                    Ok(Some(removed)) if removed.contains(phone) => None,
+                    Ok(Some(_)) => {
+                        match r
+                            .handle
+                            .trust_phone(*phone, approval.name.clone(), approval.generation)
+                            .await
+                        {
+                            Outcome::Done | Outcome::TrustedKeyPending
+                                if r.handle.view().drive.contains(phone) =>
+                            {
+                                None
                             }
-                            Ok(Some(_)) => {
-                                self.grant_phone(work, phone, &approval.name, r, true).await;
+                            Outcome::Done | Outcome::TrustedKeyPending => {
+                                Some("the node did not grant it".to_owned())
                             }
-                            Ok(None) => {}
-                            Err(e) => {
-                                work.failed.insert((phone, r.node), e.to_string());
-                            }
+                            other => Some(other.to_string()),
                         }
                     }
-                    continue;
-                }
-                if is_node || personal == Some(r.node) || r.view.drive.contains(&phone) {
-                    continue;
-                }
-                match r.handle.local_trust_blacklist().await {
-                    Ok(Some(removed)) if !removed.contains(&phone) => {
-                        self.grant_phone(work, phone, &approval.name, r, false)
-                            .await;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        work.failed.insert((phone, r.node), e.to_string());
-                    }
-                }
+                    Ok(None) => None,
+                    Err(e) => Some(e.to_string()),
+                };
+                Self::noted(work, *phone, &r, why);
             }
         }
         match work.failed.values().next() {
@@ -269,7 +205,7 @@ impl Router {
         let ready = self.ready_nodes();
         let nodes = self.nodes();
         for shown in &mut status.phones {
-            let Some((phone, approval)) = approvals
+            let Some((phone, _)) = approvals
                 .iter()
                 .find(|(p, _)| vox_core::node::link::b32_encode(p) == shown.fingerprint)
             else {
@@ -280,31 +216,16 @@ impl Router {
                 let Some(node) = info.fingerprint.filter(|n| n != phone) else {
                     continue;
                 };
-                let granted = approval.granted.contains_key(&node);
-                let r = ready.iter().find(|r| r.node == node);
                 let (state, why) = if let Some(why) = work.failed.get(&(*phone, node)) {
                     ("failed", Some(why.clone()))
                 } else if personal == Some(node) {
-                    if granted {
-                        (
-                            "pending",
-                            Some("the personal node: what the approval granted is withdrawn once it is Ready".to_owned()),
-                        )
-                    } else {
-                        (
-                            "personal",
-                            Some(
-                                "the node Vox.app is bound to grants the phone nothing".to_owned(),
-                            ),
-                        )
-                    }
-                } else if let Some(r) = r {
+                    (
+                        "personal",
+                        Some("the node Vox.app is bound to grants the phone nothing".to_owned()),
+                    )
+                } else if let Some(r) = ready.iter().find(|r| r.node == node) {
                     if r.view.drive.contains(phone) {
-                        if granted {
-                            ("granted", None)
-                        } else {
-                            ("granted", Some("its person granted it".to_owned()))
-                        }
+                        ("granted", None)
                     } else if matches!(
                         r.handle.local_trust_blacklist().await,
                         Ok(Some(removed)) if removed.contains(phone)
@@ -316,15 +237,13 @@ impl Router {
                     } else {
                         ("pending", Some("not applied yet".to_owned()))
                     }
-                } else if granted {
-                    (
-                        "granted",
-                        Some("not Ready; it keeps what it granted".to_owned()),
-                    )
                 } else {
                     (
                         "pending",
-                        Some(format!("not Ready: it is applied when the node is made Ready (vox node attach {})", info.name)),
+                        Some(format!(
+                            "not Ready: applied when the node is made Ready (vox node attach {})",
+                            info.name
+                        )),
                     )
                 };
                 shown.nodes.push(ComputerPhoneNode {

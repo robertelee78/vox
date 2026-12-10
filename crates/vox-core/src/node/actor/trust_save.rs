@@ -187,6 +187,13 @@ impl PolicyWrite {
                     return Err(Error::Profile("identity is not trusted"));
                 }
                 if !person {
+                    // Only an entry a phone approval made, read from this same keyring: one its
+                    // person made or changed since is left as it is.
+                    if trust.phone_origin(&target).is_none() {
+                        return Err(Error::Profile(
+                            "the entry is its person's; the approval made nothing to withdraw",
+                        ));
+                    }
                     withdrawn = Some(target);
                 }
                 (vec![target], Vec::new(), 0)

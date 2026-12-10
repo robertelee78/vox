@@ -1065,18 +1065,22 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
 /// 5. Vox.app bound to agent-one instead: agent-one withdraws what the approval gave the phone.
 /// 6. The person gives the phone drive on agent-two themselves (`vox trust drive`), then binds
 ///    Vox.app to agent-two: that grant is theirs and stays.
+/// 7. The phone-like node's own computer is paired with this one: its node is now a node of a
+///    paired computer, and no node here gives it drive, the approval's grants included (FX-3).
 ///
 /// Mutants, each red PRODUCT on its own assertion: the refusal of a node of this computer as a
 /// phone dropped (claim 1); `reconcile_phones` dropped from the Ready attach (claim 3); the
-/// personal node's skip in `reconcile_phones_with` dropped (claim 2); the withdrawal there dropped
-/// (claim 5); `describe_phones_with` describing no node (claim 2, status); the decision's "phone
-/// approval" words changed (claim 2, decision); `phone_person_choice` releasing nothing (claim 6).
+/// personal node's withdrawal in `reconcile_phones_with` dropped (claims 2 and 5); a person's
+/// change no longer clearing the entry's approval origin (claim 6); `describe_phones_with`
+/// describing no node (claim 2, status); the decision's "phone approval" words changed (claim 2,
+/// decision); eligibility dropped, both the pass's skip of a phone that is a node and the actor's
+/// refusal of a computer-covered peer (claim 7); the confirmation ignored (claim 1).
 ///
-/// Not staged: a crash between the approval's record of a grant and the node's keyring save.
-/// The record is written first, so the only states a crash leaves are no grant (the record
-/// alone, granted again or released by the next pass) or a grant the record names; see the
-/// interleavings in `grant_phone` (`host/phone.rs`). No shipped command can stop the daemon at
-/// that point without a knob, so it rests on review.
+/// Not staged: a crash during a grant or a withdrawal. Neither can be stopped with a shipped
+/// command and no knob, so this rests on review: the grant and the record of what granted it
+/// (`Keyring::phone_origin`: the approval's generation and the read the write found) are one
+/// sealed keyring write, and so is a withdrawal or a person's own change with the clearing of
+/// that record. A crash leaves the entry before or after that one write, never between.
 #[test]
 #[ignore = "real binaries with production Argon2id; run in release"]
 fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
@@ -1398,6 +1402,51 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
         ring(names[2]),
         states()
     );
+
+    // 7. The phone-like node's computer is paired with this one.
+    let invitation = computer(&pc, &["pair"]);
+    let code = invitation["invite_link"]
+        .as_str()
+        .expect("PRODUCT (staging): Add Computer showed no pairing code")
+        .to_owned();
+    let (ok, out, err) = phone.run(&["computer", "pair", &code, "--json"], "yes\n");
+    assert!(
+        ok,
+        "PRODUCT (staging): the phone-like computer could not approve pairing: {out}{err}"
+    );
+    let reviewed: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| {
+        panic!("PRODUCT (staging): computer pair --json was not one JSON document: {e}: {out}")
+    });
+    let operation = reviewed["pairing"]["operation_id"]
+        .as_str()
+        .expect("PRODUCT (staging): pairing showed no operation")
+        .to_owned();
+    computer(&pc, &["approve", &operation]);
+    let mut seen = (serde_json::Value::Null, serde_json::Value::Null);
+    if !wait_until(RETURN_WITHIN, || {
+        seen = (computer(&pc, &["status"]), computer(&phone, &["status"]));
+        seen.0["state"] == "confirmed" && seen.1["state"] == "confirmed"
+    }) {
+        let alive_now = |a: &Account| a.lock_pid().is_some_and(alive);
+        assert!(
+            alive_now(&pc) && alive_now(&phone),
+            "PRODUCT (staging): a daemon ended before the pairing was confirmed: {seen:?}"
+        );
+        panic!(
+            "CANNOT MEASURE: both daemons are alive, but the pairing was not confirmed after \
+             {RETURN_WITHIN:?}: {seen:?}"
+        );
+    }
+    // Apply the approval once more, now that the phone is a paired computer's node.
+    computer(&pc, &["personal", names[2]]);
+    for node in names {
+        assert!(
+            !drives(node, &phone_fp),
+            "PRODUCT: {node} gives the phone drive after its node became a paired computer's \
+             node: {}",
+            ring(node)
+        );
+    }
 }
 
 /// #799 extends the same real account/keyring/room journey: computer mode is explicit, consumes

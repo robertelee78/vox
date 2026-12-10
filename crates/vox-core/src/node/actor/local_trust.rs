@@ -32,33 +32,28 @@ impl NodeHandle {
 
     /// Grant a phone approved on this computer read and drive (ADR-057 IO-17), as the daemon's
     /// own grant: a person's earlier removal of it from this node stands, and so does its alias.
-    /// With the outcome, whether the grant's own keyring transaction found the phone already
-    /// trusted at read; `None` when no grant was made.
+    /// The entry records, in the same keyring write, the approval's `generation` and whether it
+    /// already held read.
     pub async fn trust_phone(
         &self,
         fingerprint: Digest32,
         name: String,
-    ) -> (Outcome, Option<bool>) {
-        let (found, had_read) = oneshot::channel();
-        let outcome = self
-            .trust_by_daemon(fingerprint, name, Capability::ReadDrive, Some(found))
-            .await;
-        (outcome, had_read.await.ok())
+        generation: u64,
+    ) -> Outcome {
+        self.trust_by_daemon(fingerprint, name, Capability::ReadDrive, Some(generation))
+            .await
     }
 
-    /// Withdraw what a phone approval granted this node (ADR-057 IO-17): back to the read its
-    /// person had given (`keep_read`), or out of the keyring, with the lost drive's key turned
-    /// over as any loss of drive turns it (ADR-029 SC-2b). Not the person's removal: it leaves
-    /// nothing that stops a later grant.
-    pub async fn withdraw_phone(&self, fingerprint: Digest32, keep_read: bool) -> Outcome {
+    /// Withdraw what a phone approval granted this node (ADR-057 IO-17), as the entry records
+    /// it: back to the read its person had given, or out of the keyring, with the lost drive's
+    /// key turned over as any loss of drive turns it (ADR-029 SC-2b). An entry its person made
+    /// or changed is left alone. Not the person's removal: it leaves nothing that stops a later
+    /// grant.
+    pub async fn withdraw_phone(&self, fingerprint: Digest32) -> Outcome {
         let (reply, rx) = oneshot::channel();
         if self
             .net_tx
-            .send(NetEvent::WithdrawPhone {
-                fingerprint,
-                keep_read,
-                reply,
-            })
+            .send(NetEvent::WithdrawPhone { fingerprint, reply })
             .await
             .is_err()
         {
@@ -93,6 +88,6 @@ impl NodeHandle {
     }
 }
 
-/// A daemon grant to an approved phone: told whether the grant's own transaction found the phone
-/// already trusted at read. `None` for the local trust rule's grants.
-pub(crate) type PhoneGrant = Option<oneshot::Sender<bool>>;
+/// A daemon grant to an approved phone: the approval's generation, recorded on the entry in the
+/// grant's own keyring write. `None` for the local trust rule's grants.
+pub(crate) type PhoneGrant = Option<u64>;

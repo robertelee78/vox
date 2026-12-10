@@ -12,7 +12,7 @@ pub(crate) enum GrantCommand {
 pub(crate) enum GrantSource {
     Command(GrantCommand),
     /// The daemon's own grant: its local trust rule, or a phone approved on this computer
-    /// (`phone`, told whether the grant's own transaction found the phone already trusted).
+    /// (`phone`: the approval's generation, recorded on the entry in the grant's own write).
     Local {
         capability: Capability,
         phone: crate::node::actor::local_trust::PhoneGrant,
@@ -165,6 +165,7 @@ impl Node {
                     target: fingerprint,
                     name,
                     capability,
+                    phone,
                 },
                 floor: 0,
             },
@@ -180,7 +181,7 @@ impl Node {
     pub(super) async fn finish_grant_save(
         &mut self,
         lifetime: Lifetime,
-        mut source: GrantSource,
+        source: GrantSource,
         grant: Option<GrantSaved>,
         reply: Reply,
     ) {
@@ -238,12 +239,6 @@ impl Node {
                 }
             }
         };
-        // What the grant's own transaction found, after the words above were chosen.
-        if let GrantSource::Local { phone, .. } = &mut source {
-            if let Some(found) = phone.take() {
-                let _ = found.send(!grant.newly);
-            }
-        }
         if let Some(decision) = decision {
             self.begin_pending_policy(
                 Policy::RecordDecision {

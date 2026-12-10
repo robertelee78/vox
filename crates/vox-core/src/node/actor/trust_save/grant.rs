@@ -19,8 +19,12 @@ pub(crate) enum GrantChange {
         target: Digest32,
         name: String,
         capability: Capability,
+        /// The phone approval's generation, for a grant to an approved phone: recorded on the
+        /// entry in this same write, with the baseline this write found.
+        phone: Option<u64>,
     },
-    /// The daemon takes back the drive a phone approval added to a read grant its person made.
+    /// The daemon takes back the drive a phone approval added to a read grant its person made:
+    /// only while the entry still names that approval as its origin.
     Narrow {
         target: Digest32,
     },
@@ -86,13 +90,21 @@ pub(super) fn run(
                 .capability(&target)
                 .ok_or(Error::Profile("identity is not trusted"))?;
             let narrowed = trust.local_removals().contains(&target);
+            // A new name keeps what granted the entry.
+            let origin = trust.phone_origin(&target);
             trust.trust_as(target, &petname, capability)?;
             if narrowed {
                 trust.set_capability(&target, Capability::Read);
             }
+            if let Some((generation, had_read)) = origin {
+                trust.set_phone_origin(target, generation, had_read);
+            }
         }
         GrantChange::Local {
-            name, capability, ..
+            name,
+            capability,
+            phone,
+            ..
         } => {
             if !trust.local_history_imported() {
                 return Err(Error::Profile("local trust history has not been imported"));
@@ -112,9 +124,12 @@ pub(super) fn run(
             }
             let name = trust.petname(&target).unwrap_or(&name).to_owned();
             trust.trust_as(target, &name, capability)?;
+            if let Some(generation) = phone {
+                trust.set_phone_origin(target, generation, was);
+            }
         }
         GrantChange::Narrow { .. } => {
-            if !trust.has_drive(&target) {
+            if !trust.has_drive(&target) || trust.phone_origin(&target).is_none() {
                 return Ok(PolicySaved {
                     trust,
                     incarnation: loaded,
