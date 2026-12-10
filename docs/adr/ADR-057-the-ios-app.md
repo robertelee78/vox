@@ -150,8 +150,8 @@ are not additional rulings of his.
   person who wants messages held for a closed phone runs an ordinary member node on a machine that
   stays on, for example beside the anchor ("The relay question"), and admits it to the rooms to be
   held. It can read those rooms. Vox marks no node as always on: the app names nodes by the
-  person's alias for them (ADR-028 K-3) and makes no per-room claim about one; it says how
-  delivery works only in IO-5's statement *(amended, amendment 2)*. A member that was
+  person's alias for them (ADR-028 K-3) and makes no per-room claim about one; it uses IO-5's
+  general delivery statement *(amended, amendment 2)*. A member that was
   away (admitted and trusted, its node stopped) when a message was posted reads it on its return
   from a member that stayed on; a member that joins later reads nothing from before the author
   trusted it (ADR-055 FO-5, FO-6; SP-4). The non-member anchor keeps rendezvous records and
@@ -269,8 +269,8 @@ are not additional rulings of his.
 - **IO-24. Erase This Phone's Node.** *(Added, amendment 1.)* You holds an Erase This Phone's Node
   action (the option he chose). After a confirmation it first leaves each room as an ordinary
   leave does (ADR-023 RL-8.1, RL-8.1a; ADR-052 RG-14), so the rooms it can reach are told this
-  phone is leaving; it waits for those departures to be taken no longer than the node's existing
-  wind-down bound *(amended, amendment 2)*; then it deletes the phone's node and its rooms from the
+  phone is leaving; it waits for those departures to be taken no longer than the app's 60-second
+  departure-delivery wait *(amended, amendment 2)*; then it deletes the phone's node and its rooms from the
   phone, including rooms no member could be reached for, without keeping RL-8.1a's hidden copy
   (the option he chose).
   With no identity backup (ADR-028 K-8), a node made afterwards is a new node. Erasing edits no
@@ -430,8 +430,8 @@ option he chose, IO-19). Each line is one piece of work; its requirement is the 
 ### 2. The iPhone app, for chat
 
 - **H-5.** The app's screens are designed in `docs/design/ios-app-screens.md`, approved by the decider, before the stories that build them start (IO-25).
-- **H-6.** A person installs the app, makes the phone's node, opens it again after a lock by unlocking the phone, and can erase the phone's node from You after a confirmation, telling the rooms it can reach that it is leaving and waiting for that no longer than the node's existing wind-down bound (IO-13, IO-15, IO-24).
-- **H-7.** A person joins a room from a link and a separately entered passphrase, reads it and posts to it, with General's reading state (a message shown is marked read; unread marks and counts; read-by words), thread replies kept out of General, the composer's To and Urgent and its @name and ! tokens, and the embedded node's read-state and addressing calls these need (IO-18, IO-25).
+- **H-6.** A person installs the app, makes the phone's node, opens it again after a lock by unlocking the phone, and can erase the phone's node from You after a confirmation, telling the rooms it can reach that it is leaving and waiting for that no longer than the app's 60-second departure-delivery wait (IO-13, IO-15, IO-24).
+- **H-7.** A person joins a room from a link and a separately entered passphrase, reads it and posts to it, with General's reading state (a message shown is marked read; unread marks and counts; read-by words), thread summaries and navigation, with replies kept out of General, the composer's To and Urgent and its @name and ! tokens, and the embedded node's read-state and addressing calls these need (IO-18, IO-25).
 - **H-8.** A person reads an ask and answers it from the phone (IO-1, IO-19).
 - **H-9.** The app says in one short general statement how a room's messages reach a closed phone and that it catches up when opened, names nodes by the person's alias for them, and makes no per-room claim that a member stays on (IO-5, IO-10, IO-12).
 - **H-29.** A person sends a file or image to a room from the phone and opens one a member shared (IO-20).
@@ -456,7 +456,7 @@ option he chose, IO-19). Each line is one piece of work; its requirement is the 
 
 - **H-27.** A member receives every still-retained Session step it is owed across private-pull pages, including the opening only when it lies within its entitlement and is still retained; the skipped-interval fault is to be fixed in vox-core and proved by real use of the shipped `vox` binary with a mutant (IO-26).
 - **H-17.** The embedded node lists Sessions and pages a Session's transcript, bounded and lazy (IO-19).
-- **H-18.** The embedded node drives a Session: approve or reject, answer, type a prompt, interrupt; approve, reject and answer are proved through the real `vox agent hook`, a typed prompt and interrupt through the desktop proofs' stand-in harness, and a live Claude Code or OMP run is an optional proof (IO-8, IO-19).
+- **H-18.** The embedded node drives a Session: approve or reject, answer, type a prompt, interrupt; approve, reject and answer are to be proved through the real `vox agent hook`, a typed prompt and interrupt are to be proved through the desktop proofs' stand-in harness, and a live Claude Code or OMP run is an optional proof (IO-8, IO-19).
 - **H-19.** In the app a person sees the Sessions waiting on them, reads a transcript, and approves, rejects, answers, prompts (a prompt beginning with "/" sent as typed) and interrupts (IO-1, IO-19).
 
 ### 6. Proof and delivery
@@ -611,7 +611,7 @@ widens its K-1/K-5, F-2 and ADR-029 DR-1 rows.
 ## Amendment 2 (2026-12-10): the delivery words, the phone approval's protection, and three clarifications
 
 *(Proposed 2026-12-10, amendment 2, from the decider's answers of 2026-12-10 and the reviews of
-stories H-6, H-7 and H-18. Not yet accepted: the decider accepts it. Where he typed words they are
+stories H-6, H-7 and H-18. Not yet accepted; acceptance remains the decider's decision. Where he typed words they are
 quoted; otherwise the option he chose is described. Nothing is built.)* Each amended place is
 marked where it stands.
 
@@ -635,16 +635,16 @@ marked where it stands.
    expect users to fix with containment if they need".
 3. **Reading and composing in General had no story.** The review of H-7's candidate found that
    a shown message was not marked read, that unread marks, counts and read-by words were absent
-   (ADR-028 RR-1, R-6, RR-3; IO-25 ruling 3), that General showed thread replies (ADR-033 TH-2),
-   and that the composer had no To and Urgent and no `@name` and leading `!` tokens (ADR-028 K-4;
-   ADR-033 CO-2), none of which another story owned. They belong to H-7, with the embedded node's
-   read-state and addressing calls they need.
-4. **Erase's wait.** Erasing waits for the departures of IO-24 no longer than the node's existing
-   wind-down bound, then erases, reached or not (H-6's candidate).
-5. **How H-18 is proved.** Approve, reject and answer reached the real `vox agent hook`; a typed
-   prompt and interrupt reached the desktop proofs' stand-in harness. A live Claude Code or OMP run
-   needs a signed-in model, so it is an optional proof (ADR-018 §10 item 2), not one that blocks
-   (H-18's candidate).
+   (ADR-028 RR-1, R-6, RR-3; IO-25 ruling 3), that General showed thread replies and had no thread
+   summaries or navigation (ADR-033 TH-2), and that the composer had no To and Urgent and no
+   `@name` and leading `!` tokens (ADR-028 K-4; ADR-033 CO-2), none of which another story owned.
+   They belong to H-7, with the embedded node's read-state and addressing calls they need.
+4. **Erase's wait.** Erasing waits for the departures of IO-24 no longer than the app's 60-second
+   departure-delivery wait, then erases, reached or not (H-6's candidate).
+5. **How H-18 is proved.** H-18's candidate reports that approve, reject and answer reached the
+   real `vox agent hook`, and that a typed prompt and interrupt reached the desktop proofs'
+   stand-in harness. A live Claude Code or OMP run needs a signed-in model, so it is an optional
+   proof (ADR-018 §10 item 2), not one that blocks.
 
 ### (b) The rules
 
@@ -658,10 +658,11 @@ through H-26. No requirement is added or removed.
 - Approving a phone on a computer is one approval of computer trust, not one per node; it is
   refused from an agent's session, and the manual says that any program running under the
   person's login can approve a phone as they can.
-- In General, a shown message is marked read; unread marks, counts and read-by words show; thread
-  replies stay out of General; the composer has To, Urgent, and `@name` and `!` tokens.
+- In General, a shown message is marked read; unread marks, counts and read-by words show; threads
+  show as summaries with navigation, and their replies stay out of General; the composer has To,
+  Urgent, and `@name` and `!` tokens.
 - Erase This Phone's Node erases once the rooms it can reach have taken its departure, or once
-  the node's wind-down bound has passed.
+  the app's 60-second departure-delivery wait has passed.
 
 ### (d) What is deliberately not built
 
@@ -673,6 +674,7 @@ through H-26. No requirement is added or removed.
 
 1. **Anything running under the person's login can approve a phone**, and so give it drive over
    the agent nodes' private Session activity; a person who needs more contains such programs.
-2. **A room not reached within the wind-down bound is not told** that the phone left.
+2. **A room not reached within the app's 60-second departure-delivery wait is not told** that the
+   phone left.
 3. **H-7 is larger** than its first breakdown.
 4. **A live harness is proved only on request**, as an optional proof.
