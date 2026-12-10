@@ -1119,12 +1119,10 @@ fn start_anchor(running: &Watch, dir: &Path, name: &'static str) -> (String, Str
 /// - (5) `remove_room_member` answers a non-admin with success: no refusal.
 /// - (6) `leave` answers without asking: the member's node still lists the room.
 /// - (6) `leave_every_room` reports each room without leaving it: the node still lists it.
+/// - (6) `leaving_rooms` says no departure waits while one does (a node that says a member took
+///   its departure when none has): the daemon's roster still names the node. Leave and leave
+///   every room share this report and the leave itself (`room_menu::leave`, `Request::Leave`).
 /// - (7) `end` answers without asking: the phone's next post is taken.
-///
-/// In `crates/vox-core/src/node/actor.rs`, applied by the runner and never committed: (6)
-/// `LEAVE_BOUND_MS` 0, so a leave is applied and its room deleted as unheard before a member
-/// takes the departure: the daemon's roster still names the node that says it left. Leave and
-/// leave every room are one path there (`room_menu::leave`, `Request::Leave`, `LeaveRoom`).
 #[test]
 #[ignore = "builds the xcframework, compiles Swift, runs a real daemon and anchor; CI runs it in release on macOS"]
 fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
