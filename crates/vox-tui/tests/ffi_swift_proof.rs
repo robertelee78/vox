@@ -122,6 +122,8 @@ mod watchdog;
 
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
+#[path = "phone_app/appearance.rs"]
+mod phone_appearance;
 
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -2400,6 +2402,7 @@ fn a_person_makes_the_phones_node_in_the_iphone_app() {
     // (1) First run: Welcome, then the node made and its fingerprint shown.
     app.act("launch");
     app.see("welcome-heading", "first launch");
+    phone_appearance::the_first_run_screen_follows_the_system(&mut app, &sim, tmp.path());
     let name = app.see("new-node-name", "first launch");
     eprintln!("Welcome shows the node name field: {name:?}");
     app.type_in("new-node-passphrase", "phone identity", "first run");

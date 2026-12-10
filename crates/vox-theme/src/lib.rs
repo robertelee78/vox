@@ -417,8 +417,10 @@ pub fn write_swift(t: &Tokens, out: &Path) -> std::io::Result<()> {
                 "{{ \"idiom\" : \"{idiom}\",{appearance} \"color\" : {{ \"color-space\" : \"srgb\", \"components\" : {{ \"red\" : \"0x{r:02X}\", \"green\" : \"0x{g:02X}\", \"blue\" : \"0x{b:02X}\", \"alpha\" : \"1.000\" }} }} }}"
             )
         };
-        let high = " \"appearances\" : [ { \"appearance\" : \"contrast\", \"value\" : \"high\" } ],";
-        let dark = " \"appearances\" : [ { \"appearance\" : \"luminosity\", \"value\" : \"dark\" } ],";
+        let high =
+            " \"appearances\" : [ { \"appearance\" : \"contrast\", \"value\" : \"high\" } ],";
+        let dark =
+            " \"appearances\" : [ { \"appearance\" : \"luminosity\", \"value\" : \"dark\" } ],";
         let dark_high = " \"appearances\" : [ { \"appearance\" : \"luminosity\", \"value\" : \"dark\" }, { \"appearance\" : \"contrast\", \"value\" : \"high\" } ],";
         let mut entries = vec![entry("universal", c.rgb, "")];
         if let Some(hc) = c.rgb_hc {

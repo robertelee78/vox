@@ -14,6 +14,7 @@
 //   {"do":"gone","id":ID,"within":S} wait up to S seconds for the element to be gone
 //   {"do":"tap","id":ID,"within":S}  find it, then tap it
 //   {"do":"type","id":ID,"text":T,"within":S}   find it, tap it, type T
+//   {"do":"read","id":ID,"within":S} scroll to it, then the words recognised in its pixels
 //   {"do":"done"}                     end
 //
 // Every answer carries `ok`, the app's state (XCUIApplication.State: 1 not running, 4 running in
@@ -21,6 +22,7 @@
 // prompt is the system's), so the proof can attribute what it was not given: a give-up with the
 // app running is the proof's to call, never this test's.
 
+import Vision
 import XCTest
 
 final class Driven: XCTestCase {
@@ -100,6 +102,17 @@ final class Driven: XCTestCase {
                 if value.count != text.count { answer["screen"] = screen() }
             }
             return answer
+        case "read":
+            // Scroll to the element as a person would, then read the words it shows as drawn:
+            // the text recognised in its own pixels, which a truncated label shows cut ("Make No…").
+            var answer = seen(element(id), within)
+            guard answer["ok"] as? Bool == true else { return answer }
+            let target = element(id)
+            for _ in 0..<10 where !target.isHittable { app.swipeUp() }
+            answer = seen(target, within)
+            answer["hittable"] = target.isHittable
+            answer.merge(words(in: target.screenshot().image)) { $1 }
+            return answer
         default:
             return ["ok": false, "why": "APPARATUS: the driver has no \(what)"]
         }
@@ -109,11 +122,30 @@ final class Driven: XCTestCase {
         app.descendants(matching: .any).matching(identifier: id).firstMatch
     }
 
-    /// The element once it exists, by its label and value; else what the screen holds.
+    /// The element once it exists, by its label and value and where it is on the screen (its
+    /// frame and the app's, in points); else what the screen holds.
     private func seen(_ element: XCUIElement, _ within: Double) -> [String: Any] {
         guard element.waitForExistence(timeout: within) else { return ["ok": false, "screen": screen()] }
+        let f = element.frame, w = app.frame
         return ["ok": true, "label": element.label, "value": "\(element.value ?? "")",
-                "enabled": element.isEnabled]
+                "enabled": element.isEnabled,
+                "frame": [f.minX, f.minY, f.width, f.height], "window": [w.width, w.height]]
+    }
+
+    /// The words recognised in `image`, line by line, or why none could be.
+    private func words(in image: UIImage) -> [String: Any] {
+        guard let cg = image.cgImage else { return ["read_error": "the screenshot has no bitmap"] }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        // The app's words are English: without this, "Copy" was read in Cyrillic letters.
+        request.recognitionLanguages = ["en-US"]
+        do {
+            try VNImageRequestHandler(cgImage: cg).perform([request])
+        } catch {
+            return ["read_error": "\(error)"]
+        }
+        return ["text": (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }]
     }
 
     /// What is on the screen, for a reader of a give-up.
