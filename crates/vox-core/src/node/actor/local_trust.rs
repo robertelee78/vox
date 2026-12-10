@@ -26,15 +26,24 @@ impl NodeHandle {
         name: String,
         capability: Capability,
     ) -> Outcome {
-        self.trust_by_daemon(fingerprint, name, capability, false)
+        self.trust_by_daemon(fingerprint, name, capability, None)
             .await
     }
 
     /// Grant a phone approved on this computer read and drive (ADR-057 IO-17), as the daemon's
     /// own grant: a person's earlier removal of it from this node stands, and so does its alias.
-    pub async fn trust_phone(&self, fingerprint: Digest32, name: String) -> Outcome {
-        self.trust_by_daemon(fingerprint, name, Capability::ReadDrive, true)
-            .await
+    /// With the outcome, whether the grant's own keyring transaction found the phone already
+    /// trusted at read; `None` when no grant was made.
+    pub async fn trust_phone(
+        &self,
+        fingerprint: Digest32,
+        name: String,
+    ) -> (Outcome, Option<bool>) {
+        let (found, had_read) = oneshot::channel();
+        let outcome = self
+            .trust_by_daemon(fingerprint, name, Capability::ReadDrive, Some(found))
+            .await;
+        (outcome, had_read.await.ok())
     }
 
     /// Withdraw what a phone approval granted this node (ADR-057 IO-17): back to the read its
@@ -63,7 +72,7 @@ impl NodeHandle {
         fingerprint: Digest32,
         name: String,
         capability: Capability,
-        phone: bool,
+        phone: PhoneGrant,
     ) -> Outcome {
         let (reply, rx) = oneshot::channel();
         if self
@@ -83,3 +92,7 @@ impl NodeHandle {
         rx.await.unwrap_or(Outcome::Failed(Fault::Internal))
     }
 }
+
+/// A daemon grant to an approved phone: told whether the grant's own transaction found the phone
+/// already trusted at read. `None` for the local trust rule's grants.
+pub(crate) type PhoneGrant = Option<oneshot::Sender<bool>>;

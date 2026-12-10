@@ -11,10 +11,11 @@ pub(crate) enum GrantCommand {
 
 pub(crate) enum GrantSource {
     Command(GrantCommand),
-    /// The daemon's own grant: its local trust rule, or a phone approved on this computer.
+    /// The daemon's own grant: its local trust rule, or a phone approved on this computer
+    /// (`phone`, told whether the grant's own transaction found the phone already trusted).
     Local {
         capability: Capability,
-        phone: bool,
+        phone: crate::node::actor::local_trust::PhoneGrant,
     },
     /// The daemon took back the drive a phone approval added to its person's read grant.
     PhoneNarrowed,
@@ -154,7 +155,7 @@ impl Node {
         fingerprint: Digest32,
         name: String,
         capability: Capability,
-        phone: bool,
+        phone: crate::node::actor::local_trust::PhoneGrant,
         lifetime: Lifetime,
         reply: Reply,
     ) {
@@ -179,7 +180,7 @@ impl Node {
     pub(super) async fn finish_grant_save(
         &mut self,
         lifetime: Lifetime,
-        source: GrantSource,
+        mut source: GrantSource,
         grant: Option<GrantSaved>,
         reply: Reply,
     ) {
@@ -192,7 +193,7 @@ impl Node {
         self.publish().await;
         let decision = match &source {
             GrantSource::Local { capability, phone } => Some(crate::node::decisions::Decision {
-                asked: if *phone {
+                asked: if phone.is_some() {
                     "to trust a phone approved on this computer"
                 } else {
                     "to trust a node of this computer"
@@ -202,7 +203,7 @@ impl Node {
                 decided: crate::node::decisions::Decided::Trusted,
                 why: format!(
                     "the daemon applied this computer's {}: {}",
-                    if *phone {
+                    if phone.is_some() {
                         "phone approval"
                     } else {
                         "local trust rule"
@@ -237,6 +238,12 @@ impl Node {
                 }
             }
         };
+        // What the grant's own transaction found, after the words above were chosen.
+        if let GrantSource::Local { phone, .. } = &mut source {
+            if let Some(found) = phone.take() {
+                let _ = found.send(!grant.newly);
+            }
+        }
         if let Some(decision) = decision {
             self.begin_pending_policy(
                 Policy::RecordDecision {

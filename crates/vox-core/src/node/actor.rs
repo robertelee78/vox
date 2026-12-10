@@ -1402,7 +1402,7 @@ enum NetEvent {
         name: String,
         capability: crate::node::trust::Capability,
         /// The grant is to a phone approved on this computer (ADR-057 IO-17).
-        phone: bool,
+        phone: local_trust::PhoneGrant,
         reply: oneshot::Sender<Outcome>,
     },
     /// Withdraw what a phone approval granted this node (ADR-057 IO-17); daemon-only.

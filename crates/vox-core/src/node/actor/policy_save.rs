@@ -815,12 +815,12 @@ impl Node {
         fingerprint: Digest32,
         name: String,
         capability: crate::node::trust::Capability,
-        phone: bool,
+        phone: local_trust::PhoneGrant,
         reply: oneshot::Sender<Outcome>,
     ) {
         // Computer mode owns trust between managed nodes; a phone approved here is no managed
         // node (ADR-057 IO-17), so its grant stands beside computer mode.
-        if !phone
+        if phone.is_none()
             && self
                 .computer
                 .as_ref()

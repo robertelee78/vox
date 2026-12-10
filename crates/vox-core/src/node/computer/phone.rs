@@ -237,14 +237,32 @@ impl Computer {
         }
     }
 
-    /// Forget the approval of `phone`, whose grants are all withdrawn: its fingerprint turned out
-    /// to be a node of this computer or of a paired one.
+    /// Settle the record of a grant `node` was asked to make `phone`, which [`Self::phone_granted`]
+    /// wrote before asking: with what the grant's own transaction found (`Some(had_read)`), or
+    /// with no grant made (`None`: the node kept its person's choice), which takes the record
+    /// away. A record its person released meanwhile stays released.
     ///
     /// # Errors
     /// Computer storage failed.
-    pub fn retire_phone(&self, phone: Digest32) -> Result<()> {
+    pub fn phone_grant_settled(
+        &self,
+        phone: Digest32,
+        node: Digest32,
+        had_read: Option<bool>,
+    ) -> Result<()> {
         self.change(|s| {
-            s.phones.approved.remove(&phone);
+            if let Some(a) = s.phones.approved.get_mut(&phone) {
+                match had_read {
+                    Some(found) => {
+                        if let Some(held) = a.granted.get_mut(&node) {
+                            *held = found;
+                        }
+                    }
+                    None => {
+                        a.granted.remove(&node);
+                    }
+                }
+            }
             Ok(())
         })
     }

@@ -260,7 +260,7 @@ impl From<core::ComputerBindingAction> for ComputerBindingAction {
         }
     }
 }
-/// One node's part in a phone approval: `granted`, `pending`, `needs-passphrase`, `failed`,
+/// One node's part in a phone approval: `granted`, `pending`, `failed`,
 /// `declined` or `personal`, and why.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ComputerPhoneNode {

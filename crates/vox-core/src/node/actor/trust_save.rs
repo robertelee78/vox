@@ -704,7 +704,7 @@ pub(super) enum PolicyContinuation {
         fingerprint: Digest32,
         name: String,
         capability: Capability,
-        phone: bool,
+        phone: local_trust::PhoneGrant,
     },
     Managed {
         lifetime: Lifetime,
@@ -772,7 +772,7 @@ pub(super) enum PolicyResume {
         fingerprint: Digest32,
         name: String,
         capability: Capability,
-        phone: bool,
+        phone: local_trust::PhoneGrant,
     },
     FinishedUntrust {
         lifetime: Lifetime,

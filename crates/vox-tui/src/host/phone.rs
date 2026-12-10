@@ -1,10 +1,12 @@
 //! A phone approved on this computer (ADR-057 IO-17, ruling R23): one computer-level trust
 //! relationship. The daemon grants the phone read and drive from every Ready agent node, the ones
 //! attached now and later. The personal node, the one Vox.app is bound to (`vox computer
-//! personal`), grants it nothing; a node that becomes personal, or a phone that turns out to be a
-//! node of this computer or of a paired one, has what the approval granted withdrawn. The
-//! approval's record (`vox_core::node::computer::PhoneApproval`) names every grant it made, so a
-//! withdrawal never touches one the node's person made.
+//! personal`), grants it nothing, and a node that becomes personal has what the approval granted
+//! withdrawn. A phone fingerprint that is a node of this computer or of a paired one is refused
+//! at approval and granted nothing more afterwards; on a paired computer's node, computer policy
+//! already replaces any individual grant, drive included (ADR-035 CT-4). The approval's record
+//! (`vox_core::node::computer::PhoneApproval`) names every grant it made, so a withdrawal never
+//! touches one the node's person made.
 use super::*;
 use vox_core::node::api::NodeView;
 use vox_core::node::computer::{ComputerPhoneNode, ComputerStatus};
@@ -90,11 +92,15 @@ impl Router {
         }
     }
 
-    /// Grant `phone` from `r`, recording the grant as the approval's BEFORE the node's keyring
-    /// changes (`recorded` when an earlier pass already did). So every interleaving with a crash
-    /// or failed save ends in no grant (the record alone; the next pass grants it again, or
-    /// withdraws and releases it) or in a grant recorded as the approval's, never in a grant the
-    /// record does not name.
+    /// Grant `phone` from `r`. The approval records the grant BEFORE the node's keyring changes
+    /// (`recorded` when an earlier pass already did), as keeping the person's read until settled,
+    /// then settles it with what the grant's own transaction found. The interleavings with a
+    /// crash or a failed save: before the record, nothing; after the record and before the
+    /// keyring commit, a record with no grant, which the next pass grants again (or releases, if
+    /// the node's person removed or narrowed the phone meanwhile); after the commit and before
+    /// the settlement, a grant the record names, which a withdrawal narrows to read rather than
+    /// removes, so it never takes away read the person had given. No interleaving leaves a grant
+    /// the record does not name.
     async fn grant_phone(
         &self,
         work: &mut PhoneWork,
@@ -104,25 +110,26 @@ impl Router {
         recorded: bool,
     ) {
         let computer = &self.inner.defaults.computer.computer;
-        let had_read = r.view.trusted.iter().any(|(fp, _)| *fp == phone);
         let intent = if recorded {
             Ok(())
         } else {
-            computer.phone_granted(phone, r.node, had_read)
+            computer.phone_granted(phone, r.node, true)
         };
         let why = if let Err(e) = intent {
             Some(format!(
                 "the grant could not be recorded, so it was not made: {e}"
             ))
         } else {
-            match r.handle.trust_phone(phone, name.to_owned()).await {
-                Outcome::Done | Outcome::TrustedKeyPending
-                    if r.handle.view().drive.contains(&phone) =>
-                {
-                    None
-                }
+            let (outcome, found) = r.handle.trust_phone(phone, name.to_owned()).await;
+            match outcome {
                 Outcome::Done | Outcome::TrustedKeyPending => {
-                    Some("the node kept its person's choice and did not grant it".to_owned())
+                    match computer.phone_grant_settled(phone, r.node, found) {
+                        Err(e) => Some(format!("the grant's record could not be settled: {e}")),
+                        Ok(()) if found.is_none() => Some(
+                            "the node kept its person's choice and did not grant it".to_owned(),
+                        ),
+                        Ok(()) => None,
+                    }
                 }
                 other => Some(other.to_string()),
             }
@@ -209,7 +216,7 @@ impl Router {
                 here.contains(&phone) || paired.contains(&vox_core::node::link::b32_encode(&phone));
             for r in ready.iter().filter(|r| r.node != phone) {
                 if let Some(had_read) = approval.granted.get(&r.node) {
-                    if is_node || personal == Some(r.node) {
+                    if personal == Some(r.node) {
                         self.withdraw_phone(work, phone, *had_read, r).await;
                     } else if !r.view.drive.contains(&phone) {
                         // Recorded, not yet granted: a crash or a failed save came between.
@@ -242,20 +249,6 @@ impl Router {
                     Err(e) => {
                         work.failed.insert((phone, r.node), e.to_string());
                     }
-                }
-            }
-            if is_node {
-                let (now, _) = computer.phone_approvals();
-                let left = now
-                    .iter()
-                    .find(|(p, _)| *p == phone)
-                    .is_some_and(|(_, a)| !a.granted.is_empty());
-                if !left {
-                    computer.retire_phone(phone).map_err(|e| e.to_string())?;
-                    eprintln!(
-                        "vox daemon: approved phone {} is a node of this computer or of a paired one: its approval is withdrawn",
-                        approval.name
-                    );
                 }
             }
         }

@@ -285,7 +285,9 @@ they can apply it.
 Computer trust is protected by your login account on each computer, and by nothing more: any
 program running under that login can pair a computer or change computer trust just as you can,
 whether or not it uses the app or these commands. Vox accepts that boundary. If you do not want a
-program to be able to do this, run it under another login or in a container.
+program to be able to do this, run it under another login or in a container, and do not give it
+your login's Vox data folder or Vox's control socket: a program that can reach either can do this
+anyway.
 
 Computer trust is an operator choice shared by the enrolled daemons. Either computer may create
 the pairing code: in Vox.app use Add Computer, or run `vox computer pair` on one computer and
@@ -479,7 +481,8 @@ computer then grants the phone read and drive, including nodes made or made Read
 personal node grants it nothing. Approving a phone is computer trust, protected the same way: any
 program running under your login can approve a phone just as you can, and so give it drive over
 your agent nodes' private Session activity. If you do not want a program to be able to do this,
-run it under another login or in a container.
+run it under another login or in a container that cannot reach your login's Vox data folder or
+Vox's control socket.
 
 `vox computer status` lists each approved phone with every node's state: `granted`, `pending`
 (the node is not Ready yet), `failed` with the reason, `declined` (that node's person removed the
