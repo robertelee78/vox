@@ -1846,9 +1846,27 @@ enum ArchiveAsk {
     },
 }
 
+/// Positions, each with a SHA-256: the locators a donor lists, or the records it serves.
+type Positions = [(u64, [u8; 32])];
+
 /// What a donor answered one [`ArchiveAsk`]: the positions it listed and the records it served
-/// (position, SHA-256 of the record's wire bytes), or the code it refused the ask with.
-type ArchiveAnswer = Result<(Vec<(u64, [u8; 32])>, Vec<(u64, [u8; 32])>), String>;
+/// (position, SHA-256 of the record's wire bytes), or its refusal.
+enum ArchiveAnswer {
+    Answered(Vec<(u64, [u8; 32])>, Vec<(u64, [u8; 32])>),
+    /// The donor reset the ask with its authorization refusal: `WireError::AuthenticatorInvalid`,
+    /// the one generic code a peer may not see past (`transport::streams::refuse`).
+    Refused,
+}
+
+impl ArchiveAnswer {
+    /// The positions listed and the records served, unless the ask was refused.
+    fn answered(&self) -> Option<(&Positions, &Positions)> {
+        match self {
+            Self::Answered(hints, records) => Some((hints, records)),
+            Self::Refused => None,
+        }
+    }
+}
 
 /// Ask `donor`'s node, as `member` and over the wire, the private Session archive asks
 /// `plan` makes of what `member` holds of that donor: the donor incarnation and position its own
@@ -1948,7 +1966,7 @@ fn raw_archive(
         .block_on(endpoint.connect(addr, donor_fp, raw_sync::now()))
         .expect("APPARATUS: raw peer connects to the donor");
     let mut answers = Vec::new();
-    for ask in plan(told) {
+    for (n, ask) in plan(told).into_iter().enumerate() {
         // The private Session ask, version 2 (`sessionstream::Ask::wire`): the room, its epoch,
         // the asker's cursor under the donor incarnation it holds, and the query.
         let mut e = Encoder::new();
@@ -1975,19 +1993,33 @@ fn raw_archive(
         }
         let body = e.finish();
         let answer = rt.block_on(async {
-            let (mut send, mut recv) = open_typed(&connection, StreamKind::Session)
-                .await
-                .map_err(|e| format!("{e:?}"))?;
-            write_frame(&mut send, &body)
-                .await
-                .map_err(|e| format!("{e:?}"))?;
+            let (mut send, mut recv) = open_typed(&connection, StreamKind::Session).await?;
+            write_frame(&mut send, &body).await?;
             send.finish().expect("APPARATUS: raw peer finishes its ask");
-            read_frame(&mut recv, 4 * 1024 * 1024)
-                .await
-                .map_err(|e| format!("{e:?}"))?
-                .ok_or_else(|| "no answer".to_owned())
+            read_frame(&mut recv, 4 * 1024 * 1024).await
         });
-        answers.push(answer.map(|bytes| {
+        // Only the donor's own authorization refusal is a refusal. Anything else that ends the ask
+        // without an answer (a transport fault, the stream's end, a timeout) measured nothing.
+        let bytes = match answer {
+            Ok(Some(bytes)) => bytes,
+            Err(vox_core::error::Error::PeerRefused(
+                vox_core::wire::WireError::AuthenticatorInvalid,
+            )) => {
+                answers.push(ArchiveAnswer::Refused);
+                continue;
+            }
+            Ok(None) => panic!(
+                "CANNOT MEASURE: {}'s wire ended {}'s ask {n} with neither an answer nor its \
+                 refusal",
+                donor.name, member.name
+            ),
+            Err(e) => panic!(
+                "CANNOT MEASURE: {}'s ask {n} of {}'s wire ended in a transport fault or timeout, \
+                 not an answer or the donor's refusal: {e:?}",
+                member.name, donor.name
+            ),
+        };
+        answers.push({
             // The answer, version 2 (`sessionstream::answer`): cursor, more, the records each with
             // its position, and the locator hints.
             let mut d = Decoder::new(&bytes);
@@ -2020,8 +2052,8 @@ fn raw_archive(
             }
             d.finish()
                 .expect("PRODUCT: extra bytes in private Session page");
-            (hints, records)
-        }));
+            ArchiveAnswer::Answered(hints, records)
+        });
     }
     drop(connection);
     drop(endpoint);
@@ -2302,13 +2334,22 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     let (pre_grant, bob_answers) = raw_archive(&mut bob, &alice, id, &spec, inventory_of);
     let listed: Vec<(u64, [u8; 32])> = bob_answers
         .iter()
-        .flat_map(|answer| answer.iter().flat_map(|(hints, _)| hints.iter().copied()))
+        .flat_map(|answer| {
+            answer
+                .answered()
+                .into_iter()
+                .flat_map(|(hints, _)| hints.iter().copied())
+        })
         .collect();
     assert!(
-        bob_answers.iter().all(Result::is_ok) && listed.len() > EXTRA,
-        "CANNOT MEASURE: alice's wire did not list bob, an entitled member, the {EXTRA}+ steps of          positions 1..={pre_grant}: {} listed, answers {:?}",
+        bob_answers.iter().all(|a| a.answered().is_some()) && listed.len() > EXTRA,
+        "CANNOT MEASURE: alice's wire did not list bob, an entitled member, the {EXTRA}+ steps of \
+         positions 1..={pre_grant}: {} listed, answers {:?}",
         listed.len(),
-        bob_answers.iter().map(|a| a.as_ref().map(|(h, r)| (h.len(), r.len()))).collect::<Vec<_>>()
+        bob_answers
+            .iter()
+            .map(|a| a.answered().map(|(h, r)| (h.len(), r.len())))
+            .collect::<Vec<_>>()
     );
     let before: Vec<(String, String)> = session_lines(&alice, &room);
     let mut dave = member(tmp.path(), "dave", &spec);
@@ -2381,24 +2422,20 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     });
     let served: Vec<_> = dave_answers
         .iter()
-        .filter_map(|answer| answer.as_ref().ok())
+        .filter_map(ArchiveAnswer::answered)
         .filter(|(hints, records)| !hints.is_empty() || !records.is_empty())
         .collect();
-    let refusals: std::collections::BTreeSet<&String> = dave_answers
+    let refused = dave_answers
         .iter()
-        .filter_map(|answer| answer.as_ref().err())
-        .collect();
+        .filter(|a| matches!(a, ArchiveAnswer::Refused))
+        .count();
     eprintln!(
         "[proof] dave (cursor {dave_cursor}) asked alice's wire {} times for positions \
-         1..={pre_grant} and bob's {} listed records: {} refused ({refusals:?}), {} answered \
-         empty, {} answered with something",
+         1..={pre_grant} and bob's {} listed records: {refused} refused (AuthenticatorInvalid), \
+         {} answered empty, {} answered with something",
         dave_answers.len(),
         listed.len(),
-        dave_answers.iter().filter(|a| a.is_err()).count(),
-        dave_answers
-            .iter()
-            .filter(|a| a.as_ref().is_ok_and(|(h, r)| h.is_empty() && r.is_empty()))
-            .count(),
+        dave_answers.len() - refused - served.len(),
         served.len()
     );
     assert!(
