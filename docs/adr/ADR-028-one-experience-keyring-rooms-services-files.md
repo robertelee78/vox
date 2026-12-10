@@ -85,8 +85,10 @@ decider named: read records, the room's shared name, the decision record and the
   message from a node not in the keyring, on a member in the member pane, on a join, and on a
   service or file the node cannot reach because the sharer does not trust it. Comparing a
   fingerprint MUST offer paste or typing, and grouped text; a mismatch MUST be its own action that
-  says not to trust the node. Scanning a fingerprint is v0.5.0, with the iOS app.
-  *(Amended 2026-12-07 by ADR-057; previously v0.4.1.)*
+  says not to trust the node. Scanning a fingerprint to compare it, and scanning a room link to
+  join, are v0.5.0, with the iOS app; the room passphrase is still entered separately, never in a
+  QR (ADR-057 IO-23). *(Amended 2026-12-07 by ADR-057; previously v0.4.1.)* *(Amended 2026-12-09
+  by ADR-057 amendment 1, IO-23: adds scanning a room link to join.)*
 - **K-6.** Removing a node from the keyring (Remove, E-2) MUST be the only way to stop reading and
   being read by it (ADR-007 G-21). There MUST be no separate block. **Proposed v0.4.20 amendment:**
   ADR-007 G-28–G-32 also permit authorized removal of a node from one room, distinct from global
@@ -369,7 +371,9 @@ keep code in sync through GitHub.
 - **F-2.** The daemon MUST hash and serve the share on a room-bound service until the message
   expires under the room's retention, the sharer stops it, the sharer leaves the room, or the room
   ends. No foreground process is needed; `vox share` returns once the daemon serves. `--count`
-  and `--for` MAY remain as the sharer's own earlier stop.
+  and `--for` MAY remain as the sharer's own earlier stop. *(Amended 2026-12-09 by ADR-057
+  amendment 1, IO-20, for the iPhone only; the daemon is unchanged.)* On the iPhone, the embedded
+  node serves a share only while the app is open, so a member can pull a phone's share only then.
 - **F-3.** A node MUST pull a share automatically when it is addressed to that node, or to no one,
   and the sharer is in its keyring, whatever its size, file or folder: an agent cannot click.
   A share addressed to other nodes MUST show as a card naming who it is for (with its name, size,
@@ -448,7 +452,8 @@ keep code in sync through GitHub.
   (L-1b); everywhere else they MUST stay fixed.
 - **L-1b.** ⌘+, ⌘− and the text size in Settings MUST scale the conversation only: the timeline
   and the composer. They MUST NOT scale the sidebar, the inspector, the toolbar, the status bar or
-  sheets.
+  sheets. *(Amended 2026-12-09 by ADR-057 amendment 1, IO-25, for the iPhone only; the Mac app is
+  unchanged.)* On the iPhone, Dynamic Type scales every screen.
 - **L-2.** The default and only theme for v0.4.0 MUST be dark, with these values:
 
   | Token | Hex | 256 | 16 |
@@ -467,6 +472,11 @@ keep code in sync through GitHub.
   | attention | `#f2b33d` with ▲ | 215 | yellow |
   | danger | `#ff5f3a` with ✕ | 203 | bright red |
 
+  *(Amended 2026-12-09 by ADR-057 amendment 1, IO-22, for the iPhone only; the Mac app and the TUI
+  are unchanged.)* On the iPhone the app follows the system's light or dark appearance. Dark keeps
+  these values; the light values proposed in the H-5 design and approved with it (ADR-057 IO-25)
+  are to be added for each token to the token file `assets/theme/vox-tokens.json` (L-1).
+
 - **L-3.** The accent MUST mean only focus or "live" (a peer connecting, a key arriving, a transfer
   verifying, a share going live). It MUST NOT mark trust, danger or decoration.
 - **L-4.** Trust MUST be shown by glyph and weight: a node in the keyring in text.primary bold with
@@ -480,7 +490,10 @@ keep code in sync through GitHub.
 - **L-6.** The app MUST draw every surface from the tokens, never the system background: the
   timeline and content panes on bg.base, the sidebar and sheets on bg.panel, and the inspector and
   status bar on bg.raised. Surfaces MUST be separated by line.hair, not the system divider. The app
-  MAY use the system glass material only on the toolbar and the menu bar extra.
+  MAY use the system glass material only on the toolbar and the menu bar extra. *(Amended
+  2026-12-09 by ADR-057 amendment 1, IO-25, for the iPhone only; the Mac app is unchanged.)* On the
+  iPhone, Vox-drawn content uses the tokens; system-provided chrome keeps iOS 27's shapes and
+  materials.
 - **L-7.** App type MUST be SF Pro for text, SF Mono (`monospacedSystemFont`) for fingerprints,
   addresses, commands and uppercase eyebrow labels, and Inter Display (SIL OFL 1.1, bundled) at
   800–900 weight for large headings, which are on the first-run screens only. Pane, sheet and
