@@ -470,6 +470,32 @@ fn row(rows: &[serde_json::Value], body: &str) -> serde_json::Value {
         .unwrap_or_default()
 }
 
+/// The node harness said `said`, its `unmeasured` line: it stopped waiting with its node alive,
+/// and is to stop its node and exit 3 (ADR-018 §6). Only that exit is CANNOT MEASURE; any other
+/// end is the program's own, PRODUCT, quoted with its status and what it said on stderr; one
+/// still running when this stops waiting is not measured either.
+fn unmeasured(said: &str, program: &mut Child, stderr: &mpsc::Receiver<String>) -> ! {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        match program
+            .try_wait()
+            .expect("APPARATUS: the Swift program could not be waited for")
+        {
+            Some(status) if status.code() == Some(3) => panic!("CANNOT MEASURE: {said}"),
+            Some(status) => panic!(
+                "PRODUCT: the Swift program said {said:?}, then ended {status}; on stderr: {}",
+                stderr.try_iter().collect::<Vec<_>>().join("\n")
+            ),
+            None => assert!(
+                Instant::now() < until,
+                "CANNOT MEASURE: {said}; the Swift program was still running when this proof \
+                 stopped waiting ({TIMEOUT:?})"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// A `vox app listen` on the daemon whose output is fed straight back into it: an echo.
 /// `limit` bytes are echoed, then its input ends.
 fn echo_listener(d: &Daemon, room: &str, label: &str, limit: Option<usize>) -> Proc {
@@ -584,11 +610,12 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut to_app = app.stdin.take().unwrap();
     let from_app = lines(app.stdout.take().unwrap());
+    let app_stderr = lines(app.stderr.take().unwrap());
     let mut app_proc = Proc(app);
     let seen = Arc::new(Mutex::new(Vec::new()));
 
@@ -862,11 +889,9 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     let rows = d.rows_until(&room, &["from the daemon"]);
     writeln!(to_app, "{}", entry_of(&rows, "from the daemon")).unwrap();
     let offer_shown = expect(&from_app, &seen, "OFFER ");
-    assert!(
-        offer_shown == "OFFER shown",
-        "CANNOT MEASURE: the embedded node was not shown the daemon's offer when the harness \
-         stopped waiting: {offer_shown}"
-    );
+    if offer_shown != "OFFER shown" {
+        unmeasured(&offer_shown, &mut app_proc.0, &app_stderr);
+    }
     let progress = expect(&from_app, &seen, "PROGRESS ");
     let fetched = expect(&from_app, &seen, "FETCHED ")[8..].to_owned();
     let states_left = expect(&from_app, &seen, "STATES ");
@@ -927,11 +952,9 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     let rows = d.rows_until(&room, &["changed after sharing"]);
     writeln!(to_app, "{}", entry_of(&rows, "changed after sharing")).unwrap();
     let changed_shown = expect(&from_app, &seen, "CHANGED ");
-    assert!(
-        changed_shown == "CHANGED shown",
-        "CANNOT MEASURE: the embedded node was not shown the changed file's offer when the \
-         harness stopped waiting: {changed_shown}"
-    );
+    if changed_shown != "CHANGED shown" {
+        unmeasured(&changed_shown, &mut app_proc.0, &app_stderr);
+    }
     let corrupt = expect(&from_app, &seen, "CORRUPT_");
     let corrupt_kept = expect(&from_app, &seen, "CORRUPT_KEPT ");
     let landed_changed = std::fs::read_dir(Path::new(&fetched).parent().unwrap())
@@ -997,19 +1020,18 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut to_again = again.stdin.take().unwrap();
     let from_again = lines(again.stdout.take().unwrap());
-    let _again = Proc(again);
+    let again_stderr = lines(again.stderr.take().unwrap());
+    let mut again_proc = Proc(again);
     let seen_again = Arc::new(Mutex::new(Vec::new()));
     let reopened = expect(&from_again, &seen_again, "REOPENED");
-    assert!(
-        reopened == "REOPENED",
-        "CANNOT MEASURE: the app opened again did not reach a synced, open room when the harness \
-         stopped waiting: {reopened}"
-    );
+    if reopened != "REOPENED" {
+        unmeasured(&reopened, &mut again_proc.0, &again_stderr);
+    }
     // The daemon has the app's post from after it opened again: they are connected.
     d.rows_until(&room, &["back from swift"]);
     let later_back = tmp.path().join("later-back.bin");
