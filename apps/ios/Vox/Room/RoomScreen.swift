@@ -95,6 +95,7 @@ struct RoomScreen: View {
                     ForEach(shown, id: \.id) { message in
                         MessageRow(message: message, me: phone.fingerprint)
                     }
+                    .environment(\.heldRoom, HeldRoom(id: id, messages: shown))
                     // The general sentence on how messages reach this phone (H-9) goes here, under
                     // the newest message.
                 }

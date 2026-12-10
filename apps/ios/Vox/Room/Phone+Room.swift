@@ -42,6 +42,7 @@ extension Phone {
                    let newest = page.messages.last(where: \.isConversation) {
                     latest[room] = newest
                 }
+                await readAsks(room)
             } while previewAgain.contains(room)
             previewing.remove(room)
         }

@@ -43,7 +43,7 @@ struct Rooms: View {
                     Button { path.append(.room(room.id)) } label: {
                         RoomRow(room: room, latest: phone.latest[room.id],
                                 offers: phone.offers.filter { $0.rooms.contains { $0.id == room.id } },
-                                me: phone.fingerprint)
+                                asks: phone.asks[room.id] ?? [], me: phone.fingerprint)
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("room-\(room.id)")

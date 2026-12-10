@@ -56,6 +56,9 @@ final class Phone: ObservableObject {
     @Published private(set) var offers: [OfferInfo] = []
     /// Each room's newest message, for its row's preview (kept by `Room/Phone+Room.swift`, H-7).
     @Published var latest: [String: RoomMessage] = [:]
+    /// Each room's asks waiting on the person, for its row's mark (kept by `Asks/Phone+Asks.swift`,
+    /// H-8).
+    @Published var asks: [String: [RoomMessage]] = [:]
     /// How many arrivals the node has told of in each room since it opened: a room on the screen
     /// reads its newest page again when its count moves (`Room/Phone+Room.swift`, H-7).
     @Published var arrivals: [String: Int] = [:]
@@ -130,6 +133,7 @@ final class Phone: ObservableObject {
         rooms = []
         offers = []
         latest = [:]
+        asks = [:]
         guard let node else { return }
         self.node = nil
         // The fingerprint shown once after making the node is shown again after the unlock: the

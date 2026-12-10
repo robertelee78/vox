@@ -11,6 +11,7 @@ struct MessageRow: View {
 
     var body: some View {
         switch message.kind {
+        case "ask": AskCard(message: message, me: me)
         default: SayRow(message: message, me: me)
         }
     }

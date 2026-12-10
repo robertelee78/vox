@@ -131,6 +131,8 @@ mod lan_standin;
 
 #[path = "phone_app/chat.rs"]
 mod chat;
+#[path = "phone_app/asks.rs"]
+mod asks;
 
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -3206,4 +3208,6 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     // (`phone_app/chat.rs`).
     let _chat =
         chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
+    // ADR-057 H-8: read an ask and answer it (`phone_app/asks.rs`).
+    asks::a_person_answers_an_ask(&mut app, &_chat, &again);
 }

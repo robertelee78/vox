@@ -10,11 +10,13 @@ struct RoomRow: View {
     let latest: RoomMessage?
     /// The trust offers it holds (K-15).
     let offers: [OfferInfo]
+    /// The asks in it addressed to the person and not answered (H-8).
+    let asks: [RoomMessage]
     let me: String
 
     /// What waits on the person here, each in the words its row says it in, the first shown.
-    /// Another kind of wait (an ask for the person, H-8) adds its words here.
-    private var waits: [String] { offers.map(\.waiting) }
+    /// An ask waits as its row would preview it: "studio: the question".
+    private var waits: [String] { offers.map(\.waiting) + asks.map { $0.preview(me: me) } }
 
     private var name: String { room.name.isEmpty ? String(room.id.prefix(12)) : room.name }
 
@@ -54,6 +56,7 @@ struct RoomRow: View {
         }
         .padding(.vertical, Space.s4)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(name)\(preview.isEmpty ? "" : ", \(preview)")")
+        .accessibilityLabel("\(name)\(preview.isEmpty ? "" : ", \(preview)")"
+            + (waits.isEmpty ? "" : ", \(waits.count) waiting on you"))
     }
 }
