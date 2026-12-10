@@ -223,15 +223,15 @@ fn harnesses() -> &'static Harnesses {
         .1
 }
 
-fn build_harnesses(out: &Path) -> Harnesses {
+/// `scripts/build-xcframework.sh` into `out`, building `slices` (its `XCFRAMEWORK_SLICES`).
+fn build_xcframework(out: &Path, slices: &str) {
     // The script runs rustup and cargo: they get the operator's toolchain homes. Under the
     // proof's temporary HOME the rustup proxy found no toolchain, downloaded a bare one, and the
     // script refused for want of the iOS targets the operator's toolchain has.
     let built = watchdog::temp_home::real_toolchain(
         Command::new(root().join("scripts/build-xcframework.sh"))
             .env("OUT", out)
-            // The macOS slice is all a macOS app links, and all this proof runs.
-            .env("XCFRAMEWORK_SLICES", "macos"),
+            .env("XCFRAMEWORK_SLICES", slices),
     )
     .output()
     .expect("APPARATUS: could not start build-xcframework.sh");
@@ -263,6 +263,11 @@ fn build_harnesses(out: &Path) -> Harnesses {
             errors.join("\n")
         );
     }
+}
+
+fn build_harnesses(out: &Path) -> Harnesses {
+    // The macOS slice is all a macOS app links, and all this proof runs.
+    build_xcframework(out, "macos");
     let lib = out.join("VoxFFI.xcframework/macos-arm64");
     let swiftc = |program: &str| {
         let harness = out.join(format!("{program}-harness"));
@@ -1582,5 +1587,566 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
             .lines()
             .any(|l| l.starts_with("alice") && l.contains("Locked")),
         "PRODUCT: once the app closed, its node must be detached; `vox node list` said: {after}"
+    );
+}
+
+/// The keychain entitlements an app built for the simulator carries in its `__entitlements`
+/// section; without them the simulator refuses the Keychain (`errSecMissingEntitlement`).
+const PHONE_ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>application-identifier</key><string>VOXPROOF.org.vox.phone-proof</string>
+<key>keychain-access-groups</key><array><string>VOXPROOF.org.vox.phone-proof</string></array>
+</dict></plist>
+"#;
+
+/// The phone program (`swift-harness/phone`), built for the iOS simulator against the
+/// simulator slice, the generated bindings and the shipped `VoxNodeProfile.swift`.
+fn phone_program(out: &Path) -> PathBuf {
+    build_xcframework(out, "simulator");
+    let slice = out.join("VoxFFI.xcframework/ios-arm64-simulator");
+    let entitlements = out.join("phone.entitlements");
+    std::fs::write(&entitlements, PHONE_ENTITLEMENTS)
+        .expect("APPARATUS: could not write the entitlements");
+    let sdk = Command::new("xcrun")
+        .args(["--sdk", "iphonesimulator", "--show-sdk-path"])
+        .output()
+        .expect("APPARATUS: could not start xcrun");
+    assert!(
+        sdk.status.success(),
+        "CANNOT MEASURE (precondition unmet): Xcode has no iOS simulator SDK"
+    );
+    let sdk = String::from_utf8_lossy(&sdk.stdout).trim().to_owned();
+    let program = out.join("phone");
+    let swiftc = Command::new("xcrun")
+        .args(["--sdk", "iphonesimulator", "swiftc", "-O"])
+        .args([
+            "-target",
+            "arm64-apple-ios27.0-simulator",
+            "-sdk",
+            &sdk,
+            "-o",
+        ])
+        .arg(&program)
+        .arg(root().join("crates/vox-ffi/swift-harness/phone/main.swift"))
+        .arg(out.join("swift/vox_ffi.swift"))
+        .arg(out.join("swift/VoxNodeProfile.swift"))
+        .arg("-I")
+        .arg(slice.join("Headers"))
+        .arg("-L")
+        .arg(&slice)
+        .args(["-lvox_ffi", "-framework", "Security"])
+        .args(["-framework", "SystemConfiguration"])
+        .args(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT"])
+        .args(["-Xlinker", "__entitlements", "-Xlinker"])
+        .arg(&entitlements)
+        .output()
+        .expect("APPARATUS: could not start swiftc");
+    assert!(
+        swiftc.status.success(),
+        "PRODUCT (staging): swiftc refused the phone program against the generated bindings and \
+         VoxNodeProfile.swift: {}",
+        String::from_utf8_lossy(&swiftc.stderr)
+    );
+    program
+}
+
+/// A simulated iPhone of the proof's own, on the newest iOS runtime Xcode has: made, booted, and
+/// shut down and deleted however the test ends. No other simulator is touched.
+struct Simulator {
+    udid: String,
+    runtime: String,
+}
+
+fn simctl(args: &[&str]) -> std::process::Output {
+    Command::new("xcrun")
+        .arg("simctl")
+        .args(args)
+        .output()
+        .expect("APPARATUS: could not start xcrun simctl")
+}
+
+impl Simulator {
+    fn new() -> Self {
+        let name = format!("vox-phone-proof-{}", std::process::id());
+        let made = simctl(&["create", &name, "iPhone 17 Pro"]);
+        assert!(
+            made.status.success(),
+            "CANNOT MEASURE (precondition unmet): Xcode made no iPhone 17 Pro simulator: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let udid = String::from_utf8_lossy(&made.stdout).trim().to_owned();
+        let listed: serde_json::Value =
+            serde_json::from_slice(&simctl(&["list", "devices", "-j"]).stdout)
+                .expect("APPARATUS: `simctl list devices -j` printed no JSON");
+        let runtime = listed["devices"]
+            .as_object()
+            .and_then(|by_runtime| {
+                by_runtime.iter().find(|(_, devices)| {
+                    devices
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|d| d["udid"] == udid.as_str()))
+                })
+            })
+            .map(|(runtime, _)| runtime.clone())
+            .unwrap_or_default();
+        let sim = Self { udid, runtime };
+        let major: u32 = sim
+            .runtime
+            .rsplit("iOS-")
+            .next()
+            .and_then(|v| v.split('-').next())
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            major >= 27,
+            "CANNOT MEASURE (precondition unmet): the simulator's runtime is {:?}; the phone's \
+             floor is iOS 27 (ADR-057 IO-15)",
+            sim.runtime
+        );
+        let booted = simctl(&["boot", &sim.udid]);
+        assert!(
+            booted.status.success(),
+            "APPARATUS: the simulator did not boot: {}",
+            String::from_utf8_lossy(&booted.stderr)
+        );
+        assert!(
+            simctl(&["bootstatus", &sim.udid, "-b"]).status.success(),
+            "APPARATUS: the simulator never finished booting"
+        );
+        sim
+    }
+
+    /// Run `program` inside the simulator: its stdin, and its stdout as lines.
+    fn spawn(&self, program: &Path, args: &[&str]) -> (Proc, ChildStdin, mpsc::Receiver<String>) {
+        let mut child = Command::new("xcrun")
+            .args(["simctl", "spawn", &self.udid])
+            .arg(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("APPARATUS: could not start simctl spawn");
+        let stdin = child.stdin.take().unwrap();
+        let out = lines(child.stdout.take().unwrap());
+        (Proc(child), stdin, out)
+    }
+}
+
+impl Drop for Simulator {
+    fn drop(&mut self) {
+        let _ = simctl(&["shutdown", &self.udid]);
+        // A red run once left its device behind, shut down: a refused delete is said and retried.
+        for _ in 0..10 {
+            let deleted = simctl(&["delete", &self.udid]);
+            if deleted.status.success() {
+                return;
+            }
+            eprintln!(
+                "APPARATUS: deleting the simulator {} failed: {}",
+                self.udid,
+                String::from_utf8_lossy(&deleted.stderr)
+            );
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+impl Daemon {
+    /// Whether this daemon's `vox status --json` shows member `fp` connected in a room, and that
+    /// member's row as it printed it.
+    fn member(&self, fp: &str) -> (bool, String) {
+        let status: serde_json::Value = serde_json::from_str(&self.run(&["status", "--json"], ""))
+            .expect("PRODUCT: `vox status --json` must print JSON");
+        let row = status["rooms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["members"].as_array())
+            .flatten()
+            .find(|m| m["id"].as_str() == Some(fp))
+            .cloned();
+        (
+            row.as_ref().is_some_and(|m| m["connected"] == true),
+            row.map_or_else(|| "not listed".to_owned(), |m| m.to_string()),
+        )
+    }
+
+    /// [`Self::member`]'s row once it says `connected` is `want`. A daemon that has not said so
+    /// within [`TIMEOUT`] gives NO RESULT, not a verdict: silence is not a product outcome
+    /// (ADR-018 §6).
+    fn until_connected(&self, fp: &str, want: bool, step: &str) -> String {
+        let until = Instant::now() + TIMEOUT;
+        loop {
+            let (connected, row) = self.member(fp);
+            if connected == want {
+                return row;
+            }
+            assert!(
+                Instant::now() < until,
+                "NO RESULT ({step}): the daemon's `vox status --json` did not show the phone's \
+                 node connected={want} within {}s; it showed: {row}",
+                TIMEOUT.as_secs()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+/// Whether the Mac's screen is locked. The simulator takes the Complete protection class from
+/// the Mac's keybag, so while the Mac is locked no file of that class can be made in a simulated
+/// device either, and the phone's node cannot open its store (seen 2026-12-09 00:26, the Mac's
+/// keybag locked: `EPERM` on a nested write, the store "could not be read or written").
+fn mac_locked() -> bool {
+    let ioreg = Command::new("ioreg")
+        .args(["-n", "Root", "-d1"])
+        .output()
+        .expect("APPARATUS: could not start ioreg");
+    String::from_utf8_lossy(&ioreg.stdout).contains("\"CGSSessionScreenIsLocked\"=Yes")
+}
+
+/// The phone program's line starting with `prefix`, keeping every line seen. A failed VoxFFI
+/// call (`ERROR`) is PRODUCT, unless the Mac is locked (CANNOT MEASURE, [`mac_locked`]); a
+/// program that says nothing within [`TIMEOUT`] gives NO RESULT, since each step either answers
+/// or keeps waiting on the node's progress.
+fn phone_said(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefix: &str) -> String {
+    if let Some(l) = seen.lock().unwrap().iter().find(|l| l.starts_with(prefix)) {
+        return l.clone();
+    }
+    loop {
+        match rx.recv_timeout(TIMEOUT) {
+            Ok(line) => {
+                seen.lock().unwrap().push(line.clone());
+                assert!(
+                    !(line.starts_with("ERROR") && mac_locked()),
+                    "CANNOT MEASURE (precondition unmet): the simulator takes Complete protection \
+                     from the Mac's keybag and the Mac is locked; the phone said: {line}"
+                );
+                assert!(
+                    !line.starts_with("ERROR"),
+                    "PRODUCT: a VoxFFI call failed in the phone program: {line}"
+                );
+                if line.starts_with(prefix) {
+                    return line;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+                "NO RESULT: the phone program said nothing for {}s while the proof waited for \
+                 {prefix:?}; it said: {:?}",
+                TIMEOUT.as_secs(),
+                seen.lock().unwrap()
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                "PRODUCT: the phone program ended before saying {prefix:?}; it said: {:?}",
+                seen.lock().unwrap()
+            ),
+        }
+    }
+}
+
+/// Whether UDP `port` on the loopback is bound by someone: binding it here is refused.
+fn port_bound(port: u16) -> bool {
+    match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => true,
+        Err(e) => panic!("APPARATUS: binding 127.0.0.1:{port} to look at it failed: {e}"),
+    }
+}
+
+/// Every file under `dir`, with its length and when it was last written.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(&d).expect("APPARATUS: could not list the profile") {
+            let path = entry.expect("APPARATUS: could not list the profile").path();
+            let meta = std::fs::metadata(&path).expect("APPARATUS: could not stat the profile");
+            if meta.is_dir() {
+                dirs.push(path);
+            } else {
+                found.insert(path, (meta.len(), meta.modified().unwrap()));
+            }
+        }
+    }
+    found
+}
+
+/// ADR-057 IO-13 and H-4 — **the iOS app's node stops on lock, opens again on unlock, survives a
+/// kill while it stops, keeps its identity out of backups, and makes no keyring change on device
+/// unlock alone**, on an iOS 27 simulator.
+///
+/// The phone program (`crates/vox-ffi/swift-harness/phone/main.swift`) is built for the
+/// simulator against the simulator slice of VoxFFI.xcframework and the shipped
+/// `VoxNodeProfile.swift`, with the Keychain entitlements an app has, and runs in a simulator this
+/// test makes and deletes. It starts its node as the app is to: `VoxNodeProfile.start`, which
+/// prepares the profile directory and reads the identity passphrase remembered in the Keychain.
+/// The other member is a real `vox daemon`, driven by the shipped `vox`. What must hold:
+///
+/// 1. The profile directory is excluded from backup (ADR-028 K-8), and it and every file the node
+///    made in it are of the Complete protection class; the remembered identity passphrase's
+///    Keychain item is `WhenUnlockedThisDeviceOnly` (`aku`).
+/// 2. **Device unlock is not keyring authorization** (ADR-028 K-12, K-13): after the remembered
+///    start, `trust` with no passphrase entered is refused in the node's words; with the identity
+///    passphrase entered, it is made.
+/// 3. **Lock** (`VoxNode.stop`): once `stop` returned, the node's UDP port is let go; the daemon's
+///    `vox status --json` stops showing it connected; a message the daemon posts meanwhile
+///    reaches no listener before the unlock, and no file of the profile changes while locked.
+/// 4. **Unlock** (`VoxNodeProfile.start` again, no room passphrase given): once the node has
+///    finished reopening, the joined room is open (ADR-010 AR-25), the room closed on purpose is
+///    not (AR-26) and opens with its passphrase, the daemon shows the node connected again, and
+///    the message posted meanwhile is read.
+/// 5. **Suspended, then killed, while stopping**: from the moment the program says it is
+///    stopping, the proof lets it run a few milliseconds at a time (SIGCONT, SIGSTOP) until,
+///    suspended, the daemon no longer shows it connected (the stop's first step closes every
+///    connection), and kills it there (SIGKILL) — established only if, suspended, it still held
+///    its port (let go only as `stop` returns) and it never said `stop` returned; otherwise
+///    CANNOT MEASURE (NOT ESTABLISHED).
+///    Then no file of the profile holds a message or a passphrase in the clear, and the next
+///    launch opens the store, opens the room with no passphrase and reads the message from it.
+///
+/// **Precondition:** the Mac is unlocked. The simulator takes Complete protection from the Mac's
+/// keybag, so with the Mac locked a simulated node cannot make its store (correctly: a locked
+/// device must not either); that is CANNOT MEASURE, never a verdict. Silence from the daemon or
+/// the phone program is NO RESULT (ADR-018 §6); no step's verdict comes from a clock.
+///
+/// Mutants, each red PRODUCT on its own assertion: `VoxNode::stop` returns without stopping the
+/// node — (3)'s "stop returned but the port is still bound"; `VoxNodeProfile.prepare` skips
+/// `isExcludedFromBackup` — (1)'s exclusion; `VoxNode` keeps the remembered credential it was
+/// started with and lets it stand for a keyring change given none — (2)'s refusal.
+///
+/// Not measured here: that no copy of a passphrase or key is left in the phone process's memory
+/// after the stop. The stop is the core's `Shutdown`, whose `lock_all` a daemon's detach also
+/// runs; `a_detach_leaves_no_secret_in_memory_proof` scans that, in a daemon. Backup exclusion
+/// and Complete protection on a device, and a restore making a new node, are H-22's.
+#[test]
+#[ignore = "builds the simulator xcframework, compiles Swift for the iOS simulator, makes and boots a simulator of its own, runs a real daemon; run on macOS by hand"]
+fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
+    assert!(
+        !mac_locked(),
+        "CANNOT MEASURE (precondition unmet): the simulator takes Complete protection from the \
+         Mac's keybag and the Mac is locked"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    // Built before optional emergency cleanup is armed, as the other proofs here are.
+    let program = phone_program(&tmp.path().join("build"));
+    let sim = Simulator::new();
+    watchdog::arm();
+    eprintln!("the phone: an iPhone 17 Pro simulator on {}", sim.runtime);
+
+    let d = Daemon {
+        data: tmp.path().join("daemon/data"),
+        cfg: tmp.path().join("daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let daemon_fp = d.id();
+    let (_daemon, _daemon_out) = d.start("daemon identity\n");
+    let (room, link) = d.room();
+    let data = tmp.path().join("phone");
+    let data_arg = data.to_str().unwrap();
+
+    let (mut phone, mut to_phone, from_phone) =
+        sim.spawn(&program, &[data_arg, &link, "room passphrase", &daemon_fp]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let pid = phone_said(&from_phone, &seen, "PID ")[4..].to_owned();
+    let fp = phone_said(&from_phone, &seen, "FP ")[3..].to_owned();
+    let port: u16 = std::fs::read_to_string(data.join("nodes/default/port"))
+        .ok()
+        .and_then(|p| p.trim().parse().ok())
+        .expect("PRODUCT (staging): the started node wrote no port to its profile");
+
+    // (1) What the platform says of the profile and the Keychain item.
+    let keychain = phone_said(&from_phone, &seen, "KEYCHAIN ");
+    let attrs: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("ATTRS "))
+        .cloned()
+        .collect();
+    eprintln!("{}\n{keychain}", attrs.join("\n"));
+    let dir = attrs.iter().find(|l| l.starts_with("ATTRS / "));
+    assert!(
+        dir.is_some_and(|l| l.contains(" excluded=true ")),
+        "PRODUCT: the phone's profile directory must be excluded from backup (ADR-028 K-8); the \
+         platform said {dir:?}"
+    );
+    assert!(
+        attrs.len() > 1,
+        "PRODUCT (staging): the node made no file in its profile to read the protection of: \
+         {attrs:?}"
+    );
+    let unprotected: Vec<&String> = attrs
+        .iter()
+        .filter(|l| !l.ends_with(" protection=NSURLFileProtectionComplete"))
+        .collect();
+    assert!(
+        unprotected.is_empty(),
+        "PRODUCT: the profile and every file the node made in it must be readable only while \
+         the device is unlocked (Complete); these are not: {unprotected:?}"
+    );
+    assert_eq!(
+        keychain, "KEYCHAIN accessible=aku",
+        "PRODUCT: the remembered identity passphrase must be WhenUnlockedThisDeviceOnly"
+    );
+
+    let joined = phone_said(&from_phone, &seen, "JOINED ")[7..].to_owned();
+    // (2) A keyring change after a start by device unlock alone, then with the passphrase typed.
+    let unentered = phone_said(&from_phone, &seen, "UNENTERED ");
+    writeln!(to_phone, "phone identity").unwrap();
+    let entered = phone_said(&from_phone, &seen, "ENTERED ");
+    eprintln!("{unentered}\n{entered}");
+    assert!(
+        unentered.starts_with("UNENTERED refused ")
+            && unentered.contains("changing who you trust needs your identity passphrase"),
+        "PRODUCT: after a start by device unlock alone, a keyring change with no passphrase \
+         entered must be refused in the node's words (ADR-028 K-12, K-13); it said {unentered:?}"
+    );
+    assert_eq!(
+        entered, "ENTERED accepted",
+        "PRODUCT: with the identity passphrase entered, the keyring change must be made"
+    );
+    let closed = phone_said(&from_phone, &seen, "CLOSED ")[7..].to_owned();
+    // The daemon decides to trust the phone, as a person would with `vox trust add`, so what it
+    // posts is for the phone to read; a first message shows the phone reading live.
+    d.run(&["trust", "add", &fp, "--name", "phone"], "");
+    d.run(&["room", "post", &room, "before lock"], "");
+    phone_said(&from_phone, &seen, "GOT before lock");
+    d.until_connected(&fp, true, "before the lock");
+
+    // (3) Lock.
+    writeln!(to_phone).unwrap();
+    phone_said(&from_phone, &seen, "LOCKED");
+    let locked = files(&data);
+    assert!(
+        !port_bound(port),
+        "PRODUCT: `stop` returned but the node's listener port 127.0.0.1:{port} is still bound: \
+         the node is still running"
+    );
+    let row = d.until_connected(&fp, false, "after the lock");
+    eprintln!("locked: port {port} let go; the daemon shows the phone: {row}");
+    d.run(&["room", "post", &room, "posted while locked"], "");
+    let daemon_read = d.read_until(&room, "posted while locked");
+    assert!(
+        daemon_read.contains("posted while locked"),
+        "PRODUCT (staging): the daemon's own read never showed its post: {daemon_read}"
+    );
+    let changed: Vec<PathBuf> = files(&data)
+        .into_iter()
+        .filter(|(path, now)| locked.get(path) != Some(now))
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "PRODUCT: nothing may sync while the phone is locked; these profile files changed: \
+         {changed:?}"
+    );
+
+    // (4) Unlock.
+    writeln!(to_phone).unwrap();
+    let rooms = phone_said(&from_phone, &seen, "ROOMS ");
+    // The phone says READ only once its room's page holds the message posted while it was locked:
+    // that line is the phone reading it; a phone that never does gives NO RESULT.
+    let read = phone_said(&from_phone, &seen, "READ ");
+    let opened = phone_said(&from_phone, &seen, "OPENED ");
+    let got_while_locked = {
+        let seen = seen.lock().unwrap();
+        let unlocking = seen.iter().position(|l| l == "UNLOCKING").unwrap();
+        seen[..unlocking]
+            .iter()
+            .any(|l| l == "GOT posted while locked")
+    };
+    let row = d.until_connected(&fp, true, "after the unlock");
+    eprintln!("{rooms}\n{read}\n{opened}\nback: {row}");
+    assert!(
+        !got_while_locked,
+        "PRODUCT: a message posted while the phone was locked reached it before the unlock"
+    );
+    assert_eq!(
+        rooms,
+        format!("ROOMS {joined} open=true {closed} open=false"),
+        "PRODUCT: after unlock the remembered room must be open with no passphrase given \
+         (ADR-010 AR-25) and the room closed on purpose must not (AR-26)"
+    );
+
+    // (5) Suspended, then killed, while it stops. The process is let run a few milliseconds at a
+    // time (SIGCONT, SIGSTOP) until, suspended, the daemon no longer shows it connected: the stop
+    // has begun (its first step closes every connection, saying the node is leaving; the port is
+    // let go only as `stop` returns). Then it is killed where it stands.
+    let signal = |sig: &str| {
+        let sent = Command::new("kill")
+            .args([sig, &pid])
+            .status()
+            .expect("APPARATUS: could not start kill");
+        assert!(
+            sent.success(),
+            "APPARATUS: kill {sig} {pid} failed: the phone process is gone"
+        );
+    };
+    writeln!(to_phone).unwrap();
+    phone_said(&from_phone, &seen, "STOPPING");
+    let mut steps = 0;
+    loop {
+        signal("-STOP");
+        if !d.member(&fp).0 {
+            break;
+        }
+        signal("-CONT");
+        steps += 1;
+    }
+    let still_bound = port_bound(port);
+    signal("-KILL");
+    let _ = phone.0.wait();
+    let after_kill: Vec<String> = from_phone.iter().collect();
+    let gone = !Command::new("kill")
+        .args(["-0", &pid])
+        .status()
+        .is_ok_and(|s| s.success());
+    eprintln!(
+        "suspended {pid} after {steps} steps with the daemon showing it gone and its port still \
+         bound: {still_bound}; then killed; it said after: {after_kill:?}; gone: {gone}"
+    );
+    assert!(gone, "APPARATUS: the phone process {pid} outlived SIGKILL");
+    // Mid-stop only if, suspended, it had left the daemon but still held its port (let go only as
+    // `stop` returns), and never said `stop` returned.
+    assert!(
+        still_bound && !after_kill.iter().any(|l| l == "STOPPED"),
+        "CANNOT MEASURE (NOT ESTABLISHED): the kill was not shown to land during the stop: port \
+         still bound when suspended: {still_bound}; it said after: {after_kill:?}"
+    );
+    let mut clear = Vec::new();
+    for path in files(&data).keys() {
+        let bytes = std::fs::read(path).expect("APPARATUS: could not read a profile file");
+        for needle in [
+            "before lock",
+            "posted while locked",
+            "phone identity",
+            "room passphrase",
+        ] {
+            if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                clear.push(format!("{needle:?} in {}", path.display()));
+            }
+        }
+    }
+    assert!(
+        clear.is_empty(),
+        "PRODUCT: the profile must hold no message or passphrase in the clear: {clear:?}"
+    );
+
+    let (_relaunched, _to_relaunched, from_relaunched) =
+        sim.spawn(&program, &[data_arg, "relaunch", &joined]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rooms = phone_said(&from_relaunched, &seen, "ROOMS ");
+    let read = phone_said(&from_relaunched, &seen, "READ ");
+    phone_said(&from_relaunched, &seen, "DONE");
+    eprintln!("relaunched: {rooms}\n{read}");
+    assert_eq!(
+        rooms,
+        format!("ROOMS {joined} open=true"),
+        "PRODUCT: the launch after a kill mid-stop must open the store and the remembered room"
+    );
+    assert!(
+        read.split('|').any(|t| t.ends_with("posted while locked")),
+        "PRODUCT: the launch after a kill mid-stop must read the room: {read}"
     );
 }

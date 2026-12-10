@@ -127,7 +127,8 @@ func removeScratch() -> Bool {
 print("IOS pid: \(getpid())")
 fflush(stdout)
 do {
-    let node = try await VoxNode.start(dataDir: dir, passphrase: "ios smoke", listen: "0.0.0.0:0")
+    let identity = try Passphrase(bytes: Data("ios smoke".utf8))
+    let node = try await VoxNode.start(dataDir: dir, passphrase: identity, listen: "0.0.0.0:0")
     print("IOS fingerprint: \(node.fingerprint())")
     fflush(stdout)
     guard readLine() == "trust" else {
@@ -136,8 +137,8 @@ do {
         _ = removeScratch()
         exit(1)
     }
-    try await node.trust(fingerprint: CommandLine.arguments[2], name: "scratch daemon", passphrase: "ios smoke")
-    let room = try await node.joinRoom(link: CommandLine.arguments[1], passphrase: "room passphrase")
+    try await node.trust(fingerprint: CommandLine.arguments[2], name: "scratch daemon", passphrase: identity)
+    let room = try await node.joinRoom(link: CommandLine.arguments[1], passphrase: try Passphrase(bytes: Data("room passphrase".utf8)))
     let nearby = nearbySocketOpen()
     print("IOS nearby socket port \(nearbyPort): \(nearby ? "open" : "not open")")
     guard !nearby else {
