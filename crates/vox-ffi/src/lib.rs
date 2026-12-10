@@ -38,6 +38,7 @@ uniffi::setup_scaffolding!();
 
 mod client;
 mod computer;
+mod network;
 mod reply;
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
@@ -314,7 +315,8 @@ impl VoxNode {
 #[uniffi::export]
 impl VoxNode {
     /// Start a node on `data_dir`, creating its identity under `passphrase` on first use
-    /// and unlocking it afterwards, listening on `listen` (e.g. `0.0.0.0:0`). Every room it
+    /// and unlocking it afterwards, listening on `listen` (e.g. `[::]:0`: both families, which
+    /// an iPhone on an IPv6-only network needs to reach anyone, ADR-057 IO-4). Every room it
     /// held open when it last stopped opens again with no passphrase asked (ADR-010 AR-25); a
     /// room closed on purpose stays closed until [`Self::open_room`] (AR-26).
     ///

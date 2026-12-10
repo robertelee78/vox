@@ -817,11 +817,124 @@ pub async fn connect_direct_within(
     now_ms: u64,
     per_attempt: Duration,
 ) -> Result<VoxConnection> {
+    #[cfg(target_os = "ios")]
+    if nat64_applies(&endpoint, candidates) {
+        return connect_through_nat64(endpoint, candidates, expected_peer, now_ms, per_attempt)
+            .await;
+    }
     let candidates = dialable_candidates(&endpoint, candidates);
     if candidates.is_empty() {
         return Err(Error::Unreachable("no direct candidates"));
     }
     connect_dialable(endpoint, candidates, expected_peer, now_ms, per_attempt).await
+}
+
+/// An IPv4 candidate that is on the network: not loopback, and not a circuit's synthetic address.
+#[cfg(target_os = "ios")]
+fn ipv4_on_network(c: &SocketAddr) -> Option<Ipv4Addr> {
+    let IpAddr::V4(v4) = c.ip().to_canonical() else {
+        return None;
+    };
+    let plain = SocketAddr::new(IpAddr::V4(v4), c.port());
+    (!v4.is_loopback() && !crate::transport::mux::in_circuit_range(plain)).then_some(v4)
+}
+
+/// Whether `endpoint`'s socket sends both families (`[::]`) and a candidate is an IPv4 address on
+/// the network: the dial an IPv6-only network may need NAT64 for.
+#[cfg(target_os = "ios")]
+fn nat64_applies(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) -> bool {
+    endpoint
+        .local_addr()
+        .is_ok_and(|l| matches!(l.ip(), IpAddr::V6(a) if a.is_unspecified()))
+        && candidates.iter().any(|c| ipv4_on_network(c).is_some())
+}
+
+/// Whether a NAT64 lookup is running in this process (see [`connect_through_nat64`]).
+#[cfg(target_os = "ios")]
+static NAT64_ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Held by the one running NAT64 lookup; its drop, when the lookup ends or never runs, lets the
+/// next one start.
+#[cfg(target_os = "ios")]
+struct Nat64Asking;
+
+#[cfg(target_os = "ios")]
+impl Drop for Nat64Asking {
+    fn drop(&mut self) {
+        NAT64_ASKING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// **IPv4 candidates as an IPv6-only network reaches them** (ADR-057 IO-4): on DNS64/NAT64 an
+/// IPv4 address has no route, and what reaches it is the IPv6 address the system synthesizes
+/// under the network's NAT64 prefix (`vox_sockdrops::nat64_synthesized`). A room link and an
+/// anchor are IPv4 literals as often as not.
+///
+/// The candidates as given are dialled at once, as on any other network; the synthesized ones
+/// are dialled beside them once the system has said them. Asking the resolver may block (it can
+/// ask the network for its prefix), so it runs off the async workers and is given one attempt's
+/// patience, `per_attempt`: a slow resolver holds up no usable candidate, and one that has said
+/// nothing by then adds none. Where the network has IPv4 the system synthesizes nothing.
+///
+/// A lookup that has started cannot be stopped, so at most one runs in the process
+/// ([`NAT64_ASKING`]): a dial that finds one running dials the candidates as given alone, and a
+/// resolver that never answers holds one thread, however many dials there are.
+#[cfg(target_os = "ios")]
+async fn connect_through_nat64(
+    endpoint: Arc<VoxEndpoint>,
+    candidates: &[SocketAddr],
+    expected_peer: Digest32,
+    now_ms: u64,
+    per_attempt: Duration,
+) -> Result<VoxConnection> {
+    let native = dialable_candidates(&endpoint, candidates);
+    let given: Vec<SocketAddr> = candidates.to_vec();
+    let ep = Arc::clone(&endpoint);
+    let synthesized = async move {
+        if NAT64_ASKING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err(Error::Unreachable("a NAT64 lookup is already running"));
+        }
+        let asking = Nat64Asking;
+        let asked = tokio::task::spawn_blocking(move || {
+            let _asking = asking;
+            given
+                .iter()
+                .filter_map(|c| {
+                    ipv4_on_network(c)
+                        .and_then(vox_sockdrops::nat64_synthesized)
+                        .map(|v6| SocketAddr::new(IpAddr::V6(v6), c.port()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let found = match tokio::time::timeout(per_attempt, asked).await {
+            Ok(Ok(found)) => dialable_candidates(&ep, &found),
+            _ => Vec::new(),
+        };
+        if found.is_empty() {
+            return Err(Error::Unreachable("no NAT64 address for an IPv4 candidate"));
+        }
+        connect_dialable(ep, found, expected_peer, now_ms, per_attempt).await
+    };
+    let had_native = !native.is_empty();
+    let native = async move {
+        if native.is_empty() {
+            return Err(Error::Unreachable("no direct candidates"));
+        }
+        connect_dialable(endpoint, native, expected_peer, now_ms, per_attempt).await
+    };
+    tokio::pin!(native, synthesized);
+    // The first connection wins; a side that fails leaves the other to finish. Both failing says
+    // why the candidates as given failed, unless there were none.
+    tokio::select! {
+        r = &mut native => match r {
+            Ok(conn) => Ok(conn),
+            Err(e) => synthesized.await.map_err(|s| if had_native { e } else { s }),
+        },
+        r = &mut synthesized => match r {
+            Ok(conn) => Ok(conn),
+            Err(s) => native.await.map_err(|e| if had_native { e } else { s }),
+        },
+    }
 }
 
 /// The candidates `endpoint`'s socket can send to, an IPv4-mapped address written as IPv4 on an

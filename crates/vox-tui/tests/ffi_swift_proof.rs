@@ -115,13 +115,21 @@
 
 #[path = "support/test_knobs.rs"]
 mod test_knobs;
-#[path = "support/typed.rs"]
-mod typed;
 #[path = "../../vox-core/tests/support/watchdog.rs"]
 mod watchdog;
 
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
+
+// The port forwards the iOS journey moves its node between, and what they are built on.
+#[path = "support/port_forward.rs"]
+mod port_forward;
+#[path = "support/relay.rs"]
+mod relay;
+#[path = "support/world.rs"]
+mod world;
+// `world.rs` includes `typed.rs`; a second include is a duplicate module.
+use world::typed;
 
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -137,13 +145,21 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// A child, killed by its PID however the test ends.
-struct Proc(Child);
+/// A child, killed by its PID however the test ends, and what it said on stderr when [`watch`]
+/// read it.
+struct Proc(Arc<Mutex<Child>>, Arc<Mutex<Vec<String>>>);
+
+impl Proc {
+    fn new(child: Child) -> Self {
+        Self(Arc::new(Mutex::new(child)), Arc::default())
+    }
+}
 
 impl Drop for Proc {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let mut child = self.0.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -223,7 +239,46 @@ fn harnesses() -> &'static Harnesses {
         .1
 }
 
-/// `scripts/build-xcframework.sh` into `out`, building `slices` (its `XCFRAMEWORK_SLICES`).
+fn build_harnesses(out: &Path) -> Harnesses {
+    // The macOS slice is all a macOS app links, and all this proof runs.
+    build_xcframework(out, "macos");
+    let lib = out.join("VoxFFI.xcframework/macos-arm64");
+    let swiftc = |program: &str| {
+        let harness = out.join(format!("{program}-harness"));
+        let swiftc = Command::new("swiftc")
+            .arg("-O")
+            .arg("-o")
+            .arg(&harness)
+            .arg(root().join(format!("crates/vox-ffi/swift-harness/{program}/main.swift")))
+            .arg(out.join("swift/vox_ffi.swift"))
+            .arg("-I")
+            .arg(lib.join("Headers"))
+            .arg("-L")
+            .arg(&lib)
+            .args([
+                "-lvox_ffi",
+                "-framework",
+                "Security",
+                "-framework",
+                "SystemConfiguration",
+            ])
+            .output()
+            .expect("APPARATUS: could not start swiftc");
+        assert!(
+            swiftc.status.success(),
+            "PRODUCT (staging): swiftc refused the {program} harness against the generated \
+             bindings: {}",
+            String::from_utf8_lossy(&swiftc.stderr)
+        );
+        harness
+    };
+    Harnesses {
+        client: swiftc("client"),
+        node: swiftc("node"),
+    }
+}
+
+/// `scripts/build-xcframework.sh` into `out`, with the slices `XCFRAMEWORK_SLICES` names.
 fn build_xcframework(out: &Path, slices: &str) {
     // The script runs rustup and cargo: they get the operator's toolchain homes. Under the
     // proof's temporary HOME the rustup proxy found no toolchain, downloaded a bare one, and the
@@ -265,60 +320,92 @@ fn build_xcframework(out: &Path, slices: &str) {
     }
 }
 
-fn build_harnesses(out: &Path) -> Harnesses {
-    // The macOS slice is all a macOS app links, and all this proof runs.
-    build_xcframework(out, "macos");
-    let lib = out.join("VoxFFI.xcframework/macos-arm64");
-    let swiftc = |program: &str| {
-        let harness = out.join(format!("{program}-harness"));
-        let swiftc = Command::new("swiftc")
-            .arg("-O")
-            .arg("-o")
-            .arg(&harness)
-            .arg(root().join(format!("crates/vox-ffi/swift-harness/{program}/main.swift")))
-            .arg(out.join("swift/vox_ffi.swift"))
-            .arg("-I")
-            .arg(lib.join("Headers"))
-            .arg("-L")
-            .arg(&lib)
-            .args([
-                "-lvox_ffi",
-                "-framework",
-                "Security",
-                "-framework",
-                "SystemConfiguration",
-            ])
-            .output()
-            .expect("APPARATUS: could not start swiftc");
-        assert!(
-            swiftc.status.success(),
-            "PRODUCT (staging): swiftc refused the {program} harness against the generated \
-             bindings: {}",
-            String::from_utf8_lossy(&swiftc.stderr)
+/// What [`watch`] sends last once the program has ended: how (its exit status), and the last of
+/// what it said on stderr.
+const ENDED: &str = "\0ended: ";
+/// What [`watch`] sends last when the program's output could not be read.
+const UNREADABLE: &str = "\0unreadable: ";
+
+/// Read a child's stdout on a thread, as lines, and its stderr if that is piped (kept, and shown
+/// in this test's output as it comes). Once its stdout ends and the child has exited, the last
+/// line is [`ENDED`]; if its output cannot be read, it is [`UNREADABLE`].
+fn watch(mut child: Child) -> (Proc, mpsc::Receiver<String>) {
+    let out = child
+        .stdout
+        .take()
+        .expect("APPARATUS: the program's stdout is not piped");
+    let err = child.stderr.take();
+    let proc = Proc::new(child);
+    let err = err.map(|err| {
+        let said = Arc::clone(&proc.1);
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                said.lock().unwrap().push(line);
+            }
+        })
+    });
+    let (child, said) = (Arc::clone(&proc.0), Arc::clone(&proc.1));
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines() {
+            match line {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(format!("{UNREADABLE}{e}"));
+                    return;
+                }
+            }
+        }
+        let status = loop {
+            match child.lock().unwrap().try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => {
+                    let _ = tx.send(format!("{UNREADABLE}waiting for it to end: {e}"));
+                    return;
+                }
+            }
+        };
+        let tail = match err {
+            Some(err) => {
+                let _ = err.join();
+                let said = said.lock().unwrap();
+                format!("{:?}", &said[said.len().saturating_sub(20)..])
+            }
+            None => "not kept (inherited, above in this test's output, or discarded)".to_owned(),
+        };
+        let _ = tx.send(format!("{ENDED}{status}; the last of its stderr: {tail}"));
+    });
+    (proc, rx)
+}
+
+/// The verdict on a [`watch`] line that says the program is gone, waiting for `what`: it ended
+/// without saying it (PRODUCT), or its output could not be read (APPARATUS).
+fn gone(line: &str, what: &str, seen: &Arc<Mutex<Vec<String>>>) {
+    if let Some(how) = line.strip_prefix(ENDED) {
+        panic!(
+            "PRODUCT: the program ended without saying {what:?}: {how}; it said: {:?}",
+            seen.lock().unwrap()
         );
-        harness
-    };
-    Harnesses {
-        client: swiftc("client"),
-        node: swiftc("node"),
+    }
+    if let Some(why) = line.strip_prefix(UNREADABLE) {
+        panic!(
+            "APPARATUS: the program's output could not be read ({why}) before it said {what:?}; \
+             it said: {:?}",
+            seen.lock().unwrap()
+        );
     }
 }
 
-/// Read a child's stdout on a thread, as lines.
-fn lines(from: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(from).lines() {
-            let Ok(line) = line else { return };
-            if tx.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    rx
-}
-
-/// Wait for a line starting with `prefix`, keeping every line seen.
+/// Wait for a line starting with `prefix`, keeping every line seen. An `ERROR` line, or the
+/// program ending without saying it, is the product's; its output unreadable is the apparatus's;
+/// a line that never comes while it runs is CANNOT MEASURE, never a product verdict on elapsed
+/// time (ADR-018 §6).
 fn expect(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefix: &str) -> String {
     if let Some(l) = seen.lock().unwrap().iter().find(|l| l.starts_with(prefix)) {
         return l.clone();
@@ -327,6 +414,7 @@ fn expect(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefix: &
     while Instant::now() < until {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
+                gone(&line, prefix, seen);
                 seen.lock().unwrap().push(line.clone());
                 if line.starts_with("ERROR") {
                     panic!("PRODUCT: a VoxFFI call failed in the Swift program: {line}");
@@ -336,12 +424,16 @@ fn expect(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefix: &
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                "APPARATUS: the reader of the program's output stopped before it said \
+                 {prefix:?}; it said: {:?}",
+                seen.lock().unwrap()
+            ),
         }
     }
     panic!(
-        "PRODUCT: the Swift program never said {prefix:?} (each line follows a VoxFFI call \
-         answering); it said: {:?}",
+        "CANNOT MEASURE: the program, still running, gave no {prefix:?} within the proof's \
+         {TIMEOUT:?} (each line follows a VoxFFI call answering); it said: {:?}",
         seen.lock().unwrap()
     );
 }
@@ -350,8 +442,19 @@ impl Daemon {
     /// Start a real `vox daemon` on this data root with `stdin` piped in, and wait until its
     /// control socket is up. Its stdout is kept read for as long as it runs.
     fn start(&self, stdin: &str) -> (Proc, mpsc::Receiver<String>) {
+        self.start_on("127.0.0.1:0", &[], stdin)
+    }
+
+    /// [`Daemon::start`] listening on `listen`, with `env` set for the daemon alone.
+    fn start_on(
+        &self,
+        listen: &str,
+        env: &[(&str, &str)],
+        stdin: &str,
+    ) -> (Proc, mpsc::Receiver<String>) {
         let mut daemon = self
-            .command(&["daemon", "--listen", "127.0.0.1:0"])
+            .command(&["daemon", "--listen", listen])
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -363,8 +466,7 @@ impl Daemon {
             .unwrap()
             .write_all(stdin.as_bytes())
             .unwrap();
-        let out = lines(daemon.stdout.take().unwrap());
-        let daemon = Proc(daemon);
+        let (daemon, out) = watch(daemon);
         let seen = Arc::new(Mutex::new(Vec::new()));
         expect(&out, &seen, "vox daemon: control socket");
         (daemon, out)
@@ -481,7 +583,7 @@ fn echo_listener(d: &Daemon, room: &str, label: &str, limit: Option<usize>) -> P
             }
         }
     });
-    Proc(child)
+    Proc::new(child)
 }
 
 /// A local web server answering `/page` with a page naming a title, a description and an image,
@@ -571,8 +673,7 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         .spawn()
         .unwrap();
     let mut to_app = app.stdin.take().unwrap();
-    let from_app = lines(app.stdout.take().unwrap());
-    let _app = Proc(app);
+    let (_app, from_app) = watch(app);
     let seen = Arc::new(Mutex::new(Vec::new()));
 
     let app_fp = expect(&from_app, &seen, "FP ")[3..].to_owned();
@@ -806,8 +907,7 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
         .spawn()
         .expect("APPARATUS: could not start the Swift program");
     let mut to_app = app.stdin.take().unwrap();
-    let from_app = lines(app.stdout.take().unwrap());
-    let _app = Proc(app);
+    let (_app, from_app) = watch(app);
     let seen = Arc::new(Mutex::new(Vec::new()));
 
     let app_fp = expect(&from_app, &seen, "FP ")[3..].to_owned();
@@ -1080,23 +1180,24 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
     }
     let mut reached = String::new();
     if !peer_address.is_empty() {
-        let mut fwd = peer
+        let fwd = peer
             .command(&["forward", &peer_address, "127.0.0.1:0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .expect("APPARATUS: could not start the peer's vox forward");
-        let fwd_out = lines(fwd.stdout.take().unwrap());
-        let _fwd = Proc(fwd);
-        let at = fwd_out
-            .recv_timeout(TIMEOUT)
-            .ok()
-            .and_then(|l| {
-                l.strip_prefix("vox: forwarding ")
-                    .and_then(|r| r.split_whitespace().next())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
+        let (_fwd, fwd_out) = watch(fwd);
+        // Its end or an unreadable output is said by `expect` (`gone`), not read as no address.
+        let forwarding = expect(
+            &fwd_out,
+            &Arc::new(Mutex::new(Vec::new())),
+            "vox: forwarding ",
+        );
+        let at = forwarding
+            .strip_prefix("vox: forwarding ")
+            .and_then(|r| r.split_whitespace().next())
+            .unwrap_or_default()
+            .to_owned();
         if let Ok(mut s) = std::net::TcpStream::connect(&at) {
             let _ = s.set_read_timeout(Some(TIMEOUT));
             let _ = s.write_all(b"shared in one step\n");
@@ -1328,7 +1429,7 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
         serde_json::json!({ "tool_name": "Bash", "tool_input": touch, "tool_use_id": "toolu_T" }),
     );
     // Asks permission, and waits for an answer it is never given: the request stays open.
-    let asking = Proc(hook(
+    let asking = Proc::new(hook(
         "PermissionRequest",
         serde_json::json!({ "tool_name": "Bash", "tool_input": touch, "permission_suggestions": [] }),
     ));
@@ -1590,6 +1691,350 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
     );
 }
 
+/// `swift-harness/ios-node`, the iOS app's embedded node, linked against the xcframework's
+/// simulator slice, its bindings and the shipped `VoxNetworkObserver.swift` for an iOS 27
+/// simulator (ADR-057 IO-15), built once.
+fn ios_node_harness() -> &'static Path {
+    static BUILT: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &BUILT
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            build_xcframework(dir.path(), "simulator");
+            let slice = dir.path().join("VoxFFI.xcframework/ios-arm64-simulator");
+            let harness = dir.path().join("ios-node-harness");
+            let sdk = Command::new("xcrun")
+                .args(["--sdk", "iphonesimulator", "--show-sdk-path"])
+                .output()
+                .expect("APPARATUS: could not run xcrun");
+            assert!(
+                sdk.status.success(),
+                "CANNOT MEASURE (precondition unmet): Xcode has no iOS simulator SDK: {}",
+                String::from_utf8_lossy(&sdk.stderr)
+            );
+            let swiftc = Command::new("xcrun")
+                .args(["--sdk", "iphonesimulator", "swiftc", "-O"])
+                .args(["-target", "arm64-apple-ios27.0-simulator", "-sdk"])
+                .arg(String::from_utf8_lossy(&sdk.stdout).trim())
+                .arg("-o")
+                .arg(&harness)
+                .arg(root().join("crates/vox-ffi/swift-harness/ios-node/main.swift"))
+                .arg(dir.path().join("swift/vox_ffi.swift"))
+                .arg(dir.path().join("swift/VoxNetworkObserver.swift"))
+                .arg("-I")
+                .arg(slice.join("Headers"))
+                .arg("-L")
+                .arg(&slice)
+                .args(["-lvox_ffi", "-framework", "Security"])
+                .args(["-framework", "SystemConfiguration"])
+                .args(["-framework", "Network", "-framework", "UIKit"])
+                .output()
+                .expect("APPARATUS: could not start swiftc");
+            assert!(
+                swiftc.status.success(),
+                "PRODUCT (staging): swiftc refused the ios-node harness against the generated \
+                 bindings and VoxNetworkObserver.swift: {}",
+                String::from_utf8_lossy(&swiftc.stderr)
+            );
+            (dir, harness)
+        })
+        .1
+}
+
+/// **The iOS app's embedded node carries on when its network moves** (ADR-057 IO-4, H-2;
+/// ADR-012 N-51): `swift-harness/ios-node` runs `VoxNode` in an iOS 27 simulator against a real
+/// `vox daemon`, with the shipped `VoxNetworkObserver` started as an app starts it. They share a
+/// room and a message each way; then, twice, the path the phone's node holds to the daemon dies
+/// and another is there. What must hold, with the same identity, trust and room, nothing
+/// restarted or rejoined:
+///
+/// 1. **Observing**: `NWPathMonitor`'s first update, through the observer, reaches the node,
+///    which tells the app's listener of the change before anything moves.
+/// 2. **A move**, reported through the observer's path handler: the daemon posts, and nothing is
+///    sent from the phone. The daemon cannot dial the phone, so its message reaches the phone
+///    only once the phone's node has dialled the daemon again. It must arrive, and before it the
+///    node must have told the app the change, and that the connection on the dead path did not
+///    answer a probe after the network changed and was closed and dialled again: the recovery
+///    was the move's, not the dead connection's eventual end by silence. Then a new post from
+///    the app shows in the daemon's `vox room read`.
+/// 3. **A return to the foreground**, after the app's process was suspended (stopped) while its
+///    path moved back and then resumed: the observer hears
+///    `UIApplication.willEnterForegroundNotification`, and the same must hold.
+/// 4. The node never says that network changes are not detected on iOS.
+///
+/// Nothing here is judged on elapsed time: a message that never comes is CANNOT MEASURE after
+/// `TIMEOUT`, naming what was last seen.
+///
+/// **The staging.** A simulator shares the Mac's network stack, and nothing here may change the
+/// Mac's interfaces or ask its router for anything. So the paths are two port forwards the proof
+/// owns (`support/port_forward.rs`), on `fe80::1`, the link-local address macOS gives the
+/// loopback interface: not a loopback address, so the node treats a connection over it as one a
+/// network change can strand, as it does a phone's (a loopback connection is never probed, N-51),
+/// and no gateway is ever asked for a mapping. The phone listens there too; the daemon listens on
+/// `127.0.0.1` and advertises only the two forwards (`VOX_TEST_ADVERTISE`), so neither can reach
+/// the other but through them, as a phone behind carrier NAT reaches a peer only by dialling it.
+/// A move is one forward dropping everything, as an old Wi-Fi path does, and the other carrying.
+/// The simulator's path never changes, so the move is reported by a new observer, whose
+/// `NWPathMonitor` sends its first update through the handler a real change runs; the foreground
+/// notification is posted as UIKit posts it. **What this does not prove:** a real Wi-Fi to
+/// cellular move and the update `NWPathMonitor` sends for it, a suspension iOS imposes (it may
+/// reclaim sockets; `SIGSTOP` does not), DNS64/NAT64, and a mapping refused on a real network:
+/// the physical-iPhone run (ADR-057 SP-3, H-22) observes those.
+///
+/// Mutants: `path_changed` saying nothing (`crates/vox-core/src/nat/netwatch.rs`): red PRODUCT,
+/// the daemon's message after the move arrives without the node having reported the move or
+/// redialled for it. iOS's `NetWatch::open` refusing as before: red PRODUCT, the node says network
+/// changes are not detected on ios.
+#[test]
+#[ignore = "builds the simulator slice, runs an iOS simulator and a real daemon; run on macOS by hand, with `--features vox-tui/test-knobs`"]
+fn the_ios_node_carries_on_after_its_network_moves() {
+    use port_forward::PortForward;
+
+    /// What the node tells the app of a change of path it was told.
+    const REPORTED: &str = "the system reported a change of network path";
+    /// What it tells the app of a connection that the change stranded.
+    const REDIALLED: &str = "did not answer a probe after the network changed; closed, and \
+                             dialled again";
+
+    /// Where the paths are: `lo0`'s link-local address (interface 1 on macOS).
+    const PATH: &str = "[fe80::1%1]:0";
+    test_knobs::require(&["VOX_TEST_ADVERTISE"]);
+    assert!(
+        std::net::UdpSocket::bind(PATH).is_ok(),
+        "CANNOT MEASURE (precondition unmet): this Mac's loopback interface has no fe80::1 to \
+         stage the phone's paths on"
+    );
+    let harness = ios_node_harness();
+    let sim = Simulator::new();
+    watchdog::arm();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let d = Daemon {
+        data: tmp.path().join("daemon/data"),
+        cfg: tmp.path().join("daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let daemon_fp = d.id();
+    let host = std::net::SocketAddr::from((
+        std::net::Ipv4Addr::LOCALHOST,
+        port_forward::free_v4_udp_port(),
+    ));
+    let wifi = PortForward::start_on(PATH, host, true);
+    let cellular = PortForward::start_on(PATH, host, false);
+    let advertise = format!(
+        "[fe80::1]:{},[fe80::1]:{}",
+        wifi.public.port(),
+        cellular.public.port()
+    );
+    let (_daemon, _daemon_out) = d.start_on(
+        &host.to_string(),
+        &[("VOX_TEST_ADVERTISE", &advertise)],
+        "daemon identity\n",
+    );
+    let (room, link) = d.room();
+
+    let app_dir = tmp.path().join("app");
+    let (app, mut to_app, from_app) = sim.spawn(
+        harness,
+        &[
+            app_dir.to_str().unwrap(),
+            PATH,
+            &link,
+            "room passphrase",
+            &daemon_fp,
+        ],
+    );
+    // Every line the program says, in order: a claim is about what came before what.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let err_said = || app.1.lock().unwrap().clone();
+    let undetected = |said: &[String]| {
+        said.iter()
+            .find(|l| l.contains("network changes are not detected"))
+            .cloned()
+    };
+
+    let pid = expect(&from_app, &seen, "PID ")[4..].to_owned();
+    let app_fp = expect(&from_app, &seen, "FP ")[3..].to_owned();
+    expect(&from_app, &seen, "JOINED ");
+    expect(&from_app, &seen, "OBSERVING");
+    d.run(&["trust", "add", &app_fp, "--name", "ios"], "");
+    writeln!(to_app, "post before the move, from the phone").unwrap();
+    expect(&from_app, &seen, "POSTED before the move");
+    let read = d.read_until(&room, "before the move, from the phone");
+    assert!(
+        read.contains("before the move, from the phone"),
+        "CANNOT MEASURE: the daemon's `vox room read` did not show the app's first post within \
+         the proof's {TIMEOUT:?}; it last showed: {read}"
+    );
+    d.run(
+        &["room", "post", &room, "before the move, from the daemon"],
+        "",
+    );
+    expect(&from_app, &seen, "GOT before the move, from the daemon");
+    assert!(
+        wifi.to_host() > 0 && cellular.to_host() == 0,
+        "APPARATUS: the phone's node did not reach the daemon through the first path alone \
+         ({} bytes through it, {} through the second)",
+        wifi.to_host(),
+        cellular.to_host()
+    );
+    // (4) said at the node's start, if at all.
+    let stderr = err_said();
+    if let Some(line) = undetected(&stderr) {
+        panic!("PRODUCT: the iOS node said {line:?}; all it said on stderr: {stderr:?}");
+    }
+
+    let index_of = |line: &str| seen.lock().unwrap().iter().position(|l| l == line);
+    let exchange = |leg: &str, said: &str, to_app: &mut ChildStdin| {
+        let (theirs, ours) = (
+            format!("after the {leg}, from the daemon"),
+            format!("after the {leg}, from the phone"),
+        );
+        let from = index_of(said).unwrap_or_default();
+        let reported = Instant::now();
+        // The daemon first, and nothing from the phone: the daemon cannot dial the phone, so
+        // its message arrives only once the phone's node has dialled the daemon again.
+        d.run(&["room", "post", &room, &theirs], "");
+        let got = format!("GOT {theirs}");
+        let until = Instant::now() + TIMEOUT;
+        while index_of(&got).is_none() {
+            let Some(left) = until.checked_duration_since(Instant::now()) else {
+                panic!(
+                    "CANNOT MEASURE: the daemon's {theirs:?} reached the app nowhere within the \
+                     proof's {TIMEOUT:?} after the {leg}; the program said, since: {:?}",
+                    &seen.lock().unwrap()[from..]
+                );
+            };
+            match from_app.recv_timeout(left.min(Duration::from_millis(200))) {
+                Ok(line) => {
+                    gone(&line, &got, &seen);
+                    assert!(
+                        !line.starts_with("ERROR"),
+                        "PRODUCT: a VoxFFI call failed in the Swift program after the {leg}: \
+                         {line}"
+                    );
+                    seen.lock().unwrap().push(line);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                    "APPARATUS: the reader of the program's output stopped after the {leg}; it \
+                     said: {:?}",
+                    seen.lock().unwrap()
+                ),
+            }
+        }
+        let arrived = reported.elapsed();
+        let before: Vec<String> = {
+            let seen = seen.lock().unwrap();
+            let at = seen.iter().position(|l| *l == got).unwrap_or(seen.len());
+            seen[from..at].to_vec()
+        };
+        let told = |what: &str| {
+            before
+                .iter()
+                .any(|l| l.starts_with("NOTICE ") && l.contains(what))
+        };
+        assert!(
+            told(REPORTED) && told(REDIALLED),
+            "PRODUCT: after the {leg} the daemon's new message reached the app, but before it \
+             the node {} the change and {} the connection on the dead path after it, so the \
+             path was recovered some other way (a dead connection's end by silence), not \
+             because the change was heard; the program said, from the {leg} to the message: \
+             {before:?}",
+            if told(REPORTED) {
+                "told the app of"
+            } else {
+                "never told the app of"
+            },
+            if told(REDIALLED) {
+                "redialled"
+            } else {
+                "never redialled"
+            },
+        );
+        writeln!(to_app, "post {ours}").unwrap();
+        expect(&from_app, &seen, &format!("POSTED {ours}"));
+        let read = d.read_until(&room, &ours);
+        assert!(
+            read.contains(&ours),
+            "CANNOT MEASURE: after the {leg} the daemon's `vox room read` did not show the app's \
+             new post within the proof's {TIMEOUT:?}; it last showed: {read}"
+        );
+        eprintln!(
+            "after the {leg}: the daemon's new message reached the app {arrived:?} after the \
+             report, preceded by the node's {REPORTED:?} and {REDIALLED:?}"
+        );
+    };
+
+    // (2) A move: the Wi-Fi path dies, cellular carries, and the observer reports it.
+    cellular.open_and_verify();
+    wifi.close();
+    writeln!(to_app, "moved").unwrap();
+    expect(&from_app, &seen, "MOVED");
+    exchange("move", "MOVED", &mut to_app);
+    assert!(
+        cellular.to_host() > 0,
+        "APPARATUS: the exchange after the move did not cross the second path"
+    );
+
+    // (3) Suspended while the path moves back, resumed, and back in the foreground.
+    let signal = |sig: &str| {
+        let sent = Command::new("kill")
+            .args([sig, &pid])
+            .status()
+            .expect("APPARATUS: could not run kill");
+        assert!(sent.success(), "APPARATUS: kill {sig} {pid} failed");
+    };
+    signal("-STOP");
+    wifi.open_and_verify();
+    cellular.close();
+    std::thread::sleep(Duration::from_secs(3));
+    signal("-CONT");
+    let carried = wifi.to_host();
+    writeln!(to_app, "foreground").unwrap();
+    expect(&from_app, &seen, "FOREGROUND");
+    exchange("return to the foreground", "FOREGROUND", &mut to_app);
+    assert!(
+        wifi.to_host() > carried,
+        "APPARATUS: the exchange after the return did not cross the first path"
+    );
+
+    writeln!(to_app, "quit").unwrap();
+    expect(&from_app, &seen, "DONE");
+    // Its end, once it has said all it will on stderr.
+    let ended = loop {
+        match from_app.recv_timeout(TIMEOUT) {
+            Ok(line) if line.starts_with(ENDED) => break line,
+            Ok(line) if line.starts_with(UNREADABLE) => {
+                panic!("APPARATUS: the program's output could not be read after DONE: {line:?}")
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+                "CANNOT MEASURE: the program, still running, did not end within the proof's \
+                 {TIMEOUT:?} of saying DONE"
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("APPARATUS: the reader of the program's output stopped after DONE")
+            }
+        }
+    };
+    let stderr = err_said();
+    drop(app);
+    let said = seen.lock().unwrap().clone();
+    eprintln!("the app said: {said:?}\non stderr: {stderr:?}\n{ended:?}");
+    // (1) The observer's first update reached the node before the move was reported.
+    let (observing, moved) = (index_of("OBSERVING"), index_of("MOVED"));
+    assert!(
+        observing.zip(moved).is_some_and(|(o, m)| said[o..m]
+            .iter()
+            .any(|l| l.starts_with("NOTICE ") && l.contains(REPORTED))),
+        "PRODUCT: NWPathMonitor's first update, through VoxNetworkObserver, never reached the \
+         node before the move: the node told the app no {REPORTED:?} between OBSERVING and MOVED"
+    );
+    if let Some(line) = undetected(&stderr) {
+        panic!("PRODUCT: the iOS node said {line:?}");
+    }
+}
+
 /// The keychain entitlements an app built for the simulator carries in its `__entitlements`
 /// section; without them the simulator refuses the Keychain (`errSecMissingEntitlement`).
 const PHONE_ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1717,7 +2162,7 @@ impl Simulator {
         sim
     }
 
-    /// Run `program` inside the simulator: its stdin, and its stdout as lines.
+    /// Run `program` inside the simulator: its stdin, and its stdout as lines ([`watch`]).
     fn spawn(&self, program: &Path, args: &[&str]) -> (Proc, ChildStdin, mpsc::Receiver<String>) {
         let mut child = Command::new("xcrun")
             .args(["simctl", "spawn", &self.udid])
@@ -1725,12 +2170,12 @@ impl Simulator {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("APPARATUS: could not start simctl spawn");
         let stdin = child.stdin.take().unwrap();
-        let out = lines(child.stdout.take().unwrap());
-        (Proc(child), stdin, out)
+        let (proc, out) = watch(child);
+        (proc, stdin, out)
     }
 }
 
@@ -1808,6 +2253,7 @@ fn mac_locked() -> bool {
 
 /// The phone program's line starting with `prefix`, keeping every line seen. A failed VoxFFI
 /// call (`ERROR`) is PRODUCT, unless the Mac is locked (CANNOT MEASURE, [`mac_locked`]); a
+/// program that ends without it is PRODUCT and its output unreadable APPARATUS ([`gone`]); a
 /// program that says nothing within [`TIMEOUT`] gives NO RESULT, since each step either answers
 /// or keeps waiting on the node's progress.
 fn phone_said(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefix: &str) -> String {
@@ -1817,6 +2263,7 @@ fn phone_said(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefi
     loop {
         match rx.recv_timeout(TIMEOUT) {
             Ok(line) => {
+                gone(&line, prefix, seen);
                 seen.lock().unwrap().push(line.clone());
                 assert!(
                     !(line.starts_with("ERROR") && mac_locked()),
@@ -1838,7 +2285,8 @@ fn phone_said(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, prefi
                 seen.lock().unwrap()
             ),
             Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
-                "PRODUCT: the phone program ended before saying {prefix:?}; it said: {:?}",
+                "APPARATUS: the reader of the phone program's output stopped before it said \
+                 {prefix:?}; it said: {:?}",
                 seen.lock().unwrap()
             ),
         }
@@ -1945,7 +2393,7 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
     let data = tmp.path().join("phone");
     let data_arg = data.to_str().unwrap();
 
-    let (mut phone, mut to_phone, from_phone) =
+    let (phone, mut to_phone, from_phone) =
         sim.spawn(&program, &[data_arg, &link, "room passphrase", &daemon_fp]);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let pid = phone_said(&from_phone, &seen, "PID ")[4..].to_owned();
@@ -2096,7 +2544,7 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
     }
     let still_bound = port_bound(port);
     signal("-KILL");
-    let _ = phone.0.wait();
+    let _ = phone.0.lock().unwrap().wait();
     let after_kill: Vec<String> = from_phone.iter().collect();
     let gone = !Command::new("kill")
         .args(["-0", &pid])
@@ -2107,6 +2555,11 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
          bound: {still_bound}; then killed; it said after: {after_kill:?}; gone: {gone}"
     );
     assert!(gone, "APPARATUS: the phone process {pid} outlived SIGKILL");
+    // Its end after the kill is expected; an output that could not be read cannot say whether
+    // `stop` returned.
+    if let Some(line) = after_kill.iter().find(|l| l.starts_with(UNREADABLE)) {
+        panic!("APPARATUS: the phone program's output could not be read after the kill: {line:?}");
+    }
     // Mid-stop only if, suspended, it had left the daemon but still held its port (let go only as
     // `stop` returns), and never said `stop` returned.
     assert!(
