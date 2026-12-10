@@ -1,0 +1,32 @@
+// You (S10): the one node this app acts as (ADR-028 E-4), its fingerprint to give, and the
+// version. There is no Sign Out: the phone holds one node.
+
+import SwiftUI
+
+struct You: View {
+    @ObservedObject var phone: Phone
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Space.s20) {
+                Text("\(phone.name ?? "") · \(phone.phase == .open ? "Ready" : "Opening…")")
+                    .font(Theme.title)
+                    .accessibilityIdentifier("you-node")
+                FingerprintView(fingerprint: phone.fingerprint)
+                Text(Self.version).secondaryText().accessibilityIdentifier("you-version")
+            }
+            .padding(Space.s20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contentSurface()
+        .navigationTitle("You")
+    }
+
+    /// "Vox 0.5.0 (build 17)": the app's version and build, as the bundle carries them (IO-8).
+    static var version: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? ""
+        let build = info["CFBundleVersion"] as? String ?? ""
+        return "Vox \(version) (build \(build))"
+    }
+}

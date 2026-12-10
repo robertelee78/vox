@@ -2150,3 +2150,267 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
         "PRODUCT: the launch after a kill mid-stop must read the room: {read}"
     );
 }
+
+/// The iPhone app (`apps/ios`) and its driver (`apps/ios/VoxPhoneProofs`), built for the
+/// simulator against VoxFFI.xcframework built from this commit into `out`: the proof build, whose
+/// identity (`us.vox.app.proof`, "Vox Proof") is never the release's, as the Mac app's proofs'
+/// is not. Returns the `.xctestrun` file `xcodebuild test-without-building` runs.
+///
+/// ADR-057 IO-8 makes the simulator app a product participant (amending ADR-018 §9.1): it is
+/// driven through its screen as a person would, by XCUITest, the one way Apple gives to drive an
+/// app's UI in the simulator. The driver only acts and reads (`Driven.swift`); the journey, the
+/// scratch `vox daemon` and every verdict are here, beside the other phone proofs, so each red
+/// is attributed by one set of rules.
+fn phone_app(out: &Path) -> PathBuf {
+    build_xcframework(out, "simulator");
+    let derived = out.join("xcode");
+    let built = watchdog::temp_home::real_toolchain(
+        Command::new("xcodebuild")
+            .arg("build-for-testing")
+            .arg("-project")
+            .arg(root().join("apps/ios/Vox.xcodeproj"))
+            .args([
+                "-scheme",
+                "Vox",
+                "-destination",
+                "generic/platform=iOS Simulator",
+            ])
+            .arg("-derivedDataPath")
+            .arg(&derived)
+            .arg(format!("VOX_FFI_DIR={}", out.display()))
+            .args(["VOX_APP_ID=us.vox.app.proof", "VOX_APP_NAME=Vox Proof"]),
+    )
+    .output()
+    .expect("APPARATUS: could not start xcodebuild");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    assert!(
+        built.status.success(),
+        "PRODUCT (staging): xcodebuild could not build the iPhone app and its driver for the \
+         simulator; its errors: {:?}",
+        said.lines()
+            .filter(|l| l.contains("error"))
+            .take(20)
+            .collect::<Vec<_>>()
+    );
+    std::fs::read_dir(derived.join("Build/Products"))
+        .expect("APPARATUS: xcodebuild left no Build/Products")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "xctestrun"))
+        .expect("APPARATUS: xcodebuild build-for-testing left no .xctestrun")
+}
+
+/// The iPhone app on a simulator, driven through its screen by the XCUITest driver, which
+/// `xcodebuild test-without-building` runs and which connects back here.
+struct PhoneApp {
+    _xcodebuild: Proc,
+    to: std::net::TcpStream,
+    from: std::io::BufReader<std::net::TcpStream>,
+    /// Every request and answer, for a reader of a red.
+    said: Vec<String>,
+}
+
+impl PhoneApp {
+    fn drive(xctestrun: &Path, sim: &Simulator, log: &Path) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("APPARATUS: could not listen for the driver");
+        let port = listener.local_addr().unwrap().port();
+        let log_file = std::fs::File::create(log).expect("APPARATUS: could not make the log");
+        let xcodebuild = Command::new("xcodebuild")
+            .arg("test-without-building")
+            .arg("-xctestrun")
+            .arg(xctestrun)
+            .arg("-destination")
+            .arg(format!("id={}", sim.udid))
+            .env("TEST_RUNNER_VOX_PROOF_PORT", port.to_string())
+            .stdout(log_file.try_clone().unwrap())
+            .stderr(log_file)
+            .spawn()
+            .expect("APPARATUS: could not start xcodebuild test-without-building");
+        let xcodebuild = Proc(xcodebuild);
+        listener
+            .set_nonblocking(true)
+            .expect("APPARATUS: could not poll the listener");
+        let until = Instant::now() + TIMEOUT * 3;
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < until,
+                        "CANNOT MEASURE: the XCUITest driver did not connect within {}s; \
+                         xcodebuild's log: {}",
+                        (TIMEOUT * 3).as_secs(),
+                        log.display()
+                    );
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) => panic!("APPARATUS: accepting the driver failed: {e}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("APPARATUS: could not block on the driver");
+        Self {
+            _xcodebuild: xcodebuild,
+            to: stream.try_clone().unwrap(),
+            from: std::io::BufReader::new(stream),
+            said: Vec::new(),
+        }
+    }
+
+    /// One request to the driver, and its answer. An answer with an alert on the screen is
+    /// PRODUCT: the app shows none in v0.5.0, and asks for no permission (ADR-057 IO-10).
+    fn ask(&mut self, request: serde_json::Value) -> serde_json::Value {
+        let within = request["within"].as_f64().unwrap_or(0.0);
+        self.from
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs_f64(within) + TIMEOUT))
+            .unwrap();
+        writeln!(self.to, "{request}").expect("APPARATUS: the driver is gone");
+        let mut line = String::new();
+        match self.from.read_line(&mut line) {
+            Ok(n) if n > 0 => {}
+            Ok(_) => panic!(
+                "APPARATUS: the XCUITest driver ended before answering {request}; it was told: {:?}",
+                self.said
+            ),
+            Err(e) => panic!(
+                "CANNOT MEASURE: the XCUITest driver did not answer {request} ({e}); it was told: \
+                 {:?}",
+                self.said
+            ),
+        }
+        let answer: serde_json::Value =
+            serde_json::from_str(&line).expect("APPARATUS: the driver answered no JSON");
+        self.said.push(format!("{request} -> {}", answer["label"]));
+        assert!(
+            answer["alerts"].as_array().is_none_or(Vec::is_empty),
+            "PRODUCT: an alert is on the screen (v0.5.0 shows none and asks for no notification \
+             permission, ADR-057 IO-10): {}",
+            answer["alerts"]
+        );
+        answer
+    }
+
+    /// Do `what` (launch, terminate, activate, home, lock, unlock).
+    fn act(&mut self, what: &str) {
+        let answer = self.ask(serde_json::json!({ "do": what }));
+        assert!(
+            answer["ok"] == true,
+            "APPARATUS: the driver could not {what}: {answer}"
+        );
+    }
+
+    /// The element `id` once the app shows it: its label. The app having ended is PRODUCT; the app
+    /// running without showing it within [`TIMEOUT`] is CANNOT MEASURE (ADR-018 §6), with the
+    /// screen it showed.
+    fn see(&mut self, id: &str, step: &str) -> String {
+        self.on(serde_json::json!({ "do": "find", "id": id }), step)["label"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Tap the element `id` once the app shows it.
+    fn tap(&mut self, id: &str, step: &str) {
+        self.on(serde_json::json!({ "do": "tap", "id": id }), step);
+    }
+
+    /// Type `text` into the field `id` once the app shows it.
+    fn type_in(&mut self, id: &str, text: &str, step: &str) {
+        let answer = self.on(
+            serde_json::json!({ "do": "type", "id": id, "text": text }),
+            step,
+        );
+        // A secure field shows one bullet a character; a plain one shows the text.
+        let value = answer["value"].as_str().unwrap_or_default();
+        assert!(
+            value.chars().count() == text.chars().count(),
+            "APPARATUS ({step}): the driver's typing into {id} was not all taken: it holds \
+             {value:?}; the screen: {}",
+            answer["screen"]
+        );
+    }
+
+    fn on(&mut self, mut request: serde_json::Value, step: &str) -> serde_json::Value {
+        request["within"] = serde_json::json!(TIMEOUT.as_secs_f64());
+        let answer = self.ask(request.clone());
+        if answer["ok"] == true {
+            return answer;
+        }
+        // XCUIApplication.State: 1 is not running.
+        assert!(
+            answer["state"] != 1,
+            "PRODUCT ({step}): the app ended while the proof waited for {}; screen: {}",
+            request["id"],
+            answer["screen"]
+        );
+        panic!(
+            "CANNOT MEASURE ({step}): the app, running, did not come to {} {} within {}s; its \
+             screen: {}",
+            request["do"],
+            request["id"],
+            TIMEOUT.as_secs(),
+            answer["screen"]
+        );
+    }
+}
+
+impl Drop for PhoneApp {
+    fn drop(&mut self) {
+        let _ = writeln!(self.to, "{}", serde_json::json!({ "do": "done" }));
+    }
+}
+
+/// ADR-057 H-6 — **a person installs the iPhone app and makes the phone's node** (IO-13, IO-15;
+/// screens S1, S2 of `docs/design/ios-app-screens.md`), driven through the app's screen in an
+/// iOS 27 simulator.
+///
+/// The app is `apps/ios`, built for the simulator by `xcodebuild` against VoxFFI.xcframework
+/// built from this commit ([`phone_app`]), and run in a simulator this test makes and deletes.
+/// What must hold:
+///
+/// 1. On first launch the app shows Welcome (S1), with the node name pre-filled; with an identity
+///    passphrase typed twice, Make Node makes the node and shows its fingerprint (S2).
+///
+/// **Precondition:** the Mac is unlocked (the simulator takes Complete protection from the Mac's
+/// keybag; see [`mac_locked`]). A give-up with the app running is CANNOT MEASURE; the app ending,
+/// or an alert on the screen, is PRODUCT.
+#[test]
+#[ignore = "builds the simulator xcframework and the iPhone app, makes and boots a simulator of its own, drives the app with XCUITest; run on macOS by hand"]
+fn a_person_makes_the_phones_node_in_the_iphone_app() {
+    assert!(
+        !mac_locked(),
+        "CANNOT MEASURE (precondition unmet): the simulator takes Complete protection from the \
+         Mac's keybag and the Mac is locked"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let xctestrun = phone_app(&tmp.path().join("build"));
+    let sim = Simulator::new();
+    watchdog::arm();
+    eprintln!("the phone: an iPhone 17 Pro simulator on {}", sim.runtime);
+    let log = tmp.path().join("xcodebuild-test.log");
+    let mut app = PhoneApp::drive(&xctestrun, &sim, &log);
+
+    // (1) First run: Welcome, then the node made and its fingerprint shown.
+    app.act("launch");
+    app.see("welcome-heading", "first launch");
+    let name = app.see("new-node-name", "first launch");
+    eprintln!("Welcome shows the node name field: {name:?}");
+    app.type_in("new-node-passphrase", "phone identity", "first run");
+    app.type_in("new-node-passphrase-again", "phone identity", "first run");
+    app.tap("new-node-make", "first run");
+    let shown = app.see("fingerprint", "the node made");
+    let fp: String = shown.split_whitespace().collect();
+    eprintln!("the phone's fingerprint, as S2 shows it: {shown}");
+    assert_eq!(
+        fp.len(),
+        vox_core::node::link::B32_DIGEST_LEN,
+        "PRODUCT: Your node is ready (S2) must show the whole fingerprint; it shows {shown:?}"
+    );
+}

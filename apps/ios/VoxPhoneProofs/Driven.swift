@@ -1,0 +1,173 @@
+// Apparatus: the hands and eyes of `crates/vox-tui/tests/ffi_swift_proof.rs`'s iPhone app
+// journeys (ADR-057 IO-8; ADR-018 §9.1 as IO-8 amends it). The journey, its scratch `vox daemon`
+// and every verdict live in that cargo proof; this test only does what it is told to the real app,
+// as a person would through the screen, and says what is on the screen. It decides nothing.
+//
+// It connects to the proof on 127.0.0.1:$VOX_PROOF_PORT (given to xcodebuild as
+// TEST_RUNNER_VOX_PROOF_PORT) and answers one JSON line for each JSON line it is sent:
+//
+//   {"do":"launch"}                   launch the app afresh
+//   {"do":"terminate"} {"do":"activate"}
+//   {"do":"home"}                     press the Home button: Vox leaves the screen
+//   {"do":"lock"} {"do":"unlock"}     lock the simulated phone; wake and unlock it
+//   {"do":"find","id":ID,"within":S} wait up to S seconds for the element; its label and value
+//   {"do":"gone","id":ID,"within":S} wait up to S seconds for the element to be gone
+//   {"do":"tap","id":ID,"within":S}  find it, then tap it
+//   {"do":"type","id":ID,"text":T,"within":S}   find it, tap it, type T
+//   {"do":"done"}                     end
+//
+// Every answer carries `ok`, the app's state (XCUIApplication.State: 1 not running, 4 running in
+// the foreground) and every alert on the screen, the app's own and the system's (a permission
+// prompt is the system's), so the proof can attribute what it was not given: a give-up with the
+// app running is the proof's to call, never this test's.
+
+import XCTest
+
+final class Driven: XCTestCase {
+    private var app = XCUIApplication()
+    private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+
+    func testDrivenByTheProof() throws {
+        guard let port = ProcessInfo.processInfo.environment["VOX_PROOF_PORT"].flatMap(UInt16.init) else {
+            XCTFail("APPARATUS: NOT RUN: this test is driven by crates/vox-tui/tests/ffi_swift_proof.rs, "
+                + "which sets TEST_RUNNER_VOX_PROOF_PORT")
+            return
+        }
+        let line = try Line(port: port)
+        while let request = try line.read() {
+            let what = request["do"] as? String ?? ""
+            if what == "done" {
+                try line.write(["ok": true])
+                return
+            }
+            var answer = act(what, request)
+            answer["state"] = app.state.rawValue
+            answer["alerts"] = alerts()
+            try line.write(answer)
+        }
+    }
+
+    private func act(_ what: String, _ request: [String: Any]) -> [String: Any] {
+        let id = request["id"] as? String ?? ""
+        let within = request["within"] as? Double ?? 0
+        switch what {
+        case "launch":
+            app = XCUIApplication()
+            app.launch()
+            return ["ok": true]
+        case "terminate":
+            app.terminate()
+            return ["ok": true]
+        case "activate":
+            app.activate()
+            return ["ok": true]
+        case "home":
+            XCUIDevice.shared.press(.home)
+            return ["ok": true]
+        case "lock":
+            XCUIDevice.shared.perform(NSSelectorFromString("pressLockButton"))
+            return ["ok": true]
+        case "unlock":
+            // The simulated phone has no passcode: waking it and pressing Home unlocks it.
+            XCUIDevice.shared.press(.home)
+            XCUIDevice.shared.press(.home)
+            return ["ok": true]
+        case "find":
+            return seen(element(id), within)
+        case "gone":
+            let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                                 object: element(id))
+            let ok = XCTWaiter().wait(for: [gone], timeout: within) == .completed
+            return ok ? ["ok": true] : ["ok": false, "screen": screen()]
+        case "tap":
+            var answer = seen(element(id), within)
+            if answer["ok"] as? Bool == true { element(id).tap() }
+            answer["tapped"] = answer["ok"]
+            return answer
+        case "type":
+            var answer = seen(element(id), within)
+            if answer["ok"] as? Bool == true {
+                let field = element(id)
+                field.tap()
+                // Type only once the keyboard is up: keys sent before it are lost.
+                _ = app.keyboards.firstMatch.waitForExistence(timeout: within)
+                // One key at a time: a secure field in the iOS 27 simulator took only the first
+                // key of a string typed at once (seen 2026-12-10), as a person never types.
+                let text = request["text"] as? String ?? ""
+                for key in text { field.typeText(String(key)) }
+                let value = "\(field.value ?? "")"
+                answer["value"] = value
+                if value.count != text.count { answer["screen"] = screen() }
+            }
+            return answer
+        default:
+            return ["ok": false, "why": "APPARATUS: the driver has no \(what)"]
+        }
+    }
+
+    private func element(_ id: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: id).firstMatch
+    }
+
+    /// The element once it exists, by its label and value; else what the screen holds.
+    private func seen(_ element: XCUIElement, _ within: Double) -> [String: Any] {
+        guard element.waitForExistence(timeout: within) else { return ["ok": false, "screen": screen()] }
+        return ["ok": true, "label": element.label, "value": "\(element.value ?? "")",
+                "enabled": element.isEnabled]
+    }
+
+    /// What is on the screen, for a reader of a give-up.
+    private func screen() -> String {
+        String(app.debugDescription.prefix(6000))
+    }
+
+    /// Every alert on the screen: the app's and the system's.
+    private func alerts() -> [String] {
+        (app.alerts.allElementsBoundByIndex + springboard.alerts.allElementsBoundByIndex).map(\.label)
+    }
+}
+
+/// One JSON object per line over a TCP connection to the proof.
+private final class Line {
+    private let fd: Int32
+    private var buffer = Data()
+
+    init(port: UInt16) throws {
+        fd = socket(AF_INET, SOCK_STREAM, 0)
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard fd >= 0, connected == 0 else {
+            throw NSError(domain: "APPARATUS: could not reach the proof on 127.0.0.1:\(port)",
+                          code: Int(errno))
+        }
+    }
+
+    deinit { close(fd) }
+
+    func read() throws -> [String: Any]? {
+        while true {
+            if let nl = buffer.firstIndex(of: 0x0A) {
+                let body = buffer[buffer.startIndex..<nl]
+                buffer = Data(buffer[(nl + 1)...])
+                return try JSONSerialization.jsonObject(with: body) as? [String: Any]
+            }
+            var chunk = [UInt8](repeating: 0, count: 65536)
+            let n = recv(fd, &chunk, chunk.count, 0)
+            guard n > 0 else { return nil }
+            buffer.append(contentsOf: chunk[0..<n])
+        }
+    }
+
+    func write(_ object: [String: Any]) throws {
+        var data = try JSONSerialization.data(withJSONObject: object)
+        data.append(0x0A)
+        _ = data.withUnsafeBytes { send(fd, $0.baseAddress, data.count, 0) }
+    }
+}
