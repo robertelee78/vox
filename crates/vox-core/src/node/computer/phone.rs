@@ -200,18 +200,41 @@ impl Computer {
         })
     }
 
-    /// `node`'s person changed its keyring entry for `target`: if an approval made that grant, it
-    /// is theirs now, and no withdrawal touches it.
-    pub(crate) fn phone_person_choice(&self, node: Digest32, target: Digest32) -> Result<()> {
+    /// `node`'s person is about to change its keyring entry for `target`: if an approval made
+    /// that grant, it is theirs from now on, and no withdrawal touches it. Called BEFORE the
+    /// person's keyring save, which does not happen if this fails: a crash between the two leaves
+    /// the entry the person was changing as theirs, never the approval's. `writer` is the trust
+    /// command's own journal admission, when it holds one; taking another would wait on it.
+    ///
+    /// # Errors
+    /// Computer storage failed.
+    pub(crate) fn phone_person_choice(
+        &self,
+        node: Digest32,
+        target: Digest32,
+        writer: Option<&ComputerJournalWriter>,
+    ) -> Result<()> {
         let ours = lock(&self.state)
             .phones
             .approved
             .get(&target)
             .is_some_and(|a| a.granted.contains_key(&node));
-        if ours {
-            self.phone_released(target, node)?;
+        if !ours {
+            return Ok(());
         }
-        Ok(())
+        let release = |s: &mut State| {
+            if let Some(a) = s.phones.approved.get_mut(&target) {
+                a.granted.remove(&node);
+            }
+            Ok(())
+        };
+        match writer {
+            Some(writer) => {
+                assert!(writer.lease.belongs_to(&self.changes));
+                blocking_transaction(|| self.change_durable_under_writer(release, false))
+            }
+            None => self.change(release),
+        }
     }
 
     /// Forget the approval of `phone`, whose grants are all withdrawn: its fingerprint turned out

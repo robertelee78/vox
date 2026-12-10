@@ -1063,12 +1063,20 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
 /// 4. From the phone, every agent node's Session is drivable and the personal node's is not; no
 ///    agent node gives another drive.
 /// 5. Vox.app bound to agent-one instead: agent-one withdraws what the approval gave the phone.
+/// 6. The person gives the phone drive on agent-two themselves (`vox trust drive`), then binds
+///    Vox.app to agent-two: that grant is theirs and stays.
 ///
 /// Mutants, each red PRODUCT on its own assertion: the refusal of a node of this computer as a
 /// phone dropped (claim 1); `reconcile_phones` dropped from the Ready attach (claim 3); the
 /// personal node's skip in `reconcile_phones_with` dropped (claim 2); the withdrawal there dropped
 /// (claim 5); `describe_phones_with` describing no node (claim 2, status); the decision's "phone
-/// approval" words changed (claim 2, decision).
+/// approval" words changed (claim 2, decision); `phone_person_choice` releasing nothing (claim 6).
+///
+/// Not staged: a crash between the approval's record of a grant and the node's keyring save.
+/// The record is written first, so the only states a crash leaves are no grant (the record
+/// alone, granted again or released by the next pass) or a grant the record names; see the
+/// interleavings in `grant_phone` (`host/phone.rs`). No shipped command can stop the daemon at
+/// that point without a knob, so it rests on review.
 #[test]
 #[ignore = "real binaries with production Argon2id; run in release"]
 fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
@@ -1373,6 +1381,21 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
         !ring(names[1]).contains(&phone_fp) && state_of(names[1]).as_deref() == Some("personal"),
         "PRODUCT: agent-one, now the node Vox.app is bound to, kept the phone's grant: {}; {:?}",
         ring(names[1]),
+        states()
+    );
+
+    // 6. The person's own grant is theirs: binding Vox.app to that node leaves it.
+    let (ok, out, err) = pc.run(&["trust", "drive", &phone_fp, "--node", names[2]], "");
+    assert!(
+        ok,
+        "PRODUCT (staging): the person could not give the phone drive: {out}{err}"
+    );
+    bind_app(names[2]);
+    assert!(
+        drives(names[2], &phone_fp) && state_of(names[2]).as_deref() == Some("personal"),
+        "PRODUCT: binding Vox.app to agent-two withdrew the drive its person gave the phone: {}; \
+         {:?}",
+        ring(names[2]),
         states()
     );
 }

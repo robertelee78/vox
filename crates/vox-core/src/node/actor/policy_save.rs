@@ -257,19 +257,20 @@ impl Node {
                             )?;
                         }
                     }
-                    let completed = policy.run(&save.store, save.signer.as_ref());
-                    // A grant a phone approval made, changed by this node's person, is theirs
-                    // from now on: no withdrawal of the approval touches it.
+                    // A grant a phone approval made, changed now by this node's person, is
+                    // theirs from now on. Released before their save and under their own journal
+                    // admission; if it cannot be released, their change is not made, so the
+                    // approval never owns what the person chose.
                     if let (Some(target), Some(node), Some(computer)) =
                         (choice_target, node, computer.as_ref())
                     {
-                        if matches!(&completed, PolicyCompleted::Saved(Ok(_))) {
-                            if let Err(error) = computer.phone_person_choice(node, target) {
-                                eprintln!("vox daemon: phone approval record not updated: {error}");
-                            }
-                        }
+                        computer.phone_person_choice(
+                            node,
+                            target,
+                            continuation.lifetime().journal.as_ref(),
+                        )?;
                     }
-                    Ok(completed)
+                    Ok(policy.run(&save.store, save.signer.as_ref()))
                 }))
                 .unwrap_or_else(|_| Err(Error::Profile("native policy worker stopped")));
                 Returned {

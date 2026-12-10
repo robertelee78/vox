@@ -90,27 +90,42 @@ impl Router {
         }
     }
 
-    async fn grant_phone(&self, work: &mut PhoneWork, phone: Digest32, name: &str, r: &Ready) {
+    /// Grant `phone` from `r`, recording the grant as the approval's BEFORE the node's keyring
+    /// changes (`recorded` when an earlier pass already did). So every interleaving with a crash
+    /// or failed save ends in no grant (the record alone; the next pass grants it again, or
+    /// withdraws and releases it) or in a grant recorded as the approval's, never in a grant the
+    /// record does not name.
+    async fn grant_phone(
+        &self,
+        work: &mut PhoneWork,
+        phone: Digest32,
+        name: &str,
+        r: &Ready,
+        recorded: bool,
+    ) {
+        let computer = &self.inner.defaults.computer.computer;
         let had_read = r.view.trusted.iter().any(|(fp, _)| *fp == phone);
-        let why = match r.handle.trust_phone(phone, name.to_owned()).await {
-            Outcome::Done | Outcome::TrustedKeyPending
-                if r.handle.view().drive.contains(&phone) =>
-            {
-                match self
-                    .inner
-                    .defaults
-                    .computer
-                    .computer
-                    .phone_granted(phone, r.node, had_read)
+        let intent = if recorded {
+            Ok(())
+        } else {
+            computer.phone_granted(phone, r.node, had_read)
+        };
+        let why = if let Err(e) = intent {
+            Some(format!(
+                "the grant could not be recorded, so it was not made: {e}"
+            ))
+        } else {
+            match r.handle.trust_phone(phone, name.to_owned()).await {
+                Outcome::Done | Outcome::TrustedKeyPending
+                    if r.handle.view().drive.contains(&phone) =>
                 {
-                    Ok(()) => None,
-                    Err(e) => Some(format!("the grant was made but not recorded: {e}")),
+                    None
                 }
+                Outcome::Done | Outcome::TrustedKeyPending => {
+                    Some("the node kept its person's choice and did not grant it".to_owned())
+                }
+                other => Some(other.to_string()),
             }
-            Outcome::Done | Outcome::TrustedKeyPending => {
-                Some("the node kept its person's choice and did not grant it".to_owned())
-            }
-            other => Some(other.to_string()),
         };
         match why {
             None => {
@@ -196,6 +211,22 @@ impl Router {
                 if let Some(had_read) = approval.granted.get(&r.node) {
                     if is_node || personal == Some(r.node) {
                         self.withdraw_phone(work, phone, *had_read, r).await;
+                    } else if !r.view.drive.contains(&phone) {
+                        // Recorded, not yet granted: a crash or a failed save came between.
+                        match r.handle.local_trust_blacklist().await {
+                            Ok(Some(removed)) if removed.contains(&phone) => {
+                                if let Err(e) = computer.phone_released(phone, r.node) {
+                                    work.failed.insert((phone, r.node), e.to_string());
+                                }
+                            }
+                            Ok(Some(_)) => {
+                                self.grant_phone(work, phone, &approval.name, r, true).await;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                work.failed.insert((phone, r.node), e.to_string());
+                            }
+                        }
                     }
                     continue;
                 }
@@ -204,7 +235,8 @@ impl Router {
                 }
                 match r.handle.local_trust_blacklist().await {
                     Ok(Some(removed)) if !removed.contains(&phone) => {
-                        self.grant_phone(work, phone, &approval.name, r).await;
+                        self.grant_phone(work, phone, &approval.name, r, false)
+                            .await;
                     }
                     Ok(_) => {}
                     Err(e) => {
