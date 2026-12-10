@@ -74,6 +74,9 @@ CARGO_HOME="$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)" \
 cargo run -q -p vox-ffi --features bindgen --bin uniffi-bindgen -- generate \
     --library "target/aarch64-apple-darwin/$PROFILE/libvox_ffi.a" \
     --language swift --out-dir "$OUT/swift"
+# The iOS app's network observer (ADR-057 IO-4) ships beside the bindings it calls: iOS tells
+# only the app when its path changes or it returns to the foreground.
+cp "$ROOT/crates/vox-ffi/swift/VoxNetworkObserver.swift" "$OUT/swift/"
 # The iOS app's profile helper (ADR-057 IO-13) ships beside the bindings it calls: backup
 # exclusion, data protection and the Keychain item, which Rust cannot set.
 cp "$ROOT/crates/vox-ffi/swift/VoxNodeProfile.swift" "$OUT/swift/"
