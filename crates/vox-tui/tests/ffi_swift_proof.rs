@@ -572,6 +572,46 @@ fn row(rows: &[serde_json::Value], body: &str) -> serde_json::Value {
         .unwrap_or_default()
 }
 
+/// How a [`watch`]ed program that said `said` then ended, from [`watch`]'s last line: its exit
+/// status and the last of its stderr. Its output unreadable is APPARATUS ([`gone`]); one still
+/// running when this stops waiting is CANNOT MEASURE (ADR-018 §6).
+fn program_end(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, said: &str) -> String {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if let Some(how) = line.strip_prefix(ENDED) {
+                    return how.to_owned();
+                }
+                gone(&line, "its end", seen);
+                seen.lock().unwrap().push(line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => assert!(
+                Instant::now() < until,
+                "CANNOT MEASURE: the program said {said:?} and was still running when this proof \
+                 stopped waiting ({TIMEOUT:?}); it said: {:?}",
+                seen.lock().unwrap()
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                "APPARATUS: the reader of the program's output stopped before it ended; it said: \
+                 {:?}",
+                seen.lock().unwrap()
+            ),
+        }
+    }
+}
+
+/// The node harness said `said`, its `unmeasured` line: it stopped waiting with its node alive,
+/// and is to stop its node and exit 3. Only that end is CANNOT MEASURE; any other is the
+/// program's own, PRODUCT, quoted with its status and the last of its stderr.
+fn unmeasured(rx: &mpsc::Receiver<String>, seen: &Arc<Mutex<Vec<String>>>, said: &str) -> ! {
+    let how = program_end(rx, seen, said);
+    if how.starts_with("exit status: 3;") {
+        panic!("CANNOT MEASURE: {said}");
+    }
+    panic!("PRODUCT: the Swift program said {said:?}, then ended {how}");
+}
+
 /// A `vox app listen` on the daemon whose output is fed straight back into it: an echo.
 /// `limit` bytes are echoed, then its input ends.
 fn echo_listener(d: &Daemon, room: &str, label: &str, limit: Option<usize>) -> Proc {
@@ -853,7 +893,112 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         "PRODUCT: the app's reply to a message it cannot read was not refused in the words \
          `vox room post` gives ({words:?}): {app_refused}"
     );
+
+    // (5) What is read (ADR-057 IO-25(3); ADR-028 R-6, R-8, RR-1, RR-3): a message the daemon
+    // posts is counted unread on the phone, and marked read there it is no longer, and the
+    // daemon's own `vox` says the phone read it.
+    let posted = d.run(
+        &["room", "post", &room, "--json", "for the phone to read"],
+        "",
+    );
+    let to_read: serde_json::Value = serde_json::from_str(&posted).unwrap_or_else(|e| {
+        panic!("PRODUCT (staging): `vox room post --json` said {posted:?}: {e}")
+    });
+    let to_read = to_read["entry_hash"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    writeln!(to_app, "{to_read}").unwrap();
+    let counted = expect(&from_app, &seen, "UNREAD ");
+    if counted.starts_with("UNREAD unmeasured") {
+        unmeasured(&from_app, &seen, &counted);
+    }
+    assert!(
+        counted.ends_with(" HAS true") && counted != "UNREAD 0 HAS true",
+        "PRODUCT: the node's `unreadSummary` must count the daemon's unread message: {counted}"
+    );
+    let marked = expect(&from_app, &seen, "MARKED ");
+    assert_eq!(
+        marked, "MARKED LEFT 0 ROWS 0",
+        "PRODUCT: once `markRead` answered, the node's own `unreadSummary` and `unread` must be \
+         empty"
+    );
+    let until = Instant::now() + TIMEOUT;
+    let read_there = loop {
+        let rows: Vec<serde_json::Value> = d
+            .run(&["room", "read", &room, "--json"], "")
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let read = row(&rows, "for the phone to read");
+        if read["read_by"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == "swift"))
+        {
+            break read;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE: the daemon's `vox room read --json` had not shown the phone's read \
+             record when this proof stopped waiting ({TIMEOUT:?}); it last read {read}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+
+    // The phone's own message: the daemon's agent is given it (its turn reads the room), and
+    // the phone says who read it and where it is, in the product's words.
+    let own = expect(&from_app, &seen, "OWN ");
+    if own.starts_with("OWN unmeasured") {
+        unmeasured(&from_app, &seen, &own);
+    }
+    let turn = d.run(
+        &[
+            "agent",
+            "hook",
+            "--node",
+            "default",
+            "--room",
+            &room,
+            "--session",
+            "asker",
+            "--format",
+            "text",
+        ],
+        "",
+    );
+    assert!(
+        turn.contains("for the daemon to read"),
+        "PRODUCT (staging): the daemon's agent was not given the phone's message: {turn}"
+    );
+    writeln!(to_app, "go").unwrap();
+    let read_by = expect(&from_app, &seen, "READ_BY ");
+    if read_by.starts_with("READ_BY unmeasured") {
+        unmeasured(&from_app, &seen, &read_by);
+    }
+    let whereabouts = expect(&from_app, &seen, "WHEREABOUTS ");
+    assert!(
+        read_by == "READ_BY daemon"
+            && whereabouts == format!("WHEREABOUTS {}", vox_text::read::whereabouts(1, 1)),
+        "PRODUCT: the phone must say the daemon read its message, by its name for it, and that \
+         the daemon's node holds it: {read_by}; {whereabouts}"
+    );
+
+    // (6) A message addressed to the daemon, urgent (ADR-028 K-4, ADR-033 CO-2).
+    expect(&from_app, &seen, "ADDRESSED");
+    let rows = d.rows_until(&room, &["for you, urgent"]);
+    let addressed = row(&rows, "for you, urgent");
+    assert!(
+        addressed["envelope"]["to"] == serde_json::json!([daemon_fp])
+            && addressed["envelope"]["urgent"] == true,
+        "PRODUCT: the phone's message addressed to the daemon, urgent, must arrive so: \
+         {addressed}"
+    );
     expect(&from_app, &seen, "DONE");
+    eprintln!(
+        "{counted}\n{marked}\nthe daemon read: {read_there}\n{own}\n{read_by}\n{whereabouts}\n\
+         addressed: {}",
+        addressed["envelope"]
+    );
 
     eprintln!(
         "{joined}\ndaemon's read shows the app's post: {}\n{stream}\n{dgrams}\n{got}\nall the \
@@ -1121,7 +1266,7 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
     // The anchor: a real headless `vox node`, which says the spec it serves at.
     let anchor_dir = tmp.path().join("anchor");
     std::fs::create_dir_all(anchor_dir.join("cfg")).expect("APPARATUS: make the anchor's root");
-    let mut anchor = Command::new(VOX)
+    let anchor = Command::new(VOX)
         .args(["node", "--listen", "127.0.0.1:0"])
         .env("VOX_DATA_DIR", &anchor_dir)
         .env("VOX_CONFIG_DIR", anchor_dir.join("cfg"))

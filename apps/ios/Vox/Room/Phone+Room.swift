@@ -74,7 +74,7 @@ extension Phone {
     /// Post `text` to `room` as this node: in reply to the message `re` (in its thread, by the
     /// one set of reply rules, ADR-057 H-1) when it is not empty.
     func post(_ text: String, to room: String, re: String = "") async throws {
-        try await open.postMessage(room: room, kind: .say, text: text, re: re)
+        try await open.postMessage(room: room, kind: .say, text: text, re: re, to: [], urgent: false)
         heard(room)
     }
 
