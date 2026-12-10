@@ -3359,4 +3359,5 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     // (`phone_app/chat.rs`).
     let _chat =
         chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
+    phone_appearance::the_room_screen_follows_the_system(&mut app, &sim, &_chat, tmp.path());
 }
