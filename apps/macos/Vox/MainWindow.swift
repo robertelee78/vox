@@ -2236,10 +2236,7 @@ private struct RoomTimelineView: View {
                                    _ scroller: ScrollViewProxy, _ why: String) {
         if rowFrames != frames { rowFrames = frames }
         let bounds = CGRect(origin: .zero, size: size)
-        let visible = Set(frames.compactMap { id, frame in
-            let shown = frame.intersection(bounds)
-            return !shown.isNull && shown.height * 2 >= frame.height ? id : nil
-        })
+        let visible = ReadRule.seen(frames, in: bounds)
         if inView != visible { inView = visible }
         model.threadRootsVisible(in: room, ids: visible)
         let tail = model.timelineItems.suffix(3).map { item in
