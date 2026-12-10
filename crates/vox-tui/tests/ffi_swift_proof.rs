@@ -860,6 +860,12 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     );
     let rows = d.rows_until(&room, &["from the daemon"]);
     writeln!(to_app, "{}", entry_of(&rows, "from the daemon")).unwrap();
+    let offer_shown = expect(&from_app, &seen, "OFFER ");
+    assert!(
+        offer_shown == "OFFER shown",
+        "CANNOT MEASURE: the embedded node was not shown the daemon's offer when the harness \
+         stopped waiting: {offer_shown}"
+    );
     let progress = expect(&from_app, &seen, "PROGRESS ");
     let fetched = expect(&from_app, &seen, "FETCHED ")[8..].to_owned();
     let states_left = expect(&from_app, &seen, "STATES ");
@@ -919,6 +925,12 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     std::fs::write(&changed_file, &corrupted).unwrap();
     let rows = d.rows_until(&room, &["changed after sharing"]);
     writeln!(to_app, "{}", entry_of(&rows, "changed after sharing")).unwrap();
+    let changed_shown = expect(&from_app, &seen, "CHANGED ");
+    assert!(
+        changed_shown == "CHANGED shown",
+        "CANNOT MEASURE: the embedded node was not shown the changed file's offer when the \
+         harness stopped waiting: {changed_shown}"
+    );
     let corrupt = expect(&from_app, &seen, "CORRUPT_");
     let corrupt_kept = expect(&from_app, &seen, "CORRUPT_KEPT ");
     let landed_changed = std::fs::read_dir(Path::new(&fetched).parent().unwrap())
@@ -945,10 +957,23 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     d.rows_until(&room, &["while the app is open"]);
     writeln!(to_app).unwrap();
     expect(&from_app, &seen, "DONE");
-    let closed = app_proc
-        .0
-        .wait()
-        .expect("APPARATUS: the app's process could not be waited for");
+    // It stops its node and exits; one still running when this stops waiting is not measured.
+    let until = Instant::now() + TIMEOUT;
+    let closed = loop {
+        if let Some(status) = app_proc
+            .0
+            .try_wait()
+            .expect("APPARATUS: the app's process could not be waited for")
+        {
+            break status;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE: the app said DONE but had not exited when this proof stopped \
+             waiting ({TIMEOUT:?})"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
     let later = &sha(&later_bytes)[..16];
     let (pulled_closed, said_closed) = room_get(later, &tmp.path().join("later-closed.bin"));
     assert!(
@@ -978,7 +1003,12 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     let from_again = lines(again.stdout.take().unwrap());
     let _again = Proc(again);
     let seen_again = Arc::new(Mutex::new(Vec::new()));
-    expect(&from_again, &seen_again, "REOPENED");
+    let reopened = expect(&from_again, &seen_again, "REOPENED");
+    assert!(
+        reopened == "REOPENED",
+        "CANNOT MEASURE: the app opened again did not reach a synced, open room when the harness \
+         stopped waiting: {reopened}"
+    );
     // The daemon has the app's post from after it opened again: they are connected.
     d.rows_until(&room, &["back from swift"]);
     let later_back = tmp.path().join("later-back.bin");

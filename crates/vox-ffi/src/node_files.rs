@@ -40,6 +40,11 @@ impl VoxNode {
     /// stopped, this node leaves the room or the room ends, or after `count` fetches or `for_secs`
     /// seconds when either is not 0.
     ///
+    /// The file is hashed when it is shared and read again from the same `path` each time it is
+    /// served, so the caller must hand in a path that stays readable, unchanged, for the life of
+    /// the share: on iOS a copy in the app's own container, not a security-scoped URL whose
+    /// access ends.
+    ///
     /// # Errors
     /// A path that cannot be read, a malformed id, or the node's refusal.
     #[allow(clippy::too_many_arguments)]

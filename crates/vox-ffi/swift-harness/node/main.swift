@@ -25,6 +25,8 @@
 //                           `share` addressed to the daemon, with a note, once it is served
 //   LISTED_FILES <n> <names> `shares`: this node's shares in the room
 //   (waits for a line on stdin: the id of a file the daemon shared, addressed to itself)
+//   OFFER shown             the node's newest page shows it (OFFER unmeasured: … when it did
+//                           not within a minute, with what the page last held; then it ends)
 //   PROGRESS <reads> <pulling> <bytes> <of>
 //                           `pullStates` read again and again while `get` pulled it: how many
 //                           reads were made and answered while it was pulling, how many of them
@@ -33,6 +35,7 @@
 //   STATES <n>              pull states left for it once it landed
 //   PULLED_LISTED <bool>    whether `pulled` lists it
 //   (waits for a line on stdin: the id of a file the daemon shared and then changed one byte of)
+//   CHANGED shown           the node's newest page shows it (or CHANGED unmeasured: …, as above)
 //   CORRUPT_REFUSED <error> `get` refused it (or CORRUPT_TAKEN <path>, kept)
 //   CORRUPT_KEPT <bool>     whether `pulled` lists it
 //   (waits for a line on stdin: the path of a file to share to the room)
@@ -42,7 +45,8 @@
 //
 // Given <room>, it is the same app opened again on the same data directory: once the node has
 // opened the room again by itself, it posts "back from swift" once the room has synced.
-//   REOPENED
+//   REOPENED                (REOPENED unmeasured: … when the room was not open, or not synced,
+//                           within a minute, with what the node last said; then it ends)
 //   (waits for a line on stdin: it stops trusting the daemon)
 //   UNTRUSTED
 //   (waits for a line on stdin)
@@ -62,8 +66,6 @@ let (dataDir, link, roomPassphrase, daemon) = (args[1], args[2], args[3], args[4
 enum HarnessError: Error {
     /// The room never synced with a member within the minute the post was retried.
     case notSynced
-    /// A message the proof named was not on the node's newest page within a minute.
-    case notShown(String)
 }
 
 func say(_ line: String) {
@@ -98,30 +100,41 @@ final class Flag: @unchecked Sendable {
 
 /// Post `text` once the room has synced with a member. A room just opened is written to only
 /// then (V210-164): the node says RoomNotSynced until then, and asks to be tried again. So the
-/// app tries again, for up to a minute, as an app would.
-func postSynced(_ node: VoxNode, _ room: String, _ text: String) async throws {
+/// app tries again, for up to a minute, as an app would. Nil once posted; otherwise what the node
+/// last said when the harness stopped trying, which measures nothing.
+func unposted(_ node: VoxNode, _ room: String, _ text: String) async throws -> String? {
+    var last = ""
     for _ in 0..<240 {
         do {
             try await node.post(room: room, text: text)
-            return
+            return nil
         } catch {
             guard "\(error)".contains("RoomNotSynced") else { throw error }
+            last = "\(error)"
             try await Task.sleep(nanoseconds: 250_000_000)
         }
     }
-    throw HarnessError.notSynced
+    return last
 }
 
 /// Wait until the node's newest page shows the message `id`, as a person acts only on what the
-/// app shows; for up to a minute.
-func shown(_ node: VoxNode, _ room: String, _ id: String) async throws {
+/// app shows; for up to a minute. Nil once shown; otherwise the ids the page last held when the
+/// harness stopped waiting, which measures nothing.
+func unshown(_ node: VoxNode, _ room: String, _ id: String) async throws -> [String]? {
+    var last: [String] = []
     for _ in 0..<240 {
-        if try await node.readPage(room: room, before: nil).messages.contains(where: { $0.id == id }) {
-            return
-        }
+        last = try await node.readPage(room: room, before: nil).messages.map { $0.id }
+        if last.contains(id) { return nil }
         try await Task.sleep(nanoseconds: 250_000_000)
     }
-    throw HarnessError.notShown(id)
+    return last
+}
+
+/// Say that a wait ran out with the node alive, and end: nothing was measured.
+func unmeasured(_ node: VoxNode, _ line: String) async -> Never {
+    say(line)
+    await node.stop()
+    exit(3)
 }
 
 // The same app, opened again on the same data directory.
@@ -133,7 +146,12 @@ if args.count == 6 {
         for _ in 0..<240 where !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
             try await Task.sleep(nanoseconds: 250_000_000)
         }
-        try await postSynced(node, room, "back from swift")
+        if !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
+            await unmeasured(node, "REOPENED unmeasured: the node had not opened the room by itself; it lists \(node.rooms())")
+        }
+        if let last = try await unposted(node, room, "back from swift") {
+            await unmeasured(node, "REOPENED unmeasured: the room had not synced; the node last said \(last)")
+        }
         say("REOPENED")
         _ = readLine()
         try await node.untrust(fingerprint: daemon, passphrase: "harness identity")
@@ -264,7 +282,10 @@ do {
 
     // The daemon's file, pulled when asked, with how it goes read while it comes.
     let offered = readLine() ?? ""
-    try await shown(node, room, offered)
+    if let last = try await unshown(node, room, offered) {
+        await unmeasured(node, "OFFER unmeasured: \(offered) was not on the node's newest page; it last held \(last)")
+    }
+    say("OFFER shown")
     let landed = Flag()
     let pulling = Task { () throws -> String in
         defer { landed.set() }
@@ -292,7 +313,10 @@ do {
 
     // A file whose bytes are not what was announced.
     let corrupt = readLine() ?? ""
-    try await shown(node, room, corrupt)
+    if let last = try await unshown(node, room, corrupt) {
+        await unmeasured(node, "CHANGED unmeasured: \(corrupt) was not on the node's newest page; it last held \(last)")
+    }
+    say("CHANGED shown")
     do {
         let taken = try await node.get(room: room, entry: corrupt)
         say("CORRUPT_TAKEN \(taken)")
