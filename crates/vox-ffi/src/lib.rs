@@ -37,6 +37,7 @@ uniffi::setup_scaffolding!();
 
 mod client;
 mod computer;
+mod node_rooms;
 mod phone;
 mod reply;
 pub use client::{
