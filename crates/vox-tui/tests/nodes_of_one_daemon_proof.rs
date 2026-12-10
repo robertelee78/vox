@@ -1065,8 +1065,10 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
 /// 5. Vox.app bound to agent-one instead: agent-one withdraws what the approval gave the phone.
 /// 6. The person gives the phone drive on agent-two themselves (`vox trust drive`), then binds
 ///    Vox.app to agent-two: that grant is theirs and stays.
-/// 7. The phone-like node's own computer is paired with this one: its node is now a node of a
-///    paired computer, and no node here gives it drive, the approval's grants included (FX-3).
+/// 7. The phone-like node's own computer is paired with this one, that node its personal node:
+///    this computer's agent nodes give it the drive My Computers provides (ADR-035 CT-4), and the
+///    approval's withdrawal takes none of it. That computer then clears its personal node: no
+///    node here gives it drive, the approval's grants included (FX-3).
 ///
 /// Mutants, each red PRODUCT on its own assertion: the refusal of a node of this computer as a
 /// phone dropped (claim 1); `reconcile_phones` dropped from the Ready attach (claim 3); the
@@ -1074,7 +1076,9 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
 /// change no longer clearing the entry's approval origin (claim 6); `describe_phones_with`
 /// describing no node (claim 2, status); the decision's "phone approval" words changed (claim 2,
 /// decision); eligibility dropped, both the pass's skip of a phone that is a node and the actor's
-/// refusal of a computer-covered peer (claim 7); the confirmation ignored (claim 1).
+/// refusal of a computer-covered peer (claim 7, cleared); computer policy's takeover dropped,
+/// both the managed write's clearing of the origin and the withdrawal's refusal of a covered
+/// peer (claim 7, personal); the confirmation ignored (claim 1).
 ///
 /// Not staged: a crash during a grant or a withdrawal. Neither can be stopped with a shipped
 /// command and no knob, so this rests on review: the grant and the record of what granted it
@@ -1403,7 +1407,9 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
         states()
     );
 
-    // 7. The phone-like node's computer is paired with this one.
+    // 7. The phone-like node's computer, with that node as its personal node, is paired with
+    //    this one.
+    computer(&phone, &["personal", "phone"]);
     let invitation = computer(&pc, &["pair"]);
     let code = invitation["invite_link"]
         .as_str()
@@ -1422,22 +1428,48 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
         .expect("PRODUCT (staging): pairing showed no operation")
         .to_owned();
     computer(&pc, &["approve", &operation]);
-    let mut seen = (serde_json::Value::Null, serde_json::Value::Null);
-    if !wait_until(RETURN_WITHIN, || {
-        seen = (computer(&pc, &["status"]), computer(&phone, &["status"]));
-        seen.0["state"] == "confirmed" && seen.1["state"] == "confirmed"
-    }) {
-        let alive_now = |a: &Account| a.lock_pid().is_some_and(alive);
+    // Both computers confirmed, with this computer's roster showing the phone-like node as its
+    // computer's personal node or not.
+    let confirmed = |personal: bool| {
+        let mut seen = (serde_json::Value::Null, serde_json::Value::Null);
+        if !wait_until(RETURN_WITHIN, || {
+            seen = (computer(&pc, &["status"]), computer(&phone, &["status"]));
+            seen.0["state"] == "confirmed"
+                && seen.1["state"] == "confirmed"
+                && seen.0["nodes"].as_array().is_some_and(|nodes| {
+                    nodes
+                        .iter()
+                        .any(|n| n["fingerprint"] == phone_fp.as_str() && n["personal"] == personal)
+                })
+        }) {
+            let alive_now = |a: &Account| a.lock_pid().is_some_and(alive);
+            assert!(
+                alive_now(&pc) && alive_now(&phone),
+                "PRODUCT (staging): a daemon ended before the pairing was confirmed: {seen:?}"
+            );
+            panic!(
+                "CANNOT MEASURE: both daemons are alive, but the pairing was not confirmed with \
+                 the phone-like node personal={personal} after {RETURN_WITHIN:?}: {seen:?}"
+            );
+        }
+    };
+    confirmed(true);
+    // Apply the approval once more, now that the phone is a paired computer's node: My
+    // Computers gives that computer's personal node drive from this computer's agent nodes
+    // (ADR-035 CT-4), and the approval's withdrawal takes none of it.
+    computer(&pc, &["personal", names[2]]);
+    for node in names.iter().filter(|node| **node != names[2]) {
         assert!(
-            alive_now(&pc) && alive_now(&phone),
-            "PRODUCT (staging): a daemon ended before the pairing was confirmed: {seen:?}"
-        );
-        panic!(
-            "CANNOT MEASURE: both daemons are alive, but the pairing was not confirmed after \
-             {RETURN_WITHIN:?}: {seen:?}"
+            drives(node, &phone_fp),
+            "PRODUCT: {node} does not give the paired computer's personal node the drive My \
+             Computers provides: {}",
+            ring(node)
         );
     }
-    // Apply the approval once more, now that the phone is a paired computer's node.
+    // That computer clears its personal node: My Computers gives its node read, and the
+    // approval gives no drive back (FX-3).
+    computer(&phone, &["personal", "--clear"]);
+    confirmed(false);
     computer(&pc, &["personal", names[2]]);
     for node in names {
         assert!(

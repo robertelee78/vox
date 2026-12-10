@@ -808,18 +808,11 @@ impl Node {
         // Computer mode owns trust between managed nodes. A phone approved here is no managed
         // node (ADR-057 IO-17), so its grant stands beside computer mode, but never for a peer
         // computer policy covers: that would give an agent node drive over another (FX-3).
-        if let Some(computer) = self.computer.as_ref().filter(|c| c.grouped()) {
-            let covered = phone.is_none()
-                || self.profile.as_ref().is_none_or(|profile| {
-                    !matches!(
-                        computer.capability(profile.fingerprint(), &fingerprint),
-                        Ok(None)
-                    )
-                });
-            if covered {
-                let _ = reply.send(Outcome::Done);
-                return;
-            }
+        if self.computer.as_ref().is_some_and(|c| c.grouped())
+            && (phone.is_none() || self.computer_covers(&fingerprint))
+        {
+            let _ = reply.send(Outcome::Done);
+            return;
         }
         let Some(profile) = self.profile.as_ref() else {
             let _ = reply.send(Outcome::Failed(Fault::NoIdentity));
@@ -878,7 +871,13 @@ impl Node {
         fingerprint: Digest32,
         reply: oneshot::Sender<Outcome>,
     ) {
-        let Some((_, keep_read)) = self.trust.phone_origin(&fingerprint) else {
+        // What computer policy gives a peer it covers is the policy's: its application takes the
+        // entry over, and no withdrawal of the approval's may remove it first.
+        let Some((_, keep_read)) = self
+            .trust
+            .phone_origin(&fingerprint)
+            .filter(|_| !self.computer_covers(&fingerprint))
+        else {
             let _ = reply.send(Outcome::Done);
             return;
         };
@@ -919,6 +918,19 @@ impl Node {
             Some(reply),
         )
         .await;
+    }
+
+    /// Whether computer policy owns this node's trust in `peer` (ADR-035 CT-4), so a phone
+    /// approval neither grants nor withdraws it.
+    fn computer_covers(&self, peer: &Digest32) -> bool {
+        self.computer
+            .as_ref()
+            .filter(|c| c.grouped())
+            .is_some_and(|computer| {
+                self.profile.as_ref().is_none_or(|profile| {
+                    !matches!(computer.capability(profile.fingerprint(), peer), Ok(None))
+                })
+            })
     }
 
     /// Move the accepted Computer work and exclusive transition to the native worker.

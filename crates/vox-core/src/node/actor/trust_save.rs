@@ -227,6 +227,8 @@ impl PolicyWrite {
         for (target, alias, capability) in grants {
             locks.forget(&target);
             if trust.capability(&target) == Some(capability) {
+                // The entry is computer policy's now, not a phone approval's to withdraw.
+                trust.forget_phone_origin(&target);
                 continue;
             }
             let was_trusted = trust.is_trusted(&target);

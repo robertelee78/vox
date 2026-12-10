@@ -352,6 +352,12 @@ impl Keyring {
         }
     }
 
+    /// Computer policy adopting an entry the approval granted with the capability it already
+    /// has (ADR-035 CT-4): the entry is the policy's from that write on.
+    pub fn forget_phone_origin(&mut self, fingerprint: &Digest32) {
+        self.phone_origins.remove(fingerprint);
+    }
+
     /// Whether the retained decision history has already been imported.
     #[must_use]
     pub fn local_history_imported(&self) -> bool {
