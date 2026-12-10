@@ -13,6 +13,18 @@ struct RoomRow: View {
     /// The asks in it addressed to the person and not answered (H-8).
     let asks: [RoomMessage]
     let me: String
+    /// Its unread state, as the node says it, once read.
+    var unread: RoomUnread? = nil
+
+    private var unreadCount: Int { Int((unread?.addressed ?? 0) + (unread?.new ?? 0)) }
+    /// The badge's number: what is unread, else what waits (the Mac's rule, `RoomMarks`).
+    private var count: Int { RoomMarks.badge(unread: unreadCount, waiting: waits.count) }
+    private var mark: String? {
+        RoomMarks.mark(addressed: Int(unread?.addressed ?? 0), urgent: Int(unread?.urgent ?? 0),
+                       waiting: 0)
+    }
+    /// Something waits on the person: the badge in `accent`, else `accent.deep` (W-2).
+    private var needsYou: Bool { !waits.isEmpty || (unread?.addressed ?? 0) > 0 }
 
     /// What waits on the person here, each in the words its row says it in, the first shown.
     /// An ask waits as its row would preview it: "studio: the question".
@@ -31,11 +43,15 @@ struct RoomRow: View {
         VStack(alignment: .leading, spacing: Space.s4) {
             HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
                 Text(name).fontWeight(.semibold).lineLimit(1).truncationMode(.tail)
+                if let mark {
+                    Text(mark).font(Theme.small).fontWeight(.semibold)
+                        .accessibilityIdentifier("room-mark-\(room.id)")
+                }
                 Spacer(minLength: Space.s4)
                 if let latest {
                     Text(RoomTime.words(latest.createdMillis))
                         .font(Theme.small)
-                        .foregroundStyle(waits.isEmpty ? VoxTokens.Colors.textSecondary : VoxTokens.Colors.accent)
+                        .foregroundStyle(count == 0 ? VoxTokens.Colors.textSecondary : VoxTokens.Colors.accent)
                 }
             }
             HStack(alignment: .center, spacing: Space.s8) {
@@ -44,13 +60,14 @@ struct RoomRow: View {
                     .lineLimit(1).truncationMode(.tail)
                     .accessibilityIdentifier("room-preview-\(room.id)")
                 Spacer(minLength: Space.s4)
-                if !waits.isEmpty {
-                    Text("\(waits.count)")
+                if count > 0 {
+                    Text("\(count)")
                         .font(Theme.small).fontWeight(.semibold).monospacedDigit()
                         .foregroundStyle(VoxTokens.Colors.bgBase)
                         .padding(.horizontal, 6).frame(minWidth: 18, minHeight: 18)
-                        .background(Capsule().fill(VoxTokens.Colors.accent))
-                        .accessibilityLabel("\(waits.count) waiting on you")
+                        .background(Capsule().fill(needsYou ? VoxTokens.Colors.accent : VoxTokens.Colors.accentDeep))
+                        .accessibilityLabel(unreadCount > 0 ? "\(count) unread" : "\(count) waiting on you")
+                        .accessibilityIdentifier("room-badge-\(room.id)")
                 }
             }
         }

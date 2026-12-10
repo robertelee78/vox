@@ -158,3 +158,15 @@ extension ThreadSummary {
                              authors: authors, nextAuthor: nil)
     }
 }
+
+/// A room's row marks in a room list (ADR-033 MK-1; the Mac's sidebar row): `@` for an unread
+/// message addressed to this node, `@!` when one is urgent or a Session waits on it; the badge
+/// counts what is unread, else what waits.
+enum RoomMarks {
+    static func mark(addressed: Int, urgent: Int, waiting: Int) -> String? {
+        if waiting > 0 || (addressed > 0 && urgent > 0) { return "@!" }
+        return addressed > 0 ? "@" : nil
+    }
+
+    static func badge(unread: Int, waiting: Int) -> Int { unread > 0 ? unread : waiting }
+}

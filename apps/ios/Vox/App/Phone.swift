@@ -62,6 +62,8 @@ final class Phone: ObservableObject {
     /// How many arrivals the node has told of in each room since it opened: a room on the screen
     /// reads its newest page again when its count moves (`Room/Phone+Room.swift`, H-7).
     @Published var arrivals: [String: Int] = [:]
+    /// Each room's unread state, as the node says it (ADR-028 R-8): its row's mark and count (H-7).
+    @Published var unread: [String: RoomUnread] = [:]
     /// A refusal to show where it was asked for (Make Node, Unlock), in the core's sentence.
     @Published var refusal: String?
     /// While erasing, each room and whether a member has taken its departure (S27).
@@ -134,6 +136,7 @@ final class Phone: ObservableObject {
         offers = []
         latest = [:]
         asks = [:]
+        unread = [:]
         guard let node else { return }
         self.node = nil
         // The fingerprint shown once after making the node is shown again after the unlock: the
