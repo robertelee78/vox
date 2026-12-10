@@ -1499,13 +1499,16 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
 /// 5. Computer one restarts with its approval state saved: nothing is granted again. A fresh
 ///    approval there grants again, and on computer one only.
 ///
-/// Mutants, each red PRODUCT on its own assertion: removed approvals withdrawn nowhere
-/// (`removed_phones_in` empty; claims 1, 2); the removal not set on the approval (claim 1); the
-/// confirmation ignored (claim 1); the group's removal not retiring another computer's approval
-/// (`retired_in` reads the flag only; claim 4); every computer reported applied (claim 2); the
-/// policy write's read baseline ignored (claim 4); the removal not kept across a restart (claim
-/// 5); a fresh approval not naming the removals before it (claim 5); no key change on the loss
-/// of drive (claim 3).
+/// Mutants, each red PRODUCT: removed approvals withdrawn nowhere (`removed_phones_in` empty;
+/// claim 1); the removal not set on the approval (claim 1); the confirmation ignored (claim 1);
+/// the group's removal not retiring another computer's approval (`retired_in` reads the flag
+/// only; claim 4); every computer reported applied (claim 2); the policy write's read baseline
+/// ignored (claim 2, where computer one's policy write withdraws first); a fresh approval not
+/// naming the removals before it (claim 5). The removal not kept (the flag not saved and the
+/// group's removals not read on load) is red at claim 1: a computer commits a change only when its
+/// saved form changes, so an unsaved removal is no removal even before a restart. No key change on the loss of
+/// drive (`note_capability` skipped) is red at claim 2: the phone's own refusal comes from its
+/// key no longer being current, and without the change it says only that the Sessions changed.
 ///
 /// Not shown here: the phone's offer to remove that computer's nodes, which is the iPhone app's
 /// (H-15, H-19); the facts it is made from are the phone's own, as claims 2 and 3 read them.
