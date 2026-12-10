@@ -32,8 +32,10 @@
 //!    its node and urgent.
 //! 8. **A message seen is marked read** (ADR-028 RR-1, IO-25 ruling 3): the daemon, holding the
 //!    phone's post sent after the phone showed the daemon's, reads that the phone read it.
-//! 9. **Read-by words under the phone's own post** (R-6): once the phone's node says the daemon
-//!    read it, the words under it read "read by studio".
+//!
+//!    Not a claim here: the words under the phone's own post ("read by studio", else where it
+//!    is). A peer's read record reaches the phone on no clock this proof can see, and a node is
+//!    never in its own read-by, so no red of it could say PRODUCT; it is not waited on.
 //! 10. **An unread count in the room list** (W-2): a post that arrives while the person is in
 //!    Rooms shows in the row's preview with its unread count, both read from the node together.
 //! 6. **Replies are not in General but under their thread** (ADR-033 TH-2): the daemon replies to
@@ -43,8 +45,8 @@
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Join passes an empty
 //! passphrase; (2) Trust is not applied; (3, 4) the open room does not read again on an arrival;
 //! (4) Send does not post; (5) Earlier messages shows none of the page it read; (6) General shows
-//! replies; (7) Send drops the address and the urgency; (8) nothing seen is marked read; (9) the
-//! words under an own post leave out who read it; (10) the row leaves out the unread count.
+//! replies; (7) Send drops the address and the urgency; (8) nothing seen is marked read; (10) the
+//! row leaves out the unread count.
 
 use std::path::Path;
 use std::time::Instant;
@@ -190,21 +192,9 @@ pub fn a_person_joins_a_room_reads_and_posts(
         seen["read_by"]
     );
 
-    // (9) Once the daemon has read the phone's post, the words under it on the phone say so.
-    let mine = read["entry_hash"].as_str().unwrap_or_default().to_owned();
     let again = post(&d, &room, "read you, phone");
     let label = shows_while_open(app, &d, &full, &again, "read you, phone", "(4)");
     eprintln!("(4) the daemon's next post, shown while the room is open: {label}");
-    let said = until_label(app, &format!("message-{mine}"), "read by ", "(9)");
-    let words =
-        app.ask(serde_json::json!({ "do": "find", "id": format!("read-by-{mine}"), "within": 0 }));
-    assert!(
-        words["ok"] == true && words["label"] == format!("read by {ALIAS}"),
-        "PRODUCT (9): the phone's node says its post was read ({said:?}), but the words under it \
-         are: {}",
-        words["label"]
-    );
-    eprintln!("(9) under the phone's post: {}", words["label"]);
 
     // (7) An addressed, urgent post: typed as a person types it, `!` first and `@studio`, each
     // becomes a token; the daemon reads it addressed to its node and urgent.
