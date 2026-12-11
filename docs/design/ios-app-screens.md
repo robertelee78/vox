@@ -44,7 +44,9 @@ option he chose" is described.
   node name is pre-filled "iphone"; Vox's buttons and cards keep the Mac's style while system
   chrome keeps iOS 27's shapes; Dynamic Type scales every screen; after Remove Phone the phone's
   keyring is left as it is, with an offer to remove that computer's nodes. (His choices about
-  alerts are moot under R14.)
+  alerts are moot under R14.) *(The computer node-list review, its badge and Remove Phone are
+  withdrawn by ADR-057 amendment 3: the phone is a computer, with My Computers as the Mac has
+  it; S12, S13 and S19 are its screens.)*
 - **R4. Files and text.** "the phone should be able to interact over vox, and share files/text
   but no other services sharing or network sharing." (S6, S26)
 - **R5. Room actions.** He chose "Everything the Mac's Room menu has". Creating a room uses
@@ -61,8 +63,8 @@ option he chose" is described.
   alerts. It carries S1–S11 without files, the Room menu, light appearance or QR; computers and
   Sessions (S12, S13, S17–S19) come with final v0.5.0 (IO-19).
 - **R13. Erase tells the rooms first.** He chose: tell the rooms it can reach that this phone is
-  leaving, then erase, and erase anyway if some are unreachable. Computer access is still
-  withdrawn separately with Remove Phone. (S27)
+  leaving, then erase, and erase anyway if some are unreachable. Computer access is withdrawn
+  separately, by Remove Computer on another computer of the group (ADR-057 amendment 3). (S27)
 - **R14. No alerts in v0.5.0.** He chose "Drop background alerts from v0.5.0 now; catch up on open
   only". No push, no background refresh, no local alert, no notification permission request. The
   node never runs in the background (IO-13 unloosened); the app catches up when opened and says
@@ -165,7 +167,7 @@ flowchart TD
     S20 -->|created| S6
     S5 -->|joined| S6
     S4 -->|"a room, always at General"| S6["S6 Room: General"]
-    S4 -->|"You button (badge when a computer waits)"| S10["S10 You"]
+    S4 -->|"You button"| S10["S10 You"]
 
     S6 -->|"Answer on an ask"| S7["S7 Ask thread and answer"]
     S6 -->|"trust offer: Trust…"| S9["S9 Trust a node (sheet)"]
@@ -186,12 +188,13 @@ flowchart TD
     S8 -->|"a member: Trust…"| S9
 
     S10 --> S11["S11 Keyring"]
-    S10 --> S13["S13 Computers"]
+    S10 --> S13["S13 My Computers"]
     S10 -->|"Erase This Phone's Node…"| S27["S27 Erase: tell the rooms, then erase"]
     S27 -->|"erased; rooms not told are named"| S1
-    S13 -->|"Review"| S12["S12 Review a computer's nodes"]
+    S13 -->|"Add Computer: a pasted code"| S12["S12 Review and Trust This Computer"]
+    S12 --> S13
 
-    Removed(["A computer runs Remove Phone"]) --> S19["S19 Removed: what the phone shows"]
+    Removed(["Another computer of the group removes this phone"]) --> S19["S19 Removed, then Retire"]
     S19 --- S13
     S19 --- S18
 ```
@@ -247,7 +250,7 @@ to the people and computers that will trust it (H-6, R7, K-1).
 | Fingerprint card | fingerprint art (5×5) beside the grouped 52 characters, four to a group, five groups to a line, SF Mono | Selectable | K-1, L-9 |
 | QR code | the bare fingerprint as a QR code, dark modules on `text.primary` in dark and on `bg.overlay` in light | For a computer or a person to scan | K-1, R7 |
 | Buttons | Copy Fingerprint · Share… | Copy puts the bare fingerprint on the pasteboard, as `vox id` prints it; Share opens the system share sheet with the same text | K-1 |
-| Hint | People who add this fingerprint to their keyring let you read what they write. | | K-1 |
+| Hint | People who add this fingerprint to their keyring let you read what they write. To steer your computers' agents from this phone, pair it with a computer in You › My Computers. | | K-1, IO-17 |
 | Primary button | Continue | To S4 | |
 
 **Reused.** The fingerprint card (`NodeCard.swift`/`KeyringCard.swift` layout and
@@ -458,7 +461,7 @@ computers, and erasing it (E-4, K-9, R3, R8).
 | Title | You | | |
 | Node | iphone, "Ready", with the fingerprint card, the QR code, **Copy Fingerprint**, **Share…** | | K-1, E-4, R7 |
 | Keyring window | keyring: locked; a trust change will ask for your passphrase · or · keyring: open, 23m left | | K-9 (ADR-042 TR-9 words) |
-| Rows | **Keyring** "4 nodes" · **Computers** "studio: kept current", or a badge "1" and "mini waits for your review" | Push S11, S13 | R3 |
+| Rows | **Keyring** "4 nodes" · **My Computers** | Push S11, S13 | R3, IO-17 |
 | Eyebrow, text | HOW MESSAGES REACH THIS PHONE · the sentence of S8: Vox catches up when it is opened | | H-9, R2, R14 |
 | Version | Vox 0.5.0 (build 17) | | IO-8 |
 | Destructive button, last | **Erase This Phone's Node…** | Opens S27 | R8 |
@@ -483,51 +486,66 @@ There is no Sign Out: the phone holds one node, and Erase is how it is given up 
 
 **Reused.** `Keyring.swift` words and gate. **Adapted.** A list with swipe actions.
 
-### S12. Review a computer's nodes
+### S12. Add Computer: review and Trust This Computer
 
-**Purpose.** Once a computer has approved this phone (H-14), the phone reviews that computer's
-authenticated node names and fingerprints once, and trusts them to read (IO-17, H-15). The
-passphrase is typed here once; the computer's later additions and removals apply without asking
-(R3).
+**Purpose.** The person pastes another computer's pairing code (made by its My Computers' Create
+Pairing Code or by `vox computer pair`); the phone authenticates that computer and shows it, the
+group the pairing makes or joins, and the fixed policy; Trust This Computer approves exactly that
+operation, and the other computer approves it too (IO-17; ADR-035 CT-6–CT-11; ADR-038 FX-2; H-15).
 
-![S12 Review a computer's nodes](ios-app-screens/12-computer-review.svg)
-
-| Element | Words | Does | Governs |
-|---|---|---|---|
-| Title | studio's nodes | | |
-| Lead | studio approved this phone. Its agent nodes now let this phone read and drive their Sessions. Review the nodes studio lists, then trust them to read what you write. | | IO-17 |
-| Computer | studio, its fingerprint card | | IO-17 |
-| Eyebrow | NODES STUDIO LISTS | | |
-| Node row | the name its owner gave it, fingerprint art and grouped fingerprint | | IO-17, H-15, K-3 |
-| What trusting does | Trusting these nodes lets each read what you write in every room you share with it, now and later. They get read only: this phone has no Sessions, so there is nothing on it to drive. studio keeps this list current: a node it adds is trusted, a node it removes is removed, and a replaced fingerprint is a new node. Your aliases are kept. | | IO-17, E-5 |
-| Keyring gate | "Type your identity passphrase to trust studio's nodes." and a secure field; not asked again for studio's later changes | | K-11–K-13, R3 |
-| Buttons | Not Now · Trust These Nodes | | |
-| Result | You now trust studio's 3 nodes. Pending: claude@studio is not Ready on studio yet. | | IO-17 "report incomplete application truthfully" |
-
-**Reused.** The fingerprint card. The Mac's `ComputerTrust.swift` is daemon-to-daemon pairing
-(ADR-035); none of its views fit the phone, and its words are not reused here. **New.** The
-screen.
-
-### S13. Computers
-
-**Purpose.** The computers that have delegated to this phone, the state of each list, and what is
-pending (IO-6, IO-17, H-15, H-16). A computer's approval first shows here and as a badge on You
-(R3).
-
-![S13 Computers](ios-app-screens/13-computers.svg)
+![S12 Add Computer](ios-app-screens/12-add-computer.svg)
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
-| Title | Computers | | |
-| Lead | A computer you approve this phone on lets this phone read and drive its agents' Sessions. Its own app's node is never included. | | IO-17 |
-| Row, approved and reviewed | studio · "3 nodes · kept current" | Push the node list (S12 layout, without the review buttons) | IO-17 |
-| Under it, the list's changes | STUDIO'S LIST, KEPT CURRENT · "added omp@studio · 2 Dec" · "renamed codex-old to codex@studio · 1 Dec" · "claude@studio replaced: shown as a new node · 30 Nov" · "removed …" | | IO-17 |
-| Row, waiting for review | ▲ mini approved this phone · Review its nodes before they can read what you write · **Review** | Push S12 | IO-17, R3 |
-| Row, pending | laptop · "1 change pending: laptop is off; it applies when laptop is back" | | IO-17 |
-| Row, removed | ✕ studio removed this phone (see S19) | | IO-17 |
-| Empty | No computer has approved this phone. To steer a computer's agents from here, approve this phone on that computer with this phone's fingerprint (You). | | H-14 |
+| Eyebrow, field | ADD COMPUTER · "Or use a code from your other computer" · field "Pairing code" | Takes a pasted code | IO-17 |
+| Button | Review Computer | Reads the code and authenticates the computer behind it | CT-6, CT-7 |
+| State | This computer is waiting for pairing. | | CT-9 |
+| Eyebrow, identity | COMPUTER TO ADD · its name (studio), its fingerprint, "Installation …" | | CT-7 |
+| Operation | Operation: the exact operation approved | | CT-7 |
+| Group | Creates a new computer group. · or · Joins existing computer group: the group | | CT-11 |
+| Policy | the core's sentence: "Every managed node can read every other managed node. Each computer's selected personal node can drive the non-personal nodes. Earlier individual grants are replaced by this policy; there are no per-node exceptions. Pairing does not join rooms or change repository bindings." | | CT-3, FX-3 |
+| Lead, primary button | Confirm this computer and the permissions above. · **Trust This Computer** | Approves this operation | CT-8 |
+| After approving | Approved here. Confirm on studio (fingerprint) to continue. · Both computers approved. Waiting for applied confirmation. · Your approval has been sent and cannot be withdrawn here. You can leave this screen while pairing finishes. | | CT-8, CT-9 |
+| Expired | This pairing code expired before both computers approved. Cancel it and create a new one. | | CT-6 |
+| Cancel | **Cancel Pairing** · "Leaving this screen leaves the pairing pending. Cancel Pairing cancels this unused code." | Cancels the pairing here | CT-6 |
+| A code from another group | Authenticated computer in a different group, its identity, "Current group: … Proposed group: …", **Keep Current Group and Close This Review** | Closes the review here | CT-11 |
+| Refusal | the core's sentence, `✕` in `danger` | | E-7 |
+| Scan | none until H-37: its scanner is to hand the code it reads to the same review (`ComputersModel.review(code:)`) | | H-37 |
 
-**New.** The screen.
+**Reused.** `ComputerTrust.swift`'s pairing words. **Adapted.** The Mac's copy-command buttons for
+the other computer's approval are not on the phone.
+
+### S13. My Computers
+
+**Purpose.** This phone is a computer (IO-17): My Computers shows it by its name, its group's
+computers with each one's application of the policy and what is known of reaching it, this
+phone's pairing code, and Remove Computer, as the Mac's My Computers sheet does (H-15).
+
+![S13 My Computers](ios-app-screens/13-my-computers.svg)
+
+| Element | Words | Does | Governs |
+|---|---|---|---|
+| Title | My Computers | | |
+| State | `vox computer status`'s sentence: "This computer is not in a group." · "This computer is in a group with studio, laptop." · "This computer is waiting for pairing." · "This computer approved pairing; the other approval has not arrived." · "This computer needs your pairing approval." · "This computer is in a group; application is still pending." · "This computer was removed from its group." | | CT-9 |
+| This computer | THIS COMPUTER · the device's name as iOS gives it to the app (given once, when the phone's computer is made; there is no rename), its fingerprint and installation | | IO-17 |
+| Lead, policy | Computer trust covers this Vox installation and its nodes. · the core's policy sentence (S12) | | CT-3 |
+| Create Pairing Code | "Individual node trust is active until you approve computer trust." (in no group) or "Add another computer to My Computers. Existing members will learn about it when they reconnect." · **Create Pairing Code** | Makes one expiring code | CT-6 |
+| The code | "On your other computer, open My Computers and paste this pairing code." · the code in SF Mono, selectable · **Copy Pairing Code** · **Copy Terminal Command** · "For a computer without the app, paste the terminal command into its own terminal." · "Expires at 14:32." · **Cancel Pairing** | Copy puts the code, or `vox computer pair <code>`, on the pasteboard; Cancel cancels the unused code, which the other computer is then refused: "computer pairing code expired, cancelled, or unknown; no new trust was established" | CT-6 |
+| Add Computer | S12 | | |
+| Eyebrow, cards | ENROLLED COMPUTERS · one card per computer, this one included: its name and fingerprint; "Application confirmed" or "Awaiting application confirmation"; "Connectivity: this computer", "Connectivity: current reachability unknown", "Connectivity: exchange in progress; current reachability unknown" or "Connectivity: last exchange failed; current reachability unknown"; **Remove Computer** (**Remove This Computer** on this phone's own card) | Remove opens the removal review | CT-9, CT-15, CT-16 |
+| Removal review (sheet) | Remove Computer? · "Remove studio (fingerprint) and all trust in its nodes, including individual grants made before pairing?" · its nodes · ROOMS: ● Evict from these rooms ○ Keep their memberships · a row per room: "codex@studio in room vox-dev: evict from this room." (or "ask the creator or an admin to remove this member", "check membership and authority when this room opens", "keep membership") · "Only the room creator can readmit an evicted member." · "Offline computers remain pending until they apply this removal. Data already received is not erased." · "This computer cannot be added back to this group. To put it in a group with any remaining computer again, both must leave and retire this group, then pair into a new group; computers that stay here will no longer share computer trust with them." · **Remove Computer** · **Cancel** | Removes with exactly the rooms and frontier shown; if they changed, the removal is refused and reviewed again. The choice is one for every room the review lists, as `vox computer remove --keep-rooms` takes it | CT-16–CT-18, CJ-10, CJ-12 |
+| Removed computers | REMOVED COMPUTERS · each one · "Computer studio removed; room memberships kept." · a room still waiting, in `vox computer status`'s words without its command: "Room vox-dev, node codex@studio: removal pending; it resumes when this room can proceed." · "Removal stops new read and drive access when each remaining computer applies it. Unreachable computers remain pending; already received data is not erased. Rejoining requires a new approval. You can deliberately trust an individual node afterward." | | CT-18 |
+| Not shown | the core's lines that tell a terminal to unlock this phone's own node ("run vox node unlock …"): its one node is open whenever this screen is | | IO-13 |
+| Waits | Reading computer trust… · Working… while an action runs | | |
+| Refusal | the core's sentence, `✕` in `danger` | | E-7 |
+
+A lock clears what My Computers shows and the code being pasted; nothing of it is kept in the
+navigation path (IO-13).
+
+**Reused.** `ComputerTrust.swift`'s words for pairing, removal and retirement; its application and
+connectivity words are shared with it (`apps/shared/ComputerWords.swift`). **Not on the phone.**
+The Mac's node diagnostics, binding transfers and group replacement. **New.** The state sentence,
+in `vox computer status`'s words.
 
 ### S17. Sessions waiting
 
@@ -576,24 +594,26 @@ five controls of IO-19 (read the transcript is the fifth), and no others (H-19).
 button. Its `/`-prefix routing to a slash command is not used: the phone sends every prompt as
 text (R9).
 
-### S19. Removed: what the phone shows after Remove Phone
+### S19. Removed, then Retire
 
-**Purpose.** When any paired computer runs Remove Phone (H-16), the phone learns it the next time
-it reaches one of them, and says what changed (IO-17, H-16). If the phone was lost, nobody may
-see this; it is drawn for the case where the person removed a phone they still hold.
+**Purpose.** When another computer of the group removes this phone (CT-16), My Computers says so
+once the phone hears it, which is while the app is open (IO-10). The phone cannot join that group
+again (CT-17); retiring the old group here keeps its computer and node identities, local data and
+signed history and removes the grants that group covered, after which it may pair into a new
+group (IO-17, amendment 3 (c) 4).
 
 ![S19 Removed](ios-app-screens/19-removed.svg)
 
 | Where | Words | Governs |
 |---|---|---|
-| Computers (S13), the removed computer's row | ✕ studio removed this phone on 7 Dec at 14:02. | IO-17 |
-| Under it | Its nodes and every computer studio is paired with no longer let this phone read or drive. Live drive stopped, and Session keys were changed. Approving this phone again needs a fresh approval on a computer. What this phone already read stays here. | IO-17, SC-2b, E-5 |
-| Applied versus pending | Applied on: studio, laptop. Pending: mini is off; it applies when mini is back. (from what the phone observes; "Not known yet" when it has not heard) | IO-17, K-21 |
-| This phone's own keyring | Your keyring still trusts studio's 3 nodes, so they can still read what you post in rooms you share. **Remove studio's Nodes from Your Keyring…** (passphrase gate) | K-6, K-11, R3 |
-| A Session that was open | its tab disappears from the tab row (CL-3); if open on screen, "You no longer have drive for this Session: studio removed this phone." and the composer and cards are gone | SC-2b, CL-3 |
-| Rooms | unchanged: room membership is separate; nothing is evicted | IO-17 |
+| My Computers' state | This computer was removed from its group. | CT-16 |
+| Under it | This computer was removed from its previous group. Review the remaining local retirement before starting a fresh pairing. · the grants it covers, one per line, in the core's words · **Review Local Retirement…** | CT-17 |
+| Confirmation | Finish Local Group Retirement? · "Retire the old group and its covered local grants? Identities, data and signed history remain. Unreachable computers may retain access and data." · **Retire Group Locally** · Cancel | CT-17 |
+| After | This computer is not in a group. · "Individual node trust is active until you approve computer trust." · **Create Pairing Code** | CT-6 |
+| A Session that was open | its tab disappears from the tab row once the agent's computer applied the removal (CL-3) | SC-2b, CL-3 |
+| Rooms | membership is separate: the computer that removed the phone chose to evict its node from the rooms the removal reviewed, or keep it there | CJ-10 |
 
-**New.** The screen state.
+**Reused.** `ComputerTrust.swift`'s retirement words; the state sentence is `vox computer status`'s.
 
 ### S20. New room
 
@@ -756,7 +776,7 @@ not be told, and say which (R13).
 | Element | Words | Governs |
 |---|---|---|
 | Confirmation title | Erase node iphone from this iPhone? | R8 |
-| Effect | Vox first tells every room it can reach that this phone is leaving, then deletes the node's identity, its keyring, its rooms and every message and file in them from this iPhone, whether or not every room could be told. There is no backup, and once it starts it cannot be stopped or undone. Members keep what you posted. People who trust this node should remove it from their keyrings. | E-5, K-8, R13 |
+| Effect | Vox first tells every room it can reach that this phone is leaving, then deletes the node's identity, its keyring, its rooms and every message and file in them from this iPhone, whether or not every room could be told. There is no backup, and once it starts it cannot be stopped or undone. Members keep what you posted. Your computers keep listing this phone in My Computers, its reachability unknown, and keep its access until you remove it there with Remove Computer. People who trust this node should remove it from their keyrings. | E-5, K-8, R13, IO-24 |
 | Buttons | Cancel · Erase This Phone's Node (destructive) | |
 | Telling the rooms | title **Erasing node iphone**; "Telling your rooms this phone is leaving…"; one row per room: "✓ family: told" when a member received the leave, "vox-dev: telling…", "✕ garden: could not be told; no member was reached" once the leave's bound has passed | R13, ADR-049 LE-1–LE-4 |
 | Erasing | Erasing node iphone… | |
@@ -863,11 +883,11 @@ Nearby Now**.
 | `Commands.swift` Room menu, `RoomForm`, `RenameSheet`, `RetentionSheet`, `AdminsSheet`, `LeaveSheet`, `EndRoomSheet` | Items and words reused; sheets adapted to iOS sheets and confirmation dialogs |
 | `Network.swift` `RoomAnchorSearch` | Given anchors and preview reused; nearby search dropped (IO-14) |
 | `RootView.swift` (welcome, new node, unlock) | Words adapted to a phone's single node |
-| `ComputerTrust.swift` | Not reused: it is daemon-to-daemon computer pairing (ADR-035), which the phone does not do |
+| `ComputerTrust.swift` | Adapted: My Computers (S12, S13, S19) shows the same records with its words for pairing, removal and retirement; its application and connectivity words are one copy in `apps/shared/ComputerWords.swift`, used by both apps |
 | `RoomAsk.swift` | Not reused: it is the "which room is this repo in?" dialog (ADR-031 RM), which a phone never meets. The ask of H-8 is an agent-comms `ask` message, new on the phone |
 | `RoomPause.swift`, `Commands.swift` `RoomMembershipSheet`, `Network.swift` `RoomAnchorEditor` | Words and order reused in sheets (S29–S31), without nearby search |
 | `Notify.swift` | Not reused: the phone shows no alert of any kind (R14) |
-| New on the phone | privacy cover; QR show and scan; the ask card and answer composer; the read-only service card; the catch-up sentence; Computers and computer review; the Removed state; the phone's serving sentence; Erase, with its room-by-room leave |
+| New on the phone | privacy cover; QR show and scan; the ask card and answer composer; the read-only service card; the catch-up sentence; My Computers' state sentence; the phone's serving sentence; Erase, with its room-by-room leave |
 
 ## Light appearance
 

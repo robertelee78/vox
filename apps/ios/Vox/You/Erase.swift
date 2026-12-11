@@ -27,8 +27,10 @@ struct EraseButton: View {
     static let effect = "Vox first tells every room it can reach that this phone is leaving, then "
         + "deletes the node's identity, its keyring, its rooms and every message and file in them "
         + "from this iPhone, whether or not every room could be told. There is no backup, and once "
-        + "it starts it cannot be stopped or undone. Members keep what you posted. People who "
-        + "trust this node should remove it from their keyrings."
+        + "it starts it cannot be stopped or undone. Members keep what you posted. Your computers "
+        + "keep listing this phone in My Computers, its reachability unknown, and keep its access "
+        + "until you remove it there with Remove Computer. People who trust this node should "
+        + "remove it from their keyrings."
 }
 
 /// Erasing (S27): each room, told or still being told, then the erase itself.

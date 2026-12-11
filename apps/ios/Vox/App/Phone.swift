@@ -53,6 +53,9 @@ final class Phone: ObservableObject {
     @Published private(set) var fingerprint = ""
     /// The rooms the node holds, while it is open.
     @Published private(set) var rooms: [Room] = []
+    /// Moves each time the node opens or stops: a screen's read begun under one generation is
+    /// not shown under another, and a screen clears what it shows when it moves (IO-13; H-7).
+    @Published private(set) var generation = 0
     /// A refusal to show where it was asked for (Make Node, Unlock), in the core's sentence.
     @Published var refusal: String?
     /// While erasing, each room and whether a member has taken its departure (S27).
@@ -128,6 +131,7 @@ final class Phone: ObservableObject {
 
     private func stop() async {
         rooms = []
+        generation += 1
         guard let node else { return }
         self.node = nil
         // The fingerprint shown once after making the node is shown again after the unlock: the
@@ -139,6 +143,7 @@ final class Phone: ObservableObject {
 
     private func adopt(_ node: VoxNode) {
         self.node = node
+        generation += 1
         fingerprint = node.fingerprint()
         node.subscribe(listener: Heard(phone: self))
         // H-2 (IO-4): `VoxNetworkObserver.start(node: node)` is to start here once it is on the

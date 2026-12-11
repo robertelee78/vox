@@ -184,6 +184,9 @@ mod watchdog;
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
 
+#[path = "phone_app/computers.rs"]
+mod computers;
+
 // The port forwards the iOS journey moves its node between, and what they are built on.
 #[path = "support/port_forward.rs"]
 mod port_forward;
@@ -4228,6 +4231,8 @@ impl Drop for PhoneApp {
 ///    daemon then posts a message; once its read holds it with the room folded, its roster no
 ///    longer names the phone. Nothing of the node is left in the app's container (no hidden
 ///    copy), and Make Node then makes a node with another fingerprint, in no room.
+/// 6. **My Computers** (H-15, IO-17; S12, S13, S19): the leg in `phone_app/computers.rs`, which
+///    says its claims and their mutants, run last with the node made after the erase.
 ///
 /// The daemon's departure evidence is its roster, not `vox room read`: `room read` prints messages
 /// and, with `--notices`, only renames and retention changes (`notice_value`,
@@ -4447,4 +4452,7 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     );
     app.tap("node-ready-continue", "a node made afterwards");
     app.see("rooms-empty", "a node made afterwards");
+
+    // (6) My Computers.
+    computers::the_phone_is_one_of_my_computers(&mut app, &d, &watch, &link, &again, tmp.path());
 }

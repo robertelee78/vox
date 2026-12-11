@@ -13,6 +13,11 @@ struct You: View {
                     .font(Theme.title)
                     .accessibilityIdentifier("you-node")
                 FingerprintView(fingerprint: phone.fingerprint)
+                NavigationLink(value: Screen.computers) {
+                    Text("My Computers")
+                }
+                .buttonStyle(VoxButtonStyle())
+                .accessibilityIdentifier("computers-open")
                 Text(Self.version).secondaryText().accessibilityIdentifier("you-version")
                 EraseButton(phone: phone)
             }
