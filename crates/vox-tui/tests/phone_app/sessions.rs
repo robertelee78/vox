@@ -303,13 +303,14 @@ pub fn a_person_steers_a_session_from_the_phone(
         if reached == "session-beginning" && prompt && first {
             eprintln!("(2) Earlier entries reached the Session's opening, its prompt and first reply shown");
             // (10) Details: the Bash call's step, the first folded step from the opening, shows
-            // its output when its Details is opened.
+            // its whole output when its Details is opened. Its folded line says the output's first
+            // line only ("Bash: ls → a.txt"), so the second, b.txt, is the Details' alone.
             app.tap("Details", "(10) the Bash step's Details");
             let output =
-                app.ask(serde_json::json!({ "do": "labeled", "text": "a.txt", "within": 0 }));
+                app.ask(serde_json::json!({ "do": "labeled", "text": "b.txt", "within": 0 }));
             assert!(
                 output["ok"] == true,
-                "PRODUCT (10): the Bash step's Details, opened, does not show its output a.txt"
+                "PRODUCT (10): the Bash step's Details, opened, does not show its output's b.txt"
             );
             eprintln!("(10) the Bash step's Details shows {}", output["label"]);
             break;
