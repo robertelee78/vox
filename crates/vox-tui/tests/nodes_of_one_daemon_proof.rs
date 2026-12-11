@@ -7085,18 +7085,34 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
 
     offline_for_enrollment(&c, "selection observer");
     computer(&a, &["personal", "new-personal"]);
-    assert!(
-        wait_until(Duration::from_secs(30), || has(
-            &ring(&b, "worker"),
-            &new,
-            true
-        ) && has(
-            &ring(&b, "worker"),
-            &old,
-            false
-        )),
-        "PRODUCT: personal selection did not move drive from old to new"
-    );
+    // The last answer is kept, so a red says whether it saw a wrong keyring or none at all.
+    let mut answer = (false, String::new(), String::new());
+    let moved = wait_until(Duration::from_secs(30), || {
+        answer = b.run(&["trust", "list", "--node", "worker"], "");
+        answer.0 && has(&answer.1, &new, true) && has(&answer.1, &old, false)
+    });
+    if !moved {
+        let (ok, out, err) = &answer;
+        assert!(
+            !err.contains("is applying a new computer trust revision"),
+            "CANNOT MEASURE: worker's keyring was still being applied when the wait ended, so whether the personal selection moved drive was not seen: {out}{err}"
+        );
+        assert!(
+            *ok,
+            "PRODUCT: worker's effective keyring unavailable: {out}{err}"
+        );
+        let row = |fp: &str| {
+            out.lines()
+                .find(|line| line.contains(fp))
+                .unwrap_or("no row")
+                .to_owned()
+        };
+        panic!(
+            "PRODUCT: personal selection did not move drive from old to new; worker lists new-personal as {:?} and old-personal as {:?}",
+            row(&new),
+            row(&old)
+        );
+    }
     let pending = computer(&a, &["status"]);
     assert!(
         pending["applications"]
