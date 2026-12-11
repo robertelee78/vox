@@ -4187,11 +4187,16 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     d.run(&["room", "post", &room, marker], "");
     signal("-CONT");
     writeln!(to_reader, "0 0 {session} {marker}").unwrap();
-    // Each app may take as many turns as recovering every line takes at most: one inventory turn
-    // per page of positions, twice, and one record turn per line (as H-27's proof counts them).
-    let rounds = {
+    // Each app may take as many rounds as recovering the `n` entries it is told to hold, as the
+    // daemon reads them when that app starts, takes at most (ADR-018 §8): one inventory turn per
+    // page of positions (`PRIVATE_PAGE_RECORDS`) and one record turn per record, since a records
+    // request carries one pending locator (`private_session.rs`), with the margin H-27's proof
+    // gives the same bound (`a_session_is_sealed_to_drive_proof.rs`). A round's own step adds no
+    // debt: the app takes no further turn until it shows that step. The late app is told the
+    // transcript after the driver's rounds, so its bound counts them.
+    let budget = |n: usize| {
         use vox_core::node::channel::PRIVATE_PAGE_RECORDS;
-        2 * (cli.len() + 2).div_ceil(PRIVATE_PAGE_RECORDS) + cli.len() + 2
+        2 * (n + 2).div_ceil(PRIVATE_PAGE_RECORDS) + n + 2
     };
     // Each app is told the Session as the daemon reads it then: a round adds a step.
     writeln!(to_driver, "1 {} {session} {marker}", cli.len()).unwrap();
@@ -4200,7 +4205,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         &driver_seen,
         &mut to_driver,
         (&append, "driver"),
-        rounds,
+        budget(cli.len()),
     );
     let cli_driver = cli_now();
     writeln!(to_late, "1 {} {session} {marker}", cli_driver.len()).unwrap();
@@ -4209,7 +4214,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         &late_seen,
         &mut to_late,
         (&append, "late"),
-        rounds,
+        budget(cli_driver.len()),
     );
     let cli_late = cli_now();
     let reader = shown(
@@ -4217,7 +4222,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         &reader_seen,
         &mut to_reader,
         (&append, "reader"),
-        rounds,
+        0,
     );
     drop(asking);
     eprintln!(
