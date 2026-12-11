@@ -7013,6 +7013,9 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
         true,
     );
     offline_for_enrollment(&c, "removal observer");
+    // `moving` is in no room and is locked across the removal (#1703).
+    let (ok, out, err) = a.run(&["node", "lock", "moving"], "");
+    assert!(ok, "PRODUCT (staging): lock moving: {out}{err}");
     let status = computer(&a, &["status"]);
     computer(
         &a,
@@ -7045,10 +7048,41 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
                 .any(|v| v["computer"]["fingerprint"] == c_id && v["confirmed"] == false),
         "PRODUCT: removal/remaining offline application was not shown truthfully: {pending}"
     );
-    // #1703: once this computer has applied the removal, its status tells a person to unlock
-    // none of its nodes: all are Ready, and `moving` is in no room, so only the removed-computer
-    // offer capture's own retry settles it. Mutant: that capture tried once, as before: red
-    // PRODUCT.
+    // #1703: a locked node is told to unlock, and only it. Judged once no unlock line names a
+    // Ready node of this computer: by then their captures have run, and a capture that ran for
+    // the locked node too would have taken its line. Mutant: the retry not guarded on an
+    // unlocked node: red PRODUCT.
+    let unlock_lines = |pending: &serde_json::Value| -> Vec<String> {
+        pending.as_array().map_or_else(Vec::new, |pending| {
+            pending
+                .iter()
+                .filter_map(|line| line.as_str())
+                .filter(|line| line.contains("run vox node unlock"))
+                .map(str::to_owned)
+                .collect()
+        })
+    };
+    let mut told = serde_json::Value::Null;
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, || {
+            told = computer(&a, &["status"])["pending_nodes"].clone();
+            unlock_lines(&told)
+                .iter()
+                .all(|line| !line.contains(&old) && !line.contains(&new))
+        }),
+        "CANNOT MEASURE: status kept telling Ready nodes to unlock within its bound, so the locked node's line cannot be judged: {told}"
+    );
+    assert!(
+        unlock_lines(&told)
+            .iter()
+            .any(|line| line.contains(&format!("run vox node unlock fp:{moving}"))),
+        "PRODUCT: the locked node `moving` is not told to unlock: {told}"
+    );
+    ready(&a, "moving");
+    // #1703: once `moving` is unlocked and this computer has applied the removal, its status
+    // tells a person to unlock none of its nodes: all are Ready, and `moving` is in no room, so
+    // only the removed-computer offer capture's own retry settles it. Mutant: no retry, the
+    // capture made only when a live policy is applied: red PRODUCT.
     assert!(
         wait_until(CHANGE_SHOWN_WITHIN, || computer(&a, &["status"])["applications"]
             .as_array()
@@ -7058,15 +7092,10 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
         "CANNOT MEASURE: this computer never showed its own application of the removal confirmed: {}",
         computer(&a, &["status"])
     );
-    let mut told = serde_json::Value::Null;
     assert!(
         wait_until(RETURN_WITHIN, || {
             told = computer(&a, &["status"])["pending_nodes"].clone();
-            told.as_array().is_some_and(|pending| {
-                !pending
-                    .iter()
-                    .any(|line| line.as_str().is_some_and(|l| l.contains("run vox node unlock")))
-            })
+            told.as_array().is_some() && unlock_lines(&told).is_empty()
         }),
         "PRODUCT: this computer applied the removal and its nodes are Ready, yet its status still tells a person to unlock one: {told}"
     );
