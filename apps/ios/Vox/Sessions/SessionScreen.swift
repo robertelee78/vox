@@ -144,6 +144,8 @@ struct SessionScreen: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("session-coverage")
             }
+        } else if let failure {
+            StateMark(kind: .danger, words: failure).accessibilityIdentifier("session-failure")
         } else {
             Text("Loading…").secondaryText().accessibilityIdentifier("session-loading")
         }
@@ -213,6 +215,7 @@ struct SessionScreen: View {
             guard generation == phone.generation else { return }
             session = found
             missing = found == nil
+            failure = nil
         } catch {
             guard generation == phone.generation else { return }
             failure = sentence(error)
