@@ -20,7 +20,7 @@ pub struct Share {
 impl Share {
     pub fn new(folder: bool) -> Self {
         use sha2::Digest as _;
-        let bytes: Vec<u8> = (0..128 * 1024).map(|i| (i * 97 >> 3) as u8).collect();
+        let bytes: Vec<u8> = (0..128 * 1024).map(|i| ((i * 97) >> 3) as u8).collect();
         let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
         let listener = TcpListener::bind("127.0.0.1:0").expect("APPARATUS: share listener");
         listener.set_nonblocking(true).unwrap();
