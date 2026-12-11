@@ -144,6 +144,73 @@ func unmeasured(_ node: VoxNode, _ line: String) async -> Never {
     exit(3)
 }
 
+// #1666: stop while get is receiving, then restart in this same Swift consumer.
+if args.count == 6 && args[5] == "--interrupted-pull" {
+    do {
+        func next() async -> String {
+            await Task.detached { readLine() ?? "" }.value
+        }
+        let identity = try Passphrase(bytes: Data("harness identity".utf8))
+        var node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+        say("FP \(node.fingerprint())")
+        let room = try await node.joinRoom(link: link, passphrase: try Passphrase(bytes: Data(roomPassphrase.utf8)))
+        try await node.trust(fingerprint: daemon, name: "daemon", passphrase: identity)
+        if let last = try await unposted(node, room, "ready for interrupted pull") {
+            await unmeasured(node, "RESTART unmeasured: \(last)")
+        }
+        say("RESTART_READY \(room)")
+        for _ in 0..<2 {
+            let offered = await next()
+            if let last = try await unshown(node, room, offered) {
+                await unmeasured(node, "PULL_START \(offered) unmeasured: offer not shown: \(last)")
+            }
+            let receiver = node
+            let pulling = Task.detached {
+                do {
+                    return try await receiver.get(room: room, entry: offered)
+                } catch {
+                    FileHandle.standardError.write(Data("initial get ended: \(error)\n".utf8))
+                    throw error
+                }
+            }
+            say("PULL_START \(offered) ready")
+            _ = await next() // the proof has observed the incomplete file
+            await node.stop()
+            _ = await pulling.result
+            say("PULL_STOPPED \(offered)")
+            _ = await next() // the server now permits a complete transfer
+            node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+            for _ in 0..<240 where !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
+            if !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
+                await unmeasured(node, "FIRST_REPULL \(offered) unmeasured: room did not reopen")
+            }
+            // Exactly one call; AlreadyExists must be a product red.
+            let path = try await node.get(room: room, entry: offered)
+            say("FIRST_REPULL \(offered) \(path)")
+            for _ in 0..<2 {
+                let corrupt = await next()
+                if let last = try await unshown(node, room, corrupt) {
+                    await unmeasured(node, "VERIFICATION \(corrupt) unmeasured: corrupt offer not shown: \(last)")
+                }
+                do {
+                    let taken = try await node.get(room: room, entry: corrupt)
+                    say("VERIFICATION \(corrupt) kept \(taken)")
+                } catch {
+                    say("VERIFICATION \(corrupt) refused \(error)")
+                }
+            }
+        }
+        await node.stop()
+        say("DONE")
+        exit(0)
+    } catch {
+        say("ERROR FIRST_REPULL \(error)")
+        exit(1)
+    }
+}
+
 // The same app, opened again on the same data directory.
 if args.count == 6 {
     do {
