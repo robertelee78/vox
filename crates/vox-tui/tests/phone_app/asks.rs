@@ -16,10 +16,13 @@
 //! 3. **Answering keeps the ask and its thread in view**: Answer on A, in R's thread past its first
 //!    window, opens the answer composer there, with A's card, F before it and the thread's first
 //!    reply all still on the screen.
-//! 4. **Answering posts a typed answer in reply to that ask**: the person types and sends; the
+//! 4. **Cancelling an answer keeps the thread**: ✕ gives the thread its reply composer back, with
+//!    A's card still on the screen.
+//! 5. **Answering posts a typed answer in reply to that ask**: the person types and sends; the
 //!    daemon's own `vox room read --json` shows an `answer` by the phone's node whose `re` is A,
-//!    in R's thread. The phone's card, read through to the answer, then reads "answered by you".
-//! 5. **The mark clears**: Send gives the field back empty only once the answer is posted and the
+//!    in R's thread. Once the thread shows the answer's own row, A's card quotes it, "answered by
+//!    you at …".
+//! 6. **The mark clears**: Send gives the field back empty only once the answer is posted and the
 //!    room's asks are read again after it (`Phone.answer`); from then the room's row says nothing
 //!    waits on the person.
 //!
@@ -31,10 +34,10 @@
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (2) an ask to another member
 //! marks the room (`asks_for_you` keeps every ask); (3) Answer in a thread opens the thread
 //! afresh at its first window rather than answering in place (`answer: nil`); earlier, Answer
-//! opening the thread the ask starts (`root: message.id`) was red here too; (4) the answer is
-//! posted as a plain message
-//! (`Phone.answer` calls `post(room:text:)`); (5) an answer does not clear the room's asks
-//! (`readAsks` keeps an ask once counted).
+//! opening the thread the ask starts (`root: message.id`) was red here too; (4) ✕ leaves the
+//! thread (`cancel: { dismiss() }`); (5) the answer is posted as a plain message (`Phone.answer`
+//! calls `post(room:text:)`), and, apart, the card quotes no answer (`kind == "answered"`); (6) an
+//! answer does not clear the room's asks (`readAsks` keeps an ask once counted).
 
 use std::time::{Duration, Instant};
 
@@ -150,15 +153,32 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
     }
     eprintln!("(3) answering keeps the ask and its thread in view");
 
-    // (4) Send; the daemon reads a typed answer to that ask, in its thread.
-    app.type_in("answer-field", ANSWER, "(4) the answer");
-    app.tap("answer-send", "(4) Send");
-    let given_back = until_value(app, "answer-field", "(4) Send done", |v| v != ANSWER);
+    // (4) ✕ gives up answering: the reply composer is back, on the thread, the ask still shown.
+    app.tap("answer-cancel", "(4) cancel answering");
+    app.see("composer-field", "(4) the reply composer");
+    let kept =
+        app.ask(serde_json::json!({ "do": "find", "id": format!("ask-{mine}"), "within": 0 }));
+    assert!(
+        kept["ok"] == true,
+        "PRODUCT (4): cancelling the answer left the thread: the reply composer shows, the ask \
+         {FOR_PHONE:?} does not; screen: {}",
+        kept["screen"]
+    );
+    eprintln!(
+        "(4) cancelling keeps the thread and the ask: {}",
+        kept["label"]
+    );
+    app.tap(&format!("ask-answer-{mine}"), "(5) Answer again");
+
+    // (5) Send; the daemon reads a typed answer to that ask, in its thread.
+    app.type_in("answer-field", ANSWER, "(5) the answer");
+    app.tap("answer-send", "(5) Send");
+    let given_back = until_value(app, "answer-field", "(5) Send done", |v| v != ANSWER);
     let read = daemon_reads(app, d, room);
     let env = &read["envelope"];
     assert!(
         read["author"] == phone_fp && env["type"] == "answer" && env["re"] == mine.as_str(),
-        "PRODUCT (4): the daemon read the phone's answer as {}, re {}, by {}: not an answer by \
+        "PRODUCT (5): the daemon read the phone's answer as {}, re {}, by {}: not an answer by \
          the phone's node to the ask {mine}: {read}",
         env["type"],
         env["re"],
@@ -166,28 +186,42 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
     );
     assert!(
         env["thread"] == root.as_str(),
-        "PRODUCT (4): the phone's answer to {mine} is not in the thread of {root}, the ask's: \
+        "PRODUCT (5): the phone's answer to {mine} is not in the thread of {root}, the ask's: \
          {read}"
     );
     let answer = read["entry_hash"].as_str().unwrap_or_default();
-    let said = app.see(&format!("ask-answered-{answer}"), "(4) the ask answered");
-    assert!(
-        said.starts_with("answered by you at") && said.contains(ANSWER),
-        "PRODUCT (4): once answered, the ask's card says {said:?}"
+    // The answer's own row and the card's quote come from the same rows the thread shows.
+    app.see(
+        &format!("message-{answer}"),
+        "(5) the answer's row in the thread",
     );
-    eprintln!("(4) the daemon's `vox room read` shows the answer to {mine}: {read}");
+    let quoted = app.ask(
+        serde_json::json!({ "do": "find", "id": format!("ask-answered-{answer}"), "within": 0 }),
+    );
+    let said = quoted["label"].as_str().unwrap_or_default();
+    assert!(
+        quoted["ok"] == true && said.starts_with("answered by you at") && said.contains(ANSWER),
+        "PRODUCT (5): the thread shows the answer's row, and the ask's card quotes it as {said:?} \
+         ({})",
+        if quoted["ok"] == true {
+            "shown"
+        } else {
+            "not shown"
+        }
+    );
+    eprintln!("(5) the daemon's `vox room read` shows the answer to {mine}: {read}");
 
-    // (5) Send gave the field back: the asks were read after the answer. The
+    // (6) Send gave the field back: the asks were read after the answer. The
     // room's row, read once, must not count it.
     app.act("back");
     app.act("back");
-    let cleared = app.see(&row, "(5) the room's row");
+    let cleared = app.see(&row, "(6) the room's row");
     assert!(
         !cleared.contains(WAITING),
-        "PRODUCT (5): the phone answered the ask (Send gave the field back as {given_back:?}), \
+        "PRODUCT (6): the phone answered the ask (Send gave the field back as {given_back:?}), \
          and the room's row still says {cleared:?}"
     );
-    eprintln!("(5) the room's row, answered: {cleared}");
+    eprintln!("(6) the room's row, answered: {cleared}");
 }
 
 /// `text` posted by the daemon's node with `extra` flags, from the session [`SESSION`], as a
@@ -333,11 +367,11 @@ fn daemon_reads(app: &mut PhoneApp, d: &Daemon, room: &str) -> serde_json::Value
     let refused = app.ask(serde_json::json!({ "do": "find", "id": "answer-refusal" }));
     assert!(
         refused["ok"] != true,
-        "PRODUCT (4): the phone refused to send the answer: {}",
+        "PRODUCT (5): the phone refused to send the answer: {}",
         refused["label"]
     );
     panic!(
-        "CANNOT MEASURE (4): the phone sent its answer with no refusal, and the daemon's `vox \
+        "CANNOT MEASURE (5): the phone sent its answer with no refusal, and the daemon's `vox \
          room read` had not shown it within {}s",
         TIMEOUT.as_secs()
     );

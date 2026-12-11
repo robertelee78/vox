@@ -14,7 +14,8 @@ struct AnswerComposer: View {
     let asker: String?
     /// The answer was sent.
     let sent: () -> Void
-    @Environment(\.dismiss) private var dismiss
+    /// ✕: answering is given up.
+    let cancel: () -> Void
     @State private var text = ""
     @State private var sending = false
     @State private var refusal: String?
@@ -27,7 +28,7 @@ struct AnswerComposer: View {
                 Text(asker.map { "Answering \($0)" } ?? "Answering")
                     .font(Theme.small).secondaryText()
                 Spacer(minLength: Space.s4)
-                Button { dismiss() } label: { Image(systemName: "xmark") }
+                Button { cancel() } label: { Image(systemName: "xmark") }
                     .accessibilityLabel("Cancel answering")
                     .accessibilityIdentifier("answer-cancel")
             }
