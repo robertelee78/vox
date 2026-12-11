@@ -33,6 +33,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${OUT:-$ROOT/target/xcframework}"
 PROFILE=release
+# Optional dependency features are for explicitly isolated proof builds only.
+FEATURE_ARGS=()
+BINDGEN_FEATURES=bindgen
+if [[ -n "${XCFRAMEWORK_FEATURES:-}" ]]; then
+    FEATURE_ARGS=(--features "$XCFRAMEWORK_FEATURES")
+    BINDGEN_FEATURES+=",$XCFRAMEWORK_FEATURES"
+fi
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+[[ "$TARGET_DIR" = /* ]] || TARGET_DIR="$ROOT/$TARGET_DIR"
 case "${XCFRAMEWORK_SLICES:-all}" in
     all) TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin) ;;
     macos) TARGETS=(aarch64-apple-darwin) ;;
@@ -58,7 +67,7 @@ done
 
 for t in "${TARGETS[@]}"; do
     echo "build-xcframework: building $t"
-    cargo build -p vox-ffi --lib --"$PROFILE" --target "$t"
+    cargo build -p vox-ffi --lib --"$PROFILE" --target "$t" "${FEATURE_ARGS[@]}"
 done
 
 rm -rf "$OUT"
@@ -71,8 +80,8 @@ echo "build-xcframework: generating Swift bindings"
 # directory, which breaks when CARGO_HOME is reached through a symlink (it is on at least
 # one development machine, into iCloud Drive). The physical path is the same directory.
 CARGO_HOME="$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)" \
-cargo run -q -p vox-ffi --features bindgen --bin uniffi-bindgen -- generate \
-    --library "target/aarch64-apple-darwin/$PROFILE/libvox_ffi.a" \
+cargo run -q -p vox-ffi --features "$BINDGEN_FEATURES" --bin uniffi-bindgen -- generate \
+    --library "$TARGET_DIR/aarch64-apple-darwin/$PROFILE/libvox_ffi.a" \
     --language swift --out-dir "$OUT/swift"
 # The iOS app's network observer (ADR-057 IO-4) ships beside the bindings it calls: iOS tells
 # only the app when its path changes or it returns to the foreground.
@@ -87,7 +96,7 @@ cp "$OUT/swift/vox_ffiFFI.modulemap" "$OUT/headers/module.modulemap"
 
 libraries=()
 for t in "${TARGETS[@]}"; do
-    libraries+=(-library "target/$t/$PROFILE/libvox_ffi.a" -headers "$OUT/headers")
+    libraries+=(-library "$TARGET_DIR/$t/$PROFILE/libvox_ffi.a" -headers "$OUT/headers")
 done
 xcodebuild -create-xcframework "${libraries[@]}" -output "$OUT/VoxFFI.xcframework"
 

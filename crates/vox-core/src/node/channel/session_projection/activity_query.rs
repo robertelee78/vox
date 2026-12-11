@@ -3,7 +3,9 @@
 
 use super::super::entry_store::session_tree::Weight;
 use super::super::ChannelState;
-use super::activity_index::{arrival_key, fact, fact_if, group, hash_key, member_key, Fact, Kind};
+use super::activity_index::{
+    arrival_key, fact, fact_if, group, hash_key, member_key, ordered_key, Fact, Kind,
+};
 use super::activity_state::{legacy, ActivityTree as T};
 use super::record::Key;
 use super::storage::{Read, Tree};
@@ -28,6 +30,8 @@ pub(crate) struct Revision {
     /// The known and the refreshing drive authors, as one hash.
     drive: Digest32,
     boundary: u64,
+    /// Exclusive recorded-order bound; physical arrival still fences authenticated bodies.
+    order_bound: Digest32,
     pending: Option<(u64, u64)>,
     refreshing: Vec<Digest32>,
     provisional: bool,
@@ -86,7 +90,7 @@ impl Plan {
 pub(crate) struct Cursor {
     pub origin: usize,
     pub phase: u8,
-    pub after: Option<u64>,
+    pub after: Option<Digest32>,
 }
 
 #[derive(Clone)]
@@ -144,6 +148,59 @@ fn id(key: &Key) -> u64 {
     bytes.copy_from_slice(&key[32..40]);
     u64::from_be_bytes(bytes)
 }
+fn suffix(key: &Key) -> Digest32 {
+    key[32..].try_into().unwrap()
+}
+fn arrival_position(arrival: u64) -> Digest32 {
+    let mut order = [0; 32];
+    order[..8].copy_from_slice(&arrival.to_be_bytes());
+    order
+}
+fn position(read: &Read<'_>, fact: &Fact) -> Digest32 {
+    if read.activity_authored() {
+        fact.order()
+    } else {
+        arrival_position(fact.arrival)
+    }
+}
+fn locator(read: &Read<'_>, key: &Key) -> Result<Option<u64>> {
+    if read.activity_authored() {
+        read.find(Tree::ActivityCreated, &ordered_key(&[0; 32], &suffix(key)))
+    } else {
+        Ok(Some(id(key)))
+    }
+}
+fn successor(mut order: Digest32) -> Result<Digest32> {
+    for byte in order.iter_mut().rev() {
+        if *byte != 255 {
+            *byte += 1;
+            return Ok(order);
+        }
+        *byte = 0;
+    }
+    Err(bad())
+}
+fn predecessor(mut order: Digest32) -> Digest32 {
+    for byte in order.iter_mut().rev() {
+        if *byte != 0 {
+            *byte -= 1;
+            break;
+        }
+        *byte = 255;
+    }
+    order
+}
+fn order_bound(read: &Read<'_>, boundary: u64) -> Result<Digest32> {
+    if !read.activity_authored() {
+        return Ok(arrival_position(boundary.checked_add(1).ok_or_else(bad)?));
+    }
+    read.previous(
+        Tree::ActivityCreated,
+        Some(ordered_key(&[0; 32], &[255; 32])),
+    )?
+    .filter(|(key, _)| key[..32] == [0; 32])
+    .map_or(Ok([0; 32]), |(key, _)| successor(suffix(&key)))
+}
 fn authored(reference: &Digest32, author: &Digest32) -> Digest32 {
     crate::hash::sha256_concat(&[b"vox/session-activity/authored-ref/v1", author, reference])
 }
@@ -184,9 +241,9 @@ fn omp_reset(read: &Read<'_>, group: &Digest32) -> Result<Option<Fact>> {
     let arrival = if read.activity_legacy() {
         read.legacy_find(legacy::DRIVEN, &hash_key(&omp_current_key(group)))?
     } else {
-        read.activity_previous(T::OmpResets, Some(member_key(group, u64::MAX)))?
+        read.activity_previous(T::OmpResets, Some(ordered_key(group, &[255; 32])))?
             .filter(|(key, _)| key[..32] == group[..])
-            .map(|(key, _)| id(&key))
+            .map(|(_, arrival)| arrival)
     };
     let Some(reset) = arrival
         .map(|arrival| fact_if(read, arrival))
@@ -232,17 +289,20 @@ fn visible_session_exists(read: &Read<'_>, session: &str, author: &Digest32) -> 
         None => false,
     })
 }
-/// Each applicable author contributes one indexed predecessor, not its whole
-/// transcript. The greatest arrival is the room's next raw/visible origin.
-fn previous(read: &Read<'_>, tree: T, groups: &[Digest32], before: u64) -> Result<Option<u64>> {
+/// Each applicable author contributes one indexed predecessor, not its whole transcript.
+fn previous(
+    read: &Read<'_>,
+    tree: T,
+    groups: &[Digest32],
+    before: Digest32,
+) -> Result<Option<(Digest32, u64)>> {
     let mut found = None;
     for group in groups {
-        let key = member_key(group, before);
-        if let Some((key, _)) = read.activity_previous(tree, Some(key))? {
+        if let Some((key, _)) = read.activity_previous(tree, Some(ordered_key(group, &before)))? {
             if key[..32] == group[..] {
-                let arrival = id(&key);
-                if found.is_none_or(|old| arrival > old) {
-                    found = Some(arrival);
+                let at = suffix(&key);
+                if found.is_none_or(|(old, _)| at > old) {
+                    found = Some((at, locator(read, &key)?.unwrap_or(0)));
                 }
             }
         }
@@ -250,16 +310,19 @@ fn previous(read: &Read<'_>, tree: T, groups: &[Digest32], before: u64) -> Resul
     Ok(found)
 }
 
-/// How many members of `groups` arrived before `before`, summed down the counted trees
-/// (ADR-056 D-1.1). The stored-rank form answers from its predecessor's rank less the members
-/// that left the group, as it did.
-fn prefix(read: &Read<'_>, tree: T, groups: &[Digest32], before: u64) -> Result<u64> {
+/// Exact visible-prefix counts, in the published form's own order.
+fn prefix(read: &Read<'_>, tree: T, groups: &[Digest32], before: Digest32) -> Result<u64> {
     let mut count = 0u64;
     for group in groups {
         let n = if read.activity_legacy() {
-            legacy_prefix(read, tree, group, before)?
+            legacy_prefix(
+                read,
+                tree,
+                group,
+                u64::from_be_bytes(before[..8].try_into().unwrap()),
+            )?
         } else {
-            read.activity_weight(tree, &hash_key(group), &member_key(group, before))?
+            read.activity_weight(tree, &hash_key(group), &ordered_key(group, &before))?
                 .count
         };
         count = count.checked_add(n).ok_or_else(bad)?;
@@ -340,33 +403,29 @@ fn parts_group(read: &Read<'_>, origin: &Fact) -> Digest32 {
 }
 
 /// An origin's parts up to `boundary`: how many and how many bytes.
-fn parts(read: &Read<'_>, origin: &Fact, boundary: u64) -> Result<Weight> {
+fn parts(read: &Read<'_>, origin: &Fact, revision: &Revision) -> Result<Weight> {
     let group = parts_group(read, origin);
     if read.activity_legacy() {
         return Ok(Weight {
             count: read
                 .legacy_find(legacy::PART_COUNT, &hash_key(&group))?
                 .unwrap_or(0),
-            bytes: legacy_bytes(read, legacy::PART_BYTES, &group, boundary)?,
+            bytes: legacy_bytes(read, legacy::PART_BYTES, &group, revision.boundary)?,
         });
     }
     read.activity_weight(
         T::Parts,
         &hash_key(&group),
-        &member_key(&group, boundary.checked_add(1).ok_or_else(bad)?),
+        &ordered_key(&group, &revision.order_bound),
     )
 }
 
-/// The first arrival of a latest-only key's current outcomes: the newest replacing outcome at
-/// or before `boundary`, or the key's first.
-fn outcomes_from(read: &Read<'_>, group: &Digest32, boundary: u64) -> Result<u64> {
+/// The newest replacing outcome before the page's immutable display-order boundary.
+fn outcomes_from(read: &Read<'_>, group: &Digest32, bound: Digest32) -> Result<Digest32> {
     Ok(read
-        .activity_previous(
-            T::OutcomeResets,
-            Some(member_key(group, boundary.checked_add(1).ok_or_else(bad)?)),
-        )?
+        .activity_previous(T::OutcomeResets, Some(ordered_key(group, &bound)))?
         .filter(|(key, _)| key[..32] == group[..])
-        .map_or(0, |(key, _)| id(&key)))
+        .map_or([0; 32], |(key, _)| suffix(&key)))
 }
 
 /// One author's current outcomes for an origin up to `boundary`: how many and how many bytes.
@@ -374,7 +433,7 @@ fn outcomes(
     read: &Read<'_>,
     reference: &Digest32,
     author: &Digest32,
-    boundary: u64,
+    revision: &Revision,
 ) -> Result<Weight> {
     let group = authored(reference, author);
     if read.activity_legacy() {
@@ -384,13 +443,13 @@ fn outcomes(
         key[32..].copy_from_slice(author);
         return Ok(Weight {
             count: read.legacy_find(legacy::OUTCOME_COUNT, &key)?.unwrap_or(0),
-            bytes: legacy_bytes(read, legacy::OUTCOME_BYTES, &group, boundary)?,
+            bytes: legacy_bytes(read, legacy::OUTCOME_BYTES, &group, revision.boundary)?,
         });
     }
     read.activity_weight(
         T::Outcomes,
-        &member_key(&group, outcomes_from(read, &group, boundary)?),
-        &member_key(&group, boundary.checked_add(1).ok_or_else(bad)?),
+        &ordered_key(&group, &outcomes_from(read, &group, revision.order_bound)?),
+        &ordered_key(&group, &revision.order_bound),
     )
 }
 
@@ -402,7 +461,7 @@ fn cost(
     origin: &Fact,
     authors: &[Digest32],
     visible: bool,
-    boundary: u64,
+    revision: &Revision,
 ) -> Result<Weight> {
     let mut total = Weight {
         count: 1,
@@ -415,13 +474,13 @@ fn cost(
         Ok(())
     };
     if visible {
-        add(parts(read, origin, boundary)?)?;
+        add(parts(read, origin, revision)?)?;
         if let Some(reference) = origin
             .outcome_reference()
             .filter(|_| outcome_kind(origin.kind).is_some())
         {
             for author in outcome_authors(origin, authors) {
-                add(outcomes(read, &reference, author, boundary)?)?;
+                add(outcomes(read, &reference, author, revision)?)?;
             }
         }
     }
@@ -469,14 +528,12 @@ fn next_companion(
         }
         1 => {
             let parts = parts_group(read, &original);
-            let bound = cursor
-                .after
-                .map_or_else(|| hash_key(&parts), |after| member_key(&parts, after));
+            let bound = ordered_key(&parts, &cursor.after.unwrap_or([0; 32]));
             if let Some((key, _)) = read.activity_next(T::Parts, Some(bound))? {
-                let arrival = id(&key);
-                if key[..32] == parts && arrival <= plan.revision.boundary {
-                    cursor.after = Some(arrival);
-                    return Ok(Some(arrival));
+                let at = suffix(&key);
+                if key[..32] == parts && at < plan.revision.order_bound {
+                    cursor.after = Some(at);
+                    return locator(read, &key);
                 }
             }
             cursor.phase = 2;
@@ -490,25 +547,30 @@ fn next_companion(
             {
                 for author in outcome_authors(&original, authors) {
                     let group = authored(&reference, author);
-                    let after = cursor.after.unwrap_or(0).max(
-                        outcomes_from(read, &group, plan.revision.boundary)?.saturating_sub(1),
-                    );
+                    let from = outcomes_from(read, &group, plan.revision.order_bound)?;
+                    let after = cursor.after.unwrap_or([0; 32]).max(if from == [0; 32] {
+                        from
+                    } else {
+                        predecessor(from)
+                    });
                     if let Some((key, _)) =
-                        read.activity_next(T::Outcomes, Some(member_key(&group, after)))?
+                        read.activity_next(T::Outcomes, Some(ordered_key(&group, &after)))?
                     {
-                        let arrival = id(&key);
+                        let at = suffix(&key);
                         if key[..32] == group
-                            && arrival <= plan.revision.boundary
-                            && next.is_none_or(|old| arrival < old)
+                            && at < plan.revision.order_bound
+                            && next.is_none_or(|(old, _)| at < old)
                         {
-                            next = Some(arrival);
+                            next = Some((at, locator(read, &key)?));
                         }
                     }
                 }
-                if let Some(arrival) = next {
-                    // Advancing even past an unrelated kind keeps the actor's bounded scan
-                    // progressing. Do not suppress that row when it is selected as an origin.
-                    cursor.after = Some(arrival);
+                if let Some((at, arrival)) = next {
+                    // Continue even past an unrelated kind, or a removed source.
+                    cursor.after = Some(at);
+                    let Some(arrival) = arrival else {
+                        return Ok(None);
+                    };
                     return Ok(fact_if(read, arrival)?
                         .is_some_and(|f| f.kind == kind)
                         .then_some(arrival));
@@ -618,6 +680,9 @@ impl ChannelState {
                 invalidated: read.as_ref().map_or(0, |r| r.header.activity.invalidated),
                 drive: super::query::drive_basis(&authors, &refreshing),
                 boundary: read.as_ref().map_or(0, |r| r.header.activity.applied),
+                order_bound: read
+                    .as_ref()
+                    .map_or(Ok([0; 32]), |r| order_bound(r, r.header.activity.applied))?,
                 pending: None,
                 refreshing: refreshing.clone(),
                 provisional,
@@ -956,7 +1021,10 @@ impl ChannelState {
                             if read
                                 .activity_find(
                                     T::Visible,
-                                    &member_key(&super::activity_index::visible_group(&f), arrival),
+                                    &ordered_key(
+                                        &super::activity_index::visible_group(&f),
+                                        &position(&read, &f),
+                                    ),
                                 )?
                                 .is_none()
                             {
@@ -968,7 +1036,7 @@ impl ChannelState {
                             if origins.contains(&arrival) {
                                 continue;
                             }
-                            let cost = cost(&read, &f, &authors, true, revision.boundary)?;
+                            let cost = cost(&read, &f, &authors, true, &revision)?;
                             bytes = bytes.checked_add(cost.bytes).ok_or_else(bad)?;
                             rows = rows.checked_add(cost.count).ok_or(Error::StreamRefused(
                                 crate::node::ipc::SESSION_READ_LIMIT,
@@ -992,18 +1060,27 @@ impl ChannelState {
                     if matches!(&which, SessionFilter::Pending(_)) {
                         revision.pending = Some(pending_basis(&read));
                     }
-                    let bound = match before {
-                        Some(hash) => super::private_index::find(
-                            snapshot,
-                            &self.sek,
-                            &self.channel_id,
-                            &hash,
-                        )?
-                        .ok_or(Error::StreamRefused(
-                            "cursor not among these Session entries",
-                        ))?,
-                        None => revision.boundary.checked_add(1).ok_or_else(bad)?,
-                    };
+                    let cursor_arrival = before
+                        .map(|hash| {
+                            super::private_index::find(
+                                snapshot,
+                                &self.sek,
+                                &self.channel_id,
+                                &hash,
+                            )?
+                            .ok_or(Error::StreamRefused(
+                                "cursor not among these Session entries",
+                            ))
+                        })
+                        .transpose()?;
+                    let cursor_fact = cursor_arrival
+                        .map(|arrival| {
+                            fact_if(&read, arrival)?.ok_or(Error::StreamRefused(CHANGED))
+                        })
+                        .transpose()?;
+                    let bound = cursor_fact
+                        .as_ref()
+                        .map_or(revision.order_bound, |f| position(&read, f));
                     let (tree, mut groups, visible) = selection(&which, &authors)?;
                     if let SessionFilter::Session(id) = &which {
                         for author in &authors {
@@ -1015,14 +1092,14 @@ impl ChannelState {
                     if before.is_some() {
                         let mut member = false;
                         for g in &groups {
-                            member |= read.activity_find(tree, &member_key(g, bound))?.is_some();
+                            member |= read.activity_find(tree, &ordered_key(g, &bound))?.is_some();
                         }
-                        if !member || bound > revision.boundary {
+                        if !member || cursor_arrival.is_some_and(|a| a > revision.boundary) {
                             return Err(Error::StreamRefused(
                                 "cursor not among these Session entries",
                             ));
                         }
-                        let f = fact_if(&read, bound)?.ok_or(Error::StreamRefused(CHANGED))?;
+                        let f = cursor_fact.as_ref().ok_or(Error::StreamRefused(CHANGED))?;
                         if !authors.contains(&f.author) {
                             return Err(Error::StreamRefused(CHANGED));
                         }
@@ -1037,24 +1114,24 @@ impl ChannelState {
                     let mut rows = 0u64;
                     let mut scanned = 0u64;
                     while origins.len() < max_rows.clamp(1, crate::node::ipc::SESSION_PAGE_ROWS) {
-                        let Some(arrival) = previous(&read, tree, &groups, cursor)? else {
+                        let Some((at, arrival)) = previous(&read, tree, &groups, cursor)? else {
                             break;
                         };
                         let Some(f) = fact_if(&read, arrival)? else {
                             // A row of a view that is behind whose fact is gone (ADR-056 D-4).
-                            cursor = arrival;
+                            cursor = at;
                             scanned += 1;
                             continue;
                         };
                         if visible && !active_omp_snapshot(&read, &f)? {
-                            cursor = arrival;
+                            cursor = at;
                             scanned += 1;
                             if scanned >= 4096 {
                                 return Err(Error::StreamRefused("OMP historical branch scan exceeds its bound; refresh the Session"));
                             }
                             continue;
                         }
-                        let cost = cost(&read, &f, &authors, visible, revision.boundary)?;
+                        let cost = cost(&read, &f, &authors, visible, &revision)?;
                         if !origins.is_empty()
                             && bytes.saturating_add(cost.bytes) > max_bytes as u64
                         {
@@ -1067,7 +1144,7 @@ impl ChannelState {
                         bound_selection(rows, bytes)?;
                         origins.push(arrival);
                         scanned += 1;
-                        cursor = arrival;
+                        cursor = at;
                     }
                     // A view that is behind may count rows whose facts are gone.
                     let older = end.saturating_sub(scanned);

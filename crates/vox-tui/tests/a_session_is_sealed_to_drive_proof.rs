@@ -2139,6 +2139,143 @@ fn session_lines(m: &Member, room: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Explicit CLI paging, including Details. Unlike the CLI's newest-turn convenience read,
+/// every request carries an entry-hash cursor and therefore exercises bounded page selection.
+fn session_pages(
+    m: &Member,
+    room: &str,
+    session: &str,
+    before: &str,
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    let mut cursor = before.to_owned();
+    let mut pages = Vec::new();
+    let mut cursors = Vec::new();
+    loop {
+        assert!(
+            !cursors.contains(&cursor),
+            "PRODUCT: paging repeated cursor {cursor}"
+        );
+        cursors.push(cursor.clone());
+        let (ok, out, err) = m.vox(
+            &[
+                "room",
+                "session",
+                room,
+                session,
+                "--details",
+                "--json",
+                "--before",
+                &cursor,
+            ],
+            None,
+        );
+        assert!(
+            ok,
+            "PRODUCT: {} could not page before {cursor}: {out}{err}",
+            m.name
+        );
+        let page: Vec<serde_json::Value> = out
+            .lines()
+            .map(|line| {
+                serde_json::from_str(line).unwrap_or_else(|e| {
+                    panic!(
+                        "PRODUCT: {} printed a malformed Session line {line:?}: {e}",
+                        m.name
+                    )
+                })
+            })
+            .collect();
+        pages.push(page);
+        let next = err
+            .lines()
+            .find(|line| line.contains(" older ") && line.contains(" not shown: "))
+            .and_then(|line| {
+                line.split_whitespace()
+                    .skip_while(|word| *word != "--before")
+                    .nth(1)
+            })
+            .map(|word| word.trim_matches('\'').to_owned());
+        let Some(next) = next else { break };
+        assert!(
+            cursors.len() < 32,
+            "APPARATUS: staged Session unexpectedly exceeds 32 pages"
+        );
+        cursor = next;
+    }
+    pages.reverse();
+    (pages.into_iter().flatten().collect(), cursors)
+}
+
+/// Staging only: has the real CLI received the same retained records, independent
+/// of the visible selector under test? Wrong visible order must not turn into a wait.
+fn session_inventory(m: &Member, room: &str) -> Vec<String> {
+    let mut before = None;
+    let mut entries = Vec::new();
+    loop {
+        let mut args = vec!["room", "session", room, SESSION, "--raw", "--json"];
+        if let Some(cursor) = before.as_deref() {
+            args.extend(["--before", cursor]);
+        }
+        let (ok, out, err) = m.vox(&args, None);
+        if !ok {
+            return Vec::new();
+        }
+        let page: Vec<serde_json::Value> = out
+            .lines()
+            .map(|line| {
+                serde_json::from_str(line).unwrap_or_else(|e| {
+                    panic!("PRODUCT: malformed raw Session record: {line}: {e}")
+                })
+            })
+            .collect();
+        entries.extend(page.iter().map(|v| {
+            v["entry"]
+                .as_str()
+                .expect("PRODUCT: raw Session record has no entry hash")
+                .to_owned()
+        }));
+        let next = err
+            .lines()
+            .find(|line| line.contains(" older raw records not shown: "))
+            .and_then(|line| {
+                line.split_whitespace()
+                    .skip_while(|word| *word != "--before")
+                    .nth(1)
+            })
+            .map(|word| word.trim_matches('\'').to_owned());
+        let Some(next) = next else { break };
+        assert!(
+            before.as_ref() != Some(&next),
+            "PRODUCT: raw Session cursor did not advance"
+        );
+        before = Some(next);
+        assert!(
+            entries.len() < 4096,
+            "APPARATUS: staged inventory unexpectedly exceeds 4096 records"
+        );
+    }
+    entries.sort_unstable();
+    entries
+}
+
+fn append_body(
+    rt: &tokio::runtime::Runtime,
+    author: &Member,
+    room: [u8; 32],
+    session: &str,
+    body: serde_json::Value,
+) -> String {
+    let answer = rt.block_on(author.socket(rt).request(&Request::AppendSession {
+        channel_id: room,
+        session_id: session.to_owned(),
+        body: body.to_string(),
+    }));
+    match answer {
+        Ok(Frame::Appended { entry }) => vox_core::node::link::b32_encode(&entry),
+        other => panic!("PRODUCT (staging): author refused Session activity: {other:?}"),
+    }
+}
+
 /// **ADR-057 IO-26 (H-27): a member receives every still-retained Session step it is owed,
 /// however many were written before it next pulls**, through the shipped `vox` binary: an anchor
 /// and four daemons in scratch roots.
@@ -2177,12 +2314,23 @@ fn session_lines(m: &Member, room: &str) -> Vec<(String, String)> {
 #[test]
 #[ignore = "an anchor and four daemons with production Argon2id; CI runs it in release"]
 fn a_member_receives_every_session_step_written_while_it_was_away() {
+    assert!(
+        cfg!(feature = "test-knobs"),
+        "CANNOT MEASURE: deterministic late-key staging requires test-knobs"
+    );
     use vox_core::node::channel::{PRIVATE_PAGE_RECORDS, PRIVATE_PULL_MARKS};
-    // More steps than one page carries and than a reader holds back, so the next pull skips.
-    const EXTRA: usize = if PRIVATE_PAGE_RECORDS > PRIVATE_PULL_MARKS {
-        PRIVATE_PAGE_RECORDS
-    } else {
-        PRIVATE_PULL_MARKS
+    // Cross both the private recovery window and the actual visible page boundary.
+    const EXTRA: usize = {
+        let private = if PRIVATE_PAGE_RECORDS > PRIVATE_PULL_MARKS {
+            PRIVATE_PAGE_RECORDS
+        } else {
+            PRIVATE_PULL_MARKS
+        };
+        if private > vox_core::node::ipc::SESSION_PAGE_ROWS {
+            private
+        } else {
+            vox_core::node::ipc::SESSION_PAGE_ROWS
+        }
     } + 8;
     // Recovering a skipped interval of n positions takes at most one inventory turn per page of
     // positions and one record turn per record; every round gives the member's node a turn.
@@ -2195,7 +2343,14 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         .expect("APPARATUS: a runtime");
     let (_anchor, spec) = anchor(tmp.path());
     let alice = member(tmp.path(), "alice", &spec);
-    let mut bob = member(tmp.path(), "bob", &spec);
+    let hold = tmp.path().join("bob-hold-packages");
+    let mutant = std::env::var("VOX_MUTANT_D5_ARRIVAL_ORDER").ok();
+    let mut bob_env = vec![("VOX_TEST_HOLD_PACKAGES_FILE", hold.to_str().unwrap())];
+    if let Some(mutant) = mutant.as_deref() {
+        bob_env.push(("VOX_MUTANT_D5_ARRIVAL_ORDER", mutant));
+    }
+    let mut bob = member_env(tmp.path(), "bob", &spec, &bob_env);
+    let eve = member(tmp.path(), "eve", &spec);
     let mut carol = member(tmp.path(), "carol", &spec);
     let (ok, _, e) = alice.vox(
         &[
@@ -2212,7 +2367,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     let room = room_id(&alice, "pages");
     let (ok, link, e) = alice.vox(&["room", "link", &room], None);
     assert!(ok, "APPARATUS (staging): vox room link failed: {e}");
-    for m in [&bob, &carol] {
+    for m in [&bob, &carol, &eve] {
         let (ok, o, e) = m.vox(
             &["room", "join", "--passphrase-file", "-", link.trim()],
             Some(&format!("{ROOM_PASS}\n")),
@@ -2222,7 +2377,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
             "PRODUCT (staging): `vox room join` failed for {}: {o}{e}",
             m.name
         );
-        alice.trust(m, true);
+        alice.trust(m, m.name != "bob");
         m.trust(&alice, false);
     }
     assert!(
@@ -2230,6 +2385,9 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
             && posts_until_read(&alice, &carol, &room, "READY-CAROL"),
         "CANNOT MEASURE: bob and carol never read alice's room messages"
     );
+    // Establish ordinary room encryption before holding the separate drive-key upgrade.
+    std::fs::write(&hold, b"hold").expect("APPARATUS: hold Session key packages");
+    alice.trust(&bob, true);
     let id = channel_id(&rt, &alice, &room);
     let mut seq = 0;
     let mut append = |text: &str| {
@@ -2245,8 +2403,8 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         );
     };
 
-    // Bob is away before alice has any Session: his first pull of her steps comes later.
-    drop(bob._daemon.take());
+    // Bob pulls throughout with his packages held; Carol has the key in time, then is away.
+    // Eve remains connected with the key in time as the unchanged-reader control.
     let (ok, o, e) = alice.vox_with(
         &["agent", "hook", "--node", "default", "--room", &room],
         Some(&format!(
@@ -2263,9 +2421,62 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         opened(&carol, &room)
     );
     drop(carol._daemon.take());
+    append_body(
+        &rt,
+        &alice,
+        id,
+        SESSION,
+        serde_json::json!({
+            "v":1,"session":SESSION,"kind":"reply","seq":10001,
+            "ref":"d5-multipart","part":[1,2],"text":"D5-MULTIPART-LEFT "
+        }),
+    );
+    for body in [
+        serde_json::json!({"kind":"omp-reset","seq":20000,"branch":"old","text":"D5-OLD-SNAPSHOT"}),
+        serde_json::json!({"kind":"reply","seq":20001,"branch":"old","ref":"d5-omp","text":"D5-OLD-REPLY"}),
+    ] {
+        let mut body = body;
+        body["v"] = 1.into();
+        body["omp"] = true.into();
+        body["session"] = SESSION.into();
+        append_body(&rt, &alice, id, SESSION, body);
+    }
     for n in 1..=EXTRA {
         append(&format!("WHILE-AWAY {n}"));
     }
+    append_body(
+        &rt,
+        &alice,
+        id,
+        SESSION,
+        serde_json::json!({
+            "v":1,"session":SESSION,"kind":"reply","seq":10002,
+            "ref":"d5-multipart","part":[2,2],"text":"D5-MULTIPART-RIGHT"
+        }),
+    );
+    for body in [
+        serde_json::json!({"kind":"omp-reset","seq":20002,"branch":"new","text":"D5-NEW-SNAPSHOT"}),
+        serde_json::json!({"kind":"reply","seq":20003,"branch":"new","ref":"d5-omp","text":"D5-INITIAL-REPLY"}),
+        serde_json::json!({"kind":"omp-message-update","seq":20004,"branch":"new","ref":"d5-omp","text":"D5-PROGRESS"}),
+        serde_json::json!({"kind":"omp-message-update","seq":20005,"branch":"new","ref":"d5-omp","text":"D5-FINAL-REPLY","complete":true}),
+    ] {
+        let mut body = body;
+        body["v"] = 1.into();
+        body["omp"] = true.into();
+        body["session"] = SESSION.into();
+        append_body(&rt, &alice, id, SESSION, body);
+    }
+    assert!(
+        posts_until_read(&alice, &bob, &room, "D5-PACKAGES-HELD")
+            && can_drive(&bob, &room) != Some(true)
+            && opened(&bob, &room).is_empty(),
+        "APPARATUS: Bob's late-key hold was not staged"
+    );
+    assert!(
+        until(Duration::from_secs(90), || session_lines(&alice, &room)
+            == session_lines(&eve, &room)),
+        "CANNOT MEASURE: the in-time control did not finish receiving the staged Session"
+    );
     let owned = session_lines(&alice, &room);
     assert!(
         owned.len() > EXTRA && owned.iter().any(|(kind, _)| kind == "user"),
@@ -2273,7 +2484,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
          steps: {owned:?}"
     );
     restart(&mut carol, &spec, &tmp.path().join("carol-back.err"));
-    restart(&mut bob, &spec, &tmp.path().join("bob-back.err"));
+    std::fs::remove_file(&hold).expect("APPARATUS: release held key packages");
 
     // (1) and (2): what the member reads is what alice reads, every line.
     let mut round = 0;
@@ -2293,7 +2504,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         &mut round,
         ROUNDS,
         &mut append,
-        &|| session_lines(&alice, &room) == session_lines(&bob, &room),
+        &|| session_inventory(&alice, &room) == session_inventory(&bob, &room),
     );
     let bob_lists = can_drive(&bob, &room);
     let (alice_has, carol_has, bob_has) = (
@@ -2321,13 +2532,110 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
             .collect::<Vec<_>>()
     );
     assert!(
-        bob_whole && bob_lists == Some(true),
+        bob_whole,
+        "CANNOT MEASURE: Bob did not finish receiving the staged retained records"
+    );
+    assert!(
+        bob_lists == Some(true),
         "PRODUCT: bob, given drive before the Session opened and first pulling after {EXTRA} steps, \
          must list the Session (listed {bob_lists:?}) and read every line of it, the opening's \
          prompt included, as alice reads them: alice reads {} lines, bob {}",
         alice_has.len(),
         bob_has.len()
     );
+
+    // Multiple explicit pages, known content (not just a shared-renderer equality oracle),
+    // multipart Details and a hash cursor kept while newer steps are appended.
+    let boundary = append_body(
+        &rt,
+        &alice,
+        id,
+        SESSION,
+        serde_json::json!({
+            "v":1, "session":SESSION, "kind":"reply", "seq":11000, "text":"D5-PAGE-BOUNDARY"
+        }),
+    );
+    assert!(
+        until(Duration::from_secs(90), || [&bob, &carol, &eve].iter().all(
+            |m| opened(m, &room).iter().any(|s| s == "D5-PAGE-BOUNDARY")
+        )),
+        "CANNOT MEASURE: the members did not show the page-boundary step"
+    );
+    let (expected, author_cursors) = session_pages(&alice, &room, SESSION, &boundary);
+    assert!(
+        author_cursors.len() > 1,
+        "APPARATUS: Session did not span explicit pages"
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|v| v["kind"] == "user" && v["details"]["typed"] == "the opening prompt"),
+        "PRODUCT: author's explicit pages omit the known opening prompt: {expected:?}"
+    );
+    for n in 1..=EXTRA {
+        let text = format!("WHILE-AWAY {n}");
+        assert!(
+            expected
+                .iter()
+                .any(|v| v["kind"] == "reply" && v["details"]["reply"] == text),
+            "PRODUCT: author's explicit pages omit known reply {n}"
+        );
+    }
+    assert!(
+        expected
+            .iter()
+            .any(|v| v["details"]["reply"] == "D5-MULTIPART-LEFT D5-MULTIPART-RIGHT"),
+        "PRODUCT: author's explicit pages omit the joined multipart Details: {expected:?}"
+    );
+    assert!(
+        expected.iter().any(|v| v["line"]
+            .as_str()
+            .is_some_and(|s| s.contains("D5-FINAL-REPLY")))
+            && expected.iter().any(|v| v["line"] == "D5-NEW-SNAPSHOT")
+            && !expected
+                .iter()
+                .any(|v| v["line"].as_str().is_some_and(|s| s.contains("D5-OLD-")
+                    || s.contains("D5-PROGRESS")
+                    || s.contains("D5-INITIAL-REPLY"))),
+        "PRODUCT: OMP recovery selected the wrong snapshot/latest outcome: {expected:?}"
+    );
+    let held = author_cursors[1].clone();
+    let held_before = session_pages(&alice, &room, SESSION, &held).0;
+    for m in [&bob, &carol, &eve] {
+        let (actual, cursors) = session_pages(m, &room, SESSION, &boundary);
+        assert_eq!(actual, expected,
+            "PRODUCT D5: {}'s explicit pages after late-key/recovery differ from author's order/Details", m.name);
+        assert!(
+            cursors.len() > 1,
+            "PRODUCT: {} lost cross-page activity",
+            m.name
+        );
+        assert_eq!(
+            session_pages(m, &room, SESSION, &held).0,
+            held_before,
+            "PRODUCT: {} pages a retained entry hash differently",
+            m.name
+        );
+    }
+    for n in 1..=3 {
+        append(&format!("D5-NEWER {n}"));
+    }
+    assert!(
+        until(Duration::from_secs(90), || [&bob, &carol, &eve]
+            .iter()
+            .all(|m| opened(m, &room).iter().any(|s| s == "D5-NEWER 3"))),
+        "CANNOT MEASURE: the newer steps did not reach all readers"
+    );
+    for m in [&alice, &bob, &carol, &eve] {
+        assert_eq!(
+            session_pages(m, &room, SESSION, &held).0,
+            held_before,
+            "PRODUCT: {}'s older page moved while newer steps arrived",
+            m.name
+        );
+    }
+    eprintln!("[proof] D5 daemon: late-key Bob, IO26 Carol, in-time Eve; {} lines across {} explicit pages equal author including known prompt/replies/multipart Details; retained cursor stable after newer steps",
+        expected.len(), author_cursors.len());
 
     // (3) Dave joins and gains drive after the opening and every step so far. First what an
     // entitled member is listed of that interval at alice's wire: bob, asked as dave will be.

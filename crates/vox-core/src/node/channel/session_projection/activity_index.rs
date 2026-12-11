@@ -79,6 +79,15 @@ pub(super) fn member_key(group: &Digest32, id: u64) -> Key {
     key
 }
 
+/// The member's recorded display order, independent of its physical arrival here.
+/// The fixed-size tree key leaves 128 bits for the authenticated entry's tie-breaker.
+/// The derived locator checks the full hash before admitting a colliding suffix.
+pub(super) fn ordered_key(scope: &Digest32, order: &[u8; 32]) -> Key {
+    let mut key = hash_key(scope);
+    key[32..].copy_from_slice(order);
+    key
+}
+
 fn request_association(
     session: &str,
     kind: &str,
@@ -267,6 +276,24 @@ impl Fact {
     }
     pub fn outcome_reference(&self) -> Option<Digest32> {
         self.association.or(self.reference)
+    }
+    pub fn order(&self) -> [u8; 32] {
+        if crate::node::mp11_mutant(
+            "VOX_MUTANT_D5_ARRIVAL_ORDER",
+            "Session selectors use this member's physical arrival order",
+        ) {
+            let mut order = [0; 32];
+            order[..8].copy_from_slice(&self.arrival.to_be_bytes());
+            return order;
+        }
+        let mut order = [0; 32];
+        order[..8].copy_from_slice(&self.created.to_be_bytes());
+        order[8..16].copy_from_slice(&self.sequence.to_be_bytes());
+        order[16..].copy_from_slice(&self.hash[..16]);
+        order
+    }
+    pub fn ordered_key(&self, scope: &Digest32) -> Key {
+        ordered_key(scope, &self.order())
     }
     pub fn created_key(&self) -> Key {
         let mut key = hash_key(&self.group());
@@ -497,7 +524,6 @@ pub(super) fn put(index: &mut Write<'_, '_>, id: u64, row: &SessionRow) -> Resul
     let descriptor = index.put_descriptor(&fact.bytes())?;
     index.set(Tree::ActivityFacts, key, Some(descriptor))?;
     index.set(Tree::ActivityRaw, member_key(&group, id), Some(id))?;
-    index.set(Tree::ActivityCreated, fact.created_key(), Some(id))?;
     let count = index
         .find(Tree::ActivityCounts, &hash_key(&group))?
         .unwrap_or(0)
@@ -528,6 +554,7 @@ pub(super) fn remove(index: &mut Write<'_, '_>, id: u64) -> Result<()> {
     index.set(Tree::ActivityFacts, key, None)?;
     index.set(Tree::ActivityRaw, member_key(&group, id), None)?;
     index.set(Tree::ActivityCreated, fact.created_key(), None)?;
+    index.set(Tree::ActivityCreated, fact.ordered_key(&[0; 32]), None)?;
     index.delete_descriptor(descriptor)?;
     let count = index
         .find(Tree::ActivityCounts, &hash_key(&group))?
