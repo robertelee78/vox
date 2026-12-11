@@ -198,18 +198,26 @@ func reads(_ node: VoxNode, _ room: String, _ marker: String) async throws -> Bo
 }
 
 /// The app has not yet been shown what it is waiting for: it says `want` and takes one line,
-/// `ROUND <marker>`, a message the daemon posted, which it reads before it looks again (a turn its
-/// node took part in, never a span of time), or `FINAL`, after which what it holds is printed as
-/// it is. Whether to look again. A marker never read ends it, measuring nothing.
-func round(_ node: VoxNode, _ room: String, _ want: String) async throws -> Bool {
+/// `ROUND <marker>`: the daemon's node appended a step holding `marker` to the Session, and the
+/// app looks again only once its own transcript shows that step (a private step pulled, opened
+/// and indexed by its node, never a span of time), counting it in `wanted`; or `FINAL`, after
+/// which what it holds is printed as it is. Whether to look again. A step it never shows within
+/// 75 s ends it, measuring nothing.
+func round(_ node: VoxNode, _ room: String, _ daemon: String, _ session: String, _ want: String, _ wanted: inout Int) async throws -> Bool {
     say(want)
     let line = readLine() ?? "FINAL"
     guard line.hasPrefix("ROUND ") else { return false }
     let marker = String(line.dropFirst(6))
-    if try await !reads(node, room, marker) {
-        await unmeasured(node, "UNSYNCED \(marker)")
+    let until = Date().addingTimeInterval(75)
+    while Date() < until {
+        if let page = try? await node.sessionRead(room: room, node: daemon, sessionId: session),
+           page.entries.contains(where: { $0.line.contains(marker) }) {
+            wanted += 1
+            return true
+        }
+        try await Task.sleep(nanoseconds: 250_000_000)
     }
-    return true
+    await unmeasured(node, "UNSYNCED \(marker)")
 }
 
 /// With `sessions` (ADR-057 H-17), after TRUSTED the harness may first be told `HOLD <session-id>`:
@@ -222,9 +230,10 @@ func round(_ node: VoxNode, _ room: String, _ want: String) async throws -> Bool
 /// staging; `UNSYNCED <marker>` and the end when it never does), it pages the Session's
 /// transcript, newest page first. It holds the transcript once it holds `entries` entries and
 /// none of its pages is catching up, or once the oldest page says older entries remain that no
-/// page leads to; until then it says `SHORT <n>` and takes a round (`round`). Then it lists the
-/// room's open Sessions it may drive: until it lists `listed` of them with one waiting on a
-/// person, it says `SHORT-LIST <n>` and takes a round. A `FINAL` round prints what it has:
+/// page leads to; until then it says `SHORT <n>` and takes a round (`round`), whose step it then
+/// also holds. Then it lists the room's open Sessions it may drive: until it lists `listed` of
+/// them with one waiting on a person, it says `SHORT-LIST <n>` and takes a round. A `FINAL` round
+/// prints what it has:
 ///   PAGE <json>             one per transcript page, newest first
 ///   ENTRY <json>            that page's entries, oldest first
 ///   READ <n> | READ ERROR <error>
@@ -244,7 +253,7 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
         line = readLine() ?? ""
     }
     let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
-    guard parts.count == 4, let listed = Int(parts[0]), let wanted = Int(parts[1]) else {
+    guard parts.count == 4, let listed = Int(parts[0]), var wanted = Int(parts[1]) else {
         throw HarnessError.notSynced
     }
     let (session, marker) = (parts[2], parts[3])
@@ -272,7 +281,7 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
         if wanted == 0 || noWayOn || (failed == nil && held >= wanted && !pages.contains(where: { $0.catchingUp })) {
             break
         }
-    } while try await round(node, room, "SHORT \(pages.reduce(0) { $0 + $1.entries.count })")
+    } while try await round(node, room, daemon, session, "SHORT \(pages.reduce(0) { $0 + $1.entries.count })", &wanted)
     if let failed = failed {
         say("READ ERROR \(failed)")
     } else {
@@ -292,6 +301,7 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
     }
 
     var rows: [FfiSession] = []
+    var listRounds = 0
     repeat {
         var page = try await node.sessionsOpenPage(room: room, after: nil)
         rows = page.sessions
@@ -302,7 +312,7 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
         if listed == 0 || (rows.count >= listed && rows.contains(where: { $0.pending > 0 })) {
             break
         }
-    } while try await round(node, room, "SHORT-LIST \(rows.count)")
+    } while try await round(node, room, daemon, session, "SHORT-LIST \(rows.count)", &listRounds)
     for row in rows {
         say("SESSION " + json([
             "node": row.nodeFingerprint, "id": row.sessionId, "name": row.name ?? NSNull(),
