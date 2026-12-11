@@ -22550,9 +22550,9 @@ impl Node {
         }
     }
 
-    /// Say [`NodeEvent::SessionEntry`] once for each session of the room `channel_id` with an
-    /// entry placed since it was last said (ADR-029 CL-2): its entries are not room messages, so no
-    /// other event tells a client of them. And say [`NodeEvent::Synced`], with nothing applied,
+    /// Say [`NodeEvent::SessionEntry`] for changed Session activity or coverage (ADR-029 CL-2),
+    /// including reserved room-wide markers: none is room conversation news.
+    /// And say [`NodeEvent::Synced`], with nothing applied,
     /// once a governance turn took shown rows away or brought retained ones back since it was last
     /// said (ADR-053 MP-11): no row arrived, so no other event tells a client to read the room's
     /// preview and unread again.

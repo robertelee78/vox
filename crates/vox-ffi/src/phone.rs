@@ -147,6 +147,7 @@ impl VoxNode {
             gate: Arc::default(),
             closing: std::sync::atomic::AtomicBool::new(false),
             stopping: tokio::sync::Mutex::new(()),
+            dropped: Arc::new(tokio::sync::watch::Sender::new(false)),
         }))
     }
 }

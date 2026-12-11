@@ -35,10 +35,10 @@ use vox_core::node::link::{b32_decode, b32_encode};
 
 uniffi::setup_scaffolding!();
 
+mod chat;
 mod node_drive;
 mod node_sessions;
 
-mod chat;
 mod client;
 mod computer;
 mod network;
@@ -291,8 +291,11 @@ pub struct VoxNode {
     gate: Arc<tokio::sync::RwLock<()>>,
     /// Set first by [`VoxNode::stop`]: no call is admitted after it.
     closing: std::sync::atomic::AtomicBool,
-    /// One stop at a time: a second returns only once the first has finished.
+    /// One stop at a time.
     stopping: tokio::sync::Mutex<()>,
+    /// Set once the runtime a stop took has been dropped, with every task it ran: what every
+    /// stop waits for before it returns.
+    dropped: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// A copy of the node or of its computer, admitted by [`VoxNode`]'s gate for as long as it
@@ -439,8 +442,9 @@ impl VoxNode {
     /// presence are dropped. No call is admitted once it begins (each says the node stopped), and
     /// it returns once the store is closed, every task the node ran has been dropped and no call
     /// still holds the node or its computer: nothing of either is held after it, whether or not
-    /// the app keeps this object. A stop made while another runs returns once that one has
-    /// finished. Rooms open now stay remembered, and open again at the next [`Self::start`].
+    /// the app keeps this object. Every stop returns only once that teardown has finished,
+    /// whichever stop began it and even when that stop's caller stopped waiting for it. Rooms open
+    /// now stay remembered, and open again at the next [`Self::start`].
     pub async fn stop(&self) {
         self.closing
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -479,14 +483,16 @@ impl VoxNode {
             // the management role's, the presence's, every listener's and every admitted call's
             // running there, with the copies of the node and of its computer they held, however
             // long they had to wait. On a thread of its own, so that the app's executor is not
-            // held while it waits.
-            let (dropped, done) = tokio::sync::oneshot::channel();
+            // held while it waits, and so that it runs to its end whether or not this stop's
+            // caller keeps waiting: it is taken and handed over with no wait in between.
+            let dropped = Arc::clone(&self.dropped);
             std::thread::spawn(move || {
                 drop(runtime);
-                let _ = dropped.send(());
+                dropped.send_replace(true);
             });
-            let _ = done.await;
         }
+        // Whichever stop handed the runtime over, every stop waits for it to be dropped.
+        let _ = self.dropped.subscribe().wait_for(|dropped| *dropped).await;
         // What is left: a call admitted before the stop began that still holds its copy outside
         // the runtime, between taking it and handing it to the runtime, which now refuses it.
         drop(self.gate.write().await);

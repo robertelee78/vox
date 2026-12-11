@@ -154,7 +154,7 @@ if args.count == 6 && args[5] == "--interrupted-pull" {
             await Task.detached { readLine() ?? "" }.value
         }
         let identity = try Passphrase(bytes: Data("harness identity".utf8))
-        var node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+        var node = try await VoxNode.start(dataDir: dataDir, computerName: "Swift Phone", passphrase: identity, listen: "127.0.0.1:0")
         say("FP \(node.fingerprint())")
         let room = try await node.joinRoom(link: link, passphrase: try Passphrase(bytes: Data(roomPassphrase.utf8)))
         try await node.trust(fingerprint: daemon, name: "daemon", passphrase: identity)
@@ -182,7 +182,7 @@ if args.count == 6 && args[5] == "--interrupted-pull" {
             _ = await pulling.result
             say("PULL_STOPPED \(offered)")
             _ = await next() // the server now permits a complete transfer
-            node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+            node = try await VoxNode.start(dataDir: dataDir, computerName: "Swift Phone", passphrase: identity, listen: "127.0.0.1:0")
             for _ in 0..<240 where !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
                 try await Task.sleep(nanoseconds: 250_000_000)
             }

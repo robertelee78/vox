@@ -16,6 +16,10 @@
 //   create <name>          createRoom, with the room passphrase "room passphrase": its id
 //   link <room>            the room's link
 //   roster <room>          the room's members, as its Pause menu captures them
+//   sessions <room>        every page of sessionsOpenPage: each row's node, id, open, can_drive
+//                          and pending
+//   approve-step <room> <node> <session> <ref>
+//                          drive(approve: ref) of that node's Session: what the drive answered
 //   stop                   stop the node, and end
 
 import Foundation
@@ -101,6 +105,23 @@ func computerCalls(_ node: VoxNode) async {
                 value = try await node.link(room: w[1]).url
             case "roster":
                 value = try await node.roomPauseCapture(room: w[1]).members()
+            case "sessions":
+                var page = try await node.sessionsOpenPage(room: w[1], after: nil)
+                var rows = page.sessions
+                while let next = page.next {
+                    page = try await node.sessionsOpenPage(room: w[1], after: next)
+                    rows += page.sessions
+                }
+                value = rows.map {
+                    [
+                        "node": $0.nodeFingerprint, "id": $0.sessionId, "open": $0.open,
+                        "can_drive": $0.canDrive, "pending": $0.pending,
+                    ] as [String: Any]
+                }
+            case "approve-step":
+                let a = try await node.drive(
+                    room: w[1], node: w[2], sessionId: w[3], action: .approve(reference: w[4]))
+                value = ["ok": a.ok, "said": a.said]
             default:
                 value = "unknown command"
             }
