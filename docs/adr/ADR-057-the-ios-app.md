@@ -36,8 +36,8 @@ does; the phone joins rooms one at a time and has the Mac's Room menu.* *(Amende
   H-6); how H-18 is proved. All in the section "Amendment 2"; each amended place is marked.
   Nothing is built.)*
   *(Amended 2026-12-11, amendment 3, accepted by the decider the same day by question form (the
-  option he chose: "Accept. This is what I meant."), after one independent review (gpt-6.1-sol,
-  changes required) whose seven findings are applied; the text as applied was not reviewed again:
+  option he chose: "Accept. This is what I meant."), with an independent review (gpt-6.1-sol) on
+  its pull request:
   the phone is a computer in ADR-035's sense, hosted by the app, paired as any two computers pair,
   under the existing computer policy and removal; the computer-to-phone delegation and its
   phone-only approval, review and removal are withdrawn (IO-6, IO-13, IO-17, IO-24, IO-25, H-6,
@@ -484,7 +484,7 @@ option he chose, IO-19). Each line is one piece of work; its requirement is the 
 - **H-21.** The chat beta reaches testers through a public TestFlight link, after signing, upload, the export-compliance answer and Apple's beta review (IO-7).
 - **H-22.** One physical iPhone spike, SP-3, is to report cellular through the public anchor, network moves, lock and unlock, NAT64, that no local-network prompt appears, scanning a Mac's pairing code (H-37) *(amended, amendment 3)*, and the app's size, memory and battery cost (IO-8).
 - **H-23.** Removed by amendment 1: no Apple push (IO-10).
-- **H-24.** The simulator journey is extended to Sessions and computers: through the app's UI it pairs with a scratch daemon's computer, shows the group in My Computers, approves an agent Session's step and removes that computer; it blocks final v0.5.0 (IO-8, IO-17).
+- **H-24.** The simulator journey is extended to Sessions and computers: through the app's UI it pairs with a scratch daemon's computer, shows the group in My Computers, approves an agent Session's step, cancels a pending pairing, removes a second computer with a room choice, and retires after being removed; it blocks final v0.5.0 (IO-8, IO-17).
 - **H-25.** Final v0.5.0, with Sessions, reaches testers through TestFlight (IO-7, IO-19).
 - **H-26.** The scoped changes to the existing ADRs are to be applied as listed in the amendment table, without widening the selected phone policies (IO-2, IO-7, IO-8, IO-17, IO-19, IO-20, IO-21, IO-22, IO-23, IO-24, IO-25).
 
@@ -882,45 +882,59 @@ spike's words are quoted where it observed them.
     removal's room choices, and a removed phone offers Retire. Screens S12, S13 and S19 are to be
     replaced to match, and the onboarding text is to say to pair this phone with a computer, not
     to approve it by fingerprint.
-  - Proof: pairing, approving, the group's status and Remove are proved in H-24's journey. The
-    cancel, room-choice and Retire screens rest on review; the operations under them are proved in
-    H-36.
+  - Proof: every screen named here, except the scan (H-37), is proved in H-24's journey, with a
+    mutant per claim; the onboarding words are checked in the simulator journey's first run (H-20),
+    where restoring the old words turns that check red. The operations under them are also proved
+    in H-36.
   - Depends on: H-36.
 - **H-14. The phone-only approval is to be removed** (IO-17).
   - A person can check: `vox computer phone` is no longer a command; the Mac app's My Computers has
     no Approve Phone… and no Phones list; pairing and removal work as before.
   - Proof: the daemon's existing pairing and removal journeys stay green, and one of them is to
     check that the shipped `vox` refuses `vox computer phone` as an unknown command, in its own
-    words; a mutant that keeps the command turns that check red. The Mac app's removal rests on
-    review; there is no source-text gate. The phone-approval proofs are to be deleted with the code.
+    words; a mutant that keeps the command turns that check red. The existing Mac-app journey
+    (`apps/macos/VoxAppProofs/FirstRunProof.swift`), which opens My Computers, is to check that the
+    sheet offers no Approve Phone…; a mutant that keeps the button turns that check red. There is
+    no source-text gate. The phone-approval proofs are to be deleted with the code.
     Neither `cffe1e448` nor `e23ab2bba` fixes a fault that exists without phone approvals (the
     spike's source reading), so both are to go: the plain `if grouped { Done }` guard in
     `begin_owned_local_trust` is to be restored, and the keyring's fifth element (`phone_origins`)
     and `Policy::Untrust { person: false }` are to be removed.
   - Depends on: nothing.
 - **H-24. The simulator journey pairs, drives and removes** (IO-8, IO-17).
-  - A person can check: through the app's UI, the final v0.5.0 journey pairs with a scratch
-    daemon's computer, shows it in My Computers as applied, approves a step of the daemon's agent
-    Session, and removes that computer, which the daemon's status then shows as removed.
-  - Proof: the simulator journey, with a PRODUCT-red mutant per claim (IO-8); among them, clearing
-    the phone's personal selection turns the drive step red, and a Remove that does nothing leaves
-    the daemon's status in the group.
+  - A person can check, through the app's UI, in the final v0.5.0 journey: the phone pairs with
+    scratch daemon A's computer by pasting A's code, and My Computers shows A as applied and this
+    phone's computer under its name; it approves a step of A's
+    agent Session; it makes a pairing code and cancels it, after which daemon B's `vox computer
+    pair` with that code is refused; it pairs with B through a fresh code, then removes B with
+    "evict" chosen for a room the phone created, after which B's node is no longer a member of that
+    room and B's status says it was removed; and once A removes the phone, the phone shows that it
+    was removed and, after Retire, that it is in no group.
+  - Proof: the simulator journey, with a PRODUCT-red mutant per claim (IO-8): clearing the phone's
+    personal selection turns the drive step red; a cancel that does nothing lets B pair with the
+    cancelled code; ignoring the room choice keeps B's node in the room; a Remove that does nothing
+    leaves B's status in the group; a Retire that does nothing leaves the phone saying removed.
   - Depends on: H-15, H-19, H-20.
 - **H-37. The Mac shows its pairing code as a QR code, and the phone scans it** (IO-17, IO-23;
   Amendment 3 (a) item 5).
-  - First, to establish: that a real pairing code fits a QR code that the phone scans from a Mac's
-    screen. If it does not, the sheet shows no QR code and paste remains the way across. Note, from
-    the code's format (`Link::url` in `crates/vox-core/src/node/computer/pairing.rs`): 133 bytes,
-    plus up to eight addresses (`MAX_ENDPOINTS`) and the computer's anchors, in base64url after
-    `vox-computer://`. That is about 460 characters for two IPv4 and two IPv6 addresses and no
-    anchor, and at most about 875 with eight addresses and no anchor, within a byte-mode QR code at
-    error correction M (version 25 holds 997 bytes); each anchor adds its fingerprint and addresses,
-    up to 64 anchors (`MAX_BOOTSTRAP_NODES`). No real code has been measured.
+  - First, to establish: the size and error-correction level at which a real pairing code, shown on
+    a Mac's screen, scans with the phone. The sheet is to show every code as a QR code; only a code
+    too long for any QR code (more than 2,953 bytes, version 40 at error correction L) is shown as
+    text alone, for paste. A code that fits but does not scan is a defect to fix, not a reason to
+    omit the QR code. Note, from the code's format (`Link::url` in
+    `crates/vox-core/src/node/computer/pairing.rs`): 133 bytes, plus up to eight addresses
+    (`MAX_ENDPOINTS`) and the computer's anchors, in base64url after `vox-computer://`. That is
+    about 460 characters for two IPv4 and two IPv6 addresses and no anchor, and at most about 875
+    with eight addresses and no anchor, within a byte-mode QR code at error correction M (version
+    25 holds 997 bytes); each anchor adds its fingerprint and addresses, up to 64 anchors
+    (`MAX_BOOTSTRAP_NODES`). No real code has been measured.
   - A person can check: the Mac app's Create Pairing Code sheet shows the code as a QR code beside
     its text; scanning it in the phone's Add Computer fills in the same code, and the review follows
     as for a pasted code; pasting still works.
-  - Proof: the iOS simulator offers the app no camera, and no QR code can be put before one without
-    a test knob, so the scan is not proved in the simulator journey. It rests on review plus the
-    physical iPhone spike (H-22, SP-3), which is to report it; that spike is not a gate. Pairing
-    by paste is proved in H-24.
+  - Proof: the existing Mac-app journey (`apps/macos/VoxAppProofs/FirstRunProof.swift`), which
+    creates a pairing code, is to read the sheet's QR code from the screen and find the same code
+    as the sheet's text; a mutant that encodes anything else turns that check red. The iOS
+    simulator offers the app no camera, and no QR code can be put before one without a test knob,
+    so the phone's scan rests on review plus the physical iPhone spike (H-22, SP-3), which is run
+    and reported; that spike is not a gate. Pairing by paste is proved in H-24.
   - Depends on: H-15, H-33.
