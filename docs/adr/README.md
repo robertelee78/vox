@@ -67,6 +67,11 @@ primitive) precedes ADR-007 (consent, which is stored on the log) in build order
 | [055](ADR-055-a-member-reads-forward-from-its-trust-or-its-return.md) | A Member Reads Forward from Its Trust or Its Return (nobody is given older history; `--history full` is removed; leaving excludes a member from keys and coming back is applied like a readmission; a deleted key stays deleted; no own key is released over the network; the update migrates each room once, with three accepted losses; two computers on different versions exchange no history or keys) — accepted for v0.4.31; merged in #1418 | 006, 007, 023, 030, 052, 053, 054 |
 | [056](ADR-056-derived-state-follows-the-log-and-work-names-what-it-waits-for.md) | Derived State Follows the Log, and Work Names What It Waits For (a view is changed by the change and never written again from its start; ranks are summed in the tree; a rebuild is a migration that does not restart; no write waits for a view; a view that is behind says so; expiry refuses at the deadline and cleans up within a minute; parked work is resumed by what it waits for) — accepted and built for v0.4.43 | 018, 037, 044, 047, 052, 053 |
 
+[ADR-058: A Mac Needs No Graphical Login for CLI Lifecycle Operations](ADR-058-headless-macos-lifecycle-and-hotfix-publication.md)
+is proposed for v0.4.44. It depends on ADR-014, ADR-018, ADR-026 and ADR-052; independent
+cross-family review is required before execution. It preserves ownership protection and defines
+the explicitly scoped hotfix publication exception.
+
 ## Tiers
 
 User documentation: [ADR-027 — One user manual, automatically skinned by voxlucis.us](ADR-027-user-manual-and-website-skin.md)
