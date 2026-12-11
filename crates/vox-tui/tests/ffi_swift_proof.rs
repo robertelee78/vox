@@ -149,21 +149,27 @@
 //!    lists the daemon's computer; (b) the daemon's `vox trust list` shows its agent node letting
 //!    the program's node read and drive and its personal node letting it read only, no policy
 //!    line of the daemon's names the program's node among those driven, and the program's status
-//!    names its node as its computer's personal node; (g) a second daemon's computer joins the
-//!    group from the program's pairing code and its node joins a room the program created; the
-//!    program reviews removing that computer (its review names the one room), removes it choosing
-//!    to evict, and its saved removal keeps no room membership; the node leaves the program's
-//!    room roster (as the room's Pause menu captures it) and the second daemon's `vox computer
-//!    status` says it was removed from its group; (e) the daemon removes the program's
-//!    computer with `vox computer remove`, its review naming the program's node in the room they
-//!    share and the eviction taken as today; once the removal reaches the program (its status
-//!    offers the retirement review) its status says `removed`, and the daemon's agent node no
-//!    longer lists the program's node; (f) the program retires the old group and its status says
-//!    it is in no group.
-//!    (c), the program driving an agent's Session, rests here on (b)'s grant only: the embedded
-//!    node's Session calls (H-17, H-18) are not on this branch, so neither a Session listing with
-//!    `can_drive` nor an approval through `vox agent hook` is shown, and neither is the
-//!    program failing to read a later Session step after (e).
+//!    names its node as its computer's personal node; (c) the daemon's agent node joins the room
+//!    the program shares with the daemon and opens a Session through its own `vox agent hook`
+//!    (Claude Code's hook JSON); the program's `sessionsOpenPage` lists that Session, open, with
+//!    `can_drive` true; a step of it asks permission through the hook and waits, and the program's
+//!    `drive` approving it, by the reference the daemon's own `vox room session` names, answers
+//!    ok, and the waiting hook gives Claude Code `{"behavior":"allow"}`; (g) a second daemon's
+//!    computer joins the group from the program's pairing code and its node joins a room the
+//!    program created; the program reviews removing that computer (its review names the one
+//!    room), removes it choosing to evict, and its saved removal keeps no room membership; the
+//!    node leaves the program's room roster (as the room's Pause menu captures it) and the second
+//!    daemon's `vox computer status` says it was removed from its group; (e) the daemon removes
+//!    the program's computer with `vox computer remove`, its review naming the program's node in
+//!    the room they share and the eviction taken as today; once the removal reaches the program
+//!    (its status offers the retirement review) its status says `removed`, and the daemon's
+//!    agent node no longer lists the program's node; (f) the program retires the old group and
+//!    its status says it is in no group.
+//!    NOT OBSERVED: that the program cannot read or drive a Session step the agent node writes
+//!    after (e). Staged, that later step never reached the agent's own `vox room session` within
+//!    120 s, with either room choice: the daemon said "Session activity is saved and waiting for
+//!    its room: node: this room's trust withdrawal is incomplete", a suspected product fault
+//!    being traced apart (the H-36 pull request says how it was staged).
 //!    Stopping the node ends its computer's management role and drops it with its signer
 //!    (IO-13), and returns only once every task of the node's runtime has been dropped: nothing a
 //!    person sees says the signer is gone, so it is not gated here; it rests on review of
@@ -177,6 +183,8 @@
 //!   agent node lets it read only, and the daemon's personal node drives it.
 //! - (d) `cancelComputerPairing` answers without cancelling (`node_computer.rs`): the daemon's
 //!   preview of the code is not refused.
+//! - (c) the program's approval is sent as a rejection (`node_drive.rs` `drive`): the hook gives
+//!   Claude Code `deny`.
 //! - (e) a removed computer's status does not say `removed` (`vox-core` `Management::status`).
 //! - (f) `changeComputerBinding` answers without changing (`node_computer.rs`): the program's
 //!   status still says `removed`.
@@ -1238,7 +1246,14 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         seen: seen_again,
         _app: again,
     };
-    a_computer(&d, app, &watch, &app_fp, tmp.path());
+    a_computer(
+        &d,
+        app,
+        &watch,
+        &app_fp,
+        tmp.path(),
+        (&room, &link, &joined[7..]),
+    );
 
     eprintln!(
         "{joined}\ndaemon's read shows the app's post: {}\n{stream}\n{dgrams}\n{got}\nall the \
@@ -1262,10 +1277,19 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
 
 /// (6) The embedded node is a computer (ADR-057 IO-17, H-36): the app reopened on its data
 /// directory, `app` (`computer.swift`), pairs with the daemon's computer, is its personal node,
-/// is removed by it and retires the old group; each step is read where a person reads it, the
-/// program's status (the records the phone's My Computers shows) or the daemon's own `vox`. The
-/// claims are listed with their mutants in the module's doc.
-fn a_computer(d: &Daemon, mut app: Calls, watch: &Watch, app_fp: &str, tmp: &Path) {
+/// drives the daemon's agent node's Session, is removed by it and retires the old group; each step
+/// is read where a person reads it, the program's status (the records the phone's My Computers
+/// shows), its Sessions, or the daemon's own `vox`. The last argument is the room the daemon
+/// created and the program joined: its id on the daemon, its link, and its id as the program
+/// names it. The claims are listed with their mutants in the module's doc.
+fn a_computer(
+    d: &Daemon,
+    mut app: Calls,
+    watch: &Watch,
+    app_fp: &str,
+    tmp: &Path,
+    (room, room_link, phone_room): (&str, &str, &str),
+) {
     let json = |args: &[&str]| -> serde_json::Value {
         let out = d.run(args, "");
         serde_json::from_str(&out).unwrap_or_else(|e| {
@@ -1276,7 +1300,7 @@ fn a_computer(d: &Daemon, mut app: Calls, watch: &Watch, app_fp: &str, tmp: &Pat
         })
     };
     // The daemon's computer: its node `default` selected as personal, and an agent node `agent`.
-    d.run(&["id", "--node", "agent"], "");
+    let agent_fp = d.run(&["id", "--node", "agent"], "").trim().to_owned();
     d.run(
         &["node", "unlock", "agent", "--passphrase-file", "-"],
         "daemon identity\n",
@@ -1393,6 +1417,118 @@ fn a_computer(d: &Daemon, mut app: Calls, watch: &Watch, app_fp: &str, tmp: &Pat
          agent's keyring: {by_agent:?}; personal's: {by_personal:?}; policy: {topology}",
         phone_status["selected_node"]
     );
+
+    // (c) The program drives the agent node's Session: the agent node joins the room the program
+    // shares with the daemon and opens a Session through its own hook, as Claude Code at a
+    // person's terminal does; the program lists it as one it may drive, and approves the step
+    // the Session's hook waits on.
+    d.run(
+        &[
+            "room",
+            "join",
+            "--node",
+            "agent",
+            "--passphrase-file",
+            "-",
+            room_link,
+        ],
+        "room passphrase\n",
+    );
+    let work = tmp.join("agent-work");
+    std::fs::create_dir_all(&work).expect("APPARATUS: the session's working directory");
+    std::fs::write(work.join(format!("{AGENT_SESSION}.jsonl")), "")
+        .expect("APPARATUS: its transcript");
+    let hook = |event: &str, extra: serde_json::Value| {
+        hook_done(d, "agent", room, &work, AGENT_SESSION, event, extra);
+    };
+    hook("SessionStart", serde_json::json!({ "source": "startup" }));
+    hook(
+        "UserPromptSubmit",
+        serde_json::json!({ "prompt": "make the release notes" }),
+    );
+    // The program's open Sessions, every page; none while the node asks to be tried again.
+    let listed = |app: &mut Calls| match app.call(&format!("sessions {phone_room}")) {
+        Ok(rows) => Some(rows.as_array().cloned().unwrap_or_default()),
+        Err(said) if said.ends_with("; retry") => None,
+        Err(said) => panic!("PRODUCT: listing the room's open Sessions threw: {said}"),
+    };
+    let agents = |rows: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        rows.iter()
+            .filter(|r| r["node"] == agent_fp.as_str() && r["id"] == AGENT_SESSION)
+            .cloned()
+            .collect()
+    };
+    let drivable = until_shown(
+        watch,
+        "the agent node's Session in the program's open Sessions",
+        || listed(&mut app),
+        |rows| rows.as_deref().is_some_and(|rows| !agents(rows).is_empty()),
+    )
+    .unwrap_or_default();
+    let row = agents(&drivable).pop().unwrap_or_default();
+    assert!(
+        row["open"] == true && row["can_drive"] == true,
+        "PRODUCT: the program must list the agent node's open Session as one it may drive: {row}"
+    );
+    // A step that asks permission, and waits for the answer: the daemon's own `vox room session`
+    // shows it waiting, under its reference.
+    let deploy = serde_json::json!({ "command": "./deploy.sh", "description": "Deploy" });
+    hook(
+        "PreToolUse",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": deploy, "tool_use_id": "toolu_D" }),
+    );
+    let asking = Proc::new(hook_of(
+        d,
+        "agent",
+        room,
+        &work,
+        AGENT_SESSION,
+        "PermissionRequest",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": deploy, "permission_suggestions": [] }),
+    ));
+    let waiting_ref = until_shown(
+        watch,
+        "the agent's step waiting, in the daemon's `vox room session`",
+        || agent_session(d, room),
+        |lines| lines.iter().any(|l| l["waiting"] == true),
+    )
+    .iter()
+    .find(|l| l["waiting"] == true)
+    .and_then(|l| l["ref"].as_str())
+    .unwrap_or_default()
+    .to_owned();
+    // The agent's node refuses an answer until it has read the request's transcript to its end,
+    // and says so: the program tries again, as a person would.
+    let approve = format!("approve-step {phone_room} {agent_fp} {AGENT_SESSION} {waiting_ref}");
+    let approved = until_shown(
+        watch,
+        "the agent's node taking the program's approval once it has read the request",
+        || app.ok(&approve, "approving the agent's waiting step"),
+        |a| {
+            !(a["ok"] == false
+                && a["said"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("retry when observation catches up")))
+        },
+    );
+    let given = decision(asking);
+    assert!(
+        approved["ok"] == true && given["behavior"] == "allow",
+        "PRODUCT: the program's approval of the agent's waiting step must be taken and reach \
+         Claude Code through the waiting hook as allow: the drive answered {approved}; the hook \
+         gave {given}"
+    );
+    // Claude Code takes the answer: its transcript records the call's result (apparatus, as the
+    // desktop drive proofs write it).
+    let took = serde_json::json!({ "type": "user", "sessionId": AGENT_SESSION,
+        "message": { "role": "user", "content": [ { "type": "tool_result",
+        "tool_use_id": waiting_ref, "content": "deployed", "is_error": false } ] } });
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(work.join(format!("{AGENT_SESSION}.jsonl")))
+        .and_then(|mut f| writeln!(f, "{took}"))
+        .expect("APPARATUS: the session's transcript");
+    eprintln!("(c) the program listed {row}; approved {approved}; the hook gave {given}");
 
     // (g) The program removes a computer itself, with its room choice: a second daemon's
     // computer joins the group from the program's pairing code, and its node joins a room the
@@ -1672,6 +1808,34 @@ fn read_watched(watch: &Watch, what: &str) {
             }
         }
     }
+}
+
+/// The Session the daemon's agent node opens in [`a_computer`], as Claude Code names a session.
+const AGENT_SESSION: &str = "a9e47c00-0000-4aaa-8bbb-c0a9e47c0000";
+
+/// The daemon's agent node's own read of [`AGENT_SESSION`] in `room`, `vox room session --json`:
+/// its lines, or none while it asks to be read again because the Session changed under it. Any
+/// other refusal is the staging's.
+fn agent_session(d: &Daemon, room: &str) -> Vec<serde_json::Value> {
+    let (ok, out, err) = said(
+        d,
+        &[
+            "room",
+            "session",
+            room,
+            AGENT_SESSION,
+            "--json",
+            "--node",
+            "agent",
+        ],
+    );
+    assert!(
+        ok || err.contains("refresh the page") || err.ends_with("; retry\n"),
+        "PRODUCT (staging): the agent node's `vox room session` failed: {err}"
+    );
+    out.lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
 }
 
 /// Run `vox` on `d`'s data root: whether it succeeded, its stdout and its stderr.
@@ -4060,11 +4224,13 @@ fn hook_event(
     payload
 }
 
-/// One `vox agent hook` of the daemon's node for the Session `session` in `room`, given Claude
-/// Code's own hook JSON for `event`, as Claude Code runs it at a person's terminal. None of this
-/// process's harness, terminal or Vox session reaches it. What it prints is kept for the caller.
+/// One `vox agent hook` of the daemon's node `node` for the Session `session` in `room`, given
+/// Claude Code's own hook JSON for `event`, as Claude Code runs it at a person's terminal. None of
+/// this process's harness, terminal or Vox session reaches it. What it prints is kept for the
+/// caller.
 fn hook_of(
     d: &Daemon,
+    node: &str,
     room: &str,
     work: &Path,
     session: &str,
@@ -4072,7 +4238,7 @@ fn hook_of(
     extra: serde_json::Value,
 ) -> Child {
     let payload = hook_event(session, event, work, extra);
-    let mut c = d.command(&["agent", "hook", "--node", "default", "--room", room]);
+    let mut c = d.command(&["agent", "hook", "--node", node, "--room", room]);
     for (k, _) in std::env::vars_os() {
         let name = k.to_string_lossy();
         if [
@@ -4112,13 +4278,14 @@ fn hook_of(
 /// achieved by the product's own hook.
 fn hook_done(
     d: &Daemon,
+    node: &str,
     room: &str,
     work: &Path,
     session: &str,
     event: &str,
     extra: serde_json::Value,
 ) {
-    let child = Proc::new(hook_of(d, room, work, session, event, extra));
+    let child = Proc::new(hook_of(d, node, room, work, session, event, extra));
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         let status = child.0.lock().unwrap().try_wait();
@@ -4705,6 +4872,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     std::fs::write(work.join(format!("{session}.jsonl")), "").expect("APPARATUS: its transcript");
     hook_done(
         &d,
+        "default",
         &room,
         &work,
         session,
@@ -4714,6 +4882,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     let ls = serde_json::json!({ "command": "ls", "description": "List the files" });
     hook_done(
         &d,
+        "default",
         &room,
         &work,
         session,
@@ -4722,6 +4891,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     );
     hook_done(
         &d,
+        "default",
         &room,
         &work,
         session,
@@ -4827,6 +4997,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     let touch = serde_json::json!({ "command": "touch e1", "description": "Make e1" });
     hook_done(
         &d,
+        "default",
         &room,
         &work,
         session,
@@ -4836,6 +5007,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     // Asks permission, and waits for an answer it is never given: the request stays open.
     let asking = Proc::new(hook_of(
         &d,
+        "default",
         &room,
         &work,
         session,
@@ -5125,6 +5297,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     let request = |id: &str, tool: &str, input: &serde_json::Value| -> Proc {
         hook_done(
             &d,
+            "default",
             &room,
             &work,
             session,
@@ -5133,6 +5306,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         );
         let hook = Proc::new(hook_of(
             &d,
+            "default",
             &room,
             &work,
             session,
