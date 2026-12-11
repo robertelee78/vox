@@ -92,7 +92,7 @@ struct ThreadScreen: View {
     }
 
     private func row(_ message: RoomMessage) -> some View {
-        MessageRow(message: message, me: phone.fingerprint,
+        MessageRow(phone: phone, room: room, message: message,
                    readBy: footers[message.id]?.readBy ?? [], whereabouts: footers[message.id]?.whereabouts)
             .timelineRow(message.id)
     }
