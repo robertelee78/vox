@@ -149,7 +149,9 @@ fn id(key: &Key) -> u64 {
     u64::from_be_bytes(bytes)
 }
 fn suffix(key: &Key) -> Digest32 {
-    key[32..].try_into().unwrap()
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(&key[32..]);
+    bytes
 }
 fn arrival_position(arrival: u64) -> Digest32 {
     let mut order = [0; 32];
@@ -315,12 +317,9 @@ fn prefix(read: &Read<'_>, tree: T, groups: &[Digest32], before: Digest32) -> Re
     let mut count = 0u64;
     for group in groups {
         let n = if read.activity_legacy() {
-            legacy_prefix(
-                read,
-                tree,
-                group,
-                u64::from_be_bytes(before[..8].try_into().unwrap()),
-            )?
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(&before[..8]);
+            legacy_prefix(read, tree, group, u64::from_be_bytes(bytes))?
         } else {
             read.activity_weight(tree, &hash_key(group), &ordered_key(group, &before))?
                 .count
@@ -1103,7 +1102,7 @@ impl ChannelState {
                         if !authors.contains(&f.author) {
                             return Err(Error::StreamRefused(CHANGED));
                         }
-                        if visible && !active_omp_snapshot(&read, &f)? {
+                        if visible && !active_omp_snapshot(&read, f)? {
                             return Err(Error::StreamRefused(CHANGED));
                         }
                     }
