@@ -51,20 +51,22 @@ use std::time::Instant;
 
 use vox_core::node::computer::POLICY;
 
-use super::{said, until_shown, Daemon, PhoneApp, Watch, Watched, TIMEOUT};
+use super::{said, simctl, until_shown, Daemon, PhoneApp, Watch, Watched, TIMEOUT};
 
 /// The refusal `vox computer pair --preview` gives for a code its maker cancelled.
 const CANCELLED: &str =
     "computer pairing code expired, cancelled, or unknown; no new trust was established";
 
 /// The leg. `a` is the journey's daemon, with `room` (`calls`) at `link` and the passphrase
-/// "room passphrase"; `phone_fp` is the phone's node; scratch state goes under `tmp`.
+/// "room passphrase"; `phone_fp` is the phone's node; `udid` the simulated iPhone; scratch state
+/// goes under `tmp`.
 pub fn the_phone_is_one_of_my_computers(
     app: &mut PhoneApp,
     a: &Daemon,
     watch: &Watch,
     link: &str,
     phone_fp: &str,
+    udid: &str,
     tmp: &Path,
 ) {
     // Staging: A's node `default` is its computer's personal node, beside an agent node `agent`.
@@ -107,7 +109,20 @@ pub fn the_phone_is_one_of_my_computers(
     app.tap("computers-open", "My Computers");
     let this_name = app.see("computer-this-name", "My Computers");
     let this_fp = app.see("computer-this-fingerprint", "My Computers");
-    eprintln!("My Computers: this computer is {this_name:?} ({this_fp})");
+    // The device's name, as the simulator holds it: what iOS gives the app (ADR-057 IO-17).
+    let devices: serde_json::Value =
+        serde_json::from_slice(&simctl(&["list", "devices", "--json"]).stdout)
+            .expect("APPARATUS: simctl listed no devices");
+    let device = devices["devices"]
+        .as_object()
+        .into_iter()
+        .flat_map(|runtimes| runtimes.values())
+        .filter_map(|list| list.as_array())
+        .flatten()
+        .find(|d| d["udid"] == udid)
+        .map(|d| text(&d["name"]))
+        .expect("APPARATUS: simctl does not list the journey's simulator");
+    eprintln!("My Computers: this computer is {this_name:?} ({this_fp}); the device is {device:?}");
 
     // (3) This phone's code, cancelled: A pasting it is refused.
     finish(app, "computer-pairing-begin", "(3) Create Pairing Code");
@@ -155,15 +170,16 @@ pub fn the_phone_is_one_of_my_computers(
     );
     let (_, a_said, _) = said(a, &["computer", "status"]);
     assert!(
-        !this_name.is_empty()
+        this_name == device
             && a_said.contains(&format!("This computer is in a group with {this_name}."))
             && a_status["computers"].as_array().is_some_and(|c| {
                 c.iter().any(|c| {
                     c["name"] == this_name.as_str() && c["fingerprint"] == this_fp.as_str()
                 })
             }),
-        "PRODUCT: paired, A's `vox computer status` must list the phone's computer under the name \
-         My Computers shows for it, {this_name:?} ({this_fp}); A said {a_said}"
+        "PRODUCT: paired, My Computers must show this computer under the device's name, {device:?}, \
+         and A's `vox computer status` must list it so: My Computers shows {this_name:?} \
+         ({this_fp}); A said {a_said}"
     );
     eprintln!("(1) My Computers: {grouped} A: {applied}\nA's status: {a_said}");
 

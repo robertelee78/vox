@@ -4454,5 +4454,13 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     app.see("rooms-empty", "a node made afterwards");
 
     // (6) My Computers.
-    computers::the_phone_is_one_of_my_computers(&mut app, &d, &watch, &link, &again, tmp.path());
+    computers::the_phone_is_one_of_my_computers(
+        &mut app,
+        &d,
+        &watch,
+        &link,
+        &again,
+        &sim.udid,
+        tmp.path(),
+    );
 }
