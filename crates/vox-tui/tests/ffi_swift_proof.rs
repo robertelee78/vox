@@ -3905,10 +3905,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     // The turn's prompt, as the hook is given it.
     const PROMPT: &str = "List the files, then make e1.";
     let tmp = tempfile::tempdir().unwrap();
-    assert!(
-        cfg!(feature = "test-knobs"),
-        "CANNOT MEASURE: deterministic embedded late-key staging requires test-knobs"
-    );
+    test_knobs::require(&["VOX_TEST_HOLD_PACKAGES_FILE"]);
     // Keep the feature-enabled static library, bindings and target out of normal app builds.
     let proof_harnesses =
         build_harnesses(&tmp.path().join("artifact"), Some("vox-core/test-knobs"));

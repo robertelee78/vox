@@ -123,6 +123,9 @@ mod ports;
 #[path = "../../vox-core/tests/support/raw_sync.rs"]
 mod raw_sync;
 
+#[path = "support/test_knobs.rs"]
+mod test_knobs;
+
 #[path = "support/typed.rs"]
 mod typed;
 
@@ -2314,10 +2317,7 @@ fn append_body(
 #[test]
 #[ignore = "an anchor and four daemons with production Argon2id; CI runs it in release"]
 fn a_member_receives_every_session_step_written_while_it_was_away() {
-    assert!(
-        cfg!(feature = "test-knobs"),
-        "CANNOT MEASURE: deterministic late-key staging requires test-knobs"
-    );
+    test_knobs::require(&["VOX_TEST_HOLD_PACKAGES_FILE"]);
     use vox_core::node::channel::{PRIVATE_PAGE_RECORDS, PRIVATE_PULL_MARKS};
     // Cross both the private recovery window and the actual visible page boundary.
     const EXTRA: usize = {
