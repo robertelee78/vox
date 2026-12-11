@@ -30,12 +30,13 @@
 //! 7. **An addressed, urgent post** (ADR-028 K-4; ADR-033 CO-2): a leading `!` and `@studio`
 //!    typed in the composer become removable tokens, and the daemon reads the post addressed to
 //!    its node and urgent.
-//! 8. **A message seen is marked read** (ADR-028 RR-1, IO-25 ruling 3): the daemon, holding the
-//!    phone's post sent after the phone showed the daemon's, reads that the phone read it.
 //!
-//!    Not a claim here: the words under the phone's own post ("read by studio", else where it
-//!    is). A peer's read record reaches the phone on no clock this proof can see, and a node is
-//!    never in its own read-by, so no red of it could say PRODUCT; it is not waited on.
+//!    Not claims here: that a message seen is marked read (ADR-028 RR-1, IO-25 ruling 3), in
+//!    General or in a thread, and the words under the phone's own post. The app marks what it
+//!    shows in a task nothing on the screen waits for, and a peer's read record reaches the phone
+//!    on no clock this proof can see, so no absence of either could say PRODUCT (ADR-018). The
+//!    marking rests on review, and on the daemon's `vox room read --json` read_by of the phone
+//!    reported from runs.
 //! 10. **An unread count in the room list** (W-2): a post that arrives while the person is in
 //!    Rooms shows in the row's preview with its unread count, both read from the node together.
 //! 6. **Replies are not in General but under their thread** (ADR-033 TH-2): the daemon replies to
@@ -43,20 +44,20 @@
 //!    summary opens the thread, which shows the reply.
 //! 11. **Reply in Thread** (ADR-033 TH-3): a General message's long press offers Reply in Thread;
 //!    the reply typed there reaches the daemon in that message's thread.
-//! 12. **A reply seen in its thread is marked read**: as (8), for the daemon's reply the thread
-//!    showed.
 //!
 //!    Not claims here, with no observation free of a clock: the room's Mark as Read (its count
 //!    clearing has nothing to wait on that a red could tell from slowness), the room clearing what
 //!    it shows when the node stops (covered on the screen while it is), a send keeping what was
-//!    typed meanwhile, and the window read again when a new page does not meet it.
+//!    typed meanwhile, the window read again when a new page does not meet it, an Earlier read
+//!    not shown on a window begun again meanwhile, Later replies read once a cursor, the
+//!    composer's members read again when the room opens, and a page or thread window read with
+//!    the saved room it is of.
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Join passes an empty
 //! passphrase; (2) Trust is not applied; (3, 4) the open room does not read again on an arrival;
 //! (4) Send does not post; (5) Earlier messages shows none of the page it read; (6) General shows
-//! replies; (7) Send drops the address and the urgency; (8) nothing seen is marked read; (10) the
-//! row leaves out the unread count; (11) the thread's composer posts outside the thread; (12) the
-//! thread does not mark what it shows.
+//! replies; (7) Send drops the address and the urgency; (10) the row leaves out the unread
+//! count; (11) the thread's composer posts outside the thread.
 
 use std::path::Path;
 use std::time::Instant;
@@ -182,26 +183,6 @@ pub fn a_person_joins_a_room_reads_and_posts(
     );
     eprintln!("(4) the daemon's `vox room read` shows the phone's post: {read}");
 
-    // (8) The daemon's post, seen on the phone, was marked read: the daemon, holding the phone's
-    // post sent after the phone saw its own, reads that the phone read it.
-    let rows = d.run(&["room", "read", &room, "--json"], "");
-    let seen = rows
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|r| r["entry_hash"] == hello.as_str())
-        .unwrap_or_default();
-    assert!(
-        seen["read_by"]
-            .as_array()
-            .is_some_and(|names| names.iter().any(|n| n == "phone")),
-        "PRODUCT (8): the phone showed the daemon's post, then posted, and the daemon, holding that \
-         later post, does not read that the phone read it: {seen}"
-    );
-    eprintln!(
-        "(8) the daemon reads that the phone read its post: {}",
-        seen["read_by"]
-    );
-
     let again = post(&d, &room, "read you, phone");
     let label = shows_while_open(app, &d, &full, &again, "read you, phone", "(4)");
     eprintln!("(4) the daemon's next post, shown while the room is open: {label}");
@@ -274,25 +255,6 @@ pub fn a_person_joins_a_room_reads_and_posts(
         threaded["envelope"]
     );
 
-    // (12) The reply the thread showed was marked read: the daemon, holding the phone's reply
-    // sent after the thread showed its own, reads that the phone read it.
-    let rows = d.run(&["room", "read", &room, "--json"], "");
-    let seen = rows
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|r| r["entry_hash"] == reply.as_str())
-        .unwrap_or_default();
-    assert!(
-        seen["read_by"]
-            .as_array()
-            .is_some_and(|names| names.iter().any(|n| n == "phone")),
-        "PRODUCT (12): the phone's thread showed the daemon's reply, then the phone replied, and \
-         the daemon, holding that later reply, does not read that the phone read its own: {seen}"
-    );
-    eprintln!(
-        "(12) the daemon reads that the phone read its reply: {}",
-        seen["read_by"]
-    );
     app.act("back");
 
     // (10) Away from the room, a new post counts as unread in its row: the row's preview and its

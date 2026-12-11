@@ -11,8 +11,8 @@ use vox_core::node::api::{NodeCommand, HISTORY_REFRESHING};
 use vox_core::node::link::b32_encode;
 
 use crate::client::{
-    footers_of, offer_info, rendered, roster_of, shown_name, shown_names, thread_root_row,
-    thread_rows, Member, MessageFooters, OfferInfo, RoomMessage,
+    fenced_thread_window, footers_of, offer_info, rendered, room_read_fence, roster_of, shown_name,
+    shown_names, thread_root_row, Member, MessageFooters, OfferInfo, RoomMessage,
 };
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
@@ -82,21 +82,39 @@ impl VoxNode {
             .as_deref()
             .map(|h| digest(h, "message id"))
             .transpose()?;
-        let view = self.node.view();
-        let (names, me) = names_and_me(&view);
-        let instance = view
-            .open_channels
-            .iter()
-            .find(|r| r.channel_id == channel_id)
-            .map(|r| r.history_instance.to_vec())
-            .unwrap_or_default();
+        let (names, me) = names_and_me(&self.node.view());
         let history = self.node.history_reader();
+        let node = self.node.clone();
         self.on_node(async move {
-            // The largest page a read is given (`read_page` asks 64, the same bound).
-            match history
-                .older_page(channel_id, before, vox_core::node::ipc::PAGE_ENTRIES)
-                .await
-            {
+            // The page and the saved room instance it is of are read together: the instance
+            // before and after the read the same, or the read is made again (a room removed and
+            // joined again between them).
+            let mut c =
+                vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
+            let (read, instance) = loop {
+                // A room refreshing its saved history may not say its instance yet: waited on as
+                // the read itself is (`refreshing`).
+                let (held, _) = match room_read_fence(&mut c, channel_id).await {
+                    Err(e) if e.to_string().contains(HISTORY_REFRESHING) => {
+                        return Ok(RoomPage {
+                            messages: Vec::new(),
+                            older: 0,
+                            provisional: false,
+                            refreshing: true,
+                            instance: Vec::new(),
+                        })
+                    }
+                    held => held?,
+                };
+                // The largest page a read is given (`read_page` asks 64, the same bound).
+                let read = history
+                    .older_page(channel_id, before, vox_core::node::ipc::PAGE_ENTRIES)
+                    .await;
+                if room_read_fence(&mut c, channel_id).await?.0 == held {
+                    break (read, held.to_vec());
+                }
+            };
+            match read {
                 Ok(page) => Ok(RoomPage {
                     messages: page
                         .rows
@@ -161,7 +179,9 @@ impl VoxNode {
 
     /// One bounded window of the thread starting at `root` (its first replies when neither
     /// cursor is given), as the daemon client pages it: what a thread screen reads, never the
-    /// room's history between the thread and the newest (ADR-033 TH-2).
+    /// room's history between the thread and the newest (ADR-033 TH-2). A continuation gives
+    /// `instance`, the saved room its cursor came from ([`ThreadWindow::instance`]): a room
+    /// replaced since is refused, as the daemon client refuses it.
     ///
     /// # Errors
     /// A malformed id or cursor, or the node's refusal.
@@ -169,6 +189,7 @@ impl VoxNode {
         &self,
         room: String,
         root: String,
+        instance: Option<Vec<u8>>,
         before: Option<String>,
         after: Option<String>,
     ) -> Result<ThreadWindow, VoxError> {
@@ -182,20 +203,20 @@ impl VoxNode {
             .as_deref()
             .map(|id| digest(id, "thread reply"))
             .transpose()?;
-        let view = self.node.view();
-        let (names, me) = names_and_me(&view);
-        let instance = view
-            .open_channels
-            .iter()
-            .find(|r| r.channel_id == channel_id)
-            .map(|r| r.history_instance.to_vec())
-            .unwrap_or_default();
+        let expected: Option<[u8; 16]> = instance
+            .map(|bytes| {
+                bytes
+                    .try_into()
+                    .map_err(|_| failed("invalid saved room instance"))
+            })
+            .transpose()?;
+        let (names, me) = names_and_me(&self.node.view());
         let node = self.node.clone();
         self.on_node(async move {
             let mut c =
                 vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
-            let (rows, before, after) =
-                thread_rows(&mut c, channel_id, root, before, after).await?;
+            let (instance, rows, before, after) =
+                fenced_thread_window(&mut c, channel_id, root, expected, before, after).await?;
             Ok(ThreadWindow {
                 messages: rows
                     .iter()
@@ -203,7 +224,7 @@ impl VoxNode {
                     .collect(),
                 before: before.as_ref().map(b32_encode),
                 after: after.as_ref().map(b32_encode),
-                instance,
+                instance: instance.to_vec(),
             })
         })
         .await

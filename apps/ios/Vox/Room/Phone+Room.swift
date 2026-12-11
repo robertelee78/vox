@@ -118,9 +118,11 @@ extension Phone {
 
     /// One bounded window of the thread starting at `root` in `room` (its first replies when
     /// neither cursor is given).
+    /// A continuation (`before`, `after`) gives `instance`, the saved room its cursor came from:
+    /// a room replaced since is refused, as the daemon client refuses it.
     func thread(_ room: String, root: String, before: String? = nil,
-                after: String? = nil) async throws -> ThreadWindow {
-        try await open.threadPage(room: room, root: root, before: before, after: after)
+                after: String? = nil, instance: Data? = nil) async throws -> ThreadWindow {
+        try await open.threadPage(room: room, root: root, instance: instance, before: before, after: after)
     }
 
     /// The thread's starting message, by its id alone; nil when it is not held or readable.

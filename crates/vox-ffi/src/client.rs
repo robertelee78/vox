@@ -3006,7 +3006,7 @@ const ROOM_HELD_BYTES: usize =
 /// byte budget still applies, including one complete legal oversized activity.
 const SESSION_WINDOW_ROWS: usize = 128;
 
-async fn room_read_fence(
+pub(crate) async fn room_read_fence(
     client: &mut IpcClient,
     channel_id: Digest32,
 ) -> Result<([u8; 16], Digest32), VoxError> {
@@ -5006,30 +5006,19 @@ impl VoxClient {
             .transpose()?;
         on_held!(self, |c| {
             let actor = c.me().ok_or_else(not_attached)?;
-            let (fence, (names, rows, before, after)) = under_fence!(
-                c,
-                channel_id,
-                actor,
-                "The thread changed while reading its page. Try again.",
-                |fence| {
-                    if expected.is_some_and(|instance| instance != fence.0) {
-                        return Err(failed(
-                            "The saved room changed. Open its current thread again.",
-                        ));
-                    }
-                    let names = names(c).await?;
-                    let (rows, before, after) =
-                        thread_rows(c, channel_id, root, before, after).await?;
-                    (names, rows, before, after)
-                }
-            );
+            let names = names(c).await?;
+            let (instance, rows, before, after) =
+                fenced_thread_window(c, channel_id, root, expected, before, after).await?;
+            if c.me() != Some(actor) {
+                return Err(failed(THREAD_CHANGED));
+            }
             let me = b32_encode(&actor);
             Ok(FfiThreadRead {
                 messages: rows
                     .iter()
                     .map(|row| rendered(row, &names, Some(&me)))
                     .collect(),
-                instance: fence.0.to_vec(),
+                instance: instance.to_vec(),
                 before: before.as_ref().map(b32_encode),
                 after: after.as_ref().map(b32_encode),
             })
@@ -8823,4 +8812,40 @@ pub(crate) async fn thread_root_row(
         Frame::Rows { rows } => Ok(rows.into_iter().find(|r| r.entry_hash == root && !r.owed)),
         other => Err(unexpected(&other)),
     }
+}
+
+/// What a thread read says when the room changed while it read: read it again.
+const THREAD_CHANGED: &str = "The thread changed while reading its page. Try again.";
+
+/// One thread window ([`thread_rows`]) read under the room's read fence: refused when
+/// `expected`, the saved room instance a continuation's cursor came from, is not the room's now
+/// ("Open its current thread again"), or when the room changed while it was read; with the
+/// instance it was read from. The daemon client's contract, for it and the embedded node.
+pub(crate) async fn fenced_thread_window(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    root: Digest32,
+    expected: Option<[u8; 16]>,
+    before: Option<Digest32>,
+    after: Option<Digest32>,
+) -> Result<
+    (
+        [u8; 16],
+        Vec<MessageRow>,
+        Option<Digest32>,
+        Option<Digest32>,
+    ),
+    VoxError,
+> {
+    let fence = room_read_fence(c, channel_id).await?;
+    if expected.is_some_and(|instance| instance != fence.0) {
+        return Err(failed(
+            "The saved room changed. Open its current thread again.",
+        ));
+    }
+    let (rows, before, after) = thread_rows(c, channel_id, root, before, after).await?;
+    if room_read_fence(c, channel_id).await? != fence {
+        return Err(failed(THREAD_CHANGED));
+    }
+    Ok((fence.0, rows, before, after))
 }
