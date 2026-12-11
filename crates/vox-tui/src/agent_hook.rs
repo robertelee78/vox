@@ -1554,7 +1554,7 @@ fn render_row(
         &r.entry_hash,
         &crate::ident::name_of(&r.author),
         &addressed(&r.text, me, crate::ident::names()),
-        &words(&r.text),
+        &words_by(&r.text, &r.author, me),
     );
     if let Some(root) = thread_of(r) {
         let label = parents
@@ -1729,6 +1729,24 @@ pub(crate) fn addressed(
     }
 }
 
+/// [`words`], for a row whose author the room's log names: a computer's notice to a phone (ADR-057
+/// IO-17) is shown only as what its verified record says, to the phone it is about as the offer to
+/// remove that computer's nodes from its own keyring.
+pub(crate) fn words_by(text: &str, author: &Digest32, me: Option<&Digest32>) -> String {
+    use vox_core::node::computer::{PhoneNotice, PHONE_NOTICE};
+    match vox_agentcomms::envelope::Envelope::parse(text) {
+        Ok(e) if e.kind == PHONE_NOTICE => PhoneNotice::read(text, author).map_or_else(
+            || {
+                format!(
+                    "{PHONE_NOTICE}: not shown: its computer's signature, or the node that posted it, does not hold"
+                )
+            },
+            |notice| notice.line(me),
+        ),
+        _ => words(text),
+    }
+}
+
 /// What a message says, as its author wrote it (V210-112).
 ///
 /// An agent's message is an envelope, and its words are the envelope's `body`: the drain used
@@ -1748,6 +1766,10 @@ pub(crate) fn words(text: &str) -> String {
         // rather than dropped, since nothing here can say what it means.
         return text.to_owned();
     };
+    // A computer's notice to a phone is shown only verified, with its author ([`words_by`]).
+    if e.kind == vox_core::node::computer::PHONE_NOTICE {
+        return vox_agentcomms::envelope::no_text(&e.kind);
+    }
     if e.kind == crate::room_cli::FILE {
         if let (Some(name), Some(size)) = (e.data["name"].as_str(), e.data["size"].as_u64()) {
             // A folder says how many files it lists (ADR-028 F-8).

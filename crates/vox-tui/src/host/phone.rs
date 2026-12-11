@@ -108,8 +108,8 @@ impl Router {
         }
     }
 
-    /// Remove Phone: retire the approval here and, in a group, on every paired computer, then
-    /// withdraw what it granted from every Ready node at once.
+    /// Remove Phone: tell the phone, then retire the approval here and, in a group, on every
+    /// paired computer, then withdraw what it granted from every Ready node at once.
     pub(super) async fn remove_phone(&self, phone: &str) -> DaemonFrame {
         let management = &self.inner.defaults.computer;
         let phone = match vox_core::node::link::fingerprint_input(phone, "phone fingerprint") {
@@ -117,6 +117,12 @@ impl Router {
             Err(e) => return refused(e.to_string()),
         };
         let mut work = self.inner.phones.lock().await;
+        if let Err(e) = management.computer.check_phone_removal(phone) {
+            return refused(e.to_string());
+        }
+        // Before any node takes its grant back: a node that no longer trusts the phone seals
+        // what it posts next with a key the phone does not hold.
+        self.tell_phone_removed(phone).await;
         if let Err(e) = management.computer.remove_phone(phone) {
             return refused(e.to_string());
         }
@@ -132,6 +138,65 @@ impl Router {
                 }
             }
             Err(e) => refused(e.to_string()),
+        }
+    }
+
+    /// Post this computer's signed notice that it removed `phone` (`PhoneNotice`) into every
+    /// room the phone shares with a Ready node of this computer that still trusts it, from that
+    /// node, addressed to the phone. It names this computer's nodes and those of the computers
+    /// paired with it: the nodes the phone may then remove from its own keyring.
+    async fn tell_phone_removed(&self, phone: Digest32) {
+        let management = &self.inner.defaults.computer;
+        let mut nodes: BTreeMap<Digest32, String> = self
+            .nodes()
+            .into_iter()
+            .filter_map(|n| Some((n.fingerprint?, n.name.as_str().to_owned())))
+            .collect();
+        if management.computer.grouped() {
+            if let Ok(status) = management.status() {
+                for n in status.nodes {
+                    if let Ok(id) = vox_core::node::link::b32_decode(&n.fingerprint, "node") {
+                        nodes.entry(id).or_insert(n.name);
+                    }
+                }
+            }
+        }
+        nodes.remove(&phone);
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        let text = match management.computer.phone_notice(phone, true, &nodes) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("vox daemon: the phone could not be told of its removal: {e}");
+                return;
+            }
+        };
+        let mut told = BTreeSet::new();
+        for r in self.ready_nodes() {
+            if !r.view.trusted.iter().any(|(fp, _)| *fp == phone) {
+                continue;
+            }
+            for channel in &r.view.open_channels {
+                if !channel.members.contains(&phone) || told.contains(&channel.channel_id) {
+                    continue;
+                }
+                let channel_id = channel.channel_id;
+                match r
+                    .handle
+                    .apply(NodeCommand::SendText {
+                        channel_id,
+                        text: text.clone(),
+                    })
+                    .await
+                {
+                    Outcome::Done => {
+                        told.insert(channel_id);
+                    }
+                    other => eprintln!(
+                        "vox daemon: node {}: the phone could not be told of its removal: {other}",
+                        r.name
+                    ),
+                }
+            }
         }
     }
 

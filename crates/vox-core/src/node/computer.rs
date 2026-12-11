@@ -27,10 +27,12 @@ pub use diagnostics::{
 };
 mod pairing;
 mod phone;
+mod phone_notice;
 pub use phone::{
     ComputerPhone, ComputerPhoneNode, PhoneApproval, PhoneRemovalComputer, PHONE_POLICY,
     PHONE_REMOVAL,
 };
+pub use phone_notice::{PhoneNotice, PHONE_NOTICE};
 mod publication_gate;
 mod removal;
 pub use pairing::{
@@ -1635,6 +1637,18 @@ impl State {
         }
         // A binding no later binding names as the one it replaces, with its manager.
         let replaced: BTreeSet<_> = successors.keys().map(|(_, previous)| *previous).collect();
+        // A phone's removal stands by the rule a roster record does (`positive`): only while its
+        // author's grant survives every record not after it. A removal its author made before it
+        // was removed stands; one signed on an old membership, concurrent with or after the
+        // author's removal, does not.
+        let mut phone_removals = BTreeSet::new();
+        for id in &accepted {
+            if let Some(phone) = events[id].phone {
+                if positive(id)? {
+                    phone_removals.insert((phone, *id));
+                }
+            }
+        }
         let terminal = bindings
             .iter()
             .filter(|(id, _)| !replaced.contains(*id))
@@ -1652,10 +1666,7 @@ impl State {
                 .filter_map(|(k, id)| events[&id].reach.clone().map(|reach| (k, reach)))
                 .collect(),
             complete: pending.is_empty(),
-            phone_removals: accepted
-                .iter()
-                .filter_map(|id| events[id].phone.map(|phone| (phone, *id)))
-                .collect(),
+            phone_removals,
             accepted,
             binding_owners,
             valid_releases,
@@ -1770,6 +1781,7 @@ impl State {
             self.quarantined = next.quarantined;
             self.reaches = next.reaches;
             self.phone_removals = next.phone_removals;
+            self.latch_phone_removals();
             self.revision = revision;
             if policy_changed {
                 self.policy_revision = revision;

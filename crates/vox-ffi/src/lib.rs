@@ -38,6 +38,7 @@ uniffi::setup_scaffolding!();
 
 mod client;
 mod computer;
+mod notice;
 mod reply;
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
@@ -55,6 +56,7 @@ pub use computer::{
     ComputerNodeStatus, ComputerPhone, ComputerPhoneNode, ComputerStatus, ExchangeRecord,
     PairingPreview, PhoneRemovalComputer,
 };
+pub use notice::{ComputerNotice, ComputerNoticeNode};
 pub use reply::PostType;
 
 /// Anything that went wrong, with the core's reason.

@@ -18,12 +18,17 @@
 //! of it. The approvals stay local; the removal travels as one more kind of record in the group's
 //! existing signed history ("phone"), the history that already carries a computer's removal to
 //! every member, to one that was off when it returns, and that no restart or stale roster can
-//! take back (ADR-035 CT-16 to CT-18). An approval is retired by a removal it did not come after:
-//! one made before the removal, here or on any member, by an old state or not. An approval made
-//! after it names the removals it came after, so only a fresh approval grants again. Each member
+//! take back (ADR-035 CT-16 to CT-18). A removal counts only while its author's membership
+//! survives every record not after it, the rule roster records follow. When a computer first
+//! holds a removal, it keeps it on its own row for that phone, in the same write: on an approval
+//! made before it, here or on any member, by an old state or not, and as a removed row for a
+//! phone never approved here, so every computer shows it. The row outlives the group, its
+//! retirement and its replacement (ADR-043 CJ-11, CJ-12; ADR-052 RG-8). An approval made after
+//! a removal names the removals it came after, so only a fresh approval grants again. Each member
 //! applies the removal to its nodes in the keyring write that applies its policy revision, so its
 //! signed receipt says it was applied, and the person sees which computers have and which have
-//! not. A computer in no group keeps the removal on the approval itself.
+//! not. Before any node takes its grant back, the removing computer tells the phone
+//! (`phone_notice`).
 //!
 //! Its protection is computer trust's (ADR-035): the login account. The state file is signed by
 //! the computer-management key, whose vault has an empty passphrase and is kept in the same file,
@@ -93,8 +98,9 @@ impl Phones {
                     return Err(bad());
                 }
             }
-            if !crate::node::presentation::safe_name(&name)
-                || at == 0
+            // A removed row for a phone never approved here has no name and no generation.
+            let row = removed && name.is_empty() && at == 0;
+            if !(row || (crate::node::presentation::safe_name(&name) && at != 0))
                 || at > generation
                 || approved
                     .insert(
@@ -182,7 +188,7 @@ impl Computer {
                 .phones
                 .approved
                 .get(&phone)
-                .filter(|a| !Self::retired_in(s, &phone, a))
+                .filter(|a| !a.removed)
                 .is_some();
             if !live {
                 s.phones.generation += 1;
@@ -208,25 +214,38 @@ impl Computer {
         })
     }
 
-    /// Remove Phone: retire the approval of `phone` here and, in a group, on every member, by a
-    /// signed removal in the group's history.
+    /// Whether `phone` can be removed here, without changing anything: the check Remove Phone
+    /// makes before it tells the phone.
     ///
     /// # Errors
-    /// The phone is approved neither here nor, out of a group, anywhere this computer can reach;
-    /// or computer storage failed.
+    /// Out of a group, the phone is not approved on this computer.
+    pub fn check_phone_removal(&self, phone: Digest32) -> Result<()> {
+        Self::removal_in(&lock(&self.state), &self.signer.fingerprint(), &phone).map(|_| ())
+    }
+
+    /// In a group the removal is the group's, whatever this computer approved; out of one it is
+    /// this computer's approval's. Returns whether it is the group's.
+    fn removal_in(s: &State, local: &Digest32, phone: &Digest32) -> Result<bool> {
+        let grouped = s.genesis.is_some() && s.grant(local).is_some();
+        if !grouped && !s.phones.approved.contains_key(phone) {
+            return Err(Error::Profile(
+                "that phone is not approved on this computer",
+            ));
+        }
+        Ok(grouped)
+    }
+
+    /// Remove Phone: retire the approval of `phone` here, keeping a removed row even where it
+    /// was never approved, and, in a group, on every member, by a signed removal in the group's
+    /// history.
+    ///
+    /// # Errors
+    /// See [`Self::check_phone_removal`]; or computer storage failed.
     pub fn remove_phone(&self, phone: Digest32) -> Result<()> {
         let local = self.signer.fingerprint();
         self.change(|s| {
-            let grouped = s.genesis.is_some() && s.grant(&local).is_some();
-            match s.phones.approved.get_mut(&phone) {
-                Some(a) => a.removed = true,
-                None if !grouped => {
-                    return Err(Error::Profile(
-                        "that phone is not approved on this computer",
-                    ))
-                }
-                None => {}
-            }
+            let grouped = Self::removal_in(s, &local, &phone)?;
+            s.phones.approved.entry(phone).or_default().removed = true;
             if grouped {
                 let mut body = Encoder::new();
                 body.array(1).bytes(&phone);
@@ -237,18 +256,11 @@ impl Computer {
         })
     }
 
-    fn retired_in(s: &State, phone: &Digest32, a: &PhoneApproval) -> bool {
-        a.removed
-            || s.phone_removals
-                .iter()
-                .any(|(p, removal)| p == phone && !a.known.contains(removal))
-    }
-
     pub(super) fn removed_phones_in(s: &State) -> Vec<Digest32> {
         s.phones
             .approved
             .iter()
-            .filter(|(phone, a)| Self::retired_in(s, phone, a))
+            .filter(|(_, a)| a.removed)
             .map(|(phone, _)| *phone)
             .collect()
     }
@@ -260,7 +272,7 @@ impl Computer {
             s.phones
                 .approved
                 .iter()
-                .filter(|(phone, a)| !Self::retired_in(&s, phone, a))
+                .filter(|(_, a)| !a.removed)
                 .map(|(p, a)| (*p, a.clone()))
                 .collect(),
             s.selected,
@@ -281,7 +293,7 @@ impl Computer {
             .approved
             .iter()
             .map(|(phone, a)| {
-                let removed = Self::retired_in(s, phone, a);
+                let removed = a.removed;
                 ComputerPhone {
                     fingerprint: crate::node::link::b32_encode(phone),
                     name: a.name.clone(),
@@ -300,5 +312,20 @@ impl Computer {
                 }
             })
             .collect()
+    }
+}
+
+impl State {
+    /// Keep every group removal of a phone on this computer's own row for it: on an approval it
+    /// retires, and as a removed row for a phone never approved here. The row outlives the group
+    /// the removal came in, its retirement and its replacement (ADR-043 CJ-11, CJ-12; ADR-052
+    /// RG-8); only a fresh approval replaces it.
+    pub(super) fn latch_phone_removals(&mut self) {
+        for (phone, removal) in &self.phone_removals {
+            let row = self.phones.approved.entry(*phone).or_default();
+            if !row.known.contains(removal) {
+                row.removed = true;
+            }
+        }
     }
 }

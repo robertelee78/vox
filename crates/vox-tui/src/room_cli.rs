@@ -1782,7 +1782,7 @@ fn plain_row(r: &vox_core::node::api::MessageRow) -> String {
     // `⟨U+XXXX⟩`, the style the drain and the TUI use (#331). A newline is indented, a tab kept.
     // A structured post is read as the drain and the TUI show it, not as its JSON (#406):
     // `--json` keeps the envelope for programs.
-    let said = crate::agent_hook::words(&r.text);
+    let said = crate::agent_hook::words_by(&r.text, &r.author, crate::ident::me());
     for c in vox_agentcomms::envelope::reveal_keeping(&said, |c| c == '\n' || c == '\t').chars() {
         match c {
             '\n' => text.push_str("\n  | "),

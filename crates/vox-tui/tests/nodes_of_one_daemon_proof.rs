@@ -1492,26 +1492,30 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
 /// 2. Paired, both approving, computer two stopped: Remove Phone on computer one takes the grants
 ///    back there at once; the phone's drive of agent-a's Session is refused in the product's
 ///    words; the phone's own keyring is unchanged; status shows computer two pending.
-/// 3. The Session key the phone held is changed (ADR-029 SC-2b): it reads agent-a's room post
-///    written after the removal, and opens none of agent-a's Session entries written after it.
+/// 3. The phone is told: its `vox room read` shows computer one's signed notice, posted by agent-a,
+///    as the offer to remove the group's nodes from its own keyring. The same notice copied and
+///    posted by a node it does not name is not shown.
 /// 4. Computer two returns with the approval it saved before the removal: it applies the removal
 ///    (agent-c keeps only its person's read) and computer one shows it applied.
 /// 5. Computer one restarts with its approval state saved: nothing is granted again. A fresh
 ///    approval there grants again, and on computer one only.
+/// 6. Remove Phone on computer two of a phone it never approved: its status shows the removal
+///    with each computer, and so does computer one once it holds it.
+/// 7. Computer two is removed from the group and retires it, then restarts: the removal it
+///    learned in step 4 still holds, without the group's history.
 ///
-/// Mutants, each red PRODUCT: removed approvals withdrawn nowhere (`removed_phones_in` empty;
-/// claim 1); the removal not set on the approval (claim 1); the confirmation ignored (claim 1);
-/// the group's removal not retiring another computer's approval (`retired_in` reads the flag
-/// only; claim 4); every computer reported applied (claim 2); the policy write's read baseline
-/// ignored (claim 2, where computer one's policy write withdraws first); a fresh approval not
-/// naming the removals before it (claim 5). The removal not kept (the flag not saved and the
-/// group's removals not read on load) is red at claim 1: a computer commits a change only when its
-/// saved form changes, so an unsaved removal is no removal even before a restart. No key change on the loss of
-/// drive (`note_capability` skipped) is red at claim 2: the phone's own refusal comes from its
-/// key no longer being current, and without the change it says only that the Sessions changed.
+/// Mutants, each red PRODUCT, run once: the removal not kept on an approval it retires (claim 4);
+/// no removed row where a phone was never approved (claim 6); the saved removal not read back
+/// on load (claim 5); the phone not told (claim 3); the notice's posting node not checked
+/// (claim 3); and, from the round before, removed approvals withdrawn nowhere, the confirmation
+/// ignored, every computer reported applied, the read baseline ignored, a fresh approval not
+/// naming the removals before it.
 ///
-/// Not shown here: the phone's offer to remove that computer's nodes, which is the iPhone app's
-/// (H-15, H-19); the facts it is made from are the phone's own, as claims 2 and 3 read them.
+/// Not staged: a computer removed from the group signing a removal on its old membership. The
+/// shipped binary signs none without a current grant; one signed before it learned of its own
+/// removal is weighed by the rule roster records follow (`positive` in `derive_from`).
+/// Not claimed here: the change of the Session keys the phone held, which is the loss-of-drive
+/// path every withdrawal takes (ADR-029 SC-2b; `a_session_is_sealed_to_drive_proof`, claim 2).
 #[test]
 #[ignore = "real binaries with production Argon2id; run in release"]
 fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
@@ -1713,6 +1717,7 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
              {RETURN_WITHIN:?}: {seen:?}"
         );
     }
+    let one_id = seen.0["this_computer"].clone();
     let two_id = seen.1["this_computer"].clone();
     approve(&two);
     assert!(
@@ -1862,8 +1867,7 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
         "PRODUCT: removing the phone on a computer changed the phone's own keyring"
     );
 
-    // 3. The Session key the phone held is changed.
-    hook(&one, "agent-a", 0, "written after the removal");
+    // 3. The phone is told.
     let (ok, out, err) = one.run(
         &[
             "room",
@@ -1876,11 +1880,11 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
         "",
     );
     assert!(ok, "PRODUCT (staging): agent-a could not post: {out}{err}");
+    let read = || phone.run(&["room", "read", &room, "--node", "phone"], "").1;
+    let mut told = String::new();
     if !wait_until(RETURN_WITHIN, || {
-        phone
-            .run(&["room", "read", &room, "--node", "phone"], "")
-            .1
-            .contains("after-the-removal-control")
+        told = read();
+        told.contains("after-the-removal-control")
     }) {
         assert!(
             alive_now(&one) && alive_now(&phone),
@@ -1891,39 +1895,61 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
              after {RETURN_WITHIN:?}"
         );
     }
-    let opened = || {
-        phone
-            .run(
-                &[
-                    "room",
-                    "session",
-                    &room,
-                    &session(0),
-                    "--json",
-                    "--node",
-                    "phone",
-                ],
-                "",
-            )
-            .1
-            .contains("written after the removal")
+    // agent-a posted the notice before that post.
+    let one_fp = one_id["fingerprint"]
+        .as_str()
+        .expect("PRODUCT: computer one's status names no fingerprint")
+        .to_owned();
+    let offers = |said: &str| {
+        said.lines()
+            .filter(|l| {
+                l.contains("removed this phone")
+                    && l.contains(&one_fp)
+                    && [&fp_a, &fp_b, &fp_c]
+                        .iter()
+                        .all(|fp| l.contains(fp.as_str()))
+            })
+            .count()
     };
-    let mut seen_opened = false;
-    let mut row = None;
-    if !wait_until(CHANGE_SHOWN_WITHIN, || {
-        seen_opened = opened();
-        row = listed().into_iter().find(|r| r["node"] == fp_a.as_str());
-        seen_opened || row.as_ref().is_some_and(|r| r["can_drive"] == false)
-    }) {
-        panic!(
-            "CANNOT MEASURE: after {CHANGE_SHOWN_WITHIN:?} the phone neither opened agent-a's \
-             later Session entry nor listed its Session without drive: {row:?}"
-        );
-    }
+    assert_eq!(
+        offers(&told),
+        1,
+        "PRODUCT: the phone was not told that computer one removed it, with the nodes it may \
+         remove from its keyring: {told}"
+    );
+    let (ok, out, err) = phone.run(&["room", "read", &room, "--json", "--node", "phone"], "");
     assert!(
-        !seen_opened,
-        "PRODUCT: the removed phone opened agent-a's Session entry written after the removal: \
-         the Session key it held was not changed"
+        ok,
+        "PRODUCT: the phone's room could not be read: {out}{err}"
+    );
+    let notice = out
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|row| {
+            row["text"]
+                .as_str()
+                .is_some_and(|t| t.contains(vox_core::node::computer::PHONE_NOTICE))
+        })
+        .and_then(|row| row["text"].as_str().map(str::to_owned))
+        .expect("PRODUCT: the phone's room holds no notice row");
+    // Test-side attacker: the phone copies the notice and posts it as its own.
+    let (ok, out, err) = phone.run(&["room", "post", &room, &notice, "--node", "phone"], "");
+    assert!(
+        ok,
+        "APPARATUS: the copied notice could not be posted: {out}{err}"
+    );
+    let mut shown_copy = String::new();
+    if !wait_until(CHANGE_SHOWN_WITHIN, || {
+        shown_copy = read();
+        shown_copy.contains("not shown") || offers(&shown_copy) > 1
+    }) {
+        panic!("CANNOT MEASURE: the phone's own post did not show in its room: {shown_copy}");
+    }
+    assert_eq!(
+        offers(&shown_copy),
+        1,
+        "PRODUCT: a notice posted by a node it does not name was shown as computer one's: \
+         {shown_copy}"
     );
 
     // 4. Computer two returns with the approval it saved before the removal.
@@ -1972,6 +1998,95 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
         "PRODUCT: a fresh approval on computer one did not grant there alone: agent-b {}; \
          agent-c {}",
         ring(&one, "agent-b"),
+        ring(&two, "agent-c")
+    );
+
+    // 6. Remove Phone on computer two of a phone it never approved.
+    let other = vox_core::node::link::b32_encode(&[7u8; 32]);
+    let other_row = |status: &serde_json::Value| {
+        status["phones"].as_array().and_then(|phones| {
+            phones
+                .iter()
+                .find(|p| p["fingerprint"] == other.as_str())
+                .cloned()
+        })
+    };
+    let (ok, out, err) = two.run(&["computer", "phone", &other, "--remove", "--json"], "y\n");
+    assert!(
+        ok,
+        "PRODUCT: Remove Phone of a phone computer two never approved failed: {out}{err}"
+    );
+    let removal: serde_json::Value = serde_json::from_str(&out)
+        .unwrap_or_else(|e| panic!("PRODUCT: the removal's status was not JSON: {e}: {out}"));
+    assert!(
+        other_row(&removal).is_some_and(|p| {
+            p["removed"] == true && p["computers"].as_array().is_some_and(|c| c.len() == 2)
+        }),
+        "PRODUCT: Remove Phone on a computer that never approved the phone shows no removal \
+         with its computers: {}",
+        removal["phones"]
+    );
+    let mut both = (serde_json::Value::Null, serde_json::Value::Null);
+    if !wait_until(RETURN_WITHIN, || {
+        both = (computer(&one, &["status"]), computer(&two, &["status"]));
+        both.0["frontier"] == both.1["frontier"] && both.0["state"] == "confirmed"
+    }) {
+        assert!(
+            alive_now(&one) && alive_now(&two),
+            "PRODUCT (staging): a daemon ended before both computers held computer two's removal"
+        );
+        panic!(
+            "CANNOT MEASURE: both daemons are alive, but they did not hold the same computer \
+             history after {RETURN_WITHIN:?}"
+        );
+    }
+    assert!(
+        other_row(&both.0).is_some_and(|p| p["removed"] == true),
+        "PRODUCT: computer one, holding computer two's removal, shows no removal for that phone: \
+         {}",
+        both.0["phones"]
+    );
+
+    // 7. Computer two is removed from the group and retires it, then restarts.
+    let two_fp = two_id["fingerprint"]
+        .as_str()
+        .expect("PRODUCT: computer two's status names no fingerprint")
+        .to_owned();
+    let frontier = both.0["frontier"]
+        .as_str()
+        .expect("PRODUCT: computer one's status names no frontier")
+        .to_owned();
+    computer(&one, &["remove", &two_fp, "--confirm", &frontier]);
+    let mut state = serde_json::Value::Null;
+    if !wait_until(RETURN_WITHIN, || {
+        state = computer(&two, &["status"]);
+        state["state"] == "removed"
+    }) {
+        assert!(
+            alive_now(&one) && alive_now(&two),
+            "PRODUCT (staging): a daemon ended before computer two learned it was removed"
+        );
+        panic!(
+            "CANNOT MEASURE: computer two did not learn it was removed after {RETURN_WITHIN:?}: \
+             {}",
+            state["state"]
+        );
+    }
+    let (ok, out, err) = two.run(&["computer", "retire"], "y\n");
+    assert!(
+        ok,
+        "PRODUCT (staging): computer two could not retire the group it was removed from: \
+         {out}{err}"
+    );
+    stop_pid(
+        two.lock_pid()
+            .expect("APPARATUS: computer two's scratch daemon"),
+    );
+    attach(&two, "agent-c");
+    assert!(
+        reads_only(&two, "agent-c"),
+        "PRODUCT: after leaving its group and restarting, computer two gave the removed phone \
+         access its approval gave before: {}",
         ring(&two, "agent-c")
     );
 }

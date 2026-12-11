@@ -501,12 +501,19 @@ and on every computer paired with it: their nodes take back the read and drive t
 the phone, its drive of their Sessions stops, and the Session keys it held are changed. A grant a
 node's person gave the phone themselves stays, as does read they gave it before the approval. A
 paired computer that is off applies the removal when it is back; `vox computer status` and
-**My Computers** show each computer as `removal applied` or `removal pending` until then. A
-restart or an old copy of a computer's state does not bring the approval back: only a fresh
-approval on a computer gives the phone access there again.
+**My Computers** show each computer as `removal applied` or `removal pending` until then, on
+every computer of the group, including one that never approved the phone. Each computer keeps
+the removal once it has it: a restart does not bring the approval back, nor does a computer
+returning with the approval it saved before the removal, nor a computer later leaving or
+replacing its group. Only a fresh approval on a computer gives the phone access there again. A
+copied or restored Vox data folder is outside this, as it is for computer trust.
 
 Removing the phone does not remove it from your rooms; do that separately. What the phone has
-already read cannot be recalled. On the phone, your own keyring is left as it is.
+already read cannot be recalled. On the phone, your own keyring is left as it is. Before its nodes
+take their grants back, the computer tells the phone, in a room they share, that it removed it:
+`vox room read` on the phone shows which computer, signed by that computer, and its nodes and
+those of the computers paired with it, which you can then remove from the phone's keyring with
+`vox trust remove`.
 
 ## Trust from the TUI
 
