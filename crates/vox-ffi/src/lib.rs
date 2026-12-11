@@ -29,17 +29,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::runtime::{Handle, Runtime};
 use vox_core::hash::Digest32;
-use vox_core::node::actor::{EventStreamItem, Node, NodeHandle};
+use vox_core::node::actor::{EventStreamItem, NodeHandle};
 use vox_core::node::api::{NodeCommand, NodeEvent, Outcome, Secret};
 use vox_core::node::link::{b32_decode, b32_encode};
-use vox_core::node::paths::Paths;
 
 uniffi::setup_scaffolding!();
+
+mod node_drive;
+mod node_sessions;
 
 mod client;
 mod computer;
 mod network;
 mod node_files;
+mod node_rooms;
+mod phone;
 mod reply;
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
@@ -321,6 +325,9 @@ impl VoxNode {
     /// held open when it last stopped opens again with no passphrase asked (ADR-010 AR-25); a
     /// room closed on purpose stays closed until [`Self::open_room`] (AR-26).
     ///
+    /// The node started is the one `data_dir` holds ([`phone::node_on_disk`]), or `default` in a
+    /// directory that holds none; the iPhone's node is made by name with [`Self::make`].
+    ///
     /// The iOS app starts it through `VoxNodeProfile.start` (`swift/VoxNodeProfile.swift`), which
     /// first keeps the directory out of backups and readable only while the device is unlocked
     /// (ADR-057 IO-13).
@@ -333,41 +340,8 @@ impl VoxNode {
         passphrase: Arc<Passphrase>,
         listen: String,
     ) -> Result<Arc<Self>, VoxError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("vox-node")
-            .thread_stack_size(vox_core::node::actor::NODE_THREAD_STACK)
-            .enable_all()
-            .build()
-            .map_err(|e| failed(format!("starting the node's runtime: {e}")))?;
-        let rt = runtime.handle().clone();
-        let dir = std::path::PathBuf::from(&data_dir);
-        let bind: std::net::SocketAddr = listen
-            .parse()
-            .map_err(|_| failed(format!("{listen:?} is not an address to listen on")))?;
-        let node = rt
-            .spawn(async move {
-                let paths = Paths::resolve("default", Some(&dir), Some(&dir.join("config")))
-                    .map_err(|e| failed(format!("node directory: {e}")))?;
-                let node = Node::spawn_networked(paths, bind)
-                    .map_err(|e| failed(format!("starting the node: {e}")))?;
-                let secret = secret(&passphrase);
-                let out = if node.view().identity.is_none() {
-                    node.apply(NodeCommand::CreateIdentity { passphrase: secret })
-                        .await
-                } else {
-                    node.apply(NodeCommand::Unlock { passphrase: secret }).await
-                };
-                outcome("unlocking the identity", out)?;
-                Ok::<_, VoxError>(node)
-            })
-            .await
-            .map_err(|_| failed("the node's runtime stopped"))??;
-        Ok(Arc::new(Self {
-            runtime: Mutex::new(Some(runtime)),
-            rt,
-            node,
-        }))
+        let name = phone::node_on_disk(data_dir.clone()).unwrap_or_else(|| "default".to_owned());
+        Self::launch(data_dir, name, passphrase, listen).await
     }
 
     /// This node's identity fingerprint, base32 — what others `trust`.

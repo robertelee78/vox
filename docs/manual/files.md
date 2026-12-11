@@ -79,7 +79,7 @@ vox: DATA_ROOT/nodes/ann/files/gkpeyuly4m4ezlidyid3vocosfzpec2o7um5dleicv2aacz6z
 `--dir ./incoming` puts it in another directory. `--out ./incoming/final.txt` names an exact path,
 which must not exist yet. A copy put elsewhere this way is yours, and Vox never removes it.
 
-Every pull writes to a hidden `.part` file first. The file takes its name only once its size and
+Every pull writes to a temporary `.part` file first. The file takes its name only once its size and
 SHA-256 match. A match proves these are the announced bytes, not that the file is safe to open.
 
 ## See and stop your shares
@@ -107,8 +107,10 @@ the sharer stops serving it. Copies put elsewhere with `--dir` or `--out` stay.
   now.
 - A share from a node not in your keyring is not pulled by itself. Trust the node, or pull the one
   file by hand.
-- A stalled, cut, oversized or mismatched transfer is refused and its `.part` file removed. An
-  automatic pull tries again, waiting longer each time. A pull by hand starts again from the
-  beginning.
+- A stalled, cut, oversized or mismatched transfer is refused. Its temporary `.part` is removed
+  when the request finishes. An automatic pull tries again, waiting longer each time. A pull by
+  hand starts again from the beginning.
+- If the node stops during a pull into its files directory, retry that share after reopening.
+  The first retry starts from the beginning and clears the unfinished part after verified placement.
 
 More in [the file is unavailable or fails verification](troubleshooting.md#the-file-is-unavailable-or-fails-verification).

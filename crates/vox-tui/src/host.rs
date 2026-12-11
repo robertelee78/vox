@@ -62,6 +62,8 @@ pub type BindFor = Arc<dyn Fn(&NodeName) -> Option<Bind> + Send + Sync>;
 pub struct Defaults {
     /// Account-owned management role and durable computer policy.
     pub computer: Arc<vox_core::node::computer::Management>,
+    /// The same computer, as the host of the daemon's nodes: its trust follower.
+    pub computer_host: vox_core::node::computer::ComputerHost,
     /// Where a node binds when it attaches (ADR-026 D-3): the daemon's one presence once it is
     /// shared; `None` attaches a node off the network.
     pub bind: BindFor,
@@ -259,18 +261,6 @@ enum Slot {
 }
 
 /// An attached node.
-struct ComputerReconciliation {
-    target: vox_core::node::computer::ComputerPolicyTarget,
-    pass: u64,
-    superseded: Arc<vox_core::node::actor::PolicySupersession>,
-}
-
-impl Drop for ComputerReconciliation {
-    fn drop(&mut self) {
-        self.superseded.retire();
-    }
-}
-
 struct Attached {
     handle: NodeHandle,
     /// Fresh opaque identifier for this particular published attachment.
@@ -278,9 +268,6 @@ struct Attached {
     paths: Paths,
     /// Which attach this is: a release or a panic meant for an earlier one changes nothing.
     generation: u64,
-    /// Exact policy target and pass currently reconciling this attach. Dropping it supersedes the
-    /// actor future on policy movement, detach, or daemon shutdown; elapsed time never does.
-    computer_reconciliation: Option<ComputerReconciliation>,
     /// Attached implicitly: it detaches when its last holder goes (L-3).
     implicit: bool,
     /// The actual credential that opened this identity was empty (or this is a headless node).
@@ -358,7 +345,7 @@ impl Drop for HolderGuard {
                 Some(Slot::Attached(a)) if a.generation == self.generation => {
                     a.holders = a.holders.saturating_sub(1);
                     if a.implicit && a.holders == 0 && a.sessions.is_empty() {
-                        begin_detach(&mut slots, &self.node, &inner.defaults.computer)
+                        begin_detach(&mut slots, &self.node, &inner.defaults.computer_host)
                     } else {
                         None
                     }
@@ -391,26 +378,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn begin_detach(
     slots: &mut BTreeMap<NodeName, Slot>,
     node: &NodeName,
-    management: &vox_core::node::computer::Management,
+    computer: &vox_core::node::computer::ComputerHost,
 ) -> Option<(Box<Attached>, watch::Sender<DetachOutcome>)> {
     let (tx, rx) = watch::channel(None);
     match slots.insert(node.clone(), Slot::Detaching(rx)) {
-        Some(Slot::Attached(mut a)) => {
-            // Lifecycle supersession belongs to this slot transition, not later actor cleanup.
-            // Drop the exact owned flight now so its guard cannot keep publishing while detach
-            // waits for other work. This same slot lock fences every pending-result writer and
-            // prevents a replacement attachment from acquiring status that we could erase.
-            #[cfg(feature = "test-knobs")]
-            let keep_reconciliation = a.computer_reconciliation.as_ref().is_some_and(|flight| {
-                management.keep_detach_reconciliation_for_proof(node.as_str(), flight.target)
-                    && a.handle.computer_current()
-            });
-            #[cfg(not(feature = "test-knobs"))]
-            let keep_reconciliation = false;
-            if !keep_reconciliation {
-                drop(a.computer_reconciliation.take());
-                management.node_detached(node.as_str());
-            }
+        Some(Slot::Attached(a)) => {
+            computer.detached(node);
             Some((a, tx))
         }
         Some(other) => {
@@ -946,7 +919,6 @@ impl Router {
         router.follow_machine_anchors();
         router.answer_anchor_searches();
         router.follow_local_trust();
-        router.follow_computer_trust();
         router.follow_session_holds();
         router
     }
@@ -1251,28 +1223,11 @@ impl Router {
     }
 
     async fn resolve_anchor_choices(&self, input: &str) -> Result<BootstrapSet, String> {
-        let input = input.trim();
-        if !input.contains('@') {
-            return self
-                .inner
-                .defaults
-                .computer
-                .lookup_anchors(input)
-                .await
-                .map_err(|error| error.to_string());
-        }
-        let checked = input.to_owned();
-        let node = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::task::spawn_blocking(move || vox_core::node::link::parse_anchor_spec(&checked)),
-        )
-        .await
-        .map_err(|_| "anchor address resolution did not finish within 3 seconds".to_owned())?
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
-        let mut anchors = BootstrapSet::new();
-        anchors.add(node).map_err(|error| error.to_string())?;
-        Ok(anchors)
+        self.inner
+            .defaults
+            .computer
+            .resolve_anchor_choices(input)
+            .await
     }
 
     /// The proxy runs while any node is attached: bound at the first attach, stopped at the last
@@ -4717,7 +4672,7 @@ impl Router {
                 if Some(a.generation) == generation && a.implicit
                     && a.holders == 0 && a.sessions.is_empty())
             {
-                begin_detach(&mut slots, node, &self.inner.defaults.computer)
+                begin_detach(&mut slots, node, &self.inner.defaults.computer_host)
             } else {
                 None
             }
@@ -4853,7 +4808,7 @@ impl Router {
                 if Some(a.generation) == generation && a.implicit
                     && a.holders == 0 && a.sessions.is_empty())
             {
-                begin_detach(&mut slots, node, &self.inner.defaults.computer)
+                begin_detach(&mut slots, node, &self.inner.defaults.computer_host)
             } else {
                 None
             }
@@ -4895,7 +4850,7 @@ impl Router {
                 let mut slots = lock(&self.inner.slots);
                 match slots.get(node) {
                     Some(Slot::Attached(_)) => {
-                        match begin_detach(&mut slots, node, &self.inner.defaults.computer) {
+                        match begin_detach(&mut slots, node, &self.inner.defaults.computer_host) {
                             Some(going) => DStep::Go(going),
                             None => DStep::NotAttached,
                         }
@@ -4959,6 +4914,7 @@ impl Router {
     /// node's stop finished within the patience.
     pub async fn stop_all(&self) -> bool {
         self.inner.stopping.store(true, Ordering::SeqCst);
+        self.inner.defaults.computer_host.stop();
         // A proof of a daemon started while this one stops holds that moment open (test builds
         // only, V210-105).
         #[cfg(feature = "test-knobs")]
@@ -5289,6 +5245,11 @@ impl Router {
                                                 a.detached.subscribe(),
                                             );
                                             self.serve_attention(&a.handle, a.detached.subscribe());
+                                            self.inner.defaults.computer_host.attached(
+                                                node.clone(),
+                                                a.handle.clone(),
+                                                a.fingerprint,
+                                            );
                                             slots.insert(node.clone(), Slot::Attached(a));
                                             self.inner
                                                 .metrics
@@ -5318,6 +5279,7 @@ impl Router {
                                         opening_handle,
                                         opening_detached,
                                     ))) => {
+                                        self.inner.defaults.computer_host.roster_moved();
                                         let _ = self.inner.events.send(DaemonEvent::Attached {
                                             node: node.clone(),
                                             fingerprint,
@@ -5680,7 +5642,6 @@ impl Router {
                 paths,
                 attachment,
                 generation,
-                computer_reconciliation: None,
                 implicit: true,
                 unprotected: anchor.is_some() || pass.is_empty(),
                 keep: None,
@@ -5706,7 +5667,7 @@ impl Router {
             let mut slots = lock(&self.inner.slots);
             match slots.get(node) {
                 Some(Slot::Attached(a)) if a.generation == generation => {
-                    begin_detach(&mut slots, node, &self.inner.defaults.computer)
+                    begin_detach(&mut slots, node, &self.inner.defaults.computer_host)
                 }
                 _ => None,
             }
@@ -5871,6 +5832,10 @@ impl Router {
                 "vox daemon: node {node} finished its work ({})",
                 cause_words(&cause)
             );
+        }
+        // A rename's stop moves no node: the attach under its new name follows at once.
+        if !matches!(cause, DetachCause::Rename) {
+            self.inner.defaults.computer_host.roster_moved();
         }
         let _ = self
             .inner

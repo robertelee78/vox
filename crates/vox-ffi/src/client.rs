@@ -34,6 +34,8 @@ use zeroize::Zeroizing;
 
 use crate::{digest, failed, input_fingerprint, VoxError};
 
+pub(crate) mod room_menu;
+
 /// A read under the room's fence: `$body` runs with `$fence` bound and yields the read's value;
 /// if the fence or the acting node changed meanwhile, the read is refused with `$message`. The
 /// fence moves only when the room it reads was replaced, never because a message arrived, a
@@ -1715,6 +1717,212 @@ async fn exact_session(
     }
 }
 
+/// Where a drive goes, as this node's open Sessions name it: the Session's node, whether this
+/// node trusts that node, how that node is shown here, and whether its harness is OMP.
+pub(crate) struct DriveTarget {
+    pub(crate) node: Digest32,
+    pub(crate) trusted: bool,
+    shown: String,
+    omp: bool,
+}
+
+/// The open Session `session` of `node` in `channel_id`, to drive it, as [`VoxClient::drive`]
+/// and [`crate::VoxNode::drive`] find it.
+///
+/// # Errors
+/// No open Session with that id, or the node's refusal to list them.
+pub(crate) async fn drive_target(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    node: Digest32,
+    session: &str,
+) -> Result<DriveTarget, VoxError> {
+    let names = names(c).await?;
+    let (sessions, _) = exact_session(c, channel_id, node, session).await?;
+    let row = sessions
+        .into_iter()
+        .find(|s| s.id == session && s.open)
+        .ok_or_else(|| failed("no open Session in this room has that id"))?;
+    Ok(DriveTarget {
+        node: row.node,
+        // This node's own Sessions it drives as their operator (SC-2), over its own socket.
+        trusted: names.contains_key(&row.node) || c.me() == Some(row.node),
+        // The session's node as this node knows it: its alias, or its short fingerprint.
+        shown: names
+            .get(&row.node)
+            .filter(|a| !a.is_empty())
+            .cloned()
+            .unwrap_or_else(|| b32_encode(&row.node).chars().take(12).collect()),
+        omp: row.harness == "omp",
+    })
+}
+
+/// Send `action` to `target`'s Session `session` from the node behind `at`, and say what came
+/// of it (DR-6): the session's node's answer, or why none is known.
+pub(crate) async fn drive_send(
+    at: &NodeSocket,
+    channel_id: Digest32,
+    target: &DriveTarget,
+    session: String,
+    action: vox_agentcomms::drive::Action,
+    operation: String,
+) -> DriveAnswer {
+    use vox_agentcomms::drive::{Action, Request as Drive};
+    use vox_core::node::drive_input::{send, Unsent};
+    let omp_text = target.omp && matches!(&action, Action::Text { .. });
+    // The app gate opens a stream only between nodes that trust each other; a member with drive
+    // trusts the session's node already, since it reads the Session only through that node's
+    // drive key (#543).
+    if !target.trusted {
+        return DriveAnswer {
+            ok: false,
+            said: format!(
+                "you do not trust {}, so you cannot drive or read its Sessions",
+                target.shown
+            ),
+            delivery: DriveDelivery::Unreachable,
+            operation,
+            phase: omp_text.then_some(FfiDrivePhase::Refused),
+        };
+    }
+    let request = Drive {
+        v: 1,
+        session,
+        operation: Some(operation.clone()),
+        action,
+    };
+    match send(at, channel_id, target.node, &request).await {
+        Ok(a) => DriveAnswer {
+            ok: a.ok,
+            said: a.said_to(&target.shown),
+            delivery: if a.code.as_deref() == Some("drive-unknown") {
+                DriveDelivery::NoAnswer
+            } else {
+                DriveDelivery::Answered
+            },
+            operation,
+            phase: if omp_text {
+                Some(match a.code.as_deref() {
+                    Some("drive-queued") => FfiDrivePhase::Queued,
+                    Some("drive-unknown") => FfiDrivePhase::Unconfirmed,
+                    _ => FfiDrivePhase::Refused,
+                })
+            } else {
+                None
+            },
+        },
+        Err(Unsent::Unreachable(said)) => DriveAnswer {
+            ok: false,
+            said,
+            delivery: DriveDelivery::Unreachable,
+            operation,
+            phase: omp_text.then_some(FfiDrivePhase::Refused),
+        },
+        Err(Unsent::NoAnswer(said)) => DriveAnswer {
+            ok: false,
+            said,
+            delivery: DriveDelivery::NoAnswer,
+            operation,
+            phase: omp_text.then_some(FfiDrivePhase::Unconfirmed),
+        },
+    }
+}
+
+/// One indexed page of a room's open Sessions this node may drive, as
+/// [`VoxClient::sessions_open_page`] and [`crate::VoxNode::sessions_open_page`] give it.
+pub(crate) async fn open_sessions_page(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    after: Option<Digest32>,
+) -> Result<FfiSessionsPage, VoxError> {
+    let request = Request::SessionsOpenPage { channel_id, after };
+    let answer = c
+        .session_selection(&request)
+        .await
+        .map_err(|e| listing_failed("a room's open Sessions", e))?;
+    let (sessions, summaries, more) = match answered(answer)? {
+        Frame::SessionsPage {
+            sessions,
+            summaries,
+            more,
+            ..
+        } if sessions.len() == summaries.len() => (sessions, summaries, more),
+        other => return Err(unexpected(&other)),
+    };
+    if sessions
+        .iter()
+        .any(|session| !session.open || !session.can_drive)
+    {
+        return Err(failed(
+            "The node returned a Session outside the live drive selection.",
+        ));
+    }
+    let next = more
+        .then(|| sessions.last().map(|session| session.opening))
+        .flatten();
+    if more && (next.is_none() || next == after) {
+        return Err(failed("The open Session page made no progress."));
+    }
+    let known = Known::of(c).await?;
+    Ok(FfiSessionsPage {
+        sessions: sessions
+            .iter()
+            .zip(&summaries)
+            .map(|(session, summary)| ffi_session(session, summary.as_ref(), &known))
+            .collect(),
+        next: next.as_ref().map(b32_encode),
+    })
+}
+
+/// One page of the Session `session_id` of `node`, the newest before `before`, as
+/// [`VoxClient::session_read`] and [`crate::VoxNode::session_read`] give it. Saved copies of
+/// its files are not looked up here.
+pub(crate) async fn session_read_page(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    node: Digest32,
+    session_id: &str,
+    before: Option<Digest32>,
+) -> Result<FfiSessionRead, VoxError> {
+    use vox_core::node::session_view::{read, OPENING_NOT_RECEIVED};
+    let (sessions, _) = exact_session(c, channel_id, node, session_id).await?;
+    let known = Known::of(c).await?;
+    let (rows, older, instance, gap_revision, gap_status, catching_up) =
+        session_page(c, channel_id, session_id, before).await?;
+    let first_hash = rows.first().map(|r| r.entry_hash);
+    if older > 0 && (first_hash.is_none() || first_hash == before) {
+        return Err(failed("the Session activity page made no progress"));
+    }
+    let first = first_hash.map(|hash| b32_encode(&hash));
+    let r = read(
+        &sessions,
+        rows,
+        session_id,
+        Some(&node),
+        &|s| known.label(s),
+        &known,
+    )
+    .map_err(failed)?;
+    let note = r
+        .hidden
+        .clone()
+        .or_else(|| (r.state == OPENING_NOT_RECEIVED).then(|| OPENING_NOT_RECEIVED.to_owned()));
+    Ok(FfiSessionRead {
+        instance: instance.to_vec(),
+        entries: r
+            .lines
+            .iter()
+            .map(|l| session_entry(l, &HashMap::new()))
+            .collect(),
+        note,
+        gap_revision,
+        gap_status,
+        older,
+        before: first.filter(|_| older > 0),
+        catching_up,
+    })
+}
+
 /// Bound a pause observation to the exact currently authorized Session opening and saved room.
 async fn pause_session_context(
     client: &mut IpcClient,
@@ -2840,7 +3048,9 @@ async fn keyring(client: &mut IpcClient) -> Result<Vec<(Digest32, String, bool)>
     }
 }
 
-fn anchor_endpoints(anchors: &vox_core::nat::bootstrap::BootstrapSet) -> Vec<RoomAnchorEndpoint> {
+pub(crate) fn anchor_endpoints(
+    anchors: &vox_core::nat::bootstrap::BootstrapSet,
+) -> Vec<RoomAnchorEndpoint> {
     anchors
         .nodes()
         .iter()
@@ -2856,7 +3066,7 @@ fn anchor_endpoints(anchors: &vox_core::nat::bootstrap::BootstrapSet) -> Vec<Roo
         .collect()
 }
 
-fn pinned_anchor_set(
+pub(crate) fn pinned_anchor_set(
     anchors: Vec<RoomAnchorEndpoint>,
 ) -> Result<vox_core::nat::bootstrap::BootstrapSet, VoxError> {
     use vox_core::nat::bootstrap::{BootstrapSet, MAX_BOOTSTRAP_NODES};
@@ -3312,49 +3522,12 @@ impl VoxClient {
         session_id: String,
         before: Option<Digest32>,
     ) -> Result<FfiSessionRead, VoxError> {
-        use vox_core::node::session_view::{read, OPENING_NOT_RECEIVED};
         let channel_id = digest(&room, "room id")?;
         let node = input_fingerprint(&node)?;
         let (mut page, actor) = on_held!(self, |c| {
             let actor = c.me().ok_or_else(not_attached)?;
-            let (sessions, _) = exact_session(c, channel_id, node, &session_id).await?;
-            let known = Known::of(c).await?;
-            let (rows, older, instance, gap_revision, gap_status, catching_up) =
-                session_page(c, channel_id, &session_id, before).await?;
-            let first_hash = rows.first().map(|r| r.entry_hash);
-            if older > 0 && (first_hash.is_none() || first_hash == before) {
-                return Err(failed("the Session activity page made no progress"));
-            }
-            let first = first_hash.map(|hash| b32_encode(&hash));
-            let r = read(
-                &sessions,
-                rows,
-                &session_id,
-                Some(&node),
-                &|s| known.label(s),
-                &known,
-            )
-            .map_err(failed)?;
-            let note = r.hidden.clone().or_else(|| {
-                (r.state == OPENING_NOT_RECEIVED).then(|| OPENING_NOT_RECEIVED.to_owned())
-            });
-            Ok((
-                FfiSessionRead {
-                    instance: instance.to_vec(),
-                    entries: r
-                        .lines
-                        .iter()
-                        .map(|l| session_entry(l, &HashMap::new()))
-                        .collect(),
-                    note,
-                    gap_revision,
-                    gap_status,
-                    older,
-                    before: first.filter(|_| older > 0),
-                    catching_up,
-                },
-                actor,
-            ))
+            let page = session_read_page(c, channel_id, node, &session_id, before).await?;
+            Ok((page, actor))
         })?;
         self.enrich_session_files(room, actor, &mut page).await?;
         Ok(page)
@@ -5044,42 +5217,7 @@ impl VoxClient {
                     "the selected node changed; review the room before creating it",
                 ));
             }
-            match ask(c, &Request::LinkPreview { anchors }).await? {
-                Frame::LinkPreview {
-                    node,
-                    routes,
-                    omitted,
-                } if node == expected => {
-                    let mut anchors = Vec::new();
-                    let mut direct = None;
-                    for route in routes {
-                        let endpoint = RoomAnchorEndpoint {
-                            fingerprint: b32_encode(&route.id),
-                            addresses: route
-                                .endpoints
-                                .addrs()
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect(),
-                        };
-                        if route.id == node {
-                            direct = Some(endpoint);
-                        } else {
-                            anchors.push(endpoint);
-                        }
-                    }
-                    Ok(RoomLinkPreview {
-                        node: b32_encode(&node),
-                        anchors,
-                        direct,
-                        omitted: omitted as u32,
-                    })
-                }
-                Frame::LinkPreview { .. } => Err(failed(
-                    "the selected node changed; review the room before creating it",
-                )),
-                other => Err(unexpected(&other)),
-            }
+            room_menu::link_preview(c, anchors, expected).await
         })
     }
 
@@ -5101,24 +5239,7 @@ impl VoxClient {
                     "the selected node changed; review the room before creating it",
                 ));
             }
-            let before = room_ids(c).await?;
-            done(
-                c,
-                &Request::Create {
-                    name: name.clone(),
-                    passphrase: passphrase.copy(),
-                    anchors,
-                },
-            )
-            .await?;
-            room_ids(c)
-                .await?
-                .into_iter()
-                .find(|(id, held, ..)| held == &name && !before.iter().any(|(old, ..)| old == id))
-                .map(|(id, ..)| b32_encode(&id))
-                .ok_or_else(|| {
-                    failed("the room was created, but it is not listed on the creating node")
-                })
+            room_menu::create(c, name, &passphrase, anchors).await
         })
     }
 
@@ -5171,14 +5292,8 @@ impl VoxClient {
     /// A malformed id, or the node's refusal in its own words (this node may not rename the
     /// room; the name is not one DNS label).
     pub async fn rename_room(&self, room: String, name: String) -> Result<String, VoxError> {
-        let req = Request::RenameRoom {
-            channel_id: digest(&room, "room id")?,
-            name,
-        };
-        on_held!(self, |c| match ask(c, &req).await? {
-            Frame::Appended { entry } => Ok(b32_encode(&entry)),
-            other => Err(unexpected(&other)),
-        })
+        let channel_id = digest(&room, "room id")?;
+        on_held!(self, |c| room_menu::rename(c, channel_id, name).await)
     }
 
     /// A room link, for someone else to join with.
@@ -5187,13 +5302,7 @@ impl VoxClient {
     /// The node's refusal (a closed room, or no address to put in it).
     pub async fn link(&self, room: String) -> Result<RoomLink, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(
-            self,
-            |c| match ask(c, &Request::Invite { channel_id }).await? {
-                Frame::Link { url, note } => Ok(RoomLink { url, note }),
-                other => Err(unexpected(&other)),
-            }
-        )
+        on_held!(self, |c| room_menu::link(c, channel_id).await)
     }
 
     /// Leave a room: answered once another member has that and the room is deleted here.
@@ -5202,7 +5311,7 @@ impl VoxClient {
     /// The node's refusal.
     pub async fn leave(&self, room: String) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| done(c, &Request::Leave { channel_id }).await)
+        on_held!(self, |c| room_menu::leave(c, channel_id).await)
     }
 
     /// End a room for everyone; its creator only.
@@ -5211,7 +5320,7 @@ impl VoxClient {
     /// The node's refusal.
     pub async fn end(&self, room: String) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| done(c, &Request::End { channel_id }).await)
+        on_held!(self, |c| room_menu::end(c, channel_id).await)
     }
 
     /// Apply a signed room-member removal on the held node. Propagation is not confirmed.
@@ -5233,10 +5342,7 @@ impl VoxClient {
                     "The acting node changed before removing the member.",
                 ));
             }
-            match ask(c, &Request::RemoveRoomMember { channel_id, member }).await? {
-                Frame::Appended { .. } => Ok(()),
-                other => Err(unexpected(&other)),
-            }
+            room_menu::remove_member(c, channel_id, member).await
         })
     }
 
@@ -5259,10 +5365,7 @@ impl VoxClient {
                     "The acting node changed before readmitting the member.",
                 ));
             }
-            match ask(c, &Request::ReadmitRoomMember { channel_id, member }).await? {
-                Frame::Appended { .. } => Ok(()),
-                other => Err(unexpected(&other)),
-            }
+            room_menu::readmit_member(c, channel_id, member).await
         })
     }
 
@@ -5273,14 +5376,9 @@ impl VoxClient {
     /// # Errors
     /// A malformed id, or the node's refusal (not the creator or an admin).
     pub async fn set_retention(&self, room: String, ttl_secs: u64) -> Result<(), VoxError> {
-        let req = Request::SetRetention {
-            channel_id: digest(&room, "room id")?,
-            ttl: ttl_secs,
-        };
-        on_held!(self, |c| match ask(c, &req).await? {
-            Frame::Ok | Frame::OwnRetention { .. } => Ok(()),
-            other => Err(unexpected(&other)),
-        })
+        let channel_id = digest(&room, "room id")?;
+        on_held!(self, |c| room_menu::set_retention(c, channel_id, ttl_secs)
+            .await)
     }
 
     /// Set the room's Session-step lifetime, or this member's shorter local lifetime.
@@ -5289,14 +5387,11 @@ impl VoxClient {
     /// # Errors
     /// A malformed room, a choice above the room cap by a member, or the daemon's refusal.
     pub async fn set_step_retention(&self, room: String, seconds: u64) -> Result<(), VoxError> {
-        let req = Request::SetStepRetention {
-            channel_id: digest(&room, "room id")?,
-            seconds,
-        };
-        on_held!(self, |c| match ask(c, &req).await? {
-            Frame::Ok | Frame::OwnRetention { .. } => Ok(()),
-            other => Err(unexpected(&other)),
-        })
+        let channel_id = digest(&room, "room id")?;
+        on_held!(self, |c| room_menu::set_step_retention(
+            c, channel_id, seconds
+        )
+        .await)
     }
 
     /// `room`'s admins, its creator first, as fingerprints.
@@ -5418,34 +5513,12 @@ impl VoxClient {
         after: Option<String>,
         revision: Option<u64>,
     ) -> Result<RoomAdmins, VoxError> {
-        use vox_core::node::api::{GovernancePage, GovernanceQuery};
         let channel_id = digest(&room, "room id")?;
         let after = after.map(|v| digest(&v, "admin cursor")).transpose()?;
-        on_held!(self, |c| match ask(
-            c,
-            &Request::GovernancePage {
-                channel_id,
-                query: GovernanceQuery::Admins { after, revision }
-            }
+        on_held!(self, |c| room_menu::admins_page(
+            c, channel_id, after, revision
         )
-        .await?
-        {
-            Frame::GovernancePage {
-                page:
-                    GovernancePage::Admins {
-                        creator,
-                        members,
-                        next,
-                        revision,
-                    },
-            } => Ok(RoomAdmins {
-                creator: b32_encode(&creator),
-                members: members.iter().map(b32_encode).collect(),
-                next: next.as_ref().map(b32_encode),
-                revision
-            }),
-            other => Err(unexpected(&other)),
-        })
+        .await)
     }
 
     /// Read creator/admin authority for the currently held node and exact room.
@@ -5496,26 +5569,7 @@ impl VoxClient {
         let channel_id = digest(&room, "room id")?;
         on_held!(self, |c| {
             let me = c.me().ok_or_else(not_attached)?;
-            match ask(c, &Request::RoomAnchors { channel_id }).await? {
-                Frame::RoomAnchors { anchors } => Ok(RoomAnchorConfiguration {
-                    room: b32_encode(&channel_id),
-                    node: b32_encode(&me),
-                    anchors: anchors
-                        .nodes()
-                        .iter()
-                        .map(|anchor| RoomAnchorEndpoint {
-                            fingerprint: b32_encode(&anchor.id),
-                            addresses: anchor
-                                .endpoints
-                                .addrs()
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect(),
-                        })
-                        .collect(),
-                }),
-                other => Err(unexpected(&other)),
-            }
+            room_menu::anchor_configuration(c, channel_id, me).await
         })
     }
 
@@ -5532,27 +5586,7 @@ impl VoxClient {
         on_held!(self, |c| {
             // Hold the selected actor across DNS parsing and mutation: switching this client
             // during the await must never submit the old intent as the newly selected node.
-            let add = tokio::task::spawn_blocking(move || {
-                let mut add = vox_core::nat::bootstrap::BootstrapSet::new();
-                vox_core::node::link::merge_anchor_spec(&mut add, &spec)
-                    .map_err(|error| failed(error.to_string()))?;
-                Ok::<_, VoxError>(add)
-            })
-            .await
-            .map_err(|error| {
-                failed(format!(
-                    "the pinned room anchor could not be parsed: {error}"
-                ))
-            })??;
-            done(
-                c,
-                &Request::ChangeRoomAnchors {
-                    channel_id,
-                    add,
-                    remove: None,
-                },
-            )
-            .await
+            room_menu::add_anchor_pinned(c, channel_id, spec).await
         })
     }
 
@@ -5567,16 +5601,9 @@ impl VoxClient {
         fingerprint: String,
     ) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let remove = Some(input_fingerprint(&fingerprint)?);
-        on_held!(self, |c| done(
-            c,
-            &Request::ChangeRoomAnchors {
-                channel_id,
-                add: vox_core::nat::bootstrap::BootstrapSet::new(),
-                remove,
-            }
-        )
-        .await)
+        let remove = input_fingerprint(&fingerprint)?;
+        on_held!(self, |c| room_menu::remove_anchor(c, channel_id, remove)
+            .await)
     }
 
     /// Make `member` an admin of `room`, or (`admin` false) take it back; its creator only.
@@ -5589,12 +5616,9 @@ impl VoxClient {
         member: String,
         admin: bool,
     ) -> Result<(), VoxError> {
-        let req = Request::SetAdmin {
-            channel_id: digest(&room, "room id")?,
-            member: input_fingerprint(&member)?,
-            admin,
-        };
-        on_held!(self, |c| done(c, &req).await)
+        let (channel_id, member) = (digest(&room, "room id")?, input_fingerprint(&member)?);
+        on_held!(self, |c| room_menu::set_admin(c, channel_id, member, admin)
+            .await)
     }
 
     /// A remote name authenticated by this node's current connection, or missing-name fallback.
@@ -6334,45 +6358,7 @@ impl VoxClient {
             .as_deref()
             .map(|id| digest(id, "Session opening"))
             .transpose()?;
-        on_held!(self, |c| {
-            let request = Request::SessionsOpenPage { channel_id, after };
-            let answer = c
-                .session_selection(&request)
-                .await
-                .map_err(|e| listing_failed("a room's open Sessions", e))?;
-            let (sessions, summaries, more) = match answered(answer)? {
-                Frame::SessionsPage {
-                    sessions,
-                    summaries,
-                    more,
-                    ..
-                } if sessions.len() == summaries.len() => (sessions, summaries, more),
-                other => return Err(unexpected(&other)),
-            };
-            if sessions
-                .iter()
-                .any(|session| !session.open || !session.can_drive)
-            {
-                return Err(failed(
-                    "The node returned a Session outside the live drive selection.",
-                ));
-            }
-            let next = more
-                .then(|| sessions.last().map(|session| session.opening))
-                .flatten();
-            if more && (next.is_none() || next == after) {
-                return Err(failed("The open Session page made no progress."));
-            }
-            let known = Known::of(c).await?;
-            Ok(FfiSessionsPage {
-                sessions: sessions
-                    .iter()
-                    .zip(&summaries)
-                    .map(|(session, summary)| ffi_session(session, summary.as_ref(), &known))
-                    .collect(),
-                next: next.as_ref().map(b32_encode),
-            })
-        })
+        on_held!(self, |c| open_sessions_page(c, channel_id, after).await)
     }
 
     /// Exact answerable request count across every current open Session, independent of
@@ -7092,18 +7078,13 @@ impl VoxClient {
         capture: Arc<RoomPauseSelection>,
         member: String,
     ) -> Result<RoomPauseState, VoxError> {
-        let peer = input_fingerprint(&member)?;
-        if !capture.selected.members.contains(&peer) {
-            return Err(failed("The node was not in the captured room roster."));
-        }
+        let peer = room_menu::pause_target(&capture, &member)?;
         let held = Arc::clone(&self.held);
         self.on_rt(async move {
             let at = pause_socket(&held, &capture).await?;
-            let state = vox_core::node::room_pause::status(&at, capture.selected.room, peer)
-                .await
-                .map_err(|e| failed(e.to_string()))?;
+            let state = room_menu::pause_status(&at, &capture, peer).await?;
             pause_socket(&held, &capture).await?;
-            Ok(state.into())
+            Ok(state)
         })
         .await
     }
@@ -7121,70 +7102,16 @@ impl VoxClient {
         paused: bool,
         next: Option<Arc<RoomPauseContinuation>>,
     ) -> Result<RoomPausePage, VoxError> {
-        use vox_core::node::room_pause::{self, Failure};
         let peer = input_fingerprint(&member)?;
-        let continuation = match next {
-            Some(next) if Arc::ptr_eq(&capture, &next.capture) && peer == next.peer && paused => {
-                Some((next.after.clone(), next.expected))
-            }
-            Some(_) => {
-                return Err(failed(
-                    "This interruption continuation belongs to another pause selection.",
-                ))
-            }
-            None => None,
-        };
+        let continuation = room_menu::pause_continuation(&capture, peer, paused, next)?;
         let held = Arc::clone(&self.held);
         self.on_rt(async move {
             let at = pause_socket(&held, &capture).await?;
-            let answer =
-                room_pause::change(&at, &capture.selected, peer, paused, continuation).await;
+            let page =
+                room_menu::pause_change(&at, Arc::clone(&capture), peer, paused, continuation)
+                    .await;
             pause_socket(&held, &capture).await?;
-            match answer {
-                Ok(report) => {
-                    let interrupted =
-                        report.interrupts.iter().filter(|i| i.delivered).count() as u32;
-                    let unconfirmed = report.interrupts.len() as u32 - interrupted;
-                    let said = report
-                        .interrupts
-                        .iter()
-                        .find(|i| !i.delivered)
-                        .map(|i| format!("Session {}: {}", i.session, i.said))
-                        .unwrap_or_default();
-                    Ok(RoomPausePage {
-                        delivery: RoomPauseDelivery::Confirmed,
-                        state: Some(report.selection.state.into()),
-                        interrupted,
-                        unconfirmed,
-                        interruption_error: report.interrupt_error,
-                        said,
-                        next: report.next.map(|after| {
-                            Arc::new(RoomPauseContinuation {
-                                capture,
-                                peer,
-                                after,
-                                expected: report.selection,
-                            })
-                        }),
-                    })
-                }
-                Err(error) => {
-                    let delivery = match error {
-                        Failure::Refused(_) => RoomPauseDelivery::Refused,
-                        Failure::NotSent(_) => RoomPauseDelivery::NotSent,
-                        Failure::Unknown(_) => RoomPauseDelivery::Unknown,
-                    };
-                    Ok(RoomPausePage {
-                        delivery,
-                        state: None,
-                        interrupted: 0,
-                        unconfirmed: 0,
-                        interruption_error: None,
-                        said: error.to_string(),
-                        next: None,
-                    })
-                }
-            }
+            Ok(page)
         })
         .await
     }
@@ -7202,7 +7129,7 @@ impl VoxClient {
         session: String,
         action: DriveAction,
     ) -> Result<DriveAnswer, VoxError> {
-        use vox_agentcomms::drive::{Action, Request as Drive};
+        use vox_agentcomms::drive::Action;
         let channel_id = digest(&room, "room id")?;
         let node = input_fingerprint(&node)?;
         let operation = vox_core::node::drive_input::operation_id().map_err(failed)?;
@@ -7230,28 +7157,15 @@ impl VoxClient {
         };
         let held = Arc::clone(&self.held);
         self.on_rt(async move {
-            let (at, attachment, node, trusted, action, shown, omp_text) = {
+            let (at, attachment, target, action) = {
                 let mut slot = held.lock().await;
                 let h = slot.as_mut().ok_or_else(not_attached)?;
                 h.mend().await?;
-                let names = names(&mut h.client).await?;
-                let (sessions, _) =
-                    exact_session(&mut h.client, channel_id, node, &session).await?;
-                let row = sessions
-                    .into_iter()
-                    .find(|s| s.id == session && s.open)
-                    .ok_or_else(|| failed("no open Session in this room has that id"))?;
-                // This node's own Sessions it drives as their operator (SC-2), over its own socket.
-                let trusted = names.contains_key(&row.node) || h.client.me() == Some(row.node);
-                // The session's node as this node knows it: its alias, or its short fingerprint.
-                let shown = names
-                    .get(&row.node)
-                    .filter(|a| !a.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| b32_encode(&row.node).chars().take(12).collect());
+                let target = drive_target(&mut h.client, channel_id, node, &session).await?;
                 let action = match file {
-                    Some((path, note)) if trusted => {
-                        match start_file_for(&mut h.client, channel_id, row.node, &path, note).await
+                    Some((path, note)) if target.trusted => {
+                        match start_file_for(&mut h.client, channel_id, target.node, &path, note)
+                            .await
                         {
                             Ok(a) => a,
                             Err(said) => {
@@ -7267,77 +7181,13 @@ impl VoxClient {
                     }
                     _ => action,
                 };
-                let omp_text = row.harness == "omp" && matches!(&action, Action::Text { .. });
-                (
-                    h.at.clone(),
-                    Arc::clone(&h.attachment),
-                    row.node,
-                    trusted,
-                    action,
-                    shown,
-                    omp_text,
-                )
+                (h.at.clone(), Arc::clone(&h.attachment), target, action)
             };
-            // The app gate opens a stream only between nodes that trust each other; a member
-            // with drive trusts the session's node already, since it reads the Session only
-            // through that node's drive key (#543).
-            if !trusted {
-                return Ok(DriveAnswer {
-                    ok: false,
-                    said: format!(
-                        "you do not trust {shown}, so you cannot drive or read its Sessions"
-                    ),
-                    delivery: DriveDelivery::Unreachable,
-                    operation: operation.clone(),
-                    phase: omp_text.then_some(FfiDrivePhase::Refused),
-                });
-            }
-            let request = Drive {
-                v: 1,
-                session,
-                operation: Some(operation.clone()),
-                action,
-            };
-            let file_tag = match &request.action {
-                Action::File { tag, .. } => Some(tag.clone()),
+            let file_tag = match &action {
+                Action::File { tag, .. } if target.trusted => Some(tag.clone()),
                 _ => None,
             };
-            let answer =
-                match vox_core::node::drive_input::send(&at, channel_id, node, &request).await {
-                    Ok(a) => DriveAnswer {
-                        ok: a.ok,
-                        said: a.said_to(&shown),
-                        delivery: if a.code.as_deref() == Some("drive-unknown") {
-                            DriveDelivery::NoAnswer
-                        } else {
-                            DriveDelivery::Answered
-                        },
-                        operation: operation.clone(),
-                        phase: if omp_text {
-                            Some(match a.code.as_deref() {
-                                Some("drive-queued") => FfiDrivePhase::Queued,
-                                Some("drive-unknown") => FfiDrivePhase::Unconfirmed,
-                                _ => FfiDrivePhase::Refused,
-                            })
-                        } else {
-                            None
-                        },
-                    },
-                    Err(vox_core::node::drive_input::Unsent::Unreachable(said)) => DriveAnswer {
-                        ok: false,
-                        said,
-                        delivery: DriveDelivery::Unreachable,
-                        operation: operation.clone(),
-                        phase: omp_text.then_some(FfiDrivePhase::Refused),
-                    },
-                    Err(vox_core::node::drive_input::Unsent::NoAnswer(said)) => DriveAnswer {
-                        ok: false,
-                        said,
-                        delivery: DriveDelivery::NoAnswer,
-                        operation: operation.clone(),
-                        phase: omp_text.then_some(FfiDrivePhase::Unconfirmed),
-                    },
-                };
+            let answer = drive_send(&at, channel_id, &target, session, action, operation).await;
             // A file not taken is served to no one, so not served at all.
             if let (Some(tag), false) = (file_tag, answer.ok) {
                 if let Some(h) = held
@@ -8686,8 +8536,7 @@ async fn follow(
                     | NodeEvent::SenderKeyReceived { channel_id, .. } => Some(*channel_id),
                     _ => None,
                 };
-                // A canonical gap checkpoint/ack can change no Session row or projection
-                // token. The existing room wake must still refresh the selected activity.
+                // Public room/key changes also invalidate the selected Session activity.
                 if let Some(room) = room {
                     seen.remove(&room);
                     sessions_in.push(room);
@@ -8740,6 +8589,7 @@ async fn follow(
                 // the token compared below is read from the node's published view, which the
                 // node may publish only after it said this, so an unchanged token here does not
                 // mean nothing changed.
+                // A canonical gap checkpoint/ack may leave projection tokens unchanged too.
                 seen.remove(&channel_id);
                 sessions_in.push(channel_id);
                 Vec::new()

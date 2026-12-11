@@ -6885,8 +6885,8 @@ impl ChannelState {
             .collect()
     }
 
-    /// The sessions with an entry placed in this room since the last call, each once: what the
-    /// node says as [`crate::node::api::NodeEvent::SessionEntry`] (ADR-029 CL-2).
+    /// Session ids and reserved room-wide Session-news markers, each once, for
+    /// [`crate::node::api::NodeEvent::SessionEntry`] (ADR-029 CL-2).
     pub fn take_session_news(&mut self) -> Vec<String> {
         let mut news = std::mem::take(&mut self.drive.news);
         news.sort_unstable();

@@ -282,6 +282,13 @@ passphrase; the computer commands start the daemon when needed. Run them in your
 not through an agent. Ready managed nodes apply the policy; Locked nodes need unlocking before
 they can apply it.
 
+Computer trust is protected by your login account on each computer, and by nothing more: any
+program running under that login can pair a computer or change computer trust just as you can,
+whether or not it uses the app or these commands. Vox accepts that boundary. If you do not want a
+program to be able to do this, run it under another login or in a container, and do not give it
+your login's Vox data folder or Vox's control socket: a program that can reach either can do this
+anyway.
+
 Computer trust is an operator choice shared by the enrolled daemons. Either computer may create
 the pairing code: in Vox.app use Add Computer, or run `vox computer pair` on one computer and
 `vox computer pair` with that code on the other. If one is already enrolled and the other is individual, the
