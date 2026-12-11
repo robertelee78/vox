@@ -1717,6 +1717,101 @@ async fn exact_session(
     }
 }
 
+/// One indexed page of a room's open Sessions this node may drive, as
+/// [`VoxClient::sessions_open_page`] and [`crate::VoxNode::sessions_open_page`] give it.
+pub(crate) async fn open_sessions_page(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    after: Option<Digest32>,
+) -> Result<FfiSessionsPage, VoxError> {
+    let request = Request::SessionsOpenPage { channel_id, after };
+    let answer = c
+        .session_selection(&request)
+        .await
+        .map_err(|e| listing_failed("a room's open Sessions", e))?;
+    let (sessions, summaries, more) = match answered(answer)? {
+        Frame::SessionsPage {
+            sessions,
+            summaries,
+            more,
+            ..
+        } if sessions.len() == summaries.len() => (sessions, summaries, more),
+        other => return Err(unexpected(&other)),
+    };
+    if sessions
+        .iter()
+        .any(|session| !session.open || !session.can_drive)
+    {
+        return Err(failed(
+            "The node returned a Session outside the live drive selection.",
+        ));
+    }
+    let next = more
+        .then(|| sessions.last().map(|session| session.opening))
+        .flatten();
+    if more && (next.is_none() || next == after) {
+        return Err(failed("The open Session page made no progress."));
+    }
+    let known = Known::of(c).await?;
+    Ok(FfiSessionsPage {
+        sessions: sessions
+            .iter()
+            .zip(&summaries)
+            .map(|(session, summary)| ffi_session(session, summary.as_ref(), &known))
+            .collect(),
+        next: next.as_ref().map(b32_encode),
+    })
+}
+
+/// One page of the Session `session_id` of `node`, the newest before `before`, as
+/// [`VoxClient::session_read`] and [`crate::VoxNode::session_read`] give it. Saved copies of
+/// its files are not looked up here.
+pub(crate) async fn session_read_page(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    node: Digest32,
+    session_id: &str,
+    before: Option<Digest32>,
+) -> Result<FfiSessionRead, VoxError> {
+    use vox_core::node::session_view::{read, OPENING_NOT_RECEIVED};
+    let (sessions, _) = exact_session(c, channel_id, node, session_id).await?;
+    let known = Known::of(c).await?;
+    let (rows, older, instance, gap_revision, gap_status, catching_up) =
+        session_page(c, channel_id, session_id, before).await?;
+    let first_hash = rows.first().map(|r| r.entry_hash);
+    if older > 0 && (first_hash.is_none() || first_hash == before) {
+        return Err(failed("the Session activity page made no progress"));
+    }
+    let first = first_hash.map(|hash| b32_encode(&hash));
+    let r = read(
+        &sessions,
+        rows,
+        session_id,
+        Some(&node),
+        &|s| known.label(s),
+        &known,
+    )
+    .map_err(failed)?;
+    let note = r
+        .hidden
+        .clone()
+        .or_else(|| (r.state == OPENING_NOT_RECEIVED).then(|| OPENING_NOT_RECEIVED.to_owned()));
+    Ok(FfiSessionRead {
+        instance: instance.to_vec(),
+        entries: r
+            .lines
+            .iter()
+            .map(|l| session_entry(l, &HashMap::new()))
+            .collect(),
+        note,
+        gap_revision,
+        gap_status,
+        older,
+        before: first.filter(|_| older > 0),
+        catching_up,
+    })
+}
+
 /// Bound a pause observation to the exact currently authorized Session opening and saved room.
 async fn pause_session_context(
     client: &mut IpcClient,
@@ -3316,49 +3411,12 @@ impl VoxClient {
         session_id: String,
         before: Option<Digest32>,
     ) -> Result<FfiSessionRead, VoxError> {
-        use vox_core::node::session_view::{read, OPENING_NOT_RECEIVED};
         let channel_id = digest(&room, "room id")?;
         let node = input_fingerprint(&node)?;
         let (mut page, actor) = on_held!(self, |c| {
             let actor = c.me().ok_or_else(not_attached)?;
-            let (sessions, _) = exact_session(c, channel_id, node, &session_id).await?;
-            let known = Known::of(c).await?;
-            let (rows, older, instance, gap_revision, gap_status, catching_up) =
-                session_page(c, channel_id, &session_id, before).await?;
-            let first_hash = rows.first().map(|r| r.entry_hash);
-            if older > 0 && (first_hash.is_none() || first_hash == before) {
-                return Err(failed("the Session activity page made no progress"));
-            }
-            let first = first_hash.map(|hash| b32_encode(&hash));
-            let r = read(
-                &sessions,
-                rows,
-                &session_id,
-                Some(&node),
-                &|s| known.label(s),
-                &known,
-            )
-            .map_err(failed)?;
-            let note = r.hidden.clone().or_else(|| {
-                (r.state == OPENING_NOT_RECEIVED).then(|| OPENING_NOT_RECEIVED.to_owned())
-            });
-            Ok((
-                FfiSessionRead {
-                    instance: instance.to_vec(),
-                    entries: r
-                        .lines
-                        .iter()
-                        .map(|l| session_entry(l, &HashMap::new()))
-                        .collect(),
-                    note,
-                    gap_revision,
-                    gap_status,
-                    older,
-                    before: first.filter(|_| older > 0),
-                    catching_up,
-                },
-                actor,
-            ))
+            let page = session_read_page(c, channel_id, node, &session_id, before).await?;
+            Ok((page, actor))
         })?;
         self.enrich_session_files(room, actor, &mut page).await?;
         Ok(page)
@@ -6204,45 +6262,7 @@ impl VoxClient {
             .as_deref()
             .map(|id| digest(id, "Session opening"))
             .transpose()?;
-        on_held!(self, |c| {
-            let request = Request::SessionsOpenPage { channel_id, after };
-            let answer = c
-                .session_selection(&request)
-                .await
-                .map_err(|e| listing_failed("a room's open Sessions", e))?;
-            let (sessions, summaries, more) = match answered(answer)? {
-                Frame::SessionsPage {
-                    sessions,
-                    summaries,
-                    more,
-                    ..
-                } if sessions.len() == summaries.len() => (sessions, summaries, more),
-                other => return Err(unexpected(&other)),
-            };
-            if sessions
-                .iter()
-                .any(|session| !session.open || !session.can_drive)
-            {
-                return Err(failed(
-                    "The node returned a Session outside the live drive selection.",
-                ));
-            }
-            let next = more
-                .then(|| sessions.last().map(|session| session.opening))
-                .flatten();
-            if more && (next.is_none() || next == after) {
-                return Err(failed("The open Session page made no progress."));
-            }
-            let known = Known::of(c).await?;
-            Ok(FfiSessionsPage {
-                sessions: sessions
-                    .iter()
-                    .zip(&summaries)
-                    .map(|(session, summary)| ffi_session(session, summary.as_ref(), &known))
-                    .collect(),
-                next: next.as_ref().map(b32_encode),
-            })
-        })
+        on_held!(self, |c| open_sessions_page(c, channel_id, after).await)
     }
 
     /// Exact answerable request count across every current open Session, independent of

@@ -2,7 +2,9 @@
 // linked against the macOS slice of VoxFFI.xcframework, calling only the generated
 // bindings. `crates/vox-tui/tests/ffi_swift_proof.rs` builds and drives it.
 //
-//   harness <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint> [<room>]
+//   harness <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint> [sessions | <room>]
+//
+// With `sessions` it says TRUSTED after POSTED, then takes the Session steps of `sessions` below.
 //
 // It prints one line per step, which the proof reads:
 //   FP <fingerprint>        its identity, for the daemon to trust
@@ -64,7 +66,7 @@ if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "rooms" {
 
 let args = CommandLine.arguments
 guard args.count == 5 || args.count == 6 else {
-    FileHandle.standardError.write("usage: harness <dir> <link> <room-passphrase> <daemon-fp> [<room>]\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: harness <dir> <link> <room-passphrase> <daemon-fp> [sessions | sessions-and-cursor | <room>]\n".data(using: .utf8)!)
     exit(2)
 }
 let (dataDir, link, roomPassphrase, daemon) = (args[1], args[2], args[3], args[4])
@@ -145,7 +147,7 @@ func unmeasured(_ node: VoxNode, _ line: String) async -> Never {
 }
 
 // The same app, opened again on the same data directory.
-if args.count == 6 {
+if args.count == 6 && !["sessions", "sessions-and-cursor"].contains(args[5]) {
     do {
         let identity = try Passphrase(bytes: Data("harness identity".utf8))
         let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
@@ -178,6 +180,188 @@ func hex(_ digest: SHA256.Digest) -> String {
     digest.map { String(format: "%02x", $0) }.joined()
 }
 
+func json(_ object: [String: Any]) -> String {
+    let data = try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    return String(data: data, encoding: .utf8)!
+}
+
+func printSessionPages(_ pages: [FfiSessionRead]) {
+    for page in pages {
+        say("PAGE " + json([
+            "entries": page.entries.count, "older": page.older, "catching_up": page.catchingUp,
+            "note": page.note ?? NSNull(), "before": page.before ?? NSNull(),
+        ]))
+        for entry in page.entries {
+            say("ENTRY " + json([
+                "kind": entry.kind, "line": entry.line, "details": entry.details,
+                "waiting": entry.request.map { $0.state == nil } ?? false,
+            ]))
+        }
+    }
+    say("READ \(pages.reduce(0) { $0 + $1.entries.count })")
+}
+
+/// Whether the newest page of `room` shows a message holding `marker` within 75 s.
+func reads(_ node: VoxNode, _ room: String, _ marker: String) async throws -> Bool {
+    let until = Date().addingTimeInterval(75)
+    while Date() < until {
+        if try await node.readPage(room: room, before: nil).messages.contains(where: { $0.text.contains(marker) }) {
+            return true
+        }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    return false
+}
+
+/// The app has not yet been shown what it is waiting for: it says `want` and takes one line,
+/// `ROUND <marker>`, a message the daemon posted, which it reads before it looks again (a turn its
+/// node took part in, never a span of time), or `FINAL`, after which what it holds is printed as
+/// it is. Whether to look again. A marker never read ends it, measuring nothing.
+func round(_ node: VoxNode, _ room: String, _ want: String) async throws -> Bool {
+    say(want)
+    let line = readLine() ?? "FINAL"
+    guard line.hasPrefix("ROUND ") else { return false }
+    let marker = String(line.dropFirst(6))
+    if try await !reads(node, room, marker) {
+        await unmeasured(node, "UNSYNCED \(marker)")
+    }
+    return true
+}
+
+/// Keep a real public entry-hash cursor while newer Session steps reach this running node.
+/// The proof sends session|cursor|newest-text|room-marker after the initial DONE.
+func sessionCursor(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
+    let fields = (readLine() ?? "").split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+    guard fields.count == 4 else { throw HarnessError.notSynced }
+    let (session, cursor, newest, marker) = (fields[0], fields[1], fields[2], fields[3])
+    if try await !reads(node, room, marker) {
+        await unmeasured(node, "UNSYNCED \(marker)")
+    }
+    let until = Date().addingTimeInterval(75)
+    var sawNewer = false
+    repeat {
+        let page = try await node.sessionRead(room: room, node: daemon, sessionId: session)
+        sawNewer = page.entries.contains { $0.line.contains(newest) }
+        if sawNewer { break }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    } while Date() < until
+    if !sawNewer {
+        await unmeasured(node, "UNSYNCED newer Session step \(newest)")
+    }
+    say("NEWER \(newest)")
+    var pages: [FfiSessionRead] = []
+    var page = try await node.sessionReadOlder(room: room, node: daemon, sessionId: session, before: cursor)
+    pages.append(page)
+    while let before = page.before {
+        page = try await node.sessionReadOlder(room: room, node: daemon, sessionId: session, before: before)
+        pages.append(page)
+    }
+    printSessionPages(pages)
+}
+
+/// With `sessions` (ADR-057 H-17), after TRUSTED the harness may first be told `HOLD <session-id>`:
+/// it reads that Session until it holds one of its entries (75 s), and says `HELD <n>` with the
+/// number it holds (0 when it never did): this node holds the Session's key. Then it waits for one
+/// line on stdin:
+/// `<listed> <entries> <session-id> <marker>`, the number of Sessions this node should list, the
+/// number of entries the daemon reads in that Session, its id, and a message the daemon posted
+/// once the Session was staged. Once the marker has arrived (this node has synced past the
+/// staging; `UNSYNCED <marker>` and the end when it never does), it pages the Session's
+/// transcript, newest page first. It holds the transcript once it holds `entries` entries and
+/// none of its pages is catching up, or once the oldest page says older entries remain that no
+/// page leads to; until then it says `SHORT <n>` and takes a round (`round`). Then it lists the
+/// room's open Sessions it may drive: until it lists `listed` of them with one waiting on a
+/// person, it says `SHORT-LIST <n>` and takes a round. A `FINAL` round prints what it has:
+///   PAGE <json>             one per transcript page, newest first
+///   ENTRY <json>            that page's entries, oldest first
+///   READ <n> | READ ERROR <error>
+///   SESSION <json>          one per listed Session
+///   LISTED <n>
+func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
+    var line = readLine() ?? ""
+    if line.hasPrefix("ROOM ") {
+        let marker = String(line.dropFirst(5))
+        if try await !reads(node, room, marker) {
+            await unmeasured(node, "UNSYNCED \(marker)")
+        }
+        say("ROOM-READY")
+        line = readLine() ?? ""
+    }
+    if line.hasPrefix("EMPTY ") {
+        let session = String(line.dropFirst(6))
+        let held = (try? await node.sessionRead(room: room, node: daemon, sessionId: session))?.entries.count ?? 0
+        say("EMPTY \(held)")
+        line = readLine() ?? ""
+    }
+    if line.hasPrefix("HOLD ") {
+        let session = String(line.dropFirst(5))
+        let until = Date().addingTimeInterval(75)
+        var held = 0
+        while held == 0 && Date() < until {
+            held = (try? await node.sessionRead(room: room, node: daemon, sessionId: session))?.entries.count ?? 0
+            if held == 0 { try await Task.sleep(nanoseconds: 250_000_000) }
+        }
+        say("HELD \(held)")
+        line = readLine() ?? ""
+    }
+    let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
+    guard parts.count == 4, let listed = Int(parts[0]), let wanted = Int(parts[1]) else {
+        throw HarnessError.notSynced
+    }
+    let (session, marker) = (parts[2], parts[3])
+    if try await !reads(node, room, marker) {
+        await unmeasured(node, "UNSYNCED \(marker)")
+    }
+
+    var pages: [FfiSessionRead] = []
+    var failed: Error? = nil
+    repeat {
+        pages = []
+        failed = nil
+        do {
+            var page = try await node.sessionRead(room: room, node: daemon, sessionId: session)
+            pages.append(page)
+            while let before = page.before {
+                page = try await node.sessionReadOlder(room: room, node: daemon, sessionId: session, before: before)
+                pages.append(page)
+            }
+        } catch {
+            failed = error
+        }
+        let held = pages.reduce(0) { $0 + $1.entries.count }
+        let noWayOn = (pages.last?.older ?? 0) > 0
+        if wanted == 0 || noWayOn || (failed == nil && held >= wanted && !pages.contains(where: { $0.catchingUp })) {
+            break
+        }
+    } while try await round(node, room, "SHORT \(pages.reduce(0) { $0 + $1.entries.count })")
+    if let failed = failed {
+        say("READ ERROR \(failed)")
+    } else {
+        printSessionPages(pages)
+    }
+
+    var rows: [FfiSession] = []
+    repeat {
+        var page = try await node.sessionsOpenPage(room: room, after: nil)
+        rows = page.sessions
+        while let next = page.next {
+            page = try await node.sessionsOpenPage(room: room, after: next)
+            rows += page.sessions
+        }
+        if listed == 0 || (rows.count >= listed && rows.contains(where: { $0.pending > 0 })) {
+            break
+        }
+    } while try await round(node, room, "SHORT-LIST \(rows.count)")
+    for row in rows {
+        say("SESSION " + json([
+            "node": row.nodeFingerprint, "id": row.sessionId, "name": row.name ?? NSNull(),
+            "open": row.open, "opened_millis": row.openedAtMs, "can_drive": row.canDrive,
+            "pending": row.pending,
+        ]))
+    }
+    say("LISTED \(rows.count)")
+}
+
 do {
     let identity = try Passphrase(bytes: Data("harness identity".utf8))
     let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
@@ -203,6 +387,17 @@ do {
     }
     guard posted else { throw HarnessError.notSynced }
     say("POSTED")
+    if args.count == 6 && ["sessions", "sessions-and-cursor"].contains(args[5]) {
+        say("TRUSTED")
+        try await sessions(node, room, daemon)
+        say("DONE")
+        if args[5] == "sessions-and-cursor" {
+            try await sessionCursor(node, room, daemon)
+            say("DONE")
+        }
+        await node.stop()
+        exit(0)
+    }
 
     // The proof trusts this identity on the daemon, and starts its listeners, then says go.
     _ = readLine()
