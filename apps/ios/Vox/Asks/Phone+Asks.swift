@@ -22,7 +22,7 @@ extension Phone {
     /// again after the answer, so its row no longer counts that ask.
     func answer(_ text: String, to ask: String, in room: String) async throws {
         guard let node else { throw VoxError.Failed(reason: "your node is not open") }
-        try await node.postMessage(room: room, kind: .answer, text: text, re: ask)
+        try await node.postMessage(room: room, kind: .answer, text: text, re: ask, to: [], urgent: false)
         await readAsks(room)
         heard(room)
     }
