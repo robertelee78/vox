@@ -1155,9 +1155,13 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     assert!(
         !pulled_refused
             && !refused_at.exists()
-            && said_refused.contains("the offer of later.bin is gone: swift no longer serves it"),
-        "PRODUCT: a member the app no longer trusts must be refused its share, and nothing \
-         written; the daemon's `vox room get` said: {said_refused}"
+            && (said_refused.contains("swift withdrew trust in this node")
+                || said_refused.contains("swift refused to serve it to this node"))
+            && !said_refused.contains("is gone")
+            && !said_refused.contains("share it again"),
+        "PRODUCT: a member the app no longer trusts must hear a truthful refusal, not a \
+         categorical gone offer or resharing advice, with nothing written; \
+         the daemon's `vox room get` said: {said_refused}"
     );
     eprintln!(
         "{shared_file}\n{listed_files}\n`vox room get` of it: {said}\n{progress}\nFETCHED \

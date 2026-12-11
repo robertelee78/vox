@@ -4894,8 +4894,8 @@ async fn board_page(
 //   - the **announcement is durable** — it is a log entry, so an agent asleep when
 //     the file was offered still sees it on waking;
 //   - the **bytes are live** — the sender must still be serving, so a late
-//     collector may find the offer gone. It is then told so, which is better than a
-//     reference that silently resolves to nothing.
+//     collector may find the offer gone. A refusal explains that the offer may be gone,
+//     access may have ended, or the service may not have answered; it invents no known cause.
 //
 // **Nobody is granted anything.** Reach is gated on the offering node's current trust
 // keyring plus room authorship. A readable announcement proves past access, not current
