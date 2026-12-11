@@ -1270,9 +1270,8 @@ impl DaemonCore {
         };
         match ev {
             NodeEvent::NewEntry { channel_id, .. } => rows_in(self, channel_id, 1),
-            // A Session entry is sealed apart from the room's log: this is the one word that one
-            // arrived (ADR-029 SC-1, CL-2). The Session on screen and the waiting count are read
-            // again; nothing polls for them.
+            // Session activity and coverage are separate from the room's conversation
+            // (ADR-029 SC-1, CL-2). Re-read the Session and waiting count, not room unread.
             NodeEvent::SessionEntry { channel_id, .. } => {
                 if self
                     .shown_session
