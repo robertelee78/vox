@@ -3476,12 +3476,14 @@ impl StandIn {
 /// is kept only after a removal (`let gap = self.gap && restored;` in `pending_upgrade/page.rs`);
 /// in `node_drive.rs`: (6) an approval sent as a rejection; (7) a rejection sent without its
 /// reason; (8) an answer sent without its answers; (9) a prompt sent as an interrupt; (10) a
-/// prompt that begins with "/" refused; (11) an interrupt sent as Ctrl-C. Each of (12) and (13)
-/// is enforced twice, by the driving node and by the session's node, so its mutant drops both:
-/// (12) `drive_target` (`client.rs`) drives a Session it cannot list, and the session's node
-/// (`host.rs`) no longer requires drive of the driver; (13) `drive_target` drives a Session that
-/// is not open, and the session's node keeps an ended session's registration (`host.rs`
-/// `session_end_scoped` skips `wake::end_checked`). Each is red PRODUCT on its own assertion.
+/// prompt that begins with "/" refused; (11) an interrupt sent as Ctrl-C. (12) and (13) are each
+/// enforced by the driving node and by the session's node, so each mutant drops every check of
+/// its case (a refusal moved from one layer to the other is still a refusal): (12) `drive_target`
+/// (`client.rs`) drives a Session it cannot list, and the session's node (`host.rs` `drive`) no
+/// longer requires drive of the driver, in its check before saving and in its check after;
+/// (13) `drive_target` drives a Session that is not open, and the session's node keeps an ended
+/// session's registration (`host.rs` `session_end_scoped` skips `wake::end_checked`). Each is red
+/// PRODUCT on its own assertion.
 #[test]
 #[ignore = "builds the xcframework, compiles Swift, runs a real daemon; CI runs it in release on macOS"]
 fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
