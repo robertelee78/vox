@@ -411,18 +411,21 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
         say("cancelled")
         return 130
     finally:
-        pidfile.unlink(missing_ok=True)
-        if mutant != "-" and source.exists():
-            restored = subprocess.run(["git", "checkout", "-q", "--force", sha], cwd=source, env=env)
-            if restored.returncode == 0:
-                restored = subprocess.run(["git", "clean", "-q", "-ffd"], cwd=source, env=env)
-            check = subprocess.run(["git", "status", "--porcelain"], cwd=source, env=env,
-                                   capture_output=True, text=True)
-            if restored.returncode or check.returncode or check.stdout.strip():
-                raise RuntimeError("APPARATUS: the mutant was not undone (checkout exit "
-                                   f"{restored.returncode}, status exit {check.returncode}):\n"
-                                   + check.stdout)
-            say("mutant undone: the checkout is the commit again")
+        # The PID record outlives the restore: a replacement run must find this one until then.
+        try:
+            if mutant != "-" and source.exists():
+                restored = subprocess.run(["git", "checkout", "-q", "--force", sha], cwd=source, env=env)
+                if restored.returncode == 0:
+                    restored = subprocess.run(["git", "clean", "-q", "-ffd"], cwd=source, env=env)
+                check = subprocess.run(["git", "status", "--porcelain"], cwd=source, env=env,
+                                       capture_output=True, text=True)
+                if restored.returncode or check.returncode or check.stdout.strip():
+                    raise RuntimeError("APPARATUS: the mutant was not undone (checkout exit "
+                                       f"{restored.returncode}, status exit {check.returncode}):\n"
+                                       + check.stdout)
+                say("mutant undone: the checkout is the commit again")
+        finally:
+            pidfile.unlink(missing_ok=True)
 
 
 def cancel_host(_signum, _frame):
