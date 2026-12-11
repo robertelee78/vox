@@ -38,12 +38,12 @@
 //!    marking rests on review, and on the daemon's `vox room read --json` read_by of the phone
 //!    reported from runs.
 //! 10. **An unread count in the room list** (W-2): a post that arrives while the person is in
-//!    Rooms shows in the row's preview with its unread count, both read from the node together.
+//!     Rooms shows in the row's preview with its unread count, both read from the node together.
 //! 6. **Replies are not in General but under their thread** (ADR-033 TH-2): the daemon replies to
 //!    its post; General shows the summary "1 reply · studio · …" under it, not the reply, and the
 //!    summary opens the thread, which shows the reply.
 //! 11. **Reply in Thread** (ADR-033 TH-3): a General message's long press offers Reply in Thread;
-//!    the reply typed there reaches the daemon in that message's thread.
+//!     the reply typed there reaches the daemon in that message's thread.
 //!
 //!    Not claims here, with no observation free of a clock: the room's Mark as Read (its count
 //!    clearing has nothing to wait on that a red could tell from slowness), the room clearing what
