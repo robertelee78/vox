@@ -3835,21 +3835,6 @@ impl VoxClient {
         self.computer_request(DaemonRequest::ComputerPersonal { node })
             .await
     }
-    /// Approve a phone after the person was shown `ComputerStatus.phone_policy`: this computer's
-    /// agent nodes, current and future, grant it read and drive; the personal node grants it
-    /// nothing (ADR-057 IO-17). The same daemon request `vox computer phone` makes.
-    pub async fn approve_phone(
-        &self,
-        fingerprint: String,
-        name: String,
-    ) -> Result<crate::ComputerStatus, VoxError> {
-        vox_core::node::computer::operator_only().map_err(|e| failed(e.to_string()))?;
-        self.computer_request(DaemonRequest::ComputerPhone {
-            phone: fingerprint,
-            name,
-        })
-        .await
-    }
     /// Remove the exact displayed computer and policy frontier after operator confirmation.
     pub async fn remove_computer(
         &self,

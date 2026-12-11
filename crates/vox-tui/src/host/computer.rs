@@ -54,7 +54,6 @@ impl Router {
                             .name_removal_commands(removal)
                             .await;
                     }
-                    self.describe_phones(status).await;
                 }
                 #[cfg(feature = "test-knobs")]
                 mark_computer_status_returned_for_proof(returned);
