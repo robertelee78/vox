@@ -153,6 +153,8 @@ mod lan_standin;
 
 #[path = "phone_app/chat.rs"]
 mod chat;
+#[path = "phone_app/sessions.rs"]
+mod sessions;
 // The port forwards the iOS journey moves its node between, and what they are built on.
 #[path = "support/port_forward.rs"]
 mod port_forward;
@@ -5628,8 +5630,12 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
 
     // ADR-057 H-7: join a room by its link and passphrase, trust, read and post
     // (`phone_app/chat.rs`).
-    let _chat =
+    let chat =
         chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
+
+    // ADR-057 H-19: the Sessions waiting on the person, a transcript, and the five controls, in
+    // the chat leg's room (`phone_app/sessions.rs`).
+    sessions::a_person_steers_a_session_from_the_phone(&mut app, &chat, &again, tmp.path());
 }
 
 #[test]

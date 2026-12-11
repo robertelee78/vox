@@ -1845,6 +1845,43 @@ pub(crate) async fn drive_send(
     }
 }
 
+/// One page of a room's Sessions, open and ended, oldest opening first, as
+/// [`VoxClient::sessions_page`] and [`crate::VoxNode::sessions_page`] give it.
+pub(crate) async fn sessions_page_of(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    after: Option<Digest32>,
+) -> Result<FfiSessionsPage, VoxError> {
+    let (sessions, summaries, next) = room_sessions_page(c, channel_id, after).await?;
+    let known = Known::of(c).await?;
+    Ok(FfiSessionsPage {
+        sessions: sessions
+            .iter()
+            .zip(&summaries)
+            .map(|(s, t)| ffi_session(s, t.as_ref(), &known))
+            .collect(),
+        next: next.map(|id| b32_encode(&id)),
+    })
+}
+
+/// The approvals and questions waiting on this node across a room's open Sessions, as
+/// [`VoxClient::sessions_waiting`] and [`crate::VoxNode::sessions_waiting`] give it.
+pub(crate) async fn sessions_waiting_of(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+) -> Result<FfiSessionsWaiting, VoxError> {
+    match ask(c, &Request::SessionsWaiting { channel_id }).await? {
+        Frame::SessionsWaiting {
+            waiting,
+            catching_up,
+        } => Ok(FfiSessionsWaiting {
+            waiting,
+            catching_up,
+        }),
+        other => Err(unexpected(&other)),
+    }
+}
+
 /// One indexed page of a room's open Sessions this node may drive, as
 /// [`VoxClient::sessions_open_page`] and [`crate::VoxNode::sessions_open_page`] give it.
 pub(crate) async fn open_sessions_page(
@@ -6515,18 +6552,7 @@ impl VoxClient {
             .as_deref()
             .map(|id| digest(id, "Session opening"))
             .transpose()?;
-        on_held!(self, |c| {
-            let (sessions, summaries, next) = room_sessions_page(c, channel_id, after).await?;
-            let known = Known::of(c).await?;
-            Ok(FfiSessionsPage {
-                sessions: sessions
-                    .iter()
-                    .zip(&summaries)
-                    .map(|(s, t)| ffi_session(s, t.as_ref(), &known))
-                    .collect(),
-                next: next.map(|id| b32_encode(&id)),
-            })
-        })
+        on_held!(self, |c| sessions_page_of(c, channel_id, after).await)
     }
 
     /// One indexed page of all currently drivable open Sessions. Continue through `next`
@@ -6549,19 +6575,7 @@ impl VoxClient {
     /// which metadata/activity page is displayed. Refusal is never a fabricated zero.
     pub async fn sessions_waiting(&self, room: String) -> Result<FfiSessionsWaiting, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(
-            self,
-            |c| match ask(c, &Request::SessionsWaiting { channel_id }).await? {
-                Frame::SessionsWaiting {
-                    waiting,
-                    catching_up,
-                } => Ok(FfiSessionsWaiting {
-                    waiting,
-                    catching_up,
-                }),
-                other => Err(unexpected(&other)),
-            }
-        )
+        on_held!(self, |c| sessions_waiting_of(c, channel_id).await)
     }
 
     /// At most 64 current pending targets after an opaque revision-bound scan cursor.

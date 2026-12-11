@@ -341,7 +341,7 @@ fn post_reply(d: &Daemon, room: &str, re: &str, text: &str) -> String {
 
 /// The whole id of the room `vox room list` names by `short`, as the daemon's `vox status --json`
 /// gives it: the id the phone holds the room by.
-fn full_id(d: &Daemon, short: &str) -> String {
+pub fn full_id(d: &Daemon, short: &str) -> String {
     let status: serde_json::Value = serde_json::from_str(&d.run(&["status", "--json"], ""))
         .expect("PRODUCT (staging): `vox status --json` must print JSON");
     status["rooms"]
@@ -487,7 +487,7 @@ fn pages_back_to(app: &mut PhoneApp, id: &str) {
 impl PhoneApp {
     /// Whichever of `ids` the app shows first, and its label. The app ending is PRODUCT; none
     /// shown within [`TIMEOUT`] with the app running is CANNOT MEASURE.
-    fn first(&mut self, ids: &[&str], step: &str) -> (String, String) {
+    pub fn first(&mut self, ids: &[&str], step: &str) -> (String, String) {
         let answer = self.on(serde_json::json!({ "do": "first", "ids": ids }), step);
         (
             answer["id"].as_str().unwrap_or_default().to_owned(),

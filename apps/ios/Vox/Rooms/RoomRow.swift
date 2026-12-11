@@ -13,20 +13,31 @@ struct RoomRow: View {
     let me: String
     /// Its unread state, as the node says it, once read.
     var unread: RoomUnread? = nil
+    /// The approvals and questions its Sessions hold for the person, as the node counts them.
+    var sessions: FfiSessionsWaiting? = nil
 
     private var unreadCount: Int { Int((unread?.addressed ?? 0) + (unread?.new ?? 0)) }
     /// The badge's number: what is unread, else what waits (the Mac's rule, `RoomMarks`).
     private var count: Int { RoomMarks.badge(unread: unreadCount, waiting: waits.count) }
     private var mark: String? {
         RoomMarks.mark(addressed: Int(unread?.addressed ?? 0), urgent: Int(unread?.urgent ?? 0),
-                       waiting: 0)
+                       waiting: Int(sessions?.waiting ?? 0))
     }
     /// Something waits on the person: the badge in `accent`, else `accent.deep` (W-2).
     private var needsYou: Bool { !waits.isEmpty || (unread?.addressed ?? 0) > 0 }
 
     /// What waits on the person here, each in the words its row says it in, the first shown.
     /// Another kind of wait (an ask for the person, H-8) adds its words here.
-    private var waits: [String] { offers.map(\.waiting) }
+    private var waits: [String] {
+        var words = offers.map(\.waiting)
+        // Each Session request is one wait; they are said together, in the Mac's words (CL-2).
+        let requests = Int(sessions?.waiting ?? 0)
+        if requests > 0 {
+            let said = requests == 1 ? "a Session needs you" : "\(requests) Session requests need you"
+            words += Array(repeating: said, count: requests)
+        }
+        return words
+    }
 
     private var name: String { room.name.isEmpty ? String(room.id.prefix(12)) : room.name }
 

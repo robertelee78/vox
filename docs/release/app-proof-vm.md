@@ -72,14 +72,15 @@ The iPhone-simulator journeys in `crates/vox-tui/tests/ffi_swift_proof.rs` canno
 locked Mac: the simulator takes its data-protection keys from its Mac's keybag.
 `scripts/ios-proofs-vm.py` runs one of them in the guest `vox-ios-proofs`, a clone of
 `vox-app-proofs` with Xcode 27.2 and the iOS 27.2 simulator runtime, whose own screen lock, screen
-saver and sleep are off. It boots, reaches and feeds the guest as above, from the committed tree
-of the worktree it is given, and keeps the guest's build between runs. The journey's output and
-exit status come back unchanged to `target/ios-vm-results/<time>-<commit>/` (`test.log`,
-`test.status`); the runner's own failures say `APPARATUS`. `--mutant` runs a script that makes
-one edit in the guest's checkout, runs the journey once and restores the checkout. One run holds
-the guest at a time, by a lock its process holds and that ends with it; `--who` names the holder.
-A journey name that selects no test, a build that runs none, and a mutant not undone are
-`APPARATUS`.
+saver and sleep are off, and which has tmux (`brew install tmux`) for the Session stand-in the
+phone's Session leg types into (`support/claude_pane_standin.py`). It boots, reaches and feeds
+the guest as above, from the committed tree of the worktree it is given, and keeps the guest's
+build between runs. The journey's output and exit status come back unchanged to
+`target/ios-vm-results/<time>-<commit>/` (`test.log`, `test.status`); the runner's own failures
+say `APPARATUS`. `--mutant` runs a script that makes one edit in the guest's checkout, runs the
+journey once and restores the checkout. One run holds the guest at a time, by a lock its process
+holds and that ends with it; `--who` names the holder. A journey name that selects no test, a
+build that runs none, and a mutant not undone are `APPARATUS`.
 
 ```sh
 scripts/ios-proofs-vm.py the_iphone_app_makes_reopens_and_erases_the_phones_node

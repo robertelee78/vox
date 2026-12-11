@@ -11,7 +11,10 @@
 use vox_core::node::actor::NodeHandle;
 use vox_core::node::ipc::IpcClient;
 
-use crate::client::{open_sessions_page, session_read_page, FfiSessionRead, FfiSessionsPage};
+use crate::client::{
+    open_sessions_page, session_read_page, sessions_page_of, sessions_waiting_of, FfiSessionRead,
+    FfiSessionsPage, FfiSessionsWaiting,
+};
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
 /// A connection to `node`'s control requests, answered in this process.
@@ -42,6 +45,40 @@ impl VoxNode {
             async move { open_sessions_page(&mut asking(&node)?, channel_id, after).await },
         )
         .await
+    }
+
+    /// One page of the Sessions in `room`, open and ended, oldest opening first, as
+    /// [`crate::VoxClient::sessions_page`] gives it: where an app finds the ended Sessions it may
+    /// read (`can_drive`, not `open`). Continue with `next` until it is none.
+    ///
+    /// # Errors
+    /// A malformed id, or the node's refusal (a room not open).
+    pub async fn sessions_page(
+        &self,
+        room: String,
+        after: Option<String>,
+    ) -> Result<FfiSessionsPage, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let after = after
+            .as_deref()
+            .map(|id| digest(id, "Session opening"))
+            .transpose()?;
+        let node = self.node.clone();
+        self.on_node(async move { sessions_page_of(&mut asking(&node)?, channel_id, after).await })
+            .await
+    }
+
+    /// How many approvals and questions wait on this node across the open Sessions of `room`
+    /// (ADR-029 CL-2), and whether that count is catching up, as
+    /// [`crate::VoxClient::sessions_waiting`] gives it: a room's row says what waits there.
+    ///
+    /// # Errors
+    /// A malformed id, or the node's refusal (a room not open): never a made-up zero.
+    pub async fn sessions_waiting(&self, room: String) -> Result<FfiSessionsWaiting, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let node = self.node.clone();
+        self.on_node(async move { sessions_waiting_of(&mut asking(&node)?, channel_id).await })
+            .await
     }
 
     /// The newest page of the Session `session_id` of the node `node` (its fingerprint), oldest
