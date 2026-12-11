@@ -45,6 +45,11 @@ struct RoomRow: View {
         if room.preparing {
             return room.waiting.isEmpty ? "Preparing room history" : "Preparing: waiting for \(room.waiting)"
         }
+        // A count still catching up is said to be so, a zero too: it is what the node holds so
+        // far, not the room's (ADR-056 D-4).
+        if sessions?.catchingUp == true && offers.isEmpty {
+            return (waits.first.map { "\($0), " } ?? "Session requests: ") + "catching up"
+        }
         return waits.first ?? latest?.preview(me: me) ?? ""
     }
 

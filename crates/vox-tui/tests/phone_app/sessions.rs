@@ -263,10 +263,18 @@ pub fn a_person_steers_a_session_from_the_phone(
         serde_json::json!({ "do": "find", "id": format!("room-mark-{full}"),
         "within": 0 }),
     );
+    // The row's words and its mark are drawn from one read of the room's waiting count: words
+    // that say a Session needs you with no `@!` beside them are the app's; words that never come
+    // are an elapsed wait on that count's read, not a verdict.
     assert!(
-        preview.contains("a Session needs you") && mark["label"] == "@!",
-        "PRODUCT (1): the room's row in Rooms, with Session A's tab marked waiting on you, says \
-         {preview:?} with the mark {}",
+        preview.contains("a Session needs you"),
+        "CANNOT MEASURE (1): the room's row did not come to say a Session needs you within {}s; \
+         it says {preview:?}",
+        TIMEOUT.as_secs()
+    );
+    assert!(
+        mark["label"] == "@!",
+        "PRODUCT (1): the room's row in Rooms says {preview:?} with the mark {}, not @!",
         mark["label"]
     );
     eprintln!(
@@ -294,6 +302,16 @@ pub fn a_person_steers_a_session_from_the_phone(
         let first = shows(app, &format!("reply 1 of {REPLIES}"));
         if reached == "session-beginning" && prompt && first {
             eprintln!("(2) Earlier entries reached the Session's opening, its prompt and first reply shown");
+            // (10) Details: the Bash call's step, the first folded step from the opening, shows
+            // its output when its Details is opened.
+            app.tap("Details", "(10) the Bash step's Details");
+            let output =
+                app.ask(serde_json::json!({ "do": "labeled", "text": "a.txt", "within": 0 }));
+            assert!(
+                output["ok"] == true,
+                "PRODUCT (10): the Bash step's Details, opened, does not show its output a.txt"
+            );
+            eprintln!("(10) the Bash step's Details shows {}", output["label"]);
             break;
         }
         // The phone showed the prompt before the replies were written (the staging), so its node
@@ -464,6 +482,37 @@ pub fn a_person_steers_a_session_from_the_phone(
         said.0 == "refused" && !said.1.is_empty() && given.is_empty(),
         "PRODUCT (8): a prompt to a Session that ended must be said refused, in the node's words, \
          and nothing reach it: the app said {said:?}; the session was given {given:?}"
+    );
+
+    // (9) The ended Session in Ended, read only: once the tab row, read again, no longer lists it
+    // open, the same read lists it among the ended, and opened from there it shows its transcript
+    // with no prompt field.
+    app.tap("session-general", "(9) General");
+    app.see("composer-field", "(9) the room");
+    settled(app, &tab_b, "(9) Session B's tab leaving the open ones");
+    let menu = app.ask(serde_json::json!({ "do": "find", "id": "sessions-ended", "within": 0 }));
+    assert!(
+        menu["ok"] == true,
+        "PRODUCT (9): the tab row no longer lists Session B open, and offers no Ended menu"
+    );
+    app.tap("sessions-ended", "(9) Ended");
+    let item = format!("session-ended-{}", &TYPED_INTO[..8]);
+    let label = format!("{ALIAS} · {TYPED_INTO}");
+    let (found, _) = app.first(&[item.as_str(), label.as_str()], "(9) Session B in Ended");
+    app.tap(&found, "(9) Session B from Ended");
+    app.see("session-coverage", "(9) Session B read");
+    let prompt = app.ask(serde_json::json!({ "do": "labeled", "text": "hello", "within": 0 }));
+    let field = app.ask(serde_json::json!({ "do": "find", "id": "session-prompt", "within": 0 }));
+    eprintln!(
+        "(9) Session B from Ended: its prompt shown {}, a prompt field {}",
+        prompt["ok"], field["ok"]
+    );
+    assert!(
+        prompt["ok"] == true && field["ok"] != true,
+        "PRODUCT (9): the ended Session B, opened from Ended, must show its transcript (its prompt \
+         \"hello\" shown: {}) and no prompt field (shown: {})",
+        prompt["ok"],
+        field["ok"]
     );
 }
 

@@ -28,7 +28,10 @@ struct SessionTabs: View {
     @State private var historyNext: String?
     @State private var historyAfter: String?
 
-    private var shown: Bool { !open.isEmpty || !ended.isEmpty || openPaged || historyAfter != nil || current != nil }
+    private var shown: Bool {
+        !open.isEmpty || !ended.isEmpty || openPaged || openNext != nil || historyAfter != nil
+            || historyNext != nil || current != nil
+    }
 
     var body: some View {
         // A stack, not a Group: its reads run while it shows nothing, before any Session is known.
