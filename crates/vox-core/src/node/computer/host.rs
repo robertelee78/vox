@@ -4,8 +4,9 @@
 //! that act on hosted nodes live here, so every host runs one copy.
 //!
 //! What a host supplies: the account and this computer's name ([`ComputerHost::start`]); each
-//! node once it is Ready, with its actor and identity ([`ComputerHost::attached`]), and once it
-//! is not ([`ComputerHost::detached`]); a word when the set of its nodes moved
+//! node's Ready step, published through [`ComputerHost::publish`] so that a node is Ready only
+//! once its startup computer trust is settled, and [`ComputerHost::settle`] between tries; each
+//! node once it is not ([`ComputerHost::detached`]); a word when the set of its nodes moved
 //! ([`ComputerHost::roster_moved`]); and [`ComputerHost::stop`] when it stops.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,15 +72,12 @@ impl Drop for Flight {
 }
 
 impl ComputerHost {
-    /// Start this account's computer: bind its one presence on `listen` (on the account's kept
-    /// port when `listen` asks for any), with the relay limits of the account's daemon config;
-    /// open the computer as `name`; start its management role; and follow its nodes' trust.
-    /// `say` is given what is said once at start. The host's nodes bind to the presence
-    /// returned. An error is said in the words the daemon has always used.
+    /// Start this account's computer: [`open`](Self::open) it, then [`manage`](Self::manage)
+    /// it. The host's nodes bind to the presence returned. An error is said in the words the
+    /// daemon has always used.
     ///
     /// # Errors
-    /// The relay limits cannot be read, the presence cannot bind, or the computer cannot open
-    /// or start.
+    /// As [`open`](Self::open) and [`manage`](Self::manage).
     pub fn start(
         rt: &tokio::runtime::Handle,
         account: &Account,
@@ -88,6 +86,25 @@ impl ComputerHost {
         anchors: BootstrapSet,
         say: impl Fn(&str),
     ) -> Result<(Self, Arc<NetPresence>), String> {
+        let (computer, presence) = Self::open(rt, account, name, listen, say)?;
+        Ok((Self::manage(rt, computer, &presence, anchors)?, presence))
+    }
+
+    /// Open this account's computer without its management role: bind its one presence on
+    /// `listen` (on the account's kept port when `listen` asks for any), with the relay limits of
+    /// the account's daemon config, and open the computer as `name` (the name is recorded only
+    /// when this creates the computer). `say` is given what is said once at start. A node spawned
+    /// with the computer and bound to the presence can unlock before the role starts.
+    ///
+    /// # Errors
+    /// The relay limits cannot be read, the presence cannot bind, or the computer cannot open.
+    pub fn open(
+        rt: &tokio::runtime::Handle,
+        account: &Account,
+        name: &str,
+        listen: std::net::SocketAddr,
+        say: impl Fn(&str),
+    ) -> Result<(Arc<Computer>, Arc<NetPresence>), String> {
         let limits = crate::node::circuitstream::RelayLimits::read(&account.daemon_config_file())?;
         let presence = {
             let _runtime = rt.enter();
@@ -108,12 +125,26 @@ impl ComputerHost {
         }
         let computer =
             Computer::open(account, name).map_err(|e| format!("computer identity: {e}"))?;
+        Ok((computer, presence))
+    }
+
+    /// Start the management role of the `computer` [`open`](Self::open) gave, on its
+    /// `presence`, and follow its nodes' trust.
+    ///
+    /// # Errors
+    /// The management role could not start.
+    pub fn manage(
+        rt: &tokio::runtime::Handle,
+        computer: Arc<Computer>,
+        presence: &Arc<NetPresence>,
+        anchors: BootstrapSet,
+    ) -> Result<Self, String> {
         let management = {
             let _runtime = rt.enter();
-            Management::start(computer, Arc::clone(&presence), anchors)
+            Management::start(computer, Arc::clone(presence), anchors)
                 .map_err(|e| format!("computer management: {e}"))?
         };
-        Ok((Self::follow(management, rt.clone()), presence))
+        Ok(Self::follow(management, rt.clone()))
     }
 
     /// The management role: pairing, review, approval, removal, status.
@@ -122,9 +153,8 @@ impl ComputerHost {
         &self.inner.management
     }
 
-    /// `node` is Ready as `handle`, with `identity`. Call it in the step that publishes the
-    /// node Ready, then [`roster_moved`](Self::roster_moved).
-    pub fn attached(&self, node: NodeName, handle: NodeHandle, identity: Option<Digest32>) {
+    /// `node` is Ready as `handle`, with `identity`: called in [`publish`](Self::publish).
+    fn attached(&self, node: NodeName, handle: NodeHandle, identity: Option<Digest32>) {
         let attachment = self.inner.next.fetch_add(1, Ordering::Relaxed);
         lock(&self.inner.nodes).insert(
             node,
@@ -136,6 +166,44 @@ impl ComputerHost {
                 gone: watch::channel(false).0,
             },
         );
+    }
+
+    /// Between two tries of a node's Ready step ([`publish`](Self::publish) gave `None`): the node
+    /// reconciles its startup computer trust from `deadline`, the boundary its unlock exposed
+    /// with its identity (`NodeHandle::startup_computer_boundary`), and the host tries again.
+    ///
+    /// # Errors
+    /// The node's startup computer trust could not settle, in the words the daemon has always
+    /// used: the host is to stop the node.
+    pub async fn settle(
+        &self,
+        handle: &NodeHandle,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        handle
+            .reconcile_computer_startup(deadline)
+            .await
+            .map_err(|error| format!("its startup computer trust did not settle: {error}"))
+    }
+
+    /// Run the host's Ready publication `publish` for `node` only while the node's startup
+    /// computer trust is settled for `identity` (`None` when it is not), and attach the node to
+    /// this computer in the same step once `publish` succeeded. The host holds whatever fences
+    /// its own record of the node around this call.
+    pub fn publish<T, E>(
+        &self,
+        node: &NodeName,
+        handle: &NodeHandle,
+        identity: Digest32,
+        publish: impl FnOnce() -> Result<T, E>,
+    ) -> Option<Result<T, E>> {
+        handle.with_computer_application_settled(identity, || {
+            let published = publish();
+            if published.is_ok() {
+                self.attached(node.clone(), handle.clone(), Some(identity));
+            }
+            published
+        })
     }
 
     /// `node` is no longer Ready. Call it in the step that retires the node's attachment, before

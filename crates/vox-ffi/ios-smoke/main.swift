@@ -128,7 +128,7 @@ print("IOS pid: \(getpid())")
 fflush(stdout)
 do {
     let identity = try Passphrase(bytes: Data("ios smoke".utf8))
-    let node = try await VoxNode.start(dataDir: dir, passphrase: identity, listen: "0.0.0.0:0")
+    let node = try await VoxNode.start(dataDir: dir, computerName: "ios smoke", passphrase: identity, listen: "0.0.0.0:0")
     print("IOS fingerprint: \(node.fingerprint())")
     fflush(stdout)
     guard readLine() == "trust" else {

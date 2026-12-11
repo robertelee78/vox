@@ -51,13 +51,14 @@ impl VoxNode {
     /// A malformed id, or a room this node cannot read (one refreshing its saved history too).
     pub async fn asks_for_you(&self, room: String) -> Result<Vec<RoomMessage>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let view = self.node.view();
+        let node = self.node()?;
+        let view = node.view();
         let Some(me) = view.identity.map(|i| b32_encode(&i.fingerprint)) else {
             return Ok(Vec::new());
         };
         let names = shown_names(&view.trusted);
-        let history = self.node.history_reader();
         self.on_node(async move {
+            let history = node.history_reader();
             let rows = structured(
                 &history,
                 channel_id,
@@ -96,13 +97,14 @@ impl VoxNode {
         ask: String,
     ) -> Result<Option<RoomMessage>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let view = self.node.view();
+        let node = self.node()?;
+        let view = node.view();
         let Some(me) = view.identity.map(|i| b32_encode(&i.fingerprint)) else {
             return Ok(None);
         };
         let names = shown_names(&view.trusted);
-        let history = self.node.history_reader();
         self.on_node(async move {
+            let history = node.history_reader();
             let answers = structured(&history, channel_id, &[work::ANSWER], &names, &me).await?;
             Ok(answers
                 .into_iter()
