@@ -1,0 +1,19 @@
+// The one navigation stack's screens (ADR-057 IO-25 ruling 1): Rooms is the root; every other
+// screen is pushed as a `Screen`. A story adds its screen here: one case, and the one line that
+// makes its view, nothing else.
+
+import SwiftUI
+
+/// A screen pushed on the stack.
+enum Screen: Hashable {
+    /// You (S10).
+    case you
+
+    /// The view for this screen.
+    @MainActor @ViewBuilder
+    func view(phone: Phone, path: Binding<[Screen]>) -> some View {
+        switch self {
+        case .you: You(phone: phone)
+        }
+    }
+}

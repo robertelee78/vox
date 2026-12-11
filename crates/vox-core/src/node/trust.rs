@@ -193,6 +193,11 @@ pub struct Keyring {
     local_removals: BTreeSet<Digest32>,
     /// Older roots import the still-retained removal decisions before automatic trust runs.
     local_history_imported: bool,
+    /// Entries a phone approval on this computer granted (ADR-057 IO-17): the approval's
+    /// generation and whether the entry already held read before (the baseline a withdrawal
+    /// restores). Written in the same sealed write as the grant; any other change of the entry
+    /// clears it, so the entry is then its person's. Local to this node; it never travels.
+    phone_origins: BTreeMap<Digest32, (u64, bool)>,
 }
 
 impl Keyring {
@@ -234,6 +239,7 @@ impl Keyring {
         }
         self.entries.insert(fingerprint, name.to_owned());
         self.local_removals.remove(&fingerprint);
+        self.phone_origins.remove(&fingerprint);
         match capability {
             Capability::ReadDrive => self.drive.insert(fingerprint),
             Capability::Read => self.drive.remove(&fingerprint),
@@ -247,6 +253,7 @@ impl Keyring {
         if !self.entries.contains_key(fingerprint) {
             return false;
         }
+        self.phone_origins.remove(fingerprint);
         match capability {
             Capability::ReadDrive => {
                 self.local_removals.remove(fingerprint);
@@ -310,6 +317,7 @@ impl Keyring {
     pub fn untrust(&mut self, fingerprint: &Digest32) -> bool {
         self.legacy_full.remove(fingerprint);
         self.drive.remove(fingerprint);
+        self.phone_origins.remove(fingerprint);
         let removed = self.entries.remove(fingerprint).is_some();
         if removed {
             self.local_removals.insert(*fingerprint);
@@ -321,6 +329,33 @@ impl Keyring {
     #[must_use]
     pub fn local_removals(&self) -> &BTreeSet<Digest32> {
         &self.local_removals
+    }
+
+    /// Undo the blacklisting [`Self::untrust`] and [`Self::set_capability`] record, for a change
+    /// the daemon made rather than the node's person (a phone approval's grant withdrawn).
+    pub fn forget_local_removal(&mut self, fingerprint: &Digest32) {
+        self.local_removals.remove(fingerprint);
+    }
+
+    /// The phone approval that granted this entry, and the baseline before it: `(generation,
+    /// held read before)`. `None` for an entry its person made or changed.
+    #[must_use]
+    pub fn phone_origin(&self, fingerprint: &Digest32) -> Option<(u64, bool)> {
+        self.phone_origins.get(fingerprint).copied()
+    }
+
+    /// Mark an entry just granted by a phone approval, in the grant's own transaction.
+    pub fn set_phone_origin(&mut self, fingerprint: Digest32, generation: u64, had_read: bool) {
+        if self.entries.contains_key(&fingerprint) {
+            self.phone_origins
+                .insert(fingerprint, (generation, had_read));
+        }
+    }
+
+    /// Computer policy adopting an entry the approval granted with the capability it already
+    /// has (ADR-035 CT-4): the entry is the policy's from that write on.
+    pub fn forget_phone_origin(&mut self, fingerprint: &Digest32) {
+        self.phone_origins.remove(fingerprint);
     }
 
     /// Whether the retained decision history has already been imported.
@@ -379,7 +414,11 @@ impl Keyring {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut e = Encoder::new();
-        e.array(4).uint(KEYRING_VERSION).array(self.entries.len());
+        // A fifth element only when some entry has a phone origin: a keyring without one is
+        // written exactly as before, and one written before reads as having none.
+        e.array(if self.phone_origins.is_empty() { 4 } else { 5 })
+            .uint(KEYRING_VERSION)
+            .array(self.entries.len());
         for (fp, name) in &self.entries {
             e.array(4)
                 .bytes(fp)
@@ -392,6 +431,15 @@ impl Keyring {
             e.bytes(fp);
         }
         e.uint(u64::from(self.local_history_imported));
+        if !self.phone_origins.is_empty() {
+            e.array(self.phone_origins.len());
+            for (fp, (generation, had_read)) in &self.phone_origins {
+                e.array(3)
+                    .bytes(fp)
+                    .uint(*generation)
+                    .uint(u64::from(*had_read));
+            }
+        }
         e.finish()
     }
 
@@ -399,7 +447,7 @@ impl Keyring {
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
         let mut d = Decoder::new(b);
         let outer = d.array().map_err(|_| Error::MalformedAtRest("keyring"))?;
-        if !matches!(outer, 2 | 4) {
+        if !matches!(outer, 2 | 4 | 5) {
             return Err(Error::MalformedAtRest("keyring arity"));
         }
         let version = d
@@ -407,7 +455,7 @@ impl Keyring {
             .map_err(|_| Error::MalformedAtRest("keyring version"))?;
         // A version-2 keyring has no capability: each entry reads as read (ADR-028 K-14).
         let row_arity = match version {
-            KEYRING_VERSION if outer == 4 => 4,
+            KEYRING_VERSION if outer >= 4 => 4,
             KEYRING_VERSION_CAPABILITIES if outer == 2 => 4,
             KEYRING_VERSION_READ_ONLY if outer == 2 => 3,
             _ => return Err(Error::MalformedAtRest("keyring version")),
@@ -496,6 +544,34 @@ impl Keyring {
                 _ => return Err(Error::MalformedAtRest("local trust import")),
             };
         }
+        let mut phone_origins = BTreeMap::new();
+        if outer == 5 {
+            let n = d
+                .array()
+                .map_err(|_| Error::MalformedAtRest("keyring phone origins"))?;
+            if n == 0 || n > entries.len() {
+                return Err(Error::MalformedAtRest("keyring phone origin count"));
+            }
+            for _ in 0..n {
+                let bad = |_| Error::MalformedAtRest("keyring phone origin");
+                if d.array().map_err(bad)? != 3 {
+                    return Err(Error::MalformedAtRest("keyring phone origin arity"));
+                }
+                let fp = Digest32::try_from(d.bytes().map_err(bad)?)
+                    .map_err(|_| Error::MalformedAtRest("keyring phone origin fingerprint"))?;
+                let generation = d.uint().map_err(bad)?;
+                let had_read = match d.uint().map_err(bad)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::MalformedAtRest("keyring phone origin")),
+                };
+                if !entries.contains_key(&fp)
+                    || phone_origins.insert(fp, (generation, had_read)).is_some()
+                {
+                    return Err(Error::MalformedAtRest("keyring phone origin conflicts"));
+                }
+            }
+        }
         d.finish()
             .map_err(|_| Error::MalformedAtRest("keyring trailing"))?;
         Ok(Self {
@@ -504,6 +580,7 @@ impl Keyring {
             drive,
             local_removals,
             local_history_imported,
+            phone_origins,
         })
     }
 

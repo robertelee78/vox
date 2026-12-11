@@ -30,6 +30,7 @@ mod attention;
 mod computer;
 mod diagnostics;
 mod local_trust;
+mod phone;
 pub(crate) mod room_pause;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -105,6 +106,8 @@ struct Inner {
     metrics: Arc<DaemonMetrics>,
     stopping: AtomicBool,
     next_generation: AtomicU64,
+    /// One phone-approval pass at a time, and what the last ones could not do (ADR-057 IO-17).
+    phones: tokio::sync::Mutex<phone::PhoneWork>,
     /// One search at a time; concurrent clients do not multiply sockets or network traffic.
     anchor_search: tokio::sync::Mutex<()>,
     stop_asked: tokio::sync::Notify,
@@ -919,6 +922,7 @@ impl Router {
                     metrics: Arc::new(DaemonMetrics::default()),
                     stopping: AtomicBool::new(false),
                     next_generation: AtomicU64::new(1),
+                    phones: tokio::sync::Mutex::default(),
                     anchor_search: tokio::sync::Mutex::new(()),
                     stop_asked: tokio::sync::Notify::new(),
                     serve_only: Mutex::default(),
@@ -1251,28 +1255,11 @@ impl Router {
     }
 
     async fn resolve_anchor_choices(&self, input: &str) -> Result<BootstrapSet, String> {
-        let input = input.trim();
-        if !input.contains('@') {
-            return self
-                .inner
-                .defaults
-                .computer
-                .lookup_anchors(input)
-                .await
-                .map_err(|error| error.to_string());
-        }
-        let checked = input.to_owned();
-        let node = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::task::spawn_blocking(move || vox_core::node::link::parse_anchor_spec(&checked)),
-        )
-        .await
-        .map_err(|_| "anchor address resolution did not finish within 3 seconds".to_owned())?
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
-        let mut anchors = BootstrapSet::new();
-        anchors.add(node).map_err(|error| error.to_string())?;
-        Ok(anchors)
+        self.inner
+            .defaults
+            .computer
+            .resolve_anchor_choices(input)
+            .await
     }
 
     /// The proxy runs while any node is attached: bound at the first attach, stopped at the last
@@ -5322,6 +5309,11 @@ impl Router {
                                             node: node.clone(),
                                             fingerprint,
                                         });
+                                        // A node Ready now grants an approved phone before
+                                        // its attach is answered (ADR-057 IO-17).
+                                        if let Err(why) = self.reconcile_phones().await {
+                                            eprintln!("vox daemon: phone approval waits: {why}");
+                                        }
                                         // A saved registration is a durable opening obligation.
                                         for session in registered {
                                             self.watch_harness(
@@ -6257,9 +6249,17 @@ impl Dispatch for Router {
             | DaemonRequest::ComputerPreview { .. }
             | DaemonRequest::ComputerApprove { .. }
             | DaemonRequest::ComputerCancel { .. }
-            | DaemonRequest::ComputerPersonal { .. }
             | DaemonRequest::ComputerBinding { .. }
             | DaemonRequest::ComputerRemove { .. } => self.computer_request(request).await,
+            // Binding Vox.app to another node changes which nodes may grant an approved phone.
+            DaemonRequest::ComputerPersonal { .. } => {
+                let answer = self.computer_request(request).await;
+                if let Err(why) = self.reconcile_phones().await {
+                    eprintln!("vox daemon: phone approval waits: {why}");
+                }
+                answer
+            }
+            DaemonRequest::ComputerPhone { phone, name } => self.approve_phone(&phone, &name).await,
             DaemonRequest::Nodes => {
                 let computer = Arc::clone(&self.inner.defaults.computer.computer);
                 tokio::task::spawn_blocking(move || {
