@@ -41,12 +41,22 @@
 //! 6. **Replies are not in General but under their thread** (ADR-033 TH-2): the daemon replies to
 //!    its post; General shows the summary "1 reply · studio · …" under it, not the reply, and the
 //!    summary opens the thread, which shows the reply.
+//! 11. **Reply in Thread** (ADR-033 TH-3): a General message's long press offers Reply in Thread;
+//!    the reply typed there reaches the daemon in that message's thread.
+//! 12. **A reply seen in its thread is marked read**: as (8), for the daemon's reply the thread
+//!    showed.
+//!
+//!    Not claims here, with no observation free of a clock: the room's Mark as Read (its count
+//!    clearing has nothing to wait on that a red could tell from slowness), the room clearing what
+//!    it shows when the node stops (covered on the screen while it is), a send keeping what was
+//!    typed meanwhile, and the window read again when a new page does not meet it.
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Join passes an empty
 //! passphrase; (2) Trust is not applied; (3, 4) the open room does not read again on an arrival;
 //! (4) Send does not post; (5) Earlier messages shows none of the page it read; (6) General shows
 //! replies; (7) Send drops the address and the urgency; (8) nothing seen is marked read; (10) the
-//! row leaves out the unread count.
+//! row leaves out the unread count; (11) the thread's composer posts outside the thread; (12) the
+//! thread does not mark what it shows.
 
 use std::path::Path;
 use std::time::Instant;
@@ -238,6 +248,52 @@ pub fn a_person_joins_a_room_reads_and_posts(
     let label = app.see(&format!("message-{reply}"), "(6) the thread");
     app.act("back");
     eprintln!("(6) General shows the summary {summary:?}; the thread shows {label:?}");
+
+    // (11) Reply in Thread, from a General message's long press: the phone's reply is in that
+    // message's thread, as the daemon reads it.
+    app.press(&format!("message-{hello}"), "(11) the long press");
+    let (item, _) = app.first(
+        &["reply-in-thread", "Reply in Thread"],
+        "(11) Reply in Thread",
+    );
+    app.tap(&item, "(11) Reply in Thread");
+    app.type_in(
+        "composer-field",
+        "replying in the thread",
+        "(11) the thread's composer",
+    );
+    app.tap("composer-send", "(11) Send");
+    let threaded = daemon_reads(app, &d, &room, &full, "replying in the thread");
+    assert!(
+        threaded["envelope"]["re"] == hello.as_str() && threaded["envelope"]["thread"] == hello.as_str(),
+        "PRODUCT (11): the phone's Reply in Thread to the daemon's post reached the daemon outside \
+         its thread: {threaded}"
+    );
+    eprintln!(
+        "(11) the daemon reads the phone's reply in the thread: {}",
+        threaded["envelope"]
+    );
+
+    // (12) The reply the thread showed was marked read: the daemon, holding the phone's reply
+    // sent after the thread showed its own, reads that the phone read it.
+    let rows = d.run(&["room", "read", &room, "--json"], "");
+    let seen = rows
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|r| r["entry_hash"] == reply.as_str())
+        .unwrap_or_default();
+    assert!(
+        seen["read_by"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == "phone")),
+        "PRODUCT (12): the phone's thread showed the daemon's reply, then the phone replied, and \
+         the daemon, holding that later reply, does not read that the phone read its own: {seen}"
+    );
+    eprintln!(
+        "(12) the daemon reads that the phone read its reply: {}",
+        seen["read_by"]
+    );
+    app.act("back");
 
     // (10) Away from the room, a new post counts as unread in its row: the row's preview and its
     // unread state are read together, so a row showing the post shows its count.
@@ -464,6 +520,11 @@ impl PhoneApp {
             answer["id"].as_str().unwrap_or_default().to_owned(),
             answer["label"].as_str().unwrap_or_default().to_owned(),
         )
+    }
+
+    /// Press and hold the element `id`, as a person's long press.
+    fn press(&mut self, id: &str, step: &str) {
+        self.on(serde_json::json!({ "do": "press", "id": id }), step);
     }
 
     /// Type `text` into the field `id` as a person does, where the field turns some of it into

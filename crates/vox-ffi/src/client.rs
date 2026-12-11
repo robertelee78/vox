@@ -2484,7 +2484,7 @@ fn not_attached() -> VoxError {
 }
 
 /// Shown, never laid out: a name another party chose.
-fn shown_name(s: &str) -> String {
+pub(crate) fn shown_name(s: &str) -> String {
     vox_agentcomms::envelope::reveal_keeping(s, |_| false)
 }
 
@@ -3474,81 +3474,95 @@ impl VoxClient {
                     "The acting node changed before reading message footers.",
                 ));
             }
-            let names = names(c).await?;
-            let rows = match ask(
-                c,
-                &Request::Footers {
-                    channel_id,
-                    instance,
-                    entries: entries.clone(),
-                    limit,
-                },
-            )
-            .await?
-            {
-                Frame::Footers {
-                    instance: actual,
-                    rows,
-                } if actual == instance => rows,
-                other => return Err(unexpected(&other)),
-            };
-            if rows.len() != entries.len()
-                || rows
-                    .iter()
-                    .zip(&entries)
-                    .any(|(row, selection)| row.entry != selection.entry)
-            {
-                return Err(failed("The footer response changed the selected messages."));
-            }
-            let mut bytes = rows.len() * 192;
-            let mut named = |members: Vec<Digest32>| -> Result<Vec<String>, VoxError> {
-                let mut out = Vec::with_capacity(members.len());
-                for member in members {
-                    let name = names
-                        .get(&member)
-                        .cloned()
-                        .unwrap_or_else(|| b32_encode(&member));
-                    if name.len() > 1024 {
-                        return Err(failed("A member name exceeds the message-footer limit."));
-                    }
-                    bytes = bytes.saturating_add(name.len());
-                    if bytes > 128 * 1024 {
-                        return Err(failed(
-                            "Message footer names exceed 128 KiB. Select fewer messages.",
-                        ));
-                    }
-                    out.push(name);
-                }
-                out.sort();
-                Ok(out)
-            };
-            let mut rendered = Vec::with_capacity(rows.len());
-            for row in rows {
-                rendered.push(MessageFooter {
-                    id: b32_encode(&row.entry),
-                    present: row.present,
-                    read_by: named(row.read_by)?,
-                    read_after: row.read_after.as_ref().map(b32_encode),
-                    whereabouts: if row.present {
-                        vox_text::read::whereabouts(row.held, row.others)
-                    } else {
-                        String::new()
-                    },
-                    pulled_by: named(row.pulled_by)?,
-                    pulled_after: row.pulled_after,
-                });
-            }
+            let footers = footers_of(c, channel_id, instance, entries, limit).await?;
             if c.me() != Some(actor) {
                 return Err(failed(
                     "The acting node changed while reading message footers.",
                 ));
             }
-            Ok(MessageFooters {
-                instance: instance.to_vec(),
-                rows: rendered,
-            })
+            Ok(footers)
         })
     }
+}
+
+/// The exact footers of the messages `entries` of `channel_id` in its saved instance `instance`,
+/// as the node `c` reaches says them: the daemon's, or the embedded node's own in this process
+/// (ADR-028 R-6; ADR-057 H-7). Names are the node's keyring names.
+pub(crate) async fn footers_of(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    instance: [u8; 16],
+    entries: Vec<vox_core::node::api::FooterSelection>,
+    limit: usize,
+) -> Result<MessageFooters, VoxError> {
+    let names = names(c).await?;
+    let rows = match ask(
+        c,
+        &Request::Footers {
+            channel_id,
+            instance,
+            entries: entries.clone(),
+            limit,
+        },
+    )
+    .await?
+    {
+        Frame::Footers {
+            instance: actual,
+            rows,
+        } if actual == instance => rows,
+        other => return Err(unexpected(&other)),
+    };
+    if rows.len() != entries.len()
+        || rows
+            .iter()
+            .zip(&entries)
+            .any(|(row, selection)| row.entry != selection.entry)
+    {
+        return Err(failed("The footer response changed the selected messages."));
+    }
+    let mut bytes = rows.len() * 192;
+    let mut named = |members: Vec<Digest32>| -> Result<Vec<String>, VoxError> {
+        let mut out = Vec::with_capacity(members.len());
+        for member in members {
+            let name = names
+                .get(&member)
+                .cloned()
+                .unwrap_or_else(|| b32_encode(&member));
+            if name.len() > 1024 {
+                return Err(failed("A member name exceeds the message-footer limit."));
+            }
+            bytes = bytes.saturating_add(name.len());
+            if bytes > 128 * 1024 {
+                return Err(failed(
+                    "Message footer names exceed 128 KiB. Select fewer messages.",
+                ));
+            }
+            out.push(name);
+        }
+        out.sort();
+        Ok(out)
+    };
+    let mut rendered = Vec::with_capacity(rows.len());
+    for row in rows {
+        rendered.push(MessageFooter {
+            id: b32_encode(&row.entry),
+            present: row.present,
+            read_by: named(row.read_by)?,
+            read_after: row.read_after.as_ref().map(b32_encode),
+            whereabouts: if row.present {
+                vox_text::read::whereabouts(row.held, row.others)
+            } else {
+                String::new()
+            },
+            pulled_by: named(row.pulled_by)?,
+            pulled_after: row.pulled_after,
+        });
+    }
+    Ok(MessageFooters {
+        instance: instance.to_vec(),
+        rows: rendered,
+    })
 }
 
 /// A room as a node's snapshot holds it (`None` when it is not open), the names the node knows,
@@ -4782,21 +4796,9 @@ impl VoxClient {
         on_held!(self, |c| {
             let names = names(c).await?;
             let me = c.me().map(|f| b32_encode(&f));
-            match ask(
-                c,
-                &Request::Find {
-                    channel_id,
-                    entries: vec![root],
-                },
-            )
-            .await?
-            {
-                Frame::Rows { rows } => Ok(rows
-                    .iter()
-                    .find(|r| r.entry_hash == root && !r.owed)
-                    .map(|r| rendered(r, &names, me.as_deref()))),
-                other => Err(unexpected(&other)),
-            }
+            Ok(thread_root_row(c, channel_id, root)
+                .await?
+                .map(|r| rendered(&r, &names, me.as_deref())))
         })
     }
 
@@ -4845,25 +4847,8 @@ impl VoxClient {
                         ));
                     }
                     let names = names(c).await?;
-                    let (rows, before, after) = match ask(
-                        c,
-                        &Request::ThreadPage {
-                            channel_id,
-                            root,
-                            before,
-                            after,
-                        },
-                    )
-                    .await?
-                    {
-                        Frame::ThreadPage {
-                            rows,
-                            before,
-                            after,
-                        } => (rows, before, after),
-                        other => return Err(unexpected(&other)),
-                    };
-                    room_window_bytes(&rows)?;
+                    let (rows, before, after) =
+                        thread_rows(c, channel_id, root, before, after).await?;
                     (names, rows, before, after)
                 }
             );
@@ -8708,4 +8693,58 @@ async fn sessions_told(
         }
     }
     Ok(owner.current())
+}
+
+/// One bounded window of the thread starting at `root` (neither cursor: its first replies;
+/// `before` earlier, `after` later), as the node `c` reaches pages it: the daemon's, or the
+/// embedded node's own in this process (ADR-033 TH-2; ADR-057 H-7).
+pub(crate) async fn thread_rows(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    root: Digest32,
+    before: Option<Digest32>,
+    after: Option<Digest32>,
+) -> Result<(Vec<MessageRow>, Option<Digest32>, Option<Digest32>), VoxError> {
+    match ask(
+        c,
+        &Request::ThreadPage {
+            channel_id,
+            root,
+            before,
+            after,
+        },
+    )
+    .await?
+    {
+        Frame::ThreadPage {
+            rows,
+            before,
+            after,
+        } => {
+            room_window_bytes(&rows)?;
+            Ok((rows, before, after))
+        }
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// The readable message `root` of `channel_id`, found by its id alone; `None` when it is missing,
+/// expired or not readable.
+pub(crate) async fn thread_root_row(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    root: Digest32,
+) -> Result<Option<MessageRow>, VoxError> {
+    match ask(
+        c,
+        &Request::Find {
+            channel_id,
+            entries: vec![root],
+        },
+    )
+    .await?
+    {
+        Frame::Rows { rows } => Ok(rows.into_iter().find(|r| r.entry_hash == root && !r.owed)),
+        other => Err(unexpected(&other)),
+    }
 }

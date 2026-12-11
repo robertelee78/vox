@@ -1,10 +1,15 @@
 // A room, at General (S6; ADR-057 H-7, IO-25 ruling 2): the trust offers of its members, its
 // messages with their authors by the person's names for them, older pages on demand, and the
-// composer. New messages appear while it is open, as the node tells of them.
+// composer. New messages appear while it is open, as the node tells of them; those a person sees
+// are marked read (`Reading.swift`), and under this node's own the words say who read them.
 //
 // After a join the room may be preparing its history, and a read may be answered "the room is
 // refreshing saved history; retry": both are waited on and said as "Preparing room history",
 // never shown as a failure (S5).
+//
+// When the node stops (the phone locks, or Vox leaves the screen) everything the room showed is
+// cleared, not only covered, and a read begun before is not shown after (IO-13); the route is
+// kept, and the room is read again when the node opens (IO-25 ruling 7).
 
 import SwiftUI
 
@@ -14,7 +19,7 @@ struct RoomScreen: View {
     @Binding var path: [Screen]
     /// The newest page, as last read.
     @State private var newest: [RoomMessage] = []
-    /// The pages before it the person asked for, oldest first.
+    /// The pages before it the person asked for, oldest first; always meeting `newest`.
     @State private var earlier: [RoomMessage] = []
     /// How many rows lie before the first one held.
     @State private var earlierLeft: UInt64 = 0
@@ -26,14 +31,10 @@ struct RoomScreen: View {
     @State private var failure: String?
     /// The offer the Trust sheet (S9) is open for.
     @State private var trusting: Trusting?
-    /// Who read this node's own messages, and where the unread ones are, by id (R-6).
-    @State private var readBy: [String: [String]] = [:]
-    @State private var whereabouts: [String: String] = [:]
-    /// Each row's frame in the visible timeline, and the timeline's size: what is seen.
-    @State private var frames: [String: CGRect] = [:]
-    @State private var viewport: CGSize = .zero
-    /// The messages already told to the node as read on this screen.
-    @State private var marked: Set<String> = []
+    /// The words under this node's own messages shown (R-6), by id, read exactly for them.
+    @State private var footers: [String: MessageFooter] = [:]
+    /// The saved room instance the rows shown were read from.
+    @State private var instance = Data()
 
     private var room: Room? { phone.rooms.first { $0.id == id } }
     private var name: String {
@@ -58,11 +59,12 @@ struct RoomScreen: View {
         phone.offers.filter { $0.rooms.contains { $0.id == id } }
     }
 
-    /// What reading the newest page again waits on: an arrival, or the room ready.
+    /// What reading the newest page again waits on: an arrival, the room ready, the node opened.
     private struct Reload: Equatable {
         let arrivals: Int
         let preparing: Bool
         let open: Bool
+        let generation: Int
     }
 
     var body: some View {
@@ -112,9 +114,18 @@ struct RoomScreen: View {
                     }
                     ForEach(shown, id: \.id) { message in
                         MessageRow(message: message, me: phone.fingerprint,
-                                   readBy: readBy[message.id] ?? [], whereabouts: whereabouts[message.id])
-                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("timeline")) } action: {
-                                frames[message.id] = $0
+                                   readBy: footers[message.id]?.readBy ?? [],
+                                   whereabouts: footers[message.id]?.whereabouts)
+                            .timelineRow(message.id)
+                            .contextMenu {
+                                // S6's long press (ADR-033 TH-3): a reply goes in the thread the
+                                // message is in, through that thread's start.
+                                Button("Reply in Thread") {
+                                    path.append(.thread(room: id, root: message.thread.isEmpty
+                                                            ? message.id : message.thread))
+                                }
+                                .accessibilityIdentifier("reply-in-thread")
+                                Button("Copy") { UIPasteboard.general.string = message.shownBody }
                             }
                         ThreadSummaryLine(summary: .of(message, in: held, me: phone.fingerprint)) {
                             path.append(.thread(room: id, root: message.id))
@@ -128,11 +139,7 @@ struct RoomScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom)
-            .coordinateSpace(.named("timeline"))
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { viewport = $0 }
-            .onChange(of: frames) { markSeen() }
-            .onChange(of: viewport) { markSeen() }
-            .onChange(of: phone.phase) { markSeen() }
+            .marksSeen(phone: phone, room: id, rows: shown)
             Composer(phone: phone, room: id, name: name)
         }
         .contentSurface()
@@ -141,28 +148,29 @@ struct RoomScreen: View {
         // The title opening Room details (S8) and the trailing ⋯ Room menu (S21) are to be added
         // here as toolbar items (H-31).
         .task(id: Reload(arrivals: phone.arrivals[id, default: 0], preparing: room?.preparing == true,
-                         open: room?.open == true)) {
+                         open: room?.open == true, generation: phone.generation)) {
             await readNewest()
         }
-        .task {
-            // A read record arrives with no callback to hear (the listener tells of messages): what
-            // is said under this node's own messages is read again every two seconds while open.
+        .task(id: phone.generation) {
+            // A read record arrives with no callback to hear (the listener tells of messages): the
+            // words under this node's own messages are read again every two seconds while open.
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
-                if let said = try? await phone.receipts(id) {
-                    if said.readBy != readBy { readBy = said.readBy }
-                    if said.whereabouts != whereabouts { whereabouts = said.whereabouts }
-                }
+                await readFooters()
             }
         }
+        .onChange(of: phone.generation) { clear() }
         .sheet(item: $trusting) { TrustSheet(phone: phone, offer: $0.offer) }
     }
 
     /// Read the newest page, waiting out a refresh of saved history.
     private func readNewest() async {
+        let generation = phone.generation
+        guard phone.phase == .open else { return }
         while !Task.isCancelled {
             do {
                 let page = try await phone.read(id, before: nil)
+                guard generation == phone.generation else { return }
                 if page.refreshing {
                     refreshing = true
                     try? await Task.sleep(for: .seconds(1))
@@ -172,6 +180,11 @@ struct RoomScreen: View {
                 failure = nil
                 provisional = page.provisional
                 let ids = Set(page.messages.map(\.id))
+                if !earlier.isEmpty, !held.contains(where: { ids.contains($0.id) }) {
+                    // The new page does not meet what is held: the window is read again from it,
+                    // so nothing between the two is left out.
+                    earlier = []
+                }
                 if earlier.isEmpty {
                     // Rows that fell out of the newest page are before it: Earlier messages
                     // reads them again.
@@ -179,17 +192,14 @@ struct RoomScreen: View {
                 } else {
                     earlier += newest.filter { !ids.contains($0.id) }
                 }
-                // What is said under this node's own messages is read with the page, and shown
-                // with it.
-                if let said = try? await phone.receipts(id) {
-                    readBy = said.readBy
-                    whereabouts = said.whereabouts
-                }
                 newest = page.messages
+                instance = page.instance
                 read = true
                 if let last = page.messages.last(where: \.isConversation) { phone.latest[id] = last }
+                await readFooters()
                 return
             } catch {
+                guard generation == phone.generation else { return }
                 // A room still preparing answers nothing yet: said as preparing, read again when
                 // it is ready.
                 failure = room?.preparing == true ? nil : sentence(error)
@@ -202,9 +212,11 @@ struct RoomScreen: View {
     private func readEarlier() async {
         defer { readingEarlier = false }
         guard let first = earlier.first ?? newest.first else { return }
+        let generation = phone.generation
         while !Task.isCancelled {
             do {
                 let page = try await phone.read(id, before: first.id)
+                guard generation == phone.generation else { return }
                 if page.refreshing {
                     refreshing = true
                     try? await Task.sleep(for: .seconds(1))
@@ -213,12 +225,38 @@ struct RoomScreen: View {
                 refreshing = false
                 earlier = page.messages + earlier
                 earlierLeft = page.older
+                await readFooters()
                 return
             } catch {
+                guard generation == phone.generation else { return }
                 failure = sentence(error)
                 return
             }
         }
+    }
+
+    /// The words under this node's own messages shown, read exactly for them (R-6).
+    private func readFooters() async {
+        let generation = phone.generation
+        guard !instance.isEmpty,
+              let read = try? await phone.footers(id, instance: instance, of: shown),
+              generation == phone.generation else { return }
+        if read != footers { footers = read }
+    }
+
+    /// Forget everything the room showed: the node stopped or opened anew (IO-13).
+    private func clear() {
+        newest = []
+        earlier = []
+        earlierLeft = 0
+        refreshing = false
+        provisional = false
+        read = false
+        readingEarlier = false
+        failure = nil
+        trusting = nil
+        footers = [:]
+        instance = Data()
     }
 }
 
@@ -226,26 +264,4 @@ struct RoomScreen: View {
 private struct Trusting: Identifiable {
     let offer: OfferInfo
     var id: String { offer.fingerprint }
-}
-
-extension RoomScreen {
-    /// The messages a person sees on the screen (`ReadRule`, the Mac's rule) are marked read, once
-    /// each, while the node is open on the screen (ADR-028 RR-1; ADR-057 IO-25 ruling 3).
-    fileprivate func markSeen() {
-        guard phone.phase == .open, viewport != .zero else { return }
-        let seen = ReadRule.seen(frames, in: CGRect(origin: .zero, size: viewport))
-        let ids = held.filter {
-            seen.contains($0.id) && ReadRule.marks($0, me: phone.fingerprint) && !marked.contains($0.id)
-        }.map(\.id)
-        guard !ids.isEmpty else { return }
-        marked.formUnion(ids)
-        Task {
-            do {
-                try await phone.markRead(id, ids)
-            } catch {
-                // Not marked: seen again, they are told again.
-                marked.subtract(ids)
-            }
-        }
-    }
 }

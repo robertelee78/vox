@@ -44,7 +44,7 @@ mod node_read;
 mod node_rooms;
 mod phone;
 mod reply;
-pub use chat::RoomPage;
+pub use chat::{RoomPage, ThreadWindow};
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
     AnchorSummary, ClientListener, DecisionEvent, FfiMessageTag, FileOffer, FileShare,

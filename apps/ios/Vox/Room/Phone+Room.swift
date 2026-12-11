@@ -91,14 +91,42 @@ extension Phone {
         unread[room] = try await open.unreadSummary(room: room)
     }
 
-    /// Who has read this node's own recent messages in `room`, and where those nobody read are
-    /// (R-6), by id: the words under them.
-    func receipts(_ room: String) async throws -> (readBy: [String: [String]], whereabouts: [String: String]) {
+    /// The words under this node's own displayed messages `rows` of `room` (R-6): who read each,
+    /// else where it is, by id, read exactly for those messages in the saved `instance` they were
+    /// read from (at most 128 a read).
+    func footers(_ room: String, instance: Data, of rows: [RoomMessage]) async throws -> [String: MessageFooter] {
         let node = try open
-        let read = try await node.readBy(room: room)
-        let where_ = try await node.whereabouts(room: room)
-        return (Dictionary(read.map { ($0.id, $0.names) }, uniquingKeysWith: { a, _ in a }),
-                Dictionary(where_.map { ($0.id, $0.words) }, uniquingKeysWith: { a, _ in a }))
+        let mine = rows.filter { $0.author == fingerprint && !$0.owed }.map(\.id)
+        var out: [String: MessageFooter] = [:]
+        var start = 0
+        while start < mine.count {
+            let ids = Array(mine[start..<min(start + 128, mine.count)])
+            for row in try await node.messageFooters(room: room, instance: instance, ids: ids).rows
+            where row.present {
+                out[row.id] = row
+            }
+            start += 128
+        }
+        return out
+    }
+
+    /// Mark everything received in `room` read (S4's Mark as Read; ADR-028 R-8a): asks and
+    /// Session requests still wait, and trust offers stay offered. Its unread state is read again.
+    func markRoomRead(_ room: String) async throws {
+        _ = try await open.markRoomRead(room: room, node: fingerprint)
+        unread[room] = try await open.unreadSummary(room: room)
+    }
+
+    /// One bounded window of the thread starting at `root` in `room` (its first replies when
+    /// neither cursor is given).
+    func thread(_ room: String, root: String, before: String? = nil,
+                after: String? = nil) async throws -> ThreadWindow {
+        try await open.threadPage(room: room, root: root, before: before, after: after)
+    }
+
+    /// The thread's starting message, by its id alone; nil when it is not held or readable.
+    func threadRoot(_ room: String, root: String) async throws -> RoomMessage? {
+        try await open.threadRoot(room: room, root: root)
     }
 
     /// The members of `room`, with this node's names for them: whom the composer can address.
