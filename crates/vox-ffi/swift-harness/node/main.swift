@@ -178,6 +178,33 @@ func json(_ object: [String: Any]) -> String {
     return String(data: data, encoding: .utf8)!
 }
 
+/// Whether the newest page of `room` shows a message holding `marker` within 75 s.
+func reads(_ node: VoxNode, _ room: String, _ marker: String) async throws -> Bool {
+    let until = Date().addingTimeInterval(75)
+    while Date() < until {
+        if try await node.readPage(room: room, before: nil).messages.contains(where: { $0.text.contains(marker) }) {
+            return true
+        }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    return false
+}
+
+/// The app has not yet been shown what it is waiting for: it says `want` and takes one line,
+/// `ROUND <marker>`, a message the daemon posted, which it reads before it looks again (a turn its
+/// node took part in, never a span of time), or `FINAL`, after which what it holds is printed as
+/// it is. Whether to look again. A marker never read ends it, measuring nothing.
+func round(_ node: VoxNode, _ room: String, _ want: String) async throws -> Bool {
+    say(want)
+    let line = readLine() ?? "FINAL"
+    guard line.hasPrefix("ROUND ") else { return false }
+    let marker = String(line.dropFirst(6))
+    if try await !reads(node, room, marker) {
+        await unmeasured(node, "UNSYNCED \(marker)")
+    }
+    return true
+}
+
 /// With `sessions` (ADR-057 H-17), after TRUSTED the harness may first be told `HOLD <session-id>`:
 /// it reads that Session until it holds one of its entries (75 s), and says `HELD <n>` with the
 /// number it holds (0 when it never did): this node holds the Session's key. Then it waits for one
@@ -185,12 +212,12 @@ func json(_ object: [String: Any]) -> String {
 /// `<listed> <entries> <session-id> <marker>`, the number of Sessions this node should list, the
 /// number of entries the daemon reads in that Session, its id, and a message the daemon posted
 /// once the Session was staged. Once the marker has arrived (this node has synced past the
-/// staging), it pages the Session's transcript, newest page first, until it holds `entries`
-/// entries and none of its pages is catching up (75 s for the marker; then as long as each
-/// minute adds entries, saying `PROGRESS <n>` when it does; once when the number is 0), then
-/// lists the room's open Sessions it may drive until it lists `listed` of them with one waiting
-/// on a person (within 25 s more; once when the number is 0). What it has is printed either way:
-///   PROGRESS <n>            the transcript now holds n entries
+/// staging; `UNSYNCED <marker>` and the end when it never does), it pages the Session's
+/// transcript, newest page first. It holds the transcript once it holds `entries` entries and
+/// none of its pages is catching up, or once the oldest page says older entries remain that no
+/// page leads to; until then it says `SHORT <n>` and takes a round (`round`). Then it lists the
+/// room's open Sessions it may drive: until it lists `listed` of them with one waiting on a
+/// person, it says `SHORT-LIST <n>` and takes a round. A `FINAL` round prints what it has:
 ///   PAGE <json>             one per transcript page, newest first
 ///   ENTRY <json>            that page's entries, oldest first
 ///   READ <n> | READ ERROR <error>
@@ -221,19 +248,13 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
         throw HarnessError.notSynced
     }
     let (session, marker) = (parts[2], parts[3])
-    let deadline = Date().addingTimeInterval(75)
-    var synced = false
-    while !synced && Date() < deadline {
-        synced = try await node.readPage(room: room, before: nil).messages.contains(where: { $0.text.contains(marker) })
-        if !synced { try await Task.sleep(nanoseconds: 250_000_000) }
+    if try await !reads(node, room, marker) {
+        await unmeasured(node, "UNSYNCED \(marker)")
     }
-    guard synced else { throw HarnessError.notSynced }
 
     var pages: [FfiSessionRead] = []
     var failed: Error? = nil
-    var best = 0
-    var progressed = Date()
-    while true {
+    repeat {
         pages = []
         failed = nil
         do {
@@ -247,17 +268,11 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
             failed = error
         }
         let held = pages.reduce(0) { $0 + $1.entries.count }
-        if held > best {
-            best = held
-            progressed = Date()
-            say("PROGRESS \(held)")
-        }
-        if wanted == 0 || (failed == nil && held >= wanted && !pages.contains(where: { $0.catchingUp }))
-            || Date().timeIntervalSince(progressed) > 60 {
+        let noWayOn = (pages.last?.older ?? 0) > 0
+        if wanted == 0 || noWayOn || (failed == nil && held >= wanted && !pages.contains(where: { $0.catchingUp })) {
             break
         }
-        try await Task.sleep(nanoseconds: 250_000_000)
-    }
+    } while try await round(node, room, "SHORT \(pages.reduce(0) { $0 + $1.entries.count })")
     if let failed = failed {
         say("READ ERROR \(failed)")
     } else {
@@ -276,20 +291,18 @@ func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
         say("READ \(pages.reduce(0) { $0 + $1.entries.count })")
     }
 
-    let listing = Date().addingTimeInterval(25)
     var rows: [FfiSession] = []
-    while true {
+    repeat {
         var page = try await node.sessionsOpenPage(room: room, after: nil)
         rows = page.sessions
         while let next = page.next {
             page = try await node.sessionsOpenPage(room: room, after: next)
             rows += page.sessions
         }
-        if listed == 0 || (rows.count >= listed && rows.contains(where: { $0.pending > 0 })) || Date() >= listing {
+        if listed == 0 || (rows.count >= listed && rows.contains(where: { $0.pending > 0 })) {
             break
         }
-        try await Task.sleep(nanoseconds: 250_000_000)
-    }
+    } while try await round(node, room, "SHORT-LIST \(rows.count)")
     for row in rows {
         say("SESSION " + json([
             "node": row.nodeFingerprint, "id": row.sessionId, "name": row.name ?? NSNull(),
