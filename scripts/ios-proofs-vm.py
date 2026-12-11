@@ -273,7 +273,7 @@ def execute(args, tart, vm, user, state, worktree, bundled, sha, mutant, stamp, 
         note(f"the journey exited {status.read_text().strip()} ({took}); host screen locked: "
              f"{host_locked()}; results: {out}; the guest stays up (tart stop {vm})")
     else:
-        note(f"APPARATUS: the journey did not finish ({took}); results: {out}", sys.stderr)
+        note(f"APPARATUS: no verdict on the journey ({took}); results: {out}", sys.stderr)
     return result
 
 
