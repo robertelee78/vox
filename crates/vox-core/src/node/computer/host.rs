@@ -171,9 +171,11 @@ impl ComputerHost {
         self.inner.roster.send_replace(());
     }
 
-    /// The host is stopping: the follower runs no further pass.
+    /// The host is stopping: the follower runs no further pass, and ends now, letting go of
+    /// the management role.
     pub fn stop(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);
+        self.inner.roster.send_replace(());
     }
 
     /// Reconcile the host's nodes with computer trust on change, and on no timer (ADR-038
