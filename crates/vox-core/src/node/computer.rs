@@ -21,6 +21,8 @@ use crate::node::paths::{
 };
 use zeroize::Zeroizing;
 
+mod host;
+pub use host::ComputerHost;
 mod diagnostics;
 pub use diagnostics::{
     ComputerNodeStatus, DiagnosticState, NodeDiagnostic, NodeDiagnosticProvider,
