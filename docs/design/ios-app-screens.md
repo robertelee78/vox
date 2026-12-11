@@ -756,7 +756,7 @@ not be told, and say which (R13).
 | Element | Words | Governs |
 |---|---|---|
 | Confirmation title | Erase node iphone from this iPhone? | R8 |
-| Effect | Vox first tells every room it can reach that this phone is leaving, then deletes the node's identity, its keyring, its rooms and every message and file in them from this iPhone, whether or not every room could be told. There is no backup, and once it starts it cannot be stopped or undone. Members keep what you posted. Computers that approved this phone keep its access until you run Remove Phone on one of them; people who trust this node should remove it from their keyrings. | E-5, K-8, IO-17, R13 |
+| Effect | Vox first tells every room it can reach that this phone is leaving, then deletes the node's identity, its keyring, its rooms and every message and file in them from this iPhone, whether or not every room could be told. There is no backup, and once it starts it cannot be stopped or undone. Members keep what you posted. People who trust this node should remove it from their keyrings. | E-5, K-8, R13 |
 | Buttons | Cancel · Erase This Phone's Node (destructive) | |
 | Telling the rooms | title **Erasing node iphone**; "Telling your rooms this phone is leaving…"; one row per room: "✓ family: told" when a member received the leave, "vox-dev: telling…", "✕ garden: could not be told; no member was reached" once the leave's bound has passed | R13, ADR-049 LE-1–LE-4 |
 | Erasing | Erasing node iphone… | |

@@ -195,8 +195,9 @@ impl Account {
                 let out = child.wait_with_output().unwrap_or_else(|e| {
                     panic!("APPARATUS: collect timed-out shipped vox {args:?}: {e}")
                 });
+                // Still running is not a wrong answer (ADR-018 §6): the command was alive.
                 panic!(
-                    "PRODUCT: shipped `vox {}` was still running after its source-owned \
+                    "CANNOT MEASURE: shipped `vox {}` was still running after its source-owned \
                      {bound:?} {} contract; stdout: {}; stderr: {}",
                     args.join(" "),
                     if bound == PAIR_WITHIN {
@@ -223,7 +224,7 @@ impl Account {
     /// Make node `name` with an identity, as a person does: `vox id --node <name>`.
     fn make_node(&self, name: &str) -> String {
         let (ok, out, err) = self.run(&["id", "--node", name], "");
-        assert!(ok, "APPARATUS: vox id for {name}: {out}{err}");
+        assert!(ok, "PRODUCT (staging): vox id for {name}: {out}{err}");
         out.trim().to_owned()
     }
 
@@ -554,14 +555,14 @@ fn make_room(a: &Account, node: &str) -> String {
     );
     assert!(
         ok,
-        "APPARATUS: room create on {node}: {out}{err}; Computer status after refusal: {}",
+        "PRODUCT (staging): room create on {node}: {out}{err}; Computer status after refusal: {}",
         computer(a, &["status"])
     );
     let (ok, list, err) = a.run(&["room", "list", "--node", node], "");
-    assert!(ok, "APPARATUS: room list on {node}: {err}");
+    assert!(ok, "PRODUCT (staging): room list on {node}: {err}");
     list.lines()
         .find_map(|l| l.split_whitespace().next().map(str::to_owned))
-        .unwrap_or_else(|| panic!("APPARATUS: no room listed on {node}: {list}"))
+        .unwrap_or_else(|| panic!("PRODUCT (staging): no room listed on {node}: {list}"))
 }
 
 /// The CLI deliberately accepts/displays a short room prefix, while daemon-side causal hooks
