@@ -940,7 +940,6 @@ fn net_event_name(e: &NetEvent) -> &'static str {
         NetEvent::ConstructorPolicyFailed { .. } => "retiring a failed constructor policy",
         NetEvent::LocalTrustBlacklist(_) => "reading local trust removal decisions",
         NetEvent::TrustLocalNode { .. } => "applying the daemon's local trust policy",
-        NetEvent::WithdrawPhone { .. } => "withdrawing a phone approval's grant",
     }
 }
 
@@ -1402,13 +1401,6 @@ enum NetEvent {
         fingerprint: Digest32,
         name: String,
         capability: crate::node::trust::Capability,
-        /// The grant is to a phone approved on this computer (ADR-057 IO-17).
-        phone: local_trust::PhoneGrant,
-        reply: oneshot::Sender<Outcome>,
-    },
-    /// Withdraw what a phone approval granted this node (ADR-057 IO-17); daemon-only.
-    WithdrawPhone {
-        fingerprint: Digest32,
         reply: oneshot::Sender<Outcome>,
     },
     /// A held room's address was given again and a member answered there (V210-167).
@@ -13738,14 +13730,10 @@ impl Node {
                 fingerprint,
                 name,
                 capability,
-                phone,
                 reply,
             } => {
-                self.begin_owned_local_trust(fingerprint, name, capability, phone, reply)
+                self.begin_owned_local_trust(fingerprint, name, capability, reply)
                     .await;
-            }
-            NetEvent::WithdrawPhone { fingerprint, reply } => {
-                self.begin_owned_phone_withdrawal(fingerprint, reply).await;
             }
             NetEvent::MemberDialer(reply) => {
                 let _ = reply.send(
@@ -22562,9 +22550,9 @@ impl Node {
         }
     }
 
-    /// Say [`NodeEvent::SessionEntry`] once for each session of the room `channel_id` with an
-    /// entry placed since it was last said (ADR-029 CL-2): its entries are not room messages, so no
-    /// other event tells a client of them. And say [`NodeEvent::Synced`], with nothing applied,
+    /// Say [`NodeEvent::SessionEntry`] for changed Session activity or coverage (ADR-029 CL-2),
+    /// including reserved room-wide markers: none is room conversation news.
+    /// And say [`NodeEvent::Synced`], with nothing applied,
     /// once a governance turn took shown rows away or brought retained ones back since it was last
     /// said (ADR-053 MP-11): no row arrived, so no other event tells a client to read the room's
     /// preview and unread again.

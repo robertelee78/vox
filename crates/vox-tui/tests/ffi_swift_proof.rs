@@ -88,6 +88,8 @@
 //! Mutant for (8): `sessionRead` gives each entry's kind for its line: red PRODUCT.
 //! Mutant for (8b): no Session news when another node's key moves away from this one: the revoke
 //! is not heard, red PRODUCT.
+//! Mutant for (8b): Session-gap news is announced as public room sync instead: red PRODUCT at
+//! the unchanged unread/waiting/message/notice assertion, with two zero-entry sync notices.
 //! Mutant for (9): the node answers `get` without pulling: red PRODUCT.
 //! Mutant for (10): `retentionSecs` gives 30 days whatever the room keeps: red PRODUCT.
 //!
@@ -2465,9 +2467,33 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
     let until = Instant::now() + TIMEOUT;
     let mut peer_rooms = String::new();
     let mut peer_hashes = String::new();
+    let mut refresh_refusal = None;
     while Instant::now() < until {
         peer_rooms = peer.run(&["room", "list"], "");
-        peer_hashes = peer.run(&["room", "read", &made, "--hashes"], "");
+        let out = peer
+            .command(&["room", "read", &made, "--hashes"])
+            .output()
+            .expect("APPARATUS: could not start the peer's room read");
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success()
+            && err.lines().any(|line| {
+                line.trim()
+                    .ends_with("the room changed while reading; refresh and retry")
+            })
+        {
+            // Follow only this read-only refresh instruction, never reuse a partial order.
+            peer_hashes.clear();
+            refresh_refusal = Some(err.into_owned());
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        refresh_refusal = None;
+        assert!(
+            out.status.success(),
+            "PRODUCT (staging): `vox room read {made} --hashes` failed: {}{err}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        peer_hashes = String::from_utf8_lossy(&out.stdout).into_owned();
         if peer_rooms.lines().any(|l| shows_renamed(l, &made))
             && peer_hashes
                 .lines()
@@ -2476,6 +2502,12 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+    if let Some(err) = refresh_refusal {
+        panic!(
+            "CANNOT MEASURE: the peer's `vox room read --hashes` still asked to refresh and retry \
+             when this proof stopped waiting: {err}"
+        );
     }
     eprintln!(
         "{card}\n{image}\n{pulled_by}\n{refused}\n{created}\n{renamed}\nthe peer's `vox room \

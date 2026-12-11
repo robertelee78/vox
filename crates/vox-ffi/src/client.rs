@@ -4314,21 +4314,6 @@ impl VoxClient {
         self.computer_request(DaemonRequest::ComputerPersonal { node })
             .await
     }
-    /// Approve a phone after the person was shown `ComputerStatus.phone_policy`: this computer's
-    /// agent nodes, current and future, grant it read and drive; the personal node grants it
-    /// nothing (ADR-057 IO-17). The same daemon request `vox computer phone` makes.
-    pub async fn approve_phone(
-        &self,
-        fingerprint: String,
-        name: String,
-    ) -> Result<crate::ComputerStatus, VoxError> {
-        vox_core::node::computer::operator_only().map_err(|e| failed(e.to_string()))?;
-        self.computer_request(DaemonRequest::ComputerPhone {
-            phone: fingerprint,
-            name,
-        })
-        .await
-    }
     /// Remove the exact displayed computer and policy frontier after operator confirmation.
     pub async fn remove_computer(
         &self,
@@ -8649,8 +8634,7 @@ async fn follow(
                     | NodeEvent::SenderKeyReceived { channel_id, .. } => Some(*channel_id),
                     _ => None,
                 };
-                // A canonical gap checkpoint/ack can change no Session row or projection
-                // token. The existing room wake must still refresh the selected activity.
+                // Public room/key changes also invalidate the selected Session activity.
                 if let Some(room) = room {
                     seen.remove(&room);
                     sessions_in.push(room);
@@ -8703,6 +8687,7 @@ async fn follow(
                 // the token compared below is read from the node's published view, which the
                 // node may publish only after it said this, so an unchanged token here does not
                 // mean nothing changed.
+                // A canonical gap checkpoint/ack may leave projection tokens unchanged too.
                 seen.remove(&channel_id);
                 sessions_in.push(channel_id);
                 Vec::new()

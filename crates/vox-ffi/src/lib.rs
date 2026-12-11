@@ -60,8 +60,7 @@ pub use client::{
 pub use computer::{
     ComputerApplication, ComputerBindingAction, ComputerGroupConflict, ComputerGroupRetirement,
     ComputerIdentity, ComputerNode, ComputerNodeLifecycle, ComputerNodeObservation,
-    ComputerNodeStatus, ComputerPhone, ComputerPhoneNode, ComputerStatus, ExchangeRecord,
-    PairingPreview,
+    ComputerNodeStatus, ComputerStatus, ExchangeRecord, PairingPreview,
 };
 pub use reply::PostType;
 
