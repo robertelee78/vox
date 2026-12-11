@@ -47,6 +47,19 @@ pub enum ComputerCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Approve a phone: this computer's agent nodes, now and later, grant it read and drive; the
+    /// personal node grants it nothing. Shows what that gives the phone and asks first.
+    Phone {
+        /// The phone's full node fingerprint, as the phone shows it.
+        fingerprint: String,
+        /// The name this computer's agent nodes give the phone.
+        #[arg(long, default_value = "phone")]
+        name: String,
+        #[command(flatten)]
+        account: AccountArgs,
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove all trust in a computer's nodes, including earlier individual grants.
     Remove {
         /// Full computer fingerprint from computer status.
@@ -163,6 +176,14 @@ pub async fn run(command: ComputerCmd) -> Result<(), AppError> {
             },
             false,
         ),
+        ComputerCmd::Phone {
+            fingerprint,
+            name,
+            account,
+            json,
+        } => {
+            return phone(fingerprint, name, account, json).await;
+        }
         ComputerCmd::Remove {
             computer,
             confirm,
@@ -384,6 +405,37 @@ async fn remove(
     .await?;
     show(&status, json, false, false, false)
 }
+/// Approve a phone (ADR-057 IO-17, ruling R23): one computer-level trust relationship. The person
+/// is told what that gives the phone and confirms once; the status then says what each node
+/// granted, or why not yet.
+async fn phone(
+    fingerprint: String,
+    name: String,
+    account: AccountArgs,
+    json: bool,
+) -> Result<(), AppError> {
+    let phone = vox_core::node::link::b32_encode(&vox_core::node::link::fingerprint_input(
+        &fingerprint,
+        "phone fingerprint",
+    )?);
+    eprintln!("{}", vox_core::node::computer::PHONE_POLICY);
+    eprintln!("Phone {name}: {phone}");
+    if !confirm("Approve this phone? [y/N] ").await? {
+        return Err(AppError::Usage(
+            "the phone was not approved; no trust was changed".into(),
+        ));
+    }
+    let root = vox_core::node::paths::Account::of(
+        account.data_dir.as_deref(),
+        account.config_dir.as_deref(),
+    )?;
+    vox_core::node::layout::refuse_old_layout(&root)?;
+    crate::daemon_client::ensure_daemon(&root, account.listen, &account.anchors).await?;
+    let mut client = crate::account_client::AccountClient::open(&root, None).await?;
+    let status = ask(&mut client, DaemonRequest::ComputerPhone { phone, name }).await?;
+    show(&status, json, false, false, false)
+}
+
 async fn confirm(prompt: &'static str) -> Result<bool, AppError> {
     tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
         use std::io::Write as _;
@@ -598,6 +650,18 @@ fn show(
         );
     }
     println!("{}", status.policy);
+    for phone in &status.phones {
+        println!(
+            "phone {}  {}: approved (generation {})",
+            phone.name, phone.fingerprint, phone.generation
+        );
+        for node in &phone.nodes {
+            match &node.why {
+                Some(why) => println!("  {}  {}: {why}", node.name, node.state),
+                None => println!("  {}  {}", node.name, node.state),
+            }
+        }
+    }
     for removal in &status.removals {
         if removal.keep_rooms {
             println!(
