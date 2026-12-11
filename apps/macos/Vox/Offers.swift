@@ -4,16 +4,6 @@
 
 import SwiftUI
 
-extension OfferInfo {
-    /// Its fingerprint grouped, cut to the first nine characters, as the sidebar names it.
-    var short: String {
-        String(fingerprintCard(fingerprint: fingerprint).grouped.prefix(9))
-    }
-
-    /// Why it is offered, in a word: it trusts this node, or it joined.
-    var whyWords: String { why.contains(.trustsYou) ? "trusts you" : "joined" }
-}
-
 /// An offer in the sidebar, under needs you: "offer: <fingerprint>… joined".
 struct OfferRow: View {
     @ObservedObject var model: NodeModel

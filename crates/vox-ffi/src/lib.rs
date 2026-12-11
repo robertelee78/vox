@@ -35,6 +35,7 @@ use vox_core::node::link::{b32_decode, b32_encode};
 
 uniffi::setup_scaffolding!();
 
+mod chat;
 mod node_drive;
 mod node_sessions;
 
@@ -43,9 +44,11 @@ mod computer;
 mod network;
 mod node_computer;
 mod node_files;
+mod node_read;
 mod node_rooms;
 mod phone;
 mod reply;
+pub use chat::{RoomPage, ThreadWindow};
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
     AnchorSummary, ClientListener, DecisionEvent, FfiMessageTag, FileOffer, FileShare,
@@ -141,7 +144,15 @@ fn outcome(_what: &str, out: Outcome) -> Result<(), VoxError> {
         // A saved trust whose key is still being delivered: the request succeeded.
         | Outcome::TrustedKeyPending => Ok(()),
         // The one sentence vox-core writes for the fault (ADR-028 E-7), never its variant's name
-        // and never prefixed with the call's.
+        // and never prefixed with the call's. The passphrase gate's is typed, as the daemon
+        // client's is, so the app asks for the passphrase and makes the same change again (D1).
+        Outcome::Failed(vox_core::node::api::Fault::PassphraseNeeded) => {
+            Err(VoxError::PassphraseNeeded {
+                reason: vox_core::node::api::Fault::PassphraseNeeded
+                    .explain()
+                    .to_owned(),
+            })
+        }
         Outcome::Failed(f) => Err(failed(f.explain())),
     }
 }
@@ -647,28 +658,39 @@ impl VoxNode {
     }
 
     /// Post a `say`, an `ask` or an `answer` to a room, as a reply to message `re` (its id)
-    /// when that is not empty, by the one set of reply rules [`VoxClient::post`] follows: a reply
-    /// spends a hop of its parent's, joins its parent's thread and carries that thread's tags,
-    /// so every member reads it as if a daemon client had posted it (ADR-057 H-1).
+    /// when that is not empty, addressed `to` members (whole fingerprints, or one Session of one
+    /// as `<fingerprint>/<session id>`; none: the room) and `urgent`, by the one set of rules
+    /// [`VoxClient::post`] follows: a reply spends a hop of its parent's, joins its parent's
+    /// thread and carries that thread's tags, so every member reads it as if a daemon client had
+    /// posted it (ADR-057 H-1; ADR-028 K-4; ADR-033 CO-2).
     ///
     /// # Errors
-    /// An empty message, a `re` that is not a message id, a parent this node cannot read
-    /// (nothing is posted), or the room not open.
+    /// An empty message, a `re` that is not a message id, an addressee that is not a whole
+    /// fingerprint or a Session not open in the room, a parent this node cannot read (nothing is
+    /// posted), or the room not open.
     pub async fn post_message(
         &self,
         room: String,
         kind: PostType,
         text: String,
         re: String,
+        to: Vec<String>,
+        urgent: bool,
     ) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
         let mut env = reply::draft(kind.kind(), &text, &re)?;
+        let sessions = client::address(&mut env, &to, urgent)?;
         let mut saved = reply::Saved {
             history: self.node()?.history_reader(),
             channel_id,
         };
         let node = self.node()?;
         self.on_node(async move {
+            if !sessions.is_empty() {
+                let mut c =
+                    vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
+                client::sessions_addressable(&mut c, channel_id, &sessions).await?;
+            }
             reply::apply(&mut env, &mut saved, "posted").await?;
             let text = env.to_text();
             outcome(
