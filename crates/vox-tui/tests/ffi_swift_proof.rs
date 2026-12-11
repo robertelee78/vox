@@ -261,15 +261,15 @@ fn harnesses() -> &'static Harnesses {
     &BUILT
         .get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
-            let built = build_harnesses(dir.path());
+            let built = build_harnesses(dir.path(), None);
             (dir, built)
         })
         .1
 }
 
-fn build_harnesses(out: &Path) -> Harnesses {
+fn build_harnesses(out: &Path, features: Option<&str>) -> Harnesses {
     // The macOS slice is all a macOS app links, and all this proof runs.
-    build_xcframework(out, "macos");
+    build_xcframework(out, "macos", features);
     let lib = out.join("VoxFFI.xcframework/macos-arm64");
     let swiftc = |program: &str| {
         let harness = out.join(format!("{program}-harness"));
@@ -316,17 +316,23 @@ fn build_harnesses(out: &Path) -> Harnesses {
 }
 
 /// `scripts/build-xcframework.sh` into `out`, with the slices `XCFRAMEWORK_SLICES` names.
-fn build_xcframework(out: &Path, slices: &str) {
+fn build_xcframework(out: &Path, slices: &str, features: Option<&str>) {
     // The script runs rustup and cargo: they get the operator's toolchain homes. Under the
     // proof's temporary HOME the rustup proxy found no toolchain, downloaded a bare one, and the
     // script refused for want of the iOS targets the operator's toolchain has.
-    let built = watchdog::temp_home::real_toolchain(
-        Command::new(root().join("scripts/build-xcframework.sh"))
-            .env("OUT", out)
-            .env("XCFRAMEWORK_SLICES", slices),
-    )
-    .output()
-    .expect("APPARATUS: could not start build-xcframework.sh");
+    let mut command = Command::new(root().join("scripts/build-xcframework.sh"));
+    command
+        .env("OUT", out)
+        .env("XCFRAMEWORK_SLICES", slices)
+        .env_remove("XCFRAMEWORK_FEATURES");
+    if let Some(features) = features {
+        command
+            .env("XCFRAMEWORK_FEATURES", features)
+            .env("CARGO_TARGET_DIR", root().join("target/d5-xcframework"));
+    }
+    let built = watchdog::temp_home::real_toolchain(&mut command)
+        .output()
+        .expect("APPARATUS: could not start build-xcframework.sh");
     if !built.status.success() {
         // A red names its reason and its side. This is the proof building the library it runs
         // against, before any product step: a build that fails is the apparatus's (APPARATUS),
@@ -2760,7 +2766,7 @@ fn ios_node_harness() -> &'static Path {
     &BUILT
         .get_or_init(|| {
             let dir = tempfile::tempdir().unwrap();
-            build_xcframework(dir.path(), "simulator");
+            build_xcframework(dir.path(), "simulator", None);
             let slice = dir.path().join("VoxFFI.xcframework/ios-arm64-simulator");
             let harness = dir.path().join("ios-node-harness");
             let sdk = Command::new("xcrun")
@@ -3109,7 +3115,7 @@ const PHONE_ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 /// The phone program (`swift-harness/phone`), built for the iOS simulator against the
 /// simulator slice, the generated bindings and the shipped `VoxNodeProfile.swift`.
 fn phone_program(out: &Path) -> PathBuf {
-    build_xcframework(out, "simulator");
+    build_xcframework(out, "simulator", None);
     let slice = out.join("VoxFFI.xcframework/ios-arm64-simulator");
     let entitlements = out.join("phone.entitlements");
     std::fs::write(&entitlements, PHONE_ENTITLEMENTS)
