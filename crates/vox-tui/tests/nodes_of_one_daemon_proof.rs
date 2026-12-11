@@ -1860,7 +1860,7 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
     let mut said = (false, String::new(), String::new());
     if !wait_until(CHANGE_SHOWN_WITHIN, || {
         said = say();
-        !format!("{}{}", said.1, said.2).contains("refresh the listing")
+        !format!("{}{}", said.1, said.2).contains("the room's Sessions changed")
     }) {
         panic!(
             "CANNOT MEASURE: the phone's listing was still changing after {CHANGE_SHOWN_WITHIN:?}: \
