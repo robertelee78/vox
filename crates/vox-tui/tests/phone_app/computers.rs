@@ -100,9 +100,8 @@ pub fn the_phone_is_one_of_my_computers(
     );
     let b_this = status(&b)["this_computer"].clone();
     let (b_name, b_fp) = (text(&b_this["name"]), text(&b_this["fingerprint"]));
-    // Staging: the phone's node joins A's `calls` through the proof build's owner (H-7's leg has
-    // already proved the join screen; its daemon's room is also named `calls`, so A's is found by
-    // its id), then My Computers is opened from You.
+    // Staging: the phone's node joins A's `calls` on the join screen, as a person does (H-7's leg
+    // proves that screen; its daemon's room is also named `calls`, so A's is found by its id).
     // A holds two nodes now: its room is its node `default`'s.
     let a_rooms = status_of(a, &["status", "--json", "--node", "default"]);
     let full = a_rooms["rooms"]
@@ -116,9 +115,38 @@ pub fn the_phone_is_one_of_my_computers(
         })
         .to_owned();
     app.act("terminate");
-    app.launch_with(serde_json::json!({
-        "VOX_PROOF_JOIN": format!("{link}\nroom passphrase")
-    }));
+    app.act("launch");
+    app.tap("rooms-add", "joining A's room: + menu");
+    app.tap("rooms-join", "joining A's room: Join Room…");
+    app.type_in("join-link", link, "joining A's room: the link");
+    app.type_in(
+        "join-passphrase",
+        "room passphrase",
+        "joining A's room: the passphrase",
+    );
+    app.tap("join-submit", "joining A's room");
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let refused = now(app, "join-refusal");
+        assert!(
+            refused["ok"] != true,
+            "PRODUCT (staging): joining A's room was refused: {}",
+            refused["label"]
+        );
+        if now(app, "composer-field")["ok"] == true {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE: joining A's room, the app running showed neither the room nor a \
+             refusal within {}s",
+            TIMEOUT.as_secs()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // Back to Rooms, where You is.
+    app.act("terminate");
+    app.act("launch");
     app.see(&format!("room-{full}"), "the phone's node in A's room");
     app.tap("you-button", "My Computers");
     app.tap("computers-open", "My Computers");
