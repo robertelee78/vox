@@ -36,6 +36,9 @@ use vox_core::node::link::{b32_decode, b32_encode};
 uniffi::setup_scaffolding!();
 
 mod chat;
+mod node_drive;
+mod node_sessions;
+
 mod client;
 mod computer;
 mod network;
@@ -58,8 +61,7 @@ pub use client::{
 pub use computer::{
     ComputerApplication, ComputerBindingAction, ComputerGroupConflict, ComputerGroupRetirement,
     ComputerIdentity, ComputerNode, ComputerNodeLifecycle, ComputerNodeObservation,
-    ComputerNodeStatus, ComputerPhone, ComputerPhoneNode, ComputerStatus, ExchangeRecord,
-    PairingPreview,
+    ComputerNodeStatus, ComputerStatus, ExchangeRecord, PairingPreview,
 };
 pub use reply::PostType;
 
