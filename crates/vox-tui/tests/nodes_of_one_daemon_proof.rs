@@ -2072,11 +2072,16 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
             state["state"]
         );
     }
-    let (ok, out, err) = two.run(&["computer", "retire"], "y\n");
+    // As a person does when told the state changed under the review: review and confirm again.
+    let mut retired = (false, String::new(), String::new());
+    wait_until(RETURN_WITHIN, || {
+        retired = two.run(&["computer", "retire"], "y\n");
+        retired.0 || !retired.2.contains("review local recovery again")
+    });
     assert!(
-        ok,
-        "PRODUCT (staging): computer two could not retire the group it was removed from: \
-         {out}{err}"
+        retired.0,
+        "PRODUCT (staging): computer two could not retire the group it was removed from: {}{}",
+        retired.1, retired.2
     );
     stop_pid(
         two.lock_pid()
