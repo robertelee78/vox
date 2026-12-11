@@ -122,9 +122,11 @@ identity. Agent nodes never automatically drive agent nodes: FX-3's prohibition 
 reviews the authenticated computer's node names and fingerprints once and grants those nodes read,
 not drive over the phone; the computer keeps the list current, preserving local aliases and treating
 a replacement fingerprint as a new node. **Remove Phone** on any paired computer withdraws the
-phone's delegation and read and drive grants across all paired computers, stops live drive, rotates
-affected Session keys and deletes its push registrations, including at registered senders that are
-not paired steering computers. Removal survives restart and stale rosters, prevents automatic
+phone's delegation and read and drive grants across all paired computers, stops live drive and
+rotates affected Session keys *(amended 2026-12-09 by ADR-057 amendment 1, IO-17: it no longer
+names push registrations, of which there are none)*. On the phone, the person's own keyring is
+left as it is, with an offer to remove that computer's nodes. Removal survives restart and stale
+rosters, prevents automatic
 regrant, propagates when offline computers return, and shows applied versus pending computers.
 Regrant requires fresh deliberate approval. ADR-057 IO-17 gives the complete scoped requirements;
 existing My computers policy and unrelated grants remain in force.

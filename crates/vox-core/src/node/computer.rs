@@ -27,12 +27,10 @@ pub use diagnostics::{
 };
 mod pairing;
 mod phone;
-mod phone_notice;
 pub use phone::{
     ComputerPhone, ComputerPhoneNode, PhoneApproval, PhoneRemovalComputer, PHONE_POLICY,
     PHONE_REMOVAL,
 };
-pub use phone_notice::{PhoneNotice, PHONE_NOTICE};
 mod publication_gate;
 mod removal;
 pub use pairing::{
@@ -1781,7 +1779,7 @@ impl State {
             self.quarantined = next.quarantined;
             self.reaches = next.reaches;
             self.phone_removals = next.phone_removals;
-            self.latch_phone_removals();
+            self.latch_phone_removals(&next.accepted);
             self.revision = revision;
             if policy_changed {
                 self.policy_revision = revision;

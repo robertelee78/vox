@@ -54,10 +54,18 @@ the authenticated list current without another per-node review. Local aliases ar
 a replacement fingerprint is a new node. Restart or stale information MUST NOT restore withdrawn
 access; incomplete application, including offline computers, is reported truthfully. Existing
 My computers policy remains in force between enrolled daemons and unrelated grants do not change.
+*(Amended 2026-12-10 by ADR-057 amendment 2, IO-17, for approving a phone only.)* Approving the
+phone is one computer-level trust relationship between the computer and the phone, not a per-node
+passphrase proof. Its protection is computer trust's: the login account ("Its protection is the
+OS-account boundary", the accepted technical contract below). Any program running under that login
+can approve a phone as the person can, an accepted threat model. v0.5.0 adds no new
+authentication. The client keeps refusing a caller marked as an agent's session (ADR-031 LT-8).
 
 **Remove Phone** on any paired computer MUST withdraw the phone's delegation and its read and
-drive grants across all paired computers, stop live drive, rotate affected Session keys and delete
-its push registrations, including at registered senders that are not paired steering computers.
+drive grants across all paired computers, stop live drive and rotate affected Session keys.
+*(Amended 2026-12-09 by ADR-057 amendment 1, IO-17: it no longer names push registrations, of
+which there are none.)* On the phone, the person's own keyring is left as it is, with an offer to
+remove that computer's nodes.
 Removal MUST survive restart and stale rosters, prevent automatic regrant, propagate when offline
 computers return, and show applied versus pending computers. Regrant requires fresh deliberate
 approval. Room eviction remains separately authorized; content already disclosed cannot be recalled.

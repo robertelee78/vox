@@ -27,8 +27,7 @@
 //! a removal names the removals it came after, so only a fresh approval grants again. Each member
 //! applies the removal to its nodes in the keyring write that applies its policy revision, so its
 //! signed receipt says it was applied, and the person sees which computers have and which have
-//! not. Before any node takes its grant back, the removing computer tells the phone
-//! (`phone_notice`).
+//! not.
 //!
 //! Its protection is computer trust's (ADR-035): the login account. The state file is signed by
 //! the computer-management key, whose vault has an empty passphrase and is kept in the same file,
@@ -53,6 +52,17 @@ pub struct PhoneApproval {
     pub removed: bool,
     /// The group's removals of this phone that this approval came after: they do not retire it.
     pub known: BTreeSet<Digest32>,
+    /// The group's removals that retired it, kept until the group's own history says one does
+    /// not count (its author was removed first, or at the same time).
+    pub removed_by: BTreeSet<Digest32>,
+}
+
+impl PhoneApproval {
+    /// Removed here, or by a removal in the group that still counts or is no longer in view.
+    #[must_use]
+    pub fn retired(&self) -> bool {
+        self.removed || !self.removed_by.is_empty()
+    }
 }
 
 /// Every approval and the last generation given.
@@ -66,13 +76,17 @@ impl Phones {
     pub(super) fn put(&self, e: &mut Encoder) {
         e.array(2).uint(self.generation).array(self.approved.len());
         for (phone, a) in &self.approved {
-            e.array(5)
+            e.array(6)
                 .bytes(phone)
                 .text(&a.name)
                 .uint(a.generation)
                 .uint(u64::from(a.removed))
                 .array(a.known.len());
             for removal in &a.known {
+                e.bytes(removal);
+            }
+            e.array(a.removed_by.len());
+            for removal in &a.removed_by {
                 e.bytes(removal);
             }
         }
@@ -83,7 +97,7 @@ impl Phones {
         let generation = d.uint()?;
         let mut approved = BTreeMap::new();
         for _ in 0..count(d)? {
-            arity(d, 5)?;
+            arity(d, 6)?;
             let phone = digest(d)?;
             let name = d.text()?.to_owned();
             let at = d.uint()?;
@@ -92,27 +106,29 @@ impl Phones {
                 1 => true,
                 _ => return Err(bad()),
             };
-            let mut known = BTreeSet::new();
-            for _ in 0..count(d)? {
-                if !known.insert(digest(d)?) {
-                    return Err(bad());
+            let mut set = || -> Result<BTreeSet<Digest32>> {
+                let mut set = BTreeSet::new();
+                for _ in 0..count(d)? {
+                    if !set.insert(digest(d)?) {
+                        return Err(bad());
+                    }
                 }
-            }
+                Ok(set)
+            };
+            let known = set()?;
+            let removed_by = set()?;
+            let a = PhoneApproval {
+                name,
+                generation: at,
+                removed,
+                known,
+                removed_by,
+            };
             // A removed row for a phone never approved here has no name and no generation.
-            let row = removed && name.is_empty() && at == 0;
-            if !(row || (crate::node::presentation::safe_name(&name) && at != 0))
+            let row = a.retired() && a.name.is_empty() && at == 0;
+            if !(row || (crate::node::presentation::safe_name(&a.name) && at != 0))
                 || at > generation
-                || approved
-                    .insert(
-                        phone,
-                        PhoneApproval {
-                            name,
-                            generation: at,
-                            removed,
-                            known,
-                        },
-                    )
-                    .is_some()
+                || approved.insert(phone, a).is_some()
             {
                 return Err(bad());
             }
@@ -188,7 +204,7 @@ impl Computer {
                 .phones
                 .approved
                 .get(&phone)
-                .filter(|a| !a.removed)
+                .filter(|a| !a.retired())
                 .is_some();
             if !live {
                 s.phones.generation += 1;
@@ -205,6 +221,7 @@ impl Computer {
                         generation: s.phones.generation,
                         removed: false,
                         known,
+                        removed_by: BTreeSet::new(),
                     },
                 );
             }
@@ -212,15 +229,6 @@ impl Computer {
             a.name = name.to_owned();
             Ok(a.generation)
         })
-    }
-
-    /// Whether `phone` can be removed here, without changing anything: the check Remove Phone
-    /// makes before it tells the phone.
-    ///
-    /// # Errors
-    /// Out of a group, the phone is not approved on this computer.
-    pub fn check_phone_removal(&self, phone: Digest32) -> Result<()> {
-        Self::removal_in(&lock(&self.state), &self.signer.fingerprint(), &phone).map(|_| ())
     }
 
     /// In a group the removal is the group's, whatever this computer approved; out of one it is
@@ -240,7 +248,7 @@ impl Computer {
     /// history.
     ///
     /// # Errors
-    /// See [`Self::check_phone_removal`]; or computer storage failed.
+    /// Out of a group, the phone is not approved on this computer; or computer storage failed.
     pub fn remove_phone(&self, phone: Digest32) -> Result<()> {
         let local = self.signer.fingerprint();
         self.change(|s| {
@@ -260,7 +268,7 @@ impl Computer {
         s.phones
             .approved
             .iter()
-            .filter(|(_, a)| a.removed)
+            .filter(|(_, a)| a.retired())
             .map(|(phone, _)| *phone)
             .collect()
     }
@@ -272,7 +280,7 @@ impl Computer {
             s.phones
                 .approved
                 .iter()
-                .filter(|(_, a)| !a.removed)
+                .filter(|(_, a)| !a.retired())
                 .map(|(p, a)| (*p, a.clone()))
                 .collect(),
             s.selected,
@@ -293,7 +301,7 @@ impl Computer {
             .approved
             .iter()
             .map(|(phone, a)| {
-                let removed = a.removed;
+                let removed = a.retired();
                 ComputerPhone {
                     fingerprint: crate::node::link::b32_encode(phone),
                     name: a.name.clone(),
@@ -317,15 +325,30 @@ impl Computer {
 
 impl State {
     /// Keep every group removal of a phone on this computer's own row for it: on an approval it
-    /// retires, and as a removed row for a phone never approved here. The row outlives the group
-    /// the removal came in, its retirement and its replacement (ADR-043 CJ-11, CJ-12; ADR-052
-    /// RG-8); only a fresh approval replaces it.
-    pub(super) fn latch_phone_removals(&mut self) {
+    /// retires, and as a removed row for a phone never approved here. Run in the write that
+    /// folds the history, after `phone_removals` follows it, with the records that history
+    /// accepted.
+    ///
+    /// The row follows the history while the history holds the removal: one the history accepts
+    /// but no longer counts (`positive`: its author's removal came first, or at the same time,
+    /// and arrived later) stops retiring the row, and a removed row that nothing retires any
+    /// longer is gone. A removal the history does not hold (it came in a group since retired or
+    /// replaced) stays on the row: no history in view can say it does not count, so it outlives
+    /// that group (ADR-043 CJ-11, CJ-12; ADR-052 RG-8). Only a fresh approval replaces the row.
+    pub(super) fn latch_phone_removals(&mut self, accepted: &BTreeSet<Digest32>) {
+        let counted: BTreeSet<Digest32> = self.phone_removals.iter().map(|(_, r)| *r).collect();
+        for row in self.phones.approved.values_mut() {
+            row.removed_by
+                .retain(|removal| !accepted.contains(removal) || counted.contains(removal));
+        }
         for (phone, removal) in &self.phone_removals {
             let row = self.phones.approved.entry(*phone).or_default();
             if !row.known.contains(removal) {
-                row.removed = true;
+                row.removed_by.insert(*removal);
             }
         }
+        self.phones
+            .approved
+            .retain(|_, row| row.generation != 0 || row.retired());
     }
 }

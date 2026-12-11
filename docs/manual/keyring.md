@@ -506,14 +506,12 @@ every computer of the group, including one that never approved the phone. Each c
 the removal once it has it: a restart does not bring the approval back, nor does a computer
 returning with the approval it saved before the removal, nor a computer later leaving or
 replacing its group. Only a fresh approval on a computer gives the phone access there again. A
+removal a computer makes after it was itself removed from the group does not count, also on a
+computer that received it before it learned of that computer's removal. A
 copied or restored Vox data folder is outside this, as it is for computer trust.
 
 Removing the phone does not remove it from your rooms; do that separately. What the phone has
-already read cannot be recalled. On the phone, your own keyring is left as it is. Before its nodes
-take their grants back, the computer tells the phone, in a room they share, that it removed it:
-`vox room read` on the phone shows which computer, signed by that computer, and its nodes and
-those of the computers paired with it, which you can then remove from the phone's keyring with
-`vox trust remove`.
+already read cannot be recalled. On the phone, your own keyring is left as it is.
 
 ## Trust from the TUI
 

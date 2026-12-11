@@ -1,0 +1,504 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXAggregateTarget section */
+		71000000000000000000B004 /* Theme */ = {
+			isa = PBXAggregateTarget;
+			buildConfigurationList = 80000000000000000000B005 /* Build configuration list for PBXAggregateTarget "Theme" */;
+			buildPhases = (
+				E0000000000000000000B007 /* Generate Theme */,
+			);
+			dependencies = (
+			);
+			name = Theme;
+			productName = Theme;
+		};
+/* End PBXAggregateTarget section */
+
+/* Begin PBXBuildFile section */
+		B0000000000000000000B001 /* vox_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B001 /* vox_ffi.swift */; };
+		B0000000000000000000B002 /* VoxFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B002 /* VoxFFI.xcframework */; };
+		B0000000000000000000B003 /* VoxNodeProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B003 /* VoxNodeProfile.swift */; };
+		B0000000000000000000B005 /* VoxTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B007 /* VoxTokens.swift */; };
+		B0000000000000000000B006 /* VoxTokens.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B008 /* VoxTokens.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		C0000000000000000000B001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 90000000000000000000B001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 71000000000000000000B001;
+			remoteInfo = Vox;
+		};
+		C0000000000000000000B005 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 90000000000000000000B001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 71000000000000000000B004;
+			remoteInfo = Theme;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		F0000000000000000000B001 /* vox_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = vox_ffi.swift; path = swift/vox_ffi.swift; sourceTree = VOX_FFI_DIR; };
+		F0000000000000000000B002 /* VoxFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = VoxFFI.xcframework; path = VoxFFI.xcframework; sourceTree = VOX_FFI_DIR; };
+		F0000000000000000000B003 /* VoxNodeProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VoxNodeProfile.swift; path = swift/VoxNodeProfile.swift; sourceTree = VOX_FFI_DIR; };
+		F0000000000000000000B005 /* Vox.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Vox.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F0000000000000000000B006 /* VoxPhoneProofs.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = VoxPhoneProofs.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F0000000000000000000B007 /* VoxTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VoxTokens.swift; path = ../../target/theme/VoxTokens.swift; sourceTree = SOURCE_ROOT; };
+		F0000000000000000000B008 /* VoxTokens.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = VoxTokens.xcassets; path = ../../target/theme/VoxTokens.xcassets; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		D0000000000000000000B001 /* Vox */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Vox;
+			sourceTree = "<group>";
+		};
+		D0000000000000000000B002 /* VoxPhoneProofs */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = VoxPhoneProofs;
+			sourceTree = "<group>";
+		};
+		D0000000000000000000B006 /* shared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			name = shared;
+			path = ../shared;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		E0000000000000000000B002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B0000000000000000000B002 /* VoxFFI.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E0000000000000000000B012 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A0000000000000000000B001 = {
+			isa = PBXGroup;
+			children = (
+				D0000000000000000000B001 /* Vox */,
+				D0000000000000000000B006 /* shared */,
+				D0000000000000000000B002 /* VoxPhoneProofs */,
+				A0000000000000000000B002 /* VoxFFI */,
+				A0000000000000000000B007 /* Theme */,
+				A0000000000000000000B006 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A0000000000000000000B002 /* VoxFFI */ = {
+			isa = PBXGroup;
+			children = (
+				F0000000000000000000B001 /* vox_ffi.swift */,
+				F0000000000000000000B003 /* VoxNodeProfile.swift */,
+				F0000000000000000000B002 /* VoxFFI.xcframework */,
+			);
+			name = VoxFFI;
+			sourceTree = "<group>";
+		};
+		A0000000000000000000B006 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				F0000000000000000000B005 /* Vox.app */,
+				F0000000000000000000B006 /* VoxPhoneProofs.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A0000000000000000000B007 /* Theme */ = {
+			isa = PBXGroup;
+			children = (
+				F0000000000000000000B007 /* VoxTokens.swift */,
+				F0000000000000000000B008 /* VoxTokens.xcassets */,
+			);
+			name = Theme;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		71000000000000000000B001 /* Vox */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 80000000000000000000B002 /* Build configuration list for PBXNativeTarget "Vox" */;
+			buildPhases = (
+				E0000000000000000000B001 /* Sources */,
+				E0000000000000000000B002 /* Frameworks */,
+				E0000000000000000000B003 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C0000000000000000000B007 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				D0000000000000000000B001 /* Vox */,
+				D0000000000000000000B006 /* shared */,
+			);
+			name = Vox;
+			productName = Vox;
+			productReference = F0000000000000000000B005 /* Vox.app */;
+			productType = "com.apple.product-type.application";
+		};
+		71000000000000000000B002 /* VoxPhoneProofs */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 80000000000000000000B003 /* Build configuration list for PBXNativeTarget "VoxPhoneProofs" */;
+			buildPhases = (
+				E0000000000000000000B011 /* Sources */,
+				E0000000000000000000B012 /* Frameworks */,
+				E0000000000000000000B013 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C0000000000000000000B002 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				D0000000000000000000B002 /* VoxPhoneProofs */,
+			);
+			name = VoxPhoneProofs;
+			productName = VoxPhoneProofs;
+			productReference = F0000000000000000000B006 /* VoxPhoneProofs.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		90000000000000000000B001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					71000000000000000000B001 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+					71000000000000000000B002 = {
+						CreatedOnToolsVersion = 27.0;
+						TestTargetID = 71000000000000000000B001;
+					};
+					71000000000000000000B004 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+				};
+			};
+			buildConfigurationList = 80000000000000000000B001 /* Build configuration list for PBXProject "Vox" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A0000000000000000000B001;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A0000000000000000000B006 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				71000000000000000000B001 /* Vox */,
+				71000000000000000000B002 /* VoxPhoneProofs */,
+				71000000000000000000B004 /* Theme */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		E0000000000000000000B003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B0000000000000000000B006 /* VoxTokens.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E0000000000000000000B013 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		E0000000000000000000B007 /* Generate Theme */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 0;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/../../assets/theme/vox-tokens.json",
+			);
+			name = "Generate Theme";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(PROJECT_DIR)/../../target/theme/VoxTokens.swift",
+				"$(PROJECT_DIR)/../../target/theme/VoxTokens.xcassets",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			showEnvVarsInLog = 0;
+			shellScript = "# The app's colours, faces and motion, generated from the one token file (ADR-028 L-1), as the Mac app's are.\nset -eu\nROOT=\"$PROJECT_DIR/../..\"\nPATH=\"$HOME/.cargo/bin:$PATH\"\ncargo run -q --manifest-path \"$ROOT/Cargo.toml\" -p vox-theme -- swift \"$ROOT/assets/theme/vox-tokens.json\" \"$ROOT/target/theme\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		E0000000000000000000B001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B0000000000000000000B001 /* vox_ffi.swift in Sources */,
+				B0000000000000000000B003 /* VoxNodeProfile.swift in Sources */,
+				B0000000000000000000B005 /* VoxTokens.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E0000000000000000000B011 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C0000000000000000000B002 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 71000000000000000000B001 /* Vox */;
+			targetProxy = C0000000000000000000B001 /* PBXContainerItemProxy */;
+		};
+		C0000000000000000000B007 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 71000000000000000000B004 /* Theme */;
+			targetProxy = C0000000000000000000B005 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		81000000000000000000B001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				/* The phone's floor (ADR-057 IO-15): the same as scripts/build-xcframework.sh's. */
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				/* iPhone only, no iPad layout (ADR-057 IO-7). */
+				TARGETED_DEVICE_FAMILY = 1;
+				/* The app's identity, the Mac app's: a proof build overrides both, so it never shares the release's. */
+				VOX_APP_ID = us.vox.app;
+				VOX_APP_NAME = Vox;
+				/* Where scripts/build-xcframework.sh put VoxFFI.xcframework and its Swift (its OUT); a proof gives its own. */
+				VOX_FFI_DIR = "$(PROJECT_DIR)/../../target/xcframework";
+			};
+			name = Debug;
+		};
+		81000000000000000000B002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				/* The phone's floor (ADR-057 IO-15): the same as scripts/build-xcframework.sh's. */
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				/* iPhone only, no iPad layout (ADR-057 IO-7). */
+				TARGETED_DEVICE_FAMILY = 1;
+				VALIDATE_PRODUCT = YES;
+				/* The app's identity, the Mac app's: a proof build overrides both, so it never shares the release's. */
+				VOX_APP_ID = us.vox.app;
+				VOX_APP_NAME = Vox;
+				/* Where scripts/build-xcframework.sh put VoxFFI.xcframework and its Swift (its OUT); a proof gives its own. */
+				VOX_FFI_DIR = "$(PROJECT_DIR)/../../target/xcframework";
+			};
+			name = Release;
+		};
+		82000000000000000000B001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "$(VOX_APP_NAME)";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				/* The release's version and build are set by the build that makes it, as the Mac app's are (scripts/build-macos-app.sh). */
+				MARKETING_VERSION = 0.5.0;
+				OTHER_LDFLAGS = (
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(VOX_APP_ID)";
+				PRODUCT_NAME = Vox;
+			};
+			name = Debug;
+		};
+		82000000000000000000B002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "$(VOX_APP_NAME)";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				/* The release's version and build are set by the build that makes it, as the Mac app's are (scripts/build-macos-app.sh). */
+				MARKETING_VERSION = 0.5.0;
+				OTHER_LDFLAGS = (
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(VOX_APP_ID)";
+				PRODUCT_NAME = Vox;
+			};
+			name = Release;
+		};
+		83000000000000000000B001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.5.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(VOX_APP_ID).proofs";
+				PRODUCT_NAME = VoxPhoneProofs;
+				TEST_TARGET_NAME = Vox;
+			};
+			name = Debug;
+		};
+		83000000000000000000B002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 0.5.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(VOX_APP_ID).proofs";
+				PRODUCT_NAME = VoxPhoneProofs;
+				TEST_TARGET_NAME = Vox;
+			};
+			name = Release;
+		};
+		85000000000000000000B001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		85000000000000000000B002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		80000000000000000000B001 /* Build configuration list for PBXProject "Vox" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				81000000000000000000B001 /* Debug */,
+				81000000000000000000B002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		80000000000000000000B002 /* Build configuration list for PBXNativeTarget "Vox" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				82000000000000000000B001 /* Debug */,
+				82000000000000000000B002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		80000000000000000000B003 /* Build configuration list for PBXNativeTarget "VoxPhoneProofs" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				83000000000000000000B001 /* Debug */,
+				83000000000000000000B002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		80000000000000000000B005 /* Build configuration list for PBXAggregateTarget "Theme" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				85000000000000000000B001 /* Debug */,
+				85000000000000000000B002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 90000000000000000000B001 /* Project object */;
+}

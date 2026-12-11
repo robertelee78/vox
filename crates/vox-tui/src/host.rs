@@ -1255,28 +1255,11 @@ impl Router {
     }
 
     async fn resolve_anchor_choices(&self, input: &str) -> Result<BootstrapSet, String> {
-        let input = input.trim();
-        if !input.contains('@') {
-            return self
-                .inner
-                .defaults
-                .computer
-                .lookup_anchors(input)
-                .await
-                .map_err(|error| error.to_string());
-        }
-        let checked = input.to_owned();
-        let node = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::task::spawn_blocking(move || vox_core::node::link::parse_anchor_spec(&checked)),
-        )
-        .await
-        .map_err(|_| "anchor address resolution did not finish within 3 seconds".to_owned())?
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
-        let mut anchors = BootstrapSet::new();
-        anchors.add(node).map_err(|error| error.to_string())?;
-        Ok(anchors)
+        self.inner
+            .defaults
+            .computer
+            .resolve_anchor_choices(input)
+            .await
     }
 
     /// The proxy runs while any node is attached: bound at the first attach, stopped at the last

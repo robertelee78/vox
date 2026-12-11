@@ -146,6 +146,12 @@
 			path = VoxAppProofs;
 			sourceTree = "<group>";
 		};
+		D0000000000000000000A006 /* shared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			name = shared;
+			path = ../shared;
+			sourceTree = "<group>";
+		};
 		D0000000000000000000A004 /* ShareExtension */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
@@ -187,6 +193,7 @@
 			isa = PBXGroup;
 			children = (
 				D0000000000000000000A001 /* Vox */,
+				D0000000000000000000A006 /* shared */,
 				D0000000000000000000A002 /* VoxAppProofs */,
 				D0000000000000000000A004 /* ShareExtension */,
 				A0000000000000000000A002 /* VoxFFI */,
@@ -272,6 +279,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				D0000000000000000000A001 /* Vox */,
+				D0000000000000000000A006 /* shared */,
 			);
 			name = Vox;
 			productName = Vox;
