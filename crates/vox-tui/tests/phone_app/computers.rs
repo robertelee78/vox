@@ -2,8 +2,8 @@
 //! `docs/design/ios-app-screens.md`): one leg of the iPhone app's journey, driven through the app's
 //! screen against two real scratch `vox daemon`s built from the same commit: the journey's daemon,
 //! computer A, with its node `default` selected as personal and an agent node `agent`, and a second
-//! computer B, which this leg starts. The journey calls it last, with the app on Rooms holding a
-//! node made after the erase; the leg joins that node to A's room `calls`, which B joins too.
+//! computer B, which this leg starts. The journey calls it last, after H-7's leg, with a node made
+//! after the erase; the leg joins that node to A's new room `computers`, which B joins too.
 //!
 //! What must hold, each a claim with its own assertion:
 //!
@@ -18,7 +18,7 @@
 //! 2. **The policy applies** (ADR-035 CT-3, ADR-038 FX-3): A's agent node's keyring (`vox trust
 //!    list --node agent`) lets the phone's node read and drive.
 //! 4. **Remove Computer with the room choice** (S13): paired with B as with A, the person removes
-//!    B, whose review names B's node in the room `calls` and offers to evict it or keep it; with
+//!    B, whose review names B's node in the room `computers` and offers to evict it or keep it; with
 //!    Keep chosen, once the removal has finished My Computers lists B among the removed
 //!    computers, and B's `vox computer status` says "This computer was removed from its group."
 //! 5. **Removed, then Retire** (S19): once A removes the phone's computer (`vox computer remove
@@ -33,7 +33,7 @@
 //! running is CANNOT MEASURE (ADR-018 §6).
 //!
 //! Not claims here: scanning a code (H-37); evicting a member (the evict choice is shown, Keep is
-//! taken: the phone's node is no admin of `calls`, so an eviction would be named for the room's
+//! taken: the phone's node is no admin of `computers`, so an eviction would be named for the room's
 //! creator, as `vox computer remove` names it); that a lock clears what My Computers shows (it is
 //! covered on the screen while it is, so nothing on the screen can tell).
 //!
@@ -57,20 +57,50 @@ use super::{said, simctl, until_shown, Daemon, PhoneApp, Watch, Watched, TIMEOUT
 const CANCELLED: &str =
     "computer pairing code expired, cancelled, or unknown; no new trust was established";
 
-/// The leg. `a` is the journey's daemon, with `room` (`calls`, its id's start as `vox room list`
-/// prints it) at `link` and the passphrase "room passphrase"; `phone_fp` is the phone's node;
-/// `udid` the simulated iPhone; scratch state goes under `tmp`.
-#[allow(clippy::too_many_arguments)]
+/// The leg. `a` is the journey's daemon; `phone_fp` is the phone's node; `udid` the simulated
+/// iPhone; scratch state goes under `tmp`.
 pub fn the_phone_is_one_of_my_computers(
     app: &mut PhoneApp,
     a: &Daemon,
     watch: &Watch,
-    room: &str,
-    link: &str,
     phone_fp: &str,
     udid: &str,
     tmp: &Path,
 ) {
+    // Staging: A's node makes the room `computers`, which the phone and B join (a node holds one
+    // room of a name, and the phone already holds H-7's `calls`).
+    a.run(
+        &[
+            "room",
+            "create",
+            "--passphrase-file",
+            "-",
+            "--name",
+            "computers",
+        ],
+        "room passphrase\n",
+    );
+    let listed = a.run(&["room", "list"], "");
+    let short = listed
+        .lines()
+        .find(|l| l.contains("computers"))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| {
+            panic!("PRODUCT (staging): A's `vox room list` lists no `computers`: {listed}")
+        })
+        .to_owned();
+    let link = a.run(&["room", "link", &short], "").trim().to_owned();
+    let a_rooms = status_of(a, &["status", "--json"]);
+    let full = a_rooms["rooms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["id"].as_str())
+        .find(|id| id.starts_with(&short))
+        .unwrap_or_else(|| {
+            panic!("PRODUCT (staging): A's `vox status --json` lists no room {short}")
+        })
+        .to_owned();
     // Staging: A's node `default` is its computer's personal node, beside an agent node `agent`.
     a.run(&["id", "--node", "agent"], "");
     a.run(
@@ -80,7 +110,7 @@ pub fn the_phone_is_one_of_my_computers(
     a.run(&["computer", "personal", "default", "--json"], "");
     let a_this = status(a)["this_computer"].clone();
     let (a_name, a_fp) = (text(&a_this["name"]), text(&a_this["fingerprint"]));
-    // Staging: B, a second computer of the person's, a member of `calls`.
+    // Staging: B, a second computer of the person's, a member of `computers`.
     let b = Daemon {
         data: tmp.join("b/data"),
         cfg: tmp.join("b/cfg"),
@@ -95,30 +125,18 @@ pub fn the_phone_is_one_of_my_computers(
         seen: Arc::default(),
     });
     b.run(
-        &["room", "join", "--passphrase-file", "-", link],
+        &["room", "join", "--passphrase-file", "-", &link],
         "room passphrase\n",
     );
     let b_this = status(&b)["this_computer"].clone();
     let (b_name, b_fp) = (text(&b_this["name"]), text(&b_this["fingerprint"]));
-    // Staging: the phone's node joins A's `calls` on the join screen, as a person does (H-7's leg
-    // proves that screen; its daemon's room is also named `calls`, so A's is found by its id).
-    // A holds two nodes now: its room is its node `default`'s.
-    let a_rooms = status_of(a, &["status", "--json", "--node", "default"]);
-    let full = a_rooms["rooms"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r["id"].as_str())
-        .find(|id| id.starts_with(room))
-        .unwrap_or_else(|| {
-            panic!("PRODUCT (staging): A's `vox status --json` lists no room {room}")
-        })
-        .to_owned();
+    // Staging: the phone's node joins A's `computers` on the join screen, as a person does (H-7's
+    // leg proves that screen).
     app.act("terminate");
     app.act("launch");
     app.tap("rooms-add", "joining A's room: + menu");
     app.tap("rooms-join", "joining A's room: Join Room…");
-    app.type_in("join-link", link, "joining A's room: the link");
+    app.type_in("join-link", &link, "joining A's room: the link");
     app.type_in(
         "join-passphrase",
         "room passphrase",
@@ -261,9 +279,9 @@ pub fn the_phone_is_one_of_my_computers(
     app.tap("computer-removal-keep", "(4) Keep their memberships");
     let kept = app.see("computer-removal-room", "(4) Keep their memberships");
     assert!(
-        room_row.starts_with("default in room calls: ")
-            && kept == "default in room calls: keep membership.",
-        "PRODUCT: Remove Computer's review must name B's node `default` in the room `calls`, with \
+        room_row.starts_with("default in room computers: ")
+            && kept == "default in room computers: keep membership.",
+        "PRODUCT: Remove Computer's review must name B's node `default` in the room `computers`, with \
          its removal there kept once Keep their memberships is chosen; it read {room_row:?}, then \
          {kept:?}"
     );
@@ -378,7 +396,7 @@ fn reviewed_room(app: &mut PhoneApp, b_fp: &str) -> String {
         assert!(
             Instant::now() < until,
             "CANNOT MEASURE: B's removal review named no room within {}s, the app running; the \
-             phone's node may not have learnt B's membership of `calls`; its screen: {}",
+             phone's node may not have learnt B's membership of `computers`; its screen: {}",
             TIMEOUT.as_secs(),
             row["screen"]
         );

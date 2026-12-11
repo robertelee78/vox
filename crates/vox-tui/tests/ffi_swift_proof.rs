@@ -6014,8 +6014,6 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         &mut app,
         &d,
         &watch,
-        &room,
-        &link,
         &again,
         &sim.udid,
         tmp.path(),
