@@ -72,15 +72,12 @@ impl Drop for Flight {
 }
 
 impl ComputerHost {
-    /// Start this account's computer: bind its one presence on `listen` (on the account's kept
-    /// port when `listen` asks for any), with the relay limits of the account's daemon config;
-    /// open the computer as `name`; start its management role; and follow its nodes' trust.
-    /// `say` is given what is said once at start. The host's nodes bind to the presence
-    /// returned. An error is said in the words the daemon has always used.
+    /// Start this account's computer: [`open`](Self::open) it, then [`manage`](Self::manage)
+    /// it. The host's nodes bind to the presence returned. An error is said in the words the
+    /// daemon has always used.
     ///
     /// # Errors
-    /// The relay limits cannot be read, the presence cannot bind, or the computer cannot open
-    /// or start.
+    /// As [`open`](Self::open) and [`manage`](Self::manage).
     pub fn start(
         rt: &tokio::runtime::Handle,
         account: &Account,
@@ -89,6 +86,25 @@ impl ComputerHost {
         anchors: BootstrapSet,
         say: impl Fn(&str),
     ) -> Result<(Self, Arc<NetPresence>), String> {
+        let (computer, presence) = Self::open(rt, account, name, listen, say)?;
+        Ok((Self::manage(rt, computer, &presence, anchors)?, presence))
+    }
+
+    /// Open this account's computer without its management role: bind its one presence on
+    /// `listen` (on the account's kept port when `listen` asks for any), with the relay limits of
+    /// the account's daemon config, and open the computer as `name` (the name is recorded only
+    /// when this creates the computer). `say` is given what is said once at start. A node spawned
+    /// with the computer and bound to the presence can unlock before the role starts.
+    ///
+    /// # Errors
+    /// The relay limits cannot be read, the presence cannot bind, or the computer cannot open.
+    pub fn open(
+        rt: &tokio::runtime::Handle,
+        account: &Account,
+        name: &str,
+        listen: std::net::SocketAddr,
+        say: impl Fn(&str),
+    ) -> Result<(Arc<Computer>, Arc<NetPresence>), String> {
         let limits = crate::node::circuitstream::RelayLimits::read(&account.daemon_config_file())?;
         let presence = {
             let _runtime = rt.enter();
@@ -109,12 +125,26 @@ impl ComputerHost {
         }
         let computer =
             Computer::open(account, name).map_err(|e| format!("computer identity: {e}"))?;
+        Ok((computer, presence))
+    }
+
+    /// Start the management role of the `computer` [`open`](Self::open) gave, on its
+    /// `presence`, and follow its nodes' trust.
+    ///
+    /// # Errors
+    /// The management role could not start.
+    pub fn manage(
+        rt: &tokio::runtime::Handle,
+        computer: Arc<Computer>,
+        presence: &Arc<NetPresence>,
+        anchors: BootstrapSet,
+    ) -> Result<Self, String> {
         let management = {
             let _runtime = rt.enter();
-            Management::start(computer, Arc::clone(&presence), anchors)
+            Management::start(computer, Arc::clone(presence), anchors)
                 .map_err(|e| format!("computer management: {e}"))?
         };
-        Ok((Self::follow(management, rt.clone()), presence))
+        Ok(Self::follow(management, rt.clone()))
     }
 
     /// The management role: pairing, review, approval, removal, status.

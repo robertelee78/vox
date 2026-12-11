@@ -13,6 +13,9 @@
 //   remove <computer> <frontier> keep|evict
 //                          removeComputer, with the rooms the last review gave
 //   retire                 changeComputerBinding("recover-group") with the status's review
+//   create <name>          createRoom, with the room passphrase "room passphrase": its id
+//   link <room>            the room's link
+//   roster <room>          the room's members, as its Pause menu captures them
 //   stop                   stop the node, and end
 
 import Foundation
@@ -42,6 +45,9 @@ private func shown(_ s: ComputerStatus) -> [String: Any] {
         "topology": s.topology,
         "removed": s.removed.map { $0.name },
         "removal_rooms": s.removalRooms.count,
+        "removals": s.removals.map {
+            ["computer": $0.computer, "keep_rooms": $0.keepRooms, "pending": $0.pending.count] as [String: Any]
+        },
         "retirement": s.retirement.map { ["review_id": $0.reviewId, "frontier": $0.frontier] } ?? NSNull(),
         "frontier": s.frontier,
         "selected_node": s.selectedNode ?? NSNull(),
@@ -88,6 +94,13 @@ func computerCalls(_ node: VoxNode) async {
                 value = shown(try await node.changeComputerBinding(
                     action: "recover-group", node: review.reviewId, destination: "",
                     frontier: review.frontier))
+            case "create":
+                value = try await node.createRoom(
+                    name: w[1], passphrase: try Passphrase(bytes: Data("room passphrase".utf8)))
+            case "link":
+                value = try await node.link(room: w[1]).url
+            case "roster":
+                value = try await node.roomPauseCapture(room: w[1]).members()
             default:
                 value = "unknown command"
             }
