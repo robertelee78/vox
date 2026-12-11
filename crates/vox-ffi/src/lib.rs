@@ -35,6 +35,9 @@ use vox_core::node::link::{b32_decode, b32_encode};
 
 uniffi::setup_scaffolding!();
 
+mod node_drive;
+mod node_sessions;
+
 mod client;
 mod computer;
 mod network;
