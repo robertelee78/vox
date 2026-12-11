@@ -35,14 +35,16 @@ does; the phone joins rooms one at a time and has the Mac's Room menu.* *(Amende
   by the login account (IO-17, H-14, H-16); what story H-7 holds; Erase's wait is bounded (IO-24,
   H-6); how H-18 is proved. All in the section "Amendment 2"; each amended place is marked.
   Nothing is built.)*
-  *(Amendment 3, proposed 2026-12-10, not yet accepted; acceptance remains the decider's decision:
+  *(Amended 2026-12-11, amendment 3, accepted by the decider the same day by question form (the
+  option he chose: "Accept. This is what I meant."), after one independent review (gpt-6.1-sol,
+  changes required) whose seven findings are applied; the text as applied was not reviewed again:
   the phone is a computer in ADR-035's sense, hosted by the app, paired as any two computers pair,
   under the existing computer policy and removal; the computer-to-phone delegation and its
   phone-only approval, review and removal are withdrawn (IO-6, IO-13, IO-17, IO-24, IO-25, H-6,
   H-14, H-15, H-16, H-24); the computer layer is to be hosted from vox-core (H-35) and run by the
-  embedded node (H-36); a Mac pairing code shown as a QR code is put to him as its own question
-  (H-37); a spike with the shipped `vox` confirmed the policy. All in the section "Amendment 3";
-  each amended place is marked. Nothing is built.)*
+  embedded node (H-36); the Mac also shows its pairing code as a QR code for the phone to scan,
+  the option he chose on the same form (H-37); a spike with the shipped `vox` confirmed the
+  policy. All in the section "Amendment 3"; each amended place is marked. Nothing is built.)*
 - **Release**: v0.5.0. "one of the biggest wants that I have for v0.5.0 is iOS app" (the decider,
   2026-12-07).
 - **Tags**: ios, app, embedded-node, sessions, drive, anchors, files *(Amended, amendment 1.)*
@@ -214,7 +216,7 @@ are not additional rulings of his.
   computer its name once, when it creates the computer state, from the device's name as iOS gives
   it to the app (the name `Computer::open` records at creation); there is no rename. The phone
   pairs with another of the person's computers exactly as two computers pair (ADR-035 CT-6–CT-11;
-  ADR-038 FX-2): a one-time pairing code is copied from one and pasted on the other, each side
+  ADR-038 FX-2): a one-time pairing code is scanned or pasted from one to the other, each side
   shows the authenticated peer and the policy, and each side approves. Existing computer policy
   then applies unchanged (ADR-035 CT-3; ADR-038 FX-3): the phone's node, a personal node, reads
   every node of the group and drives its agent nodes, current and future, on every computer of
@@ -423,9 +425,8 @@ SP-2 gave no reason to build the remote. The decider ruled IO-16 to IO-19 on the
 *(Amended, amendment 1: H-4, H-5, H-6, H-9, H-10, H-16, H-19, H-22 and H-26 are
 rewritten; H-11, H-12, H-13 and H-23 are removed and keep their numbers; H-27 to H-34 are added.)*
 *(Amended, amendment 2: H-6, H-7, H-9, H-14, H-16 and H-18 are rewritten.)*
-*(Amended, amendment 3: part 4 is renamed from "A computer delegates to the phone"; H-6, H-14, H-15
-and H-24 are rewritten; H-16 is withdrawn and keeps its number; H-35 and H-36 are added; H-37 is
-put to the decider as its own question.)*
+*(Amended, amendment 3: part 4 is renamed from "A computer delegates to the phone"; H-6, H-14, H-15,
+H-22 and H-24 are rewritten; H-16 is withdrawn and keeps its number; H-35 to H-37 are added.)*
 
 The work is cut by what a person can use at the end of each part. The order below is the build
 order (IO-19): parts 1 to 3 make the chat beta, parts 4 and 5 complete v0.5.0, and part 6 runs
@@ -465,8 +466,8 @@ option he chose, IO-19). Each line is one piece of work; its requirement is the 
 
 - **H-35.** The computer layer is hosted from vox-core: the code that starts a computer's management role and the follower that keeps its trust current move from vox-tui into vox-core, so the daemon and the embedded node share one copy; nothing changes for a person on macOS or Linux, and the daemon's existing pairing and removal journeys are its proof (IO-17).
 - **H-36.** The embedded node is a computer: `VoxNode` opens the computer state inside the phone's data directory, starts and stops its management role with the node, selects its node as personal, gives its computer its name once at creation, and offers over UniFFI the status, a pairing code, pairing from a code, review, approve, cancel, remove with the removal's room choices, and retire; removing a member from a room is already the embedded node's (H-30); the real embedded Swift program is to pair with a scratch daemon and then drive an agent Session (IO-13, IO-17).
-- **H-15.** My Computers on the phone: status, this computer's name, this phone's pairing code to copy, pasting a computer's code, review, Trust This Computer, cancelling a pending pairing, Remove with the removal's room choices, and Retire after this phone is removed, modelled on the Mac app's My Computers sheet; screens S12, S13 and S19 of `docs/design/ios-app-screens.md` are to be replaced accordingly, and the onboarding text is to say to pair this phone with a computer (IO-17).
-- **H-37.** Pending the decider's decision, not derived from R29: the Mac app is to show its pairing code as a QR code beside its text, and the phone is to scan it in Add Computer; existing pairing already carries a code by copy and paste. Proof: reported by SP-3's physical iPhone, not a gate (IO-23).
+- **H-15.** My Computers on the phone: status, this computer's name, this phone's pairing code to copy, scanning or pasting a computer's code, review, Trust This Computer, cancelling a pending pairing, Remove with the removal's room choices, and Retire after this phone is removed, modelled on the Mac app's My Computers sheet; screens S12, S13 and S19 of `docs/design/ios-app-screens.md` are to be replaced accordingly, and the onboarding text is to say to pair this phone with a computer (IO-17).
+- **H-37.** The Mac app's Create Pairing Code sheet is also to show the code as a QR code, and the phone's scanner (the one H-33 builds for room links) is to read it in Add Computer; paste still works (IO-17, IO-23).
 - **H-14.** The phone-only approval is to be removed: `vox computer phone`, the Mac app's Approve Phone… and Phones list, the computer state's phone approvals (field 37), the keyring's phone origin (its fifth element) and `Untrust { person: false }`, their control request, FFI records, proofs and manual text are to be deleted, and the plain grouped guard in `begin_owned_local_trust` is to be restored (IO-17).
 - **H-16.** Withdrawn by amendment 3: the phone is removed as any computer is (ADR-035 CT-16–CT-18), which exists; its branch is not merged (IO-17).
 
@@ -481,7 +482,7 @@ option he chose, IO-19). Each line is one piece of work; its requirement is the 
 
 - **H-20.** A simulator journey drives the chat beta's app against a real scratch daemon, with a mutant for each claim (IO-8).
 - **H-21.** The chat beta reaches testers through a public TestFlight link, after signing, upload, the export-compliance answer and Apple's beta review (IO-7).
-- **H-22.** One physical iPhone spike, SP-3, is to report cellular through the public anchor, network moves, lock and unlock, NAT64, that no local-network prompt appears, and the app's size, memory and battery cost (IO-8).
+- **H-22.** One physical iPhone spike, SP-3, is to report cellular through the public anchor, network moves, lock and unlock, NAT64, that no local-network prompt appears, scanning a Mac's pairing code (H-37) *(amended, amendment 3)*, and the app's size, memory and battery cost (IO-8).
 - **H-23.** Removed by amendment 1: no Apple push (IO-10).
 - **H-24.** The simulator journey is extended to Sessions and computers: through the app's UI it pairs with a scratch daemon's computer, shows the group in My Computers, approves an agent Session's step and removes that computer; it blocks final v0.5.0 (IO-8, IO-17).
 - **H-25.** Final v0.5.0, with Sessions, reaches testers through TestFlight (IO-7, IO-19).
@@ -708,9 +709,10 @@ through H-26. No requirement is added or removed.
 
 ## Amendment 3 (2026-12-10): the phone is a computer
 
-*(Proposed 2026-12-10, amendment 3, from the decider's answers of 2026-12-10. Not yet accepted;
-acceptance remains the decider's decision. Where he typed words they are quoted; otherwise the
-option he chose is described. Nothing is built.)* Each amended place is marked where it stands.
+*(Added 2026-12-10, amendment 3, from the decider's answers of 2026-12-10, and accepted by him on
+2026-12-11 by question form (the option he chose: "Accept. This is what I meant."). Where he typed
+words they are quoted; otherwise the option he chose is described. Nothing is built.)* Each
+amended place is marked where it stands.
 
 ### (a) What was found
 
@@ -772,15 +774,19 @@ option he chose is described. Nothing is built.)* Each amended place is marked w
    (IO-17). The daemon steps the embedded node lacks beyond starting the layer and its follower
    are the removal's room review, cancelling a pending pairing and retiring a removed computer
    (H-36).
+5. **The pairing code crosses by QR as well.** On the same form, for "How does the pairing code
+   get from one device to the other?", the option he chose: "The Mac also shows its code as a QR,
+   and the phone scans it". The phone's scanner is the one planned for room links (H-33), and
+   pasting still works (H-37).
 
 ### (b) The rules
 
 IO-17 is replaced; IO-6, IO-13 and IO-24 are amended; IO-25 rulings 4, 5, 6 and 11 are
 withdrawn. Where Amendment 2 describes approving a phone, it is marked; its login account as the
-boundary stands for all computer trust. In "How this ships", part 4 is renamed, H-6, H-14, H-15
-and H-24 are rewritten, H-16 is withdrawn and keeps its number, H-35 and H-36 are added, and H-37
-is put to the decider as its own question, not derived from R29. SP-1's table is marked. The
-table of amendments to other records withdraws the ADR-035/ADR-038 delegation row and
+boundary stands for all computer trust. In "How this ships", part 4 is renamed, H-6, H-14, H-15,
+H-22 and H-24 are rewritten, H-16 is withdrawn and keeps its number, and H-35 to H-37 are added.
+SP-1's table is marked. The table of amendments to other records withdraws the ADR-035/ADR-038
+delegation row and
 the ADR-035 phone-approval row, and gains an ADR-035 Terms row: "a computer is one Vox
 installation's data root and its management identity, hosted by the daemon or by an app that
 embeds the node".
@@ -833,8 +839,8 @@ spike's words are quoted where it observed them.
 
 ### (e) What it costs
 
-1. **More work in v0.5.0:** H-35 and H-36, and the rewritten H-14, H-15 and H-24. H-14's merged
-   phone approval is to be deleted and H-16's branch is not to be merged.
+1. **More work in v0.5.0:** H-35, H-36 and H-37, and the rewritten H-14, H-15 and H-24. H-14's
+   merged phone approval is to be deleted and H-16's branch is not to be merged.
 2. **Each start of the app unlocks a second vault**, the computer's, after the node's: more
    memory and time at start (IO-13).
 3. **A removed phone comes back only by retiring the old group or as a new computer**: it cannot
@@ -870,7 +876,8 @@ spike's words are quoted where it observed them.
 - **H-15. My Computers on the phone** (IO-17).
   - A person can check: in You, My Computers shows the group, each computer's state and this
     computer's name; Create Pairing Code shows this phone's code to copy; Add Computer takes a
-    computer's code by paste, shows the authenticated peer and the policy, and Trust This Computer
+    computer's code by scan (H-37) or paste, shows the authenticated peer and the policy, and Trust
+    This Computer
     approves; Remove removes a computer; a pending pairing can be cancelled, Remove shows the
     removal's room choices, and a removed phone offers Retire. Screens S12, S13 and S19 are to be
     replaced to match, and the onboarding text is to say to pair this phone with a computer, not
@@ -899,3 +906,21 @@ spike's words are quoted where it observed them.
     the phone's personal selection turns the drive step red, and a Remove that does nothing leaves
     the daemon's status in the group.
   - Depends on: H-15, H-19, H-20.
+- **H-37. The Mac shows its pairing code as a QR code, and the phone scans it** (IO-17, IO-23;
+  Amendment 3 (a) item 5).
+  - First, to establish: that a real pairing code fits a QR code that the phone scans from a Mac's
+    screen. If it does not, the sheet shows no QR code and paste remains the way across. Note, from
+    the code's format (`Link::url` in `crates/vox-core/src/node/computer/pairing.rs`): 133 bytes,
+    plus up to eight addresses (`MAX_ENDPOINTS`) and the computer's anchors, in base64url after
+    `vox-computer://`. That is about 460 characters for two IPv4 and two IPv6 addresses and no
+    anchor, and at most about 875 with eight addresses and no anchor, within a byte-mode QR code at
+    error correction M (version 25 holds 997 bytes); each anchor adds its fingerprint and addresses,
+    up to 64 anchors (`MAX_BOOTSTRAP_NODES`). No real code has been measured.
+  - A person can check: the Mac app's Create Pairing Code sheet shows the code as a QR code beside
+    its text; scanning it in the phone's Add Computer fills in the same code, and the review follows
+    as for a pasted code; pasting still works.
+  - Proof: the iOS simulator offers the app no camera, and no QR code can be put before one without
+    a test knob, so the scan is not proved in the simulator journey. It rests on review plus the
+    physical iPhone spike (H-22, SP-3), which is to report it; that spike is not a gate. Pairing
+    by paste is proved in H-24.
+  - Depends on: H-15, H-33.
