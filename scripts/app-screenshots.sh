@@ -206,7 +206,7 @@ swiftc -O -target arm64-apple-macos13.0 -o "$APP/Contents/MacOS/VoxScreens" \
     -lvox_ffi -framework Security -framework SystemConfiguration
 xcrun actool --compile "$APP/Contents/Resources" --platform macosx --minimum-deployment-target 13.0 \
     apps/macos/Vox/Assets.xcassets "$BUILD/theme/VoxTokens.xcassets" >/dev/null
-cp apps/macos/Vox/Fonts/*.otf "$APP/Contents/Resources/"
+cp apps/shared/Fonts/*.otf "$APP/Contents/Resources/"
 cat >"$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

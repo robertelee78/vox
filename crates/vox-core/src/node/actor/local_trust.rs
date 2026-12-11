@@ -26,6 +26,49 @@ impl NodeHandle {
         name: String,
         capability: Capability,
     ) -> Outcome {
+        self.trust_by_daemon(fingerprint, name, capability, None)
+            .await
+    }
+
+    /// Grant a phone approved on this computer read and drive (ADR-057 IO-17), as the daemon's
+    /// own grant: a person's earlier removal of it from this node stands, and so does its alias.
+    /// The entry records, in the same keyring write, the approval's `generation` and whether it
+    /// already held read.
+    pub async fn trust_phone(
+        &self,
+        fingerprint: Digest32,
+        name: String,
+        generation: u64,
+    ) -> Outcome {
+        self.trust_by_daemon(fingerprint, name, Capability::ReadDrive, Some(generation))
+            .await
+    }
+
+    /// Withdraw what a phone approval granted this node (ADR-057 IO-17), as the entry records
+    /// it: back to the read its person had given, or out of the keyring, with the lost drive's
+    /// key turned over as any loss of drive turns it (ADR-029 SC-2b). An entry its person made
+    /// or changed is left alone. Not the person's removal: it leaves nothing that stops a later
+    /// grant.
+    pub async fn withdraw_phone(&self, fingerprint: Digest32) -> Outcome {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .net_tx
+            .send(NetEvent::WithdrawPhone { fingerprint, reply })
+            .await
+            .is_err()
+        {
+            return Outcome::Failed(Fault::Internal);
+        }
+        rx.await.unwrap_or(Outcome::Failed(Fault::Internal))
+    }
+
+    async fn trust_by_daemon(
+        &self,
+        fingerprint: Digest32,
+        name: String,
+        capability: Capability,
+        phone: PhoneGrant,
+    ) -> Outcome {
         let (reply, rx) = oneshot::channel();
         if self
             .net_tx
@@ -33,6 +76,7 @@ impl NodeHandle {
                 fingerprint,
                 name,
                 capability,
+                phone,
                 reply,
             })
             .await
@@ -43,3 +87,7 @@ impl NodeHandle {
         rx.await.unwrap_or(Outcome::Failed(Fault::Internal))
     }
 }
+
+/// A daemon grant to an approved phone: the approval's generation, recorded on the entry in the
+/// grant's own keyring write. `None` for the local trust rule's grants.
+pub(crate) type PhoneGrant = Option<u64>;
