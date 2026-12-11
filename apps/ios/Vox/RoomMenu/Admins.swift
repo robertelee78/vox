@@ -90,7 +90,7 @@ struct Admins: View {
         }
         .interactiveDismissDisabled(working)
         .task {
-            names = await phone.authorNames(room)
+            names = await phone.memberNames(room)
             members = (try? await phone.members(room)) ?? []
             await read(after: nil)
         }
@@ -112,8 +112,9 @@ struct Admins: View {
         Task {
             do {
                 try await phone.acting.setAdmin(room: room, member: member, admin: admin)
-                said = (RoomMenuWords.admin(admin), false)
+                // Said once the list it changed is read again, so what it says and the list agree.
                 await read(after: nil)
+                said = (RoomMenuWords.admin(admin), false)
             } catch {
                 said = (sentence(error), true)
             }

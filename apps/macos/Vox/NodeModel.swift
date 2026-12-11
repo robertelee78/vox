@@ -3260,9 +3260,7 @@ final class NodeModel: ObservableObject {
             guard !Task.isCancelled, me == actor, nodeObservationEpoch == epoch,
                   rooms.contains(where: { $0.id == room }) else { return }
             scheduleUnread(room)
-            report(operation: operation, done: count == 0
-                   ? "No received messages from other members to mark read in this room."
-                   : "Room marked as read.")
+            report(operation: operation, done: RoomMenuWords.markedRead(count))
             await refresh()
         } catch {
             guard me == actor, nodeObservationEpoch == epoch else { return }
@@ -3825,8 +3823,8 @@ final class NodeModel: ObservableObject {
             pendingReadIDs.removeAll()
             readMarkEpoch = nodeObservationEpoch
         }
-        guard case .room(room) = selection, byID[message.id] != nil, message.author != me,
-              !message.owed, let instance = roomInstance else { return }
+        guard case .room(room) = selection, byID[message.id] != nil,
+              ReadRule.marks(message, me: me), let instance = roomInstance else { return }
         let context = ReadContext(room: room, actor: me, instance: instance)
         let mark = ReadMark(context: context, id: message.id)
         guard !marked.contains(mark), !pendingReadIDs.contains(mark) else { return }

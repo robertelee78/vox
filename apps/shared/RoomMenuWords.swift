@@ -8,6 +8,7 @@ import Foundation
 /// The Room menu's titles, as the Mac's menu bar has them (`Commands.swift`).
 enum RoomMenuTitle {
     static let copyLink = "Copy Room Link"
+    static let markRead = "Mark Room as Read"
     static let pause = "Pause…"
     static let resume = "Resume…"
     static let rename = "Rename…"
@@ -98,6 +99,11 @@ enum Retention {
 /// What each Room menu action says (E-5), the Mac's sheets' words.
 enum RoomMenuWords {
     static let linkCopied = "Room link copied."
+    /// What Mark Room as Read came to: `count` received messages marked read.
+    static func markedRead(_ count: UInt64) -> String {
+        count == 0 ? "No received messages from other members to mark read in this room."
+            : "Room marked as read."
+    }
     /// Said wherever a room's link is given out (W-5, R-4).
     static let passphraseApart = "Send the passphrase another way."
     static let renameEffect = "Every member sees the new name, in their sidebar and in every address of the "

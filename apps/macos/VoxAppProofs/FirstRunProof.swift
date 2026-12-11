@@ -2127,6 +2127,16 @@ final class FirstRunProof: XCTestCase {
             }
         }
         try openComputers(computerA)
+        // A phone pairs as a computer (ADR-057 amendment 3, H-14): My Computers offers no phone
+        // approval. Read once the sheet's own Create Pairing Code is shown, so an absence is not
+        // a sheet still drawing.
+        guard present(pairingUI, Key.id("computer-pairing-begin"), timeout: 20,
+                      "My Computers must offer Create Pairing Code") else { return }
+        if locateEverywhere(pairingUI, .showing("Approve Phone")) != nil {
+            keepTree(pairingUI, "My Computers offers Approve Phone…")
+            XCTFail("PRODUCT: My Computers still offers Approve Phone…")
+            throw Product("My Computers still offers Approve Phone…")
+        }
         tap(pairingUI, Key.id("computer-pairing-begin"), "Create an unused invitation")
         guard present(pairingUI, Key.id("computer-pairing-code"), timeout: 20,
                       "an unused invitation must be shown before cancellation") else { return }

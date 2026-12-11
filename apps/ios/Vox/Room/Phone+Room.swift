@@ -38,10 +38,12 @@ extension Phone {
         Task {
             repeat {
                 previewAgain.remove(room)
-                if let page = try? await node?.readRoom(room: room, before: nil),
-                   let newest = page.messages.last(where: \.isConversation) {
-                    latest[room] = newest
-                }
+                // The newest message and the unread state, read together: a row that shows a
+                // message shows the unread state read after it.
+                let page = try? await node?.readRoom(room: room, before: nil)
+                let state = try? await node?.unreadSummary(room: room)
+                if let newest = page?.messages.last(where: \.isConversation) { latest[room] = newest }
+                if let state { unread[room] = state }
             } while previewAgain.contains(room)
             previewing.remove(room)
         }
@@ -71,10 +73,66 @@ extension Phone {
         try await open.readRoom(room: room, before: before)
     }
 
-    /// Post `text` to `room` as this node.
-    func post(_ text: String, to room: String) async throws {
-        try await open.post(room: room, text: text)
+    /// Post `text` to `room` as this node: in reply to the message `re` (in its thread, by the
+    /// one set of reply rules, ADR-057 H-1) when it is not empty; to the members `addressed`
+    /// (whole fingerprints; none addresses the room), urgent when `urgent` (ADR-028 K-4).
+    func post(_ text: String, to room: String, re: String = "", addressed: [String] = [],
+              urgent: Bool = false) async throws {
+        try await open.postMessage(room: room, kind: .say, text: text, re: re, to: addressed,
+                                   urgent: urgent)
         heard(room)
+    }
+
+    /// The messages `ids` of `room` were seen (`ReadRule`, apps/shared): marked read (ADR-028 RR-1),
+    /// then the room's unread state is read again for its row.
+    func markRead(_ room: String, _ ids: [String]) async throws {
+        try await open.markRead(room: room, ids: ids)
+        unread[room] = try await open.unreadSummary(room: room)
+    }
+
+    /// The words under this node's own displayed messages `rows` of `room` (R-6): who read each,
+    /// else where it is, by id, read exactly for those messages in the saved `instance` they were
+    /// read from (at most 128 a read).
+    func footers(_ room: String, instance: Data, of rows: [RoomMessage]) async throws -> [String: MessageFooter] {
+        let node = try open
+        let mine = rows.filter { $0.author == fingerprint && !$0.owed }.map(\.id)
+        var out: [String: MessageFooter] = [:]
+        var start = 0
+        while start < mine.count {
+            let ids = Array(mine[start..<min(start + 128, mine.count)])
+            for row in try await node.messageFooters(room: room, instance: instance, ids: ids).rows
+            where row.present {
+                out[row.id] = row
+            }
+            start += 128
+        }
+        return out
+    }
+
+    /// Mark everything received in `room` read (S4's Mark as Read; ADR-028 R-8a): asks and
+    /// Session requests still wait, and trust offers stay offered. Its unread state is read again.
+    func markRoomRead(_ room: String) async throws {
+        _ = try await open.markRoomRead(room: room, node: fingerprint)
+        unread[room] = try await open.unreadSummary(room: room)
+    }
+
+    /// One bounded window of the thread starting at `root` in `room` (its first replies when
+    /// neither cursor is given).
+    /// A continuation (`before`, `after`) gives `instance`, the saved room its cursor came from:
+    /// a room replaced since is refused, as the daemon client refuses it.
+    func thread(_ room: String, root: String, before: String? = nil,
+                after: String? = nil, instance: Data? = nil) async throws -> ThreadWindow {
+        try await open.threadPage(room: room, root: root, instance: instance, before: before, after: after)
+    }
+
+    /// The thread's starting message, by its id alone; nil when it is not held or readable.
+    func threadRoot(_ room: String, root: String) async throws -> RoomMessage? {
+        try await open.threadRoot(room: room, root: root)
+    }
+
+    /// The members of `room`, with this node's names for them: whom the composer can address.
+    func roster(_ room: String) async throws -> [Member] {
+        try await open.roster(room: room)
     }
 
     /// Trust `fingerprint` as `alias`, read only (IO-25 ruling 4). A keyring change: with

@@ -40,24 +40,38 @@ extension Phone {
 
     /// The room's members, as the node's roster has them now.
     func members(_ room: String) async throws -> [String] {
-        try await acting.roomPauseCapture(room: room).members()
+        try await roster(room).map(\.fingerprint)
     }
 
-    /// A member as the Room menu names them: this node, else the name its messages in `room`
-    /// carry, else its fingerprint.
+    /// A member as the Room menu names them: this node, else by `names` (`memberNames`), else its
+    /// fingerprint.
     func memberName(_ fingerprint: String, names: [String: String]) -> String {
         if fingerprint == self.fingerprint { return "\(name ?? "this node") (you)" }
         return names[fingerprint] ?? fingerprint
     }
 
-    /// The names the room's newest messages give their authors.
-    func authorNames(_ room: String) async -> [String: String] {
-        guard let page = try? await node?.readRoom(room: room, before: nil) else { return [:] }
-        var names: [String: String] = [:]
-        for message in page.messages where !message.authorName.isEmpty {
-            names[message.author] = message.authorName
-        }
-        return names
+    /// Each member of `room` as the Mac's inspector names it (ADR-028 K-3): the person's alias for
+    /// it; else the name it presents, with its fingerprint's start; else that start alone. Empty
+    /// when the roster cannot be read: every member is then named by its whole fingerprint.
+    func memberNames(_ room: String) async -> [String: String] {
+        guard let members = try? await roster(room) else { return [:] }
+        return Dictionary(members.map { ($0.fingerprint, Self.shown($0)) }) { first, _ in first }
+    }
+
+    /// `member`'s name as the inspector shows it.
+    static func shown(_ member: Member) -> String {
+        let start = String(member.fingerprint.prefix(12))
+        if !member.name.isEmpty { return member.name }
+        return member.presentedName.isEmpty ? start : "\(member.presentedName) · \(start)"
+    }
+
+    /// Mark everything received in `room` read (the Room menu's Mark Room as Read; ADR-028 R-8a),
+    /// and read its unread state again: what it came to, in the Mac's words.
+    func markRoomReadSaying(_ room: String) async throws -> String {
+        let node = try acting
+        let count = try await node.markRoomRead(room: room, node: fingerprint)
+        unread[room] = try await node.unreadSummary(room: room)
+        return RoomMenuWords.markedRead(count)
     }
 
     /// Leave `room`, as an ordinary leave does (ADR-023 RL-8.1), or end it for everyone.

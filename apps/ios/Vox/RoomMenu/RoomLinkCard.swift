@@ -10,9 +10,18 @@ import UIKit
 struct RoomLinkCard: View {
     @ObservedObject var phone: Phone
     let room: String
+    @ObservedObject private var links = RoomLinks.shared
     @State private var link: RoomLink?
     @State private var failure: String?
     @State private var said: String?
+
+    /// What the link is read again on: the room, the node opening again (its routes and port may
+    /// be new) and the room's anchors changing.
+    private struct Read: Equatable {
+        let room: String
+        let generation: Int
+        let anchors: Int
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
@@ -49,10 +58,16 @@ struct RoomLinkCard: View {
         .padding(Space.s12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardOutline()
-        .task(id: room) {
+        .task(id: Read(room: room, generation: phone.generation, anchors: links.revision[room, default: 0])) {
+            // Nothing stale is offered while the link is read again; a read the next one
+            // replaced (its task cancelled) shows nothing.
+            (link, failure, said) = (nil, nil, nil)
             do {
-                link = try await phone.acting.link(room: room)
+                let read = try await phone.acting.link(room: room)
+                guard !Task.isCancelled else { return }
+                link = read
             } catch {
+                guard !Task.isCancelled else { return }
                 failure = sentence(error)
             }
         }
@@ -66,6 +81,15 @@ struct RoomLinkCard: View {
               let drawn = CIContext().createCGImage(image, from: image.extent) else { return nil }
         return UIImage(cgImage: drawn)
     }
+}
+
+/// Moves each time a room's anchors are changed on this phone: a link shown for it is read again,
+/// since the routes it carries changed.
+@MainActor final class RoomLinks: ObservableObject {
+    static let shared = RoomLinks()
+    @Published private(set) var revision: [String: Int] = [:]
+
+    func changed(_ room: String) { revision[room, default: 0] += 1 }
 }
 
 /// The rooms this phone created since the app opened: each opens with its link at the top of

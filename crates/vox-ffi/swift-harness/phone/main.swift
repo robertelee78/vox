@@ -74,7 +74,7 @@ do {
     say("PID \(getpid())")
     if args[2] == "relaunch" {
         let room = args[3]
-        let node = try await VoxNodeProfile.start(dataDir: dataDir, listen: listen)
+        let node = try await VoxNodeProfile.start(dataDir: dataDir, computerName: "phone", listen: listen)
         say("FP \(node.fingerprint())")
         say("ROOMS \(room) \(try await settled(node, room))")
         say("READ " + (try await page(node, room)).joined(separator: "|"))
@@ -86,7 +86,7 @@ do {
 
     // Setup: the person's identity passphrase is remembered, and the node made from it.
     try VoxNodeProfile.remember(identityPassphrase: Data("phone identity".utf8))
-    let node = try await VoxNodeProfile.start(dataDir: dataDir, listen: listen)
+    let node = try await VoxNodeProfile.start(dataDir: dataDir, computerName: "phone", listen: listen)
     say("FP \(node.fingerprint())")
     say(try attrs(dataDir))
     let files = FileManager.default.enumerator(at: dataDir, includingPropertiesForKeys: nil)!
@@ -133,7 +133,7 @@ do {
     // is given. Said first, so that whatever the node does from here is after the unlock.
     _ = readLine()
     say("UNLOCKING")
-    let again = try await VoxNodeProfile.start(dataDir: dataDir, listen: listen)
+    let again = try await VoxNodeProfile.start(dataDir: dataDir, computerName: "phone", listen: listen)
     say("ROOMS \(room) \(try await settled(again, room)) \(closed) \(try await settled(again, closed))")
     var texts = try await page(again, room)
     while !texts.contains("posted while locked") {

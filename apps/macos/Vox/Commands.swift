@@ -80,7 +80,7 @@ extension VoxAction {
             VoxAction("Room", RoomMenuTitle.copyLink, "l", enabled: inRoom) {
                 Task { await node?.copyRoomLink() }
             },
-            VoxAction("Room", "Mark Room as Read", "u", [.command, .shift],
+            VoxAction("Room", RoomMenuTitle.markRead, "u", [.command, .shift],
                       enabled: inRoom && !inSession && node?.progress(of: "mark-room-read") == nil) {
                 guard let node, let room = readRoom, let actor = readActor, let epoch = readEpoch,
                       node.acceptsObservation(epoch, actor: actor) else { return }

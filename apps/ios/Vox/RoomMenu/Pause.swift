@@ -20,6 +20,11 @@ struct Pause: View {
     @State private var failure: String?
     @State private var loading = false
     @State private var working = false
+    /// The node generation the capture was taken under (`Phone.generation`).
+    @State private var capturedAt: Int?
+    /// The change under way; a change or read begun under an older one shows nothing.
+    @State private var action = UUID()
+    @State private var statusEpoch = UUID()
     @Environment(\.dismiss) private var dismiss
 
     private func name(_ fingerprint: String) -> String { phone.memberName(fingerprint, names: names) }
@@ -40,10 +45,10 @@ struct Pause: View {
                     if !members.isEmpty {
                         Button("All \(members.count) captured nodes") { selected = Set(members) }
                             .buttonStyle(VoxButtonStyle())
-                            .disabled(working || capture == nil)
+                            .disabled(working || !current)
                         Button("None") { selected = [] }
                             .buttonStyle(VoxButtonStyle())
-                            .disabled(working || capture == nil)
+                            .disabled(working || !current)
                         Text("\(selected.count) selected").secondaryText()
                         ForEach(members, id: \.self) { member in
                             VStack(alignment: .leading, spacing: Space.s4) {
@@ -51,7 +56,7 @@ struct Pause: View {
                                     get: { selected.contains(member) },
                                     set: { if $0 { selected.insert(member) } else { selected.remove(member) } }))
                                     .tint(VoxTokens.Colors.textPrimary)
-                                    .disabled(working || capture == nil)
+                                    .disabled(working || !current)
                                     .accessibilityIdentifier("pause-target-\(member)")
                                 Text(stateText(member)).secondaryText()
                                     .accessibilityIdentifier("pause-state-\(member)")
@@ -67,7 +72,7 @@ struct Pause: View {
                     }
                     Button(pausing ? "Pause selected" : "Resume selected") { begin() }
                         .buttonStyle(.voxPrimary)
-                        .disabled(working || loading || capture == nil || selected.isEmpty)
+                        .disabled(working || loading || !current || selected.isEmpty)
                         .accessibilityIdentifier("pause-confirm")
                     if working {
                         HStack(spacing: Space.s8) {
@@ -81,7 +86,7 @@ struct Pause: View {
                         .disabled(working || loading)
                     Button("Refresh state") { Task { await readStates() } }
                         .buttonStyle(VoxButtonStyle())
-                        .disabled(working || capture == nil)
+                        .disabled(working || !current)
                 }
                 .padding(Space.s20)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -98,39 +103,81 @@ struct Pause: View {
             }
         }
         .interactiveDismissDisabled(working)
+        .onChange(of: phone.generation) {
+            guard capture != nil || working else { return }
+            invalidate()
+            failure = RoomMenuWords.pauseChanged
+        }
         .task {
-            names = await phone.authorNames(room)
+            names = await phone.memberNames(room)
             await load()
         }
     }
 
-    /// Capture the room's members now, all selected.
+    /// Capture the room's members now, all selected, under the node as it is open now.
     private func load() async {
         guard !working else { return }
+        invalidate()
         loading = true
         failure = nil
         defer { loading = false }
+        let generation = phone.generation
         do {
             let value = try await phone.acting.roomPauseCapture(room: room)
-            capture = value
+            guard phone.generation == generation, !Task.isCancelled else { return }
+            (capture, capturedAt) = (value, generation)
             members = value.members()
             selected = Set(members)
             (states, stateErrors, outcomes) = ([:], [:], [:])
             await readStates()
         } catch {
-            capture = nil
+            guard phone.generation == generation else { return }
             failure = sentence(error)
         }
     }
 
-    /// Read each captured member's saved pause state; a failure keeps what was last read.
+    /// The node stopped or opened again: its capture and every read or change begun under it are
+    /// over (the Mac's changed-connection state). An outcome still going on says what became of
+    /// it; the person reloads targets before another action.
+    private func invalidate() {
+        if working {
+            for (member, outcome) in outcomes where !outcome.finished {
+                var said = outcome
+                if outcome.phase == "Waiting" {
+                    said.phase = "Not sent: the room or node selection changed"
+                } else if outcome.phase == "Pausing" || outcome.phase == "Resuming" {
+                    said.phase = "Outcome unknown: the room or node selection changed during the request"
+                } else if let state = outcome.state {
+                    said.incomplete = true
+                    said.phase = "\(state.paused ? "Pause" : "Resume") was saved; the room or node selection changed before completion was confirmed"
+                }
+                outcomes[member] = said
+            }
+        }
+        action = UUID()
+        statusEpoch = UUID()
+        working = false
+        capture = nil
+        capturedAt = nil
+    }
+
+    /// Whether `capture` is still the one taken under the open node.
+    private var current: Bool { capture != nil && capturedAt == phone.generation }
+
+    /// Read each captured member's saved pause state; a failure keeps what was last read. A read
+    /// a later change or capture overtook shows nothing.
     private func readStates() async {
-        guard let capture else { return }
+        guard let capture, current, !working else { return }
+        let epoch = UUID()
+        statusEpoch = epoch
         for member in members {
             do {
-                states[member] = try await phone.acting.roomPauseStatus(capture: capture, member: member)
+                let state = try await phone.acting.roomPauseStatus(capture: capture, member: member)
+                guard statusEpoch == epoch, current, !working else { return }
+                states[member] = state
                 stateErrors.removeValue(forKey: member)
             } catch {
+                guard statusEpoch == epoch, current, !working else { return }
                 // Failure never means Resume.
                 stateErrors[member] = sentence(error)
             }
@@ -138,7 +185,7 @@ struct Pause: View {
     }
 
     private func stateText(_ member: String) -> String {
-        let stale = stateErrors[member] != nil || capture == nil
+        let stale = stateErrors[member] != nil || !current
         var words = states[member].map { $0.words(by: name($0.by), stale: stale) }
             ?? "Current pause state not yet read"
         if let error = stateErrors[member] { words += ". State unavailable: \(error)" }
@@ -147,8 +194,11 @@ struct Pause: View {
 
     /// Pause or resume each selected member in turn, each page by page until it is done.
     private func begin() {
-        guard let capture, !working, !selected.isEmpty else { return }
+        guard let capture, current, !working, !selected.isEmpty else { return }
         let targets = members.filter { selected.contains($0) }
+        let token = UUID()
+        action = token
+        statusEpoch = UUID() // Retire any status read begun before this change.
         outcomes = Dictionary(uniqueKeysWithValues: targets.map { ($0, RoomPauseOutcome()) })
         working = true
         failure = nil
@@ -158,10 +208,12 @@ struct Pause: View {
                 outcome.phase = pausing ? "Pausing" : "Resuming"
                 var next: RoomPauseContinuation?
                 while true {
+                    guard action == token, current else { return }
                     outcomes[member] = outcome
                     do {
                         let page = try await phone.acting.roomPauseChange(
                             capture: capture, member: member, paused: pausing, next: next)
+                        guard action == token, current else { return }
                         let done = outcome.take(page, pausing: pausing)
                         if page.delivery == .confirmed, let state = page.state {
                             states[member] = state
@@ -170,6 +222,7 @@ struct Pause: View {
                         next = page.next
                         if done { break }
                     } catch {
+                        guard action == token, current else { return }
                         outcome.failed(error)
                         break
                     }

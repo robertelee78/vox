@@ -1,6 +1,6 @@
-// Room details (S8; ADR-028 R-5, R-7, W-5): the room's retention, its members with their role
-// (creator, admin), and its link with its QR code, Copy and Share…. Opened from the room's title
-// and the Room menu.
+// Room details (S8; ADR-028 R-5, R-7, W-5; K-3, L-4): the room's retention, its members by the
+// person's alias with their trust both ways and their role (creator, admin), and its link with its
+// QR code, Copy and Share…. Opened from the room's title and the Room menu.
 
 import SwiftUI
 
@@ -8,8 +8,9 @@ struct RoomDetails: View {
     @ObservedObject var phone: Phone
     let id: String
     @State private var retention: UInt64?
-    @State private var members: [String] = []
-    @State private var names: [String: String] = [:]
+    /// The roster as last observed, and whose room consent for this node is observed.
+    @State private var members: [Member] = []
+    @State private var inbound: Set<String> = []
     @State private var creator: String?
     @State private var admins: Set<String> = []
     @State private var failure: String?
@@ -27,14 +28,23 @@ struct RoomDetails: View {
                         .accessibilityIdentifier("details-retention")
                 }
                 Text("Members").eyebrow().secondaryText()
-                ForEach(members, id: \.self) { member in
+                ForEach(members, id: \.fingerprint) { member in
                     VStack(alignment: .leading, spacing: Space.s4) {
-                        Text(phone.memberName(member, names: names)).fontWeight(.bold)
-                        if let role = role(member) { Text(role).secondaryText() }
-                        Text(member).font(Theme.mono).secondaryText().textSelection(.enabled)
+                        if member.fingerprint == phone.fingerprint {
+                            Text(phone.memberName(member.fingerprint, names: [:])).fontWeight(.bold)
+                        } else {
+                            // By the person's alias, with its trust both ways in glyph and words
+                            // (K-3, L-4), as the Mac's inspector shows a member.
+                            TrustMark(name: Phone.shown(member),
+                                      trust: Trust.of(inKeyring: !member.name.isEmpty,
+                                                      trustsYou: inbound.contains(member.fingerprint)))
+                        }
+                        if let role = role(member.fingerprint) { Text(role).secondaryText() }
+                        if let waits = member.keyWaits { Text(waits).secondaryText() }
+                        Text(member.fingerprint).font(Theme.mono).secondaryText().textSelection(.enabled)
                     }
                     .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("details-member-\(member)")
+                    .accessibilityIdentifier("details-member-\(member.fingerprint)")
                 }
                 if let failure {
                     StateMark(kind: .danger, words: failure).accessibilityIdentifier("details-failure")
@@ -49,7 +59,7 @@ struct RoomDetails: View {
         .contentSurface()
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: id) { await read() }
+        .task(id: "\(id)/\(phone.generation)") { await read() }
         .refreshable { await read() }
     }
 
@@ -60,22 +70,28 @@ struct RoomDetails: View {
 
     private func read() async {
         failure = nil
-        names = await phone.authorNames(id)
+        let generation = phone.generation
         do {
             let node = try phone.acting
-            retention = try await node.retentionSecs(room: id)
-            members = try await phone.members(id)
+            let kept = try await node.retentionSecs(room: id)
+            let observed = try await node.roomMemberObservation(room: id)
             var after: String?
             var revision: UInt64?
             var found: Set<String> = []
+            var first: String?
             repeat {
                 let page = try await node.adminsPage(room: id, after: after, revision: revision)
-                creator = page.creator
+                first = page.creator
                 found.formUnion(page.members)
                 (after, revision) = (page.next, page.revision)
             } while after != nil
-            admins = found
+            // A read the node stopping or opening again overtook shows nothing.
+            guard phone.generation == generation else { return }
+            (retention, members, inbound) = (kept, observed.members, Set(observed.inbound))
+            (creator, admins) = (first, found)
+            if !observed.failure.isEmpty { failure = asSentence(observed.failure) }
         } catch {
+            guard phone.generation == generation else { return }
             failure = sentence(error)
         }
     }

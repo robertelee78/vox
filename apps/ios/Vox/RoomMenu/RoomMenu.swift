@@ -4,9 +4,9 @@
 // confirmation: the sheet it opens says what it does before it is done, and the node answers or
 // refuses it in its own words.
 //
-// New Room… and Join Room… are on Rooms' + (S4). The Mac's family LAN items are absent (ADR-057
-// IO-20); its items that act on what is on the screen (Reply in Thread, Send Urgent, Approve and
-// Reject Request) are controls in place.
+// Mark Room as Read is in it, as in the Mac's (S21). New Room… and Join Room… are on Rooms' +
+// (S4). The Mac's family LAN items are absent (ADR-057 IO-20); its items that act on what is on
+// the screen (Reply in Thread, Send Urgent, Approve and Reject Request) are controls in place.
 
 import SwiftUI
 import UIKit
@@ -67,6 +67,8 @@ private struct RoomMenu: ViewModifier {
                             .accessibilityIdentifier("menu-details")
                         Button(RoomMenuTitle.copyLink) { copyLink() }
                             .accessibilityIdentifier("menu-copy-link")
+                        Button(RoomMenuTitle.markRead) { markRead() }
+                            .accessibilityIdentifier("menu-mark-read")
                         item(.pause, RoomMenuTitle.pause)
                         item(.resume, RoomMenuTitle.resume)
                         item(.rename, RoomMenuTitle.rename)
@@ -100,9 +102,9 @@ private struct RoomMenu: ViewModifier {
                     case .anchors:
                         Anchors(phone: phone, room: room)
                     case .leave:
-                        Leave(phone: phone, room: room) { leftRoom() }
+                        Leave(phone: phone, room: room, name: name) { leftRoom() }
                     case .end:
-                        End(phone: phone, room: room) { leftRoom() }
+                        End(phone: phone, room: room, name: name) { leftRoom() }
                     }
                 }
                 .presentationDetents([.large])
@@ -128,12 +130,27 @@ private struct RoomMenu: ViewModifier {
         path.removeAll { $0 == .room(room) || $0 == .roomDetails(room) }
     }
 
-    /// Copy Room Link (M-21, W-5): the link on the pasteboard, and said so.
-    private func copyLink() {
+    /// Mark Room as Read (the Mac's Room menu; ADR-028 R-8a), said as the Mac says it.
+    private func markRead() {
         said = nil
         Task {
             do {
+                said = Said(words: try await phone.markRoomReadSaying(room), refused: false)
+            } catch {
+                said = Said(words: sentence(error), refused: true)
+            }
+        }
+    }
+
+    /// Copy Room Link (M-21, W-5): the link on the pasteboard, and said so.
+    private func copyLink() {
+        said = nil
+        let generation = phone.generation
+        Task {
+            do {
                 let link = try await phone.acting.link(room: room)
+                // The node stopped or opened again meanwhile: its routes may have changed.
+                guard phone.generation == generation else { return }
                 UIPasteboard.general.string = link.url
                 said = Said(words: [RoomMenuWords.linkCopied, link.note, RoomMenuWords.passphraseApart]
                     .filter { !$0.isEmpty }.joined(separator: " "), refused: false)

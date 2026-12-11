@@ -100,6 +100,7 @@ struct Anchors: View {
         Task {
             do {
                 try await act(phone.acting)
+                RoomLinks.shared.changed(room)
                 await read()
             } catch {
                 problem = sentence(error)

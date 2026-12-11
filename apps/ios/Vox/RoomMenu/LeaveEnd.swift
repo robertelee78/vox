@@ -9,26 +9,31 @@ import SwiftUI
 struct Leave: View {
     @ObservedObject var phone: Phone
     let room: String
+    /// The room's name, said in the confirmation.
+    let name: String
     /// The room is left and the person has read so: back to Rooms.
     let done: () -> Void
     var body: some View {
-        Departure(phone: phone, room: room, ending: false, done: done)
+        Departure(phone: phone, room: room, name: name, ending: false, done: done)
     }
 }
 
 struct End: View {
     @ObservedObject var phone: Phone
     let room: String
+    /// The room's name, said in the confirmation.
+    let name: String
     /// The room is ended and the person has read so: back to Rooms.
     let done: () -> Void
     var body: some View {
-        Departure(phone: phone, room: room, ending: true, done: done)
+        Departure(phone: phone, room: room, name: name, ending: true, done: done)
     }
 }
 
 private struct Departure: View {
     @ObservedObject var phone: Phone
     let room: String
+    let name: String
     let ending: Bool
     let done: () -> Void
     /// End for Everyone only: whether this node may, `nil` while it is checked.
@@ -44,6 +49,9 @@ private struct Departure: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: Space.s16) {
                     Text(ending ? RoomMenuWords.endTitle : RoomMenuWords.leaveTitle).title()
+                    // The confirmation names the room it acts on.
+                    Text("Room: \(name)").fontWeight(.semibold)
+                        .accessibilityIdentifier("departure-room")
                     Text(ending ? RoomMenuWords.endEffect : RoomMenuWords.leaveEffect)
                         .fixedSize(horizontal: false, vertical: true)
                     if ending && !gone {

@@ -2,8 +2,8 @@
 //! IO-14; ADR-014 M-21; screens S20, S21, S22–S25, S29–S31 of `docs/design/ios-app-screens.md`):
 //! one leg of the iPhone app's journey, driven through the app's screen against the real scratch
 //! `vox daemon` of H-7's leg ([`Joined`]) and a real headless anchor (`vox node`), all on loopback
-//! and built from the same commit. The journey calls it after H-7's leg, with the app in H-7's
-//! room.
+//! and built from the same commit. The journey calls it after H-7's leg, with the app on Rooms;
+//! `the_iphone_app_creates_a_room_and_uses_its_menu` calls it alone, after first run.
 //!
 //! What must hold, each a claim with its own assertion and its own mutant:
 //!
@@ -56,7 +56,9 @@ use std::time::{Duration, Instant};
 use vox_core::node::api::Fault;
 
 use super::chat::Joined;
-use super::{ended, lines, said, Daemon, PhoneApp, Proc, Running, Simulator, Watch, TIMEOUT, VOX};
+use super::{
+    hook_done, read_watched, said, start_anchor, Daemon, PhoneApp, Proc, Simulator, Watch, TIMEOUT,
+};
 
 /// The created room's name and passphrase, typed in their own fields.
 const ROOM: &str = "menuroom";
@@ -69,8 +71,8 @@ const YEAR: u64 = 365 * 86_400;
 /// The daemon's Session, opened through its real hook.
 const SESSION: &str = "a31a31a3-0000-4aaa-8bbb-5e55fe550531";
 
-/// The leg. `app` shows H-7's room; `phone_fp` is the phone's node; `joined` is H-7's daemon,
-/// which trusts the phone as "phone"; the anchor's data root is made under `dir`.
+/// The leg. `app` shows Rooms; `phone_fp` is the phone's node; `joined` is H-7's daemon, which
+/// trusts the phone as "phone"; the anchor's data root is made under `dir`.
 pub fn a_person_creates_a_room_and_uses_its_menu(
     app: &mut PhoneApp,
     sim: &Simulator,
@@ -78,16 +80,16 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
     joined: &mut Joined,
     dir: &std::path::Path,
 ) {
-    let watch = anchor(dir);
-    let (anchor_fp, port) = anchor_spec(&watch);
+    let watch: Watch = std::cell::RefCell::default();
+    let (anchor_fp, port) =
+        start_anchor(&watch, &dir.join("menu-anchor"), "the anchor (`vox node`)");
     let pinned = format!("{anchor_fp}@127.0.0.1:{port}");
     let d_fp = joined.daemon_fp.clone();
-    let mut wait = Waits {
+    let wait = Waits {
         watch: &watch,
-        daemon: &mut joined.process,
+        daemon: &joined.process,
     };
     let d = &joined.daemon;
-    app.act("back");
 
     // (1) New Room with the anchor given in the field as `fingerprint@address`. (A host and port
     // alone is resolved by asking the address within one second (`anchor_lookup.rs`), which this
@@ -180,7 +182,7 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         words.starts_with(&format!("The room is now {RENAMED} for every member.")),
         "PRODUCT (2): Rename said {words:?}"
     );
-    mark(app, &mut wait, d, &room, "MARK-renamed");
+    mark(app, &wait, d, &room, "MARK-renamed");
     let (_, list, _) = said(d, &["room", "list"]);
     assert!(
         list.lines().any(|l| {
@@ -203,7 +205,7 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         "PRODUCT (3): Set message retention said {words:?}"
     );
     app.tap("retention-done", "(3) Done");
-    mark(app, &mut wait, d, &room, "MARK-retention");
+    mark(app, &wait, d, &room, "MARK-retention");
     let kept = retention(d, &room);
     assert!(
         kept == YEAR,
@@ -228,7 +230,9 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
             &format!("{claim} the daemon's node"),
         );
         app.tap("pause-confirm", &format!("{claim} confirm"));
-        let outcome = until_said(app, &format!("pause-outcome-{d_fp}"), claim);
+        // Every selected node's change is over once the sheet offers its action again.
+        until_enabled(app, "pause-confirm", claim);
+        let outcome = app.see(&format!("pause-outcome-{d_fp}"), claim);
         let want = if pausing {
             "Pause saved"
         } else {
@@ -327,7 +331,7 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         "PRODUCT (7): the app said the daemon was made an admin, yet its admin list does not name it"
     );
     app.tap("admins-done", "(7) Done");
-    mark(app, &mut wait, d, &room, "MARK-admin");
+    mark(app, &wait, d, &room, "MARK-admin");
     let (_, admins, _) = said(d, &["room", "admin", "list", &room]);
     assert!(
         admins.contains(&d_fp),
@@ -373,7 +377,7 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
     );
     app.tap("membership-review-readmission", "(9) Review Readmission");
     app.tap("membership-confirm", "(9) Readmit");
-    let result = until_said(app, "membership-result", "(9)");
+    let result = app.see("membership-result", "(9) readmitted");
     assert!(
         result.starts_with(&format!("Readmission of {d_fp}")),
         "PRODUCT (9): readmitting the daemon's node said {result:?}"
@@ -497,11 +501,14 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         "CANNOT MEASURE (11): the app had not finished checking who may end the room within {}s",
         TIMEOUT.as_secs()
     );
-    let reason = app.see("end-reason", "(11) why not");
+    // The check is over: what End for Everyone offers and says, read together.
     let confirm = app.ask(serde_json::json!({ "do": "find", "id": "end-confirm", "within": 0 }));
+    let reason = app.ask(serde_json::json!({ "do": "find", "id": "end-reason", "within": 0 }));
+    let reason = reason["label"].as_str().unwrap_or_default().to_owned();
     assert!(
-        reason == "Only this room's creator or an admin can end it for everyone."
-            && confirm["enabled"] == false,
+        confirm["ok"] == true
+            && confirm["enabled"] == false
+            && reason == "Only this room's creator or an admin can end it for everyone.",
         "PRODUCT (11): to an ordinary member End for Everyone must say only the creator or an admin \
          can end it, and not be offered; it says {reason:?}, offered: {}",
         confirm["enabled"]
@@ -529,61 +536,6 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         |(ok, out, _)| *ok && !out.contains(phone_fp),
     );
     eprintln!("(12) left: the daemon's roster no longer names the phone");
-}
-
-/// The headless anchor, running: the one program in the watch.
-fn anchor(dir: &std::path::Path) -> Watch {
-    let root = dir.join("menu-anchor");
-    std::fs::create_dir_all(root.join("cfg")).expect("APPARATUS: make the anchor's root");
-    let mut anchor = Command::new(VOX)
-        .args(["node", "--listen", "127.0.0.1:0"])
-        .env("VOX_DATA_DIR", &root)
-        .env("VOX_CONFIG_DIR", root.join("cfg"))
-        .env_remove("VOX_ROOM")
-        .env_remove("VOX_ANCHORS")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("APPARATUS: could not start vox node");
-    let out = vec![
-        lines(anchor.stdout.take().unwrap()),
-        lines(anchor.stderr.take().unwrap()),
-    ];
-    std::cell::RefCell::new(vec![Running {
-        name: "the anchor (`vox node`)",
-        proc: Proc(anchor),
-        out,
-        said: Vec::new(),
-        unread: false,
-    }])
-}
-
-/// The anchor's fingerprint and UDP port, from the spec it says it serves at.
-fn anchor_spec(watch: &Watch) -> (String, String) {
-    let spec = super::until_shown(
-        watch,
-        "the anchor's spec",
-        || {
-            watch.borrow()[0]
-                .said
-                .iter()
-                .flat_map(|l| l.split_whitespace())
-                .find(|w| w.contains("@/ip4/127.0.0.1/udp/"))
-                .map(str::to_owned)
-        },
-        Option::is_some,
-    )
-    .unwrap_or_default();
-    let (fp, at) = spec.split_once('@').unwrap_or_default();
-    let port: String = at
-        .split("/udp/")
-        .nth(1)
-        .unwrap_or_default()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    (fp.to_owned(), port)
 }
 
 /// The room id a `vox://` link names, base32.
@@ -674,19 +626,18 @@ fn menu(app: &mut PhoneApp, item: &str, step: &str) {
     app.tap(item, step);
 }
 
-/// The words the element `id` shows once it says how an action ended (not "Pausing", "Resuming"
-/// or "Waiting" while it goes on). The app ending is PRODUCT; still going on when this stops
-/// waiting is CANNOT MEASURE.
-fn until_said(app: &mut PhoneApp, id: &str, step: &str) -> String {
+/// Wait until the element `id` is enabled again: what it does is no longer under way. The app
+/// ending is PRODUCT; still under way when this stops waiting is CANNOT MEASURE.
+fn until_enabled(app: &mut PhoneApp, id: &str, step: &str) {
     let until = Instant::now() + TIMEOUT;
     loop {
-        let words = app.see(id, step);
-        if !["Pausing", "Resuming", "Waiting"].contains(&words.as_str()) {
-            return words;
+        let seen = app.on(serde_json::json!({ "do": "find", "id": id }), step);
+        if seen["enabled"] == true {
+            return;
         }
         assert!(
             Instant::now() < until,
-            "CANNOT MEASURE {step}: {id} still said {words:?} after {}s",
+            "CANNOT MEASURE {step}: {id} was still not offered again after {}s",
             TIMEOUT.as_secs()
         );
         std::thread::sleep(Duration::from_millis(500));
@@ -695,7 +646,7 @@ fn until_said(app: &mut PhoneApp, id: &str, step: &str) -> String {
 
 /// The phone posts `marker` in the open room; once the daemon's folded read holds it, the daemon
 /// holds every change the phone made before it.
-fn mark(app: &mut PhoneApp, wait: &mut Waits, d: &Daemon, room: &str, marker: &str) {
+fn mark(app: &mut PhoneApp, wait: &Waits, d: &Daemon, room: &str, marker: &str) {
     app.type_in("composer-field", marker, "a marker");
     app.tap("composer-send", "a marker");
     wait.until(
@@ -724,62 +675,28 @@ fn retention(d: &Daemon, room: &str) -> u64 {
         })
 }
 
-/// A Session of the daemon's node in `room`, opened through its real hook as Claude Code runs it:
-/// with Claude Code's environment for a session a person is at, and none of this process's.
+/// A Session of the daemon's node in `room`, opened through its real hook as Claude Code runs it
+/// at a person's terminal ([`hook_done`]: none of this process's harness reaches it).
 fn session(d: &Daemon, room: &str, dir: &std::path::Path) {
     let work = dir.join("menu-work");
     std::fs::create_dir_all(&work).expect("APPARATUS: make the session's working directory");
-    let transcript = work.join(format!("{SESSION}.jsonl"));
-    std::fs::write(&transcript, "").expect("APPARATUS: make the session's transcript");
-    let payload = serde_json::json!({
-        "session_id": SESSION,
-        "transcript_path": transcript.display().to_string(),
-        "cwd": work.display().to_string(),
-        "permission_mode": "default",
-        "hook_event_name": "UserPromptSubmit",
-        "prompt": "Work while the phone may pause this room.",
-    });
-    let mut hook = d.command(&["agent", "hook", "--node", "default", "--room", room]);
-    for v in [
-        "CLAUDE_CODE_MESSAGING_SOCKET",
-        "CLAUDE_CODE_MESSAGING_TOKEN",
-        "CLAUDE_CODE_SESSION_ID",
-        "CODEX_THREAD_ID",
-        "VOX_SESSION",
-        "VOX_HARNESS",
-        "VOX_OPENCODE_WAKE_SOCKET",
-        "VOX_OPENCODE_WAKE_TOKEN",
-    ] {
-        hook.env_remove(v);
-    }
-    let mut hook = hook
-        .env("CLAUDE_CODE_ENTRYPOINT", "cli")
-        .current_dir(&work)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("APPARATUS: could not start `vox agent hook`");
-    hook.stdin
-        .take()
-        .unwrap()
-        .write_all(payload.to_string().as_bytes())
-        .expect("APPARATUS: could not give the hook its JSON");
-    let hooked = hook
-        .wait_with_output()
-        .expect("APPARATUS: `vox agent hook` did not finish");
-    assert!(
-        hooked.status.success(),
-        "PRODUCT (staging): the UserPromptSubmit hook exited {}: {}",
-        hooked.status,
-        String::from_utf8_lossy(&hooked.stderr)
+    std::fs::write(work.join(format!("{SESSION}.jsonl")), "")
+        .expect("APPARATUS: make the session's transcript");
+    hook_done(
+        d,
+        "default",
+        room,
+        &work,
+        SESSION,
+        "UserPromptSubmit",
+        serde_json::json!({ "prompt": "Work while the phone may pause this room." }),
     );
 }
 
 /// Waits on a daemon read, watching the anchor and H-7's daemon.
 struct Waits<'a> {
     watch: &'a Watch,
-    daemon: &'a mut Proc,
+    daemon: &'a Proc,
 }
 
 impl Waits<'_> {
@@ -787,18 +704,19 @@ impl Waits<'_> {
     /// is PRODUCT (staging); not shown when this stops waiting, every program still running, is
     /// CANNOT MEASURE (ADR-018 §6).
     fn until<T: std::fmt::Debug>(
-        &mut self,
+        &self,
         what: &str,
         mut look: impl FnMut() -> T,
         shown: impl Fn(&T) -> bool,
     ) -> T {
         let until = Instant::now() + TIMEOUT;
         loop {
-            if let Some(why) = ended(self.watch) {
-                panic!("{why} (waiting for {what})");
-            }
-            if let Ok(Some(status)) = self.daemon.0.try_wait() {
-                panic!("PRODUCT (staging): the daemon ended ({status}) while this proof waited for {what}");
+            read_watched(self.watch, what);
+            if let Ok(Some(status)) = self.daemon.0.lock().unwrap().try_wait() {
+                panic!(
+                    "PRODUCT (staging): the daemon ended ({status}) while this proof waited for \
+                     {what}"
+                );
             }
             let seen = look();
             if shown(&seen) {

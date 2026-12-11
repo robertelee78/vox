@@ -40,12 +40,14 @@ public enum VoxNodeProfile {
     ]
 
     /// Start the node on `dataDir` with the remembered identity passphrase, after preparing the
-    /// directory. Creates the identity on first use.
-    public static func start(dataDir: URL, listen: String) async throws -> VoxNode {
+    /// directory. Creates the identity on first use, and the phone's computer named
+    /// `computerName` (the device's name) when it has none (ADR-057 IO-17).
+    public static func start(dataDir: URL, computerName: String, listen: String) async throws -> VoxNode {
         try prepare(dataDir)
         let passphrase = try rememberedIdentityPassphrase()
         defer { passphrase.wipe() }
-        return try await VoxNode.start(dataDir: dataDir.path, passphrase: passphrase, listen: listen)
+        return try await VoxNode.start(dataDir: dataDir.path, computerName: computerName,
+                                       passphrase: passphrase, listen: listen)
     }
 
     /// Make `dir` the node's profile directory: kept out of device backups, and of the Complete

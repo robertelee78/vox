@@ -62,6 +62,7 @@ struct Membership: View {
                     } else {
                         Text(RoomMenuWords.membershipConfirm(readmit: readmit, room: name))
                             .fontWeight(.semibold)
+                        if let named = names[member] { Text(named).fontWeight(.semibold) }
                         Text(member).font(Theme.mono).textSelection(.enabled)
                         Text(RoomMenuWords.membershipWho(readmit: readmit))
                             .fixedSize(horizontal: false, vertical: true)
@@ -94,7 +95,7 @@ struct Membership: View {
         }
         .interactiveDismissDisabled(working)
         .task {
-            names = await phone.authorNames(room)
+            names = await phone.memberNames(room)
             do { members = try await phone.members(room) } catch { failure = sentence(error) }
         }
     }
@@ -111,9 +112,10 @@ struct Membership: View {
                 } else {
                     try await node.removeRoomMember(room: room, member: target)
                 }
-                result = RoomMenuWords.membershipApplied(readmit: restoring, member: target, room: name, id: room)
-                confirming = false
+                // Said once the roster is read again, so what it says and the list agree.
                 members = (try? await phone.members(room)) ?? members
+                confirming = false
+                result = RoomMenuWords.membershipApplied(readmit: restoring, member: target, room: name, id: room)
             } catch {
                 result = RoomMenuWords.membershipFailed(readmit: restoring, member: target, room: name,
                                                         id: room, why: sentence(error))

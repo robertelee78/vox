@@ -656,12 +656,11 @@ private struct RoomRow: View {
     private var unread: Int { room.addressed + room.new }
     private var waits: Bool { room.need == .needsYou }
     /// The badge's number: what is unread, else what waits.
-    private var count: Int { unread > 0 ? unread : room.waiting + room.offered }
+    private var count: Int { RoomMarks.badge(unread: unread, waiting: room.waiting + room.offered) }
 
     /// MK-1: the mark supplements the count. A trust offer alone is not an addressed message.
     private var attention: String? {
-        if room.waiting > 0 || (room.addressed > 0 && room.urgent > 0) { return "@!" }
-        return room.addressed > 0 ? "@" : nil
+        RoomMarks.mark(addressed: room.addressed, urgent: room.urgent, waiting: room.waiting)
     }
 
     private var preview: String {
@@ -2236,10 +2235,7 @@ private struct RoomTimelineView: View {
                                    _ scroller: ScrollViewProxy, _ why: String) {
         if rowFrames != frames { rowFrames = frames }
         let bounds = CGRect(origin: .zero, size: size)
-        let visible = Set(frames.compactMap { id, frame in
-            let shown = frame.intersection(bounds)
-            return !shown.isNull && shown.height * 2 >= frame.height ? id : nil
-        })
+        let visible = ReadRule.seen(frames, in: bounds)
         if inView != visible { inView = visible }
         model.threadRootsVisible(in: room, ids: visible)
         let tail = model.timelineItems.suffix(3).map { item in
@@ -3269,7 +3265,7 @@ private struct ThreadSummaryLine: View {
         VStack(alignment: .leading, spacing: Space.s4) {
             if let summary = model.threadSummaries[message.id], summary.replyCount > 0 {
                 Button { model.showThread(message) } label: {
-                    Text("\(summary.replyCount) \(summary.replyCount == 1 ? "reply" : "replies") · \(authors(summary)) · \(TimelineTime.short(summary.lastReplyMillis))")
+                    Text(summary.words)
                         .caption().fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
@@ -3301,11 +3297,6 @@ private struct ThreadSummaryLine: View {
                 }
             }
         }
-    }
-
-    private func authors(_ summary: ThreadSummary) -> String {
-        let names = summary.authors.map { $0.name.isEmpty ? String($0.fingerprint.prefix(12)) : $0.name }
-        return names.joined(separator: ", ") + (summary.nextAuthor == nil ? "" : ", …")
     }
 }
 

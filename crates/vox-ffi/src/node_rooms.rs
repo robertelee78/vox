@@ -17,9 +17,9 @@ use vox_core::node::ipc::{IpcClient, NodeSocket};
 use vox_core::node::link::b32_encode;
 
 use crate::client::{
-    retention, room_menu, FfiStepRetention, Passphrase, RoomAdmins, RoomAnchorConfiguration,
-    RoomAnchorEndpoint, RoomLink, RoomLinkPreview, RoomPauseContinuation, RoomPausePage,
-    RoomPauseSelection, RoomPauseState,
+    member_observation_of, retention, room_menu, snap_on, FfiStepRetention, Passphrase, RoomAdmins,
+    RoomAnchorConfiguration, RoomAnchorEndpoint, RoomLink, RoomLinkPreview, RoomMemberObservation,
+    RoomPauseContinuation, RoomPausePage, RoomPauseSelection, RoomPauseState,
 };
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
@@ -60,7 +60,7 @@ impl VoxNode {
         &self,
         input: String,
     ) -> Result<Vec<RoomAnchorEndpoint>, VoxError> {
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             let anchors = node.resolve_anchor_choices(&input).await.map_err(failed)?;
             Ok(crate::client::anchor_endpoints(&anchors))
@@ -78,7 +78,7 @@ impl VoxNode {
         anchors: Vec<RoomAnchorEndpoint>,
     ) -> Result<RoomLinkPreview, VoxError> {
         let anchors = crate::client::pinned_anchor_set(anchors)?;
-        let node = self.node.clone();
+        let node = self.node()?;
         let me = self.me()?;
         self.on_node(async move { room_menu::link_preview(&mut asking(&node)?, anchors, me).await })
             .await
@@ -96,7 +96,7 @@ impl VoxNode {
         anchors: Vec<RoomAnchorEndpoint>,
     ) -> Result<String, VoxError> {
         let anchors = crate::client::pinned_anchor_set(anchors)?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             room_menu::create(&mut asking(&node)?, name, &passphrase, anchors).await
         })
@@ -109,7 +109,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal (a closed room, or no address to put in it).
     pub async fn link(&self, room: String) -> Result<RoomLink, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { room_menu::link(&mut asking(&node)?, channel_id).await })
             .await
     }
@@ -121,7 +121,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal in its own words.
     pub async fn rename_room(&self, room: String, name: String) -> Result<String, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { room_menu::rename(&mut asking(&node)?, channel_id, name).await })
             .await
     }
@@ -133,7 +133,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal.
     pub async fn set_retention(&self, room: String, ttl_secs: u64) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             room_menu::set_retention(&mut asking(&node)?, channel_id, ttl_secs).await
         })
@@ -146,7 +146,7 @@ impl VoxNode {
     /// A malformed id, a choice above the room cap by a member, or the node's refusal.
     pub async fn set_step_retention(&self, room: String, seconds: u64) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             room_menu::set_step_retention(&mut asking(&node)?, channel_id, seconds).await
         })
@@ -160,10 +160,9 @@ impl VoxNode {
     /// A malformed id, the room preparing or not open.
     pub async fn retention_secs(&self, room: String) -> Result<u64, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
-            let reply = retention::snapshot(&mut asking(&node)?).await?;
-            retention::retention_secs(retention::open_room(&reply, channel_id)?.0)
+            retention::retention_secs(snap_on(&mut asking(&node)?, channel_id).await?.0)
         })
         .await
     }
@@ -175,12 +174,28 @@ impl VoxNode {
     /// A malformed id, the room preparing or not open.
     pub async fn step_retention(&self, room: String) -> Result<FfiStepRetention, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
-            let reply = retention::snapshot(&mut asking(&node)?).await?;
-            retention::step_retention(retention::open_room(&reply, channel_id)?.0)
+            retention::step_retention(snap_on(&mut asking(&node)?, channel_id).await?.0)
         })
         .await
+    }
+
+    /// The room's roster with this node's names for its members, whose room consent for this
+    /// node is observed, and their key status, from one room publication, as
+    /// [`crate::VoxClient::room_member_observation`] reads it: what Room details shows of each
+    /// member, by the person's alias, with its trust both ways (ADR-028 K-3, L-4; ADR-057 H-31).
+    ///
+    /// # Errors
+    /// A malformed id, or the node's refusal.
+    pub async fn room_member_observation(
+        &self,
+        room: String,
+    ) -> Result<RoomMemberObservation, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let node = self.node()?;
+        self.on_node(async move { member_observation_of(&mut asking(&node)?, channel_id).await })
+            .await
     }
 
     /// Make `member` an admin of `room`, or (`admin` false) take it back; its creator only.
@@ -194,7 +209,7 @@ impl VoxNode {
         admin: bool,
     ) -> Result<(), VoxError> {
         let (channel_id, member) = (digest(&room, "room id")?, input_fingerprint(&member)?);
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             room_menu::set_admin(&mut asking(&node)?, channel_id, member, admin).await
         })
@@ -213,7 +228,7 @@ impl VoxNode {
     ) -> Result<RoomAdmins, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let after = after.map(|v| digest(&v, "admin cursor")).transpose()?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             room_menu::admins_page(&mut asking(&node)?, channel_id, after, revision).await
         })
@@ -230,7 +245,7 @@ impl VoxNode {
     ) -> Result<RoomAnchorConfiguration, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let me = self.me()?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             room_menu::anchor_configuration(&mut asking(&node)?, channel_id, me).await
         })
@@ -244,7 +259,7 @@ impl VoxNode {
     /// Malformed input, a closed room, or the node's refusal.
     pub async fn add_room_anchor_pinned(&self, room: String, spec: String) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             room_menu::add_anchor_pinned(&mut asking(&node)?, channel_id, spec).await
         })
@@ -262,7 +277,7 @@ impl VoxNode {
     ) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
         let remove = input_fingerprint(&fingerprint)?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             room_menu::remove_anchor(&mut asking(&node)?, channel_id, remove).await
         })
@@ -277,7 +292,7 @@ impl VoxNode {
     pub async fn remove_room_member(&self, room: String, member: String) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
         let member = digest(&member, "member fingerprint")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             room_menu::remove_member(&mut asking(&node)?, channel_id, member).await
         })
@@ -292,7 +307,7 @@ impl VoxNode {
     pub async fn readmit_room_member(&self, room: String, member: String) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
         let member = digest(&member, "member fingerprint")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             room_menu::readmit_member(&mut asking(&node)?, channel_id, member).await
         })
@@ -308,7 +323,7 @@ impl VoxNode {
         room: String,
     ) -> Result<Arc<RoomPauseSelection>, VoxError> {
         let room = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             let selected = vox_core::node::room_pause::capture(&socket(&node)?, room)
                 .await
@@ -329,7 +344,7 @@ impl VoxNode {
         member: String,
     ) -> Result<RoomPauseState, VoxError> {
         let peer = room_menu::pause_target(&capture, &member)?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { room_menu::pause_status(&socket(&node)?, &capture, peer).await })
             .await
     }
@@ -350,7 +365,7 @@ impl VoxNode {
     ) -> Result<RoomPausePage, VoxError> {
         let peer = input_fingerprint(&member)?;
         let continuation = room_menu::pause_continuation(&capture, peer, paused, next)?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             Ok(room_menu::pause_change(&socket(&node)?, capture, peer, paused, continuation).await)
         })
@@ -365,7 +380,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal.
     pub async fn leave(&self, room: String) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { room_menu::leave(&mut asking(&node)?, channel_id).await })
             .await
     }
@@ -376,7 +391,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal.
     pub async fn end(&self, room: String) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { room_menu::end(&mut asking(&node)?, channel_id).await })
             .await
     }
@@ -388,7 +403,7 @@ impl VoxNode {
     /// # Errors
     /// The node could not be asked.
     pub async fn leave_every_room(&self) -> Result<Vec<RoomDeparture>, VoxError> {
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             let mut asked = asking(&node)?;
             let mut left = Vec::new();
@@ -420,9 +435,9 @@ impl VoxNode {
     /// hidden until one has, then deleted. What `vox status` names as leaving.
     #[must_use]
     pub fn leaving_rooms(&self) -> Vec<RoomDeparture> {
-        self.node
-            .view()
-            .leaving
+        self.node()
+            .map(|node| node.view().leaving)
+            .unwrap_or_default()
             .into_iter()
             .map(|room| RoomDeparture {
                 room: b32_encode(&room.channel_id),
@@ -437,7 +452,7 @@ impl VoxNode {
 impl VoxNode {
     /// This node's identity fingerprint.
     fn me(&self) -> Result<vox_core::hash::Digest32, VoxError> {
-        self.node
+        self.node()?
             .view()
             .identity
             .map(|i| i.fingerprint)

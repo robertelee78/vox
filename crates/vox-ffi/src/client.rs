@@ -1616,9 +1616,26 @@ fn addressed(to: &[String]) -> Result<Addressed, VoxError> {
     Ok((to_fps, sessions))
 }
 
+/// Address `env` to `to` (members' fingerprints, or `<fingerprint>/<session id>`; none: the room)
+/// and mark it `urgent`, as [`VoxClient::post`] and [`crate::VoxNode::post_message`] both post
+/// (ADR-020 4.5, 4.6): the Sessions so addressed, which [`sessions_addressable`] must find open.
+///
+/// # Errors
+/// An addressee that is not a whole fingerprint.
+pub(crate) fn address(
+    env: &mut vox_agentcomms::envelope::Envelope,
+    to: &[String],
+    urgent: bool,
+) -> Result<Vec<(Digest32, String)>, VoxError> {
+    let (to_fps, sessions) = addressed(to)?;
+    env.to = to_fps;
+    env.urgent = urgent;
+    Ok(sessions)
+}
+
 /// Each session addressed is one of its node's open Sessions in the room, or nothing is posted
 /// (TA-5), refused in the words `vox room post` says.
-async fn sessions_addressable(
+pub(crate) async fn sessions_addressable(
     c: &mut IpcClient,
     channel_id: Digest32,
     addressed: &[(Digest32, String)],
@@ -1716,6 +1733,212 @@ async fn exact_session(
         Ok(other) => Err(unexpected(&answered(other)?)),
         Err(e) => Err(listing_failed("the selected Session", e)),
     }
+}
+
+/// Where a drive goes, as this node's open Sessions name it: the Session's node, whether this
+/// node trusts that node, how that node is shown here, and whether its harness is OMP.
+pub(crate) struct DriveTarget {
+    pub(crate) node: Digest32,
+    pub(crate) trusted: bool,
+    shown: String,
+    omp: bool,
+}
+
+/// The open Session `session` of `node` in `channel_id`, to drive it, as [`VoxClient::drive`]
+/// and [`crate::VoxNode::drive`] find it.
+///
+/// # Errors
+/// No open Session with that id, or the node's refusal to list them.
+pub(crate) async fn drive_target(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    node: Digest32,
+    session: &str,
+) -> Result<DriveTarget, VoxError> {
+    let names = names(c).await?;
+    let (sessions, _) = exact_session(c, channel_id, node, session).await?;
+    let row = sessions
+        .into_iter()
+        .find(|s| s.id == session && s.open)
+        .ok_or_else(|| failed("no open Session in this room has that id"))?;
+    Ok(DriveTarget {
+        node: row.node,
+        // This node's own Sessions it drives as their operator (SC-2), over its own socket.
+        trusted: names.contains_key(&row.node) || c.me() == Some(row.node),
+        // The session's node as this node knows it: its alias, or its short fingerprint.
+        shown: names
+            .get(&row.node)
+            .filter(|a| !a.is_empty())
+            .cloned()
+            .unwrap_or_else(|| b32_encode(&row.node).chars().take(12).collect()),
+        omp: row.harness == "omp",
+    })
+}
+
+/// Send `action` to `target`'s Session `session` from the node behind `at`, and say what came
+/// of it (DR-6): the session's node's answer, or why none is known.
+pub(crate) async fn drive_send(
+    at: &NodeSocket,
+    channel_id: Digest32,
+    target: &DriveTarget,
+    session: String,
+    action: vox_agentcomms::drive::Action,
+    operation: String,
+) -> DriveAnswer {
+    use vox_agentcomms::drive::{Action, Request as Drive};
+    use vox_core::node::drive_input::{send, Unsent};
+    let omp_text = target.omp && matches!(&action, Action::Text { .. });
+    // The app gate opens a stream only between nodes that trust each other; a member with drive
+    // trusts the session's node already, since it reads the Session only through that node's
+    // drive key (#543).
+    if !target.trusted {
+        return DriveAnswer {
+            ok: false,
+            said: format!(
+                "you do not trust {}, so you cannot drive or read its Sessions",
+                target.shown
+            ),
+            delivery: DriveDelivery::Unreachable,
+            operation,
+            phase: omp_text.then_some(FfiDrivePhase::Refused),
+        };
+    }
+    let request = Drive {
+        v: 1,
+        session,
+        operation: Some(operation.clone()),
+        action,
+    };
+    match send(at, channel_id, target.node, &request).await {
+        Ok(a) => DriveAnswer {
+            ok: a.ok,
+            said: a.said_to(&target.shown),
+            delivery: if a.code.as_deref() == Some("drive-unknown") {
+                DriveDelivery::NoAnswer
+            } else {
+                DriveDelivery::Answered
+            },
+            operation,
+            phase: if omp_text {
+                Some(match a.code.as_deref() {
+                    Some("drive-queued") => FfiDrivePhase::Queued,
+                    Some("drive-unknown") => FfiDrivePhase::Unconfirmed,
+                    _ => FfiDrivePhase::Refused,
+                })
+            } else {
+                None
+            },
+        },
+        Err(Unsent::Unreachable(said)) => DriveAnswer {
+            ok: false,
+            said,
+            delivery: DriveDelivery::Unreachable,
+            operation,
+            phase: omp_text.then_some(FfiDrivePhase::Refused),
+        },
+        Err(Unsent::NoAnswer(said)) => DriveAnswer {
+            ok: false,
+            said,
+            delivery: DriveDelivery::NoAnswer,
+            operation,
+            phase: omp_text.then_some(FfiDrivePhase::Unconfirmed),
+        },
+    }
+}
+
+/// One indexed page of a room's open Sessions this node may drive, as
+/// [`VoxClient::sessions_open_page`] and [`crate::VoxNode::sessions_open_page`] give it.
+pub(crate) async fn open_sessions_page(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    after: Option<Digest32>,
+) -> Result<FfiSessionsPage, VoxError> {
+    let request = Request::SessionsOpenPage { channel_id, after };
+    let answer = c
+        .session_selection(&request)
+        .await
+        .map_err(|e| listing_failed("a room's open Sessions", e))?;
+    let (sessions, summaries, more) = match answered(answer)? {
+        Frame::SessionsPage {
+            sessions,
+            summaries,
+            more,
+            ..
+        } if sessions.len() == summaries.len() => (sessions, summaries, more),
+        other => return Err(unexpected(&other)),
+    };
+    if sessions
+        .iter()
+        .any(|session| !session.open || !session.can_drive)
+    {
+        return Err(failed(
+            "The node returned a Session outside the live drive selection.",
+        ));
+    }
+    let next = more
+        .then(|| sessions.last().map(|session| session.opening))
+        .flatten();
+    if more && (next.is_none() || next == after) {
+        return Err(failed("The open Session page made no progress."));
+    }
+    let known = Known::of(c).await?;
+    Ok(FfiSessionsPage {
+        sessions: sessions
+            .iter()
+            .zip(&summaries)
+            .map(|(session, summary)| ffi_session(session, summary.as_ref(), &known))
+            .collect(),
+        next: next.as_ref().map(b32_encode),
+    })
+}
+
+/// One page of the Session `session_id` of `node`, the newest before `before`, as
+/// [`VoxClient::session_read`] and [`crate::VoxNode::session_read`] give it. Saved copies of
+/// its files are not looked up here.
+pub(crate) async fn session_read_page(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    node: Digest32,
+    session_id: &str,
+    before: Option<Digest32>,
+) -> Result<FfiSessionRead, VoxError> {
+    use vox_core::node::session_view::{read, OPENING_NOT_RECEIVED};
+    let (sessions, _) = exact_session(c, channel_id, node, session_id).await?;
+    let known = Known::of(c).await?;
+    let (rows, older, instance, gap_revision, gap_status, catching_up) =
+        session_page(c, channel_id, session_id, before).await?;
+    let first_hash = rows.first().map(|r| r.entry_hash);
+    if older > 0 && (first_hash.is_none() || first_hash == before) {
+        return Err(failed("the Session activity page made no progress"));
+    }
+    let first = first_hash.map(|hash| b32_encode(&hash));
+    let r = read(
+        &sessions,
+        rows,
+        session_id,
+        Some(&node),
+        &|s| known.label(s),
+        &known,
+    )
+    .map_err(failed)?;
+    let note = r
+        .hidden
+        .clone()
+        .or_else(|| (r.state == OPENING_NOT_RECEIVED).then(|| OPENING_NOT_RECEIVED.to_owned()));
+    Ok(FfiSessionRead {
+        instance: instance.to_vec(),
+        entries: r
+            .lines
+            .iter()
+            .map(|l| session_entry(l, &HashMap::new()))
+            .collect(),
+        note,
+        gap_revision,
+        gap_status,
+        older,
+        before: first.filter(|_| older > 0),
+        catching_up,
+    })
 }
 
 /// Bound a pause observation to the exact currently authorized Session opening and saved room.
@@ -1909,6 +2132,162 @@ fn file_share(row: vox_core::node::shares::ShareRow) -> FileShare {
         entry: row.entry,
         fetched: row.fetched,
     }
+}
+
+/// A share as it is to be posted: its room, its whole path, its announcement as addressed, and
+/// the Sessions that addresses by node.
+pub(crate) struct ShareDraft {
+    channel_id: Digest32,
+    path: std::path::PathBuf,
+    env: vox_agentcomms::envelope::Envelope,
+    sessions: Vec<(Digest32, String)>,
+}
+
+/// The share [`VoxClient::share`] and [`crate::VoxNode::share`] post, addressed like a message
+/// (ADR-028 F-1): `to` members' fingerprints (empty: the room), a `note` (the message's body;
+/// with none, the node says what is shared), `re` the message it answers, and `urgent`.
+///
+/// # Errors
+/// A path that cannot be read, or a malformed id.
+pub(crate) fn share_draft(
+    room: &str,
+    path: &str,
+    to: &[String],
+    note: &str,
+    re: &str,
+    urgent: bool,
+) -> Result<ShareDraft, VoxError> {
+    let channel_id = digest(room, "room id")?;
+    // The node reads the path: made whole here.
+    let path = std::fs::canonicalize(path).map_err(|e| failed(format!("{path}: {e}")))?;
+    let (to_fps, sessions) = addressed(to)?;
+    if !re.is_empty() {
+        digest(re, "message id")?;
+    }
+    let note = note.trim();
+    let mut env = vox_agentcomms::envelope::Envelope::new(vox_core::node::shares::FILE, note);
+    env.to = to_fps;
+    env.urgent = urgent;
+    env.re = (!re.is_empty()).then(|| re.trim().to_owned());
+    if !note.is_empty() {
+        env.data = serde_json::json!({ "note": note });
+    }
+    Ok(ShareDraft {
+        channel_id,
+        path,
+        env,
+        sessions,
+    })
+}
+
+/// Post `draft` and have the node behind `c` hash and serve it, stopping after `count` fetches
+/// or `for_secs` seconds when either is not 0: what it serves.
+///
+/// # Errors
+/// An addressed Session that is not one, a parent this node cannot read, or the node's refusal.
+pub(crate) async fn share_on(
+    c: &mut IpcClient,
+    mut draft: ShareDraft,
+    count: u64,
+    for_secs: u64,
+) -> Result<FileShare, VoxError> {
+    let channel_id = draft.channel_id;
+    sessions_addressable(c, channel_id, &draft.sessions).await?;
+    // **A share is a post, and follows a post's hop rule** (ADR-020 §9), as `vox share`.
+    crate::reply::apply(
+        &mut draft.env,
+        &mut Parents {
+            client: c,
+            channel_id,
+        },
+        "shared",
+    )
+    .await?;
+    let req = Request::Share {
+        channel_id,
+        path: draft.path.to_string_lossy().into_owned(),
+        envelope: draft.env.to_text(),
+        count,
+        for_secs,
+    };
+    match ask(c, &req).await? {
+        Frame::Shares { shares } => shares
+            .into_iter()
+            .next()
+            .map(file_share)
+            .ok_or_else(|| failed("the vox daemon did not say what it shares")),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// The shares a share list or a share stop (`req`) answers with.
+pub(crate) async fn share_rows(
+    c: &mut IpcClient,
+    req: &Request,
+) -> Result<Vec<FileShare>, VoxError> {
+    match ask(c, req).await? {
+        Frame::Shares { shares } => Ok(shares.into_iter().map(file_share).collect()),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// Pull the file the message `entry` of `room` offers, verified, as `vox room get` does: where
+/// the verified copy is.
+pub(crate) async fn pull_on(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    entry: Digest32,
+) -> Result<String, VoxError> {
+    match ask(c, &Request::Pull { channel_id, entry }).await? {
+        Frame::Pulled { path } => Ok(path),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// Where the pulls a pull-states request (`req`) names stand.
+pub(crate) async fn pull_states_on(
+    c: &mut IpcClient,
+    req: &Request,
+) -> Result<Vec<OfferPull>, VoxError> {
+    use vox_core::node::pulls::PullState as P;
+    match ask(c, req).await? {
+        Frame::PullStates { states } => Ok(states
+            .into_iter()
+            .map(|(entry, state)| OfferPull {
+                entry: b32_encode(&entry),
+                state: match state {
+                    P::Pulling { bytes, of } => PullState::Pulling { bytes, of },
+                    P::Waiting { why } => PullState::Waiting { why },
+                    P::Failed { why } => PullState::Failed { why },
+                },
+            })
+            .collect()),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// What the node at `paths` pulled in `room` and verified, oldest first.
+///
+/// # Errors
+/// More receipts than one reply holds.
+pub(crate) fn pulled_in(
+    paths: &vox_core::node::paths::Paths,
+    channel_id: Digest32,
+) -> Result<Vec<PulledFile>, VoxError> {
+    let mut pulled: Vec<PulledFile> = vox_core::node::pulls::recorded(paths)
+        .filter(|p| p.room == channel_id)
+        .take(65)
+        .map(|p| PulledFile {
+            entry: b32_encode(&p.entry),
+            path: p.path.to_string_lossy().into_owned(),
+            created: p.created_ms / 1_000,
+        })
+        .collect();
+    if pulled.len() > 64 {
+        return Err(failed("this room has more saved copies than one reply holds; read the copies of the displayed entries"));
+    }
+    pulled.sort_by_key(|p| p.created);
+    Ok(pulled)
 }
 
 /// Who reads whom in a room: both directions of trust, off the room's log.
@@ -2468,7 +2847,7 @@ fn not_attached() -> VoxError {
 }
 
 /// Shown, never laid out: a name another party chose.
-fn shown_name(s: &str) -> String {
+pub(crate) fn shown_name(s: &str) -> String {
     vox_agentcomms::envelope::reveal_keeping(s, |_| false)
 }
 
@@ -2773,7 +3152,7 @@ async fn ask(client: &mut IpcClient, req: &Request) -> Result<Frame, VoxError> {
     })?)
 }
 
-async fn done(client: &mut IpcClient, req: &Request) -> Result<(), VoxError> {
+pub(crate) async fn done(client: &mut IpcClient, req: &Request) -> Result<(), VoxError> {
     match ask(client, req).await? {
         Frame::Ok => Ok(()),
         other => Err(unexpected(&other)),
@@ -2834,7 +3213,7 @@ const ROOM_HELD_BYTES: usize =
 /// byte budget still applies, including one complete legal oversized activity.
 const SESSION_WINDOW_ROWS: usize = 128;
 
-async fn room_read_fence(
+pub(crate) async fn room_read_fence(
     client: &mut IpcClient,
     channel_id: Digest32,
 ) -> Result<([u8; 16], Digest32), VoxError> {
@@ -2964,9 +3343,7 @@ impl VoxClient {
     ) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
         let mut env = crate::reply::draft(vox_agentcomms::envelope::SAY, &text, &re)?;
-        let (to_fps, one_session) = addressed(&to)?;
-        env.to = to_fps;
-        env.urgent = urgent;
+        let one_session = address(&mut env, &to, urgent)?;
         on_held!(self, |c| {
             if selected.is_some_and(|(actor, _)| c.me() != Some(actor)) {
                 return Err(failed(
@@ -3171,49 +3548,12 @@ impl VoxClient {
         session_id: String,
         before: Option<Digest32>,
     ) -> Result<FfiSessionRead, VoxError> {
-        use vox_core::node::session_view::{read, OPENING_NOT_RECEIVED};
         let channel_id = digest(&room, "room id")?;
         let node = input_fingerprint(&node)?;
         let (mut page, actor) = on_held!(self, |c| {
             let actor = c.me().ok_or_else(not_attached)?;
-            let (sessions, _) = exact_session(c, channel_id, node, &session_id).await?;
-            let known = Known::of(c).await?;
-            let (rows, older, instance, gap_revision, gap_status, catching_up) =
-                session_page(c, channel_id, &session_id, before).await?;
-            let first_hash = rows.first().map(|r| r.entry_hash);
-            if older > 0 && (first_hash.is_none() || first_hash == before) {
-                return Err(failed("the Session activity page made no progress"));
-            }
-            let first = first_hash.map(|hash| b32_encode(&hash));
-            let r = read(
-                &sessions,
-                rows,
-                &session_id,
-                Some(&node),
-                &|s| known.label(s),
-                &known,
-            )
-            .map_err(failed)?;
-            let note = r.hidden.clone().or_else(|| {
-                (r.state == OPENING_NOT_RECEIVED).then(|| OPENING_NOT_RECEIVED.to_owned())
-            });
-            Ok((
-                FfiSessionRead {
-                    instance: instance.to_vec(),
-                    entries: r
-                        .lines
-                        .iter()
-                        .map(|l| session_entry(l, &HashMap::new()))
-                        .collect(),
-                    note,
-                    gap_revision,
-                    gap_status,
-                    older,
-                    before: first.filter(|_| older > 0),
-                    catching_up,
-                },
-                actor,
-            ))
+            let page = session_read_page(c, channel_id, node, &session_id, before).await?;
+            Ok((page, actor))
         })?;
         self.enrich_session_files(room, actor, &mut page).await?;
         Ok(page)
@@ -3433,13 +3773,7 @@ impl VoxClient {
         VoxError,
     > {
         let channel_id = digest(room, "room id")?;
-        let (reply, names) = on_held!(self, |c| {
-            let names = names(c).await?;
-            let reply = retention::snapshot(c).await?;
-            Ok((reply, names))
-        })?;
-        let (open, me) = retention::open_room(&reply, channel_id)?;
-        Ok((open, names, me))
+        on_held!(self, |c| snap_on(c, channel_id).await)
     }
 
     async fn footers_read(
@@ -3466,108 +3800,380 @@ impl VoxClient {
                     "The acting node changed before reading message footers.",
                 ));
             }
-            let names = names(c).await?;
-            let rows = match ask(
-                c,
-                &Request::Footers {
-                    channel_id,
-                    instance,
-                    entries: entries.clone(),
-                    limit,
-                },
-            )
-            .await?
-            {
-                Frame::Footers {
-                    instance: actual,
-                    rows,
-                } if actual == instance => rows,
-                other => return Err(unexpected(&other)),
-            };
-            if rows.len() != entries.len()
-                || rows
-                    .iter()
-                    .zip(&entries)
-                    .any(|(row, selection)| row.entry != selection.entry)
-            {
-                return Err(failed("The footer response changed the selected messages."));
-            }
-            let mut bytes = rows.len() * 192;
-            let mut named = |members: Vec<Digest32>| -> Result<Vec<String>, VoxError> {
-                let mut out = Vec::with_capacity(members.len());
-                for member in members {
-                    let name = names
-                        .get(&member)
-                        .cloned()
-                        .unwrap_or_else(|| b32_encode(&member));
-                    if name.len() > 1024 {
-                        return Err(failed("A member name exceeds the message-footer limit."));
-                    }
-                    bytes = bytes.saturating_add(name.len());
-                    if bytes > 128 * 1024 {
-                        return Err(failed(
-                            "Message footer names exceed 128 KiB. Select fewer messages.",
-                        ));
-                    }
-                    out.push(name);
-                }
-                out.sort();
-                Ok(out)
-            };
-            let mut rendered = Vec::with_capacity(rows.len());
-            for row in rows {
-                rendered.push(MessageFooter {
-                    id: b32_encode(&row.entry),
-                    present: row.present,
-                    read_by: named(row.read_by)?,
-                    read_after: row.read_after.as_ref().map(b32_encode),
-                    whereabouts: if row.present {
-                        vox_text::read::whereabouts(row.held, row.others)
-                    } else {
-                        String::new()
-                    },
-                    pulled_by: named(row.pulled_by)?,
-                    pulled_after: row.pulled_after,
-                });
-            }
+            let footers = footers_of(c, channel_id, instance, entries, limit).await?;
             if c.me() != Some(actor) {
                 return Err(failed(
                     "The acting node changed while reading message footers.",
                 ));
             }
-            Ok(MessageFooters {
-                instance: instance.to_vec(),
-                rows: rendered,
-            })
+            Ok(footers)
         })
     }
+}
 
-    /// One of the node's marks on its own entries in `room`, from one snapshot: each entry's id
-    /// and the sorted names of the members `pick` lists for it, entries with none left out.
-    async fn own_marks(
-        &self,
-        room: String,
-        pick: fn(vox_core::node::snapshot::OpenRoomSnap) -> Vec<(Digest32, Vec<Digest32>)>,
-    ) -> Result<Vec<(String, Vec<String>)>, VoxError> {
-        let (open, names) = self.open_snap(&room).await?;
-        let name = |fp: &Digest32| {
-            names
-                .get(fp)
-                .cloned()
-                .unwrap_or_else(|| b32_encode(fp).chars().take(12).collect())
-        };
-        Ok(open
-            .map(pick)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, who)| !who.is_empty())
-            .map(|(entry, who)| {
-                let mut names: Vec<String> = who.iter().map(name).collect();
-                names.sort();
-                (b32_encode(&entry), names)
-            })
-            .collect())
+/// The exact footers of the messages `entries` of `channel_id` in its saved instance `instance`,
+/// as the node `c` reaches says them: the daemon's, or the embedded node's own in this process
+/// (ADR-028 R-6; ADR-057 H-7). Names are the node's keyring names.
+pub(crate) async fn footers_of(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    instance: [u8; 16],
+    entries: Vec<vox_core::node::api::FooterSelection>,
+    limit: usize,
+) -> Result<MessageFooters, VoxError> {
+    let names = names(c).await?;
+    let rows = match ask(
+        c,
+        &Request::Footers {
+            channel_id,
+            instance,
+            entries: entries.clone(),
+            limit,
+        },
+    )
+    .await?
+    {
+        Frame::Footers {
+            instance: actual,
+            rows,
+        } if actual == instance => rows,
+        other => return Err(unexpected(&other)),
+    };
+    if rows.len() != entries.len()
+        || rows
+            .iter()
+            .zip(&entries)
+            .any(|(row, selection)| row.entry != selection.entry)
+    {
+        return Err(failed("The footer response changed the selected messages."));
     }
+    let mut bytes = rows.len() * 192;
+    let mut named = |members: Vec<Digest32>| -> Result<Vec<String>, VoxError> {
+        let mut out = Vec::with_capacity(members.len());
+        for member in members {
+            let name = names
+                .get(&member)
+                .cloned()
+                .unwrap_or_else(|| b32_encode(&member));
+            if name.len() > 1024 {
+                return Err(failed("A member name exceeds the message-footer limit."));
+            }
+            bytes = bytes.saturating_add(name.len());
+            if bytes > 128 * 1024 {
+                return Err(failed(
+                    "Message footer names exceed 128 KiB. Select fewer messages.",
+                ));
+            }
+            out.push(name);
+        }
+        out.sort();
+        Ok(out)
+    };
+    let mut rendered = Vec::with_capacity(rows.len());
+    for row in rows {
+        rendered.push(MessageFooter {
+            id: b32_encode(&row.entry),
+            present: row.present,
+            read_by: named(row.read_by)?,
+            read_after: row.read_after.as_ref().map(b32_encode),
+            whereabouts: if row.present {
+                vox_text::read::whereabouts(row.held, row.others)
+            } else {
+                String::new()
+            },
+            pulled_by: named(row.pulled_by)?,
+            pulled_after: row.pulled_after,
+        });
+    }
+    Ok(MessageFooters {
+        instance: instance.to_vec(),
+        rows: rendered,
+    })
+}
+
+/// A room as a node's snapshot holds it (`None` when it is not open), the names the node knows,
+/// and the node's own fingerprint.
+pub(crate) type RoomSnap = (
+    Option<vox_core::node::snapshot::OpenRoomSnap>,
+    HashMap<Digest32, String>,
+    Option<Digest32>,
+);
+
+/// The room `channel_id` as the node behind `c` holds it in its snapshot, as
+/// [`VoxClient::whereabouts`] and [`crate::VoxNode::whereabouts`] read it.
+///
+/// # Errors
+/// The node stopped answering or answered with no state, or the room is preparing.
+pub(crate) async fn snap_on(c: &mut IpcClient, channel_id: Digest32) -> Result<RoomSnap, VoxError> {
+    let names = names(c).await?;
+    let reply = c
+        .exchange(&vox_core::node::snapshot::request_body())
+        .await
+        .map_err(|e| read_interrupted(e, |e| format!("the vox daemon stopped answering: {e}")))?;
+    let Ok(Some(snap)) = vox_core::node::snapshot::NodeSnapshot::from_bytes(&reply) else {
+        return Err(failed(
+            "the vox daemon did not answer with the node's state",
+        ));
+    };
+    if snap
+        .rooms
+        .iter()
+        .any(|r| r.channel_id == channel_id && r.preparing)
+    {
+        return Err(failed(vox_core::node::api::Fault::RoomPreparing.explain()));
+    }
+    Ok((
+        snap.open.into_iter().find(|o| o.channel_id == channel_id),
+        names,
+        snap.me,
+    ))
+}
+
+/// Who has read the node's own recent messages in the room `open` is (ADR-028 R-6), each by the
+/// node's sorted `names` for them (a fingerprint's first 12 characters for one it has none for);
+/// messages nobody has read are left out.
+pub(crate) fn read_by_of(
+    open: Option<vox_core::node::snapshot::OpenRoomSnap>,
+    names: &HashMap<Digest32, String>,
+) -> Vec<ReadBy> {
+    let name = |fp: &Digest32| {
+        names
+            .get(fp)
+            .cloned()
+            .unwrap_or_else(|| b32_encode(fp).chars().take(12).collect())
+    };
+    open.map(|o| o.read_by)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, who)| !who.is_empty())
+        .map(|(entry, who)| {
+            let mut names: Vec<String> = who.iter().map(name).collect();
+            names.sort();
+            ReadBy {
+                id: b32_encode(&entry),
+                names,
+            }
+        })
+        .collect()
+}
+
+/// Where each of the node's (`me`) own recent messages in the room `open` is (ADR-028 R-6), in
+/// the TUI's words.
+pub(crate) fn whereabouts_of(
+    open: Option<vox_core::node::snapshot::OpenRoomSnap>,
+    me: Option<Digest32>,
+) -> Vec<Whereabouts> {
+    let Some(open) = open else {
+        return Vec::new();
+    };
+    let others = open.members.iter().filter(|m| me != Some(**m)).count() as u64;
+    open.held
+        .iter()
+        .map(|(entry, held)| Whereabouts {
+            id: b32_encode(entry),
+            words: vox_text::read::whereabouts(*held, others),
+        })
+        .collect()
+}
+
+/// What the node behind `c` has not read in `channel_id`, counted (ADR-028 R-8).
+pub(crate) async fn unread_summary_on(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+) -> Result<RoomUnread, VoxError> {
+    match ask(c, &Request::UnreadSummary { channel_id }).await? {
+        Frame::UnreadSummary { summary } => Ok(RoomUnread {
+            addressed: summary.addressed,
+            urgent: summary.urgent,
+            new: summary.new,
+            coordination: summary.coordination,
+            first: summary.first.as_ref().map(b32_encode),
+            scan_limited: summary.scan_limited,
+        }),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// The bounded unread rows of `channel_id` on the node behind `c`, rendered.
+pub(crate) async fn unread_on(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+) -> Result<Vec<RoomMessage>, VoxError> {
+    let names = names(c).await?;
+    let me = c.me().map(|f| b32_encode(&f));
+    match ask(c, &Request::Unread { channel_id }).await? {
+        Frame::Rows { rows } => Ok(rows
+            .iter()
+            .map(|r| rendered(r, &names, me.as_deref()))
+            .collect()),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// The request that marks the messages `ids` of `room` read; `None` for none.
+///
+/// # Errors
+/// A malformed id.
+pub(crate) fn mark_read_request(room: &str, ids: &[String]) -> Result<Option<Request>, VoxError> {
+    let channel_id = digest(room, "room id")?;
+    let mut entries = Vec::with_capacity(ids.len());
+    for id in ids {
+        entries.push(digest(id, "message id")?);
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Request::MarkRead {
+        channel_id,
+        entries,
+    }))
+}
+
+/// The acting node and the request that marks the messages `ids` of `room` read in its held
+/// window `instance`.
+///
+/// # Errors
+/// Too many ids, a malformed id, or an instance that is not one.
+pub(crate) fn mark_read_at_request(
+    room: &str,
+    node: &str,
+    instance: Vec<u8>,
+    ids: &[String],
+) -> Result<(Digest32, Request), VoxError> {
+    if ids.len() > ROOM_WINDOW_ROWS {
+        return Err(failed("A held room window may mark at most 128 messages."));
+    }
+    let channel_id = digest(room, "room id")?;
+    let actor = input_fingerprint(node)?;
+    let instance: [u8; 16] = instance
+        .try_into()
+        .map_err(|_| failed("The saved room identity must contain exactly 16 bytes."))?;
+    let entries = ids
+        .iter()
+        .map(|id| digest(id, "message id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((
+        actor,
+        Request::MarkReadAt {
+            channel_id,
+            instance,
+            entries,
+        },
+    ))
+}
+
+/// Send `req` ([`mark_read_at_request`]) as `actor`, the node behind `c`.
+pub(crate) async fn mark_read_at_on(
+    c: &mut IpcClient,
+    actor: Digest32,
+    req: &Request,
+) -> Result<(), VoxError> {
+    if c.me() != Some(actor) {
+        return Err(failed(
+            "The acting node changed before marking this room read.",
+        ));
+    }
+    done(c, req).await
+}
+
+/// Mark what other members wrote in `channel_id` read through one captured arrival head, as
+/// [`VoxClient::mark_room_read`] does: how many were marked.
+pub(crate) async fn mark_room_read_on(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    actor: Digest32,
+) -> Result<u64, VoxError> {
+    if c.me() != Some(actor) {
+        return Err(failed(
+            "The acting node changed before marking this room read.",
+        ));
+    }
+    let head = match ask(c, &Request::ArrivalHead { channel_id }).await? {
+        Frame::ArrivalHead { head } => head,
+        other => return Err(unexpected(&other)),
+    };
+    let mut cursor = HistoryCursor {
+        instance: head.instance,
+        arrival: 0,
+    };
+    let mut marked = 0u64;
+    while cursor.arrival < head.arrival {
+        let (rows, instance, next) = match ask(
+            c,
+            &Request::ArrivalPage {
+                channel_id,
+                after: cursor,
+            },
+        )
+        .await?
+        {
+            Frame::ArrivalPage {
+                rows,
+                instance,
+                next,
+            } => (rows, instance, next),
+            other => return Err(unexpected(&other)),
+        };
+        if instance != head.instance {
+            return Err(failed(
+                "The saved room changed while marking it read. Try again.",
+            ));
+        }
+        let mut last = cursor.arrival;
+        for row in &rows {
+            if row.arrival <= last || row.owed {
+                return Err(failed(
+                    "The room's arrival page did not advance consistently.",
+                ));
+            }
+            last = row.arrival;
+        }
+        if next.is_some_and(|n| {
+            n.instance != head.instance || n.arrival <= cursor.arrival || n.arrival < last
+        }) {
+            return Err(failed(
+                "The room's arrival continuation did not advance consistently.",
+            ));
+        }
+        let mut entries: Vec<_> = rows
+            .iter()
+            .filter(|row| row.arrival <= head.arrival && row.author != actor)
+            .map(|row| row.entry_hash)
+            .collect();
+        entries.sort_unstable();
+        entries.dedup();
+        for page in entries.chunks(vox_core::node::content::MAX_READ_HASHES) {
+            done(
+                c,
+                &Request::MarkReadAt {
+                    channel_id,
+                    instance: head.instance,
+                    entries: page.to_vec(),
+                },
+            )
+            .await?;
+            marked = marked
+                .checked_add(page.len() as u64)
+                .ok_or_else(|| failed("The room's read count is too large."))?;
+        }
+        if last >= head.arrival {
+            break;
+        }
+        let Some(next) = next else { break };
+        cursor = next;
+    }
+    // Validate completion even when the captured room was empty, all rows were
+    // ours, or the final page contained no markable rows.
+    done(
+        c,
+        &Request::MarkReadAt {
+            channel_id,
+            instance: head.instance,
+            entries: Vec::new(),
+        },
+    )
+    .await?;
+    Ok(marked)
 }
 
 #[uniffi::export]
@@ -4065,50 +4671,7 @@ impl VoxClient {
     /// A malformed room id, or the node's refusal.
     pub async fn roster(&self, room: String) -> Result<Vec<Member>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| {
-            let names = names(c).await?;
-            let presented: HashMap<_, _> = c
-                .presented_names()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let software = c.peer_software().await.ok().flatten();
-            let members = match ask(c, &Request::Roster { channel_id }).await? {
-                Frame::Members { members } => members,
-                other => return Err(unexpected(&other)),
-            };
-            let waits: std::collections::HashMap<Digest32, String> =
-                match ask(c, &Request::KeyWaits { channel_id }).await {
-                    Ok(Frame::KeyWaits { waits }) => waits.into_iter().collect(),
-                    _ => std::collections::HashMap::new(),
-                };
-            Ok(members
-                .into_iter()
-                .map(|m| {
-                    let metadata = software
-                        .as_ref()
-                        .and_then(|observation| observation.peer(&m));
-                    Member {
-                        presented_name: presented.get(&m).cloned().unwrap_or_default(),
-                        fingerprint: b32_encode(&m),
-                        name: names.get(&m).cloned().unwrap_or_default(),
-                        key_waits: waits.get(&m).cloned(),
-                        software_release: metadata.and_then(|s| s.application.release.clone()),
-                        software_history_protocol: metadata.map(|s| s.history_protocol),
-                        software_claim_rules: metadata
-                            .and_then(|s| s.application.claim_rules.clone()),
-                        software_observation_supported: software.is_some(),
-                        software_warning: vox_core::node::api::version_warning(
-                            software
-                                .as_ref()
-                                .and_then(|observation| observation.application_release.as_deref()),
-                            metadata.and_then(|s| s.application.release.as_deref()),
-                        ),
-                    }
-                })
-                .collect())
-        })
+        on_held!(self, |c| roster_of(c, channel_id).await)
     }
 
     /// Read roster, reciprocal room consent and key status from one room publication.
@@ -4120,58 +4683,7 @@ impl VoxClient {
         room: String,
     ) -> Result<RoomMemberObservation, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| {
-            let names = names(c).await?;
-            let presented: HashMap<_, _> = c
-                .presented_names()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let software = c.peer_software().await.ok().flatten();
-            let (instance, members, inbound, waits, failure) =
-                match ask(c, &Request::MemberObservation { channel_id }).await? {
-                    Frame::MemberObservation {
-                        instance,
-                        members,
-                        inbound,
-                        waits,
-                        failure,
-                    } => (instance, members, inbound, waits, failure),
-                    other => return Err(unexpected(&other)),
-                };
-            let waits: HashMap<_, _> = waits.into_iter().collect();
-            Ok(RoomMemberObservation {
-                instance: instance.to_vec(),
-                members: members
-                    .into_iter()
-                    .map(|m| {
-                        let metadata = software
-                            .as_ref()
-                            .and_then(|observation| observation.peer(&m));
-                        Member {
-                            presented_name: presented.get(&m).cloned().unwrap_or_default(),
-                            fingerprint: b32_encode(&m),
-                            name: names.get(&m).cloned().unwrap_or_default(),
-                            key_waits: waits.get(&m).cloned(),
-                            software_release: metadata.and_then(|s| s.application.release.clone()),
-                            software_history_protocol: metadata.map(|s| s.history_protocol),
-                            software_claim_rules: metadata
-                                .and_then(|s| s.application.claim_rules.clone()),
-                            software_observation_supported: software.is_some(),
-                            software_warning: vox_core::node::api::version_warning(
-                                software.as_ref().and_then(|observation| {
-                                    observation.application_release.as_deref()
-                                }),
-                                metadata.and_then(|s| s.application.release.as_deref()),
-                            ),
-                        }
-                    })
-                    .collect(),
-                inbound: inbound.iter().map(b32_encode).collect(),
-                failure,
-            })
-        })
+        on_held!(self, |c| member_observation_of(c, channel_id).await)
     }
 
     /// Read one current-member metadata page independently of the message window. A changed
@@ -4559,21 +5071,9 @@ impl VoxClient {
         on_held!(self, |c| {
             let names = names(c).await?;
             let me = c.me().map(|f| b32_encode(&f));
-            match ask(
-                c,
-                &Request::Find {
-                    channel_id,
-                    entries: vec![root],
-                },
-            )
-            .await?
-            {
-                Frame::Rows { rows } => Ok(rows
-                    .iter()
-                    .find(|r| r.entry_hash == root && !r.owed)
-                    .map(|r| rendered(r, &names, me.as_deref()))),
-                other => Err(unexpected(&other)),
-            }
+            Ok(thread_root_row(c, channel_id, root)
+                .await?
+                .map(|r| rendered(&r, &names, me.as_deref())))
         })
     }
 
@@ -4610,47 +5110,19 @@ impl VoxClient {
             .transpose()?;
         on_held!(self, |c| {
             let actor = c.me().ok_or_else(not_attached)?;
-            let (fence, (names, rows, before, after)) = under_fence!(
-                c,
-                channel_id,
-                actor,
-                "The thread changed while reading its page. Try again.",
-                |fence| {
-                    if expected.is_some_and(|instance| instance != fence.0) {
-                        return Err(failed(
-                            "The saved room changed. Open its current thread again.",
-                        ));
-                    }
-                    let names = names(c).await?;
-                    let (rows, before, after) = match ask(
-                        c,
-                        &Request::ThreadPage {
-                            channel_id,
-                            root,
-                            before,
-                            after,
-                        },
-                    )
-                    .await?
-                    {
-                        Frame::ThreadPage {
-                            rows,
-                            before,
-                            after,
-                        } => (rows, before, after),
-                        other => return Err(unexpected(&other)),
-                    };
-                    room_window_bytes(&rows)?;
-                    (names, rows, before, after)
-                }
-            );
+            let names = names(c).await?;
+            let (instance, rows, before, after) =
+                fenced_thread_window(c, channel_id, root, expected, before, after).await?;
+            if c.me() != Some(actor) {
+                return Err(failed(THREAD_CHANGED));
+            }
             let me = b32_encode(&actor);
             Ok(FfiThreadRead {
                 messages: rows
                     .iter()
                     .map(|row| rendered(row, &names, Some(&me)))
                     .collect(),
-                instance: fence.0.to_vec(),
+                instance: instance.to_vec(),
                 before: before.as_ref().map(b32_encode),
                 after: after.as_ref().map(b32_encode),
             })
@@ -5958,50 +6430,8 @@ impl VoxClient {
         count: u64,
         for_secs: u64,
     ) -> Result<FileShare, VoxError> {
-        let channel_id = digest(&room, "room id")?;
-        // The daemon reads the path: made whole here.
-        let path = std::fs::canonicalize(&path).map_err(|e| failed(format!("{path}: {e}")))?;
-        let (to_fps, one_session) = addressed(&to)?;
-        if !re.is_empty() {
-            digest(&re, "message id")?;
-        }
-        // The note is the message's body; with none, the daemon says what is shared.
-        let note = note.trim().to_owned();
-        let mut env = vox_agentcomms::envelope::Envelope::new(vox_core::node::shares::FILE, &note);
-        env.to = to_fps;
-        env.urgent = urgent;
-        env.re = (!re.is_empty()).then(|| re.trim().to_owned());
-        if !note.is_empty() {
-            env.data = serde_json::json!({ "note": note });
-        }
-        on_held!(self, |c| {
-            sessions_addressable(c, channel_id, &one_session).await?;
-            // **A share is a post, and follows a post's hop rule** (ADR-020 §9), as `vox share`.
-            crate::reply::apply(
-                &mut env,
-                &mut Parents {
-                    client: c,
-                    channel_id,
-                },
-                "shared",
-            )
-            .await?;
-            let req = Request::Share {
-                channel_id,
-                path: path.to_string_lossy().into_owned(),
-                envelope: env.to_text(),
-                count,
-                for_secs,
-            };
-            match ask(c, &req).await? {
-                Frame::Shares { shares } => shares
-                    .into_iter()
-                    .next()
-                    .map(file_share)
-                    .ok_or_else(|| failed("the vox daemon did not say what it shares")),
-                other => Err(unexpected(&other)),
-            }
-        })
+        let draft = share_draft(&room, &path, &to, &note, &re, urgent)?;
+        on_held!(self, |c| share_on(c, draft, count, for_secs).await)
     }
 
     /// The Sessions of `room`, oldest opening first (ADR-029; `vox room sessions`). A page the
@@ -6047,45 +6477,7 @@ impl VoxClient {
             .as_deref()
             .map(|id| digest(id, "Session opening"))
             .transpose()?;
-        on_held!(self, |c| {
-            let request = Request::SessionsOpenPage { channel_id, after };
-            let answer = c
-                .session_selection(&request)
-                .await
-                .map_err(|e| listing_failed("a room's open Sessions", e))?;
-            let (sessions, summaries, more) = match answered(answer)? {
-                Frame::SessionsPage {
-                    sessions,
-                    summaries,
-                    more,
-                    ..
-                } if sessions.len() == summaries.len() => (sessions, summaries, more),
-                other => return Err(unexpected(&other)),
-            };
-            if sessions
-                .iter()
-                .any(|session| !session.open || !session.can_drive)
-            {
-                return Err(failed(
-                    "The node returned a Session outside the live drive selection.",
-                ));
-            }
-            let next = more
-                .then(|| sessions.last().map(|session| session.opening))
-                .flatten();
-            if more && (next.is_none() || next == after) {
-                return Err(failed("The open Session page made no progress."));
-            }
-            let known = Known::of(c).await?;
-            Ok(FfiSessionsPage {
-                sessions: sessions
-                    .iter()
-                    .zip(&summaries)
-                    .map(|(session, summary)| ffi_session(session, summary.as_ref(), &known))
-                    .collect(),
-                next: next.as_ref().map(b32_encode),
-            })
-        })
+        on_held!(self, |c| open_sessions_page(c, channel_id, after).await)
     }
 
     /// Exact answerable request count across every current open Session, independent of
@@ -6856,7 +7248,7 @@ impl VoxClient {
         session: String,
         action: DriveAction,
     ) -> Result<DriveAnswer, VoxError> {
-        use vox_agentcomms::drive::{Action, Request as Drive};
+        use vox_agentcomms::drive::Action;
         let channel_id = digest(&room, "room id")?;
         let node = input_fingerprint(&node)?;
         let operation = vox_core::node::drive_input::operation_id().map_err(failed)?;
@@ -6884,28 +7276,15 @@ impl VoxClient {
         };
         let held = Arc::clone(&self.held);
         self.on_rt(async move {
-            let (at, attachment, node, trusted, action, shown, omp_text) = {
+            let (at, attachment, target, action) = {
                 let mut slot = held.lock().await;
                 let h = slot.as_mut().ok_or_else(not_attached)?;
                 h.mend().await?;
-                let names = names(&mut h.client).await?;
-                let (sessions, _) =
-                    exact_session(&mut h.client, channel_id, node, &session).await?;
-                let row = sessions
-                    .into_iter()
-                    .find(|s| s.id == session && s.open)
-                    .ok_or_else(|| failed("no open Session in this room has that id"))?;
-                // This node's own Sessions it drives as their operator (SC-2), over its own socket.
-                let trusted = names.contains_key(&row.node) || h.client.me() == Some(row.node);
-                // The session's node as this node knows it: its alias, or its short fingerprint.
-                let shown = names
-                    .get(&row.node)
-                    .filter(|a| !a.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| b32_encode(&row.node).chars().take(12).collect());
+                let target = drive_target(&mut h.client, channel_id, node, &session).await?;
                 let action = match file {
-                    Some((path, note)) if trusted => {
-                        match start_file_for(&mut h.client, channel_id, row.node, &path, note).await
+                    Some((path, note)) if target.trusted => {
+                        match start_file_for(&mut h.client, channel_id, target.node, &path, note)
+                            .await
                         {
                             Ok(a) => a,
                             Err(said) => {
@@ -6921,77 +7300,13 @@ impl VoxClient {
                     }
                     _ => action,
                 };
-                let omp_text = row.harness == "omp" && matches!(&action, Action::Text { .. });
-                (
-                    h.at.clone(),
-                    Arc::clone(&h.attachment),
-                    row.node,
-                    trusted,
-                    action,
-                    shown,
-                    omp_text,
-                )
+                (h.at.clone(), Arc::clone(&h.attachment), target, action)
             };
-            // The app gate opens a stream only between nodes that trust each other; a member
-            // with drive trusts the session's node already, since it reads the Session only
-            // through that node's drive key (#543).
-            if !trusted {
-                return Ok(DriveAnswer {
-                    ok: false,
-                    said: format!(
-                        "you do not trust {shown}, so you cannot drive or read its Sessions"
-                    ),
-                    delivery: DriveDelivery::Unreachable,
-                    operation: operation.clone(),
-                    phase: omp_text.then_some(FfiDrivePhase::Refused),
-                });
-            }
-            let request = Drive {
-                v: 1,
-                session,
-                operation: Some(operation.clone()),
-                action,
-            };
-            let file_tag = match &request.action {
-                Action::File { tag, .. } => Some(tag.clone()),
+            let file_tag = match &action {
+                Action::File { tag, .. } if target.trusted => Some(tag.clone()),
                 _ => None,
             };
-            let answer =
-                match vox_core::node::drive_input::send(&at, channel_id, node, &request).await {
-                    Ok(a) => DriveAnswer {
-                        ok: a.ok,
-                        said: a.said_to(&shown),
-                        delivery: if a.code.as_deref() == Some("drive-unknown") {
-                            DriveDelivery::NoAnswer
-                        } else {
-                            DriveDelivery::Answered
-                        },
-                        operation: operation.clone(),
-                        phase: if omp_text {
-                            Some(match a.code.as_deref() {
-                                Some("drive-queued") => FfiDrivePhase::Queued,
-                                Some("drive-unknown") => FfiDrivePhase::Unconfirmed,
-                                _ => FfiDrivePhase::Refused,
-                            })
-                        } else {
-                            None
-                        },
-                    },
-                    Err(vox_core::node::drive_input::Unsent::Unreachable(said)) => DriveAnswer {
-                        ok: false,
-                        said,
-                        delivery: DriveDelivery::Unreachable,
-                        operation: operation.clone(),
-                        phase: omp_text.then_some(FfiDrivePhase::Refused),
-                    },
-                    Err(vox_core::node::drive_input::Unsent::NoAnswer(said)) => DriveAnswer {
-                        ok: false,
-                        said,
-                        delivery: DriveDelivery::NoAnswer,
-                        operation: operation.clone(),
-                        phase: omp_text.then_some(FfiDrivePhase::Unconfirmed),
-                    },
-                };
+            let answer = drive_send(&at, channel_id, &target, session, action, operation).await;
             // A file not taken is served to no one, so not served at all.
             if let (Some(tag), false) = (file_tag, answer.ok) {
                 if let Some(h) = held
@@ -7021,13 +7336,8 @@ impl VoxClient {
     /// A malformed id, or the node's refusal.
     pub async fn shares(&self, room: String) -> Result<Vec<FileShare>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(
-            self,
-            |c| match ask(c, &Request::ShareList { channel_id }).await? {
-                Frame::Shares { shares } => Ok(shares.into_iter().map(file_share).collect()),
-                other => Err(unexpected(&other)),
-            }
-        )
+        on_held!(self, |c| share_rows(c, &Request::ShareList { channel_id })
+            .await)
     }
 
     /// Stop this node's shares in `room` that `selector` names: a name, a tag, or a prefix of a
@@ -7045,10 +7355,7 @@ impl VoxClient {
             channel_id,
             selector,
         };
-        on_held!(self, |c| match ask(c, &req).await? {
-            Frame::Shares { shares } => Ok(shares.into_iter().map(file_share).collect()),
-            other => Err(unexpected(&other)),
-        })
+        on_held!(self, |c| share_rows(c, &req).await)
     }
 
     /// This node's decision record, newest first (ADR-028 §7, D-1, D-2): every event it keeps
@@ -7111,10 +7418,7 @@ impl VoxClient {
             let mut c = IpcClient::open_at(&at)
                 .await
                 .map_err(|e| said(&socket, e))?;
-            match ask(&mut c, &Request::Pull { channel_id, entry }).await? {
-                Frame::Pulled { path } => Ok(path),
-                other => Err(unexpected(&other)),
-            }
+            pull_on(&mut c, channel_id, entry).await
         })
         .await
     }
@@ -7126,24 +7430,12 @@ impl VoxClient {
     /// # Errors
     /// No node attached, a malformed id, or the node's refusal.
     pub async fn pull_states(&self, room: String) -> Result<Vec<OfferPull>, VoxError> {
-        use vox_core::node::pulls::PullState as P;
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| {
-            match ask(c, &Request::PullStates { channel_id }).await? {
-                Frame::PullStates { states } => Ok(states
-                    .into_iter()
-                    .map(|(entry, state)| OfferPull {
-                        entry: b32_encode(&entry),
-                        state: match state {
-                            P::Pulling { bytes, of } => PullState::Pulling { bytes, of },
-                            P::Waiting { why } => PullState::Waiting { why },
-                            P::Failed { why } => PullState::Failed { why },
-                        },
-                    })
-                    .collect()),
-                other => Err(unexpected(&other)),
-            }
-        })
+        on_held!(self, |c| pull_states_on(
+            c,
+            &Request::PullStates { channel_id }
+        )
+        .await)
     }
 
     /// Where the displayed offers stand, without reading older transfers. Read at most 64
@@ -7156,7 +7448,6 @@ impl VoxClient {
         room: String,
         entries: Vec<String>,
     ) -> Result<Vec<OfferPull>, VoxError> {
-        use vox_core::node::pulls::PullState as P;
         if entries.len() > 64 {
             return Err(failed("read at most 64 pull states at a time"));
         }
@@ -7165,30 +7456,14 @@ impl VoxClient {
             .iter()
             .map(|s| digest(s, "offer entry"))
             .collect::<Result<Vec<_>, _>>()?;
-        on_held!(self, |c| {
-            match ask(
-                c,
-                &Request::PullStatesFor {
-                    channel_id,
-                    entries,
-                },
-            )
-            .await?
-            {
-                Frame::PullStates { states } => Ok(states
-                    .into_iter()
-                    .map(|(entry, state)| OfferPull {
-                        entry: b32_encode(&entry),
-                        state: match state {
-                            P::Pulling { bytes, of } => PullState::Pulling { bytes, of },
-                            P::Waiting { why } => PullState::Waiting { why },
-                            P::Failed { why } => PullState::Failed { why },
-                        },
-                    })
-                    .collect()),
-                other => Err(unexpected(&other)),
-            }
-        })
+        on_held!(self, |c| pull_states_on(
+            c,
+            &Request::PullStatesFor {
+                channel_id,
+                entries,
+            },
+        )
+        .await)
     }
 
     /// What this node pulled by itself in `room` and verified, oldest first, each where `vox room
@@ -7213,20 +7488,7 @@ impl VoxClient {
             let paths = account
                 .node_paths(&node)
                 .map_err(|e| failed(format!("node {node}: {e}")))?;
-            let mut pulled: Vec<PulledFile> = vox_core::node::pulls::recorded(&paths)
-                .filter(|p| p.room == channel_id)
-                .take(65)
-                .map(|p| PulledFile {
-                    entry: b32_encode(&p.entry),
-                    path: p.path.to_string_lossy().into_owned(),
-                    created: p.created_ms / 1_000,
-                })
-                .collect();
-            if pulled.len() > 64 {
-                return Err(failed("this room has more saved copies than one reply holds; read the copies of the displayed entries"));
-            }
-            pulled.sort_by_key(|p| p.created);
-            Ok(pulled)
+            pulled_in(&paths, channel_id)
         })
         .await
     }
@@ -7511,12 +7773,8 @@ impl VoxClient {
     /// # Errors
     /// A malformed id, or the daemon's refusal.
     pub async fn read_by(&self, room: String) -> Result<Vec<ReadBy>, VoxError> {
-        Ok(self
-            .own_marks(room, |o| o.read_by)
-            .await?
-            .into_iter()
-            .map(|(id, names)| ReadBy { id, names })
-            .collect())
+        let (open, names) = self.open_snap(&room).await?;
+        Ok(read_by_of(open, &names))
     }
 
     /// What a member's client says when `member` joins `room` (ADR-028 K-7), word for word as the
@@ -7635,18 +7893,7 @@ impl VoxClient {
     /// A malformed id, or the daemon's refusal.
     pub async fn whereabouts(&self, room: String) -> Result<Vec<Whereabouts>, VoxError> {
         let (open, _, me) = self.open_snap_me(&room).await?;
-        let Some(open) = open else {
-            return Ok(Vec::new());
-        };
-        let others = open.members.iter().filter(|m| me != Some(**m)).count() as u64;
-        Ok(open
-            .held
-            .iter()
-            .map(|(entry, held)| Whereabouts {
-                id: b32_encode(entry),
-                words: vox_text::read::whereabouts(*held, others),
-            })
-            .collect())
+        Ok(whereabouts_of(open, me))
     }
 
     /// What was done to `room`, in the room's order, as the TUI says it among the messages
@@ -7833,35 +8080,13 @@ impl VoxClient {
     /// A malformed id, or the node's refusal (the room not open).
     pub async fn unread_summary(&self, room: String) -> Result<RoomUnread, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| {
-            match ask(c, &Request::UnreadSummary { channel_id }).await? {
-                Frame::UnreadSummary { summary } => Ok(RoomUnread {
-                    addressed: summary.addressed,
-                    urgent: summary.urgent,
-                    new: summary.new,
-                    coordination: summary.coordination,
-                    first: summary.first.as_ref().map(b32_encode),
-                    scan_limited: summary.scan_limited,
-                }),
-                other => Err(unexpected(&other)),
-            }
-        })
+        on_held!(self, |c| unread_summary_on(c, channel_id).await)
     }
 
     /// The bounded unread rows, for callers that need their bodies.
     pub async fn unread(&self, room: String) -> Result<Vec<RoomMessage>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| {
-            let names = names(c).await?;
-            let me = c.me().map(|f| b32_encode(&f));
-            match ask(c, &Request::Unread { channel_id }).await? {
-                Frame::Rows { rows } => Ok(rows
-                    .iter()
-                    .map(|r| rendered(r, &names, me.as_deref()))
-                    .collect()),
-                other => Err(unexpected(&other)),
-            }
-        })
+        on_held!(self, |c| unread_on(c, channel_id).await)
     }
 
     /// The messages `ids` in `room` were shown to the person: the node records them read, and
@@ -7870,17 +8095,8 @@ impl VoxClient {
     /// # Errors
     /// A malformed id, or the node's refusal (a room left or ended).
     pub async fn mark_read(&self, room: String, ids: Vec<String>) -> Result<(), VoxError> {
-        let channel_id = digest(&room, "room id")?;
-        let mut entries = Vec::with_capacity(ids.len());
-        for id in &ids {
-            entries.push(digest(id, "message id")?);
-        }
-        if entries.is_empty() {
+        let Some(req) = mark_read_request(&room, &ids)? else {
             return Ok(());
-        }
-        let req = Request::MarkRead {
-            channel_id,
-            entries,
         };
         on_held!(self, |c| done(c, &req).await)
     }
@@ -7895,34 +8111,8 @@ impl VoxClient {
         instance: Vec<u8>,
         ids: Vec<String>,
     ) -> Result<(), VoxError> {
-        if ids.len() > ROOM_WINDOW_ROWS {
-            return Err(failed("A held room window may mark at most 128 messages."));
-        }
-        let channel_id = digest(&room, "room id")?;
-        let actor = input_fingerprint(&node)?;
-        let instance: [u8; 16] = instance
-            .try_into()
-            .map_err(|_| failed("The saved room identity must contain exactly 16 bytes."))?;
-        let entries = ids
-            .iter()
-            .map(|id| digest(id, "message id"))
-            .collect::<Result<Vec<_>, _>>()?;
-        on_held!(self, |c| {
-            if c.me() != Some(actor) {
-                return Err(failed(
-                    "The acting node changed before marking this room read.",
-                ));
-            }
-            done(
-                c,
-                &Request::MarkReadAt {
-                    channel_id,
-                    instance,
-                    entries,
-                },
-            )
-            .await
-        })
+        let (actor, req) = mark_read_at_request(&room, &node, instance, &ids)?;
+        on_held!(self, |c| mark_read_at_on(c, actor, &req).await)
     }
 
     /// Mark received messages from other members through one captured arrival head.
@@ -7931,99 +8121,7 @@ impl VoxClient {
     pub async fn mark_room_read(&self, room: String, node: String) -> Result<u64, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let actor = input_fingerprint(&node)?;
-        on_held!(self, |c| {
-            if c.me() != Some(actor) {
-                return Err(failed(
-                    "The acting node changed before marking this room read.",
-                ));
-            }
-            let head = match ask(c, &Request::ArrivalHead { channel_id }).await? {
-                Frame::ArrivalHead { head } => head,
-                other => return Err(unexpected(&other)),
-            };
-            let mut cursor = HistoryCursor {
-                instance: head.instance,
-                arrival: 0,
-            };
-            let mut marked = 0u64;
-            while cursor.arrival < head.arrival {
-                let (rows, instance, next) = match ask(
-                    c,
-                    &Request::ArrivalPage {
-                        channel_id,
-                        after: cursor,
-                    },
-                )
-                .await?
-                {
-                    Frame::ArrivalPage {
-                        rows,
-                        instance,
-                        next,
-                    } => (rows, instance, next),
-                    other => return Err(unexpected(&other)),
-                };
-                if instance != head.instance {
-                    return Err(failed(
-                        "The saved room changed while marking it read. Try again.",
-                    ));
-                }
-                let mut last = cursor.arrival;
-                for row in &rows {
-                    if row.arrival <= last || row.owed {
-                        return Err(failed(
-                            "The room's arrival page did not advance consistently.",
-                        ));
-                    }
-                    last = row.arrival;
-                }
-                if next.is_some_and(|n| {
-                    n.instance != head.instance || n.arrival <= cursor.arrival || n.arrival < last
-                }) {
-                    return Err(failed(
-                        "The room's arrival continuation did not advance consistently.",
-                    ));
-                }
-                let mut entries: Vec<_> = rows
-                    .iter()
-                    .filter(|row| row.arrival <= head.arrival && row.author != actor)
-                    .map(|row| row.entry_hash)
-                    .collect();
-                entries.sort_unstable();
-                entries.dedup();
-                for page in entries.chunks(vox_core::node::content::MAX_READ_HASHES) {
-                    done(
-                        c,
-                        &Request::MarkReadAt {
-                            channel_id,
-                            instance: head.instance,
-                            entries: page.to_vec(),
-                        },
-                    )
-                    .await?;
-                    marked = marked
-                        .checked_add(page.len() as u64)
-                        .ok_or_else(|| failed("The room's read count is too large."))?;
-                }
-                if last >= head.arrival {
-                    break;
-                }
-                let Some(next) = next else { break };
-                cursor = next;
-            }
-            // Validate completion even when the captured room was empty, all rows were
-            // ours, or the final page contained no markable rows.
-            done(
-                c,
-                &Request::MarkReadAt {
-                    channel_id,
-                    instance: head.instance,
-                    entries: Vec::new(),
-                },
-            )
-            .await?;
-            Ok(marked)
-        })
+        on_held!(self, |c| mark_room_read_on(c, channel_id, actor).await)
     }
 
     /// Deliver the held node's events to `listener` until it is detached or the daemon stops.
@@ -8120,6 +8218,113 @@ impl VoxClient {
         })
         .await
     }
+}
+
+/// The roster of `channel_id`, with this node's names, reciprocal room consent and key status,
+/// from one room publication, as `c`'s node answers: what the daemon client and the embedded node
+/// ([`crate::VoxNode::room_member_observation`]) read alike.
+pub(crate) async fn member_observation_of(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+) -> Result<RoomMemberObservation, VoxError> {
+    let names = names(c).await?;
+    let presented: HashMap<_, _> = c
+        .presented_names()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let software = c.peer_software().await.ok().flatten();
+    let (instance, members, inbound, waits, failure) =
+        match ask(c, &Request::MemberObservation { channel_id }).await? {
+            Frame::MemberObservation {
+                instance,
+                members,
+                inbound,
+                waits,
+                failure,
+            } => (instance, members, inbound, waits, failure),
+            other => return Err(unexpected(&other)),
+        };
+    let waits: HashMap<_, _> = waits.into_iter().collect();
+    Ok(RoomMemberObservation {
+        instance: instance.to_vec(),
+        members: members
+            .into_iter()
+            .map(|m| {
+                let metadata = software
+                    .as_ref()
+                    .and_then(|observation| observation.peer(&m));
+                Member {
+                    presented_name: presented.get(&m).cloned().unwrap_or_default(),
+                    fingerprint: b32_encode(&m),
+                    name: names.get(&m).cloned().unwrap_or_default(),
+                    key_waits: waits.get(&m).cloned(),
+                    software_release: metadata.and_then(|s| s.application.release.clone()),
+                    software_history_protocol: metadata.map(|s| s.history_protocol),
+                    software_claim_rules: metadata.and_then(|s| s.application.claim_rules.clone()),
+                    software_observation_supported: software.is_some(),
+                    software_warning: vox_core::node::api::version_warning(
+                        software
+                            .as_ref()
+                            .and_then(|observation| observation.application_release.as_deref()),
+                        metadata.and_then(|s| s.application.release.as_deref()),
+                    ),
+                }
+            })
+            .collect(),
+        inbound: inbound.iter().map(b32_encode).collect(),
+        failure,
+    })
+}
+
+/// The members of `channel_id`, with this node's names for them, as the node `c` reaches says
+/// them: the daemon's, or the embedded node's own in this process (ADR-057 H-7).
+pub(crate) async fn roster_of(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+) -> Result<Vec<Member>, VoxError> {
+    let names = names(c).await?;
+    let presented: HashMap<_, _> = c
+        .presented_names()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let software = c.peer_software().await.ok().flatten();
+    let members = match ask(c, &Request::Roster { channel_id }).await? {
+        Frame::Members { members } => members,
+        other => return Err(unexpected(&other)),
+    };
+    let waits: std::collections::HashMap<Digest32, String> =
+        match ask(c, &Request::KeyWaits { channel_id }).await {
+            Ok(Frame::KeyWaits { waits }) => waits.into_iter().collect(),
+            _ => std::collections::HashMap::new(),
+        };
+    Ok(members
+        .into_iter()
+        .map(|m| {
+            let metadata = software
+                .as_ref()
+                .and_then(|observation| observation.peer(&m));
+            Member {
+                presented_name: presented.get(&m).cloned().unwrap_or_default(),
+                fingerprint: b32_encode(&m),
+                name: names.get(&m).cloned().unwrap_or_default(),
+                key_waits: waits.get(&m).cloned(),
+                software_release: metadata.and_then(|s| s.application.release.clone()),
+                software_history_protocol: metadata.map(|s| s.history_protocol),
+                software_claim_rules: metadata.and_then(|s| s.application.claim_rules.clone()),
+                software_observation_supported: software.is_some(),
+                software_warning: vox_core::node::api::version_warning(
+                    software
+                        .as_ref()
+                        .and_then(|observation| observation.application_release.as_deref()),
+                    metadata.and_then(|s| s.application.release.as_deref()),
+                ),
+            }
+        })
+        .collect())
 }
 
 /// An offer as the app is given it, with the name its node presents (`presented`, by
@@ -8409,8 +8614,7 @@ async fn follow(
                     | NodeEvent::SenderKeyReceived { channel_id, .. } => Some(*channel_id),
                     _ => None,
                 };
-                // A canonical gap checkpoint/ack can change no Session row or projection
-                // token. The existing room wake must still refresh the selected activity.
+                // Public room/key changes also invalidate the selected Session activity.
                 if let Some(room) = room {
                     seen.remove(&room);
                     sessions_in.push(room);
@@ -8463,6 +8667,7 @@ async fn follow(
                 // the token compared below is read from the node's published view, which the
                 // node may publish only after it said this, so an unchanged token here does not
                 // mean nothing changed.
+                // A canonical gap checkpoint/ack may leave projection tokens unchanged too.
                 seen.remove(&channel_id);
                 sessions_in.push(channel_id);
                 Vec::new()
@@ -8586,4 +8791,94 @@ async fn sessions_told(
         }
     }
     Ok(owner.current())
+}
+
+/// One bounded window of the thread starting at `root` (neither cursor: its first replies;
+/// `before` earlier, `after` later), as the node `c` reaches pages it: the daemon's, or the
+/// embedded node's own in this process (ADR-033 TH-2; ADR-057 H-7).
+pub(crate) async fn thread_rows(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    root: Digest32,
+    before: Option<Digest32>,
+    after: Option<Digest32>,
+) -> Result<(Vec<MessageRow>, Option<Digest32>, Option<Digest32>), VoxError> {
+    match ask(
+        c,
+        &Request::ThreadPage {
+            channel_id,
+            root,
+            before,
+            after,
+        },
+    )
+    .await?
+    {
+        Frame::ThreadPage {
+            rows,
+            before,
+            after,
+        } => {
+            room_window_bytes(&rows)?;
+            Ok((rows, before, after))
+        }
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// The readable message `root` of `channel_id`, found by its id alone; `None` when it is missing,
+/// expired or not readable.
+pub(crate) async fn thread_root_row(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    root: Digest32,
+) -> Result<Option<MessageRow>, VoxError> {
+    match ask(
+        c,
+        &Request::Find {
+            channel_id,
+            entries: vec![root],
+        },
+    )
+    .await?
+    {
+        Frame::Rows { rows } => Ok(rows.into_iter().find(|r| r.entry_hash == root && !r.owed)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// What a thread read says when the room changed while it read: read it again.
+const THREAD_CHANGED: &str = "The thread changed while reading its page. Try again.";
+
+/// One thread window ([`thread_rows`]) read under the room's read fence: refused when
+/// `expected`, the saved room instance a continuation's cursor came from, is not the room's now
+/// ("Open its current thread again"), or when the room changed while it was read; with the
+/// instance it was read from. The daemon client's contract, for it and the embedded node.
+pub(crate) async fn fenced_thread_window(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+    root: Digest32,
+    expected: Option<[u8; 16]>,
+    before: Option<Digest32>,
+    after: Option<Digest32>,
+) -> Result<
+    (
+        [u8; 16],
+        Vec<MessageRow>,
+        Option<Digest32>,
+        Option<Digest32>,
+    ),
+    VoxError,
+> {
+    let fence = room_read_fence(c, channel_id).await?;
+    if expected.is_some_and(|instance| instance != fence.0) {
+        return Err(failed(
+            "The saved room changed. Open its current thread again.",
+        ));
+    }
+    let (rows, before, after) = thread_rows(c, channel_id, root, before, after).await?;
+    if room_read_fence(c, channel_id).await? != fence {
+        return Err(failed(THREAD_CHANGED));
+    }
+    Ok((fence.0, rows, before, after))
 }

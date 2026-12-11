@@ -12,7 +12,7 @@
 
 import Foundation
 
-private func answer(_ ok: Bool, _ verb: String, _ value: Any) {
+func answer(_ ok: Bool, _ verb: String, _ value: Any) {
     let data = try! JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys])
     print("\(ok ? "OK" : "NO") \(verb) \(String(data: data, encoding: .utf8)!)")
     fflush(stdout)
@@ -31,7 +31,7 @@ private func departures(_ rooms: [RoomDeparture]) -> [[String: Any]] {
 private struct UnknownNode: Error {}
 
 /// What a refusal says: a VoxError carries the node's sentence as its one value.
-private func words(_ error: Error) -> String {
+func words(_ error: Error) -> String {
     if let value = Mirror(reflecting: error).children.first?.value {
         if let reason = value as? String { return reason }
         if let reason = Mirror(reflecting: value).children.first?.value as? String { return reason }
@@ -53,7 +53,8 @@ func roomsJourney(dataDir: String, roomPassphrase: String) async {
         do {
             if verb == "start" {
                 let node = try await VoxNode.start(
-                    dataDir: dataDir + "/" + w[1], passphrase: "harness identity", listen: "127.0.0.1:0")
+                    dataDir: dataDir + "/" + w[1], computerName: w[1], passphrase: try Passphrase(bytes: Data("harness identity".utf8)),
+                    listen: "127.0.0.1:0")
                 nodes[w[1]] = node
                 answer(true, verb, node.fingerprint())
                 continue
@@ -74,9 +75,10 @@ func roomsJourney(dataDir: String, roomPassphrase: String) async {
                 let link = try await node.link(room: w[2])
                 value = ["url": link.url, "note": link.note]
             case "join":
-                value = try await node.joinRoom(link: w[2], passphrase: roomPassphrase)
+                value = try await node.joinRoom(link: w[2], passphrase: try Passphrase(bytes: Data(roomPassphrase.utf8)))
             case "trust":
-                try await node.trust(fingerprint: w[2], name: w[3], passphrase: "harness identity")
+                try await node.trust(
+                    fingerprint: w[2], name: w[3], passphrase: try Passphrase(bytes: Data("harness identity".utf8)))
                 value = true
             case "post":
                 // A room just joined takes a post once it has synced with a member (V210-164):

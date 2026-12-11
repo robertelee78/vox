@@ -67,3 +67,22 @@ existing suite's scratch data and config directories.
 
 The suite builds its own isolated proof app. `VOX_PROOF_APP` naming an installed
 release is refused; it is not a way to prove an installed app.
+
+The iPhone-simulator journeys in `crates/vox-tui/tests/ffi_swift_proof.rs` cannot measure on a
+locked Mac: the simulator takes its data-protection keys from its Mac's keybag.
+`scripts/ios-proofs-vm.py` runs one of them in the guest `vox-ios-proofs`, a clone of
+`vox-app-proofs` with Xcode 27.2 and the iOS 27.2 simulator runtime, whose own screen lock, screen
+saver and sleep are off. It boots, reaches and feeds the guest as above, from the committed tree
+of the worktree it is given, and keeps the guest's build between runs. The journey's output and
+exit status come back unchanged to `target/ios-vm-results/<time>-<commit>/` (`test.log`,
+`test.status`); the runner's own failures say `APPARATUS`. `--mutant` runs a script that makes
+one edit in the guest's checkout, runs the journey once and restores the checkout. One run holds
+the guest at a time, by a lock its process holds and that ends with it; `--who` names the holder.
+A journey name that selects no test, a build that runs none, and a mutant not undone are
+`APPARATUS`.
+
+```sh
+scripts/ios-proofs-vm.py the_iphone_app_makes_reopens_and_erases_the_phones_node
+scripts/ios-proofs-vm.py --worktree ../other --mutant edit.sh the_iphone_app_makes_reopens_and_erases_the_phones_node
+scripts/ios-proofs-vm.py --who
+```
