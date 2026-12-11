@@ -67,7 +67,7 @@ done
 
 for t in "${TARGETS[@]}"; do
     echo "build-xcframework: building $t"
-    cargo build -p vox-ffi --lib --"$PROFILE" --target "$t" "${FEATURE_ARGS[@]}"
+    cargo build -p vox-ffi --lib --"$PROFILE" --target "$t" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 done
 
 rm -rf "$OUT"
