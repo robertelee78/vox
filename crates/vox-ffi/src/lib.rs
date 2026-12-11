@@ -271,16 +271,58 @@ pub struct VoxNode {
     name: vox_core::node::paths::NodeName,
     /// This phone's computer (ADR-057 IO-17), until [`VoxNode::stop`] takes it.
     computer: Mutex<Option<vox_core::node::computer::ComputerHost>>,
+    /// Admits a call to the node or its computer: each copy of either outside the node's runtime
+    /// is held with a read guard of it ([`Admitted`]), and [`VoxNode::stop`] takes it to write
+    /// once it has taken both, so that when it returns nobody holds either (ADR-057 IO-13).
+    gate: Arc<tokio::sync::RwLock<()>>,
+    /// Set first by [`VoxNode::stop`]: no call is admitted after it.
+    closing: std::sync::atomic::AtomicBool,
+    /// One stop at a time: a second returns only once the first has finished.
+    stopping: tokio::sync::Mutex<()>,
+}
+
+/// A copy of the node or of its computer, admitted by [`VoxNode`]'s gate for as long as it
+/// lives.
+pub(crate) struct Admitted<T> {
+    value: T,
+    _gate: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl<T> std::ops::Deref for Admitted<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
 }
 
 impl VoxNode {
-    /// The node, while it runs.
-    fn node(&self) -> Result<NodeHandle, VoxError> {
-        self.node
+    /// `slot`'s value, admitted, while the node runs; "the node stopped" once it is stopping.
+    fn admit<T: Clone>(&self, slot: &Mutex<Option<T>>) -> Result<Admitted<T>, VoxError> {
+        let stopped = || failed("the node stopped");
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(stopped());
+        }
+        let gate = Arc::clone(&self.gate)
+            .try_read_owned()
+            .map_err(|_| stopped())?;
+        let value = slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-            .ok_or_else(|| failed("the node stopped"))
+            .ok_or_else(stopped)?;
+        Ok(Admitted { value, _gate: gate })
+    }
+
+    /// The node, while it runs.
+    fn node(&self) -> Result<Admitted<NodeHandle>, VoxError> {
+        self.admit(&self.node)
+    }
+
+    /// This phone's computer, while the node runs.
+    pub(crate) fn computer(
+        &self,
+    ) -> Result<Admitted<vox_core::node::computer::ComputerHost>, VoxError> {
+        self.admit(&self.computer)
     }
 
     /// Run `fut` on the node's runtime and await it from wherever the caller is — the
@@ -380,11 +422,15 @@ impl VoxNode {
     /// (ADR-057 IO-13). Secret-using work stops, every room is locked and its key wiped, the
     /// identity's keys and derived material are wiped, and the network is torn down. This phone's
     /// computer stops with it: its follower ends, and its management role, its signer and its
-    /// presence are dropped. It returns once the store is closed and every task the node ran has
-    /// been dropped, so nothing of the node or its computer is held after it, whether or not the
-    /// app still holds this object. Rooms open now stay remembered, and open again at the next
-    /// [`Self::start`]. The object is unusable afterwards: every call says the node stopped.
+    /// presence are dropped. No call is admitted once it begins (each says the node stopped), and
+    /// it returns once the store is closed, every task the node ran has been dropped and no call
+    /// still holds the node or its computer: nothing of either is held after it, whether or not
+    /// the app keeps this object. A stop made while another runs returns once that one has
+    /// finished. Rooms open now stay remembered, and open again at the next [`Self::start`].
     pub async fn stop(&self) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _one = self.stopping.lock().await;
         let computer = self
             .computer
             .lock()
@@ -416,9 +462,10 @@ impl VoxNode {
             .take();
         if let Some(runtime) = runtime {
             // Dropping the runtime returns once every task on it has been dropped: the actor,
-            // the management role's, the presence's and every listener's, with the clones of the
-            // node and of its computer they held. On a thread of its own, so that the app's
-            // executor is not held while it waits.
+            // the management role's, the presence's, every listener's and every admitted call's
+            // running there, with the copies of the node and of its computer they held, however
+            // long they had to wait. On a thread of its own, so that the app's executor is not
+            // held while it waits.
             let (dropped, done) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
                 drop(runtime);
@@ -426,6 +473,9 @@ impl VoxNode {
             });
             let _ = done.await;
         }
+        // What is left: a call admitted before the stop began that still holds its copy outside
+        // the runtime, between taking it and handing it to the runtime, which now refuses it.
+        drop(self.gate.write().await);
     }
 
     /// Every room this node holds.

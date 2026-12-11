@@ -149,15 +149,6 @@ impl VoxNode {
 }
 
 impl VoxNode {
-    /// This phone's computer, while the node runs.
-    fn computer(&self) -> Result<ComputerHost, VoxError> {
-        self.computer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| failed("the node stopped"))
-    }
-
     /// One of the person's management requests, `request`, on the node's runtime.
     async fn manage<F, Fut>(&self, request: F) -> Result<ComputerStatus, VoxError>
     where
@@ -167,8 +158,11 @@ impl VoxNode {
             + 'static,
     {
         operator_only().map_err(|e| failed(e.to_string()))?;
-        let asked = request(self.computer()?);
+        let computer = self.computer()?;
+        let asked = request(ComputerHost::clone(&computer));
         self.on_node(async move {
+            // The request's copy of the computer lives no longer than its admission.
+            let _admitted = computer;
             asked
                 .await
                 .map(Into::into)
