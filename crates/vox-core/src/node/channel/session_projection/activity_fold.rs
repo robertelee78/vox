@@ -3,7 +3,7 @@
 //! needs is kept per dependency scope, so after any change the index is the index of the
 //! surviving facts. A pass (D-2) is left only for a change of stored form and for repair.
 
-use super::activity_index::{arrival_key, hash_key, member_key, Fact, Kind};
+use super::activity_index::{arrival_key, hash_key, ordered_key, Fact, Kind};
 use super::activity_state::{ActivityTree as T, Roots};
 use super::storage::{Read, Tree, Write};
 use crate::error::{Error, Result};
@@ -29,8 +29,10 @@ fn fact(index: &Write<'_, '_>, id: u64) -> Result<Fact> {
     }
     Ok(fact)
 }
-fn id_of(key: &[u8; 64]) -> u64 {
-    u64::from_be_bytes(key[32..40].try_into().unwrap_or([0; 8]))
+fn arrival(index: &Write<'_, '_>, key: &[u8; 64]) -> Result<u64> {
+    let mut locator = *key;
+    locator[..32].fill(0);
+    index.find(Tree::ActivityCreated, &locator)?.ok_or_else(bad)
 }
 fn within(key: &[u8; 64], scope: &Digest32) -> bool {
     key[..32] == scope[..]
@@ -124,7 +126,7 @@ fn driven(index: &Write<'_, '_>, f: &Fact) -> Result<bool> {
         return Ok(false);
     };
     Ok(index
-        .activity_previous(T::Drives, Some(member_key(&reference, f.arrival)))?
+        .activity_previous(T::Drives, Some(f.ordered_key(&reference)))?
         .is_some_and(|(key, _)| within(&key, &reference)))
 }
 fn eligible(index: &Write<'_, '_>, f: &Fact) -> Result<bool> {
@@ -135,7 +137,7 @@ fn eligible(index: &Write<'_, '_>, f: &Fact) -> Result<bool> {
 
 #[derive(Clone, Copy)]
 enum Join {
-    /// Arrival order, for what is shown.
+    /// Recorded display order, for what is shown.
     Shown { stable: bool },
     /// Created order, for the waiting requests.
     Pending,
@@ -164,22 +166,7 @@ fn pending_scope(f: &Fact) -> Option<Scope> {
 }
 impl Scope {
     fn member(&self, f: &Fact) -> [u8; 64] {
-        match self.join {
-            Join::Shown { .. } => member_key(&self.key, f.arrival),
-            Join::Pending => {
-                let mut key = hash_key(&self.key);
-                key[32..40].copy_from_slice(&f.created.to_be_bytes());
-                key[40..48].copy_from_slice(&f.sequence.to_be_bytes());
-                key[48..56].copy_from_slice(&f.arrival.to_be_bytes());
-                key
-            }
-        }
-    }
-    fn arrival(&self, key: &[u8; 64]) -> u64 {
-        match self.join {
-            Join::Shown { .. } => id_of(key),
-            Join::Pending => u64::from_be_bytes(key[48..56].try_into().unwrap_or([0; 8])),
-        }
+        f.ordered_key(&self.key)
     }
     /// The origin `f` joins when `open` is the origin open before it; 0 is its own.
     fn decide(&self, f: &Fact, open: Option<u64>) -> Result<u64> {
@@ -205,12 +192,12 @@ impl Scope {
         match (self.join, origin) {
             (Join::Shown { .. }, 0) => index.activity_set(
                 T::Visible,
-                member_key(&super::activity_index::visible_group(f), f.arrival),
+                f.ordered_key(&super::activity_index::visible_group(f)),
                 on.then_some(0),
             ),
             (Join::Shown { .. }, origin) => index.activity_set(
                 T::Parts,
-                member_key(&parts_of(origin), f.arrival),
+                f.ordered_key(&parts_of(origin)),
                 on.then_some(f.bytes),
             ),
             (Join::Pending, 0) => waiting_request(index, f, on),
@@ -224,7 +211,7 @@ impl Scope {
         else {
             return Ok(None);
         };
-        self.after(&fact(index, self.arrival(&before))?, origin)
+        self.after(&fact(index, arrival(index, &before)?)?, origin)
     }
     fn repair(&self) -> u8 {
         match self.join {
@@ -249,7 +236,7 @@ impl Scope {
             if *budget == 0 {
                 return Ok(Some(key));
             }
-            let member = fact(index, self.arrival(&next))?;
+            let member = fact(index, arrival(index, &next)?)?;
             let new = self.decide(&member, self.open_before(index, next)?)?;
             if new == old {
                 break;
@@ -293,8 +280,8 @@ pub(super) fn parts_of(origin: u64) -> Digest32 {
 
 // ---- repairs of a scope carried over steps (D-1.2, D-3.1) ---------------------------------
 
-/// What a `Repairs` row continues: its key is the scope's position (scope first), the kind
-/// in its last byte.
+/// A repair retains its exact selector position, including every tie-breaker byte.
+/// The value is a bit set of repair kinds owed at that position.
 struct Repair;
 impl Repair {
     const RESULTS: u8 = 1;
@@ -303,9 +290,9 @@ impl Repair {
     const PENDING: u8 = 4;
     const STABLE: u8 = 5;
 }
-fn queue(index: &mut Write<'_, '_>, mut position: [u8; 64], kind: u8) -> Result<()> {
-    position[63] = kind;
-    index.activity_set(T::Repairs, position, Some(0))
+fn queue(index: &mut Write<'_, '_>, position: [u8; 64], kind: u8) -> Result<()> {
+    let kinds = index.activity_find(T::Repairs, &position)?.unwrap_or(0);
+    index.activity_set(T::Repairs, position, Some(kinds | (1 << kind)))
 }
 /// Whether `f` is shown now, as a line or as a part of one.
 fn shown(index: &Write<'_, '_>, f: &Fact) -> Result<bool> {
@@ -314,7 +301,7 @@ fn shown(index: &Write<'_, '_>, f: &Fact) -> Result<bool> {
         None => index
             .activity_find(
                 T::Visible,
-                &member_key(&super::activity_index::visible_group(f), f.arrival),
+                &f.ordered_key(&super::activity_index::visible_group(f)),
             )?
             .is_some(),
     })
@@ -323,15 +310,17 @@ fn shown(index: &Write<'_, '_>, f: &Fact) -> Result<bool> {
 fn repair(index: &mut Write<'_, '_>) -> Result<bool> {
     let mut budget = REPAIR_STEP;
     while budget > 0 {
-        let Some((item, _)) = index.activity_next(T::Repairs, None)? else {
+        let Some((position, kinds)) = index.activity_next(T::Repairs, None)? else {
             return Ok(false);
         };
-        index.activity_set(T::Repairs, item, None)?;
-        let kind = item[63];
-        let mut position = item;
-        position[63] = 0;
+        if kinds == 0 || kinds & !0b11_1110 != 0 {
+            return Err(bad());
+        }
+        let kind = kinds.trailing_zeros() as u8;
+        let remaining = kinds & !(1 << kind);
+        index.activity_set(T::Repairs, position, (remaining != 0).then_some(remaining))?;
         let mut scope = [0; 32];
-        scope.copy_from_slice(&item[..32]);
+        scope.copy_from_slice(&position[..32]);
         let rest = match kind {
             Repair::RESULTS => {
                 // Each failed result after the drive that came or went is shown on its own
@@ -440,11 +429,7 @@ fn waiting_request(index: &mut Write<'_, '_>, f: &Fact, on: bool) -> Result<()> 
 fn raw_waiting(index: &mut Write<'_, '_>, f: &Fact, on: bool) -> Result<()> {
     let scope = request_scope(f).ok_or_else(bad)?;
     let want = on && f.answerable && unresolved(index, &scope)?;
-    index.activity_set(
-        T::RawPending,
-        member_key(&f.group(), f.arrival),
-        want.then_some(0),
-    )
+    index.activity_set(T::RawPending, f.ordered_key(&f.group()), want.then_some(0))
 }
 fn origin_of_request(index: &Write<'_, '_>, f: &Fact) -> Result<bool> {
     Ok(match pending_scope(f) {
@@ -460,7 +445,7 @@ fn show(index: &mut Write<'_, '_>, f: &Fact, on: bool) -> Result<()> {
         Some(scope) => scope.remove(index, f),
         None => index.activity_set(
             T::Visible,
-            member_key(&super::activity_index::visible_group(f), f.arrival),
+            f.ordered_key(&super::activity_index::visible_group(f)),
             on.then_some(0),
         ),
     }
@@ -472,28 +457,50 @@ fn show(index: &mut Write<'_, '_>, f: &Fact, on: bool) -> Result<()> {
 fn add(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
     let at = f.arrival;
     let group = f.group();
-    index.activity_set(T::Raw, member_key(&group, at), Some(0))?;
-    index.activity_set(T::All, member_key(&f.author, at), Some(0))?;
+    let member = f.ordered_key(&group);
+    let locator = f.ordered_key(&[0; 32]);
+    if let Some(other) = index.find(Tree::ActivityCreated, &locator)? {
+        if fact(index, other)?.hash != f.hash {
+            return Err(Error::MalformedAtRest(
+                "Session activity ordering hash collision",
+            ));
+        }
+    } else {
+        if !index.activity_is_working()
+            && index
+                .activity_previous(T::Raw, Some(ordered_key(&group, &[255; 32])))?
+                .is_some_and(|(newest, _)| newest[..32] == group && member < newest)
+        {
+            // An older position in this author's Session opened after a plan.
+            index.header.activity.bump()?;
+        }
+        index.set(Tree::ActivityCreated, locator, Some(at))?;
+    }
+    // Reuse the unused raw-created slot; old selectors do not consult it. A migration
+    // replaces one raw locator per copied fact, in the same transaction as the copy.
+    index.set(Tree::ActivityCreated, f.created_key(), None)?;
+    index.activity_set(T::Raw, member, Some(0))?;
+    index.activity_set(T::All, f.ordered_key(&f.author), Some(0))?;
     if f.file_out {
-        index.activity_set(T::Files, member_key(&f.author, at), Some(0))?;
+        index.activity_set(T::Files, f.ordered_key(&f.author), Some(0))?;
     }
     if f.kind == Kind::OmpReset && f.omp_branch.is_some() {
-        index.activity_set(T::OmpResets, member_key(&group, at), Some(at))?;
+        index.activity_set(T::OmpResets, f.ordered_key(&group), Some(at))?;
     }
     if let Some(scope) = outcome_scope(f) {
-        index.activity_set(T::Outcomes, member_key(&scope, at), Some(f.bytes))?;
+        index.activity_set(T::Outcomes, f.ordered_key(&scope), Some(f.bytes))?;
         if replaces(f) {
-            index.activity_set(T::OutcomeResets, member_key(&scope, at), Some(at))?;
+            index.activity_set(T::OutcomeResets, f.ordered_key(&scope), Some(at))?;
         }
     }
     if let Some(reference) = f.reference.filter(|_| f.part_group.is_some()) {
         if request(f) || f.kind == Kind::Resolved {
             let refs = authored_reference(f, &reference);
-            index.activity_set(T::RequestRefs, member_key(&refs, at), Some(0))?;
+            index.activity_set(T::RequestRefs, f.ordered_key(&refs), Some(0))?;
         }
     }
     if let Some(scope) = request_scope(f) {
-        index.activity_set(T::Requests, member_key(&scope, at), Some(at))?;
+        index.activity_set(T::Requests, f.ordered_key(&scope), Some(at))?;
         if f.kind == Kind::Resolved {
             let key = hash_key(&scope);
             let n = index
@@ -514,11 +521,11 @@ fn add(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
         }
     }
     if let Some(reference) = drive_reference(f) {
-        index.activity_set(T::Drives, member_key(&reference, at), Some(at))?;
-        queue(index, member_key(&reference, at), Repair::RESULTS)?;
+        index.activity_set(T::Drives, f.ordered_key(&reference), Some(at))?;
+        queue(index, f.ordered_key(&reference), Repair::RESULTS)?;
     }
     if let Some(reference) = failed_reference(f) {
-        index.activity_set(T::FailedResults, member_key(&reference, at), Some(at))?;
+        index.activity_set(T::FailedResults, f.ordered_key(&reference), Some(at))?;
     }
     if eligible(index, f)? {
         show(index, f, true)?;
@@ -528,21 +535,20 @@ fn add(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
 
 /// Takes `f` out of the trees the writer points at; they are then the fold of what survives.
 fn remove(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
-    let at = f.arrival;
     let group = f.group();
     // What is shown now, not what should be: a repair of its scope may still be owed.
     if shown(index, f)? {
         show(index, f, false)?;
     }
     if let Some(reference) = failed_reference(f) {
-        index.activity_set(T::FailedResults, member_key(&reference, at), None)?;
+        index.activity_set(T::FailedResults, f.ordered_key(&reference), None)?;
     }
     if let Some(reference) = drive_reference(f) {
-        index.activity_set(T::Drives, member_key(&reference, at), None)?;
-        queue(index, member_key(&reference, at), Repair::RESULTS)?;
+        index.activity_set(T::Drives, f.ordered_key(&reference), None)?;
+        queue(index, f.ordered_key(&reference), Repair::RESULTS)?;
     }
     if let Some(scope) = request_scope(f) {
-        index.activity_set(T::Requests, member_key(&scope, at), None)?;
+        index.activity_set(T::Requests, f.ordered_key(&scope), None)?;
         if f.kind == Kind::Resolved {
             let key = hash_key(&scope);
             let n = index
@@ -565,21 +571,21 @@ fn remove(index: &mut Write<'_, '_>, f: &Fact) -> Result<()> {
     if let Some(reference) = f.reference.filter(|_| f.part_group.is_some()) {
         if request(f) || f.kind == Kind::Resolved {
             let refs = authored_reference(f, &reference);
-            index.activity_set(T::RequestRefs, member_key(&refs, at), None)?;
+            index.activity_set(T::RequestRefs, f.ordered_key(&refs), None)?;
         }
     }
     if let Some(scope) = outcome_scope(f) {
-        index.activity_set(T::Outcomes, member_key(&scope, at), None)?;
+        index.activity_set(T::Outcomes, f.ordered_key(&scope), None)?;
         if replaces(f) {
-            index.activity_set(T::OutcomeResets, member_key(&scope, at), None)?;
+            index.activity_set(T::OutcomeResets, f.ordered_key(&scope), None)?;
         }
     }
     if f.kind == Kind::OmpReset && f.omp_branch.is_some() {
-        index.activity_set(T::OmpResets, member_key(&group, at), None)?;
+        index.activity_set(T::OmpResets, f.ordered_key(&group), None)?;
     }
-    index.activity_set(T::Files, member_key(&f.author, at), None)?;
-    index.activity_set(T::All, member_key(&f.author, at), None)?;
-    index.activity_set(T::Raw, member_key(&group, at), None)
+    index.activity_set(T::Files, f.ordered_key(&f.author), None)?;
+    index.activity_set(T::All, f.ordered_key(&f.author), None)?;
+    index.activity_set(T::Raw, f.ordered_key(&group), None)
 }
 
 /// Called in the Batch that saves `f`'s canonical rows. The published roots take it while no
