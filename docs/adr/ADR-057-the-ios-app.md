@@ -45,6 +45,9 @@ does; the phone joins rooms one at a time and has the Mac's Room menu.* *(Amende
   embedded node (H-36); the Mac also shows its pairing code as a QR code for the phone to scan,
   the option he chose on the same form (H-37); a spike with the shipped `vox` confirmed the
   policy. All in the section "Amendment 3"; each amended place is marked. Nothing is built.)*
+  *(Corrected 2026-12-11, not a ruling and no decision changed: two statements of amendment 3 are
+  made true to the code, IO-13's order of the computer vault and the node's unlock, and the
+  removal's one evict-or-keep choice for all the rooms it lists; each place is marked.)*
 - **Release**: v0.5.0. "one of the biggest wants that I have for v0.5.0 is iOS app" (the decider,
   2026-12-07).
 - **Tags**: ios, app, embedded-node, sessions, drive, anchors, files *(Amended, amendment 1.)*
@@ -186,8 +189,13 @@ are not additional rulings of his.
   never in a Session or silently in a link or QR. Remembered-open rooms retain their sealed factors
   under ADR-010 AR-25/AR-26. The embedded FFI's Swift `String` passphrases are a gap: secret
   handling MUST use zeroizing Rust FFI treatment.
-  The phone's computer vault (IO-17) is unlocked after the node's own unlock, not beside it, and
-  is dropped with the node on stop or lock, its signing key wiped *(amended, amendment 3)*.
+  The phone's computer vault (IO-17) is opened before the node's own unlock, because the node takes
+  its computer when it starts, and is never unlocked alongside it; the computer's management role
+  starts only after the node has unlocked as the computer's personal node. If the node's unlock
+  fails, the management role never starts. It is dropped with the node on stop or lock, its
+  signing key wiped *(amended, amendment 3; corrected 2026-12-11, not a ruling: it said "unlocked
+  after the node's own unlock, not beside it", which cannot be built, because the node takes its
+  computer when it starts)*.
   ADR-028 K-8 forbids identity backup: identity-bearing profile files MUST be excluded from backup.
   A restored install is a new node and a new computer, requiring a new pairing and room admission;
   remove the old phone from My Computers (IO-17) *(amended, amendment 1: push grants removed;
@@ -465,8 +473,8 @@ option he chose, IO-19). Each line is one piece of work; its requirement is the 
 ### 4. The phone is a computer
 
 - **H-35.** The computer layer is hosted from vox-core: the code that starts a computer's management role and the follower that keeps its trust current move from vox-tui into vox-core, so the daemon and the embedded node share one copy; nothing changes for a person on macOS or Linux, and the daemon's existing pairing and removal journeys are its proof (IO-17).
-- **H-36.** The embedded node is a computer: `VoxNode` opens the computer state inside the phone's data directory, starts and stops its management role with the node, selects its node as personal, gives its computer its name once at creation, and offers over UniFFI the status, a pairing code, pairing from a code, review, approve, cancel, remove with the removal's room choices, and retire; removing a member from a room is already the embedded node's (H-30); the real embedded Swift program is to pair with a scratch daemon and then drive an agent Session (IO-13, IO-17).
-- **H-15.** My Computers on the phone: status, this computer's name, this phone's pairing code to copy, scanning or pasting a computer's code, review, Trust This Computer, cancelling a pending pairing, Remove with the removal's room choices, and Retire after this phone is removed, modelled on the Mac app's My Computers sheet; screens S12, S13 and S19 of `docs/design/ios-app-screens.md` are to be replaced accordingly, and the onboarding text is to say to pair this phone with a computer (IO-17).
+- **H-36.** The embedded node is a computer: `VoxNode` opens the computer state inside the phone's data directory, starts and stops its management role with the node, selects its node as personal, gives its computer its name once at creation, and offers over UniFFI the status, a pairing code, pairing from a code, review, approve, cancel, remove with the removal's room review and its one evict-or-keep choice *(corrected 2026-12-11)*, and retire; removing a member from a room is already the embedded node's (H-30); the real embedded Swift program is to pair with a scratch daemon and then drive an agent Session (IO-13, IO-17).
+- **H-15.** My Computers on the phone: status, this computer's name, this phone's pairing code to copy, scanning or pasting a computer's code, review, Trust This Computer, cancelling a pending pairing, Remove with the rooms it would act on and one evict-or-keep choice for them *(corrected 2026-12-11)*, and Retire after this phone is removed, modelled on the Mac app's My Computers sheet; screens S12, S13 and S19 of `docs/design/ios-app-screens.md` are to be replaced accordingly, and the onboarding text is to say to pair this phone with a computer (IO-17).
 - **H-37.** The Mac app's Create Pairing Code sheet is also to show the code as a QR code, and the phone's scanner (the one H-33 builds for room links) is to read it in Add Computer; paste still works (IO-17, IO-23).
 - **H-14.** The phone-only approval is to be removed: `vox computer phone`, the Mac app's Approve Phone… and Phones list, the computer state's phone approvals (field 37), the keyring's phone origin (its fifth element) and `Untrust { person: false }`, their control request, FFI records, proofs and manual text are to be deleted, and the plain grouped guard in `begin_owned_local_trust` is to be restored (IO-17).
 - **H-16.** Withdrawn by amendment 3: the phone is removed as any computer is (ADR-035 CT-16–CT-18), which exists; its branch is not merged (IO-17).
@@ -484,7 +492,7 @@ option he chose, IO-19). Each line is one piece of work; its requirement is the 
 - **H-21.** The chat beta reaches testers through a public TestFlight link, after signing, upload, the export-compliance answer and Apple's beta review (IO-7).
 - **H-22.** One physical iPhone spike, SP-3, is to report cellular through the public anchor, network moves, lock and unlock, NAT64, that no local-network prompt appears, scanning a Mac's pairing code (H-37) *(amended, amendment 3)*, and the app's size, memory and battery cost (IO-8).
 - **H-23.** Removed by amendment 1: no Apple push (IO-10).
-- **H-24.** The simulator journey is extended to Sessions and computers: through the app's UI it pairs with a scratch daemon's computer, shows the group in My Computers, approves an agent Session's step, cancels a pending pairing, removes a second computer with a room choice, and retires after being removed; it blocks final v0.5.0 (IO-8, IO-17).
+- **H-24.** The simulator journey is extended to Sessions and computers: through the app's UI it pairs with a scratch daemon's computer, shows the group in My Computers, approves an agent Session's step, cancels a pending pairing, removes a second computer choosing evict *(corrected 2026-12-11)*, and retires after being removed; it blocks final v0.5.0 (IO-8, IO-17).
 - **H-25.** Final v0.5.0, with Sessions, reaches testers through TestFlight (IO-7, IO-19).
 - **H-26.** The scoped changes to the existing ADRs are to be applied as listed in the amendment table, without widening the selected phone policies (IO-2, IO-7, IO-8, IO-17, IO-19, IO-20, IO-21, IO-22, IO-23, IO-24, IO-25).
 
@@ -811,8 +819,11 @@ spike's words are quoted where it observed them.
    (CT-16–CT-18). On each computer that has applied the removal, its agent nodes drop the phone,
    which loses drive of their Sessions ("can_drive":false; "this node cannot read that Session")
    and reads nothing posted afterwards; a computer that has not yet received the removal applies
-   it when it does (CT-18). Removal offers, room by room, to evict the phone's node or keep it;
-   accepted evictions run and resume by themselves where this computer's node may evict, and the
+   it when it does (CT-18). Removal lists each room it would act on and takes one choice, evict or
+   keep, for all of them (`vox computer remove`, with or without `--keep-rooms`; the Mac app today
+   evicts and offers no choice) *(corrected 2026-12-11, not a ruling: it said "room by room"; the
+   product takes one choice for every room a removal lists)*; accepted evictions run and resume by
+   themselves where this computer's node may evict, and the
    rest are named for the room's creator or an admin (ADR-043 CJ-10, CJ-12). In the spike's run
    an accepted eviction was still in progress right after the removal: "removal pending; it
    resumes when this room can proceed". The phone says "This computer was removed from its
@@ -841,8 +852,9 @@ spike's words are quoted where it observed them.
 
 1. **More work in v0.5.0:** H-35, H-36 and H-37, and the rewritten H-14, H-15 and H-24. H-14's
    merged phone approval is to be deleted and H-16's branch is not to be merged.
-2. **Each start of the app unlocks a second vault**, the computer's, after the node's: more
-   memory and time at start (IO-13).
+2. **Each start of the app unlocks a second vault**, the computer's, before the node's and never
+   alongside it *(corrected 2026-12-11: it said "after the node's"; IO-13)*: more memory and time
+   at start (IO-13).
 3. **A removed phone comes back only by retiring the old group or as a new computer**: it cannot
    rejoin the group it was removed from (item 4 of (c)); an erased phone is a new node and a new
    computer (IO-24).
@@ -863,13 +875,14 @@ spike's words are quoted where it observed them.
     computer pairs with the daemon's once both approve, and the daemon's agent node then trusts the
     phone's node with read and drive; the phone approves a step of that agent's Session; a pairing
     code the phone cancelled is refused when the daemon tries it; removing the daemon's computer
-    with "evict" chosen for a room the phone created takes the daemon's node out of that room; and
+    with "evict" chosen *(corrected 2026-12-11)* takes the daemon's node out of a room the phone
+    created; and
     after the daemon removes the phone, the phone's status says it was removed, and after retire
     it says it is in no group. Removing a room member is already the embedded node's (H-30).
   - Proof: extends the embedded-node Swift proof (`crates/vox-tui/tests/ffi_swift_proof.rs`), each
     step asserting what the program or the daemon shows, with a PRODUCT-red mutant per claim:
     clearing the personal selection turns the drive step red; a cancel that does nothing lets the
-    cancelled code pair; ignoring the room choice keeps the daemon's node in the room; a retire
+    cancelled code pair; ignoring the evict choice keeps the daemon's node in the room; a retire
     that does nothing leaves the status saying removed. That stopping the node ends the management
     role has no clock-free observable: it rests on review and a reported spike (ADR-018).
   - Depends on: H-35, H-4, H-18.
@@ -878,8 +891,9 @@ spike's words are quoted where it observed them.
     computer's name; Create Pairing Code shows this phone's code to copy; Add Computer takes a
     computer's code by scan (H-37) or paste, shows the authenticated peer and the policy, and Trust
     This Computer
-    approves; Remove removes a computer; a pending pairing can be cancelled, Remove shows the
-    removal's room choices, and a removed phone offers Retire. Screens S12, S13 and S19 are to be
+    approves; Remove removes a computer; a pending pairing can be cancelled, Remove lists the rooms
+    it would act on and takes one evict-or-keep choice for them *(corrected 2026-12-11)*, and a
+    removed phone offers Retire. Screens S12, S13 and S19 are to be
     replaced to match, and the onboarding text is to say to pair this phone with a computer, not
     to approve it by fingerprint.
   - Proof: every screen named here, except the scan (H-37), is proved in H-24's journey, with a
@@ -906,13 +920,14 @@ spike's words are quoted where it observed them.
     scratch daemon A's computer by pasting A's code, and My Computers shows A as applied and this
     phone's computer under its name; it approves a step of A's
     agent Session; it makes a pairing code and cancels it, after which daemon B's `vox computer
-    pair` with that code is refused; it pairs with B through a fresh code, then removes B with
-    "evict" chosen for a room the phone created, after which B's node is no longer a member of that
-    room and B's status says it was removed; and once A removes the phone, the phone shows that it
+    pair` with that code is refused; it pairs with B through a fresh code, then removes B choosing
+    "evict" *(corrected 2026-12-11)*, after which B's node is no longer a member of a room the
+    phone created
+    and B's status says it was removed; and once A removes the phone, the phone shows that it
     was removed and, after Retire, that it is in no group.
   - Proof: the simulator journey, with a PRODUCT-red mutant per claim (IO-8): clearing the phone's
     personal selection turns the drive step red; a cancel that does nothing lets B pair with the
-    cancelled code; ignoring the room choice keeps B's node in the room; a Remove that does nothing
+    cancelled code; ignoring the evict choice keeps B's node in the room; a Remove that does nothing
     leaves B's status in the group; a Retire that does nothing leaves the phone saying removed.
   - Depends on: H-15, H-19, H-20.
 - **H-37. The Mac shows its pairing code as a QR code, and the phone scans it** (IO-17, IO-23;
