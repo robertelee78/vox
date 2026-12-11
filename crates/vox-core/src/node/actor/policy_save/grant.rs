@@ -11,7 +11,14 @@ pub(crate) enum GrantCommand {
 
 pub(crate) enum GrantSource {
     Command(GrantCommand),
-    Local { capability: Capability },
+    /// The daemon's own grant: its local trust rule, or a phone approved on this computer
+    /// (`phone`: the approval's generation, recorded on the entry in the grant's own write).
+    Local {
+        capability: Capability,
+        phone: crate::node::actor::local_trust::PhoneGrant,
+    },
+    /// The daemon took back the drive a phone approval added to its person's read grant.
+    PhoneNarrowed,
 }
 
 impl Node {
@@ -148,6 +155,7 @@ impl Node {
         fingerprint: Digest32,
         name: String,
         capability: Capability,
+        phone: crate::node::actor::local_trust::PhoneGrant,
         lifetime: Lifetime,
         reply: Reply,
     ) {
@@ -157,12 +165,13 @@ impl Node {
                     target: fingerprint,
                     name,
                     capability,
+                    phone,
                 },
                 floor: 0,
             },
             PolicyContinuation::Grant {
                 lifetime,
-                source: GrantSource::Local { capability },
+                source: GrantSource::Local { capability, phone },
             },
             reply,
         )
@@ -184,15 +193,35 @@ impl Node {
         };
         self.publish().await;
         let decision = match &source {
-            GrantSource::Local { capability } => Some(crate::node::decisions::Decision {
-                asked: "to trust a node of this computer",
+            GrantSource::Local { capability, phone } => Some(crate::node::decisions::Decision {
+                asked: if phone.is_some() {
+                    "to trust a phone approved on this computer"
+                } else {
+                    "to trust a node of this computer"
+                },
                 by: grant.target,
                 alias: self.trust.petname(&grant.target).map(str::to_owned),
                 decided: crate::node::decisions::Decided::Trusted,
                 why: format!(
-                    "the daemon applied this computer's local trust rule: {}",
+                    "the daemon applied this computer's {}: {}",
+                    if phone.is_some() {
+                        "phone approval"
+                    } else {
+                        "local trust rule"
+                    },
                     capability.words()
                 ),
+                room: None,
+            }),
+            GrantSource::PhoneNarrowed => Some(crate::node::decisions::Decision {
+                asked: "to trust a phone approved on this computer",
+                by: grant.target,
+                alias: self.trust.petname(&grant.target).map(str::to_owned),
+                decided: crate::node::decisions::Decided::Trusted,
+                why: "the daemon withdrew the drive this computer's phone approval added: this \
+                      node may no longer grant the phone anything, and keeps the read its person \
+                      gave"
+                    .to_owned(),
                 room: None,
             }),
             GrantSource::Command(kind) => {

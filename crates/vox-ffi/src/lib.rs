@@ -39,6 +39,7 @@ mod chat;
 mod client;
 mod computer;
 mod network;
+mod node_files;
 mod node_read;
 mod node_rooms;
 mod phone;
@@ -57,7 +58,8 @@ pub use client::{
 pub use computer::{
     ComputerApplication, ComputerBindingAction, ComputerGroupConflict, ComputerGroupRetirement,
     ComputerIdentity, ComputerNode, ComputerNodeLifecycle, ComputerNodeObservation,
-    ComputerNodeStatus, ComputerStatus, ExchangeRecord, PairingPreview,
+    ComputerNodeStatus, ComputerPhone, ComputerPhoneNode, ComputerStatus, ExchangeRecord,
+    PairingPreview,
 };
 pub use reply::PostType;
 
