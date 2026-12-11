@@ -57,13 +57,15 @@ use super::{said, simctl, until_shown, Daemon, PhoneApp, Watch, Watched, TIMEOUT
 const CANCELLED: &str =
     "computer pairing code expired, cancelled, or unknown; no new trust was established";
 
-/// The leg. `a` is the journey's daemon, with `room` (`calls`) at `link` and the passphrase
-/// "room passphrase"; `phone_fp` is the phone's node; `udid` the simulated iPhone; scratch state
-/// goes under `tmp`.
+/// The leg. `a` is the journey's daemon, with `room` (`calls`, its id's start as `vox room list`
+/// prints it) at `link` and the passphrase "room passphrase"; `phone_fp` is the phone's node;
+/// `udid` the simulated iPhone; scratch state goes under `tmp`.
+#[allow(clippy::too_many_arguments)]
 pub fn the_phone_is_one_of_my_computers(
     app: &mut PhoneApp,
     a: &Daemon,
     watch: &Watch,
+    room: &str,
     link: &str,
     phone_fp: &str,
     udid: &str,
@@ -98,13 +100,25 @@ pub fn the_phone_is_one_of_my_computers(
     );
     let b_this = status(&b)["this_computer"].clone();
     let (b_name, b_fp) = (text(&b_this["name"]), text(&b_this["fingerprint"]));
-    // Staging: the phone's node joins `calls` through the proof build's owner (the join screen
-    // is H-7's), then My Computers is opened from You.
+    // Staging: the phone's node joins A's `calls` through the proof build's owner (H-7's leg has
+    // already proved the join screen; its daemon's room is also named `calls`, so A's is found by
+    // its id), then My Computers is opened from You.
+    let a_rooms = status_of(a, &["status", "--json"]);
+    let full = a_rooms["rooms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["id"].as_str())
+        .find(|id| id.starts_with(room))
+        .unwrap_or_else(|| {
+            panic!("PRODUCT (staging): A's `vox status --json` lists no room {room}")
+        })
+        .to_owned();
     app.act("terminate");
     app.launch_with(serde_json::json!({
         "VOX_PROOF_JOIN": format!("{link}\nroom passphrase")
     }));
-    app.see("calls", "the phone's node in the room");
+    app.see(&format!("room-{full}"), "the phone's node in A's room");
     app.tap("you-button", "My Computers");
     app.tap("computers-open", "My Computers");
     let this_name = app.see("computer-this-name", "My Computers");

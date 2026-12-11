@@ -10,6 +10,10 @@ enum Screen: Hashable {
     case you
     /// My Computers (S13).
     case computers
+    /// A room, at General (S6): its id.
+    case room(String)
+    /// A thread of a room (S6's thread screen): the room's id and its starting message's.
+    case thread(room: String, root: String)
 
     /// The view for this screen.
     @MainActor @ViewBuilder
@@ -17,6 +21,8 @@ enum Screen: Hashable {
         switch self {
         case .you: You(phone: phone)
         case .computers: Computers(phone: phone)
+        case let .room(id): RoomScreen(phone: phone, id: id, path: path)
+        case let .thread(room, root): ThreadScreen(phone: phone, room: room, root: root)
         }
     }
 }

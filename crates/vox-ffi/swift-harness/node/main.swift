@@ -574,23 +574,79 @@ do {
         await node.stop()
         exit(3)
     }
-    try await node.postMessage(room: room, kind: .answer, text: "answer from swift", re: ask)
+    try await node.postMessage(room: room, kind: .answer, text: "answer from swift", re: ask, to: [], urgent: false)
     say("ANSWER posted")
-    try await node.postMessage(room: room, kind: .ask, text: "ask from swift", re: "")
+    try await node.postMessage(room: room, kind: .ask, text: "ask from swift", re: "", to: [], urgent: false)
     say("ASKED")
     // A reply to its own answer, named by the id the daemon read it under.
     let answer = readLine() ?? ""
-    try await node.postMessage(room: room, kind: .say, text: "reply from swift", re: answer)
+    try await node.postMessage(room: room, kind: .say, text: "reply from swift", re: answer, to: [], urgent: false)
     say("REPLIED")
     // A reply to a message this node cannot read is refused, and nothing is posted.
     let unreadable = readLine() ?? ""
     do {
-        try await node.postMessage(room: room, kind: .say, text: "never posted", re: unreadable)
+        try await node.postMessage(room: room, kind: .say, text: "never posted", re: unreadable, to: [], urgent: false)
         say("REFUSED none")
     } catch {
         say("REFUSED \(error)")
     }
 
+    // What the person has read (ADR-057 IO-25(3); ADR-028 R-6, R-8). The proof names a message
+    // the daemon posted; once the node counts it unread, the node marks what is unread read.
+    // Not counted within a minute is not measured: said, and the program ends (exit 3).
+    let toRead = readLine() ?? ""
+    var unread: [String] = []
+    for _ in 0..<240 {
+        unread = try await node.unread(room: room).map { $0.id }
+        if unread.contains(toRead) { break }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    guard unread.contains(toRead) else {
+        say("UNREAD unmeasured: \(toRead) was not among the node's unread; it last had \(unread)")
+        await node.stop()
+        exit(3)
+    }
+    let before = try await node.unreadSummary(room: room)
+    say("UNREAD \(before.new + before.addressed + before.coordination) HAS true")
+    try await node.markRead(room: room, ids: unread)
+    let after = try await node.unreadSummary(room: room)
+    let left = try await node.unread(room: room).count
+    say("MARKED LEFT \(after.new + after.addressed + after.coordination) ROWS \(left)")
+
+    // Its own message, which the daemon then reads; once the daemon has read it, who
+    // read it and where it is, as the node says them.
+    try await node.postMessage(room: room, kind: .say, text: "for the daemon to read", re: "", to: [], urgent: false)
+    var own = ""
+    for _ in 0..<240 where own.isEmpty {
+        own = try await node.readPage(room: room, before: nil).messages
+            .last(where: { $0.text.contains("for the daemon to read") })?.id ?? ""
+        if own.isEmpty { try await Task.sleep(nanoseconds: 250_000_000) }
+    }
+    guard !own.isEmpty else {
+        say("OWN unmeasured: its post was not on its newest page within a minute")
+        await node.stop()
+        exit(3)
+    }
+    say("OWN \(own)")
+    let readIt = readLine() ?? ""
+    var readBy: [String] = []
+    for _ in 0..<240 {
+        readBy = try await node.readBy(room: room).first(where: { $0.id == own })?.names ?? []
+        if !readBy.isEmpty { break }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    guard !readBy.isEmpty else {
+        say("READ_BY unmeasured: no reader of \(own) within a minute after \(readIt) was posted; it last said \(try await node.readBy(room: room))")
+        await node.stop()
+        exit(3)
+    }
+    say("READ_BY \(readBy.joined(separator: ","))")
+    say("WHEREABOUTS \(try await node.whereabouts(room: room).first(where: { $0.id == own })?.words ?? "")")
+
+    // A message addressed to the daemon alone, urgent.
+    try await node.postMessage(room: room, kind: .say, text: "for you, urgent", re: "", to: [daemon], urgent: true)
+    say("ADDRESSED")
+    // Running until the daemon has it: the proof says when.
     // Files (ADR-057 H-28): a file to the daemon, addressed like a message.
     let toShare = readLine() ?? ""
     let mine = try await node.share(

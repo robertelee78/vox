@@ -53,6 +53,15 @@ final class Phone: ObservableObject {
     @Published private(set) var fingerprint = ""
     /// The rooms the node holds, while it is open.
     @Published private(set) var rooms: [Room] = []
+    /// The members offered to the keyring, while it is open (H-7).
+    @Published private(set) var offers: [OfferInfo] = []
+    /// Each room's newest message, for its row's preview (kept by `Room/Phone+Room.swift`, H-7).
+    @Published var latest: [String: RoomMessage] = [:]
+    /// How many arrivals the node has told of in each room since it opened: a room on the screen
+    /// reads its newest page again when its count moves (`Room/Phone+Room.swift`, H-7).
+    @Published var arrivals: [String: Int] = [:]
+    /// Each room's unread state, as the node says it (ADR-028 R-8): its row's mark and count (H-7).
+    @Published var unread: [String: RoomUnread] = [:]
     /// Moves each time the node opens or stops: a screen's read begun under one generation is
     /// not shown under another, and a screen clears what it shows when it moves (IO-13; H-7).
     @Published private(set) var generation = 0
@@ -131,6 +140,9 @@ final class Phone: ObservableObject {
 
     private func stop() async {
         rooms = []
+        offers = []
+        latest = [:]
+        unread = [:]
         generation += 1
         guard let node else { return }
         self.node = nil
@@ -149,15 +161,20 @@ final class Phone: ObservableObject {
         // H-2 (IO-4): `VoxNetworkObserver.start(node: node)` is to start here once it is on the
         // integration branch, and be cancelled in `stop()` before `node.stop()`.
         refresh()
+        hear(node)
         phase = .open
         #if VOX_PROOF
         stageProofJoin()
         #endif
     }
 
-    /// Read the node's rooms again.
+    /// Read the node's rooms and offers again.
     func refresh() {
-        rooms = node?.rooms() ?? []
+        // Assigned only when changed: the room screens read it again every two seconds.
+        let rooms = node?.rooms() ?? []
+        if rooms != self.rooms { self.rooms = rooms }
+        let offers = node?.offers() ?? []
+        if offers != self.offers { self.offers = offers }
     }
 
     /// Make the phone's node `name` with `passphrase` (empty for none), and remember the
@@ -283,7 +300,11 @@ private final class Heard: EventListener, @unchecked Sendable {
         self.phone = phone
     }
 
-    func onMessage(room: String, message: Message) { changed() }
+    /// An arrival also reads its room again, on the screen and in its row (`Room/Phone+Room.swift`).
+    func onMessage(room: String, message: Message) {
+        changed()
+        Task { @MainActor [weak phone] in phone?.heard(room) }
+    }
 
     func onNotice(text: String) { changed() }
 
