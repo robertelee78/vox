@@ -1500,7 +1500,8 @@ fn a_phone_approved_on_a_computer_drives_its_agent_nodes_now_and_later() {
 /// 5. Computer one restarts with its approval state saved: nothing is granted again. A fresh
 ///    approval there grants again, and on computer one only.
 /// 6. Remove Phone on computer two of a phone it never approved: its status shows the removal
-///    with each computer, and so does computer one once it holds it.
+///    with each computer, and so does computer one once it holds it; computer one's fresh
+///    approval of the first phone still grants.
 /// 7. Computer two is removed from the group and retires it, then restarts: the removal it
 ///    learned in step 4 still holds, without the group's history.
 ///
@@ -1856,7 +1857,14 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
         ring(&one, "agent-b"),
         ring(&one, "agent-a")
     );
-    let (ok, out, err) = say();
+    // Told the listing changed under it, a person refreshes and tries again; the verdict is the
+    // answer that is not that.
+    let mut said = (false, String::new(), String::new());
+    wait_until(CHANGE_SHOWN_WITHIN, || {
+        said = say();
+        !format!("{}{}", said.1, said.2).contains("refresh the listing")
+    });
+    let (ok, out, err) = said;
     assert!(
         !ok && refused(&format!("{out}{err}")),
         "PRODUCT: the removed phone's drive of agent-a was not refused: {out}{err}"
@@ -2045,6 +2053,11 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
         "PRODUCT: computer one, holding computer two's removal, shows no removal for that phone: \
          {}",
         both.0["phones"]
+    );
+    assert!(
+        drives(&one, "agent-b"),
+        "PRODUCT: a removal of another phone retired computer one's fresh approval of this one: {}",
+        ring(&one, "agent-b")
     );
 
     // 7. Computer two is removed from the group and retires it, then restarts.
