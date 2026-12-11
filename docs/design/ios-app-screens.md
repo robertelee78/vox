@@ -79,8 +79,8 @@ option he chose" is described.
 
 The phone is its own node (IO-2, IO-16): one node, named at first run, that every screen acts as
 (ADR-028 E-4). It joins or creates rooms one at a time (IO-18, R5), reads, posts and shares files
-in them like a chat app (R4), answers asks, and, once a computer has delegated to it (IO-17),
-steers that computer's agents' Sessions with five controls (IO-19). A closed phone runs nothing:
+in them like a chat app (R4), answers asks, and, once it is paired with the person's computers
+(IO-17), steers their agents' Sessions with five controls (IO-19). A closed phone runs nothing:
 Vox catches up when it is opened, and shows no alert of any kind (R14). Secrets are open only
 while the phone is unlocked (IO-13).
 
@@ -102,7 +102,7 @@ Session (IO-19), and the decision record.
 - **One sentence from vox-core (E-7).** A refusal or failure is vox-core's sentence, shown as
   given; the app may capitalise it and end it with a full stop. The examples below are sentences
   vox-core says today (for instance "the passphrase is wrong — check it and type it again").
-  Where vox-core has no sentence yet for a new refusal (computer delegation, Erase), the story
+  Where vox-core has no sentence yet for a new refusal (Erase), the story
   that builds it writes it in vox-core, and this design gives the words it is to say.
 - **Tokens (L-1, M-25).** Every colour, face, spacing and motion value comes from
   `assets/theme/vox-tokens.json` through the generated `VoxTokens`, as on the Mac. The app follows
@@ -266,7 +266,7 @@ remembered identity (IO-13, H-6), with no second Face ID prompt, at the screen t
 
 | State | What the person sees | Governs |
 |---|---|---|
-| Vox leaves the screen or the phone locks | The node stops, keys are zeroized, and every screen is replaced by the **privacy cover**: the Vox mark (L-10) on `bg.base`, nothing else, so the app switcher shows no room, name or text | IO-13 |
+| Vox leaves the screen or the phone locks | The node stops, keys are zeroized, and every screen is replaced by the **privacy cover**: the Vox mark (L-10) on `bg.base`, nothing else, so the app switcher shows no room, name or text. The cover rises as soon as Vox is not the active app (the app switcher, before the node stops), in a window above the app's, so it also covers any sheet, menu or confirmation dialog that is open | IO-13 |
 | Returning after device unlock | The cover, then the screen the person was on, its content read again. While the node opens, the navigation bar's subtitle reads **Opening your node…** with a system spinner | IO-13, R3 |
 | Catching up | Subtitle **Syncing…** in `accent` (live, L-3) while the node reconnects and fetches what arrived while Vox was closed; it clears when every reachable member has answered | IO-4, R14 |
 | No member reachable for a room | That room's row reads **No member online yet; new messages arrive when one is** (never "anchor unreachable") | ADR-012 |
@@ -286,7 +286,7 @@ waits on the person marked (ADR-028 W-2, ADR-033 MK-1, IO-19, H-7, H-8, H-19).
 | Element | Words | Does | Governs |
 |---|---|---|---|
 | Large title | Rooms | | |
-| Leading button | the node's fingerprint art, labelled "You: iphone"; with a badge "1" in `accent` and the label "You: iphone, a computer waits for your review" when a computer has approved this phone and its list is not reviewed | Opens S10 | E-4, R3 |
+| Leading button | the node's fingerprint art, labelled "You: iphone" | Opens S10 | E-4, R3 |
 | Trailing button | `+`, a menu: **New Room…** · **Join Room…** | Opens S20 or S5 | R5, IO-18, Mac Room menu |
 | Subtitle while opening or syncing | Opening your node… · Syncing… | | S3 |
 | Row, line 1 | the room's shared name (semibold), its mark (`@` or `@!`), and the time of its newest message: the time today, "Yesterday", the weekday within the week, else the date | | W-2, MK-1, Mac `RoomRow`, `RoomTime` |
@@ -308,7 +308,7 @@ an ask is marked as any message is.
 
 **Reused.** `RoomRow`, `RoomTime` and the preview rules (`MainWindow.swift`, `NodeModel.Room`),
 laid out as an iOS `List` row; the Mac's empty state. **New.** The swipe actions in place of the
-Mac's context menu, and the You button with its badge.
+Mac's context menu, and the You button.
 
 ### S5. Join a room
 

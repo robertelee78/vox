@@ -31,12 +31,17 @@ struct Computers: View {
                     StateMark(kind: .danger, words: problem)
                         .accessibilityIdentifier("computer-action-problem")
                 }
-                if let status = model.status {
-                    content(status)
-                } else if let unread = model.unread {
+                // A failed read is said even with the last status still shown, as the Mac does.
+                if let unread = model.unread {
                     StateMark(kind: .danger, words: unread)
                         .accessibilityIdentifier("computer-connection-problem")
-                } else {
+                }
+                if let status = model.status {
+                    if model.unread != nil {
+                        Text("Last known state. Checking with Vox…").secondaryText()
+                    }
+                    content(status)
+                } else if model.unread == nil {
                     ProgressView("Reading computer trust…")
                 }
             }
