@@ -1822,32 +1822,41 @@ fn private_session_opened_offline_reaches_its_paired_driver() {
         wait_until(CHANGE_SHOWN_WITHIN, || hold
             .with_extension("engaged")
             .is_file()),
-        "APPARATUS: the removal's withdrawal in the shared room never reached its hold; worker log {}",
+        "CANNOT MEASURE: the removal's withdrawal in the shared room never reached its hold within its bound; worker log {}",
         worker.log()
     );
+    // Two steps of the same Session while the withdrawal is held: the first is refused by it,
+    // the second queues behind the first.
     const LATER: &str = "FX-step-sent-while-the-removal-withdraws";
-    let payload = serde_json::json!({
-        "session_id": SESSION,
-        "hook_event_name": "UserPromptSubmit",
-        "cwd": worker._tmp.path(),
-        "transcript_path": transcript,
-        "prompt": LATER,
-    });
-    let (ok, out, err) = worker.run_env(
-        &[
-            "agent",
-            "hook",
-            "--node",
-            "tail-worker",
-            "--room",
-            &room,
-            "--format",
-            "text",
-        ],
-        &payload.to_string(),
-        &[("CLAUDE_CODE_ENTRYPOINT", "cli")],
-    );
-    assert!(ok, "APPARATUS: the hook took the later step: {out}{err}");
+    const NEXT: &str = "FX-next-step-of-the-same-session";
+    let step = |prompt: &str| {
+        let payload = serde_json::json!({
+            "session_id": SESSION,
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": worker._tmp.path(),
+            "transcript_path": transcript,
+            "prompt": prompt,
+        });
+        let (ok, out, err) = worker.run_env(
+            &[
+                "agent",
+                "hook",
+                "--node",
+                "tail-worker",
+                "--room",
+                &room,
+                "--format",
+                "text",
+            ],
+            &payload.to_string(),
+            &[("CLAUDE_CODE_ENTRYPOINT", "cli")],
+        );
+        assert!(
+            ok,
+            "PRODUCT (staging): the hook refused the step {prompt}: {out}{err}"
+        );
+    };
+    step(LATER);
     let session = || {
         worker.run(
             &[
@@ -1866,10 +1875,11 @@ fn private_session_opened_offline_reaches_its_paired_driver() {
     const WAITING: &str = "this room's trust withdrawal is incomplete";
     assert!(
         wait_until(RETURN_WITHIN, || status().contains(WAITING)),
-        "APPARATUS: the later step was not staged against the held withdrawal; vox status: {}; session: {}",
+        "CANNOT MEASURE: the later step was not shown waiting for the held withdrawal within its bound; vox status: {}; session: {}",
         status(),
         session().1
     );
+    step(NEXT);
     std::fs::remove_file(&hold).expect("APPARATUS: release the withdrawal hold");
     // Completion boundary: the removal applied, its eviction done. The eviction runs only once
     // the room's withdrawal has finished (`computer_removal.rs`).
@@ -1892,13 +1902,23 @@ fn private_session_opened_offline_reaches_its_paired_driver() {
         computer(&worker, &["status"]),
         worker.log()
     );
+    // Each held step once, in the order sent.
+    let shown_order = |json: &str| -> Vec<&'static str> {
+        json.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|row| {
+                let line = row["line"].as_str()?.to_owned();
+                [LATER, NEXT].into_iter().find(|p| line.contains(p))
+            })
+            .collect()
+    };
     let mut later = (false, String::new(), String::new());
     assert!(
         wait_until(RETURN_WITHIN, || {
             later = session();
-            later.0 && later.1.contains(LATER)
+            later.0 && shown_order(&later.1) == [LATER, NEXT]
         }),
-        "PRODUCT: the removal is applied, yet the Session step sent while its withdrawal ran is not shown by the worker's own `vox room session`: {}{}; vox status: {}",
+        "PRODUCT: the removal is applied, yet the worker's own `vox room session` does not show the two steps sent while its withdrawal ran, once each and in order: {}{}; vox status: {}",
         later.1,
         later.2,
         status()
