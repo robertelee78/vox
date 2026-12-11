@@ -74,7 +74,7 @@ locked Mac: the simulator takes its data-protection keys from its Mac's keybag.
 `vox-app-proofs` with Xcode 27.2 and the iOS 27.2 simulator runtime, whose own screen lock, screen
 saver and sleep are off. It boots, reaches and feeds the guest as above, from the committed tree
 of the worktree it is given, and keeps the guest's build between runs. The journey's output and
-exit status come back unchanged to `target/ios-vm-results/<time>-<commit>/` (`test.log`,
+exit status come back unchanged to `target/ios-vm-results/<time>-<commit>-<guest>/` (`test.log`,
 `test.status`); the runner's own failures say `APPARATUS`. `--mutant` runs a script that makes
 one edit in the guest's checkout, runs the journey once and restores the checkout. One run holds
 the guest at a time, by a lock its process holds and that ends with it; `--who` names the holder.
