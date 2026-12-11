@@ -8686,8 +8686,7 @@ async fn follow(
                     | NodeEvent::SenderKeyReceived { channel_id, .. } => Some(*channel_id),
                     _ => None,
                 };
-                // A canonical gap checkpoint/ack can change no Session row or projection
-                // token. The existing room wake must still refresh the selected activity.
+                // Public room/key changes also invalidate the selected Session activity.
                 if let Some(room) = room {
                     seen.remove(&room);
                     sessions_in.push(room);
@@ -8740,6 +8739,7 @@ async fn follow(
                 // the token compared below is read from the node's published view, which the
                 // node may publish only after it said this, so an unchanged token here does not
                 // mean nothing changed.
+                // A canonical gap checkpoint/ack may leave projection tokens unchanged too.
                 seen.remove(&channel_id);
                 sessions_in.push(channel_id);
                 Vec::new()

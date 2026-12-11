@@ -1618,6 +1618,7 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
     let until = Instant::now() + TIMEOUT;
     let mut peer_rooms = String::new();
     let mut peer_hashes = String::new();
+    let mut refresh_refusal = None;
     while Instant::now() < until {
         peer_rooms = peer.run(&["room", "list"], "");
         let out = peer
@@ -1633,14 +1634,11 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
         {
             // Follow only this read-only refresh instruction, never reuse a partial order.
             peer_hashes.clear();
-            eprintln!("peer's room read requested refresh; discarding its partial order: {err}");
-            assert!(
-                Instant::now() < until,
-                "APPARATUS: no settled peer room order was observed before the observation \
-                 deadline; the read still requested refresh: {err}"
-            );
+            refresh_refusal = Some(err.into_owned());
+            std::thread::sleep(Duration::from_millis(250));
             continue;
         }
+        refresh_refusal = None;
         assert!(
             out.status.success(),
             "PRODUCT (staging): `vox room read {made} --hashes` failed: {}{err}",
@@ -1655,6 +1653,12 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+    if let Some(err) = refresh_refusal {
+        panic!(
+            "CANNOT MEASURE: the peer's `vox room read --hashes` still asked to refresh and retry \
+             when this proof stopped waiting: {err}"
+        );
     }
     eprintln!(
         "{card}\n{image}\n{pulled_by}\n{refused}\n{created}\n{renamed}\nthe peer's `vox room \
