@@ -36,9 +36,9 @@ struct ThreadScreen: View {
     var answering = ""
     /// The ask in this thread the person chose to answer here, in place (H-8).
     @State private var picked: String?
-    /// The answer sent from here, as the node holds it, shown after the replies read until a
-    /// window read holds it (H-8): no reading on through the thread to find it.
-    @State private var sent: RoomMessage?
+    /// The answers sent from here, as the node holds them, in the order sent: each shown after the
+    /// replies read until a window read holds it (H-8), no reading on through the thread to find it.
+    @State private var sent: [RoomMessage] = []
     @Environment(\.dismiss) private var dismiss
     @State private var start: RoomMessage?
     /// The windows read, oldest first.
@@ -52,10 +52,10 @@ struct ThreadScreen: View {
     @State private var loadingLater = false
 
     private var rows: [RoomMessage] { (start.map { [$0] } ?? []) + shownReplies }
-    /// The replies read, and the answer sent from here when no window read holds it yet (H-8).
+    /// The replies read, and the answers sent from here that no window read holds yet (H-8).
     private var shownReplies: [RoomMessage] {
-        guard let sent, !replies.contains(where: { $0.id == sent.id }) else { return replies }
-        return replies + [sent]
+        let read = Set(replies.map(\.id))
+        return replies + sent.filter { !read.contains($0.id) }
     }
     /// The ask being answered on this screen, if any (H-8).
     private var asking: String? { picked ?? (answering.isEmpty ? nil : answering) }
@@ -88,7 +88,11 @@ struct ThreadScreen: View {
             if let asking {
                 AnswerComposer(phone: phone, room: room, ask: asking,
                                asker: rows.first { $0.id == asking }?.writer(me: phone.fingerprint),
-                               sent: { sent = $0 },
+                               sent: { posted in
+                                   if let posted, !sent.contains(where: { $0.id == posted.id }) {
+                                       sent.append(posted)
+                                   }
+                               },
                                // In place, cancelling gives the thread its reply composer back; the
                                // thread opened from General to answer is left.
                                cancel: { if picked != nil { picked = nil } else { dismiss() } })
@@ -115,7 +119,7 @@ struct ThreadScreen: View {
             instance = Data()
             footers = [:]
             failure = nil
-            sent = nil
+            sent = []
         }
     }
 

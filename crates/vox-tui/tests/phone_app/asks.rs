@@ -22,7 +22,9 @@
 //!    daemon's own `vox room read --json` shows an `answer` by the phone's node whose `re` is A,
 //!    in R's thread. Sent past every window the screen has read (the daemon posts another
 //!    window's worth of replies first), the answer's own row is on the screen as soon as Send gives
-//!    the field back, with A's card quoting it, "answered by you at …", no Later replies tapped.
+//!    the field back, with A's card quoting it, "answered by you at …", no Later replies tapped. A
+//!    second answer sent after it (a correction): both answers' rows are on the screen, and the
+//!    card quotes the second.
 //! 6. **The mark clears**: Send gives the field back empty only once the answer is posted and the
 //!    room's asks are read again after it (`Phone.answer`); from then the room's row says nothing
 //!    waits on the person.
@@ -38,7 +40,8 @@
 //! opening the thread the ask starts (`root: message.id`) was red here too; (4) ✕ leaves the
 //! thread (`cancel: { dismiss() }`); (5) the answer is posted as a plain message (`Phone.answer`
 //! calls `post(room:text:)`), and, apart, the card quotes no answer (`kind == "answered"`), and,
-//! apart, the thread does not show the answer it sent (`sent: { _ in }`); (6) an
+//! apart, the thread does not show the answer it sent (`sent: { _ in }`), and, apart, it keeps only
+//! the last answer it sent (`sent = [posted]`); (6) an
 //! answer does not clear the room's asks (`readAsks` keeps an ask once counted).
 
 use std::time::{Duration, Instant};
@@ -56,6 +59,8 @@ const FOR_PHONE: &str = "Tag v0.5.0-beta.1 now, or wait for the device spike?";
 const FOR_OTHER: &str = "Did the nightly build pass?";
 /// What the person answers.
 const ANSWER: &str = "Wait for the device spike, then tag.";
+/// The person's second answer, a correction.
+const CORRECTION: &str = "Correction: tag now, the spike can follow.";
 /// The daemon's sending session (`vox room post --session`).
 const SESSION: &str = "release-notes";
 /// What a room's row says while something waits on the person (`Rooms/RoomRow.swift`).
@@ -181,7 +186,7 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
     app.type_in("answer-field", ANSWER, "(5) the answer");
     app.tap("answer-send", "(5) Send");
     let given_back = until_value(app, "answer-field", "(5) Send done", |v| v != ANSWER);
-    let read = daemon_reads(app, d, room);
+    let read = daemon_reads(app, d, room, ANSWER);
     let env = &read["envelope"];
     assert!(
         read["author"] == phone_fp && env["type"] == "answer" && env["re"] == mine.as_str(),
@@ -222,6 +227,35 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
         }
     );
     eprintln!("(5) the daemon's `vox room read` shows the answer to {mine}: {read}");
+
+    // (5) A correction: both answers sent are on the screen, the card quoting the second.
+    app.type_in("answer-field", CORRECTION, "(5) the correction");
+    app.tap("answer-send", "(5) Send the correction");
+    until_value(app, "answer-field", "(5) Send done", |v| v != CORRECTION);
+    let second = daemon_reads(app, d, room, CORRECTION);
+    let second = second["entry_hash"].as_str().unwrap_or_default();
+    for (id, what) in [
+        (format!("message-{answer}"), ANSWER),
+        (format!("message-{second}"), CORRECTION),
+    ] {
+        let shown = app.ask(serde_json::json!({ "do": "find", "id": id, "within": 0 }));
+        assert!(
+            shown["ok"] == true,
+            "PRODUCT (5): after a second answer, the thread does not show {what:?}, one of the two \
+             answers it sent; screen: {}",
+            shown["screen"]
+        );
+    }
+    let quoted = app.ask(
+        serde_json::json!({ "do": "find", "id": format!("ask-answered-{second}"), "within": 0 }),
+    );
+    let said = quoted["label"].as_str().unwrap_or_default();
+    assert!(
+        quoted["ok"] == true && said.contains(CORRECTION),
+        "PRODUCT (5): the thread shows the correction's row, and the ask's card quotes it as \
+         {said:?}"
+    );
+    eprintln!("(5) both answers shown, the card quoting the correction: {said}");
 
     // (6) Send gave the field back: the asks were read after the answer. The
     // room's row, read once, must not count it.
@@ -363,14 +397,14 @@ fn until_value(app: &mut PhoneApp, id: &str, step: &str, holds: impl Fn(&str) ->
 
 /// The daemon's `vox room read --json` row of the phone's answer. Not read within [`TIMEOUT`] is
 /// PRODUCT when the phone said why it did not send, else CANNOT MEASURE.
-fn daemon_reads(app: &mut PhoneApp, d: &Daemon, room: &str) -> serde_json::Value {
+fn daemon_reads(app: &mut PhoneApp, d: &Daemon, room: &str, text: &str) -> serde_json::Value {
     let deadline = Instant::now() + TIMEOUT;
     while Instant::now() < deadline {
         let rows = d.run(&["room", "read", room, "--json"], "");
         if let Some(row) = rows
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .find(|r| r["envelope"]["body"] == ANSWER)
+            .find(|r| r["envelope"]["body"] == text)
         {
             return row;
         }

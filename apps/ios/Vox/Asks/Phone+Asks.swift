@@ -11,7 +11,10 @@ extension Phone {
     func readAsks(_ room: String) async {
         asksStarted[room, default: 0] += 1
         let started = asksStarted[room, default: 0]
+        // A read that comes back after a stop is dropped: the stop cleared the asks (IO-13).
+        let generation = self.generation
         guard let waiting = try? await node?.asksForYou(room: room),
+              generation == self.generation,
               started > asksDecided[room, default: 0] else { return }
         asksDecided[room] = started
         if waiting != asks[room, default: []] { asks[room] = waiting }

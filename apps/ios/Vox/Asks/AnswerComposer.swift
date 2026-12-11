@@ -60,12 +60,23 @@ struct AnswerComposer: View {
         sending = true
         refusal = nil
         let said = text
+        // A stop while sending clears what the screen showed: what comes back after it is dropped
+        // (IO-13).
+        let generation = phone.generation
         Task {
             do {
                 let posted = try await phone.answer(said, to: ask, in: room)
+                guard generation == phone.generation else {
+                    sending = false
+                    return
+                }
                 if text == said { text = "" }
                 sent(posted)
             } catch {
+                guard generation == phone.generation else {
+                    sending = false
+                    return
+                }
                 refusal = sentence(error)
             }
             sending = false
