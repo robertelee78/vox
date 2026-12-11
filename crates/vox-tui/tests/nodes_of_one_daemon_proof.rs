@@ -1930,14 +1930,16 @@ fn a_removed_phone_loses_its_approval_on_every_paired_computer() {
         ok,
         "PRODUCT: the phone's room could not be read: {out}{err}"
     );
+    // The latest notice: the paired removal's, after the one out of a group.
     let notice = out
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|row| {
+        .filter(|row| {
             row["text"]
                 .as_str()
                 .is_some_and(|t| t.contains(vox_core::node::computer::PHONE_NOTICE))
         })
+        .last()
         .and_then(|row| row["text"].as_str().map(str::to_owned))
         .expect("PRODUCT: the phone's room holds no notice row");
     // Test-side attacker: the phone copies the notice and posts it as its own.
