@@ -103,7 +103,8 @@ pub fn the_phone_is_one_of_my_computers(
     // Staging: the phone's node joins A's `calls` through the proof build's owner (H-7's leg has
     // already proved the join screen; its daemon's room is also named `calls`, so A's is found by
     // its id), then My Computers is opened from You.
-    let a_rooms = status_of(a, &["status", "--json"]);
+    // A holds two nodes now: its room is its node `default`'s.
+    let a_rooms = status_of(a, &["status", "--json", "--node", "default"]);
     let full = a_rooms["rooms"]
         .as_array()
         .into_iter()
