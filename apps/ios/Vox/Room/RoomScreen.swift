@@ -35,6 +35,9 @@ struct RoomScreen: View {
     @State private var footers: [String: MessageFooter] = [:]
     /// The saved room instance the rows shown were read from.
     @State private var instance = Data()
+    /// Moves each time the held window is begun again: an Earlier read begun on another window is
+    /// not shown on this one.
+    @State private var window = 0
 
     private var room: Room? { phone.rooms.first { $0.id == id } }
     private var name: String {
@@ -184,6 +187,7 @@ struct RoomScreen: View {
                     // The new page does not meet what is held: the window is read again from it,
                     // so nothing between the two is left out.
                     earlier = []
+                    window += 1
                 }
                 if earlier.isEmpty {
                     // Rows that fell out of the newest page are before it: Earlier messages
@@ -213,10 +217,13 @@ struct RoomScreen: View {
         defer { readingEarlier = false }
         guard let first = earlier.first ?? newest.first else { return }
         let generation = phone.generation
+        let began = window
         while !Task.isCancelled {
             do {
                 let page = try await phone.read(id, before: first.id)
-                guard generation == phone.generation else { return }
+                // Shown only on the window it was read for, still beginning where it did.
+                guard generation == phone.generation, began == window,
+                      (earlier.first ?? newest.first)?.id == first.id else { return }
                 if page.refreshing {
                     refreshing = true
                     try? await Task.sleep(for: .seconds(1))
@@ -257,6 +264,7 @@ struct RoomScreen: View {
         trusting = nil
         footers = [:]
         instance = Data()
+        window += 1
     }
 }
 

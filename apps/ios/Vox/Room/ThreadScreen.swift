@@ -42,6 +42,8 @@ struct ThreadScreen: View {
     @State private var instance = Data()
     @State private var footers: [String: MessageFooter] = [:]
     @State private var failure: String?
+    /// A Later replies read is under way: another waits for it.
+    @State private var loadingLater = false
 
     private var rows: [RoomMessage] { (start.map { [$0] } ?? []) + replies }
 
@@ -56,6 +58,7 @@ struct ThreadScreen: View {
                     ForEach(replies, id: \.id) { row($0) }
                     if later != nil {
                         Button("Later replies") { Task { await readLater() } }
+                            .disabled(loadingLater)
                             .accessibilityIdentifier("thread-later")
                     }
                     if let failure {
@@ -112,7 +115,8 @@ struct ThreadScreen: View {
             var window = try await phone.thread(room, root: root)
             var read = window.messages
             while let next = window.after, read.count < max(replies.count, 1) {
-                window = try await phone.thread(room, root: root, after: next)
+                // Continued only in the saved room the first window came from.
+                window = try await phone.thread(room, root: root, after: next, instance: window.instance)
                 read += window.messages
             }
             guard generation == phone.generation else { return }
@@ -131,10 +135,13 @@ struct ThreadScreen: View {
     /// The window after the replies held.
     private func readLater() async {
         let generation = phone.generation
-        guard let after = later else { return }
+        guard !loadingLater, let after = later else { return }
+        loadingLater = true
+        defer { loadingLater = false }
         do {
-            let window = try await phone.thread(room, root: root, after: after)
-            guard generation == phone.generation else { return }
+            let window = try await phone.thread(room, root: root, after: after, instance: instance)
+            // Shown only while the replies held still continue at that cursor.
+            guard generation == phone.generation, later == after else { return }
             replies += window.messages.filter(\.isConversation)
             later = window.after
             await readFooters()

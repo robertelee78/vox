@@ -97,8 +97,9 @@ struct Composer: View {
         .padding(Space.s8)
         .raisedSurface()
         // The members, and the names they are shown by, are read again when they may have changed:
-        // an arrival (a member joining), a trust given (an alias), the node opening.
-        .task(id: [phone.arrivals[room, default: 0], phone.offers.count, phone.generation]) {
+        // the room opening (a saved room reopens after the node), an arrival (a member joining), a
+        // trust given (an alias), the node opening.
+        .task(id: "\(phone.rooms.first { $0.id == room }?.open == true) \(phone.arrivals[room, default: 0]) \(phone.offers.count) \(phone.generation)") {
             await readMembers()
         }
         // Stopped: the draft and its addresses are cleared, not only covered (IO-13).

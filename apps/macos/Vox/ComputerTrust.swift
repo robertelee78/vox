@@ -138,11 +138,20 @@ struct ComputerTrustView: View {
     @FocusState private var focused: ComputerTrustFocus?
     @State private var diagnosticComputer: ComputerIdentity?
     @State private var diagnosticTarget = ""
+    @State private var phoneFingerprint = ""
+    @State private var phoneName = "iPhone"
+    @State private var phoneChoice: PhoneChoice?
 
     private struct BindingChoice {
         let binding: ComputerBindingAction
         let destination: String
         let frontier: String
+    }
+
+    private struct PhoneChoice {
+        let fingerprint: String
+        let name: String
+        let policy: String
     }
 
     private struct RemovalChoice {
@@ -207,6 +216,7 @@ struct ComputerTrustView: View {
                                     .textSelection(.enabled)
                                     .accessibilityIdentifier("computer-pending-nodes")
                             }
+                            phones(status)
                             if !status.computers.isEmpty {
                                 Divider()
                                 Text("Enrolled computers").eyebrow()
@@ -447,6 +457,25 @@ struct ComputerTrustView: View {
                 )
             }
         }
+        .sheet(isPresented: Binding(get: { phoneChoice != nil }, set: { if !$0 { phoneChoice = nil } })) {
+            if let choice = phoneChoice {
+                ComputerTrustConfirmation(
+                    title: "Approve Phone?",
+                    message: choice.policy,
+                    affected: ["\(choice.name) · \(choice.fingerprint)"],
+                    confirmLabel: "Approve Phone",
+                    confirmIdentifier: "computer-phone-confirm",
+                    cancelIdentifier: "computer-phone-decline",
+                    cancel: { phoneChoice = nil },
+                    confirm: {
+                        phoneChoice = nil
+                        Task { await model.perform {
+                            try await $0.approvePhone(fingerprint: choice.fingerprint, name: choice.name)
+                        } }
+                    }
+                )
+            }
+        }
         .sheet(isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } })) {
             if let choice = removal {
                 ComputerTrustConfirmation(
@@ -480,7 +509,44 @@ struct ComputerTrustView: View {
                     ? "Release only to \(choice.destination). This computer relinquishes the binding and automatic policy for this node. The destination must approve and unlock it."
                     : "Approve \(choice.binding.action) to this computer using the retained signed evidence. No trust is applied until the node signs with its unlocked local vault. If its key was compromised, create a fresh node instead."))
         }
-        .onDisappear { link = ""; copied = nil; removal = nil; bindingChoice = nil; replacement = nil; retirement = nil; handoff = nil }
+        .onDisappear { link = ""; copied = nil; removal = nil; bindingChoice = nil; replacement = nil; retirement = nil; handoff = nil; phoneChoice = nil }
+    }
+
+    // One approval lets a phone read and drive this computer's agent nodes, now and later; the
+    // node this app is bound to grants it nothing (ADR-057 IO-17). The daemon owns the approval.
+    @ViewBuilder private func phones(_ status: ComputerStatus) -> some View {
+        Divider()
+        Text("Phones").eyebrow()
+        ForEach(status.phones, id: \.fingerprint) { phone in
+            VStack(alignment: .leading, spacing: Space.s4) {
+                Text(phone.name).font(.headline)
+                Text(phone.fingerprint).font(Theme.mono).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(phone.nodes, id: \.node) { node in
+                    Text(node.name + " · " + node.state + (node.why.map { ": " + $0 } ?? ""))
+                        .secondaryText()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("computer-phone-node-" + node.node)
+                }
+            }
+            .accessibilityIdentifier("computer-phone-" + phone.fingerprint)
+        }
+        TextField("Phone's node fingerprint", text: $phoneFingerprint)
+            .textFieldStyle(.roundedBorder)
+            .accessibilityIdentifier("computer-phone-fingerprint")
+        TextField("Phone's name", text: $phoneName)
+            .textFieldStyle(.roundedBorder)
+            .accessibilityIdentifier("computer-phone-name")
+        Button("Approve Phone…") {
+            phoneChoice = PhoneChoice(
+                fingerprint: phoneFingerprint.trimmingCharacters(in: .whitespacesAndNewlines),
+                name: phoneName.trimmingCharacters(in: .whitespacesAndNewlines),
+                policy: status.phonePolicy)
+        }
+        .disabled(model.busy || !model.reachable
+                  || phoneFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  || phoneName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .accessibilityIdentifier("computer-phone-approve")
     }
 
     @ViewBuilder private func pairing(_ status: ComputerStatus) -> some View {
