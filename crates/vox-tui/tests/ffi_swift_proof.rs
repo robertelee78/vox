@@ -148,6 +148,8 @@ mod watchdog;
 
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
+#[path = "phone_app/appearance.rs"]
+mod phone_appearance;
 
 #[path = "phone_app/chat.rs"]
 mod chat;
@@ -4185,6 +4187,7 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     // (2) First run: Welcome, then the node made and its fingerprint shown.
     app.act("launch");
     app.see("welcome-heading", "first launch");
+    phone_appearance::the_first_run_screen_follows_the_system(&mut app, &sim, tmp.path());
     let name = app.value("new-node-name", "first launch");
     assert_eq!(
         name, "iphone",
@@ -4317,4 +4320,5 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     // (`phone_app/chat.rs`).
     let _chat =
         chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
+    phone_appearance::the_room_screen_follows_the_system(&mut app, &sim, &_chat, tmp.path());
 }
