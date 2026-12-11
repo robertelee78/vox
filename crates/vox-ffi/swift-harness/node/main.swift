@@ -197,27 +197,46 @@ func reads(_ node: VoxNode, _ room: String, _ marker: String) async throws -> Bo
     return false
 }
 
+/// Whether any page of the Session's transcript holds an entry whose line holds `marker`, or
+/// what reading it said. Every page: after a late key, a newer step can sit on an older page.
+func shows(_ node: VoxNode, _ room: String, _ daemon: String, _ session: String, _ marker: String) async -> (Bool, String) {
+    do {
+        var page = try await node.sessionRead(room: room, node: daemon, sessionId: session)
+        var held = page.entries.count
+        while !page.entries.contains(where: { $0.line.contains(marker) }) {
+            guard let before = page.before else { return (false, "\(held) entries") }
+            page = try await node.sessionReadOlder(room: room, node: daemon, sessionId: session, before: before)
+            held += page.entries.count
+        }
+        return (true, "")
+    } catch {
+        return (false, "\(error)")
+    }
+}
+
 /// The app has not yet been shown what it is waiting for: it says `want` and takes one line,
 /// `ROUND <marker>`: the daemon's node appended a step holding `marker` to the Session, and the
 /// app looks again only once its own transcript shows that step (a private step pulled, opened
 /// and indexed by its node, never a span of time), counting it in `wanted`; or `FINAL`, after
 /// which what it holds is printed as it is. Whether to look again. A step it never shows within
-/// 75 s ends it, measuring nothing.
+/// 75 s ends it, measuring nothing, with what its last read said.
 func round(_ node: VoxNode, _ room: String, _ daemon: String, _ session: String, _ want: String, _ wanted: inout Int) async throws -> Bool {
     say(want)
     let line = readLine() ?? "FINAL"
     guard line.hasPrefix("ROUND ") else { return false }
     let marker = String(line.dropFirst(6))
     let until = Date().addingTimeInterval(75)
+    var last = ""
     while Date() < until {
-        if let page = try? await node.sessionRead(room: room, node: daemon, sessionId: session),
-           page.entries.contains(where: { $0.line.contains(marker) }) {
+        let (shown, said) = await shows(node, room, daemon, session, marker)
+        if shown {
             wanted += 1
             return true
         }
+        last = said
         try await Task.sleep(nanoseconds: 250_000_000)
     }
-    await unmeasured(node, "UNSYNCED \(marker)")
+    await unmeasured(node, "UNSYNCED \(marker) (its last read: \(last))")
 }
 
 /// With `sessions` (ADR-057 H-17), after TRUSTED the harness may first be told `HOLD <session-id>`:

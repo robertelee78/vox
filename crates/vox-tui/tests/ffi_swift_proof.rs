@@ -4208,18 +4208,24 @@ impl StandIn {
 /// (`node_sessions.rs`); (2b) the Session renderer leaves out the turn's prompt (the `"user"`
 /// arm of `session_view::lines` skipped, so the CLI omits it too); (3) the embedded transcript
 /// drops every entry's Details (`node_sessions.rs`); (4) the daemon's node releases the drive key
-/// to every trusted node (`drive_holders` in `vox-core/src/node/actor.rs`); (5) a skipped interval
-/// is kept only after a removal (`let gap = self.gap && restored;` in `pending_upgrade/page.rs`);
-/// in `node_drive.rs`: (6) an approval sent as a rejection; (7) a rejection sent without its
-/// reason; (8) an answer sent without its answers; (9) a prompt sent as an interrupt; (10) a
-/// prompt that begins with "/" refused; (11) an interrupt sent as Ctrl-C. (12) and (13) are each
-/// enforced by the driving node and by the session's node, so each mutant drops every check of
-/// its case (a refusal moved from one layer to the other is still a refusal): (12) `drive_target`
-/// (`client.rs`) drives a Session it cannot list, and the session's node (`host.rs` `drive`) no
-/// longer requires drive of the driver, in its check before saving and in its check after;
-/// (13) `drive_target` drives a Session that is not open, and the session's node keeps an ended
-/// session's registration (`host.rs` `session_end_scoped` skips `wake::end_checked`). Each is red
-/// PRODUCT on its own assertion.
+/// to every trusted node (`drive_holders` in `vox-core/src/node/actor.rs`); (5) the recovery walk
+/// drops the last position each inventory window lists (`demand.pending = missing;` in
+/// `prepare_pending_private_auto_cursor`, `pending_upgrade.rs`). (A skipped interval kept only
+/// after a removal, `let gap = self.gap && restored;`, hides the Session's opening from the late
+/// app, so no round's step can be shown to it: that is CANNOT MEASURE here, and H-27's proof is
+/// where that mutant is red.) In `node_drive.rs`: (6) an approval sent as a rejection; (7) a
+/// rejection sent without its reason; (8) an answer sent without its answers; (9) a prompt sent as
+/// an interrupt; (10) a prompt that begins with "/" refused; (11) an interrupt sent as Ctrl-C.
+/// (12) and (13) are each enforced by the driving node and by the session's node, so each mutant
+/// drops every check of its case (a refusal moved from one layer to the other is still a refusal):
+/// (12) `drive_target` (`client.rs`) drives a Session it cannot list, and the session's node
+/// (`host.rs` `drive`) no longer requires drive of the driver, in its check before saving and in
+/// its check after; (13) `drive_target` drives a Session that is not open, and the session's node
+/// keeps an ended session's registration (`host.rs` `session_end_scoped` skips
+/// `wake::end_checked`). Each is red PRODUCT on its own assertion. A drive in (12) or (13) counts
+/// as refused only when its refusal is confirmed: the driving node's own `failed` answer, or the
+/// session's node's answer with `ok` false. An unknown outcome (no answer, an answer not read, a
+/// node not reached) is CANNOT MEASURE; any other error is PRODUCT with its words.
 #[test]
 #[ignore = "builds the xcframework, compiles Swift, runs a real daemon; CI runs it in release on macOS"]
 fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
