@@ -88,6 +88,8 @@
 //! Mutant for (8): `sessionRead` gives each entry's kind for its line: red PRODUCT.
 //! Mutant for (8b): no Session news when another node's key moves away from this one: the revoke
 //! is not heard, red PRODUCT.
+//! Mutant for (8b): Session-gap news is announced as public room sync instead: red PRODUCT at
+//! the unchanged unread/waiting/message/notice assertion, with two zero-entry sync notices.
 //! Mutant for (9): the node answers `get` without pulling: red PRODUCT.
 //! Mutant for (10): `retentionSecs` gives 30 days whatever the room keeps: red PRODUCT.
 //!
@@ -141,6 +143,8 @@
 
 #![cfg(target_os = "macos")]
 
+#[path = "support/interrupted_pull.rs"]
+mod interrupted_pull;
 #[path = "support/test_knobs.rs"]
 mod test_knobs;
 #[path = "../../vox-core/tests/support/watchdog.rs"]
@@ -2463,9 +2467,33 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
     let until = Instant::now() + TIMEOUT;
     let mut peer_rooms = String::new();
     let mut peer_hashes = String::new();
+    let mut refresh_refusal = None;
     while Instant::now() < until {
         peer_rooms = peer.run(&["room", "list"], "");
-        peer_hashes = peer.run(&["room", "read", &made, "--hashes"], "");
+        let out = peer
+            .command(&["room", "read", &made, "--hashes"])
+            .output()
+            .expect("APPARATUS: could not start the peer's room read");
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success()
+            && err.lines().any(|line| {
+                line.trim()
+                    .ends_with("the room changed while reading; refresh and retry")
+            })
+        {
+            // Follow only this read-only refresh instruction, never reuse a partial order.
+            peer_hashes.clear();
+            refresh_refusal = Some(err.into_owned());
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        refresh_refusal = None;
+        assert!(
+            out.status.success(),
+            "PRODUCT (staging): `vox room read {made} --hashes` failed: {}{err}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        peer_hashes = String::from_utf8_lossy(&out.stdout).into_owned();
         if peer_rooms.lines().any(|l| shows_renamed(l, &made))
             && peer_hashes
                 .lines()
@@ -2474,6 +2502,12 @@ fn a_swift_app_acts_as_a_node_through_the_daemon() {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+    if let Some(err) = refresh_refusal {
+        panic!(
+            "CANNOT MEASURE: the peer's `vox room read --hashes` still asked to refresh and retry \
+             when this proof stopped waiting: {err}"
+        );
     }
     eprintln!(
         "{card}\n{image}\n{pulled_by}\n{refused}\n{created}\n{renamed}\nthe peer's `vox room \
@@ -3780,6 +3814,1317 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
     );
 }
 
+/// Claude Code's own hook JSON for `event` of the Session `session`, working in `work`.
+fn hook_event(
+    session: &str,
+    event: &str,
+    work: &Path,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "session_id": session,
+        "transcript_path": work.join(format!("{session}.jsonl")).display().to_string(),
+        "cwd": work.display().to_string(),
+        "permission_mode": "default",
+        "hook_event_name": event,
+    });
+    if let (Some(m), Some(e)) = (payload.as_object_mut(), extra.as_object()) {
+        m.extend(e.clone());
+    }
+    payload
+}
+
+/// One `vox agent hook` of the daemon's node for the Session `session` in `room`, given Claude
+/// Code's own hook JSON for `event`, as Claude Code runs it at a person's terminal. None of this
+/// process's harness, terminal or Vox session reaches it. What it prints is kept for the caller.
+fn hook_of(
+    d: &Daemon,
+    room: &str,
+    work: &Path,
+    session: &str,
+    event: &str,
+    extra: serde_json::Value,
+) -> Child {
+    let payload = hook_event(session, event, work, extra);
+    let mut c = d.command(&["agent", "hook", "--node", "default", "--room", room]);
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        if [
+            "TMUX",
+            "CLAUDE",
+            "CODEX",
+            "OPENCODE",
+            "OMP_",
+            "PI_",
+            "VOX_SESSION",
+            "VOX_NODE",
+            "VOX_HARNESS",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+        {
+            c.env_remove(&k);
+        }
+    }
+    let mut child = c
+        .env("CLAUDE_CODE_ENTRYPOINT", "cli")
+        .current_dir(work)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("APPARATUS: could not start `vox agent hook`");
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes());
+    child
+}
+
+/// [`hook_of`], waited for: a hook that fails or does not finish within 30 s is staging not
+/// achieved by the product's own hook.
+fn hook_done(
+    d: &Daemon,
+    room: &str,
+    work: &Path,
+    session: &str,
+    event: &str,
+    extra: serde_json::Value,
+) {
+    let child = Proc::new(hook_of(d, room, work, session, event, extra));
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = child.0.lock().unwrap().try_wait();
+        match status {
+            Ok(Some(st)) => {
+                assert!(
+                    st.success(),
+                    "PRODUCT (staging): the {event} hook exited {st}"
+                );
+                return;
+            }
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => panic!(
+                "CANNOT MEASURE: the {event} hook, still running, had not finished within 30 s"
+            ),
+            Err(e) => panic!("APPARATUS: the {event} hook's status could not be read: {e}"),
+        }
+    }
+}
+
+/// What the `sessions` harness said after `TRUSTED`, read through `DONE`.
+struct Shown {
+    /// `SESSION` rows, as listed.
+    listed: Vec<serde_json::Value>,
+    /// `PAGE` headers, newest page first.
+    pages: Vec<serde_json::Value>,
+    /// `ENTRY` rows, oldest first across every page.
+    entries: Vec<serde_json::Value>,
+    /// The `READ` line.
+    read: String,
+}
+
+/// Read the `sessions` harness through `LISTED`. Each time it says it has not yet been shown what
+/// it waits for (`SHORT`, `SHORT-LIST`), the daemon's node appends one Session step (`append`),
+/// and the app looks again only once its own transcript shows that step (`ROUND`): each round is
+/// a private step pulled, opened and indexed by the app's node, as H-27's proof counts its
+/// rounds. Up to `rounds` of them, then `FINAL`, and what it holds is the verdict's. Never a span
+/// of time: a round's step the app never shows (`UNSYNCED`), or its silence at the bound while it
+/// runs, is CANNOT MEASURE (ADR-018 §6).
+fn shown(
+    from: &mpsc::Receiver<String>,
+    seen: &Arc<Mutex<Vec<String>>>,
+    to: &mut std::process::ChildStdin,
+    (append, name): (&dyn Fn(&str), &str),
+    rounds: usize,
+) -> Shown {
+    let mut round = 0;
+    while !seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.starts_with("LISTED "))
+    {
+        match from.recv_timeout(TIMEOUT) {
+            Ok(line) => {
+                gone(&line, "LISTED", seen);
+                if line.starts_with("ERROR") {
+                    panic!("PRODUCT: a VoxFFI call failed in the Swift program: {line}");
+                }
+                if let Some(marker) = line.strip_prefix("UNSYNCED ") {
+                    panic!(
+                        "CANNOT MEASURE: the {name} app never showed {marker:?}, the Session step \
+                         it was to read before looking again"
+                    );
+                }
+                if line.starts_with("SHORT") {
+                    if round < rounds {
+                        round += 1;
+                        let marker = format!("round {name} {round}");
+                        append(&marker);
+                        writeln!(to, "ROUND {marker}").expect("APPARATUS: the program's stdin");
+                    } else {
+                        writeln!(to, "FINAL").expect("APPARATUS: the program's stdin");
+                    }
+                }
+                seen.lock().unwrap().push(line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+                "CANNOT MEASURE: the program, still running, said nothing for {TIMEOUT:?} before \
+                 LISTED; it said: {:?}",
+                seen.lock().unwrap()
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                "APPARATUS: the reader of the program's output stopped before LISTED; it said: {:?}",
+                seen.lock().unwrap()
+            ),
+        }
+    }
+    let said = seen.lock().unwrap().clone();
+    let parse = |line: &str| -> serde_json::Value {
+        serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("APPARATUS: the harness said {line:?}: {e}"))
+    };
+    let mut pages: Vec<(serde_json::Value, Vec<serde_json::Value>)> = Vec::new();
+    let mut listed = Vec::new();
+    for line in &said {
+        if let Some(row) = line.strip_prefix("SESSION ") {
+            listed.push(parse(row));
+        } else if let Some(page) = line.strip_prefix("PAGE ") {
+            pages.push((parse(page), Vec::new()));
+        } else if let Some(entry) = line.strip_prefix("ENTRY ") {
+            pages
+                .last_mut()
+                .expect("APPARATUS: an ENTRY before any PAGE")
+                .1
+                .push(parse(entry));
+        }
+    }
+    Shown {
+        listed,
+        pages: pages.iter().map(|(page, _)| page.clone()).collect(),
+        // Pages come newest first, each oldest first within itself.
+        entries: pages
+            .into_iter()
+            .rev()
+            .flat_map(|(_, entries)| entries)
+            .collect(),
+        read: said
+            .iter()
+            .find(|l| l.starts_with("READ "))
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
+// ---- ADR-057 H-18: the embedded node drives a Session ------------------------------------------
+
+/// Tell the `sessions` harness to drive (`DRIVE <json>`) and read what the drive answered: the
+/// answer (`DROVE <json>`), or the call's error (`DROVE ERROR`). A message the harness never read
+/// before driving (`after`) is CANNOT MEASURE.
+fn drove(
+    to: &mut std::process::ChildStdin,
+    from: &mpsc::Receiver<String>,
+    seen: &Arc<Mutex<Vec<String>>>,
+    drive: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    seen.lock().unwrap().retain(|l| !l.starts_with("DROVE "));
+    writeln!(to, "DRIVE {drive}").expect("APPARATUS: the program's stdin");
+    let line = expect(from, seen, "DROVE ");
+    if let Some(after) = line.strip_prefix("DROVE UNSYNCED ") {
+        panic!("CANNOT MEASURE: the embedded node never read {after:?} to drive after it");
+    }
+    match line.strip_prefix("DROVE ERROR ") {
+        Some(error) => Err(error.to_owned()),
+        None => Ok(serde_json::from_str(&line["DROVE ".len()..])
+            .unwrap_or_else(|e| panic!("APPARATUS: the harness said {line:?}: {e}"))),
+    }
+}
+
+/// [`drove`] for an answer to a waiting request, tried again for as long as the session's node
+/// says to, as a person would: it refuses an answer until it has read the request's transcript to
+/// its end ("retry when observation catches up"). Still refused so at the bound is CANNOT MEASURE.
+fn answer_drove(
+    to: &mut std::process::ChildStdin,
+    from: &mpsc::Receiver<String>,
+    seen: &Arc<Mutex<Vec<String>>>,
+    drive: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let answer = drove(to, from, seen, drive);
+        let catching_up = answer.as_ref().is_ok_and(|a| {
+            a["ok"] == false
+                && a["said"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("retry when observation catches up"))
+        });
+        if !catching_up {
+            return answer;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE: the session's node was still reading the request's transcript after \
+             {TIMEOUT:?}: {answer:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// What a waiting `PermissionRequest` hook gave Claude Code once it ended: its decision. A hook
+/// still waiting at the bound is CANNOT MEASURE.
+fn decision(hook: Proc) -> serde_json::Value {
+    use std::io::Read as _;
+    let until = Instant::now() + TIMEOUT;
+    while hook
+        .0
+        .lock()
+        .unwrap()
+        .try_wait()
+        .expect("APPARATUS: the hook's status")
+        .is_none()
+    {
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE: the permission hook, still waiting, gave no answer within {TIMEOUT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut out = String::new();
+    hook.0
+        .lock()
+        .unwrap()
+        .stdout
+        .take()
+        .expect("APPARATUS: the hook's stdout is piped")
+        .read_to_string(&mut out)
+        .expect("APPARATUS: the hook's stdout");
+    serde_json::from_str::<serde_json::Value>(&out).unwrap_or_default()["hookSpecificOutput"]
+        ["decision"]
+        .clone()
+}
+
+/// A scratch tmux server, its own socket under the run's directory, never the operator's: its
+/// panes run `/bin/sh` with the daemon's node's environment, as a person's terminal would. The
+/// staging of `a_driver_reaches_exactly_the_session_it_names_or_is_told_why`.
+struct Tmux {
+    bin: String,
+    socket: PathBuf,
+    env: Vec<(String, String)>,
+}
+
+impl Tmux {
+    fn new(root: &Path, d: &Daemon) -> Self {
+        let bin = [
+            "/opt/homebrew/bin/tmux",
+            "/usr/local/bin/tmux",
+            "/usr/bin/tmux",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .unwrap_or_else(|| panic!("APPARATUS (precondition unmet): no tmux on this machine"))
+        .to_owned();
+        let dir = Path::new(&bin)
+            .parent()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+        let env = vec![
+            ("PATH".into(), format!("{dir}:/usr/bin:/bin")),
+            ("HOME".into(), root.join("home").display().to_string()),
+            ("VOX_PROXY".into(), "127.0.0.1:0".into()),
+            ("VOX_DATA_DIR".into(), d.data.display().to_string()),
+            ("VOX_CONFIG_DIR".into(), d.cfg.display().to_string()),
+            ("VOX_IDENTITY_PASSPHRASE".into(), d.identity.into()),
+            ("VOX_NODE".into(), "default".into()),
+            ("VOX_LISTEN".into(), "127.0.0.1:0".into()),
+            ("CLAUDE_CODE_ENTRYPOINT".into(), "cli".into()),
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("TERM".into(), "xterm-256color".into()),
+        ];
+        let t = Self {
+            bin,
+            socket: root.join("t.sock"),
+            env,
+        };
+        t.run(&["new-session", "-d", "-x", "120", "-y", "30", "/bin/sh"]);
+        t
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let out = Command::new(&self.bin)
+            .env_clear()
+            .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["-f", "/dev/null"])
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("APPARATUS: tmux {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "APPARATUS: tmux {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn type_line(&self, pane: &str, line: &str) {
+        self.run(&["send-keys", "-t", pane, "-l", line]);
+        self.run(&["send-keys", "-t", pane, "Enter"]);
+    }
+}
+
+impl Drop for Tmux {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.bin)
+            .arg("-S")
+            .arg(&self.socket)
+            .arg("kill-server")
+            .output();
+    }
+}
+
+/// A stand-in for Claude Code in a tmux pane (`support/claude_pane_standin.py`, the desktop
+/// drive proofs' apparatus): it records each key its pane is given, one JSON line each, and runs
+/// the session's hook as its own child, as Claude Code does.
+struct StandIn {
+    log: PathBuf,
+    control: PathBuf,
+    dir: PathBuf,
+    hooks: std::cell::Cell<u32>,
+    fences: std::cell::Cell<u32>,
+}
+
+impl StandIn {
+    fn start(dir: PathBuf, t: &Tmux, pane: &str, room: &str) -> Self {
+        std::fs::create_dir_all(&dir).expect("APPARATUS: the stand-in's directory");
+        let s = Self {
+            log: dir.join("log"),
+            control: dir.join("control"),
+            dir,
+            hooks: std::cell::Cell::new(0),
+            fences: std::cell::Cell::new(0),
+        };
+        let hook = serde_json::json!([VOX, "agent", "hook", "--node", "default", "--room", room]);
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/claude_pane_standin.py"
+        );
+        t.type_line(
+            pane,
+            &format!(
+                "python3 {script} --log {} --control {} --hook '{hook}'",
+                s.log.display(),
+                s.control.display()
+            ),
+        );
+        s.until(|said| said.contains("\"started\""), "start");
+        s
+    }
+
+    fn said(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn until(&self, done: impl Fn(&str) -> bool, what: &str) {
+        let until = Instant::now() + TIMEOUT;
+        while !done(&self.said()) {
+            assert!(
+                Instant::now() < until,
+                "APPARATUS: the stand-in did not {what} within {TIMEOUT:?}: {}",
+                self.said()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Its own process id, as it recorded it.
+    fn pid(&self) -> i32 {
+        self.said()
+            .lines()
+            .find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()?["started"].as_i64())
+            .and_then(|p| i32::try_from(p).ok())
+            .expect("APPARATUS: the stand-in recorded no process id")
+    }
+
+    /// Run the session's hook for `event`, as the stand-in's child, and wait for it to finish.
+    fn hook(&self, event: &serde_json::Value) {
+        let n = self.hooks.get() + 1;
+        self.hooks.set(n);
+        let file = self.dir.join(format!("event-{n}.json"));
+        std::fs::write(&file, event.to_string()).expect("APPARATUS: a hook event");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.control)
+            .expect("APPARATUS: the stand-in's control");
+        writeln!(f, "hook {}", file.display()).expect("APPARATUS: the stand-in's control");
+        let needle = format!("\"hook\": \"event-{n}.json\"");
+        self.until(|said| said.contains(&needle), "finish its hook");
+    }
+
+    /// What its pane was given since the last call: a line typed after it into the pane, as
+    /// apparatus, comes in after everything sent before it, since the pane is read in order.
+    fn given(&self, t: &Tmux, pane: &str) -> Vec<serde_json::Value> {
+        let n = self.fences.get() + 1;
+        self.fences.set(n);
+        let fence = |n: u32| serde_json::json!({ "typed": format!("fence {n}") });
+        t.type_line(pane, &format!("fence {n}"));
+        let keys = || -> Vec<serde_json::Value> {
+            self.said()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|v| v.get("typed").is_some() || v.get("key").is_some())
+                .collect()
+        };
+        self.until(
+            |_| keys().contains(&fence(n)),
+            "read the fence typed into its pane",
+        );
+        let keys = keys();
+        let from = keys
+            .iter()
+            .position(|k| *k == fence(n - 1))
+            .map_or(0, |at| at + 1);
+        let to = keys.iter().position(|k| *k == fence(n)).unwrap_or(from);
+        keys[from..to].to_vec()
+    }
+}
+
+/// **ADR-057 H-17, IO-19 — the embedded node lists the Sessions it may drive and pages a
+/// transcript**, through the shipped artifact as an app calls it. The daemon's node opens a
+/// Session through its real hook with Claude Code's own hook JSON (a prompt, a Bash call with its
+/// output, more replies than one page holds, then a call that asks permission and is left
+/// waiting). The daemon's node trusts two embedded nodes with drive and a third with read only,
+/// before the Session opens.
+///
+/// 1. The embedded node with drive (the driver), which holds the Session's key before the rest of
+///    it is written (it reads the Session's first entries: `HELD`), lists the Session as the
+///    daemon's `vox room sessions --json` lists it, open and drivable, with the one request that
+///    waits on a person (`pending` 1, as many as `vox room session --json` shows waiting).
+/// 2. It pages the transcript (`sessionRead`, then `sessionReadOlder` while there is an older
+///    page): every page bounded, more than one page, none catching up or hidden, the oldest saying
+///    no older entries remain. The pages together hold the whole turn as it was staged, known
+///    apart from any rendering (the prompt, then every reply in order); and, checked apart, they
+///    give the Session line for line and in order, kind for kind, its waiting request as
+///    `vox room session --json` gives them.
+/// 3. Each entry's Details carry what `vox room session --details` shows under its line, the Bash
+///    call's output among them.
+/// 4. The embedded node with read only, synced past the Session (it reads the daemon's message
+///    posted after it), lists no Session and reads no entry of it.
+/// 5. An embedded node with drive whose key comes late (the late app: suspended, as a phone
+///    suspends an app, before the daemon's person gives it drive, and resumed once the whole
+///    Session is written) pages every staged line and the same set of lines as the CLI. Their
+///    order after a late key is owned by #1670 (backfilled steps listed after newer ones), not
+///    asserted here.
+///
+/// Waiting is in turns, never in time: an app not yet shown what it waits for says so, the
+/// daemon's node appends one Session step, and the app looks again only once its own transcript
+/// shows that step (a private step its node pulled, opened and indexed, as H-27's proof counts
+/// its rounds), up to as many rounds as recovering every line takes at most; then what it holds
+/// is judged, against the daemon's CLI read once that app is done. A hook still running at its
+/// bound, a round's step an app never shows, or silence at the bound is CANNOT MEASURE.
+///
+/// **ADR-057 H-18, IO-19 — then the driver drives** (`VoxNode::drive`), each drive's answer read
+/// as the app is given it:
+///
+/// 6. it approves the request left waiting: the real `vox agent hook`, waiting on a
+///    `PermissionRequest`, gives Claude Code `allow`, and the drive says it was delivered;
+/// 7. it rejects another, with a reason: the hook gives `deny` with that reason;
+/// 8. it answers a question: the hook gives the answers as the question's input;
+/// 9. to a second Session, of a stand-in Claude Code in a pane of a scratch tmux server (the
+///    apparatus of the desktop drive proofs, `support/claude_pane_standin.py`), it types a prompt,
+///    and the pane is given that line alone;
+/// 10. a prompt that begins with "/" is typed as it is, not refused;
+/// 11. it interrupts: the pane is given Esc alone;
+/// 12. the read-only app's drive is refused, by its own node or by the session's node, and the
+///     pane is given nothing;
+/// 13. once that Session has ended, the driver's drive is refused the same way, and the pane is
+///     given nothing.
+///
+/// What a pane was given is read once a line typed into it after the drive, as apparatus, has
+/// arrived (its input is read in order), so no verdict rests on elapsed time. This is how ADR-057
+/// Amendment 2 (a) item 5 has H-18 proved: approve, reject and answer through the real
+/// `vox agent hook`; a typed prompt and an interrupt through the desktop proofs' stand-in. NOT
+/// OBSERVED here: a live Claude Code or OMP consuming the approval and going on, which needs a
+/// signed-in model and is an optional proof (ADR-018 §10 item 2). The tool results this proof
+/// writes into the Session's transcript after each answer are apparatus that let the session's
+/// node settle the request; they are not a harness continuing.
+///
+/// Mutants, each run once: (1) `sessionsOpenPage` leaves out a Session that waits on a person
+/// (`node_sessions.rs`); (2) the embedded transcript says no page is older than the newest
+/// (`node_sessions.rs`); (2b) the Session renderer leaves out the turn's prompt (the `"user"`
+/// arm of `session_view::lines` skipped, so the CLI omits it too); (3) the embedded transcript
+/// drops every entry's Details (`node_sessions.rs`); (4) the daemon's node releases the drive key
+/// to every trusted node (`drive_holders` in `vox-core/src/node/actor.rs`); (5) the recovery walk
+/// drops the last position each inventory window lists (`demand.pending = missing;` in
+/// `prepare_pending_private_auto_cursor`, `pending_upgrade.rs`). (A skipped interval kept only
+/// after a removal, `let gap = self.gap && restored;`, hides the Session's opening from the late
+/// app, so no round's step can be shown to it: that is CANNOT MEASURE here, and H-27's proof is
+/// where that mutant is red.) In `node_drive.rs`: (6) an approval sent as a rejection; (7) a
+/// rejection sent without its reason; (8) an answer sent without its answers; (9) a prompt sent as
+/// an interrupt; (10) a prompt that begins with "/" refused; (11) an interrupt sent as Ctrl-C.
+/// (12) and (13) are each enforced by the driving node and by the session's node, so each mutant
+/// drops every check of its case (a refusal moved from one layer to the other is still a refusal):
+/// (12) `drive_target` (`client.rs`) drives a Session it cannot list, and the session's node
+/// (`host.rs` `drive`) no longer requires drive of the driver, in its check before saving and in
+/// its check after; (13) `drive_target` drives a Session that is not open, and the session's node
+/// keeps an ended session's registration (`host.rs` `session_end_scoped` skips
+/// `wake::end_checked`). Each is red PRODUCT on its own assertion. A drive in (12) or (13) counts
+/// as refused only when its refusal is confirmed: the driving node's own `failed` answer, or the
+/// session's node's answer with `ok` false. An unknown outcome (no answer, an answer not read, a
+/// node not reached) is CANNOT MEASURE; any other error is PRODUCT with its words.
+#[test]
+#[ignore = "builds the xcframework, compiles Swift, runs a real daemon; CI runs it in release on macOS"]
+fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
+    use vox_core::node::ipc::{Frame, IpcClient, NodeSocket, Request};
+    // More replies than one embedded transcript page holds (128 origins).
+    const REPLIES: usize = 140;
+    // The turn's prompt, as the hook is given it.
+    const PROMPT: &str = "List the files, then make e1.";
+    let tmp = tempfile::tempdir().unwrap();
+    let harness = &harnesses().node;
+    watchdog::arm();
+
+    let d = Daemon {
+        data: tmp.path().join("daemon/data"),
+        cfg: tmp.path().join("daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let daemon_fp = d.id();
+    let (_daemon, _daemon_out) = d.start("daemon identity\n");
+    let (room, link) = d.room();
+
+    // Three embedded nodes, each its own app.
+    let app = |name: &str| {
+        let mut child = Command::new(harness)
+            .args([
+                tmp.path().join(name).to_str().unwrap(),
+                &link,
+                "room passphrase",
+                &daemon_fp,
+                "sessions",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("APPARATUS: could not start the Swift program");
+        let to = child
+            .stdin
+            .take()
+            .expect("APPARATUS: the program's stdin is not piped");
+        let (proc, from) = watch(child);
+        (proc, to, from, Arc::new(Mutex::new(Vec::new())))
+    };
+    let (_driver, mut to_driver, from_driver, driver_seen) = app("driver");
+    let (late_app, mut to_late, from_late, late_seen) = app("late");
+    let (_reader, mut to_reader, from_reader, reader_seen) = app("reader");
+    let driver_fp = expect(&from_driver, &driver_seen, "FP ")[3..].to_owned();
+    let late_fp = expect(&from_late, &late_seen, "FP ")[3..].to_owned();
+    let reader_fp = expect(&from_reader, &reader_seen, "FP ")[3..].to_owned();
+    let joined = expect(&from_driver, &driver_seen, "JOINED ")[7..].to_owned();
+    for (from, seen) in [
+        (&from_driver, &driver_seen),
+        (&from_late, &late_seen),
+        (&from_reader, &reader_seen),
+    ] {
+        expect(from, seen, "TRUSTED");
+    }
+    // The late app is suspended before it is given drive, so no key can reach it until it resumes.
+    let late_pid = late_app.0.lock().unwrap().id().to_string();
+    let signal = |sig: &str| {
+        let sent = Command::new("kill")
+            .args([sig, late_pid.as_str()])
+            .status()
+            .expect("APPARATUS: could not run kill");
+        assert!(
+            sent.success(),
+            "APPARATUS: kill {sig} {late_pid} failed: {sent}"
+        );
+    };
+    signal("-STOP");
+    // The daemon's person gives two apps drive and the third read only, as typed at a terminal.
+    d.run(
+        &["trust", "add", &driver_fp, "--name", "driver", "--drive"],
+        "",
+    );
+    d.run(&["trust", "add", &late_fp, "--name", "late", "--drive"], "");
+    d.run(&["trust", "add", &reader_fp, "--name", "reader"], "");
+    // The running apps' posts reach the daemon's room: each is a member the daemon's node has
+    // synced with before its Session is staged.
+    let until = Instant::now() + TIMEOUT;
+    let posted_by = |fp: &str| {
+        d.run(&["room", "read", &room, "--json"], "")
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|r| r["author"] == fp)
+    };
+    while !(posted_by(&driver_fp) && posted_by(&reader_fp)) {
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE: the daemon's `vox room read` had not shown both running apps' posts \
+             within {TIMEOUT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // The daemon's Session, through its hook, and its replies as the harnesses' activity format
+    // writes them through the daemon's control socket (apparatus, as the sealed-to-drive proof
+    // stages them).
+    let session = "a17e5e55-0000-4aaa-8bbb-5e55fe55a17e";
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).expect("APPARATUS: the session's working directory");
+    std::fs::write(work.join(format!("{session}.jsonl")), "").expect("APPARATUS: its transcript");
+    hook_done(
+        &d,
+        &room,
+        &work,
+        session,
+        "UserPromptSubmit",
+        serde_json::json!({ "prompt": PROMPT }),
+    );
+    let ls = serde_json::json!({ "command": "ls", "description": "List the files" });
+    hook_done(
+        &d,
+        &room,
+        &work,
+        session,
+        "PreToolUse",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": ls, "tool_use_id": "toolu_L" }),
+    );
+    hook_done(
+        &d,
+        &room,
+        &work,
+        session,
+        "PostToolUse",
+        serde_json::json!({
+            "tool_name": "Bash", "tool_input": ls, "tool_use_id": "toolu_L",
+            "tool_response": { "stdout": "a.txt\nb.txt\n", "stderr": "", "interrupted": false },
+        }),
+    );
+    // The driver holds the Session's key before the rest is written: it reads these entries.
+    writeln!(to_driver, "HOLD {session}").unwrap();
+    let held = expect(&from_driver, &driver_seen, "HELD ");
+    assert!(
+        held != "HELD 0",
+        "CANNOT MEASURE (staging not achieved): the driver never read the Session's first \
+         entries, so it did not hold the key before the rest was written: {held}"
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("APPARATUS: a runtime");
+    let channel_id =
+        vox_core::node::link::b32_decode(&joined, "room").expect("APPARATUS: the room id");
+    let paths = vox_core::node::paths::Paths::resolve("default", Some(&d.data), Some(&d.cfg))
+        .expect("APPARATUS: the daemon's paths");
+    let mut socket = rt
+        .block_on(IpcClient::open_at(&NodeSocket::one_shot(
+            paths.account().socket(),
+            vox_core::node::paths::NodeName::parse("default").unwrap(),
+        )))
+        .unwrap_or_else(|e| {
+            panic!("PRODUCT (staging): the daemon's node did not answer its socket: {e}")
+        });
+    for n in 1..=REPLIES {
+        let body = serde_json::json!({
+            "v": 1, "session": session, "kind": "reply", "seq": 1000 + n, "text": format!("reply {n} of {REPLIES}"),
+        });
+        match rt.block_on(socket.request(&Request::AppendSession {
+            channel_id,
+            session_id: session.to_owned(),
+            body: body.to_string(),
+        })) {
+            Ok(Frame::Appended { .. }) => {}
+            other => {
+                panic!("PRODUCT (staging): the daemon's node refused a Session entry: {other:?}")
+            }
+        }
+    }
+    drop(socket);
+    // One Session step more, as the hook's harness writes it, for a round (`shown`).
+    let round_seq = std::cell::Cell::new(3000);
+    let append = |text: &str| {
+        round_seq.set(round_seq.get() + 1);
+        let body = serde_json::json!({
+            "v": 1, "session": session, "kind": "reply", "seq": round_seq.get(), "text": text,
+        });
+        let mut socket = rt
+            .block_on(IpcClient::open_at(&NodeSocket::one_shot(
+                paths.account().socket(),
+                vox_core::node::paths::NodeName::parse("default").unwrap(),
+            )))
+            .unwrap_or_else(|e| panic!("APPARATUS: the daemon's node socket: {e}"));
+        match rt.block_on(socket.request(&Request::AppendSession {
+            channel_id,
+            session_id: session.to_owned(),
+            body: body.to_string(),
+        })) {
+            Ok(Frame::Appended { .. }) => {}
+            other => {
+                panic!("PRODUCT (staging): the daemon's node refused a round's step: {other:?}")
+            }
+        }
+    };
+    // The daemon's CLI read of the Session now. A read it refuses while the Session changes
+    // under it is read again; any other failure is the staging's.
+    let cli_now = || -> Vec<serde_json::Value> {
+        let until = Instant::now() + TIMEOUT;
+        loop {
+            let out = d
+                .command(&["room", "session", &room, session, "--json", "--details"])
+                .stdin(Stdio::null())
+                .output()
+                .expect("APPARATUS: could not run vox room session");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            if out.status.success() {
+                return String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect();
+            }
+            assert!(
+                said.contains("refresh the page"),
+                "PRODUCT (staging): `vox room session` failed ({}): {said}",
+                out.status
+            );
+            assert!(
+                Instant::now() < until,
+                "CANNOT MEASURE: `vox room session` was still refreshing after {TIMEOUT:?}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    };
+    let touch = serde_json::json!({ "command": "touch e1", "description": "Make e1" });
+    hook_done(
+        &d,
+        &room,
+        &work,
+        session,
+        "PreToolUse",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": touch, "tool_use_id": "toolu_T" }),
+    );
+    // Asks permission, and waits for an answer it is never given: the request stays open.
+    let asking = Proc::new(hook_of(
+        &d,
+        &room,
+        &work,
+        session,
+        "PermissionRequest",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": touch, "permission_suggestions": [] }),
+    ));
+
+    // What the daemon's own CLI shows: the Session's whole transcript, once its request waits.
+    let until = Instant::now() + TIMEOUT;
+    let (cli, cli_said) = loop {
+        let out = d
+            .command(&["room", "session", &room, session, "--json", "--details"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("APPARATUS: could not run vox room session");
+        let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        if lines.iter().any(|l| l["waiting"] == true) {
+            break (lines, String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE: the daemon's `vox room session` had not shown the request waiting \
+             within {TIMEOUT:?}: {lines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert!(
+        cli.len() > 128 && !cli_said.contains("not shown"),
+        "APPARATUS (staging): the daemon's own read must hold the whole Session on one page, and more \
+         entries than one embedded page holds: {} lines; it said {cli_said:?}",
+        cli.len()
+    );
+    let listing: Vec<serde_json::Value> = d
+        .run(&["room", "sessions", &room, "--json"], "")
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let row = listing
+        .iter()
+        .find(|r| r["id"] == session)
+        .cloned()
+        .unwrap_or_else(|| panic!("PRODUCT (staging): the daemon's `vox room sessions` does not list its own Session: {listing:?}"));
+    let waiting = cli.iter().filter(|l| l["waiting"] == true).count();
+
+    // The apps are told: the drive apps expect the Session and its whole transcript; the read-only
+    // app expects none. The daemon's message after the staging is their sync control. The late
+    // app resumes now.
+    let marker = "after-the-session-staging";
+    d.run(&["room", "post", &room, marker], "");
+    signal("-CONT");
+    writeln!(to_reader, "0 0 {session} {marker}").unwrap();
+    // Each app may take as many rounds as recovering the `n` entries it is told to hold, as the
+    // daemon reads them when that app starts, takes at most (ADR-018 §8): one inventory turn per
+    // page of positions (`PRIVATE_PAGE_RECORDS`) and one record turn per record, since a records
+    // request carries one pending locator (`private_session.rs`), with the margin H-27's proof
+    // gives the same bound (`a_session_is_sealed_to_drive_proof.rs`). A round's own step adds no
+    // debt: the app takes no further turn until it shows that step. The late app is told the
+    // transcript after the driver's rounds, so its bound counts them.
+    let budget = |n: usize| {
+        use vox_core::node::channel::PRIVATE_PAGE_RECORDS;
+        2 * (n + 2).div_ceil(PRIVATE_PAGE_RECORDS) + n + 2
+    };
+    // Each app is told the Session as the daemon reads it then: a round adds a step.
+    writeln!(to_driver, "1 {} {session} {marker}", cli.len()).unwrap();
+    let driver = shown(
+        &from_driver,
+        &driver_seen,
+        &mut to_driver,
+        (&append, "driver"),
+        budget(cli.len()),
+    );
+    let cli_driver = cli_now();
+    writeln!(to_late, "1 {} {session} {marker}", cli_driver.len()).unwrap();
+    let late = shown(
+        &from_late,
+        &late_seen,
+        &mut to_late,
+        (&append, "late"),
+        budget(cli_driver.len()),
+    );
+    let cli_late = cli_now();
+    let reader = shown(
+        &from_reader,
+        &reader_seen,
+        &mut to_reader,
+        (&append, "reader"),
+        0,
+    );
+    eprintln!(
+        "daemon lists {row}; {waiting} waiting; CLI {} lines\nthe drive app listed {:?}, pages {:?}, {}\n\
+         the late app read {}, pages {:?}; the read-only app listed {:?}, {}",
+        cli.len(),
+        driver.listed,
+        driver.pages,
+        driver.read,
+        late.read,
+        late.pages,
+        reader.listed,
+        reader.read
+    );
+
+    // (1) The list.
+    let listed = driver.listed.first().cloned().unwrap_or_default();
+    assert!(
+        driver.listed.len() == 1
+            && listed["node"] == daemon_fp
+            && listed["id"] == row["id"]
+            && listed["name"] == row["name"]
+            && listed["open"] == true
+            && row["open"] == true
+            && listed["opened_millis"] == row["opened_millis"]
+            && listed["can_drive"] == true
+            && listed["pending"] == waiting,
+        "PRODUCT: the embedded node, trusted with drive, must list the daemon's open Session as the \
+         daemon's `vox room sessions --json` lists it ({row}) with the {waiting} request(s) waiting \
+         on a person; it listed {:?}",
+        driver.listed
+    );
+
+    // (2) The transcript, a page at a time, line for line and in order.
+    let bounded = |pages: &[serde_json::Value]| {
+        pages.len() >= 2
+            && pages
+                .iter()
+                .all(|p| p["entries"].as_u64().is_some_and(|n| n <= 128))
+            && pages.last().is_some_and(|p| p["older"] == 0)
+            && pages
+                .iter()
+                .all(|p| p["catching_up"] == false && p["note"].is_null())
+    };
+    assert!(
+        bounded(&driver.pages),
+        "PRODUCT: the transcript must come a bounded page at a time, more than one page for this \
+         Session, the oldest saying nothing older remains, none catching up or hidden: {:?}",
+        driver.pages
+    );
+    // The whole turn as it was staged, known apart from any rendering: the prompt, then every
+    // reply in order, each in an entry of its own.
+    let staged: Vec<String> = std::iter::once(PROMPT.to_owned())
+        .chain((1..=REPLIES).map(|n| format!("reply {n} of {REPLIES}")))
+        .collect();
+    let lines_of = |entries: &[serde_json::Value]| -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| e["line"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let mut at = 0;
+    let mut out_of_turn = Vec::new();
+    let driver_lines = lines_of(&driver.entries);
+    for text in &staged {
+        match driver_lines[at..]
+            .iter()
+            .position(|l| l.contains(text.as_str()))
+        {
+            Some(found) => at += found + 1,
+            None => out_of_turn.push(text.clone()),
+        }
+    }
+    assert!(
+        out_of_turn.is_empty(),
+        "PRODUCT: the embedded node's pages together must hold the whole turn as it was staged, \
+         the prompt then every reply in order; missing or out of order: {out_of_turn:?}"
+    );
+    let pick = |entries: &[serde_json::Value], key: &str| -> Vec<serde_json::Value> {
+        entries.iter().map(|e| e[key].clone()).collect()
+    };
+    assert!(
+        pick(&driver.entries, "line") == pick(&cli_driver, "line")
+            && pick(&driver.entries, "kind") == pick(&cli_driver, "kind")
+            && pick(&driver.entries, "waiting") == pick(&cli_driver, "waiting"),
+        "PRODUCT: the embedded node's pages together must give the Session line for line and in \
+         order as the daemon's `vox room session --json` does; the app read {:?}, the CLI printed {:?}",
+        pick(&driver.entries, "line"),
+        pick(&cli_driver, "line")
+    );
+    // (3) Details: every line of every value the CLI gives under a line is in that entry's Details.
+    let details_missing: Vec<String> = cli_driver
+        .iter()
+        .zip(&driver.entries)
+        .flat_map(|(c, e)| {
+            let shown = e["details"].as_str().unwrap_or_default().to_owned();
+            c["details"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter_map(|v| v.as_str())
+                .flat_map(str::lines)
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !shown.contains(v))
+                .map(|v| format!("{} lacks {v:?}", c["line"]))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let with_details = driver
+        .entries
+        .iter()
+        .filter(|e| e["details"].as_str().is_some_and(|d| d.contains("a.txt")))
+        .count();
+    assert!(
+        details_missing.is_empty() && with_details >= 1,
+        "PRODUCT: each entry's Details must carry what the daemon's `vox room session --details` \
+         shows under its line, the Bash call's output among them: {details_missing:?}"
+    );
+
+    // (5) The late app: the same set of lines (their order after a late key is #1670's).
+    let set = |entries: &[serde_json::Value]| {
+        let mut lines: Vec<String> = entries
+            .iter()
+            .map(|e| format!("{} {} {}", e["kind"], e["line"], e["waiting"]))
+            .collect();
+        lines.sort();
+        lines
+    };
+    let late_lines = lines_of(&late.entries);
+    let late_lacks: Vec<&String> = staged
+        .iter()
+        .filter(|text| !late_lines.iter().any(|l| l.contains(text.as_str())))
+        .collect();
+    assert!(
+        bounded(&late.pages) && late_lacks.is_empty() && set(&late.entries) == set(&cli_late),
+        "PRODUCT: an embedded node with drive whose key came late must page every staged line and \
+         the same set of lines as the daemon's `vox room session --json`, a bounded page at a time, \
+         none catching up or hidden: pages {:?}; of the staged turn it lacks {late_lacks:?}; of the \
+         CLI's lines it lacks {:?}",
+        late.pages,
+        set(&cli_late)
+            .into_iter()
+            .filter(|l| !set(&late.entries).contains(l))
+            .collect::<Vec<_>>()
+    );
+
+    // (4) Read only: nothing of the Session.
+    assert!(
+        reader.listed.is_empty()
+            && (reader.read == "READ 0" || reader.read.starts_with("READ ERROR ")),
+        "PRODUCT: an embedded node the daemon's node trusts with read only, synced past the \
+         Session, must list no Session and read no entry of it: listed {:?}, {}",
+        reader.listed,
+        reader.read
+    );
+
+    // ---- ADR-057 H-18: the driver drives ----
+    // (6) Approve: the request waiting since the staging, by the ref the daemon's CLI names it.
+    let waiting_ref = cli
+        .iter()
+        .find(|l| l["waiting"] == true)
+        .and_then(|l| l["ref"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let approved = answer_drove(
+        &mut to_driver,
+        &from_driver,
+        &driver_seen,
+        &serde_json::json!({ "session": session, "act": "approve", "ref": waiting_ref }),
+    );
+    eprintln!("approve {waiting_ref}: {approved:?}");
+    assert!(
+        approved.as_ref().is_ok_and(|a| a["ok"] == true),
+        "PRODUCT: the embedded node's approval must be delivered and say so: it said {approved:?}"
+    );
+    let given = decision(asking);
+    eprintln!("approve {waiting_ref}: {approved:?}; the hook gave {given}");
+    assert!(
+        approved.as_ref().is_ok_and(|a| a["ok"] == true) && given["behavior"] == "allow",
+        "PRODUCT: the embedded node's approval must reach Claude Code through its waiting hook \
+         and say it did: it said {approved:?}; the hook gave {given}"
+    );
+    // The harness takes each answer as Claude Code does: its transcript records the call's
+    // result (apparatus, as the desktop drive proofs write it).
+    let took = |id: &str, content: &str, is_error: bool| {
+        let line = serde_json::json!({ "type": "user", "sessionId": session,
+            "message": { "role": "user", "content": [ { "type": "tool_result",
+            "tool_use_id": id, "content": content, "is_error": is_error } ] } });
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(work.join(format!("{session}.jsonl")))
+            .expect("APPARATUS: the session's transcript");
+        writeln!(f, "{line}").expect("APPARATUS: the session's transcript");
+    };
+    took(&waiting_ref, "", false);
+    // A request the Session waits on: the call starts, the hook asks, and the daemon's own CLI
+    // shows it waiting.
+    let request = |id: &str, tool: &str, input: &serde_json::Value| -> Proc {
+        hook_done(
+            &d,
+            &room,
+            &work,
+            session,
+            "PreToolUse",
+            serde_json::json!({ "tool_name": tool, "tool_input": input, "tool_use_id": id }),
+        );
+        let hook = Proc::new(hook_of(
+            &d,
+            &room,
+            &work,
+            session,
+            "PermissionRequest",
+            serde_json::json!({ "tool_name": tool, "tool_input": input, "permission_suggestions": [] }),
+        ));
+        let until = Instant::now() + TIMEOUT;
+        loop {
+            let out = d
+                .command(&["room", "session", &room, session, "--json"])
+                .stdin(Stdio::null())
+                .output()
+                .expect("APPARATUS: could not run vox room session");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            if out.status.success() {
+                if String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                    .any(|l| l["ref"] == id && l["waiting"] == true)
+                {
+                    break;
+                }
+            } else {
+                // The one refusal the CLI asks to be read again: the Session changed under it.
+                assert!(
+                    said.contains("refresh the page"),
+                    "PRODUCT (staging): `vox room session` failed ({}): {said}",
+                    out.status
+                );
+            }
+            assert!(
+                Instant::now() < until,
+                "CANNOT MEASURE: the daemon's `vox room session` had not shown {id} waiting \
+                 within {TIMEOUT:?}; it last said {said:?}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        hook
+    };
+    // (7) Reject, with the reason the model is given.
+    let hook = request(
+        "toolu_R",
+        "Bash",
+        &serde_json::json!({ "command": "touch e2" }),
+    );
+    let rejected = answer_drove(
+        &mut to_driver,
+        &from_driver,
+        &driver_seen,
+        &serde_json::json!({ "session": session, "act": "reject", "ref": "toolu_R", "why": "not now" }),
+    );
+    eprintln!("reject toolu_R: {rejected:?}");
+    assert!(
+        rejected.as_ref().is_ok_and(|a| a["ok"] == true),
+        "PRODUCT: the embedded node's rejection must be delivered and say so: it said {rejected:?}"
+    );
+    let given = decision(hook);
+    eprintln!("reject toolu_R: {rejected:?}; the hook gave {given}");
+    assert!(
+        rejected.as_ref().is_ok_and(|a| a["ok"] == true)
+            && given["behavior"] == "deny"
+            && given["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("not now")),
+        "PRODUCT: the embedded node's rejection must reach Claude Code with its reason and say it \
+         did: it said {rejected:?}; the hook gave {given}"
+    );
+    took(
+        "toolu_R",
+        given["message"].as_str().unwrap_or_default(),
+        true,
+    );
+    // (8) Answer a question.
+    let question = serde_json::json!({ "questions": [ { "question": "Which colour?",
+        "header": "Colour", "multiSelect": false, "options": [
+        { "label": "Red", "description": "red" }, { "label": "Blue", "description": "blue" } ] } ] });
+    let hook = request("toolu_Q", "AskUserQuestion", &question);
+    let answered = answer_drove(
+        &mut to_driver,
+        &from_driver,
+        &driver_seen,
+        &serde_json::json!({ "session": session, "act": "answer", "ref": "toolu_Q",
+            "answers": { "Which colour?": "Blue" } }),
+    );
+    eprintln!("answer toolu_Q: {answered:?}");
+    assert!(
+        answered.as_ref().is_ok_and(|a| a["ok"] == true),
+        "PRODUCT: the embedded node's answer must be delivered and say so: it said {answered:?}"
+    );
+    let given = decision(hook);
+    eprintln!("answer toolu_Q: {answered:?}; the hook gave {given}");
+    assert!(
+        answered.as_ref().is_ok_and(|a| a["ok"] == true)
+            && given["behavior"] == "allow"
+            && given["updatedInput"]["answers"]["Which colour?"] == "Blue",
+        "PRODUCT: the embedded node's answer must reach Claude Code as the question's answers and \
+         say it did: it said {answered:?}; the hook gave {given}"
+    );
+    took(
+        "toolu_Q",
+        "User has answered your questions: \"Which colour?\"=\"Blue\".",
+        false,
+    );
+
+    // A second Session, of a stand-in Claude Code in a pane of a scratch tmux server: what is
+    // typed into that pane, and the keys pressed there, are what the session is given.
+    let t = Tmux::new(tmp.path(), &d);
+    let pane = t.run(&["new-window", "-P", "-F", "#{pane_id}", "/bin/sh"]);
+    let standin = StandIn::start(tmp.path().join("standin"), &t, &pane, &room);
+    // The daemon knows the stand-in as a harness by its executable, read from the kernel.
+    let exe = libproc::proc_pid::pidpath(standin.pid())
+        .expect("APPARATUS: the kernel did not give the stand-in's executable");
+    std::fs::write(d.cfg.join("harnesses"), format!("{exe}\n"))
+        .expect("APPARATUS: the daemon's harnesses file");
+    let typed_into = "b0b0b0b0-0000-4aaa-8bbb-5e55fe55b0b0";
+    standin.hook(&hook_event(
+        typed_into,
+        "UserPromptSubmit",
+        &work,
+        serde_json::json!({ "prompt": "hello", "prompt_id": "p" }),
+    ));
+    let opened = "after-the-second-session-opened";
+    d.run(&["room", "post", &room, opened], "");
+    // (9) A prompt; (10) one that begins with "/", typed as it is; (11) an interrupt.
+    for (what, act, want) in [
+        (
+            "a prompt",
+            serde_json::json!({ "act": "text", "text": "from the phone" }),
+            serde_json::json!({ "typed": "from the phone" }),
+        ),
+        (
+            "a prompt that begins with \"/\"",
+            serde_json::json!({ "act": "text", "text": "/status" }),
+            serde_json::json!({ "typed": "/status" }),
+        ),
+        (
+            "an interrupt",
+            serde_json::json!({ "act": "interrupt" }),
+            serde_json::json!({ "key": "Escape" }),
+        ),
+    ] {
+        let mut act = act;
+        act["session"] = typed_into.into();
+        act["after"] = opened.into();
+        let answer = drove(&mut to_driver, &from_driver, &driver_seen, &act);
+        let given = standin.given(&t, &pane);
+        eprintln!("{what}: {answer:?}; the session was given {given:?}");
+        assert!(
+            answer.as_ref().is_ok_and(|a| a["ok"] == true) && given == [want.clone()],
+            "PRODUCT: {what} from the embedded node must reach the session as {want} alone and \
+             say it did: it said {answer:?}; the session was given {given:?}"
+        );
+    }
+    // Which layer refused a drive that must be refused: the driving node (its own refusal, a
+    // `failed` error) or the session's node (an answer it gave, `ok` false). An outcome not known
+    // (no answer, an answer not read, a node not reached) is no refusal: CANNOT MEASURE; any other
+    // error is the product's, with its words; a delivery is no refusal (the assertion below).
+    let refused_by = |r: &Result<serde_json::Value, String>| -> Option<&'static str> {
+        match r {
+            Err(e) if e.starts_with("failed ") => Some("the driving node"),
+            Err(e) if e.starts_with("unknown ") || e.starts_with("unreachable ") => {
+                panic!("CANNOT MEASURE: the drive's outcome is not known: {e}")
+            }
+            Err(e) => panic!("PRODUCT: the drive failed other than by a refusal: {e}"),
+            Ok(a) if a["ok"] == false && a["delivery"] == "answered" => Some("the session's node"),
+            Ok(a) if a["ok"] == false => panic!(
+                "CANNOT MEASURE: the drive's outcome is not known (delivery {}): {}",
+                a["delivery"], a["said"]
+            ),
+            Ok(_) => None,
+        }
+    };
+    // (12) A node the session's node does not trust with drive is refused, and nothing is sent.
+    let refused = drove(
+        &mut to_reader,
+        &from_reader,
+        &reader_seen,
+        &serde_json::json!({ "session": typed_into, "act": "text", "text": "from the reader",
+            "after": opened }),
+    );
+    let given = standin.given(&t, &pane);
+    let refuser = refused_by(&refused);
+    eprintln!(
+        "the read-only app: refused by {refuser:?}: {refused:?}; the session was given {given:?}"
+    );
+    assert!(
+        refuser.is_some() && given.is_empty(),
+        "PRODUCT: an embedded node trusted with read only must be refused, and nothing reach the \
+         session: it said {refused:?}; the session was given {given:?}"
+    );
+    // (13) A Session no longer open is refused, and nothing is sent.
+    standin.hook(&hook_event(
+        typed_into,
+        "SessionEnd",
+        &work,
+        serde_json::json!({ "reason": "exit" }),
+    ));
+    let ended = "after-the-second-session-ended";
+    d.run(&["room", "post", &room, ended], "");
+    let refused = drove(
+        &mut to_driver,
+        &from_driver,
+        &driver_seen,
+        &serde_json::json!({ "session": typed_into, "act": "text", "text": "after the end",
+            "after": ended }),
+    );
+    let given = standin.given(&t, &pane);
+    let refuser = refused_by(&refused);
+    eprintln!(
+        "the ended Session: refused by {refuser:?}: {refused:?}; the session was given {given:?}"
+    );
+    assert!(
+        refuser.is_some() && given.is_empty(),
+        "PRODUCT: a Session no longer open must be refused, and nothing reach it: it said \
+         {refused:?}; the session was given {given:?}"
+    );
+}
+
 /// The iPhone app (`apps/ios`) and its driver (`apps/ios/VoxPhoneProofs`), built for the
 /// simulator against VoxFFI.xcframework built from this commit into `out`: the proof build, whose
 /// identity (`us.vox.app.proof`, "Vox Proof") is never the release's, as the Mac app's proofs'
@@ -4321,4 +5666,172 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
     // ADR-057 H-8: read an ask and answer it (`phone_app/asks.rs`).
     asks::a_person_answers_an_ask(&mut app, &_chat, &again);
+}
+
+#[test]
+#[ignore = "macOS XCFramework Swift consumer plus a scratch daemon; no simulator"]
+fn a_swift_pull_succeeds_on_its_first_retry_after_stop() {
+    use std::os::unix::fs::PermissionsExt as _;
+    struct RestorePermissions<'a>(&'a Path, std::fs::Permissions);
+    impl Drop for RestorePermissions<'_> {
+        fn drop(&mut self) {
+            std::fs::set_permissions(self.0, self.1.clone())
+                .expect("APPARATUS: restore scratch directory permissions before restarting");
+        }
+    }
+    let harness = &harnesses().node;
+    watchdog::arm();
+    let scratch = tempfile::tempdir().unwrap().keep();
+    eprintln!("[#1666 Swift] scratch {}", scratch.display());
+    let d = Daemon {
+        data: scratch.join("daemon/data"),
+        cfg: scratch.join("daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let daemon_fp = d.id();
+    let (_daemon, _daemon_out) = d.start("daemon identity\n");
+    let (room, link) = d.room();
+    let app_dir = scratch.join("app");
+    let mut app = Command::new(harness)
+        .args([
+            app_dir.to_str().unwrap(),
+            &link,
+            "room passphrase",
+            &daemon_fp,
+            "--interrupted-pull",
+        ])
+        .env("VOX_DATA_DIR", &app_dir)
+        .env("VOX_CONFIG_DIR", app_dir.join("config"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("APPARATUS: start shipped Swift XCFramework consumer");
+    let mut input = app.stdin.take().unwrap();
+    let (_app, output) = watch(app);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let fp = expect(&output, &seen, "FP ")[3..].to_owned();
+    d.run(&["trust", "add", &fp, "--name", "swift"], "");
+    let ready = expect(&output, &seen, "RESTART");
+    assert!(
+        !ready.contains("unmeasured:"),
+        "CANNOT MEASURE (staging): {ready}"
+    );
+    let files = app_dir.join("nodes/default/files").join(&ready[14..]);
+    std::fs::create_dir_all(&files).unwrap();
+    let sentinel = files.join("unrelated.txt");
+    std::fs::write(&sentinel, b"keep this person's file").unwrap();
+    for (name, tag, folder) in [
+        ("swift.bin", "interrupted", false),
+        ("swift-folder", "interrupted-folder", true),
+    ] {
+        let service = interrupted_pull::Share::new(folder);
+        let address = service.address.to_string();
+        interrupted_pull::service_ready(|| {
+            let offered = d
+                .command(&["service", "add", &room, tag, &address])
+                .stdin(Stdio::null())
+                .output()
+                .expect("APPARATUS: run the controlled service offer");
+            (
+                offered.status.success(),
+                format!(
+                    "{}; {}{}",
+                    offered.status,
+                    String::from_utf8_lossy(&offered.stdout),
+                    String::from_utf8_lossy(&offered.stderr)
+                ),
+            )
+        });
+        let mut announcement: serde_json::Value =
+            serde_json::from_str(&service.announcement(name, &daemon_fp)).unwrap();
+        announcement["data"]["tag"] = tag.into();
+        d.run(&["room", "post", &room, &announcement.to_string()], "");
+        let rows = d.rows_until(&room, &[name]);
+        let posted_row = row(&rows, name);
+        let entry = posted_row["entry_hash"].as_str().unwrap();
+        writeln!(input, "{entry}").unwrap();
+        let started = expect(&output, &seen, &format!("PULL_START {entry} "));
+        assert!(
+            !started.contains("unmeasured:"),
+            "CANNOT MEASURE (staging): {started}"
+        );
+        let part = interrupted_pull::interrupted_part(&files);
+        // Force an actual orphan: only this scratch directory cannot unlink
+        // while stop closes the stream. RAII restores its original permission.
+        let cleanup_guard = {
+            let parent = part.parent().expect("APPARATUS: partial has a parent");
+            let guard = RestorePermissions(
+                parent,
+                std::fs::metadata(parent)
+                    .expect("APPARATUS: read temporary directory permissions")
+                    .permissions(),
+            );
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500))
+                .expect("APPARATUS: stage an unclean stop in the scratch files directory");
+            guard
+        };
+        writeln!(input, "stop").unwrap();
+        expect(&output, &seen, &format!("PULL_STOPPED {entry}"));
+        drop(cleanup_guard);
+        assert_eq!(
+            std::fs::metadata(&part)
+                .expect("APPARATUS: fault-staged stop left its observed partial")
+                .len(),
+            32768,
+            "APPARATUS: unable to stage an orphan across embedded stop"
+        );
+        eprintln!("[#1666 Swift] {name}: fault-staged VoxNode.stop retained its 32768-byte part; permissions restored");
+        service.release();
+        writeln!(input, "start").unwrap();
+        let retry_prefix = format!("FIRST_REPULL {entry} ");
+        let retried = expect(&output, &seen, &retry_prefix);
+        assert!(
+            !retried.contains("unmeasured:"),
+            "CANNOT MEASURE (staging): {retried}"
+        );
+        let path = PathBuf::from(&retried[retry_prefix.len()..]);
+        let final_file = if folder { path.join("file.bin") } else { path };
+        assert_eq!(
+            std::fs::read(&final_file).ok().as_deref(),
+            Some(service.bytes.as_slice()),
+            "PRODUCT: embedded first re-pull did not deliver the announced bytes"
+        );
+        assert!(
+            interrupted_pull::parts(&files).is_empty(),
+            "PRODUCT: embedded first re-pull left stale .part: {:?}",
+            interrupted_pull::parts(&files)
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).ok().as_deref(),
+            Some(b"keep this person's file".as_slice()),
+            "PRODUCT: embedded pull clobbered an unrelated file"
+        );
+        eprintln!("[#1666 Swift] {name}: FIRST VoxNode.get after stop/start succeeded; size/SHA-256 match; no stale .part");
+        for mode in [1, 2] {
+            service.corrupt(mode);
+            let bad_name = format!("{name}-bad-{mode}");
+            announcement["body"] = bad_name.clone().into();
+            announcement["data"]["name"] = bad_name.clone().into();
+            d.run(&["room", "post", &room, &announcement.to_string()], "");
+            let rows = d.rows_until(&room, &[&bad_name]);
+            let posted_row = row(&rows, &bad_name);
+            let corrupt = posted_row["entry_hash"]
+                .as_str()
+                .expect("PRODUCT (staging): corrupt offer has its entry id");
+            writeln!(input, "{corrupt}").unwrap();
+            let refused = expect(&output, &seen, &format!("VERIFICATION {corrupt} "));
+            assert!(
+                !refused.contains("unmeasured:"),
+                "CANNOT MEASURE (staging): {refused}"
+            );
+            assert!(refused.contains("does not match") && !files.join(&bad_name).exists(), "PRODUCT: embedded pull did not refuse size/SHA-256 mismatch before placement: {refused}");
+            assert!(
+                interrupted_pull::parts(&files).is_empty(),
+                "PRODUCT: embedded rejected transfer left .part files"
+            );
+            eprintln!("[#1666 Swift] {bad_name}: refused size/SHA-256 mismatch before final placement: {refused}");
+        }
+    }
+    expect(&output, &seen, "DONE");
 }

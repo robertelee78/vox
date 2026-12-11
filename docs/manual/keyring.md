@@ -460,35 +460,6 @@ manager is lost, remove it first, then explicitly approve recovery on the destin
 `vox computer binding recover` with the actual node fingerprint and the current destination
 frontier in `--confirm`. Recovery retains the old binding and removal evidence. If a node key was compromised, use a new node identity instead.
 
-### A phone (development build for v0.5.0)
-
-This section describes the development build for Vox v0.5.0, not v0.4.31. A phone running Vox
-is its own node. Approving it on a computer lets it read and drive that computer's agent nodes,
-the ones it has now and the ones it gets later. Drive shows the phone their private Session
-activity and lets it type into, interrupt and approve those Sessions in the rooms they share.
-The personal node, the one Vox.app is bound to, grants the phone nothing, and agent nodes still
-never drive each other. Approving joins no room and copies no passphrase.
-
-Run this in your own terminal with the fingerprint the phone shows, or use **Approve Phone…**
-under **Phones** in Vox.app's **My Computers**:
-
-```sh
-vox computer phone <phone-fingerprint> --name my-phone
-```
-
-Vox shows what approving gives the phone and asks you to confirm. Every agent node of this
-computer then grants the phone read and drive, including nodes made or made Ready later; the
-personal node grants it nothing. Approving a phone is computer trust, protected the same way: any
-program running under your login can approve a phone just as you can, and so give it drive over
-your agent nodes' private Session activity. If you do not want a program to be able to do this,
-run it under another login or in a container that cannot reach your login's Vox data folder or
-Vox's control socket.
-
-`vox computer status` lists each approved phone with every node's state: `granted`, `pending`
-(the node is not Ready yet), `failed` with the reason, `declined` (that node's person removed the
-phone or kept it to read, which stands) or `personal`. If you bind Vox.app to another node, that
-node withdraws what the approval gave the phone and keeps any read you gave it yourself.
-
 ## Trust from the TUI
 
 In the terminal interface, the members pane shows trust in glyphs and words:
