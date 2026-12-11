@@ -195,8 +195,9 @@ impl Account {
                 let out = child.wait_with_output().unwrap_or_else(|e| {
                     panic!("APPARATUS: collect timed-out shipped vox {args:?}: {e}")
                 });
+                // Still running is not a wrong answer (ADR-018 §6): the command was alive.
                 panic!(
-                    "PRODUCT: shipped `vox {}` was still running after its source-owned \
+                    "CANNOT MEASURE: shipped `vox {}` was still running after its source-owned \
                      {bound:?} {} contract; stdout: {}; stderr: {}",
                     args.join(" "),
                     if bound == PAIR_WITHIN {
@@ -223,7 +224,7 @@ impl Account {
     /// Make node `name` with an identity, as a person does: `vox id --node <name>`.
     fn make_node(&self, name: &str) -> String {
         let (ok, out, err) = self.run(&["id", "--node", name], "");
-        assert!(ok, "APPARATUS: vox id for {name}: {out}{err}");
+        assert!(ok, "PRODUCT (staging): vox id for {name}: {out}{err}");
         out.trim().to_owned()
     }
 
@@ -554,14 +555,14 @@ fn make_room(a: &Account, node: &str) -> String {
     );
     assert!(
         ok,
-        "APPARATUS: room create on {node}: {out}{err}; Computer status after refusal: {}",
+        "PRODUCT (staging): room create on {node}: {out}{err}; Computer status after refusal: {}",
         computer(a, &["status"])
     );
     let (ok, list, err) = a.run(&["room", "list", "--node", node], "");
-    assert!(ok, "APPARATUS: room list on {node}: {err}");
+    assert!(ok, "PRODUCT (staging): room list on {node}: {err}");
     list.lines()
         .find_map(|l| l.split_whitespace().next().map(str::to_owned))
-        .unwrap_or_else(|| panic!("APPARATUS: no room listed on {node}: {list}"))
+        .unwrap_or_else(|| panic!("PRODUCT (staging): no room listed on {node}: {list}"))
 }
 
 /// The CLI deliberately accepts/displays a short room prefix, while daemon-side causal hooks
@@ -1053,6 +1054,9 @@ fn computer(a: &Account, args: &[&str]) -> serde_json::Value {
 }
 
 /// FX-42: explicit review remains human-visible while a JSON consumer gets one document.
+/// ADR-057 amendment 3 (H-14): a phone pairs as any computer does, so the shipped `vox` refuses
+/// `vox computer phone` as an unknown command. Mutant: the command kept (a `Phone` verb that
+/// answers): red PRODUCT.
 #[test]
 #[ignore = "real binaries with production Argon2id; run in release with test-knobs"]
 fn computer_pair_json_reviews_without_approving_the_peer() {
@@ -1077,6 +1081,12 @@ fn computer_pair_json_reviews_without_approving_the_peer() {
     let peer = invitation["this_computer"]["fingerprint"]
         .as_str()
         .expect("APPARATUS: invitation omitted this computer's fingerprint");
+    let (phone_ok, phone_out, phone_err) =
+        a.run(&["computer", "phone", peer, "--name", "my-phone"], "y\n");
+    assert!(
+        !phone_ok && phone_err.contains("unrecognized subcommand 'phone'"),
+        "PRODUCT: the shipped vox still takes `vox computer phone`: {phone_out}{phone_err}"
+    );
     assert!(
         err.contains(peer),
         "PRODUCT: JSON pairing did not show the authenticated peer for human review on stderr: {err}"
@@ -6642,18 +6652,34 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
 
     offline_for_enrollment(&c, "selection observer");
     computer(&a, &["personal", "new-personal"]);
-    assert!(
-        wait_until(Duration::from_secs(30), || has(
-            &ring(&b, "worker"),
-            &new,
-            true
-        ) && has(
-            &ring(&b, "worker"),
-            &old,
-            false
-        )),
-        "PRODUCT: personal selection did not move drive from old to new"
-    );
+    // The last answer is kept, so a red says whether it saw a wrong keyring or none at all.
+    let mut answer = (false, String::new(), String::new());
+    let moved = wait_until(Duration::from_secs(30), || {
+        answer = b.run(&["trust", "list", "--node", "worker"], "");
+        answer.0 && has(&answer.1, &new, true) && has(&answer.1, &old, false)
+    });
+    if !moved {
+        let (ok, out, err) = &answer;
+        assert!(
+            !err.contains("is applying a new computer trust revision"),
+            "CANNOT MEASURE: worker's keyring was still being applied when the wait ended, so whether the personal selection moved drive was not seen: {out}{err}"
+        );
+        assert!(
+            *ok,
+            "PRODUCT: worker's effective keyring unavailable: {out}{err}"
+        );
+        let row = |fp: &str| {
+            out.lines()
+                .find(|line| line.contains(fp))
+                .unwrap_or("no row")
+                .to_owned()
+        };
+        panic!(
+            "PRODUCT: personal selection did not move drive from old to new; worker lists new-personal as {:?} and old-personal as {:?}",
+            row(&new),
+            row(&old)
+        );
+    }
     let pending = computer(&a, &["status"]);
     assert!(
         pending["applications"]

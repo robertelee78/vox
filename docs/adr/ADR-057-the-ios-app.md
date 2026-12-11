@@ -4,8 +4,9 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 *The phone is its own node. It steers the person's agents, chats with people and shares files and
 text in a room. There is no push, no server and, in v0.5.0, no background work: the app catches up
-when it is opened. Each computer can delegate agent drive to the phone; the phone joins rooms one
-at a time and has the Mac's Room menu.* *(Amended, amendment 1.)*
+when it is opened. The phone is a computer and pairs with the person's computers as any computer
+does; the phone joins rooms one at a time and has the Mac's Room menu.* *(Amended, amendment 1.)*
+*(Amended, amendment 3: was "Each computer can delegate agent drive to the phone".)*
 
 - **Status**: Accepted (2026-12-07) for v0.5.0 by the decider, who chose "Accept ADR-057 as
   revised; merge it; create the Project, the 6 epics and 26 stories in v0.5.0, Ready" in a question
@@ -27,6 +28,26 @@ at a time and has the Mac's Room menu.* *(Amended, amendment 1.)*
   alerts, the Room menu's further actions, the screens' approval, the link-local fault and the
   local-network prompt) has not itself been reviewed again. All in the section "Amendment 1";
   each amended place is marked. Nothing is built.)*
+  *(Amended 2026-12-10, amendment 2, accepted by the decider the same day by question form (the
+  option he chose: "Accept it; merge it to main"), after an independent review (gpt-6.1-sol) whose
+  six corrections are applied and which then accepted it: the delivery words he chose
+  (IO-5, IO-10, IO-12, H-9); approving a phone is one computer-level trust relationship protected
+  by the login account (IO-17, H-14, H-16); what story H-7 holds; Erase's wait is bounded (IO-24,
+  H-6); how H-18 is proved. All in the section "Amendment 2"; each amended place is marked.
+  Nothing is built.)*
+  *(Amended 2026-12-11, amendment 3, accepted by the decider the same day by question form (the
+  option he chose: "Accept. This is what I meant."), with an independent review (gpt-6.1-sol) on
+  its pull request:
+  the phone is a computer in ADR-035's sense, hosted by the app, paired as any two computers pair,
+  under the existing computer policy and removal; the computer-to-phone delegation and its
+  phone-only approval, review and removal are withdrawn (IO-6, IO-13, IO-17, IO-24, IO-25, H-6,
+  H-14, H-15, H-16, H-24); the computer layer is to be hosted from vox-core (H-35) and run by the
+  embedded node (H-36); the Mac also shows its pairing code as a QR code for the phone to scan,
+  the option he chose on the same form (H-37); a spike with the shipped `vox` confirmed the
+  policy. All in the section "Amendment 3"; each amended place is marked. Nothing is built.)*
+  *(Corrected 2026-12-11, not a ruling and no decision changed: two statements of amendment 3 are
+  made true to the code, IO-13's order of the computer vault and the node's unlock, and the
+  removal's one evict-or-keep choice for all the rooms it lists; each place is marked.)*
 - **Release**: v0.5.0. "one of the biggest wants that I have for v0.5.0 is iOS app" (the decider,
   2026-12-07).
 - **Tags**: ios, app, embedded-node, sessions, drive, anchors, files *(Amended, amendment 1.)*
@@ -86,11 +107,13 @@ are not additional rulings of his.
   claim. A message is held for the phone by a member node that stays on (IO-12) and syncs when the
   app is opened (IO-10), or waits until members overlap. "#1 is probably right". A member reads
   forward from its trust: nothing an author posted before trusting it is delivered to it
-  (ADR-055). The app MUST say this truthfully in one general sentence about delivery, MUST NOT
+  (ADR-055). The app MUST say this truthfully in one short general statement about delivery
+  *(amended, amendment 2: was "one general sentence"; the words are in Amendment 2 (a) item 1)*, MUST NOT
   claim per room that a room has a member that stays on, and MUST NOT present itself as a
   message storage service. See "The relay question".
 - **IO-6. Several computers.** The phone pairs with more than one of the person's computers
-  ("#1 is how tern works"), by the delegation in IO-17.
+  ("#1 is how tern works"), as any computer does: pairing with one computer of a group adds the
+  phone to the group (ADR-035 CT-8) *(amended, amendment 3: was "by the delegation in IO-17")*.
 - **IO-7. Distribution.** v0.5.0 is to reach testers through a public TestFlight link, subject to
   Apple's beta review. The decider has an Apple Developer account. The app is iPhone only, with no
   iPad layout; public-link eligibility excludes devices below iOS 27.
@@ -131,7 +154,8 @@ are not additional rulings of his.
   suspends the app; it cannot keep a node and socket running. In v0.5.0 the app has no push
   (IO-11), no background refresh and no local alert, and asks for no notification permission
   (the option he chose: "Drop background alerts from v0.5.0 now; catch up on open only"). The app
-  MUST say plainly that it catches up when it is opened and tells of nothing while closed.
+  MUST say plainly that it catches up when it is opened and tells of nothing while closed, in IO-5's
+  statement *(amended, amendment 2)*.
   Opening Vox starts a sync; receiving still needs a reachable member that holds what the phone
   is owed (IO-5).
 - **IO-11. No push and no server.** *(Replaced, amendment 1.)* The app uses no Apple push: no
@@ -143,7 +167,8 @@ are not additional rulings of his.
   person who wants messages held for a closed phone runs an ordinary member node on a machine that
   stays on, for example beside the anchor ("The relay question"), and admits it to the rooms to be
   held. It can read those rooms. Vox marks no node as always on: the app names nodes by the
-  person's alias for them (ADR-028 K-3) and makes no per-room claim about one. A member that was
+  person's alias for them (ADR-028 K-3) and makes no per-room claim about one; it uses IO-5's
+  general delivery statement *(amended, amendment 2)*. A member that was
   away (admitted and trusted, its node stopped) when a message was posted reads it on its return
   from a member that stayed on; a member that joins later reads nothing from before the author
   trusted it (ADR-055 FO-5, FO-6; SP-4). The non-member anchor keeps rendezvous records and
@@ -164,11 +189,19 @@ are not additional rulings of his.
   never in a Session or silently in a link or QR. Remembered-open rooms retain their sealed factors
   under ADR-010 AR-25/AR-26. The embedded FFI's Swift `String` passphrases are a gap: secret
   handling MUST use zeroizing Rust FFI treatment.
+  The phone's computer vault (IO-17) is opened before the node's own unlock, because the node takes
+  its computer when it starts, and is never unlocked alongside it; the computer's management role
+  starts only after the node has unlocked as the computer's personal node. If the node's unlock
+  fails, the management role never starts. It is dropped with the node on stop or lock, its
+  signing key wiped *(amended, amendment 3; corrected 2026-12-11, not a ruling: it said "unlocked
+  after the node's own unlock, not beside it", which cannot be built, because the node takes its
+  computer when it starts)*.
   ADR-028 K-8 forbids identity backup: identity-bearing profile files MUST be excluded from backup.
-  A restored install is a new node, requiring a new delegation and room admission; remove the old
-  phone's read and drive grants (IO-17) *(amended, amendment 1: push grants removed)*. Previously
-  unreleased private Session history is not
-  promised to the new node (ADR-029 SC-2a).
+  A restored install is a new node and a new computer, requiring a new pairing and room admission;
+  remove the old phone from My Computers (IO-17) *(amended, amendment 1: push grants removed;
+  amended, amendment 3: was "a new delegation" and "remove the old phone's read and drive
+  grants")*. Previously unreleased private Session history is not promised to the new node
+  (ADR-029 SC-2a).
 - **IO-14. No nearby search.** The iOS configuration MUST disable custom nearby multicast, not
   merely hide its UI. The phone uses links and anchors; v0.5.0 does not request the multicast
   entitlement. Mapping discovery is separately nonfatal under IO-4.
@@ -178,33 +211,36 @@ are not additional rulings of his.
   The selected journey and device spike MUST run on 27 or later; SP-1 ran on 26.5.
 - **IO-16. The phone is its own node, not a remote** (ruled after SP-1 and SP-2, below). The
   remote over an app stream is not built.
-- **IO-17. Computer-to-phone delegation.** One command or Mac button approves this named,
-  persistent delegation on a computer. It is a third policy relationship beside individual
-  per-node trust and mutual daemon trust: the computer maintains current and future grants to
-  one independent phone without enrolling an iOS daemon. It is not a batch of one-time grants.
-  Its agent nodes grant the phone read and drive. This delegation grants no access from the
-  Mac-app-bound node. Eligibility
-  follows app binding or explicit operator selection, never an inferred human/agent identity;
-  agent nodes never automatically drive agent nodes (ADR-038 FX-3). Before approval, show that
-  drive exposes private Session activity and permits prompts, interrupts and approvals in joined
-  rooms. Delegation does not join rooms, copy passphrases or bypass Session bindings.
-  The phone reviews the authenticated computer's node names and fingerprints once and grants
-  those nodes read, not drive over the phone. The computer keeps the authenticated node list current without another per-node review, reusing
-  its existing roster where possible. Preserve local aliases and treat a replacement fingerprint
-  as a new node. Restart or stale information MUST NOT restore withdrawn access. Report incomplete
-  application truthfully, including offline computers.
-  Existing My computers policy remains in force between its enrolled daemons; this separate delegation applies only to the explicitly approved phone and changes no unrelated
-  grants.
-  This amends ADR-035 CT-2–CT-5, CT-12 and CT-14–CT-18, and ADR-038 FX-1–FX-4 for this phone
-  relationship only; it does not add daemon trust to the embedded node.
-  **Remove Phone** on any paired computer MUST withdraw this phone's delegation and its read and
-  drive grants across all paired computers, stop live drive and rotate affected Session keys
-  (ADR-029 SC-2b) *(amended, amendment 1: it no longer names push registrations, of which there
-  are none)*. On the phone, the person's own keyring is left as it is, with an offer to remove
-  that computer's nodes (IO-25). Removal MUST survive restart and stale
-  rosters, prevent automatic regrant, propagate when offline computers return, and show applied
-  versus pending computers. Regrant requires fresh deliberate approval. Room eviction remains
-  separately authorized; content already disclosed cannot be recalled.
+- **IO-17. The phone is a computer.** *(Replaced, amendment 3: the computer-to-phone delegation,
+  its review of a computer's node list and Remove Phone, which this rule held as amended by
+  amendments 1 and 2, are withdrawn; Amendment 3 (a) says why.)* "the trust relationship is at the
+  computer level the phone is treated as a computer" (the decider). The phone is a computer in
+  ADR-035's sense: one Vox data root with its own management identity, hosted by the app that
+  embeds the node instead of by a daemon. Its one node is that computer's selected personal node
+  (this amendment's reading of his words "the node on that phone representing the individual"):
+  the app MUST select it, as Vox.app saves its choice (ADR-035 CT-13), since computer policy would
+  otherwise treat it as an agent node that a personal node may drive (ADR-038 FX-3). Every
+  computer presents itself by a name (today a daemon's host name), so the app gives the phone's
+  computer its name once, when it creates the computer state, from the device's name as iOS gives
+  it to the app (the name `Computer::open` records at creation); there is no rename. The phone
+  pairs with another of the person's computers exactly as two computers pair (ADR-035 CT-6–CT-11;
+  ADR-038 FX-2): a one-time pairing code is scanned or pasted from one to the other, each side
+  shows the authenticated peer and the policy, and each side approves. Existing computer policy
+  then applies unchanged (ADR-035 CT-3; ADR-038 FX-3): the phone's node, a personal node, reads
+  every node of the group and drives its agent nodes, current and future, on every computer of
+  the group; every node of the group reads it; computer policy grants no node drive over it.
+  Pairing joins no rooms and copies no passphrase (CT-10). The phone is removed as any computer
+  is (CT-16–CT-18), from My Computers on any computer of the group. Its management role runs only
+  while the app is open (IO-10), so pairing exchanges and policy updates reach the phone only
+  then, as they reach any
+  computer only while it runs. Pairing is protected as computer trust is: by the login account on
+  a computer (ADR-035, "Its protection is the OS-account boundary") and, in this ADR's wording, by
+  the app's protected data on the phone (IO-13). Any program running under that login can pair a
+  computer as the person can, an accepted threat model (Amendment 2 (a) item 2). v0.5.0 adds no
+  new authentication. The client keeps refusing a caller marked as an agent's session (ADR-031
+  LT-8).
+  The iPhone app introduces no new entity type, record kind, wire message or trust rule: "I'm not
+  trying to invent any new entity types just because we're making an ios app" (the decider).
 - **IO-18.** *(Amended, amendment 1.)* The phone joins rooms one at a time, from a link, pasted
   or scanned (IO-23), and a separately entered passphrase, as any member does. It also creates
   rooms (IO-21).
@@ -252,11 +288,18 @@ are not additional rulings of his.
 - **IO-24. Erase This Phone's Node.** *(Added, amendment 1.)* You holds an Erase This Phone's Node
   action (the option he chose). After a confirmation it first leaves each room as an ordinary
   leave does (ADR-023 RL-8.1, RL-8.1a; ADR-052 RG-14), so the rooms it can reach are told this
-  phone is leaving; then it deletes the phone's node and its rooms from the phone, including rooms
-  no member could be reached for, without keeping RL-8.1a's hidden copy (the option he chose).
+  phone is leaving; it waits for those departures to be taken no longer than the app's 60-second
+  departure-delivery wait *(amended, amendment 2)*; then it deletes the phone's node and its rooms from the
+  phone, including rooms no member could be reached for, without keeping RL-8.1a's hidden copy
+  (the option he chose).
   With no identity backup (ADR-028 K-8), a node made afterwards is a new node. Erasing edits no
-  other member's keyring; other members remove the old node from theirs (K-8). A computer's
-  delegation is withdrawn separately, with Remove Phone (IO-17).
+  other member's keyring; other members remove the old node from theirs (K-8). Erasing deletes the
+  phone's computer state with its node, so a phone paired afterwards is a new computer. On the
+  person's other computers the erased phone stays in My Computers, as any computer whose data root
+  is gone does: its connectivity is shown as unknown (the Mac app says "current reachability
+  unknown") and its grants stay until the person removes it there as any computer (IO-17). Erase's
+  confirmation says so; erasing adds no step on the other computers *(amended, amendment 3: was "A
+  computer's delegation is withdrawn separately, with Remove Phone (IO-17)")*.
 - **IO-25. The screens** (story H-5; the options he chose). *(Added, amendment 1.)* The screens
   are designed in `docs/design/ios-app-screens.md` (story H-5), which the decider approved by
   question form (the option he chose: "Approve it, with the proposed light colours; adjust details
@@ -266,18 +309,16 @@ are not additional rulings of his.
      General, a tab per open Session the person can drive, and Ended (ADR-033 LY-1, LY-3, LY-4).
   3. Marks clear on read as on every client today (ADR-033 MK-1 unchanged); the words under an
      unread post are the Mac's.
-  4. The phone grants a computer's nodes read only; it offers no read-and-drive choice (IO-17).
-  5. The passphrase that authorizes keyring changes (ADR-028 K-11–K-13) is typed once when
-     reviewing a computer's node list; that computer's later additions and removals apply
-     without asking again.
-  6. A computer's approval first shows as a badge on You and a row under Computers with Review.
+  4. Withdrawn by amendment 3: the phone's grants follow computer policy (IO-17).
+  5. Withdrawn by amendment 3: pairing needs no identity passphrase and reviews no node list
+     (IO-17).
+  6. Withdrawn by amendment 3: the phone has My Computers, as the Mac does (IO-17, H-15).
   7. After device unlock the person returns to the screen they were on.
   8. The node name is pre-filled "iphone" and editable.
   9. Vox's buttons and cards keep the Mac's style; system-provided chrome keeps iOS 27's shapes
      and materials.
   10. Dynamic Type scales every screen.
-  11. After Remove Phone the phone's own keyring is left as it is, with an offer to remove that
-      computer's nodes.
+  11. Withdrawn by amendment 3: the phone is removed as any computer is (IO-17).
   12. There are no alerts in v0.5.0 (IO-10), so there is no per-room alert switch.
 - **IO-26. A member receives every Session step it is owed.** *(Added, amendment 1.)* A private
   pull that skips earlier positions MUST retain recovery demand for the skipped interval through
@@ -372,7 +413,7 @@ What the embedded node lacks for IO-1, by size:
 |---|---|---|
 | Asks, answers and replies | medium | `VoxNode.post` sends text only; the reply rules (parent, thread, tags) live in `VoxClient`, which reads them over the daemon socket |
 | Listing Sessions, driving and approving | large | the selection is private to `vox-core` and drive is sent through the daemon's node socket (`drive_input`) |
-| Daemon trust (ADR-035, ADR-038) | large | the computer identity, its vault, the pairing ceremony and the policy are owned by the daemon process (`crates/vox-tui/src/daemon.rs`); `crates/vox-ffi/src/computer.rs` holds records only |
+| Daemon trust (ADR-035, ADR-038) | large | the computer identity, its vault, the pairing ceremony and the policy are owned by the daemon process (`crates/vox-tui/src/daemon.rs`); `crates/vox-ffi/src/computer.rs` holds records only *(amended, amendment 3: source review found them in vox-core; only their startup and follower are in vox-tui, Amendment 3 (a))* |
 | Noticing a change of network | not sized | iOS path observation and core recovery are required by IO-4; SP-3 is to exercise them |
 
 Per-node trust (`trust`, `untrust`) already works in the embedded node.
@@ -391,6 +432,9 @@ SP-2 gave no reason to build the remote. The decider ruled IO-16 to IO-19 on the
 
 *(Amended, amendment 1: H-4, H-5, H-6, H-9, H-10, H-16, H-19, H-22 and H-26 are
 rewritten; H-11, H-12, H-13 and H-23 are removed and keep their numbers; H-27 to H-34 are added.)*
+*(Amended, amendment 2: H-6, H-7, H-9, H-14, H-16 and H-18 are rewritten.)*
+*(Amended, amendment 3: part 4 is renamed from "A computer delegates to the phone"; H-6, H-14, H-15,
+H-22 and H-24 are rewritten; H-16 is withdrawn and keeps its number; H-35 to H-37 are added.)*
 
 The work is cut by what a person can use at the end of each part. The order below is the build
 order (IO-19): parts 1 to 3 make the chat beta, parts 4 and 5 complete v0.5.0, and part 6 runs
@@ -410,10 +454,10 @@ option he chose, IO-19). Each line is one piece of work; its requirement is the 
 ### 2. The iPhone app, for chat
 
 - **H-5.** The app's screens are designed in `docs/design/ios-app-screens.md`, approved by the decider, before the stories that build them start (IO-25).
-- **H-6.** A person installs the app, makes the phone's node, opens it again after a lock by unlocking the phone, and can erase the phone's node from You after a confirmation, telling the rooms it can reach that it is leaving (IO-13, IO-15, IO-24).
-- **H-7.** A person joins a room from a link and a separately entered passphrase, reads it and posts to it (IO-18).
+- **H-6.** A person installs the app, makes the phone's node, opens it again after a lock by unlocking the phone, and can erase the phone's node from You after a confirmation, telling the rooms it can reach that it is leaving and waiting for that no longer than the app's 60-second departure-delivery wait; the confirmation says that the person's computers keep listing the phone until it is removed there (IO-13, IO-15, IO-24).
+- **H-7.** A person joins a room from a link and a separately entered passphrase, reads it and posts to it, with General's reading state (a message shown is marked read; unread marks and counts; read-by words), thread summaries and navigation, with replies kept out of General, the composer's To and Urgent and its @name and ! tokens, and the embedded node's read-state and addressing calls these need (IO-18, IO-25).
 - **H-8.** A person reads an ask and answers it from the phone (IO-1, IO-19).
-- **H-9.** The app says in one general sentence how a room's messages reach a closed phone and that it catches up when opened, names nodes by the person's alias for them, and makes no per-room claim that a member stays on (IO-5, IO-10, IO-12).
+- **H-9.** The app says in one short general statement how a room's messages reach a closed phone and that it catches up when opened, names nodes by the person's alias for them, and makes no per-room claim that a member stays on (IO-5, IO-10, IO-12).
 - **H-29.** A person sends a file or image to a room from the phone and opens one a member shared (IO-20).
 - **H-31.** A person creates a room with anchors they give and uses the Room menu from the phone: Copy Room Link, Pause, Resume, Rename, Retention, Admins, Remove or Readmit Member, Anchors, Leave, End for Everyone (IO-21).
 - **H-32.** The app follows the system's light or dark appearance, with the approved light values in the token file (IO-22).
@@ -426,26 +470,29 @@ option he chose, IO-19). Each line is one piece of work; its requirement is the 
 - **H-12.** Removed by amendment 1: no Apple push (IO-10).
 - **H-13.** Removed by amendment 1: no background alerts in v0.5.0 (IO-10).
 
-### 4. A computer delegates to the phone
+### 4. The phone is a computer
 
-- **H-14.** One command, and one button in the Mac app, approves the phone on a computer: its agent nodes, current and future, grant the phone read and drive (IO-17).
-- **H-15.** The phone reviews that computer's node list once and trusts those nodes to read; the computer keeps the list current (IO-17).
-- **H-16.** Remove Phone on any paired computer withdraws the phone's access on all of them, and the phone keeps its own keyring and offers to remove that computer's nodes (IO-17, IO-25).
+- **H-35.** The computer layer is hosted from vox-core: the code that starts a computer's management role and the follower that keeps its trust current move from vox-tui into vox-core, so the daemon and the embedded node share one copy; nothing changes for a person on macOS or Linux, and the daemon's existing pairing and removal journeys are its proof (IO-17).
+- **H-36.** The embedded node is a computer: `VoxNode` opens the computer state inside the phone's data directory, starts and stops its management role with the node, selects its node as personal, gives its computer its name once at creation, and offers over UniFFI the status, a pairing code, pairing from a code, review, approve, cancel, remove with the removal's room review and its one evict-or-keep choice *(corrected 2026-12-11)*, and retire; removing a member from a room is already the embedded node's (H-30); the real embedded Swift program is to pair with a scratch daemon and then drive an agent Session (IO-13, IO-17).
+- **H-15.** My Computers on the phone: status, this computer's name, this phone's pairing code to copy, scanning or pasting a computer's code, review, Trust This Computer, cancelling a pending pairing, Remove with the rooms it would act on and one evict-or-keep choice for them *(corrected 2026-12-11)*, and Retire after this phone is removed, modelled on the Mac app's My Computers sheet; screens S12, S13 and S19 of `docs/design/ios-app-screens.md` are to be replaced accordingly, and the onboarding text is to say to pair this phone with a computer (IO-17).
+- **H-37.** The Mac app's Create Pairing Code sheet is also to show the code as a QR code, and the phone's scanner (the one H-33 builds for room links) is to read it in Add Computer; paste still works (IO-17, IO-23).
+- **H-14.** The phone-only approval is to be removed: `vox computer phone`, the Mac app's Approve Phone… and Phones list, the computer state's phone approvals (field 37), the keyring's phone origin (its fifth element) and `Untrust { person: false }`, their control request, FFI records, proofs and manual text are to be deleted, and the plain grouped guard in `begin_owned_local_trust` is to be restored (IO-17).
+- **H-16.** Withdrawn by amendment 3: the phone is removed as any computer is (ADR-035 CT-16–CT-18), which exists; its branch is not merged (IO-17).
 
 ### 5. Sessions on the phone
 
 - **H-27.** A member receives every still-retained Session step it is owed across private-pull pages, including the opening only when it lies within its entitlement and is still retained; the skipped-interval fault is to be fixed in vox-core and proved by real use of the shipped `vox` binary with a mutant (IO-26).
 - **H-17.** The embedded node lists Sessions and pages a Session's transcript, bounded and lazy (IO-19).
-- **H-18.** The embedded node drives a Session: approve or reject, answer, type a prompt, interrupt (IO-19).
+- **H-18.** The embedded node drives a Session: approve or reject, answer, type a prompt, interrupt; approve, reject and answer are to be proved through the real `vox agent hook`, a typed prompt and interrupt are to be proved through the desktop proofs' stand-in harness, and a live Claude Code or OMP run is an optional proof (IO-8, IO-19).
 - **H-19.** In the app a person sees the Sessions waiting on them, reads a transcript, and approves, rejects, answers, prompts (a prompt beginning with "/" sent as typed) and interrupts (IO-1, IO-19).
 
 ### 6. Proof and delivery
 
 - **H-20.** A simulator journey drives the chat beta's app against a real scratch daemon, with a mutant for each claim (IO-8).
 - **H-21.** The chat beta reaches testers through a public TestFlight link, after signing, upload, the export-compliance answer and Apple's beta review (IO-7).
-- **H-22.** One physical iPhone spike, SP-3, is to report cellular through the public anchor, network moves, lock and unlock, NAT64, that no local-network prompt appears, and the app's size, memory and battery cost (IO-8).
+- **H-22.** One physical iPhone spike, SP-3, is to report cellular through the public anchor, network moves, lock and unlock, NAT64, that no local-network prompt appears, scanning a Mac's pairing code (H-37) *(amended, amendment 3)*, and the app's size, memory and battery cost (IO-8).
 - **H-23.** Removed by amendment 1: no Apple push (IO-10).
-- **H-24.** The simulator journey is extended to Sessions and blocks final v0.5.0 (IO-8).
+- **H-24.** The simulator journey is extended to Sessions and computers: through the app's UI it pairs with a scratch daemon's computer, shows the group in My Computers, approves an agent Session's step, cancels a pending pairing, removes a second computer choosing evict *(corrected 2026-12-11)*, and retires after being removed; it blocks final v0.5.0 (IO-8, IO-17).
 - **H-25.** Final v0.5.0, with Sessions, reaches testers through TestFlight (IO-7, IO-19).
 - **H-26.** The scoped changes to the existing ADRs are to be applied as listed in the amendment table, without widening the selected phone policies (IO-2, IO-7, IO-8, IO-17, IO-19, IO-20, IO-21, IO-22, IO-23, IO-24, IO-25).
 
@@ -458,6 +505,9 @@ experience) and IO-25, not in this ADR *(amended, amendment 1)*.
 
 *(Amended, amendment 1: the K-1/K-5, F-2 and DR-1 rows are widened; the L-2, L-1b, L-6, ADR-032
 AN-6/AN-8 and ADR-023 RL-8.1a rows are added.)*
+*(Amended, amendment 2: the ADR-035 phone-approval row is added.)*
+*(Amended, amendment 3: the ADR-035/ADR-038 delegation row and the ADR-035 phone-approval row are
+withdrawn; the ADR-035 Terms row is added.)*
 
 | Line | Is | Is to become |
 |---|---|---|
@@ -471,7 +521,9 @@ AN-6/AN-8 and ADR-023 RL-8.1a rows are added.)*
 | ADR-032 AN-6, AN-8 | New Room and the room's menu offer the anchor field and a search for an anchor | on the iPhone, the field only; no search (IO-14, IO-21) |
 | ADR-023 RL-8.1a | a left room is held hidden until a member echoes the departure | Erase This Phone's Node leaves each room, then deletes every room at once, reached or not (IO-24) |
 | ADR-018 §9.1 | every participant is shipped `vox` | real iOS simulator app exception in IO-8, with product-red mutants |
-| ADR-035 CT-2–CT-5, CT-12, CT-14–CT-18; ADR-038 FX-1–FX-4 | individual node or mutual daemon policy | separate computer-to-phone delegation and removal in IO-17; FX-3's agent prohibition stands |
+| ADR-035 CT-2–CT-5, CT-12, CT-14–CT-18; ADR-038 FX-1–FX-4 | individual node or mutual daemon policy | separate computer-to-phone delegation and removal in IO-17; FX-3's agent prohibition stands *(withdrawn by amendment 3: the notes applied before ADR-035 CT-1 and ADR-038 FX-1 on `integrate/v0.5.0`, and their CT and FX markers, are to be removed; the phone pairs under those ADRs unchanged)* |
+| ADR-035 Requirements, the ADR-057 IO-17 note before CT-1 (on `integrate/v0.5.0`) | names no protection for approving a phone | approving a phone is computer trust, protected by the login account; no new authentication (IO-17, amendment 2) *(withdrawn by amendment 3: the note is to be removed; ADR-035's own "Its protection is the OS-account boundary" covers pairing any computer, the phone included)* |
+| ADR-035 Terms, "computer" | one Vox installation's daemon and data root | a computer is one Vox installation's data root and its management identity, hosted by the daemon or by an app that embeds the node (IO-17, amendment 3) |
 | ADR-029 DR-1 | all listed controls in the app | iOS subset in IO-19, with current-turn and Details reading retained; for DR-1.6, no slash-command menu, and a prompt beginning with "/" is sent as typed; DR-1.3's stop and DR-1.7–DR-1.8 stay on desktop |
 | Issue #78 (PRD-001 R30) | Android risk; GitHub release delivery | Android is not a first platform; amend iOS acceptance and delivery to IO-7/IO-8's TestFlight delivery boundary when accepted |
 
@@ -585,3 +637,319 @@ widens its K-1/K-5, F-2 and ADR-029 DR-1 rows.
    in vox-core (H-27) and the link-local dial fix (H-34), both of which change the shipped macOS
    and Linux builds.
 3. **A phone's share can be pulled only while the app is open** (IO-20).
+
+## Amendment 2 (2026-12-10): the delivery words, the phone approval's protection, and three clarifications
+
+*(Added 2026-12-10, amendment 2, from the decider's answers of 2026-12-10 and the reviews of
+stories H-6, H-7 and H-18, and accepted by him on 2026-12-10 by question form (the option he chose:
+"Accept it; merge it to main"). Where he typed words they are quoted; otherwise the option he chose
+is described. Nothing is built.)* Each amended place is marked where it stands.
+
+### (a) What was found
+
+1. **The delivery words.** Asked which words the phone shows under the newest message in every
+   room and in You, he chose the option of three short sentences: "Vox keeps no messages on a
+   server. When you open Vox, it catches up from any member's node that stayed on; if none did, a
+   message waits until a node that has it and this phone are open at the same time. While Vox is
+   closed, nothing arrives and nothing alerts you." Three sentences are not "one general
+   sentence", so IO-5 and H-9 now say "one short general statement".
+2. **Approving a phone is computer trust.** Asked how approving a phone on a computer should be
+   protected, he typed: "even though there's only a single node on the phone representing a
+   human, My expectation is that we would have Damon or computer level trust, As opposed to only
+   trying to enable trust for the new node for every single node that I already have in flight".
+   This supersedes the per-node passphrase proof the integration owner, not the decider, had
+   chosen for H-14. Told that the lock is then his login on that computer, that anything running
+   under his login could approve a phone or link a computer, that v0.5.0 adds no new lock and that
+   the manual says so plainly, he typed: "right -- if you're running arbitrary commands in the
+   security context of my account -- you already won", and "this is an accept threat model that I
+   expect users to fix with containment if they need".
+   *(Amended, amendment 3: approving a phone is now pairing a computer, approved on both sides
+   (IO-17); the login account as the boundary, and the accepted threat model, stand for all
+   computer trust.)*
+3. **Reading and composing in General had no story.** The review of H-7's candidate found that
+   a shown message was not marked read, that unread marks, counts and read-by words were absent
+   (ADR-028 RR-1, R-6, RR-3; IO-25 ruling 3), that General showed thread replies and had no thread
+   summaries or navigation (ADR-033 TH-2), and that the composer had no To and Urgent and no
+   `@name` and leading `!` tokens (ADR-028 K-4; ADR-033 CO-2), none of which another story owned.
+   They belong to H-7, with the embedded node's read-state and addressing calls they need.
+4. **Erase's wait.** Erasing waits for the departures of IO-24 no longer than the app's 60-second
+   departure-delivery wait, then erases, reached or not (H-6's candidate).
+5. **How H-18 is proved.** H-18's candidate reports that approve, reject and answer reached the
+   real `vox agent hook`, and that a typed prompt and interrupt reached the desktop proofs'
+   stand-in harness. A live Claude Code or OMP run needs a signed-in model, so it is an optional
+   proof (ADR-018 §10 item 2), not one that blocks.
+
+### (b) The rules
+
+IO-5, IO-10, IO-12, IO-17 and IO-24 are amended; H-6, H-7, H-9, H-14, H-16 and H-18 are rewritten.
+The table of amendments to other records gains the ADR-035 phone-approval row, to be applied
+through H-26. No requirement is added or removed.
+
+### (c) What a person sees
+
+- Under the newest message in every room and in You, the three sentences of (a) item 1.
+- Approving a phone on a computer is one approval of computer trust, not one per node; it is
+  refused from an agent's session, and the manual says that any program running under the
+  person's login can approve a phone as they can. *(Amended, amendment 3: a phone pairs as a
+  computer, approved on both sides (IO-17); the refusal and the manual's boundary stand.)*
+- In General, a shown message is marked read; unread marks, counts and read-by words show; threads
+  show as summaries with navigation, and their replies stay out of General; the composer has To,
+  Urgent, and `@name` and `!` tokens.
+- Erase This Phone's Node erases once the rooms it can reach have taken its departure, or once
+  the app's 60-second departure-delivery wait has passed.
+
+### (d) What is deliberately not built
+
+- No new authentication for approving a phone or for computer trust in v0.5.0, and no per-node
+  passphrase proof. *(Amended, amendment 3: for pairing any computer, the phone included.)*
+- No blocking proof with a live Claude Code or OMP harness.
+
+### (e) What it costs
+
+1. **Anything running under the person's login can approve a phone**, and so give it drive over
+   the agent nodes' private Session activity; a person who needs more contains such programs.
+   *(Amended, amendment 3: a phone's pairing is also approved on the phone (IO-17); anything
+   running under the login can still approve a pairing on that computer.)*
+2. **A room not reached within the app's 60-second departure-delivery wait is not told** that the
+   phone left.
+3. **H-7 is larger** than its first breakdown.
+4. **A live harness is proved only on request**, as an optional proof.
+
+## Amendment 3 (2026-12-10): the phone is a computer
+
+*(Added 2026-12-10, amendment 3, from the decider's answers of 2026-12-10, and accepted by him on
+2026-12-11 by question form (the option he chose: "Accept. This is what I meant."). Where he typed
+words they are quoted; otherwise the option he chose is described. Nothing is built.)* Each
+amended place is marked where it stands.
+
+### (a) What was found
+
+1. **The phone is a computer.** Asked three questions about a private computer-to-phone message
+   that would carry a computer's node list and its removal notice to the phone, he typed, to the
+   first: "I think your prior question misunderstood my intent I don't need the phone to see the
+   list of nodes of the computer the trust relationship is at the computer level the phone is
+   treated as a computer and then the remote computer that we're pairing with just like any other
+   computer to computer pairing. And this question doesn't make any sense at all to me like why
+   are we treating the phone differently than any other node on any other computer whether it's a
+   phone or a computer a node is a node a room is a room we're not inventing anything new for
+   this." To the second: "Again see my prior answer -- The phone has both the phone as the
+   computer as well as the node on that phone representing the individual who's going to be
+   typing in the chat session. Computer based trust is at the computer level not at the node
+   level." For the third, on scope, the option he chose: "Keep it all in v0.5.0". The same day he
+   added: "Yeah and just to be clear I'm not trying to invent any new entity types just because
+   we're making an ios app".
+   So the phone is a computer in ADR-035's sense: one Vox data root with its own management
+   identity, hosted by the app that embeds the node instead of by a daemon. Its one node is that
+   computer's selected personal node, which is this amendment's reading of his words "the node on
+   that phone representing the individual". It pairs with another computer exactly as two computers
+   pair (ADR-035 CT-6–CT-11), existing computer policy applies unchanged (ADR-038 FX-3: a
+   personal node drives the agent nodes and reads the rest; the policy grants no node drive over
+   it), and it is removed as any computer is (CT-16–CT-18). The iPhone app introduces no new
+   entity type, record kind, wire message or trust rule (IO-17).
+2. **Why this ADR had gone the other way.** SP-1's table sized daemon trust as large because "the
+   computer identity, its vault, the pairing ceremony and the policy are owned by the daemon
+   process". That was an estimate of size, and reading the source on 2026-12-10 found it mostly
+   wrong. The computer's state, vault, signed history and policy, the pairing ceremony, removal
+   and the policy's application to each node are in vox-core (`crates/vox-core/src/node/computer.rs`
+   and `computer/`, `crates/vox-core/src/node/actor/computer.rs`). Only the code that starts the
+   management role and the follower that keeps trust current are in the daemon
+   (`crates/vox-tui/src/daemon.rs`, `crates/vox-tui/src/host/computer.rs`), about 400 lines. The
+   design and its reviews also read "iOS runs no background daemon" (ADR-026 S-4) as "the phone
+   has no computer identity"; IO-17 said "without enrolling an iOS daemon". The facts were only
+   that iOS runs no background process and that the daemon started the computer layer; neither
+   rules out a computer hosted by the app. The options put to him on 2026-12-07 were framed by
+   that estimate and that reading, and the delegation of IO-17 followed from them.
+3. **What pairing gives the phone.** Computer policy, read in source (`derive_plan` and `POLICY`
+   in `crates/vox-core/src/node/computer.rs`): "Every managed node can read every other managed
+   node. Each computer's selected personal node can drive the non-personal nodes." With the
+   phone's one node selected as personal, the phone drives what IO-17's delegation gave it: the
+   agent nodes, current and future, never the Mac app's node, and computer policy grants no node
+   drive over the phone. If the app did not select it, the phone's node would count as an agent
+   node and a personal node could drive it, so the app MUST select it (IO-17).
+4. **A spike with the shipped `vox` confirmed it** (run 2026-12-10 from `integrate/v0.5.0` at
+   `9763158fa`; a second scratch account stood in for the phone, with one node selected as
+   personal; reported, not committed). Observed: pairing and its policy ("Policy: phone can Drive:
+   agent (mac)." and "Policy: Personal nodes do not automatically Drive other personal nodes."); the
+   phone approving a step of an agent's Session; a Session opened on the phone invisible to the
+   other nodes, and driving it refused; a node made on the Mac while the phone was stopped, found
+   granting the phone read and drive after the phone started, with nothing run on it; a pairing
+   interrupted by a restart resuming; a fourth computer, paired only with the Mac, granting the
+   phone drive; and removal (item 4 of (c)). Not observed: delivery of a typed prompt, which was
+   refused because no tmux harness was running ("this Claude Code session is not running in
+   tmux"); the spike had no stand-in for typing. Typed input from the embedded node is to be
+   proved by H-18's journey through the desktop proofs' stand-in harness (Amendment 2 (a) item 5).
+   Each computer presented itself by the host name, so the phone's computer needs its own name
+   (IO-17). The daemon steps the embedded node lacks beyond starting the layer and its follower
+   are the removal's room review, cancelling a pending pairing and retiring a removed computer
+   (H-36).
+5. **The pairing code crosses by QR as well.** On the same form, for "How does the pairing code
+   get from one device to the other?", the option he chose: "The Mac also shows its code as a QR,
+   and the phone scans it". The phone's scanner is the one planned for room links (H-33), and
+   pasting still works (H-37).
+
+### (b) The rules
+
+IO-17 is replaced; IO-6, IO-13 and IO-24 are amended; IO-25 rulings 4, 5, 6 and 11 are
+withdrawn. Where Amendment 2 describes approving a phone, it is marked; its login account as the
+boundary stands for all computer trust. In "How this ships", part 4 is renamed, H-6, H-14, H-15,
+H-22 and H-24 are rewritten, H-16 is withdrawn and keeps its number, and H-35 to H-37 are added.
+SP-1's table is marked. The table of amendments to other records withdraws the ADR-035/ADR-038
+delegation row and
+the ADR-035 phone-approval row, and gains an ADR-035 Terms row: "a computer is one Vox
+installation's data root and its management identity, hosted by the daemon or by an app that
+embeds the node".
+
+### (c) What a person sees
+
+Each consequence below follows from existing rules, not from anything made for the phone; the
+spike's words are quoted where it observed them.
+
+1. **The phone drives the agent nodes of every computer in its group, current and future, and
+   computer policy grants no node drive over the phone** (ADR-035 CT-3, CT-8, CT-12; ADR-038
+   FX-3). Pairing with one computer of a group is enough: a fourth computer paired only with the
+   Mac listed "phone read + drive" on its agent node.
+2. **The Mac app's node and the phone read each other, and every node of the group reads the
+   phone; neither drives the other** (CT-3, FX-3): "Policy: Personal nodes do not automatically
+   Drive other personal nodes."
+3. **Pairing is approved on both sides, with no node list to review, no identity passphrase and
+   no phone-only approval badge** (CT-6, CT-7; ADR-038 FX-2). It joins no rooms (CT-10) and is
+   refused from an agent's session (ADR-031 LT-8). The phone has My Computers, as the Mac does
+   (H-15).
+4. **Removing the phone is removing a computer**, from My Computers on any computer of the group
+   (CT-16–CT-18). On each computer that has applied the removal, its agent nodes drop the phone,
+   which loses drive of their Sessions ("can_drive":false; "this node cannot read that Session")
+   and reads nothing posted afterwards; a computer that has not yet received the removal applies
+   it when it does (CT-18). Removal lists each room it would act on and takes one choice, evict or
+   keep, for all of them (`vox computer remove`, with or without `--keep-rooms`; the Mac app today
+   evicts and offers no choice) *(corrected 2026-12-11, not a ruling: it said "room by room"; the
+   product takes one choice for every room a removal lists)*; accepted evictions run and resume by
+   themselves where this computer's node may evict, and the
+   rest are named for the room's creator or an admin (ADR-043 CJ-10, CJ-12). In the spike's run
+   an accepted eviction was still in progress right after the removal: "removal pending; it
+   resumes when this room can proceed". The phone says "This computer was removed from its
+   group." It cannot be paired into that group again (CT-17). It can retire the old group on the
+   phone, which keeps its computer and node identities, local data and signed history and removes
+   the grants that group covered; it may then pair into a new group. Pairing again with a computer
+   of the old group needs that computer to leave and retire the old group too, which makes a new
+   group, not the old one restored (`docs/manual/keyring.md`, "My computers").
+5. **While the app is closed, the phone's computers keep working and do not claim to reach it**
+   (CT-9, CT-15, CT-18): while a change waits for the phone, "application pending; exchange in
+   progress", and otherwise the connectivity the Mac app shows for any computer that is off,
+   "current reachability unknown". Changes reach the phone when it opens, with nothing to do
+   there (CT-12, CT-14): a node made on the Mac while the phone was stopped granted the phone read
+   and drive once it started, and a pairing interrupted by a restart resumed: "This computer
+   approved pairing; the other approval has not arrived."
+
+### (d) What is deliberately not built
+
+- No computer-to-phone delegation, phone approval, phone record kind or phone-only notice or
+  list, and no review of a computer's node list on the phone.
+- No second copy of the computer layer: the daemon and the embedded node run one (H-35).
+- No same-computer node trust (ADR-031) on the phone: its one node has no local peer.
+- No new authentication for pairing.
+
+### (e) What it costs
+
+1. **More work in v0.5.0:** H-35, H-36 and H-37, and the rewritten H-14, H-15 and H-24. H-14's
+   merged phone approval is to be deleted and H-16's branch is not to be merged.
+2. **Each start of the app unlocks a second vault**, the computer's, before the node's and never
+   alongside it *(corrected 2026-12-11: it said "after the node's"; IO-13)*: more memory and time
+   at start (IO-13).
+3. **A removed phone comes back only by retiring the old group or as a new computer**: it cannot
+   rejoin the group it was removed from (item 4 of (c)); an erased phone is a new node and a new
+   computer (IO-24).
+4. **A phone whose node is erased stays in the person's computers' My Computers**, its
+   connectivity unknown and its grants kept, until the person removes it there (IO-24).
+
+### (f) The new and rewritten stories
+
+- **H-35. The computer layer is hosted from vox-core** (IO-17).
+  - A person can check: on macOS and Linux, pairing two computers, a new or removed node
+    following on its own, and removing a computer work exactly as before.
+  - Proof: the daemon's existing pairing and removal journeys in
+    `crates/vox-tui/tests/nodes_of_one_daemon_proof.rs`, unchanged; a mutant that does not start
+    the moved follower turns its paired-nodes journey red.
+  - Depends on: nothing.
+- **H-36. The embedded node is a computer** (IO-13, IO-17).
+  - A person can check, through the embedded Swift program against a scratch daemon: the phone's
+    computer pairs with the daemon's once both approve, and the daemon's agent node then trusts the
+    phone's node with read and drive; the phone approves a step of that agent's Session; a pairing
+    code the phone cancelled is refused when the daemon tries it; removing the daemon's computer
+    with "evict" chosen *(corrected 2026-12-11)* takes the daemon's node out of a room the phone
+    created; and
+    after the daemon removes the phone, the phone's status says it was removed, and after retire
+    it says it is in no group. Removing a room member is already the embedded node's (H-30).
+  - Proof: extends the embedded-node Swift proof (`crates/vox-tui/tests/ffi_swift_proof.rs`), each
+    step asserting what the program or the daemon shows, with a PRODUCT-red mutant per claim:
+    clearing the personal selection turns the drive step red; a cancel that does nothing lets the
+    cancelled code pair; ignoring the evict choice keeps the daemon's node in the room; a retire
+    that does nothing leaves the status saying removed. That stopping the node ends the management
+    role has no clock-free observable: it rests on review and a reported spike (ADR-018).
+  - Depends on: H-35, H-4, H-18.
+- **H-15. My Computers on the phone** (IO-17).
+  - A person can check: in You, My Computers shows the group, each computer's state and this
+    computer's name; Create Pairing Code shows this phone's code to copy; Add Computer takes a
+    computer's code by scan (H-37) or paste, shows the authenticated peer and the policy, and Trust
+    This Computer
+    approves; Remove removes a computer; a pending pairing can be cancelled, Remove lists the rooms
+    it would act on and takes one evict-or-keep choice for them *(corrected 2026-12-11)*, and a
+    removed phone offers Retire. Screens S12, S13 and S19 are to be
+    replaced to match, and the onboarding text is to say to pair this phone with a computer, not
+    to approve it by fingerprint.
+  - Proof: every screen named here, except the scan (H-37), is proved in H-24's journey, with a
+    mutant per claim; the onboarding words are checked in the simulator journey's first run (H-20),
+    where restoring the old words turns that check red. The operations under them are also proved
+    in H-36.
+  - Depends on: H-36.
+- **H-14. The phone-only approval is to be removed** (IO-17).
+  - A person can check: `vox computer phone` is no longer a command; the Mac app's My Computers has
+    no Approve Phone… and no Phones list; pairing and removal work as before.
+  - Proof: the daemon's existing pairing and removal journeys stay green, and one of them is to
+    check that the shipped `vox` refuses `vox computer phone` as an unknown command, in its own
+    words; a mutant that keeps the command turns that check red. The existing Mac-app journey
+    (`apps/macos/VoxAppProofs/FirstRunProof.swift`), which opens My Computers, is to check that the
+    sheet offers no Approve Phone…; a mutant that keeps the button turns that check red. There is
+    no source-text gate. The phone-approval proofs are to be deleted with the code.
+    Neither `cffe1e448` nor `e23ab2bba` fixes a fault that exists without phone approvals (the
+    spike's source reading), so both are to go: the plain `if grouped { Done }` guard in
+    `begin_owned_local_trust` is to be restored, and the keyring's fifth element (`phone_origins`)
+    and `Policy::Untrust { person: false }` are to be removed.
+  - Depends on: nothing.
+- **H-24. The simulator journey pairs, drives and removes** (IO-8, IO-17).
+  - A person can check, through the app's UI, in the final v0.5.0 journey: the phone pairs with
+    scratch daemon A's computer by pasting A's code, and My Computers shows A as applied and this
+    phone's computer under its name; it approves a step of A's
+    agent Session; it makes a pairing code and cancels it, after which daemon B's `vox computer
+    pair` with that code is refused; it pairs with B through a fresh code, then removes B choosing
+    "evict" *(corrected 2026-12-11)*, after which B's node is no longer a member of a room the
+    phone created
+    and B's status says it was removed; and once A removes the phone, the phone shows that it
+    was removed and, after Retire, that it is in no group.
+  - Proof: the simulator journey, with a PRODUCT-red mutant per claim (IO-8): clearing the phone's
+    personal selection turns the drive step red; a cancel that does nothing lets B pair with the
+    cancelled code; ignoring the evict choice keeps B's node in the room; a Remove that does nothing
+    leaves B's status in the group; a Retire that does nothing leaves the phone saying removed.
+  - Depends on: H-15, H-19, H-20.
+- **H-37. The Mac shows its pairing code as a QR code, and the phone scans it** (IO-17, IO-23;
+  Amendment 3 (a) item 5).
+  - First, to establish: the size and error-correction level at which a real pairing code, shown on
+    a Mac's screen, scans with the phone. The sheet is to show every code as a QR code; only a code
+    too long for any QR code (more than 2,953 bytes, version 40 at error correction L) is shown as
+    text alone, for paste. A code that fits but does not scan is a defect to fix, not a reason to
+    omit the QR code. Note, from the code's format (`Link::url` in
+    `crates/vox-core/src/node/computer/pairing.rs`): 133 bytes, plus up to eight addresses
+    (`MAX_ENDPOINTS`) and the computer's anchors, in base64url after `vox-computer://`. That is
+    about 460 characters for two IPv4 and two IPv6 addresses and no anchor, and at most about 875
+    with eight addresses and no anchor, within a byte-mode QR code at error correction M (version
+    25 holds 997 bytes); each anchor adds its fingerprint and addresses, up to 64 anchors
+    (`MAX_BOOTSTRAP_NODES`). No real code has been measured.
+  - A person can check: the Mac app's Create Pairing Code sheet shows the code as a QR code beside
+    its text; scanning it in the phone's Add Computer fills in the same code, and the review follows
+    as for a pasted code; pasting still works.
+  - Proof: the existing Mac-app journey (`apps/macos/VoxAppProofs/FirstRunProof.swift`), which
+    creates a pairing code, is to read the sheet's QR code from the screen and find the same code
+    as the sheet's text; a mutant that encodes anything else turns that check red. The iOS
+    simulator offers the app no camera, and no QR code can be put before one without a test knob,
+    so the phone's scan rests on review plus the physical iPhone spike (H-22, SP-3), which is run
+    and reported; that spike is not a gate. Pairing by paste is proved in H-24.
+  - Depends on: H-15, H-33.

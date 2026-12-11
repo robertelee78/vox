@@ -20,6 +20,7 @@
 
 import Foundation
 import SwiftUI
+import UIKit
 
 @MainActor
 final class Phone: ObservableObject {
@@ -59,6 +60,11 @@ final class Phone: ObservableObject {
     /// How many arrivals the node has told of in each room since it opened: a room on the screen
     /// reads its newest page again when its count moves (`Room/Phone+Room.swift`, H-7).
     @Published var arrivals: [String: Int] = [:]
+    /// Each room's unread state, as the node says it (ADR-028 R-8): its row's mark and count (H-7).
+    @Published var unread: [String: RoomUnread] = [:]
+    /// Moves each time the node opens or stops: a screen's read begun under one generation is
+    /// not shown under another, and a screen clears what it shows when it moves (IO-13; H-7).
+    @Published private(set) var generation = 0
     /// A refusal to show where it was asked for (Make Node, Unlock), in the core's sentence.
     @Published var refusal: String?
     /// While erasing, each room and whether a member has taken its departure (S27).
@@ -81,6 +87,11 @@ final class Phone: ObservableObject {
     /// socket for IPv4 and IPv6 is what an iPhone on an IPv6-only (NAT64) network needs to reach
     /// anyone, and on IPv4-only Wi-Fi it sends IPv4 as ever (ADR-057 IO-4, H-2's `VoxNode.start`).
     static let listen = "[::]:0"
+
+    /// The name this phone's computer presents to the person's other computers, given once, when
+    /// the node's first start makes the computer: the device's name as iOS gives it to the app
+    /// (ADR-057 IO-17). There is no rename.
+    private var computerName: String { UIDevice.current.name }
 
     init() {
         dataDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -117,7 +128,8 @@ final class Phone: ObservableObject {
         guard name != nil, node == nil else { return }
         phase = .opening
         do {
-            adopt(try await VoxNodeProfile.start(dataDir: dataDir, listen: Self.listen))
+            adopt(try await VoxNodeProfile.start(dataDir: dataDir, computerName: computerName,
+                                                 listen: Self.listen))
             if wasShowingMade { phase = .made }
         } catch VoxNodeProfileError.notRemembered {
             phase = .unlockNeeded
@@ -130,6 +142,8 @@ final class Phone: ObservableObject {
         rooms = []
         offers = []
         latest = [:]
+        unread = [:]
+        generation += 1
         guard let node else { return }
         self.node = nil
         // The fingerprint shown once after making the node is shown again after the unlock: the
@@ -141,6 +155,7 @@ final class Phone: ObservableObject {
 
     private func adopt(_ node: VoxNode) {
         self.node = node
+        generation += 1
         fingerprint = node.fingerprint()
         node.subscribe(listener: Heard(phone: self))
         // H-2 (IO-4): `VoxNetworkObserver.start(node: node)` is to start here once it is on the
@@ -176,6 +191,7 @@ final class Phone: ObservableObject {
                 let handle = try Passphrase(bytes: bytes)
                 defer { handle.wipe() }
                 let node = try await VoxNode.make(dataDir: self.dataDir.path, name: name,
+                                                  computerName: self.computerName,
                                                   passphrase: handle, listen: Self.listen)
                 try VoxNodeProfile.remember(identityPassphrase: bytes)
                 self.name = nodeOnDisk(dataDir: self.dataDir.path)
@@ -206,7 +222,9 @@ final class Phone: ObservableObject {
                 try VoxNodeProfile.prepare(self.dataDir)
                 let handle = try Passphrase(bytes: bytes)
                 defer { handle.wipe() }
-                let node = try await VoxNode.start(dataDir: self.dataDir.path, passphrase: handle,
+                let node = try await VoxNode.start(dataDir: self.dataDir.path,
+                                                   computerName: self.computerName,
+                                                   passphrase: handle,
                                                    listen: Self.listen)
                 try VoxNodeProfile.remember(identityPassphrase: bytes)
                 self.adopt(node)

@@ -9,6 +9,8 @@ struct Rooms: View {
     @Binding var path: [Screen]
     /// Join a room (S5), open over the list.
     @State private var joining = false
+    /// Why a Mark as Read was refused, in the node's words.
+    @State private var refusal: String?
 
     /// Newest activity first; a room with nothing read yet after those that have.
     private var ordered: [Room] {
@@ -43,11 +45,22 @@ struct Rooms: View {
                     Button { path.append(.room(room.id)) } label: {
                         RoomRow(room: room, latest: phone.latest[room.id],
                                 offers: phone.offers.filter { $0.rooms.contains { $0.id == room.id } },
-                                me: phone.fingerprint)
+                                me: phone.fingerprint, unread: phone.unread[room.id])
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("room-\(room.id)")
                     .listRowBackground(VoxTokens.Colors.bgBase)
+                    // S4's swipe or long press (ADR-028 R-8a): Mark as Read acknowledges what the
+                    // room received; asks and Session requests still wait, offers stay offered.
+                    // Copy Room Link (S21's) is the Room menu's, H-31.
+                    .swipeActions { markAsRead(room.id) }
+                    .contextMenu { markAsRead(room.id) }
+                }
+                .safeAreaInset(edge: .top) {
+                    if let refusal {
+                        StateMark(kind: .danger, words: refusal).padding(.horizontal, Space.s16)
+                            .accessibilityIdentifier("rooms-refusal")
+                    }
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
@@ -85,5 +98,19 @@ struct Rooms: View {
             }
         }
         .refreshable { phone.refresh() }
+    }
+
+    private func markAsRead(_ room: String) -> some View {
+        Button("Mark as Read") {
+            Task {
+                do {
+                    refusal = nil
+                    try await phone.markRoomRead(room)
+                } catch {
+                    refusal = sentence(error)
+                }
+            }
+        }
+        .accessibilityIdentifier("room-mark-read-\(room)")
     }
 }

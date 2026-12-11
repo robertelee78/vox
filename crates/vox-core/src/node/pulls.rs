@@ -840,15 +840,19 @@ pub async fn pull_driven(
             ".{name}.{}.part",
             hex(&crate::hash::sha256(driven.tag.as_bytes())[..8])
         ));
-        let copied = {
-            let (part, sha, paths) = (part.clone(), sha.clone(), paths.clone());
+        let file = open_part(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        let (copied, _file) = {
+            let (sha, paths) = (sha.clone(), paths.clone());
             tokio::task::spawn_blocking(move || {
-                paths.verify_profile().map_err(|e| e.to_string())?;
-                copy_checked(&served, &part, size, &sha)
+                let mut file = file;
+                let copied = paths
+                    .verify_profile()
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| copy_checked(&served, &mut file, size, &sha));
+                (copied, file)
             })
             .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r)
+            .map_err(|e| e.to_string())?
         };
         paths.verify_profile().map_err(|e| e.to_string())?;
         if let Err(e) = copied {
@@ -871,6 +875,9 @@ pub async fn pull_driven(
         created_ms: now_ms(),
         files: None,
     };
+    let name = safe_file_name(&offer.name);
+    let part = dir.join(format!(".{name}.{}.part", hex(&offer.entry[..8])));
+    let mut file = open_part(&part).map_err(|e| format!("{}: {e}", part.display()))?;
     let bound = match handle
         .apply(NodeCommand::Forward {
             channel_id: offer.room,
@@ -881,35 +888,32 @@ pub async fn pull_driven(
         .await
     {
         Outcome::Bound(local) => local,
-        other => return Err(other.to_string()),
+        other => {
+            if paths.verify_profile().is_ok() {
+                let _ = std::fs::remove_file(&part);
+            }
+            return Err(other.to_string());
+        }
     };
-    let name = safe_file_name(&offer.name);
-    let part = dir.join(format!(".{name}.{}.part", hex(&offer.entry[..8])));
     let received = match paths.verify_profile() {
-        Ok(()) => receive(bound, &part, &offer).await,
+        Ok(()) => receive(bound, &part, &mut file, &offer).await,
         Err(e) => Err(e.to_string()),
     };
     let _ = handle
         .apply(NodeCommand::StopForward { local: bound })
         .await;
     paths.verify_profile().map_err(|e| e.to_string())?;
-    if let Err(e) = received {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
-    }
-    let placed = place(&part, &dir, &name);
+    let placed = received.and_then(|()| place(&part, &dir, &name));
     let _ = std::fs::remove_file(&part);
     placed
 }
 
-/// Copy `from` to `to`, holding it to `size` bytes and SHA-256 `sha` as a pull's bytes are held.
-fn copy_checked(from: &Path, to: &Path, size: u64, sha: &str) -> Result<(), String> {
+/// Copy `from` into a locked part, holding it to the size and SHA-256 a drive named.
+fn copy_checked(from: &Path, dst: &mut std::fs::File, size: u64, sha: &str) -> Result<(), String> {
     use sha2::{Digest as _, Sha256};
     use std::io::Read as _;
     let mut src =
         std::fs::File::open(from).map_err(|e| format!("reading {}: {e}", from.display()))?;
-    let mut dst =
-        std::fs::File::create(to).map_err(|e| format!("writing {}: {e}", to.display()))?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
@@ -1583,6 +1587,9 @@ impl Pulls {
         if let Some(count) = offer.files {
             return self.pull_folder(offer, &dir, count).await;
         }
+        let name = safe_file_name(&offer.name);
+        let part = self.part_of(offer);
+        let mut file = open_part(&part).map_err(|e| format!("{}: {e}", part.display()))?;
         let bound = match self
             .apply(NodeCommand::Forward {
                 channel_id: offer.room,
@@ -1593,21 +1600,20 @@ impl Pulls {
             .await
         {
             Outcome::Bound(local) => local,
-            other => return Err(other.to_string()),
+            other => {
+                if self.paths.verify_profile().is_ok() {
+                    let _ = std::fs::remove_file(&part);
+                }
+                return Err(other.to_string());
+            }
         };
-        let name = safe_file_name(&offer.name);
-        let part = self.part_of(offer);
         let received = match self.paths.verify_profile() {
-            Ok(()) => receive(bound, &part, offer).await,
+            Ok(()) => receive(bound, &part, &mut file, offer).await,
             Err(e) => Err(e.to_string()),
         };
         let _ = self.apply(NodeCommand::StopForward { local: bound }).await;
         self.paths.verify_profile().map_err(|e| e.to_string())?;
-        if let Err(e) = received {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
-        }
-        let placed = place(&part, &dir, &name);
+        let placed = received.and_then(|()| place(&part, &dir, &name));
         let _ = std::fs::remove_file(&part);
         let path = placed?;
         record(
@@ -1887,15 +1893,70 @@ fn place(part: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
     ))
 }
 
+/// Open a pull's reserved temporary name without following a link or changing another
+/// receiver's file. Keep this handle (and its lock) through verification and placement.
+/// A stopped receiver's private file is restarted; a link left by placement is detached.
+pub(crate) fn open_part(part: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let in_use = || std::io::Error::new(std::io::ErrorKind::WouldBlock, "temporary file is in use");
+    let lock = |file: &std::fs::File| -> std::io::Result<std::fs::Metadata> {
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => in_use(),
+            std::fs::TryLockError::Error(e) => e,
+        })?;
+        let meta = file.metadata()?;
+        let named = match std::fs::symlink_metadata(part) {
+            Ok(named) => named,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(in_use()),
+            Err(e) => return Err(e),
+        };
+        // Another receiver may have placed the inode between open and lock. Never
+        // truncate that delivered file, even when its link count is back to one.
+        if meta.dev() != named.dev() || meta.ino() != named.ino() {
+            return Err(in_use());
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::other("not a private temporary file"));
+        }
+        Ok(meta)
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .write(true)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    let mut file = options.create(true).truncate(false).open(part)?;
+    if lock(&file)?.nlink() > 1 {
+        // A crash after placement's hard_link can leave this reserved name linked
+        // to a final copy. Remove only the reserved name while holding its inode:
+        // neither that final copy nor any other link may have its bytes changed.
+        std::fs::remove_file(part)?;
+        let fresh = options.create_new(true).open(part).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                in_use()
+            } else {
+                e
+            }
+        })?;
+        let meta = lock(&fresh)?;
+        if meta.nlink() != 1 {
+            return Err(std::io::Error::other("not a private temporary file"));
+        }
+        file = fresh;
+    }
+    file.set_len(0)?;
+    Ok(file)
+}
+
 /// Read the share through the forward at `bound` into `part`, refusing more bytes than were
 /// announced, a stall, and any result whose SHA-256 or size is not the announced one.
-async fn receive(bound: std::net::SocketAddr, part: &Path, offer: &Offer) -> Result<(), String> {
+async fn receive(
+    bound: std::net::SocketAddr,
+    part: &Path,
+    file: &mut std::fs::File,
+    offer: &Offer,
+) -> Result<(), String> {
     use sha2::{Digest as _, Sha256};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(part)
-        .map_err(|e| format!("{}: {e}", part.display()))?;
     let mut sock = tokio::time::timeout(READ_TIMEOUT, tokio::net::TcpStream::connect(bound))
         .await
         .map_err(|_| "the forward did not answer".to_owned())?

@@ -1,0 +1,96 @@
+//! The embedded node's Sessions (ADR-057 H-17, IO-19): which open Sessions this node may see
+//! and which wait on a person, and a Session's transcript a page at a time.
+//!
+//! What is selected is what the daemon selects for [`crate::VoxClient`]: the node answers these
+//! requests in this process ([`vox_core::node::ipc::in_process`]) as it answers them on the
+//! daemon's socket, and the answers are read into the same records by the same code. A Session is
+//! listed only when its node trusts this one with drive; a transcript keeps every rule the
+//! daemon's does (forward-only drive access, the room's Session-step retention, pending and
+//! unavailable history said as such).
+
+use vox_core::node::actor::NodeHandle;
+use vox_core::node::ipc::IpcClient;
+
+use crate::client::{open_sessions_page, session_read_page, FfiSessionRead, FfiSessionsPage};
+use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
+
+/// A connection to `node`'s control requests, answered in this process.
+fn asking(node: &NodeHandle) -> Result<IpcClient, VoxError> {
+    vox_core::node::ipc::in_process(node).map_err(|e| failed(e.to_string()))
+}
+
+#[uniffi::export]
+impl VoxNode {
+    /// One page of the open Sessions in `room` that this node may drive, oldest opening first,
+    /// each with how many approvals and questions wait on a person (`pending`), as
+    /// [`crate::VoxClient::sessions_open_page`] gives it. Continue with `next` until it is none.
+    ///
+    /// # Errors
+    /// A malformed id, or the node's refusal (a room not open).
+    pub async fn sessions_open_page(
+        &self,
+        room: String,
+        after: Option<String>,
+    ) -> Result<FfiSessionsPage, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let after = after
+            .as_deref()
+            .map(|id| digest(id, "Session opening"))
+            .transpose()?;
+        let node = self.node()?;
+        self.on_node(
+            async move { open_sessions_page(&mut asking(&node)?, channel_id, after).await },
+        )
+        .await
+    }
+
+    /// The newest page of the Session `session_id` of the node `node` (its fingerprint), oldest
+    /// entry first, each with its Details, and how many older entries there are, as
+    /// [`crate::VoxClient::session_read`] gives it. Older pages come from
+    /// [`VoxNode::session_read_older`] when the person scrolls to them.
+    ///
+    /// # Errors
+    /// A malformed id, the node's refusal, or no such Session.
+    pub async fn session_read(
+        &self,
+        room: String,
+        node: String,
+        session_id: String,
+    ) -> Result<FfiSessionRead, VoxError> {
+        self.session_page(room, node, session_id, None).await
+    }
+
+    /// The page of the Session's entries before `before` (an [`FfiSessionRead::before`]).
+    ///
+    /// # Errors
+    /// As [`VoxNode::session_read`], or `before` not among the Session's entries.
+    pub async fn session_read_older(
+        &self,
+        room: String,
+        node: String,
+        session_id: String,
+        before: String,
+    ) -> Result<FfiSessionRead, VoxError> {
+        let before = digest(&before, "entry")?;
+        self.session_page(room, node, session_id, Some(before))
+            .await
+    }
+}
+
+impl VoxNode {
+    async fn session_page(
+        &self,
+        room: String,
+        node: String,
+        session_id: String,
+        before: Option<vox_core::hash::Digest32>,
+    ) -> Result<FfiSessionRead, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let author = input_fingerprint(&node)?;
+        let node = self.node()?;
+        self.on_node(async move {
+            session_read_page(&mut asking(&node)?, channel_id, author, &session_id, before).await
+        })
+        .await
+    }
+}

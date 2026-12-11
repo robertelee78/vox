@@ -20,24 +20,51 @@
 //! 5. **Pages back on demand**: with more than a page of posts ([`PAGE_ENTRIES`]), Earlier
 //!    messages shows the room's first.
 //!
-//! Attribution: the app ending, a refusal or a wrong value on its screen is PRODUCT. A post that
-//! does not show while the room is open but shows when it is opened again is PRODUCT: the node
-//! held it and the open room did not show it. One not shown either way, or a daemon read that has
-//! not shown the phone's post while the phone holds it, is CANNOT MEASURE (ADR-018 §6): delivery
-//! was not observed. A phone post the daemon has not read while the phone's own room does not
-//! hold it either is PRODUCT: Send made no post.
+//! Attribution: the app ending, a refusal or a wrong value on its screen is PRODUCT. A post not
+//! shown while the room is open is PRODUCT only when the app itself shows the node held it: the
+//! room's row in Rooms, whose preview is read from the node, says it. A daemon read that has not
+//! shown the phone's post is PRODUCT only when the phone's own room, read again and done reading
+//! (its Earlier messages or beginning shown), does not hold it either. Every other unresolved wait
+//! is CANNOT MEASURE (ADR-018 §6): delivery was not observed.
+//!
+//! 7. **An addressed, urgent post** (ADR-028 K-4; ADR-033 CO-2): a leading `!` and `@studio`
+//!    typed in the composer become removable tokens, and the daemon reads the post addressed to
+//!    its node and urgent.
+//!
+//!    Not claims here: that a message seen is marked read (ADR-028 RR-1, IO-25 ruling 3), in
+//!    General or in a thread, and the words under the phone's own post. The app marks what it
+//!    shows in a task nothing on the screen waits for, and a peer's read record reaches the phone
+//!    on no clock this proof can see, so no absence of either could say PRODUCT (ADR-018). The
+//!    marking rests on review, and on the daemon's `vox room read --json` read_by of the phone
+//!    reported from runs.
+//! 10. **An unread count in the room list** (W-2): a post that arrives while the person is in
+//!     Rooms shows in the row's preview with its unread count, both read from the node together.
+//! 6. **Replies are not in General but under their thread** (ADR-033 TH-2): the daemon replies to
+//!    its post; General shows the summary "1 reply · studio · …" under it, not the reply, and the
+//!    summary opens the thread, which shows the reply.
+//! 11. **Reply in Thread** (ADR-033 TH-3): a General message's long press offers Reply in Thread;
+//!     the reply typed there reaches the daemon in that message's thread.
+//!
+//!    Not claims here, with no observation free of a clock: the room's Mark as Read (its count
+//!    clearing has nothing to wait on that a red could tell from slowness), the room clearing what
+//!    it shows when the node stops (covered on the screen while it is), a send keeping what was
+//!    typed meanwhile, the window read again when a new page does not meet it, an Earlier read
+//!    not shown on a window begun again meanwhile, Later replies read once a cursor, the
+//!    composer's members read again when the room opens, and a page or thread window read with
+//!    the saved room it is of.
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Join passes an empty
-//! passphrase; (2, 3) Trust is not applied, so the author shows by fingerprint; (3, 4) the open
-//! room does not read again on an arrival; (4) Send does not post; (5) Earlier messages shows
-//! none of the page it read.
+//! passphrase; (2) Trust is not applied; (3, 4) the open room does not read again on an arrival;
+//! (4) Send does not post; (5) Earlier messages shows none of the page it read; (6) General shows
+//! replies; (7) Send drops the address and the urgency; (10) the row leaves out the unread
+//! count; (11) the thread's composer posts outside the thread.
 
 use std::path::Path;
 use std::time::Instant;
 
 use vox_core::node::ipc::PAGE_ENTRIES;
 
-use super::{Daemon, PhoneApp, Proc, TIMEOUT};
+use super::{mac_locked, Daemon, PhoneApp, Proc, TIMEOUT};
 
 /// The room's passphrase, typed in its own field and never part of the link.
 const ROOM_PASSPHRASE: &str = "room passphrase";
@@ -155,9 +182,104 @@ pub fn a_person_joins_a_room_reads_and_posts(
         "PRODUCT (4): the daemon read the phone's post as another node's: {read}"
     );
     eprintln!("(4) the daemon's `vox room read` shows the phone's post: {read}");
+
     let again = post(&d, &room, "read you, phone");
     let label = shows_while_open(app, &d, &full, &again, "read you, phone", "(4)");
     eprintln!("(4) the daemon's next post, shown while the room is open: {label}");
+
+    // (7) An addressed, urgent post: typed as a person types it, `!` first and `@studio`, each
+    // becomes a token; the daemon reads it addressed to its node and urgent.
+    app.type_tokens(
+        "composer-field",
+        "! @studio are you there ",
+        "(7) the composer",
+    );
+    app.see("composer-token-urgent", "(7) the urgent token");
+    app.see(&format!("composer-token-{offer}"), "(7) the address token");
+    app.tap("composer-send", "(7) Send");
+    let read = daemon_reads(app, &d, &room, &full, "are you there");
+    assert!(
+        read["envelope"]["to"] == serde_json::json!([daemon_fp])
+            && read["envelope"]["urgent"] == true,
+        "PRODUCT (7): the phone's post, addressed to {ALIAS:?} and urgent on its screen, reached the \
+         daemon as: {read}"
+    );
+    eprintln!("(7) the daemon reads the phone's post addressed to it and urgent: {read}");
+
+    // (6) The daemon replies in the thread of its post: General shows the summary, not the reply,
+    // and the thread shows the reply.
+    let reply = post_reply(&d, &room, &hello, "a reply in the thread");
+    let summary = app.see(
+        &format!("thread-summary-{hello}"),
+        "(6) the thread's summary",
+    );
+    let in_general =
+        app.ask(serde_json::json!({ "do": "find", "id": format!("message-{reply}"), "within": 0 }));
+    assert!(
+        in_general["ok"] != true,
+        "PRODUCT (6): General shows the reply in the thread of the daemon's post, beside its \
+         summary {summary:?}: {}",
+        in_general["label"]
+    );
+    assert!(
+        summary.starts_with(&format!("1 reply · {ALIAS} · ")),
+        "PRODUCT (6): the thread's summary under the daemon's post says {summary:?}"
+    );
+    app.tap(&format!("thread-summary-{hello}"), "(6) opening the thread");
+    let label = app.see(&format!("message-{reply}"), "(6) the thread");
+    app.act("back");
+    eprintln!("(6) General shows the summary {summary:?}; the thread shows {label:?}");
+
+    // (11) Reply in Thread, from a General message's long press: the phone's reply is in that
+    // message's thread, as the daemon reads it.
+    app.press(&format!("message-{hello}"), "(11) the long press");
+    let (item, _) = app.first(
+        &["reply-in-thread", "Reply in Thread"],
+        "(11) Reply in Thread",
+    );
+    app.tap(&item, "(11) Reply in Thread");
+    app.type_in(
+        "composer-field",
+        "replying in the thread",
+        "(11) the thread's composer",
+    );
+    app.tap("composer-send", "(11) Send");
+    let threaded = daemon_reads(app, &d, &room, &full, "replying in the thread");
+    assert!(
+        threaded["envelope"]["re"] == hello.as_str() && threaded["envelope"]["thread"] == hello.as_str(),
+        "PRODUCT (11): the phone's Reply in Thread to the daemon's post reached the daemon outside \
+         its thread: {threaded}"
+    );
+    eprintln!(
+        "(11) the daemon reads the phone's reply in the thread: {}",
+        threaded["envelope"]
+    );
+
+    app.act("back");
+
+    // (10) Away from the room, a new post counts as unread in its row: the row's preview and its
+    // unread state are read together, so a row showing the post shows its count.
+    app.act("back");
+    let away = post(&d, &room, "while you were away");
+    let preview = until_label(
+        app,
+        &format!("room-preview-{full}"),
+        "while you were away",
+        "(10)",
+    );
+    let badge = app
+        .ask(serde_json::json!({ "do": "find", "id": format!("room-badge-{full}"), "within": 0 }));
+    assert!(
+        badge["ok"] == true
+            && badge["label"]
+                .as_str()
+                .is_some_and(|l| l.ends_with("unread")),
+        "PRODUCT (10): the room's row shows the new post ({preview:?}) and no unread count: {}",
+        badge["label"]
+    );
+    eprintln!("(10) the room's row: {preview:?}, {}", badge["label"]);
+    app.tap(&format!("room-{full}"), "(10) opening the room again");
+    app.see(&format!("message-{away}"), "(10) the room open again");
 
     // (5) Earlier messages, until the room's first post shows.
     pages_back_to(app, &first);
@@ -171,6 +293,24 @@ pub fn a_person_joins_a_room_reads_and_posts(
     }
 }
 
+/// The label of the element `id` once it holds `text`: the app ending is PRODUCT; not so within
+/// [`TIMEOUT`], with the app running, is CANNOT MEASURE (it waits on the network).
+fn until_label(app: &mut PhoneApp, id: &str, text: &str, step: &str) -> String {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let label = app.see(id, step);
+        if label.contains(text) {
+            return label;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE {step}: {id} did not come to say {text:?} within {}s; it says {label:?}",
+            TIMEOUT.as_secs()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 /// `text` posted by the daemon's node: its entry hash.
 fn post(d: &Daemon, room: &str, text: &str) -> String {
     let posted = d.run(&["room", "post", room, "--json", text], "");
@@ -181,6 +321,20 @@ fn post(d: &Daemon, room: &str, text: &str) -> String {
         .as_str()
         .unwrap_or_else(|| {
             panic!("PRODUCT (staging): `vox room post --json` gave no entry_hash: {row}")
+        })
+        .to_owned()
+}
+
+/// `text` posted by the daemon's node in reply to `re`, in its thread: its entry hash.
+fn post_reply(d: &Daemon, room: &str, re: &str, text: &str) -> String {
+    let posted = d.run(&["room", "post", room, "--re", re, "--json", text], "");
+    let row: serde_json::Value = serde_json::from_str(&posted).unwrap_or_else(|e| {
+        panic!("PRODUCT (staging): `vox room post --re --json` said {posted:?}: {e}")
+    });
+    row["entry_hash"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!("PRODUCT (staging): `vox room post --re --json` gave no entry_hash: {row}")
         })
         .to_owned()
 }
@@ -201,8 +355,8 @@ fn full_id(d: &Daemon, short: &str) -> String {
 }
 
 /// The open room `room` (its whole id) shows the message `id`, saying `text`: its spoken label.
-/// Not shown while open but shown on opening the room again is PRODUCT; not shown either way is
-/// CANNOT MEASURE, with what the daemon's `vox status` says of the room.
+/// Not shown while open, while the room's row in Rooms (a read of the node) shows the node held
+/// it, is PRODUCT; otherwise CANNOT MEASURE, with what the daemon's `vox status` says.
 fn shows_while_open(
     app: &mut PhoneApp,
     d: &Daemon,
@@ -227,24 +381,29 @@ fn shows_while_open(
         "PRODUCT {step}: the app ended while the open room was to show {text:?}; screen: {}",
         answer["screen"]
     );
+    // The simulator takes Complete protection from the Mac's keybag: a Mac locked meanwhile
+    // stops the node, which is no verdict on the room.
+    assert!(
+        !mac_locked(),
+        "CANNOT MEASURE (precondition unmet) {step}: the Mac locked while the room was to show \
+         {text:?}"
+    );
     let open = answer["screen"].clone();
     app.act("back");
-    app.tap(
-        &format!("room-{room}"),
-        &format!("{step} opening the room again"),
+    let preview = app.see(
+        &format!("room-preview-{room}"),
+        &format!("{step} the room's row"),
     );
-    let again =
-        app.ask(serde_json::json!({ "do": "find", "id": row, "within": TIMEOUT.as_secs_f64() }));
     assert!(
-        again["ok"] != true,
-        "PRODUCT {step}: the daemon's post {text:?} did not show while the room was open for \
-         {}s; opened again, the room shows it at once: {}",
-        TIMEOUT.as_secs(),
-        again["label"]
+        !preview.contains(text),
+        "PRODUCT {step}: the room, open for {}s, did not show the daemon's post {text:?}, which \
+         the node held: the room's row, read from it, says {preview:?}",
+        TIMEOUT.as_secs()
     );
     panic!(
-        "CANNOT MEASURE {step}: the daemon's post {text:?} did not reach the phone within {}s, \
-         open or opened again; the open room's screen: {open}\nthe daemon's `vox status`: {}",
+        "CANNOT MEASURE {step}: the daemon's post {text:?} was not shown within {}s and the room's \
+         row does not show the node holds it ({preview:?}); the open room's screen: {open}\nthe \
+         daemon's `vox status`: {}",
         TIMEOUT.as_secs(),
         d.run(&["status"], "")
     );
@@ -272,17 +431,27 @@ fn daemon_reads(
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    // Does the phone hold its own post? Its room, opened again, then its row in Rooms.
+    assert!(
+        !mac_locked(),
+        "CANNOT MEASURE (precondition unmet): the Mac locked while the daemon was to read {text:?}"
+    );
+    // Does the phone hold its own post? Its room opened again and done reading its newest page
+    // (Earlier messages or the room's beginning shows only then), then its rows.
     app.act("back");
     app.tap(&format!("room-{full}"), "(4) opening the room again");
-    app.see("composer-field", "(4) the room open again");
-    app.act("back");
-    let preview = app.see(&format!("room-preview-{full}"), "(4) the room's row");
-    let mine = format!("you: {text}");
+    app.first(
+        &["room-earlier", "room-beginning"],
+        "(4) the room read again",
+    );
+    let held =
+        app.ask(serde_json::json!({ "do": "labeled", "text": format!(": {text}"), "within": 0 }));
     assert!(
-        preview == mine,
+        held["ok"] == true
+            && held["label"]
+                .as_str()
+                .is_some_and(|l| l.starts_with("you, ")),
         "PRODUCT (4): Send left no post: the daemon did not read {text:?} within {}s, and the \
-         phone's own room does not hold it either (its row says {preview:?})",
+         phone's own room, read again, does not hold it either",
         TIMEOUT.as_secs()
     );
     panic!(
@@ -324,6 +493,20 @@ impl PhoneApp {
             answer["id"].as_str().unwrap_or_default().to_owned(),
             answer["label"].as_str().unwrap_or_default().to_owned(),
         )
+    }
+
+    /// Press and hold the element `id`, as a person's long press.
+    fn press(&mut self, id: &str, step: &str) {
+        self.on(serde_json::json!({ "do": "press", "id": id }), step);
+    }
+
+    /// Type `text` into the field `id` as a person does, where the field turns some of it into
+    /// tokens as it is typed: what it then holds is the screen's to say, not this.
+    fn type_tokens(&mut self, id: &str, text: &str, step: &str) {
+        self.on(
+            serde_json::json!({ "do": "type", "id": id, "text": text }),
+            step,
+        );
     }
 
     /// Clear the field `id` and type `text` into it, as a person replaces what it holds.

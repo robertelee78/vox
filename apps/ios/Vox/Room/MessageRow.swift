@@ -8,10 +8,14 @@ struct MessageRow: View {
     let message: RoomMessage
     /// This node's fingerprint.
     let me: String
+    /// Under this node's own message: who read it, by the person's names for them (R-6).
+    var readBy: [String] = []
+    /// Under this node's own message nobody has read: where it is (R-6, D9).
+    var whereabouts: String? = nil
 
     var body: some View {
         switch message.kind {
-        default: SayRow(message: message, me: me)
+        default: SayRow(message: message, me: me, readBy: readBy, whereabouts: whereabouts)
         }
     }
 }
@@ -23,6 +27,8 @@ struct MessageRow: View {
 struct SayRow: View {
     let message: RoomMessage
     let me: String
+    var readBy: [String] = []
+    var whereabouts: String? = nil
 
     private var addressedToMe: Bool { message.to.contains(me) || message.level == .toYou }
 
@@ -40,6 +46,16 @@ struct SayRow: View {
             Text(message.shownBody)
                 .font(Theme.text)
                 .textSelection(.enabled)
+            // Under this node's own message, the Mac's words: who read it, else where it is.
+            if message.author == me {
+                if !readBy.isEmpty {
+                    Text("read by \(readBy.joined(separator: ", "))").font(Theme.small).secondaryText()
+                        .accessibilityIdentifier("read-by-\(message.id)")
+                } else if let whereabouts {
+                    Text(whereabouts).font(Theme.small).secondaryText()
+                        .accessibilityIdentifier("whereabouts-\(message.id)")
+                }
+            }
         }
         .padding(.leading, addressedToMe ? Space.s8 : 0)
         .overlay(alignment: .leading) {
@@ -50,7 +66,7 @@ struct SayRow: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(message.spoken(me: me))
+        .accessibilityLabel(message.spoken(me: me, readBy: readBy, whereabouts: whereabouts))
         .accessibilityIdentifier("message-\(message.id)")
     }
 }
