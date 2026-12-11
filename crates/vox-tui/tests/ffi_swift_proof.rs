@@ -141,6 +141,8 @@
 
 #![cfg(target_os = "macos")]
 
+#[path = "support/interrupted_pull.rs"]
+mod interrupted_pull;
 #[path = "support/test_knobs.rs"]
 mod test_knobs;
 #[path = "../../vox-core/tests/support/watchdog.rs"]
@@ -4199,4 +4201,187 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     );
     app.tap("node-ready-continue", "a node made afterwards");
     app.see("rooms-empty", "a node made afterwards");
+}
+
+#[test]
+#[ignore = "macOS XCFramework Swift consumer plus a scratch daemon; no simulator"]
+fn a_swift_pull_succeeds_on_its_first_retry_after_stop() {
+    use std::os::unix::fs::PermissionsExt as _;
+    struct RestorePermissions<'a>(&'a Path, std::fs::Permissions);
+    impl Drop for RestorePermissions<'_> {
+        fn drop(&mut self) {
+            std::fs::set_permissions(self.0, self.1.clone())
+                .expect("APPARATUS: restore scratch directory permissions before restarting");
+        }
+    }
+    let harness = &harnesses().node;
+    watchdog::arm();
+    let scratch = tempfile::tempdir().unwrap().keep();
+    eprintln!("[#1666 Swift] scratch {}", scratch.display());
+    let d = Daemon {
+        data: scratch.join("daemon/data"),
+        cfg: scratch.join("daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let daemon_fp = d.id();
+    let (_daemon, _daemon_out) = d.start("daemon identity\n");
+    let (room, link) = d.room();
+    let app_dir = scratch.join("app");
+    let mut app = Command::new(harness)
+        .args([
+            app_dir.to_str().unwrap(),
+            &link,
+            "room passphrase",
+            &daemon_fp,
+            "--interrupted-pull",
+        ])
+        .env("VOX_DATA_DIR", &app_dir)
+        .env("VOX_CONFIG_DIR", app_dir.join("config"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("APPARATUS: start shipped Swift XCFramework consumer");
+    let mut input = app.stdin.take().unwrap();
+    let (_app, output) = watch(app);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let fp = expect(&output, &seen, "FP ")[3..].to_owned();
+    d.run(&["trust", "add", &fp, "--name", "swift"], "");
+    let ready = expect(&output, &seen, "RESTART");
+    assert!(
+        !ready.contains("unmeasured:"),
+        "CANNOT MEASURE (staging): {ready}"
+    );
+    let files = app_dir.join("nodes/default/files").join(&ready[14..]);
+    std::fs::create_dir_all(&files).unwrap();
+    let sentinel = files.join("unrelated.txt");
+    std::fs::write(&sentinel, b"keep this person's file").unwrap();
+    for (name, tag, folder, fault_staged) in [
+        ("swift-clean.bin", "interrupted-clean", false, false),
+        (
+            "swift-clean-folder",
+            "interrupted-clean-folder",
+            true,
+            false,
+        ),
+        ("swift.bin", "interrupted", false, true),
+        ("swift-folder", "interrupted-folder", true, true),
+    ] {
+        let service = interrupted_pull::Share::new(folder);
+        let address = service.address.to_string();
+        interrupted_pull::service_ready(|| {
+            let offered = d
+                .command(&["service", "add", &room, tag, &address])
+                .stdin(Stdio::null())
+                .output()
+                .expect("APPARATUS: run the controlled service offer");
+            (
+                offered.status.success(),
+                format!(
+                    "{}; {}{}",
+                    offered.status,
+                    String::from_utf8_lossy(&offered.stdout),
+                    String::from_utf8_lossy(&offered.stderr)
+                ),
+            )
+        });
+        let mut announcement: serde_json::Value =
+            serde_json::from_str(&service.announcement(name, &daemon_fp, folder)).unwrap();
+        announcement["data"]["tag"] = tag.into();
+        d.run(&["room", "post", &room, &announcement.to_string()], "");
+        let rows = d.rows_until(&room, &[name]);
+        let posted_row = row(&rows, name);
+        let entry = posted_row["entry_hash"].as_str().unwrap();
+        writeln!(input, "{entry}").unwrap();
+        let started = expect(&output, &seen, &format!("PULL_START {entry} "));
+        assert!(
+            !started.contains("unmeasured:"),
+            "CANNOT MEASURE (staging): {started}"
+        );
+        let part = interrupted_pull::interrupted_part(&files);
+        // The first two cases use an ordinary stop. The next two force an orphan:
+        // only this scratch directory cannot unlink while stop closes the stream.
+        // RAII restores its original permission even if staging/stop fails.
+        let cleanup_guard = fault_staged.then(|| {
+            let parent = part.parent().expect("APPARATUS: partial has a parent");
+            let guard = RestorePermissions(
+                parent,
+                std::fs::metadata(parent)
+                    .expect("APPARATUS: read temporary directory permissions")
+                    .permissions(),
+            );
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500))
+                .expect("APPARATUS: stage an unclean stop in the scratch files directory");
+            guard
+        });
+        writeln!(input, "stop").unwrap();
+        expect(&output, &seen, &format!("PULL_STOPPED {entry}"));
+        drop(cleanup_guard);
+        if fault_staged {
+            assert_eq!(
+                std::fs::metadata(&part)
+                    .expect("APPARATUS: fault-staged stop left its observed partial")
+                    .len(),
+                32768,
+                "APPARATUS: unable to stage an orphan across embedded stop"
+            );
+            eprintln!("[#1666 Swift] {name}: fault-staged VoxNode.stop retained its 32768-byte part; permissions restored");
+        } else {
+            eprintln!(
+                "[#1666 Swift] {name}: ordinary VoxNode.stop returned; orphan remains: {}",
+                part.exists()
+            );
+        }
+        service.release();
+        writeln!(input, "start").unwrap();
+        let retry_prefix = format!("FIRST_REPULL {entry} ");
+        let retried = expect(&output, &seen, &retry_prefix);
+        assert!(
+            !retried.contains("unmeasured:"),
+            "CANNOT MEASURE (staging): {retried}"
+        );
+        let path = PathBuf::from(&retried[retry_prefix.len()..]);
+        let final_file = if folder { path.join("file.bin") } else { path };
+        assert_eq!(
+            std::fs::read(&final_file).ok().as_deref(),
+            Some(service.bytes.as_slice()),
+            "PRODUCT: embedded first re-pull did not deliver the announced bytes"
+        );
+        assert!(
+            interrupted_pull::parts(&files).is_empty(),
+            "PRODUCT: embedded first re-pull left stale .part: {:?}",
+            interrupted_pull::parts(&files)
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).ok().as_deref(),
+            Some(b"keep this person's file".as_slice()),
+            "PRODUCT: embedded pull clobbered an unrelated file"
+        );
+        eprintln!("[#1666 Swift] {name}: FIRST VoxNode.get after stop/start succeeded; size/SHA-256 match; no stale .part");
+        for mode in [1, 2] {
+            service.corrupt(mode);
+            let bad_name = format!("{name}-bad-{mode}");
+            announcement["body"] = bad_name.clone().into();
+            announcement["data"]["name"] = bad_name.clone().into();
+            d.run(&["room", "post", &room, &announcement.to_string()], "");
+            let rows = d.rows_until(&room, &[&bad_name]);
+            let posted_row = row(&rows, &bad_name);
+            let corrupt = posted_row["entry_hash"]
+                .as_str()
+                .expect("PRODUCT (staging): corrupt offer has its entry id");
+            writeln!(input, "{corrupt}").unwrap();
+            let refused = expect(&output, &seen, &format!("VERIFICATION {corrupt} "));
+            assert!(
+                !refused.contains("unmeasured:"),
+                "CANNOT MEASURE (staging): {refused}"
+            );
+            assert!(refused.contains("does not match") && !files.join(&bad_name).exists(), "PRODUCT: embedded pull did not refuse size/SHA-256 mismatch before placement: {refused}");
+            assert!(
+                interrupted_pull::parts(&files).is_empty(),
+                "PRODUCT: embedded rejected transfer left .part files"
+            );
+            eprintln!("[#1666 Swift] {bad_name}: refused size/SHA-256 mismatch before final placement: {refused}");
+        }
+    }
+    expect(&output, &seen, "DONE");
 }

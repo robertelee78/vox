@@ -458,15 +458,49 @@ async fn pull_inner(
         if let Err(e) = make_parents(dir, parent) {
             return fail(e, done);
         }
-        let name = target
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let mut nonce = [0u8; 8];
-        if getrandom::fill(&mut nonce).is_err() {
-            return fail("no randomness for a temporary file".into(), done);
-        }
-        let part = parent.join(format!(".{name}.{}.part", hex(&nonce)));
-        let got = fetch(bound, &url_path(&f.path), &part, f.size, &f.sha256).await;
+        let part = if let Some(paths) = paths {
+            // Folder contents may have any ordinary dotfile name. Retry parts belong
+            // outside that namespace, on the profile's same filesystem.
+            let staging = paths.pulls_dir().join("parts");
+            if let Err(e) = crate::node::paths::create_private_dir(&staging) {
+                return fail(e.to_string(), done);
+            }
+            let target_hash = crate::hash::sha256(target.as_os_str().as_encoded_bytes());
+            staging.join(format!("{}.{}.part", hex(&target_hash), f.sha256))
+        } else {
+            // An unmanaged destination keeps its original exclusive random temporary:
+            // never adopt an existing file in the person's chosen directory.
+            let name = target
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let mut nonce = [0u8; 8];
+            if getrandom::fill(&mut nonce).is_err() {
+                return fail("no randomness for a temporary file".into(), done);
+            }
+            parent.join(format!(".{name}.{}.part", hex(&nonce)))
+        };
+        let opened = if paths.is_some() {
+            crate::node::pulls::open_part(&part)
+        } else {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part)
+                .map_err(|e| format!("{}: {e}", part.display()))
+        };
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(e) => return fail(e, done),
+        };
+        let got = fetch(
+            bound,
+            &url_path(&f.path),
+            &part,
+            &mut file,
+            f.size,
+            &f.sha256,
+        )
+        .await;
         if let Some(paths) = paths {
             if let Err(e) = paths.verify_profile() {
                 return fail(e.to_string(), done);
@@ -515,17 +549,13 @@ async fn fetch(
     bound: SocketAddr,
     target: &str,
     part: &Path,
+    file: &mut std::fs::File,
     size: u64,
     sha256: &str,
 ) -> Result<(), String> {
     use sha2::{Digest as _, Sha256};
     use std::io::Write as _;
     let dir: PathBuf = part.parent().unwrap_or(part).to_path_buf();
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(part)
-        .map_err(|e| format!("{}: {e}", part.display()))?;
     let mut sock = tokio::time::timeout(READ_TIMEOUT, tokio::net::TcpStream::connect(bound))
         .await
         .map_err(|_| "the forward did not answer".to_owned())?

@@ -871,6 +871,9 @@ pub async fn pull_driven(
         created_ms: now_ms(),
         files: None,
     };
+    let name = safe_file_name(&offer.name);
+    let part = dir.join(format!(".{name}.{}.part", hex(&offer.entry[..8])));
+    let mut file = open_part(&part)?;
     let bound = match handle
         .apply(NodeCommand::Forward {
             channel_id: offer.room,
@@ -881,23 +884,22 @@ pub async fn pull_driven(
         .await
     {
         Outcome::Bound(local) => local,
-        other => return Err(other.to_string()),
+        other => {
+            if paths.verify_profile().is_ok() {
+                let _ = std::fs::remove_file(&part);
+            }
+            return Err(other.to_string());
+        }
     };
-    let name = safe_file_name(&offer.name);
-    let part = dir.join(format!(".{name}.{}.part", hex(&offer.entry[..8])));
     let received = match paths.verify_profile() {
-        Ok(()) => receive(bound, &part, &offer).await,
+        Ok(()) => receive(bound, &part, &mut file, &offer).await,
         Err(e) => Err(e.to_string()),
     };
     let _ = handle
         .apply(NodeCommand::StopForward { local: bound })
         .await;
     paths.verify_profile().map_err(|e| e.to_string())?;
-    if let Err(e) = received {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
-    }
-    let placed = place(&part, &dir, &name);
+    let placed = received.and_then(|()| place(&part, &dir, &name));
     let _ = std::fs::remove_file(&part);
     placed
 }
@@ -1583,6 +1585,9 @@ impl Pulls {
         if let Some(count) = offer.files {
             return self.pull_folder(offer, &dir, count).await;
         }
+        let name = safe_file_name(&offer.name);
+        let part = self.part_of(offer);
+        let mut file = open_part(&part)?;
         let bound = match self
             .apply(NodeCommand::Forward {
                 channel_id: offer.room,
@@ -1593,21 +1598,20 @@ impl Pulls {
             .await
         {
             Outcome::Bound(local) => local,
-            other => return Err(other.to_string()),
+            other => {
+                if self.paths.verify_profile().is_ok() {
+                    let _ = std::fs::remove_file(&part);
+                }
+                return Err(other.to_string());
+            }
         };
-        let name = safe_file_name(&offer.name);
-        let part = self.part_of(offer);
         let received = match self.paths.verify_profile() {
-            Ok(()) => receive(bound, &part, offer).await,
+            Ok(()) => receive(bound, &part, &mut file, offer).await,
             Err(e) => Err(e.to_string()),
         };
         let _ = self.apply(NodeCommand::StopForward { local: bound }).await;
         self.paths.verify_profile().map_err(|e| e.to_string())?;
-        if let Err(e) = received {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
-        }
-        let placed = place(&part, &dir, &name);
+        let placed = received.and_then(|()| place(&part, &dir, &name));
         let _ = std::fs::remove_file(&part);
         let path = placed?;
         record(
@@ -1887,15 +1891,39 @@ fn place(part: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// Read the share through the forward at `bound` into `part`, refusing more bytes than were
-/// announced, a stall, and any result whose SHA-256 or size is not the announced one.
-async fn receive(bound: std::net::SocketAddr, part: &Path, offer: &Offer) -> Result<(), String> {
-    use sha2::{Digest as _, Sha256};
-    let mut file = std::fs::OpenOptions::new()
+/// Open a pull's reserved temporary name without following a link or changing another
+/// receiver's file. Keep this handle (and its lock) through verification and placement.
+/// A stopped receiver leaves an ordinary, singly-linked file; its next receiver starts over.
+pub(crate) fn open_part(part: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let file = std::fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(part)
         .map_err(|e| format!("{}: {e}", part.display()))?;
+    file.try_lock()
+        .map_err(|e| format!("{}: temporary file is in use: {e}", part.display()))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(format!("{}: not a private temporary file", part.display()));
+    }
+    file.set_len(0)
+        .map_err(|e| format!("{}: {e}", part.display()))?;
+    Ok(file)
+}
+
+/// Read the share through the forward at `bound` into `part`, refusing more bytes than were
+/// announced, a stall, and any result whose SHA-256 or size is not the announced one.
+async fn receive(
+    bound: std::net::SocketAddr,
+    part: &Path,
+    file: &mut std::fs::File,
+    offer: &Offer,
+) -> Result<(), String> {
+    use sha2::{Digest as _, Sha256};
     let mut sock = tokio::time::timeout(READ_TIMEOUT, tokio::net::TcpStream::connect(bound))
         .await
         .map_err(|_| "the forward did not answer".to_owned())?

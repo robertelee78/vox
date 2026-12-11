@@ -54,6 +54,9 @@ use std::time::{Duration, Instant};
 use sha2::{Digest as _, Sha256};
 use world::{args, VoxProc, IDENTITY, VOX};
 
+#[path = "support/interrupted_pull.rs"]
+mod interrupted_pull;
+
 const TIMEOUT: Duration = Duration::from_secs(60);
 const SETUP: Duration = Duration::from_secs(90);
 const ROOM_PASS: &str = "room passphrase";
@@ -1153,4 +1156,337 @@ fn the_last_fetch_is_delivered_before_the_share_ends() {
         "PRODUCT: the daemon must still stop serving the share by itself after --count 2"
     );
     drop((alice, bob, anchor));
+}
+
+/// The CLI collects independently of automatic/Swift pulls, so also drive the
+/// shipped daemon's Pull request: a CLI copy cannot mask a broken node pull.
+fn node_pull(
+    dir: PathBuf,
+    room: String,
+    entry: String,
+) -> std::thread::JoinHandle<Result<String, String>> {
+    std::thread::spawn(move || {
+        use vox_core::node::ipc::{Frame, IpcClient, NodeSocket, Request};
+        use vox_core::node::paths::{NodeName, Paths};
+        let paths = Paths::resolve("default", Some(&dir), Some(&dir.join("cfg"))).unwrap();
+        let at = NodeSocket::one_shot(
+            paths.account().socket(),
+            NodeName::parse("default").unwrap(),
+        );
+        let request = Request::Pull {
+            channel_id: vox_core::node::link::b32_decode(&room, "room").unwrap(),
+            entry: vox_core::node::link::b32_decode(&entry, "entry").unwrap(),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut client = IpcClient::open_at(&at).await.map_err(|e| e.to_string())?;
+                match tokio::time::timeout(TIMEOUT, client.request(&request))
+                    .await
+                    .expect("CANNOT MEASURE: daemon's pull request has not answered")
+                    .map_err(|e| e.to_string())?
+                {
+                    Frame::Pulled { path } => Ok(path),
+                    Frame::Error { reason } => Err(reason),
+                    other => Err(format!("unexpected pull answer: {other:?}")),
+                }
+            })
+    })
+}
+
+fn restart_row(who: &Member, room: &str, text: &str) -> serde_json::Value {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let rows = rows_of(who, room);
+        if let Some(row) = rows
+            .into_iter()
+            .find(|r| r["envelope"]["body"] == text || r["envelope"]["data"]["name"] == text)
+        {
+            return row;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE (staging): {} has not shown {text:?}",
+            who.name
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+#[ignore = "two shipped daemons and owned-PID interruption; run by hand in release"]
+fn a_stopped_pull_succeeds_on_its_first_retry() {
+    watchdog::arm();
+    let scratch = tempfile::tempdir().unwrap().keep();
+    eprintln!("[#1666] scratch {}", scratch.display());
+    let anchor_dir = scratch.join("anchor");
+    std::fs::create_dir_all(anchor_dir.join("cfg")).unwrap();
+    let mut anchor = VoxProc::spawn(
+        "anchor",
+        &anchor_dir,
+        &args(&["node", "--listen", "127.0.0.1:0"]),
+    );
+    let spec = anchor
+        .expect_line("loopback anchor", |l| {
+            l.trim_start().contains("@/ip4/127.0.0.1/udp/")
+        })
+        .trim()
+        .to_owned();
+    let mut alice = member(&scratch, "alice");
+    let mut bob = member(&scratch, "bob");
+    alice.trust(&bob, "bob");
+    bob.trust(&alice, "alice");
+    alice.start(&spec);
+    bob.start(&spec);
+    let (ok, out, err) = vox(
+        &alice.dir,
+        &[
+            "room",
+            "create",
+            "--name",
+            "restart",
+            "--passphrase-file",
+            "-",
+        ],
+        Some(&format!("{ROOM_PASS}\n")),
+    );
+    assert!(ok, "PRODUCT (staging): create room: {out}{err}");
+    let (ok, list) = alice.run(&["room", "list"]);
+    assert!(ok, "PRODUCT (staging): list room: {list}");
+    let room = list.split_whitespace().next().unwrap().to_owned();
+    let (ok, link, err) = vox(&alice.dir, &["room", "link", &room], None);
+    assert!(ok, "PRODUCT (staging): link room: {link}{err}");
+    let (ok, out, err) = vox(
+        &bob.dir,
+        &["room", "join", "--passphrase-file", "-", link.trim()],
+        Some(&format!("{ROOM_PASS}\n")),
+    );
+    assert!(ok, "PRODUCT (staging): join room: {out}{err}");
+    let (ok, said) = alice.run(&["room", "post", &room, "ready to restart"]);
+    assert!(ok, "PRODUCT (staging): post: {said}");
+    restart_row(&bob, &room, "ready to restart");
+    let files = files_of(&bob, &room);
+    let whole_room = files.file_name().unwrap().to_str().unwrap().to_owned();
+    std::fs::create_dir_all(&files).unwrap();
+    let sentinel = files.join("unrelated.txt");
+    std::fs::write(&sentinel, b"keep this person's file").unwrap();
+
+    for folder in [false, true] {
+        let service = interrupted_pull::Share::new(folder);
+        let name = if folder {
+            "restart-folder"
+        } else {
+            "restart.bin"
+        };
+        let tag = if folder {
+            "interrupted-folder"
+        } else {
+            "interrupted"
+        };
+        let address = service.address.to_string();
+        interrupted_pull::service_ready(|| alice.run(&["service", "add", &room, tag, &address]));
+        let mut announcement: serde_json::Value =
+            serde_json::from_str(&service.announcement(name, &alice.fp, folder)).unwrap();
+        announcement["data"]["tag"] = tag.into();
+        let (ok, said) = alice.run(&["room", "post", &room, &announcement.to_string()]);
+        assert!(ok, "PRODUCT (staging): announce controlled share: {said}");
+        let row = restart_row(&bob, &room, name);
+        let entry = row["entry_hash"].as_str().unwrap().to_owned();
+        if !folder {
+            use std::os::unix::fs::symlink;
+            let digest = vox_core::node::link::b32_decode(&entry, "entry").unwrap();
+            let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let reserved = files.join(format!(".{name}.{short}.part"));
+            symlink(&sentinel, &reserved).unwrap();
+            let refused = node_pull(bob.dir.clone(), whole_room.clone(), entry.clone())
+                .join()
+                .unwrap();
+            assert!(
+                refused.is_err()
+                    && std::fs::symlink_metadata(&reserved).is_ok_and(|m| m.is_symlink()),
+                "PRODUCT: a pull followed or removed an unrelated symbolic link: {refused:?}"
+            );
+            std::fs::remove_file(&reserved).unwrap();
+            std::fs::hard_link(&sentinel, &reserved).unwrap();
+            let refused = node_pull(bob.dir.clone(), whole_room.clone(), entry.clone())
+                .join()
+                .unwrap();
+            assert!(
+                refused.is_err() && reserved.exists(),
+                "PRODUCT: a pull changed or removed an unrelated hard link: {refused:?}"
+            );
+            std::fs::remove_file(&reserved).unwrap();
+            let held = std::fs::File::create(&reserved).unwrap();
+            held.try_lock().unwrap();
+            std::fs::write(&reserved, b"an active receiver owns these bytes").unwrap();
+            let refused = node_pull(bob.dir.clone(), whole_room.clone(), entry.clone())
+                .join()
+                .unwrap();
+            assert!(
+                refused.is_err()
+                    && std::fs::read(&reserved).ok().as_deref()
+                        == Some(b"an active receiver owns these bytes".as_slice()),
+                "PRODUCT: a pull clobbered an active receiver: {refused:?}"
+            );
+            drop(held);
+            std::fs::remove_file(&reserved).unwrap();
+            assert_eq!(
+                std::fs::read(&sentinel).ok().as_deref(),
+                Some(b"keep this person's file".as_slice()),
+                "PRODUCT: a pull changed an unrelated link's target"
+            );
+            eprintln!(
+                "[#1666] symbolic link, hard link and active receiver refused without clobbering"
+            );
+        }
+        let first = node_pull(bob.dir.clone(), whole_room.clone(), entry.clone());
+        let part = interrupted_pull::interrupted_part(&files);
+        let mut cli_get = if folder {
+            None
+        } else {
+            let mut child = VoxProc::spawn(
+                "bob interrupted get",
+                &bob.dir,
+                &args(&["room", "get", &room, name]),
+            );
+            // Its own temporary file proves the CLI already attached to the daemon
+            // we own. Otherwise killing before attachment could let the CLI start
+            // another daemon instead of experiencing this one's interruption.
+            let cli_part = files.join(format!(".{name}.{}-0.part", child.child.id()));
+            let until = Instant::now() + TIMEOUT;
+            while !std::fs::metadata(&cli_part).is_ok_and(|m| m.len() == 32768) {
+                assert!(
+                    child.child.try_wait().unwrap().is_none(),
+                    "APPARATUS: CLI ended before its transfer was staged"
+                );
+                assert!(
+                    Instant::now() < until,
+                    "CANNOT MEASURE (staging): CLI has not received the staged 32-KiB prefix"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            eprintln!(
+                "[#1666] vox room get PID {} is receiving: 32768 bytes staged",
+                child.child.id()
+            );
+            Some(child)
+        };
+        let mut daemon = bob.daemon.take().unwrap();
+        let pid = daemon.child.id();
+        daemon
+            .child
+            .kill()
+            .expect("APPARATUS: kill the owned puller PID");
+        daemon
+            .child
+            .wait()
+            .expect("APPARATUS: reap the owned puller PID");
+        let _ = first.join().unwrap();
+        if let Some(child) = cli_get.as_mut() {
+            let _ = child.child.wait();
+        }
+        assert_eq!(
+            std::fs::metadata(&part)
+                .expect("APPARATUS: interrupted partial is present")
+                .len(),
+            32768,
+            "APPARATUS: interrupted partial not preserved"
+        );
+        eprintln!(
+            "[#1666] {name}: killed owned daemon PID {pid}; partial {} (32768 bytes)",
+            part.display()
+        );
+        service.release();
+        bob.start(&spec);
+        restart_row(&bob, &room, name);
+        let retry = node_pull(bob.dir.clone(), whole_room.clone(), entry.clone())
+            .join()
+            .unwrap();
+        assert!(
+            retry.is_ok(),
+            "PRODUCT: {name}: FIRST re-pull after daemon kill failed: {retry:?}"
+        );
+        let path = PathBuf::from(retry.unwrap());
+        let landed = if folder { path.join("file.bin") } else { path };
+        assert_eq!(
+            std::fs::read(&landed).ok().as_deref(),
+            Some(service.bytes.as_slice()),
+            "PRODUCT: first re-pull did not deliver the announced bytes"
+        );
+        assert!(
+            interrupted_pull::parts(&files).is_empty(),
+            "PRODUCT: interrupted .part left after first successful re-pull: {:?}",
+            interrupted_pull::parts(&files)
+        );
+        let (ok, said) = bob.run(&["room", "get", &room, name]);
+        assert!(
+            ok,
+            "PRODUCT: FIRST vox room get after daemon restart failed: {said}"
+        );
+        let cli_file = if folder {
+            landed.clone()
+        } else {
+            said.lines()
+                .find_map(|line| {
+                    line.strip_prefix("vox: ")
+                        .and_then(|line| line.strip_suffix(" bytes) matches its announced SHA-256"))
+                        .and_then(|line| line.rsplit_once(" ("))
+                        .map(|(path, _)| PathBuf::from(path))
+                })
+                .unwrap_or_else(|| {
+                    panic!("PRODUCT: vox room get reported no delivered copy: {said}")
+                })
+        };
+        assert_eq!(
+            std::fs::read(&cli_file).ok().as_deref(),
+            Some(service.bytes.as_slice()),
+            "PRODUCT: first vox room get did not deliver the announced bytes"
+        );
+        assert!(
+            interrupted_pull::parts(&files).is_empty(),
+            "PRODUCT: first vox room get left stale .part files"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).ok().as_deref(),
+            Some(b"keep this person's file".as_slice()),
+            "PRODUCT: a pull clobbered an unrelated file"
+        );
+        eprintln!("[#1666] {name}: FIRST daemon re-pull + vox room get succeeded; size/SHA-256 match; no stale .part");
+
+        // Equal size with a wrong digest, then one byte short: neither may acquire
+        // a final name. The share is test apparatus; the verdict is the daemon's.
+        for mode in [1, 2] {
+            service.corrupt(mode);
+            let bad_name = format!("{name}-bad-{mode}");
+            announcement["body"] = bad_name.clone().into();
+            announcement["data"]["name"] = bad_name.clone().into();
+            let (ok, said) = alice.run(&["room", "post", &room, &announcement.to_string()]);
+            assert!(ok, "PRODUCT (staging): bad-byte announcement: {said}");
+            let entry = restart_row(&bob, &room, &bad_name)["entry_hash"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let refused = node_pull(bob.dir.clone(), whole_room.clone(), entry)
+                .join()
+                .unwrap();
+            assert!(
+                refused
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.contains("does not match")),
+                "PRODUCT: size/hash mismatch was not refused: {refused:?}"
+            );
+            assert!(
+                !files.join(&bad_name).exists(),
+                "PRODUCT: unverified bytes acquired a final name"
+            );
+            assert!(
+                interrupted_pull::parts(&files).is_empty(),
+                "PRODUCT: rejected transfer left .part files"
+            );
+            eprintln!("[#1666] {bad_name}: refused size/SHA-256 mismatch before final placement: {refused:?}");
+        }
+    }
 }
