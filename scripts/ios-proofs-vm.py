@@ -79,7 +79,8 @@ def boot(tart, vm, state):
     if machine is None:
         raise RuntimeError(f"VM {vm!r} is missing; see docs/release/app-proof-vm.md")
     if str(machine.get("State", machine.get("state", ""))).lower() != "running":
-        run([tart, "set", vm, "--cpu", "10", "--memory", "32768", "--display", "1512x982"])
+        # Its CPUs and memory are the guest's own (`tart set`): two guests share this Mac.
+        run([tart, "set", vm, "--display", "1512x982"])
         with (state / "vm.log").open("wb") as log:
             proc = subprocess.Popen([tart, "run", vm, "--no-graphics", "--no-clipboard",
                                      "--no-audio", "--no-usb-accessories", "--vnc-experimental"],
