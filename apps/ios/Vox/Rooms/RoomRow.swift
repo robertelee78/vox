@@ -81,6 +81,9 @@ struct RoomRow: View {
             }
         }
         .padding(.vertical, Space.s4)
+        // The whole row is the room's: a tap between its words opens it too (a plain button takes
+        // only what it draws, so a short preview left most of the row dead).
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(name)\(preview.isEmpty ? "" : ", \(preview)")")
     }
