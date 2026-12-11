@@ -7408,6 +7408,9 @@ pub struct Node {
     deferred_commands: std::collections::VecDeque<post_save::DeferredCommand>,
     command_sender: mpsc::WeakSender<(NodeCommand, oneshot::Sender<Outcome>)>,
     computer_journal_writer: Option<crate::node::computer::ComputerJournalWriter>,
+    /// A removed computer's offer capture after an applied policy found the Computer writer
+    /// busy; the tick tries it again until it is captured or no longer owed (#1703).
+    offer_capture_owed: bool,
     failed_post_reads: BTreeMap<Digest32, post_save::FailedRead>,
     clock: Clock,
     /// Milliseconds since the epoch, from **one** read — see [`crate::time::MillisClock`].
@@ -7906,6 +7909,7 @@ impl Node {
             deferred_commands: std::collections::VecDeque::new(),
             command_sender: cmd_tx.downgrade(),
             computer_journal_writer: None,
+            offer_capture_owed: false,
             failed_post_reads: BTreeMap::new(),
             clock,
             argon2,
@@ -8971,6 +8975,10 @@ impl Node {
                     self.note_peers_seen();
                     self.recover_storage();
                     self.resume_session_retirements();
+                    if self.offer_capture_owed {
+                        self.offer_capture_owed =
+                            self.capture_open_computer_offer_boundaries().await.is_err();
+                    }
                     self.retry_upgrades_if_due().await;
                     self.maintain_prekeys();
                     self.renew_records_if_due().await;

@@ -643,7 +643,9 @@ impl Node {
         }
         // Room withdrawals keep their existing durable PendingLocks and run independently.
         drop(lifetime);
-        if self.capture_open_computer_offer_boundaries().await.is_err() {
+        // A node with no room to reconcile has no other retry: the tick tries again (actor.rs).
+        self.offer_capture_owed = self.capture_open_computer_offer_boundaries().await.is_err();
+        if self.offer_capture_owed {
             // Policy is already applied. Keep unpaid boundaries behind their read barrier,
             // and let each room retry without stranding this completion's other waiters.
             for room in self.channels.keys().copied() {

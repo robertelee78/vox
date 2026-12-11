@@ -7045,6 +7045,31 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
                 .any(|v| v["computer"]["fingerprint"] == c_id && v["confirmed"] == false),
         "PRODUCT: removal/remaining offline application was not shown truthfully: {pending}"
     );
+    // #1703: once this computer has applied the removal, its status tells a person to unlock
+    // none of its nodes: all are Ready, and `moving` is in no room, so only the removed-computer
+    // offer capture's own retry settles it. Mutant: that capture tried once, as before: red
+    // PRODUCT.
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, || computer(&a, &["status"])["applications"]
+            .as_array()
+            .is_some_and(|applications| applications
+                .iter()
+                .any(|v| v["computer"]["fingerprint"] == a_id && v["confirmed"] == true))),
+        "CANNOT MEASURE: this computer never showed its own application of the removal confirmed: {}",
+        computer(&a, &["status"])
+    );
+    let mut told = serde_json::Value::Null;
+    assert!(
+        wait_until(RETURN_WITHIN, || {
+            told = computer(&a, &["status"])["pending_nodes"].clone();
+            told.as_array().is_some_and(|pending| {
+                !pending
+                    .iter()
+                    .any(|line| line.as_str().is_some_and(|l| l.contains("run vox node unlock")))
+            })
+        }),
+        "PRODUCT: this computer applied the removal and its nodes are Ready, yet its status still tells a person to unlock one: {told}"
+    );
     drive(
         &b,
         "remote-personal",
