@@ -90,8 +90,9 @@ struct SessionScreen: View {
         .navigationSubtitle(subtitle)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: phone.generation) {
-            await find()
             while !Task.isCancelled {
+                // Found again after a read of the room's list failed.
+                if session == nil && !missing { await find() }
                 await readNewest()
                 try? await Task.sleep(for: .seconds(2))
             }
