@@ -22,7 +22,7 @@ enum Screen: Hashable {
         case .you: You(phone: phone)
         case let .room(id): RoomScreen(phone: phone, id: id, path: path)
         case let .thread(room, root): ThreadScreen(phone: phone, room: room, root: root)
-        case let .session(room, node, id): SessionScreen(phone: phone, room: room, node: node, id: id, path: path)
+        case let .session(room, node, id): SessionScreen(phone: phone, room: room, node: node, id: id, path: path).id(self)
         }
     }
 }
