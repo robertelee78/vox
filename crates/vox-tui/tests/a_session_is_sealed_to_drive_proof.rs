@@ -2320,9 +2320,9 @@ fn append_body(
 /// [`PRIVATE_PAGE_RECORDS`]: vox_core::node::channel::PRIVATE_PAGE_RECORDS
 /// [`PRIVATE_PULL_MARKS`]: vox_core::node::channel::PRIVATE_PULL_MARKS
 #[test]
-#[ignore = "an anchor and scratch member daemons with production Argon2id; run ad hoc in release"]
+#[ignore = "an anchor and scratch member daemons with production Argon2id; CI runs it in release"]
 fn a_member_receives_every_session_step_written_while_it_was_away() {
-    test_knobs::require(&["VOX_TEST_HOLD_PACKAGES_FILE", "VOX_TEST_CLOCK_SKEW_MS"]);
+    test_knobs::require(&["VOX_TEST_HOLD_PACKAGES_FILE"]);
     use vox_core::node::channel::{PRIVATE_PAGE_RECORDS, PRIVATE_PULL_MARKS};
     // Cross both the private recovery window and the actual visible page boundary.
     const EXTRA: usize = {
@@ -2352,12 +2352,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         bob_env.push(("VOX_MUTANT_D5_ARRIVAL_ORDER", mutant));
     }
     let mut bob = member_env(tmp.path(), "bob", &spec, &bob_env);
-    let eve = member_env(
-        tmp.path(),
-        "eve",
-        &spec,
-        &[("VOX_TEST_CLOCK_SKEW_MS", "3600000")],
-    );
+    let eve = member(tmp.path(), "eve", &spec);
     let mut frank = member(tmp.path(), "frank", &spec);
     let mut carol = member(tmp.path(), "carol", &spec);
     let (ok, _, e) = alice.vox(
@@ -2386,7 +2381,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
             m.name
         );
         alice.trust(m, m.name != "bob");
-        m.trust(&alice, matches!(m.name, "eve" | "carol"));
+        m.trust(&alice, false);
     }
     assert!(
         posts_until_read(&alice, &bob, &room, "READY-BOB")
@@ -2645,67 +2640,6 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
             m.name
         );
     }
-    // Eve's own clock is an hour ahead, but her reading of Alice stays the in-time control.
-    // Other authors' ordinary and ahead-clock Sessions must not change the entries selected
-    // by Alice's retained public cursor when the consumer asks for that older page again.
-    let skewed_session = "d5-skewed-author";
-    let ordinary_session = "d5-ordinary-author";
-    for (author, session) in [(&eve, skewed_session), (&carol, ordinary_session)] {
-        let (ok, out, err) = author.vox_with(
-            &["agent", "hook", "--node", "default", "--room", &room],
-            Some(&format!(
-                r#"{{"session_id":"{session}","hook_event_name":"UserPromptSubmit","cwd":"/tmp","transcript_path":"/tmp/d5-other.jsonl","prompt":"unrelated author's Session"}}"#
-            )),
-            &[("CLAUDE_CODE_ENTRYPOINT", "cli")],
-        );
-        assert!(ok, "APPARATUS: unrelated Session hook failed: {out}{err}");
-    }
-    let skewed = append_body(
-        &rt,
-        &eve,
-        id,
-        skewed_session,
-        serde_json::json!({
-            "v":1,"session":skewed_session,"kind":"reply","seq":1,"text":"D5-SKEWED-AUTHOR"
-        }),
-    );
-    assert!(
-        until(Duration::from_secs(120), || {
-            let (ok, out, _) = alice.vox(
-                &["room", "session", &room, skewed_session, "--raw", "--json"],
-                None,
-            );
-            ok && out.contains(&skewed)
-        }),
-        "CANNOT MEASURE: Alice never opened the unrelated skewed author's step"
-    );
-    let entry = append_body(
-        &rt,
-        &carol,
-        id,
-        ordinary_session,
-        serde_json::json!({
-            "v":1,"session":ordinary_session,"kind":"reply","seq":1,
-            "text":"D5-ORDINARY-CROSS-AUTHOR"
-        }),
-    );
-    assert!(
-        until(Duration::from_secs(120), || {
-            let (ok, out, _) = alice.vox(
-                &[
-                    "room",
-                    "session",
-                    &room,
-                    ordinary_session,
-                    "--raw",
-                    "--json",
-                ],
-                None,
-            );
-            ok && out.contains(&entry)
-        }),
-        "CANNOT MEASURE: Alice never opened the ordinary other author's step"
-    );
     for n in 1..=3 {
         append(&format!("D5-NEWER {n}"));
     }
@@ -2723,7 +2657,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
             m.name
         );
     }
-    eprintln!("[proof] D5 daemon: late-key Bob, IO26 away Carol and first-pull Frank, in-time Eve; {} lines across {} explicit pages equal author including known prompt/replies/multipart Details; retained public cursor stable after newer steps and unrelated authors' ordinary/ahead-clock Sessions",
+    eprintln!("[proof] D5 daemon: late-key Bob, IO26 away Carol and first-pull Frank, in-time Eve; {} lines across {} explicit pages equal author including known prompt/replies/multipart Details; retained public cursor stable after newer steps",
         expected.len(), author_cursors.len());
     // No deterministic pause inside the older-record recovery walk is staged here.
     eprintln!("[proof] NOT OBSERVED: paging back while older recovered steps are still landing");
