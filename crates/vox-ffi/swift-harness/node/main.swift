@@ -2,7 +2,9 @@
 // linked against the macOS slice of VoxFFI.xcframework, calling only the generated
 // bindings. `crates/vox-tui/tests/ffi_swift_proof.rs` builds and drives it.
 //
-//   harness <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint> [<room>]
+//   harness <data-dir> <vox://link> <room-passphrase> <daemon-fingerprint> [sessions | <room>]
+//
+// With `sessions` it says TRUSTED after POSTED, then takes the Session steps of `sessions` below.
 //
 // It prints one line per step, which the proof reads:
 //   FP <fingerprint>        its identity, for the daemon to trust
@@ -64,7 +66,7 @@ if CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "rooms" {
 
 let args = CommandLine.arguments
 guard args.count == 5 || args.count == 6 else {
-    FileHandle.standardError.write("usage: harness <dir> <link> <room-passphrase> <daemon-fp> [<room>]\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: harness <dir> <link> <room-passphrase> <daemon-fp> [sessions | <room>]\n".data(using: .utf8)!)
     exit(2)
 }
 let (dataDir, link, roomPassphrase, daemon) = (args[1], args[2], args[3], args[4])
@@ -212,7 +214,7 @@ if args.count == 6 && args[5] == "--interrupted-pull" {
 }
 
 // The same app, opened again on the same data directory.
-if args.count == 6 {
+if args.count == 6 && args[5] != "sessions" {
     do {
         let identity = try Passphrase(bytes: Data("harness identity".utf8))
         let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
@@ -245,6 +247,240 @@ func hex(_ digest: SHA256.Digest) -> String {
     digest.map { String(format: "%02x", $0) }.joined()
 }
 
+func json(_ object: [String: Any]) -> String {
+    let data = try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    return String(data: data, encoding: .utf8)!
+}
+
+/// Whether the newest page of `room` shows a message holding `marker` within 75 s.
+func reads(_ node: VoxNode, _ room: String, _ marker: String) async throws -> Bool {
+    let until = Date().addingTimeInterval(75)
+    while Date() < until {
+        if try await node.readPage(room: room, before: nil).messages.contains(where: { $0.text.contains(marker) }) {
+            return true
+        }
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    return false
+}
+
+/// Whether any page of the Session's transcript holds an entry whose line holds `marker`, or
+/// what reading it said. Every page: after a late key, a newer step can sit on an older page.
+func shows(_ node: VoxNode, _ room: String, _ daemon: String, _ session: String, _ marker: String) async -> (Bool, String) {
+    do {
+        var page = try await node.sessionRead(room: room, node: daemon, sessionId: session)
+        var held = page.entries.count
+        while !page.entries.contains(where: { $0.line.contains(marker) }) {
+            guard let before = page.before else { return (false, "\(held) entries") }
+            page = try await node.sessionReadOlder(room: room, node: daemon, sessionId: session, before: before)
+            held += page.entries.count
+        }
+        return (true, "")
+    } catch {
+        return (false, "\(error)")
+    }
+}
+
+/// The app has not yet been shown what it is waiting for: it says `want` and takes one line,
+/// `ROUND <marker>`: the daemon's node appended a step holding `marker` to the Session, and the
+/// app looks again only once its own transcript shows that step (a private step pulled, opened
+/// and indexed by its node, never a span of time), counting it in `wanted`; or `FINAL`, after
+/// which what it holds is printed as it is. Whether to look again. A step it never shows within
+/// 75 s ends it, measuring nothing, with what its last read said.
+func round(_ node: VoxNode, _ room: String, _ daemon: String, _ session: String, _ want: String, _ wanted: inout Int) async throws -> Bool {
+    say(want)
+    let line = readLine() ?? "FINAL"
+    guard line.hasPrefix("ROUND ") else { return false }
+    let marker = String(line.dropFirst(6))
+    let until = Date().addingTimeInterval(75)
+    var last = ""
+    while Date() < until {
+        let (shown, said) = await shows(node, room, daemon, session, marker)
+        if shown {
+            wanted += 1
+            return true
+        }
+        last = said
+        try await Task.sleep(nanoseconds: 250_000_000)
+    }
+    await unmeasured(node, "UNSYNCED \(marker) (its last read: \(last))")
+}
+
+/// Pages `session`'s transcript, newest page first, taking a `SHORT` round (`round`) until it
+/// holds `wanted` entries with none of its pages catching up, or the oldest page says older
+/// entries remain that no page leads to. Returns the pages, or the error a read gave.
+func transcript(_ node: VoxNode, _ room: String, _ daemon: String, _ session: String, _ wanted: inout Int) async throws -> ([FfiSessionRead], Error?) {
+    var pages: [FfiSessionRead] = []
+    var failed: Error? = nil
+    repeat {
+        pages = []
+        failed = nil
+        do {
+            var page = try await node.sessionRead(room: room, node: daemon, sessionId: session)
+            pages.append(page)
+            while let before = page.before {
+                page = try await node.sessionReadOlder(room: room, node: daemon, sessionId: session, before: before)
+                pages.append(page)
+            }
+        } catch {
+            failed = error
+        }
+        let held = pages.reduce(0) { $0 + $1.entries.count }
+        let noWayOn = (pages.last?.older ?? 0) > 0
+        if wanted == 0 || noWayOn || (failed == nil && held >= wanted && !pages.contains(where: { $0.catchingUp })) {
+            break
+        }
+    } while try await round(node, room, daemon, session, "SHORT \(pages.reduce(0) { $0 + $1.entries.count })", &wanted)
+    return (pages, failed)
+}
+
+/// With `sessions` (ADR-057 H-17), after TRUSTED the harness may first be told `HOLD <session-id>`:
+/// it reads that Session until it holds one of its entries (75 s), and says `HELD <n>` with the
+/// number it holds (0 when it never did): this node holds the Session's key. Then it waits for one
+/// line on stdin:
+/// `<listed> <entries> <session-id> <marker>`, the number of Sessions this node should list, the
+/// number of entries the daemon reads in that Session, its id, and a message the daemon posted
+/// once the Session was staged. Once the marker has arrived (this node has synced past the
+/// staging; `UNSYNCED <marker>` and the end when it never does), it pages the Session's
+/// transcript, newest page first. It holds the transcript once it holds `entries` entries and
+/// none of its pages is catching up, or once the oldest page says older entries remain that no
+/// page leads to; until then it says `SHORT <n>` and takes a round (`round`), whose step it then
+/// also holds. Then it lists the room's open Sessions it may drive: until it lists `listed` of
+/// them with one waiting on a person, it says `SHORT-LIST <n>` and takes a round, whose step it
+/// then also holds; after any such round it pages the transcript again the same way, so what it
+/// prints holds every step its rounds added. A `FINAL` round prints what it has:
+///   PAGE <json>             one per transcript page, newest first
+///   ENTRY <json>            that page's entries, oldest first
+///   READ <n> | READ ERROR <error>
+///   SESSION <json>          one per listed Session
+///   LISTED <n>
+/// Then it drives Sessions (ADR-057 H-18), one line on stdin each, until `quit`:
+///   DRIVE <json>            {"session", "act": text|interrupt|approve|reject|answer, "text",
+///                           "ref", "why", "answers": {question: answer}, "after": a message the
+///                           daemon posted, read before it drives (75 s)}
+///   DROVE <json>            what the drive answered: ok, said, delivery
+///   DROVE ERROR <kind> <error>  the call failed: `failed` (the node refused it), `unknown` (its
+///                           answer was not read), `unreachable`, or `other`
+///   DROVE UNSYNCED <after>  the message never came
+func sessions(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
+    var line = readLine() ?? ""
+    if line.hasPrefix("HOLD ") {
+        let session = String(line.dropFirst(5))
+        let until = Date().addingTimeInterval(75)
+        var held = 0
+        while held == 0 && Date() < until {
+            held = (try? await node.sessionRead(room: room, node: daemon, sessionId: session))?.entries.count ?? 0
+            if held == 0 { try await Task.sleep(nanoseconds: 250_000_000) }
+        }
+        say("HELD \(held)")
+        line = readLine() ?? ""
+    }
+    let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
+    guard parts.count == 4, let listed = Int(parts[0]), var wanted = Int(parts[1]) else {
+        throw HarnessError.notSynced
+    }
+    let (session, marker) = (parts[2], parts[3])
+    if try await !reads(node, room, marker) {
+        await unmeasured(node, "UNSYNCED \(marker)")
+    }
+
+    var (pages, failed) = try await transcript(node, room, daemon, session, &wanted)
+    let before = wanted
+    var rows: [FfiSession] = []
+    repeat {
+        var page = try await node.sessionsOpenPage(room: room, after: nil)
+        rows = page.sessions
+        while let next = page.next {
+            page = try await node.sessionsOpenPage(room: room, after: next)
+            rows += page.sessions
+        }
+        if listed == 0 || (rows.count >= listed && rows.contains(where: { $0.pending > 0 })) {
+            break
+        }
+    } while try await round(node, room, daemon, session, "SHORT-LIST \(rows.count)", &wanted)
+    if wanted > before {
+        (pages, failed) = try await transcript(node, room, daemon, session, &wanted)
+    }
+    if let failed = failed {
+        say("READ ERROR \(failed)")
+    } else {
+        for page in pages {
+            say("PAGE " + json([
+                "entries": page.entries.count, "older": page.older, "catching_up": page.catchingUp,
+                "note": page.note ?? NSNull(),
+            ]))
+            for entry in page.entries {
+                say("ENTRY " + json([
+                    "kind": entry.kind, "line": entry.line, "details": entry.details,
+                    "waiting": entry.request.map { $0.state == nil } ?? false,
+                ]))
+            }
+        }
+        say("READ \(pages.reduce(0) { $0 + $1.entries.count })")
+    }
+
+    for row in rows {
+        say("SESSION " + json([
+            "node": row.nodeFingerprint, "id": row.sessionId, "name": row.name ?? NSNull(),
+            "open": row.open, "opened_millis": row.openedAtMs, "can_drive": row.canDrive,
+            "pending": row.pending,
+        ]))
+    }
+    say("LISTED \(rows.count)")
+}
+
+func drives(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
+    while let line = readLine(), line != "quit" {
+        guard line.hasPrefix("DRIVE "),
+              let o = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any],
+              let session = o["session"] as? String, let act = o["act"] as? String else {
+            say("DROVE ERROR unreadable: \(line)")
+            continue
+        }
+        if let after = o["after"] as? String {
+            let until = Date().addingTimeInterval(75)
+            var synced = false
+            while !synced && Date() < until {
+                synced = try await node.readPage(room: room, before: nil).messages.contains(where: { $0.text.contains(after) })
+                if !synced { try await Task.sleep(nanoseconds: 250_000_000) }
+            }
+            if !synced {
+                say("DROVE UNSYNCED \(after)")
+                continue
+            }
+        }
+        let reference = o["ref"] as? String ?? ""
+        let action: NodeDriveAction
+        switch act {
+        case "text": action = .text(text: o["text"] as? String ?? "")
+        case "interrupt": action = .interrupt
+        case "approve": action = .approve(reference: reference)
+        case "reject": action = .reject(reference: reference, why: o["why"] as? String)
+        case "answer": action = .answer(reference: reference, answers: o["answers"] as? [String: String] ?? [:])
+        default:
+            say("DROVE ERROR unknown act \(act)")
+            continue
+        }
+        do {
+            let a = try await node.drive(room: room, node: daemon, sessionId: session, action: action)
+            say("DROVE " + json(["ok": a.ok, "said": a.said, "delivery": "\(a.delivery)"]))
+        } catch let error as VoxError {
+            // What kind of outcome: the node answered with a refusal, its answer was not read,
+            // it could not be reached, or anything else.
+            let kind: String
+            switch error {
+            case .Failed: kind = "failed"
+            case .Unknown, .ReadInterrupted: kind = "unknown"
+            case .Unreachable: kind = "unreachable"
+            default: kind = "other"
+            }
+            say("DROVE ERROR \(kind) \(error)")
+        } catch {
+            say("DROVE ERROR other \(error)")
+        }
+    }
+}
+
 do {
     let identity = try Passphrase(bytes: Data("harness identity".utf8))
     let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
@@ -270,6 +506,14 @@ do {
     }
     guard posted else { throw HarnessError.notSynced }
     say("POSTED")
+    if args.count == 6 && args[5] == "sessions" {
+        say("TRUSTED")
+        try await sessions(node, room, daemon)
+        try await drives(node, room, daemon)
+        say("DONE")
+        await node.stop()
+        exit(0)
+    }
 
     // The proof trusts this identity on the daemon, and starts its listeners, then says go.
     _ = readLine()
