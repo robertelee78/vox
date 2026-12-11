@@ -28,7 +28,7 @@ daemon's nodes. There are no per-node exceptions while that computer is trusted.
 A **computer**, in this feature, is one Vox installation's data root (ADR-026 D-1) and its
 management identity, hosted by the daemon or by an app that embeds the node, normally one OS
 account. *(Amended 2026-12-11 by ADR-057 amendment 3, IO-17: was "one Vox installation's daemon
-and data root"; the iPhone app hosts the phone's.)* Its authority does not extend to another
+and data root"; the iPhone app is to host the phone's.)* Its authority does not extend to another
 account's or data root's nodes
 on the same physical machine. The app MUST make multiple installations distinguishable.
 
