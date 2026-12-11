@@ -92,8 +92,15 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
         "PRODUCT (1): the daemon's ask to its own node shows as {label:?}, not as an ask from \
          {ALIAS:?} to someone else saying {FOR_OTHER:?}"
     );
+    // R sits a window's worth of replies back: General shows it after Earlier messages.
+    page_to(
+        app,
+        &format!("thread-summary-{root}"),
+        "room-earlier",
+        "(1)",
+    );
     app.tap(&format!("thread-summary-{root}"), "(1) opening the thread");
-    later_to(app, &mine, "(1)");
+    page_to(app, &format!("ask-{mine}"), "thread-later", "(1)");
     let label = card(app, &mine, "(1) the ask to the phone");
     assert!(
         label.starts_with(&format!("Ask from {ALIAS}, to you,")) && label.contains(FOR_PHONE),
@@ -118,8 +125,14 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
     // (3) Answer on the ask, past the thread's first window: the answer composer opens with the
     // thread's first reply on the screen (its first window read), and the ask and F with it.
     app.tap(&row, "(3) opening the room");
+    page_to(
+        app,
+        &format!("thread-summary-{root}"),
+        "room-earlier",
+        "(3)",
+    );
     app.tap(&format!("thread-summary-{root}"), "(3) opening the thread");
-    later_to(app, &mine, "(3)");
+    page_to(app, &format!("ask-{mine}"), "thread-later", "(3)");
     app.tap(&format!("ask-answer-{mine}"), "(3) Answer");
     app.see("answer-field", "(3) the answer composer");
     app.see(&format!("message-{first}"), "(3) the thread's first reply");
@@ -220,26 +233,25 @@ fn post(d: &Daemon, room: &str, extra: &[&str], text: &str) -> String {
         .to_owned()
 }
 
-/// Later replies, as often as the thread offers it, until the ask `id` shows. A tap while a read is
-/// under way does nothing, so this is bounded by time: the ask not shown within [`TIMEOUT`], with
-/// the app running, is CANNOT MEASURE.
-fn later_to(app: &mut PhoneApp, id: &str, step: &str) {
-    let (card, plain) = (format!("ask-{id}"), format!("message-{id}"));
+/// `more` (Earlier messages, Later replies), as often as the screen offers it, until `id` shows. A
+/// tap while a read is under way does nothing, so this is bounded by time: `id` not shown within
+/// [`TIMEOUT`], with the app running, is CANNOT MEASURE.
+fn page_to(app: &mut PhoneApp, id: &str, more: &str, step: &str) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let seen = app.on(
-            serde_json::json!({ "do": "first", "ids": [card, plain, "thread-later"] }),
+            serde_json::json!({ "do": "first", "ids": [id, more] }),
             step,
         );
-        if seen["id"] != "thread-later" {
+        if seen["id"] == id {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "CANNOT MEASURE {step}: the ask was not shown after Later replies within {}s",
+            "CANNOT MEASURE {step}: {id} was not shown after {more} within {}s",
             TIMEOUT.as_secs()
         );
-        app.tap("thread-later", &format!("{step} Later replies"));
+        app.tap(more, &format!("{step} {more}"));
         std::thread::sleep(Duration::from_secs(1));
     }
 }
