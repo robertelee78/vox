@@ -20,6 +20,7 @@ in the worktree (`test.log`, `test.status`). The runner's own failures say `APPA
 """
 import argparse
 import datetime
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import re
 import sys
 import time
 
@@ -43,34 +45,30 @@ def started(pid):
     return out.stdout.strip() or None
 
 
-def holder(lock):
-    """The lock's owner record and whether that runner still lives (same PID, same start)."""
+def holder_text(state):
+    """What the last runner to take the guest wrote about itself; information only."""
     try:
-        owner = json.loads((lock / "owner.json").read_text())
-    except (OSError, ValueError):
-        return None, True
-    return owner, started(owner["pid"]) == owner["started"]
+        return (state / "holder.json").read_text().strip()
+    except OSError:
+        return "(no holder record)"
 
 
 def take_lock(state, record):
-    lock = state / "run.lock"
-    for _ in range(2):
+    """Hold run.lock with flock for the run's lifetime: the kernel lets go when the process ends,
+    so a dead runner never leaves a lock that someone must judge stale and delete."""
+    fd = os.open(state / "run.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    for _ in range(20):
         try:
-            lock.mkdir()
-        except FileExistsError:
-            owner, alive = holder(lock)
-            if owner is None:
-                raise RuntimeError(f"{lock} has no readable owner.json (being taken now?); inspect it")
-            if alive:
-                raise RuntimeError(f"the guest is busy: {json.dumps(owner)}")
-            print(f"ios-proofs: removing a stale lock: runner pid {owner['pid']} is gone: "
-                  f"{json.dumps(owner)}", file=sys.stderr)
-            shutil.rmtree(lock)
-            continue
-        (lock / "owner.json").write_text(json.dumps(
-            {**record, "pid": os.getpid(), "started": started(os.getpid())}, indent=2) + "\n")
-        return lock
-    raise RuntimeError(f"could not take {lock}")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            time.sleep(0.1)  # A `--who` holds it shared for an instant.
+    else:
+        os.close(fd)
+        raise RuntimeError(f"the guest is busy: {holder_text(state)}")
+    (state / "holder.json").write_text(json.dumps(
+        {**record, "pid": os.getpid(), "started": started(os.getpid())}, indent=2) + "\n")
+    return fd
 
 
 def boot(tart, vm, state):
@@ -154,12 +152,16 @@ def main(args):
                                 str(Path.home() / "Library/Caches/vox-ios-proofs"))) / vm
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.who:
-        owner, alive = holder(state / "run.lock")
-        if not (state / "run.lock").exists():
-            print(f"ios-proofs: {vm} is free")
-        else:
-            print(f"ios-proofs: {vm} lock held by {'a live' if alive else 'a DEAD (stale)'} runner:\n"
-                  + json.dumps(owner, indent=2))
+        fd = os.open(state / "run.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            busy = False
+        except BlockingIOError:
+            busy = True
+        finally:
+            os.close(fd)
+        print(f"ios-proofs: {vm} is held by a live runner:\n{holder_text(state)}" if busy
+              else f"ios-proofs: {vm} is free")
         return 0
     if not args.journey:
         raise RuntimeError("name the journey to run")
@@ -192,7 +194,8 @@ def main(args):
     try:
         return execute(args, tart, vm, user, state, worktree, bundled, sha, mutant, stamp, out)
     finally:
-        shutil.rmtree(lock)
+        (state / "holder.json").unlink(missing_ok=True)
+        os.close(lock)
 
 
 def host_locked():
@@ -244,7 +247,7 @@ def execute(args, tart, vm, user, state, worktree, bundled, sha, mutant, stamp, 
             result = proc.wait()
     except KeyboardInterrupt:
         subprocess.run([*ssh, "test ! -f " + shlex.quote(guest + "/run.pid")
-                        + " || kill -TERM \"$(cat " + shlex.quote(guest + "/run.pid") + ")\""])
+                        + " || kill -TERM \"$(head -1 " + shlex.quote(guest + "/run.pid") + ")\""])
         if proc is not None:
             try:
                 proc.wait(timeout=60)
@@ -266,7 +269,7 @@ def execute(args, tart, vm, user, state, worktree, bundled, sha, mutant, stamp, 
     if result == 255:
         note("APPARATUS: the SSH connection to the guest failed", sys.stderr)
         result = 2
-    if status.exists() and result != 130:
+    if status.exists() and result == int(status.read_text()):
         note(f"the journey exited {status.read_text().strip()} ({took}); host screen locked: "
              f"{host_locked()}; results: {out}; the guest stays up (tart stop {vm})")
     else:
@@ -289,19 +292,20 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
         print(f"ios-proofs(guest): {text}", flush=True)
 
     # The host lock says no other runner lives, so a run still here was abandoned by a dead one.
+    # It is the same process only if its start time matches too: a PID can be reused.
     pidfile = guest / "run.pid"
     if pidfile.exists():
-        old = int(pidfile.read_text())
-        if started(old):
+        old, when = (pidfile.read_text().split("\n", 1) + [""])[:2]
+        if when.strip() and started(old) == when.strip():
             say(f"stopping the abandoned run {old} and its journey")
-            os.kill(old, signal.SIGTERM)
+            os.kill(int(old), signal.SIGTERM)
             for _ in range(60):
-                if not started(old):
+                if started(old) != when.strip():
                     break
                 time.sleep(1)
             else:
                 raise RuntimeError(f"abandoned guest run {old} did not stop")
-    pidfile.write_text(str(os.getpid()))
+    pidfile.write_text(f"{os.getpid()}\n{started(os.getpid())}\n")
     home = os.environ["HOME"]
     env = {"HOME": home, "USER": os.environ.get("USER", ""), "LOGNAME": os.environ.get("LOGNAME", ""),
            "SHELL": "/bin/zsh", "LANG": "en_US.UTF-8", "TERM": "dumb",
@@ -387,6 +391,15 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
             status = child.wait()
         (results / "test.status").write_text(f"{status}\n")
         say(f"cargo test exited {status} after {time.monotonic() - began:.0f} s (build and journey)")
+        # `--ignored --exact` with a misspelled or non-ignored name runs nothing and exits 0;
+        # a build that fails runs nothing either. Neither is a verdict on the journey.
+        text = (results / "test.log").read_text(errors="replace")
+        counts = re.findall(r"(?m)^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", text)
+        ran = sum(int(p) + int(f) for p, f, _ in counts)
+        named = re.search(r"(?m)^test " + re.escape(journey) + r" \.\.\. ", text)
+        if ran != 1 or not named:
+            raise RuntimeError(f"APPARATUS: journey {journey} selected {ran} tests"
+                               + ("" if counts else " (no test result: see test.log)"))
         return status
     except KeyboardInterrupt:
         if child is not None and child.poll() is None:
@@ -398,16 +411,18 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
         say("cancelled")
         return 130
     finally:
+        pidfile.unlink(missing_ok=True)
         if mutant != "-" and source.exists():
             restored = subprocess.run(["git", "checkout", "-q", "--force", sha], cwd=source, env=env)
-            clean = subprocess.run(["git", "status", "--porcelain"], cwd=source, env=env,
-                                   capture_output=True, text=True).stdout
-            if restored.returncode or clean.strip():
-                print("ios-proofs(guest): APPARATUS: the mutant was not undone; the next run's "
-                      "checkout resets it:\n" + clean, file=sys.stderr, flush=True)
-            else:
-                say("mutant undone: the checkout is the commit again")
-        pidfile.unlink(missing_ok=True)
+            if restored.returncode == 0:
+                restored = subprocess.run(["git", "clean", "-q", "-ffd"], cwd=source, env=env)
+            check = subprocess.run(["git", "status", "--porcelain"], cwd=source, env=env,
+                                   capture_output=True, text=True)
+            if restored.returncode or check.returncode or check.stdout.strip():
+                raise RuntimeError("APPARATUS: the mutant was not undone (checkout exit "
+                                   f"{restored.returncode}, status exit {check.returncode}):\n"
+                                   + check.stdout)
+            say("mutant undone: the checkout is the commit again")
 
 
 def cancel_host(_signum, _frame):
@@ -429,7 +444,9 @@ if __name__ == "__main__":
         signal.signal(signal.SIGTERM, cancel_host)
         sys.exit(main(parser.parse_args()))
     except (RuntimeError, subprocess.CalledProcessError, OSError) as error:
-        message = str(error)
-        print(f"ios-proofs: {message if message.startswith(('PRODUCT:', 'APPARATUS:')) else 'APPARATUS: ' + message}",
-              file=sys.stderr)
+        # A failure while restoring a mutant can follow another; say both.
+        for failure in ([error.__context__] if isinstance(error.__context__, RuntimeError) else []) + [error]:
+            message = str(failure)
+            print(f"ios-proofs: {message if message.startswith(('PRODUCT:', 'APPARATUS:')) else 'APPARATUS: ' + message}",
+                  file=sys.stderr)
         sys.exit(2)
