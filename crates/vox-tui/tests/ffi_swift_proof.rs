@@ -138,6 +138,41 @@
 //!    pause and resume, the room's anchors, removal and readmission, leaving and ending each
 //!    show in the daemon's own `vox`, and an ordinary member is refused in the node's words.
 //!    `a_swift_app_runs_the_room_menu_from_its_embedded_node` says how, and its mutants.
+//! 7. **The embedded node is a computer** (ADR-057 IO-17, H-36): the app opened again on its data
+//!    directory runs My Computers (`swift-harness/node/computer.swift`) against the daemon, whose
+//!    computer has its node `default` selected as personal and an agent node `agent`:
+//!    (d) the program makes a pairing code and cancels it, and the daemon's `vox computer pair
+//!    --preview` of that code is refused in the daemon's words; (a) the program pastes the
+//!    daemon's code, sees the daemon's computer in its review, approves, the daemon approves, and
+//!    once both are confirmed the daemon's `vox computer status` says it is in a group with
+//!    "Swift Phone" (the name the app gave its computer) and lists it, and the program's status
+//!    lists the daemon's computer; (b) the daemon's `vox trust list` shows its agent node letting
+//!    the program's node read and drive and its personal node letting it read only, no policy
+//!    line of the daemon's names the program's node among those driven, and the program's status
+//!    names its node as its computer's personal node; (e) the daemon removes the program's
+//!    computer with `vox computer remove`, its review naming the program's node in the room they
+//!    share and the eviction taken as today; once the removal reaches the program (its status
+//!    offers the retirement review) its status says `removed`, and the daemon's agent node no
+//!    longer lists the program's node; (f) the program retires the old group and its status says
+//!    it is in no group.
+//!    (c), the program driving an agent's Session, rests here on (b)'s grant only: the embedded
+//!    node's Session calls (H-17, H-18) are not on this branch, so neither a Session listing with
+//!    `can_drive` nor an approval through `vox agent hook` is shown, and neither is the
+//!    program failing to read a later Session step after (e).
+//!    Stopping the node ends its computer's management role and drops it with its signer
+//!    (IO-13): nothing a person sees says so without a clock, so it is not gated here; it rests on
+//!    review of `VoxNode::stop` and on one reported observation (the H-36 pull request).
+//!
+//! Mutants for (7), each run once, each red PRODUCT on its own claim's assertion:
+//! - (a) the computer is named after the node, not the name the app gave (`phone.rs` `launch`):
+//!   the daemon is in a group with "default", not "Swift Phone".
+//! - (b) the node is not selected as its computer's personal node (`phone.rs` `ready`): the
+//!   agent node lets it read only, and the daemon's personal node drives it.
+//! - (d) `cancelComputerPairing` answers without cancelling (`node_computer.rs`): the daemon's
+//!   preview of the code is not refused.
+//! - (e) a removed computer's status does not say `removed` (`vox-core` `Management::status`).
+//! - (f) `changeComputerBinding` answers without changing (`node_computer.rs`): the program's
+//!   status still says `removed`.
 
 #![cfg(target_os = "macos")]
 
@@ -733,7 +768,7 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         identity: "daemon identity",
     };
     let daemon_fp = d.id();
-    let (_daemon, _daemon_out) = d.start("daemon identity\n");
+    let (daemon, daemon_out) = d.start("daemon identity\n");
     let (room, link) = d.room();
 
     // The app.
@@ -1143,7 +1178,7 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         .spawn()
         .unwrap();
     let mut to_again = again.stdin.take().unwrap();
-    let (_again, from_again) = watch(again);
+    let (again, from_again) = watch(again);
     let seen_again = Arc::new(Mutex::new(Vec::new()));
     let reopened = expect(&from_again, &seen_again, "REOPENED");
     if reopened != "REOPENED" {
@@ -1179,8 +1214,20 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
          {fetched}\n{corrupt}\nwhile closed: {said_closed}\nopened again: {said_back}\nno longer \
          trusted: {said_refused}"
     );
-    writeln!(to_again).unwrap();
-    expect(&from_again, &seen_again, "DONE");
+    // (6) The embedded node is a computer.
+    let watch: Watch = std::cell::RefCell::new(vec![Watched {
+        name: "the daemon (`vox daemon`)",
+        proc: daemon,
+        out: daemon_out,
+        seen: Arc::default(),
+    }]);
+    let app = Calls {
+        to: to_again,
+        from: from_again,
+        seen: seen_again,
+        _app: again,
+    };
+    a_computer(&d, app, &watch, &app_fp);
 
     eprintln!(
         "{joined}\ndaemon's read shows the app's post: {}\n{stream}\n{dgrams}\n{got}\nall the \
@@ -1200,6 +1247,207 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     );
     assert_eq!(dgrams, "DGRAMS 100", "all 100 datagrams must come back");
     assert_eq!(got, "GOT hello from daemon");
+}
+
+/// (6) The embedded node is a computer (ADR-057 IO-17, H-36): the app reopened on its data
+/// directory, `app` (`computer.swift`), pairs with the daemon's computer, is its personal node,
+/// is removed by it and retires the old group; each step is read where a person reads it, the
+/// program's status (the records the phone's My Computers shows) or the daemon's own `vox`. The
+/// claims are listed with their mutants in the module's doc.
+fn a_computer(d: &Daemon, mut app: Calls, watch: &Watch, app_fp: &str) {
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = d.run(args, "");
+        serde_json::from_str(&out).unwrap_or_else(|e| {
+            panic!(
+                "PRODUCT (staging): `vox {}` showed no status: {e}: {out}",
+                args.join(" ")
+            )
+        })
+    };
+    // The daemon's computer: its node `default` selected as personal, and an agent node `agent`.
+    d.run(&["id", "--node", "agent"], "");
+    d.run(
+        &["node", "unlock", "agent", "--passphrase-file", "-"],
+        "daemon identity\n",
+    );
+    d.run(&["computer", "personal", "default", "--json"], "");
+    let mac = json(&["computer", "status", "--json"])["this_computer"].clone();
+    let mac_name = mac["name"].as_str().unwrap_or_default().to_owned();
+
+    // (d) The program makes a pairing code and cancels it: the daemon pasting it is refused.
+    let code = app.ok("begin", "making a pairing code");
+    let (link, invite) = (
+        code["invite_link"].as_str().unwrap_or_default().to_owned(),
+        code["invite_id"].as_str().unwrap_or_default().to_owned(),
+    );
+    assert!(
+        link.starts_with("vox-computer://") && !invite.is_empty(),
+        "PRODUCT: `beginComputerPairing` must give a pairing code and its id: {code}"
+    );
+    app.ok(&format!("cancel {invite}"), "cancelling the pairing code");
+    let (pasted, _, refused) = said(d, &["computer", "pair", &link, "--preview", "--json"]);
+    let words =
+        "computer pairing code expired, cancelled, or unknown; no new trust was established";
+    assert!(
+        !pasted && refused.contains(words),
+        "PRODUCT: a pairing code the program cancelled must be refused to the daemon in its words \
+         ({words:?}); `vox computer pair --preview` {}: {refused}",
+        if pasted { "succeeded" } else { "failed" }
+    );
+
+    // (a) The program pastes the daemon's code, both approve, and each lists the other.
+    let code = json(&["computer", "pair", "--json"]);
+    let link = code["invite_link"].as_str().unwrap_or_default();
+    let preview = app.ok(
+        &format!("preview {link}"),
+        "reviewing the daemon's pairing code",
+    );
+    let operation = preview["pairing"]["operation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        preview["pairing"]["peer"] == mac_name.as_str()
+            && preview["pairing"]["approved_here"] == false,
+        "PRODUCT: the program's review of the daemon's code must show the daemon's computer, \
+         {mac_name:?}, not yet approved: {preview}"
+    );
+    app.ok(&format!("approve {operation}"), "approving the pairing");
+    let waiting = until_shown(
+        watch,
+        "the daemon's pairing waiting for its approval",
+        || json(&["computer", "status", "--json"]),
+        |s| s["state"] == "needs-approval",
+    );
+    let theirs = waiting["pairing"]["operation_id"]
+        .as_str()
+        .unwrap_or_default();
+    d.run(&["computer", "approve", theirs], "");
+    let (mac_status, phone_status) = until_shown(
+        watch,
+        "both computers confirmed",
+        || {
+            (
+                json(&["computer", "status", "--json"]),
+                app.ok("status", "reading the program's status"),
+            )
+        },
+        |(m, p)| m["state"] == "confirmed" && p["state"] == "confirmed",
+    );
+    let phone = phone_status["this"].clone();
+    let (_, mac_said, _) = said(d, &["computer", "status"]);
+    assert!(
+        mac_said.contains("This computer is in a group with Swift Phone.")
+            && mac_status["computers"].as_array().is_some_and(|c| c
+                .iter()
+                .any(|c| c["name"] == "Swift Phone" && c["fingerprint"] == phone["fingerprint"]))
+            && phone_status["computers"].as_array().is_some_and(|c| c
+                .iter()
+                .any(|c| c["name"] == mac_name.as_str() && c["fingerprint"] == mac["fingerprint"])),
+        "PRODUCT: paired, the daemon's `vox computer status` must list the program's computer by \
+         the name it was given, \"Swift Phone\", and the program's status the daemon's, \
+         {mac_name:?}: the daemon said {mac_said}; the program {phone_status}"
+    );
+
+    // (b) Policy, as the daemon's keyrings and policy show it: the agent node lets the program's
+    // node read and drive; the personal node lets it read only; nothing drives the program's node.
+    let ring = |node: &str| {
+        until_shown(
+            watch,
+            &format!("the program's node in {node}'s keyring"),
+            || said(d, &["trust", "list", "--node", node]),
+            |(ok, out, _)| *ok && out.contains(app_fp),
+        )
+        .1
+        .lines()
+        .find(|l| l.contains(app_fp))
+        .unwrap_or_default()
+        .to_owned()
+    };
+    let (by_agent, by_personal) = (ring("agent"), ring("default"));
+    let topology = json(&["computer", "status", "--json"])["topology"].clone();
+    let drives_phone = topology.as_array().is_some_and(|lines| {
+        lines.iter().filter_map(|l| l.as_str()).any(|l| {
+            l.split_once("can Drive:")
+                .is_some_and(|(_, driven)| driven.contains("(Swift Phone)"))
+        })
+    });
+    assert!(
+        by_agent.ends_with("read + drive")
+            && by_personal.ends_with("read")
+            && !drives_phone
+            && phone_status["selected_node"] == app_fp,
+        "PRODUCT: the program's node, its computer's personal node ({}), must be let read and \
+         drive by the daemon's agent node, read only by its personal node, and driven by none: \
+         agent's keyring: {by_agent:?}; personal's: {by_personal:?}; policy: {topology}",
+        phone_status["selected_node"]
+    );
+
+    // (e) The daemon removes the program's computer, its room choice taken as today (the
+    // program's node evicted from the room they share).
+    let mut remove = d
+        .command(&[
+            "computer",
+            "remove",
+            phone["fingerprint"].as_str().unwrap_or_default(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("APPARATUS: could not run vox computer remove");
+    remove.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let removal = remove
+        .wait_with_output()
+        .expect("APPARATUS: vox computer remove's output");
+    let reviewed = String::from_utf8_lossy(&removal.stderr).into_owned();
+    assert!(
+        removal.status.success()
+            && reviewed.contains("Remove computer Swift Phone (")
+            && reviewed.contains(&format!("{app_fp} in room "))
+            && reviewed.contains("evict through vox room remove-member"),
+        "PRODUCT (staging): the daemon's `vox computer remove` must review the program's node in \
+         the room they share and remove it: {}{reviewed}",
+        String::from_utf8_lossy(&removal.stdout)
+    );
+    let removed = until_shown(
+        watch,
+        "the program's status after the removal reached it",
+        || app.ok("status", "reading the program's status"),
+        |p| p["retirement"].is_object(),
+    );
+    assert!(
+        removed["state"] == "removed",
+        "PRODUCT: removed by the daemon, the program's status must say this computer was removed \
+         from its group (state \"removed\"): {removed}"
+    );
+    let after = until_shown(
+        watch,
+        "the agent node's keyring without the program's node",
+        || said(d, &["trust", "list", "--node", "agent"]),
+        |(ok, out, _)| *ok && !out.contains(app_fp),
+    );
+    assert!(
+        after.1.lines().any(|l| l.ends_with("read + drive")),
+        "PRODUCT (staging): the agent node's keyring must still let the daemon's personal node \
+         read and drive it: {}",
+        after.1
+    );
+
+    // (f) The program retires the old group, and its status shows it.
+    let retired = app.ok("retire", "retiring the old group");
+    assert!(
+        retired["state"] == "individual"
+            && retired["retirement"].is_null()
+            && retired["computers"].as_array().is_some_and(Vec::is_empty),
+        "PRODUCT: retired, the program's status must say this computer is in no group: {retired}"
+    );
+    app.ok("stop", "stopping the node");
+    eprintln!(
+        "(6) the daemon: {mac_said}\nthe program, paired: {phone_status}\nagent's keyring: \
+         {by_agent}\npersonal's: {by_personal}\nremoval: {reviewed}\nthe program, removed: \
+         {removed}\nretired: {retired}"
+    );
 }
 
 /// The Swift node program in `rooms` mode (`swift-harness/node/rooms.swift`): it makes one

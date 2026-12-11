@@ -20,6 +20,7 @@
 
 import Foundation
 import SwiftUI
+import UIKit
 
 @MainActor
 final class Phone: ObservableObject {
@@ -75,6 +76,11 @@ final class Phone: ObservableObject {
     /// anyone, and on IPv4-only Wi-Fi it sends IPv4 as ever (ADR-057 IO-4, H-2's `VoxNode.start`).
     static let listen = "[::]:0"
 
+    /// The name this phone's computer presents to the person's other computers, given once, when
+    /// the node's first start makes the computer: the device's name as iOS gives it to the app
+    /// (ADR-057 IO-17). There is no rename.
+    private var computerName: String { UIDevice.current.name }
+
     init() {
         dataDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("vox", isDirectory: true)
@@ -110,7 +116,8 @@ final class Phone: ObservableObject {
         guard name != nil, node == nil else { return }
         phase = .opening
         do {
-            adopt(try await VoxNodeProfile.start(dataDir: dataDir, listen: Self.listen))
+            adopt(try await VoxNodeProfile.start(dataDir: dataDir, computerName: computerName,
+                                                 listen: Self.listen))
             if wasShowingMade { phase = .made }
         } catch VoxNodeProfileError.notRemembered {
             phase = .unlockNeeded
@@ -162,6 +169,7 @@ final class Phone: ObservableObject {
                 let handle = try Passphrase(bytes: bytes)
                 defer { handle.wipe() }
                 let node = try await VoxNode.make(dataDir: self.dataDir.path, name: name,
+                                                  computerName: self.computerName,
                                                   passphrase: handle, listen: Self.listen)
                 try VoxNodeProfile.remember(identityPassphrase: bytes)
                 self.name = nodeOnDisk(dataDir: self.dataDir.path)
@@ -192,7 +200,9 @@ final class Phone: ObservableObject {
                 try VoxNodeProfile.prepare(self.dataDir)
                 let handle = try Passphrase(bytes: bytes)
                 defer { handle.wipe() }
-                let node = try await VoxNode.start(dataDir: self.dataDir.path, passphrase: handle,
+                let node = try await VoxNode.start(dataDir: self.dataDir.path,
+                                                   computerName: self.computerName,
+                                                   passphrase: handle,
                                                    listen: Self.listen)
                 try VoxNodeProfile.remember(identityPassphrase: bytes)
                 self.adopt(node)

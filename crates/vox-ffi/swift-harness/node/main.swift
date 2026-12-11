@@ -49,8 +49,9 @@
 //                           within a minute, with what the node last said; then it ends)
 //   (waits for a line on stdin: it stops trusting the daemon)
 //   UNTRUSTED
-//   (waits for a line on stdin)
-//   DONE
+//   then My Computers, a call a line, until `stop` (computer.swift)
+//
+// Its computer (ADR-057 IO-17) is named "Swift Phone" when the first start makes it.
 
 import CryptoKit
 import Foundation
@@ -148,7 +149,7 @@ func unmeasured(_ node: VoxNode, _ line: String) async -> Never {
 if args.count == 6 {
     do {
         let identity = try Passphrase(bytes: Data("harness identity".utf8))
-        let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+        let node = try await VoxNode.start(dataDir: dataDir, computerName: "Swift Phone", passphrase: identity, listen: "127.0.0.1:0")
         let room = args[5]
         // The node opens its saved rooms by itself, no passphrase asked; for up to a minute.
         for _ in 0..<240 where !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
@@ -164,9 +165,8 @@ if args.count == 6 {
         _ = readLine()
         try await node.untrust(fingerprint: daemon, passphrase: identity)
         say("UNTRUSTED")
-        _ = readLine()
-        say("DONE")
-        await node.stop()
+        // My Computers, a call a line (computer.swift), until `stop`.
+        await computerCalls(node)
         exit(0)
     } catch {
         say("ERROR \(error)")
@@ -180,7 +180,7 @@ func hex(_ digest: SHA256.Digest) -> String {
 
 do {
     let identity = try Passphrase(bytes: Data("harness identity".utf8))
-    let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+    let node = try await VoxNode.start(dataDir: dataDir, computerName: "Swift Phone", passphrase: identity, listen: "127.0.0.1:0")
     say("FP \(node.fingerprint())")
     node.subscribe(listener: Listener())
 

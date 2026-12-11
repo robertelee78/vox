@@ -55,7 +55,7 @@ struct NotSynced: Error {}
 do {
     say("PID \(getpid())")
     let identity = try Passphrase(bytes: Data("harness identity".utf8))
-    let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: listen)
+    let node = try await VoxNode.start(dataDir: dataDir, computerName: "ios node", passphrase: identity, listen: listen)
     say("FP \(node.fingerprint())")
     node.subscribe(listener: Listener())
     let room = try await node.joinRoom(link: link, passphrase: try Passphrase(bytes: Data(roomPassphrase.utf8)))

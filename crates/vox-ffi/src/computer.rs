@@ -260,6 +260,57 @@ impl From<core::ComputerBindingAction> for ComputerBindingAction {
         }
     }
 }
+/// One room a computer's removal acts on: the removed computer's node `member` in `room`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ComputerRemovalRoom {
+    /// Room id, base32.
+    pub room: String,
+    /// The removed computer's node, base32.
+    pub member: String,
+    /// This computer's node that sees the room, base32.
+    pub local_node: String,
+    /// This computer's node that may evict the member, base32; none until one can.
+    pub command_node: Option<String>,
+    /// The room's reviewed governance revision; a room that changed needs another review.
+    pub revision: u64,
+}
+impl From<core::RemovalRoom> for ComputerRemovalRoom {
+    fn from(v: core::RemovalRoom) -> Self {
+        let id = vox_core::node::link::b32_encode;
+        Self {
+            room: id(&v.room),
+            member: id(&v.member),
+            local_node: id(&v.local_node),
+            command_node: (v.command_node != [0; 32]).then(|| id(&v.command_node)),
+            revision: v.revision,
+        }
+    }
+}
+/// A saved removal of a computer and the room memberships it still waits on.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ComputerRemoval {
+    /// Signed removal event.
+    pub event: String,
+    /// Removed computer's fingerprint.
+    pub computer: String,
+    /// The person chose to keep the removed computer's room memberships.
+    pub keep_rooms: bool,
+    /// Memberships not yet removed.
+    pub pending: Vec<ComputerRemovalRoom>,
+    /// This computer's nodes whose rooms cannot be checked until they are unlocked.
+    pub unchecked_nodes: Vec<String>,
+}
+impl From<core::RemovalProgress> for ComputerRemoval {
+    fn from(v: core::RemovalProgress) -> Self {
+        Self {
+            event: v.event,
+            computer: v.computer,
+            keep_rooms: v.keep_rooms,
+            pending: v.pending.into_iter().map(Into::into).collect(),
+            unchecked_nodes: v.unchecked_nodes,
+        }
+    }
+}
 /// Public daemon-wide pairing state, independent of any selected chat node.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ComputerStatus {
@@ -295,6 +346,10 @@ pub struct ComputerStatus {
     pub binding_actions: Vec<ComputerBindingAction>,
     /// Removed members; remote erasure is never asserted.
     pub removed: Vec<ComputerIdentity>,
+    /// Rooms a removal review acts on, given back as reviewed when the removal is confirmed.
+    pub removal_rooms: Vec<ComputerRemovalRoom>,
+    /// Saved removal choices and the room memberships they still wait on.
+    pub removals: Vec<ComputerRemoval>,
     /// Exact displayed removal confirmation frontier.
     pub frontier: String,
     /// Saved local personal node, if selected.
@@ -325,6 +380,8 @@ impl From<core::ComputerStatus> for ComputerStatus {
             topology: v.topology,
             binding_actions: v.binding_actions.into_iter().map(Into::into).collect(),
             removed: v.removed.into_iter().map(Into::into).collect(),
+            removal_rooms: v.removal_rooms.into_iter().map(Into::into).collect(),
+            removals: v.removals.into_iter().map(Into::into).collect(),
             frontier: v.frontier,
             selected_node: v.selected_node,
             selected_name: v.selected_name,

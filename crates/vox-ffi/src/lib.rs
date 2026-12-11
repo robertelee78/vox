@@ -38,6 +38,7 @@ uniffi::setup_scaffolding!();
 mod client;
 mod computer;
 mod network;
+mod node_computer;
 mod node_files;
 mod node_rooms;
 mod phone;
@@ -55,7 +56,8 @@ pub use client::{
 pub use computer::{
     ComputerApplication, ComputerBindingAction, ComputerGroupConflict, ComputerGroupRetirement,
     ComputerIdentity, ComputerNode, ComputerNodeLifecycle, ComputerNodeObservation,
-    ComputerNodeStatus, ComputerStatus, ExchangeRecord, PairingPreview,
+    ComputerNodeStatus, ComputerRemoval, ComputerRemovalRoom, ComputerStatus, ExchangeRecord,
+    PairingPreview,
 };
 pub use reply::PostType;
 
@@ -264,6 +266,10 @@ pub struct VoxNode {
     runtime: Mutex<Option<Runtime>>,
     rt: Handle,
     node: NodeHandle,
+    /// The node's name, which its computer knows it by.
+    name: vox_core::node::paths::NodeName,
+    /// This phone's computer (ADR-057 IO-17), until [`VoxNode::stop`] takes it.
+    computer: Mutex<Option<vox_core::node::computer::ComputerHost>>,
 }
 
 impl VoxNode {
@@ -325,20 +331,29 @@ impl VoxNode {
     /// The node started is the one `data_dir` holds ([`phone::node_on_disk`]), or `default` in a
     /// directory that holds none; the iPhone's node is made by name with [`Self::make`].
     ///
+    /// The data root is a computer (ADR-057 IO-17): its computer starts first, then the node, as
+    /// that computer's selected personal node (`phone.rs`). `computer_name` names the computer
+    /// when this start creates it (the device's name as iOS gives it to the app); a computer made
+    /// before keeps its name.
+    ///
     /// The iOS app starts it through `VoxNodeProfile.start` (`swift/VoxNodeProfile.swift`), which
     /// first keeps the directory out of backups and readable only while the device is unlocked
     /// (ADR-057 IO-13).
     ///
     /// # Errors
-    /// A wrong passphrase, an unusable directory, or an address that will not bind.
+    /// A wrong passphrase, an unusable directory, an address that will not bind, or a computer
+    /// state that cannot open.
     #[uniffi::constructor]
     pub async fn start(
         data_dir: String,
+        computer_name: String,
         passphrase: Arc<Passphrase>,
         listen: String,
     ) -> Result<Arc<Self>, VoxError> {
         let name = phone::node_on_disk(data_dir.clone()).unwrap_or_else(|| "default".to_owned());
-        Self::launch(data_dir, name, passphrase, listen).await
+        let name =
+            vox_core::node::paths::NodeName::parse(&name).map_err(|e| failed(e.to_string()))?;
+        Self::launch(data_dir, name, computer_name, passphrase, listen).await
     }
 
     /// This node's identity fingerprint, base32 — what others `trust`.
@@ -354,9 +369,20 @@ impl VoxNode {
     /// Stop the node: what the app calls when the phone locks or the app leaves the foreground
     /// (ADR-057 IO-13). Secret-using work stops, every room is locked and its key wiped, the
     /// identity's keys and derived material are wiped, and the network is torn down; it returns
-    /// once the store is closed. Rooms open now stay remembered, and open again at the next
+    /// once the store is closed. This phone's computer stops with it: its management role ends,
+    /// and its signer is dropped with the runtime and, last, with this object, which the app
+    /// releases once this returns. Rooms open now stay remembered, and open again at the next
     /// [`Self::start`]. The object is unusable afterwards.
     pub async fn stop(&self) {
+        let computer = self
+            .computer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(computer) = &computer {
+            computer.detached(&self.name);
+            computer.stop();
+        }
         let node = self.node.clone();
         let _ = self
             .on_node(async move {
@@ -364,6 +390,7 @@ impl VoxNode {
                 Ok(())
             })
             .await;
+        drop(computer);
         if let Some(rt) = self
             .runtime
             .lock()
