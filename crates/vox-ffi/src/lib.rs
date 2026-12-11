@@ -265,7 +265,8 @@ pub struct VoxNode {
     /// The node's own runtime. Held behind a lock so [`VoxNode::stop`] can shut it down.
     runtime: Mutex<Option<Runtime>>,
     rt: Handle,
-    node: NodeHandle,
+    /// The node, until [`VoxNode::stop`] takes it.
+    node: Mutex<Option<NodeHandle>>,
     /// The node's name, which its computer knows it by.
     name: vox_core::node::paths::NodeName,
     /// This phone's computer (ADR-057 IO-17), until [`VoxNode::stop`] takes it.
@@ -273,6 +274,15 @@ pub struct VoxNode {
 }
 
 impl VoxNode {
+    /// The node, while it runs.
+    fn node(&self) -> Result<NodeHandle, VoxError> {
+        self.node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| failed("the node stopped"))
+    }
+
     /// Run `fut` on the node's runtime and await it from wherever the caller is — the
     /// foreign executor, typically. The work never runs on the caller's thread.
     async fn on_node<T, F>(&self, fut: F) -> Result<T, VoxError>
@@ -287,7 +297,7 @@ impl VoxNode {
     }
 
     async fn apply(&self, what: &'static str, cmd: NodeCommand) -> Result<(), VoxError> {
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { outcome(what, node.apply(cmd).await) })
             .await
     }
@@ -359,20 +369,21 @@ impl VoxNode {
     /// This node's identity fingerprint, base32 — what others `trust`.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        self.node
-            .view()
-            .identity
+        self.node()
+            .ok()
+            .and_then(|node| node.view().identity)
             .map(|i| b32_encode(&i.fingerprint))
             .unwrap_or_default()
     }
 
     /// Stop the node: what the app calls when the phone locks or the app leaves the foreground
     /// (ADR-057 IO-13). Secret-using work stops, every room is locked and its key wiped, the
-    /// identity's keys and derived material are wiped, and the network is torn down; it returns
-    /// once the store is closed. This phone's computer stops with it: its management role ends,
-    /// and its signer is dropped with the runtime and, last, with this object, which the app
-    /// releases once this returns. Rooms open now stay remembered, and open again at the next
-    /// [`Self::start`]. The object is unusable afterwards.
+    /// identity's keys and derived material are wiped, and the network is torn down. This phone's
+    /// computer stops with it: its follower ends, and its management role, its signer and its
+    /// presence are dropped. It returns once the store is closed and every task the node ran has
+    /// been dropped, so nothing of the node or its computer is held after it, whether or not the
+    /// app still holds this object. Rooms open now stay remembered, and open again at the next
+    /// [`Self::start`]. The object is unusable afterwards: every call says the node stopped.
     pub async fn stop(&self) {
         let computer = self
             .computer
@@ -383,30 +394,46 @@ impl VoxNode {
             computer.detached(&self.name);
             computer.stop();
         }
-        let node = self.node.clone();
-        let _ = self
-            .on_node(async move {
-                let _ = node.apply(NodeCommand::Shutdown).await;
-                Ok(())
-            })
-            .await;
-        drop(computer);
-        if let Some(rt) = self
+        let node = self
+            .node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(node) = &node {
+            let node = node.clone();
+            let _ = self
+                .rt
+                .spawn(async move {
+                    let _ = node.apply(NodeCommand::Shutdown).await;
+                })
+                .await;
+        }
+        drop((node, computer));
+        let runtime = self
             .runtime
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            rt.shutdown_background();
+            .take();
+        if let Some(runtime) = runtime {
+            // Dropping the runtime returns once every task on it has been dropped: the actor,
+            // the management role's, the presence's and every listener's, with the clones of the
+            // node and of its computer they held. On a thread of its own, so that the app's
+            // executor is not held while it waits.
+            let (dropped, done) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                drop(runtime);
+                let _ = dropped.send(());
+            });
+            let _ = done.await;
         }
     }
 
     /// Every room this node holds.
     #[must_use]
     pub fn rooms(&self) -> Vec<Room> {
-        self.node
-            .view()
-            .channels
+        self.node()
+            .map(|node| node.view().channels)
+            .unwrap_or_default()
             .into_iter()
             .map(|c| Room {
                 id: b32_encode(&c.channel_id),
@@ -433,7 +460,7 @@ impl VoxNode {
         passphrase: Arc<Passphrase>,
     ) -> Result<String, VoxError> {
         let before: Vec<Digest32> = self
-            .node
+            .node()?
             .view()
             .channels
             .iter()
@@ -448,7 +475,7 @@ impl VoxNode {
             },
         )
         .await?;
-        self.node
+        self.node()?
             .view()
             .channels
             .iter()
@@ -499,7 +526,7 @@ impl VoxNode {
         passphrase: Arc<Passphrase>,
     ) -> Result<String, VoxError> {
         let before: Vec<Digest32> = self
-            .node
+            .node()?
             .view()
             .channels
             .iter()
@@ -513,7 +540,7 @@ impl VoxNode {
             },
         )
         .await?;
-        self.node
+        self.node()?
             .view()
             .channels
             .iter()
@@ -528,7 +555,7 @@ impl VoxNode {
     /// If the room is not open.
     pub async fn invite(&self, room: String) -> Result<String, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             let mut events = node.subscribe();
             outcome(
@@ -578,10 +605,10 @@ impl VoxNode {
         let channel_id = digest(&room, "room id")?;
         let mut env = reply::draft(kind.kind(), &text, &re)?;
         let mut saved = reply::Saved {
-            history: self.node.history_reader(),
+            history: self.node()?.history_reader(),
             channel_id,
         };
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             reply::apply(&mut env, &mut saved, "posted").await?;
             let text = env.to_text();
@@ -608,7 +635,7 @@ impl VoxNode {
             .as_deref()
             .map(|h| digest(h, "message id"))
             .transpose()?;
-        let history = self.node.history_reader();
+        let history = self.node()?.history_reader();
         self.on_node(async move {
             let page = history
                 .older_page(channel_id, before, 64)
@@ -626,8 +653,10 @@ impl VoxNode {
     /// Deliver newly readable messages without retaining every delivered hash.
     /// Existing readable history is available through [`VoxNode::read_page`].
     pub fn subscribe(&self, listener: Arc<dyn EventListener>) {
-        let mut events = self.node.subscribe();
-        let node = self.node.clone();
+        let Ok(node) = self.node() else {
+            return;
+        };
+        let mut events = node.subscribe();
         let history = node.history_reader();
         let mut delivered: std::collections::HashMap<Digest32, vox_core::node::api::HistoryCursor> =
             node.view()
@@ -742,14 +771,14 @@ impl VoxNode {
         } else {
             Some(digest(&room, "room id")?)
         };
-        let inner = self
-            .node
+        let node = self.node()?;
+        let inner = node
             .app()
             .listen(room, &label)
             .map_err(|e| failed(e.to_string()))?;
         Ok(Arc::new(AppListener {
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
-            hub: Arc::clone(self.node.app()),
+            hub: Arc::clone(node.app()),
             rt: self.rt.clone(),
         }))
     }
@@ -767,7 +796,7 @@ impl VoxNode {
         datagrams: bool,
     ) -> Result<Arc<AppStream>, VoxError> {
         let (room, peer) = (digest(&room, "room id")?, input_fingerprint(&peer)?);
-        let hub = Arc::clone(self.node.app());
+        let hub = Arc::clone(self.node()?.app());
         let stream = self
             .on_node(async move {
                 hub.open(room, peer, labels, datagrams)

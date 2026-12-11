@@ -149,7 +149,12 @@
 //!    lists the daemon's computer; (b) the daemon's `vox trust list` shows its agent node letting
 //!    the program's node read and drive and its personal node letting it read only, no policy
 //!    line of the daemon's names the program's node among those driven, and the program's status
-//!    names its node as its computer's personal node; (e) the daemon removes the program's
+//!    names its node as its computer's personal node; (g) a second daemon's computer joins the
+//!    group from the program's pairing code and its node joins a room the program created; the
+//!    program reviews removing that computer (its review names the one room), removes it choosing
+//!    to evict, and its saved removal keeps no room membership; the node leaves the program's
+//!    room roster (as the room's Pause menu captures it) and the second daemon's `vox computer
+//!    status` says it was removed from its group; (e) the daemon removes the program's
 //!    computer with `vox computer remove`, its review naming the program's node in the room they
 //!    share and the eviction taken as today; once the removal reaches the program (its status
 //!    offers the retirement review) its status says `removed`, and the daemon's agent node no
@@ -160,8 +165,10 @@
 //!    `can_drive` nor an approval through `vox agent hook` is shown, and neither is the
 //!    program failing to read a later Session step after (e).
 //!    Stopping the node ends its computer's management role and drops it with its signer
-//!    (IO-13): nothing a person sees says so without a clock, so it is not gated here; it rests on
-//!    review of `VoxNode::stop` and on one reported observation (the H-36 pull request).
+//!    (IO-13), and returns only once every task of the node's runtime has been dropped: nothing a
+//!    person sees says the signer is gone, so it is not gated here; it rests on review of
+//!    `VoxNode::stop` and on one reported observation (the H-36 pull request: started again in
+//!    the same process, the node binds the same kept port).
 //!
 //! Mutants for (7), each run once, each red PRODUCT on its own claim's assertion:
 //! - (a) the computer is named after the node, not the name the app gave (`phone.rs` `launch`):
@@ -173,6 +180,8 @@
 //! - (e) a removed computer's status does not say `removed` (`vox-core` `Management::status`).
 //! - (f) `changeComputerBinding` answers without changing (`node_computer.rs`): the program's
 //!   status still says `removed`.
+//! - (g) `removeComputer` keeps the room memberships whatever the person chose
+//!   (`node_computer.rs`): the program's saved removal keeps them.
 
 #![cfg(target_os = "macos")]
 
@@ -1227,7 +1236,7 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         seen: seen_again,
         _app: again,
     };
-    a_computer(&d, app, &watch, &app_fp);
+    a_computer(&d, app, &watch, &app_fp, tmp.path());
 
     eprintln!(
         "{joined}\ndaemon's read shows the app's post: {}\n{stream}\n{dgrams}\n{got}\nall the \
@@ -1254,7 +1263,7 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
 /// is removed by it and retires the old group; each step is read where a person reads it, the
 /// program's status (the records the phone's My Computers shows) or the daemon's own `vox`. The
 /// claims are listed with their mutants in the module's doc.
-fn a_computer(d: &Daemon, mut app: Calls, watch: &Watch, app_fp: &str) {
+fn a_computer(d: &Daemon, mut app: Calls, watch: &Watch, app_fp: &str, tmp: &Path) {
     let json = |args: &[&str]| -> serde_json::Value {
         let out = d.run(args, "");
         serde_json::from_str(&out).unwrap_or_else(|e| {
@@ -1383,6 +1392,114 @@ fn a_computer(d: &Daemon, mut app: Calls, watch: &Watch, app_fp: &str) {
         phone_status["selected_node"]
     );
 
+    // (g) The program removes a computer itself, with its room choice: a second daemon's
+    // computer joins the group from the program's pairing code, and its node joins a room the
+    // program created; the program reviews the removal and removes it, evicting that node.
+    let d2 = Daemon {
+        data: tmp.join("daemon2/data"),
+        cfg: tmp.join("daemon2/cfg"),
+        identity: "daemon2 identity",
+    };
+    let d2_node = d2.id();
+    let (d2_proc, d2_out) = d2.start("daemon2 identity\n");
+    watch.borrow_mut().push(Watched {
+        name: "the second daemon (`vox daemon`)",
+        proc: d2_proc,
+        out: d2_out,
+        seen: Arc::default(),
+    });
+    let code = app.ok("begin", "making a pairing code for the second computer");
+    let link = code["invite_link"].as_str().unwrap_or_default();
+    d2.run(&["computer", "pair", link, "--json"], "yes\n");
+    let asked = until_shown(
+        watch,
+        "the second computer's pairing waiting for the program's approval",
+        || app.ok("status", "reading the program's status"),
+        |p| p["state"] == "needs-approval",
+    );
+    let operation = asked["pairing"]["operation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    app.ok(
+        &format!("approve {operation}"),
+        "approving the second computer",
+    );
+    let d2_computer = until_shown(
+        watch,
+        "the second computer confirmed in the group",
+        || {
+            serde_json::from_str::<serde_json::Value>(
+                &d2.run(&["computer", "status", "--json"], ""),
+            )
+            .unwrap_or_default()
+        },
+        |s| s["state"] == "confirmed",
+    )["this_computer"]["fingerprint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let own_room = app.ok("create phone-room", "creating a room");
+    let own_room = own_room.as_str().unwrap_or_default().to_owned();
+    let own_link = app.ok(&format!("link {own_room}"), "copying the room's link");
+    d2.run(
+        &[
+            "room",
+            "join",
+            "--passphrase-file",
+            "-",
+            own_link.as_str().unwrap_or_default(),
+        ],
+        "room passphrase\n",
+    );
+    let in_roster = |app: &mut Calls| {
+        app.ok(&format!("roster {own_room}"), "reading the room's members")
+            .as_array()
+            .is_some_and(|m| m.iter().any(|m| m == d2_node.as_str()))
+    };
+    until_shown(
+        watch,
+        "the second computer's node in the program's room",
+        || in_roster(&mut app),
+        |shown| *shown,
+    );
+    let review = app.ok(
+        &format!("review {d2_computer}"),
+        "reviewing the second computer's removal",
+    );
+    assert!(
+        review["removal_rooms"].as_u64() == Some(1),
+        "PRODUCT: the program's removal review must name the one room where the second \
+         computer's node is a member: {review}"
+    );
+    let frontier = review["frontier"].as_str().unwrap_or_default();
+    let removing = app.ok(
+        &format!("remove {d2_computer} {frontier} evict"),
+        "removing the second computer",
+    );
+    let choice = removing["removals"]
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["computer"] == d2_computer.as_str()))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        choice["keep_rooms"] == false,
+        "PRODUCT: the program removed the second computer choosing to evict its node from the \
+         room, so its saved removal must not keep the room memberships: {removing}"
+    );
+    until_shown(
+        watch,
+        "the second computer's node gone from the program's room",
+        || in_roster(&mut app),
+        |shown| !*shown,
+    );
+    let (_, d2_said, _) = until_shown(
+        watch,
+        "the second daemon saying it was removed",
+        || said(&d2, &["computer", "status"]),
+        |(ok, out, _)| *ok && out.contains("This computer was removed from its group."),
+    );
+
     // (e) The daemon removes the program's computer, its room choice taken as today (the
     // program's node evicted from the room they share).
     let mut remove = d
@@ -1443,6 +1560,7 @@ fn a_computer(d: &Daemon, mut app: Calls, watch: &Watch, app_fp: &str) {
         "PRODUCT: retired, the program's status must say this computer is in no group: {retired}"
     );
     app.ok("stop", "stopping the node");
+    eprintln!("(g) the program's removal: {removing}\nthe second daemon: {d2_said}");
     eprintln!(
         "(6) the daemon: {mac_said}\nthe program, paired: {phone_status}\nagent's keyring: \
          {by_agent}\npersonal's: {by_personal}\nremoval: {reviewed}\nthe program, removed: \
