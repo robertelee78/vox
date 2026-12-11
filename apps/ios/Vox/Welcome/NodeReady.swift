@@ -3,8 +3,7 @@
 
 import SwiftUI
 
-/// Your node is ready (S2): its fingerprint, to give to the people and computers that will trust
-/// it.
+/// Your node is ready (S2): its fingerprint, to give to the people that will trust it.
 struct NodeReady: View {
     @ObservedObject var phone: Phone
 
@@ -14,9 +13,7 @@ struct NodeReady: View {
                 Text("Your node is ready").title()
                 Text("\(phone.name ?? "") · Ready").accessibilityIdentifier("node-ready-name")
                 FingerprintView(fingerprint: phone.fingerprint)
-                Text("People add this fingerprint to their keyring to read what you write. To steer "
-                    + "a computer's agents from this phone, approve this phone on that computer "
-                    + "with this fingerprint.")
+                Text("People add this fingerprint to their keyring to read what you write.")
                     .secondaryText()
                 Button("Continue") { phone.shown() }
                     .buttonStyle(.voxPrimary)

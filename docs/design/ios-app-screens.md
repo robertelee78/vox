@@ -247,7 +247,7 @@ to the people and computers that will trust it (H-6, R7, K-1).
 | Fingerprint card | fingerprint art (5×5) beside the grouped 52 characters, four to a group, five groups to a line, SF Mono | Selectable | K-1, L-9 |
 | QR code | the bare fingerprint as a QR code, dark modules on `text.primary` in dark and on `bg.overlay` in light | For a computer or a person to scan | K-1, R7 |
 | Buttons | Copy Fingerprint · Share… | Copy puts the bare fingerprint on the pasteboard, as `vox id` prints it; Share opens the system share sheet with the same text | K-1 |
-| Hint | People add this fingerprint to their keyring to read what you write. To steer a computer's agents from this phone, approve this phone on that computer with this fingerprint. | | IO-17, H-14 |
+| Hint | People add this fingerprint to their keyring to read what you write. | | K-1 |
 | Primary button | Continue | To S4 | |
 
 **Reused.** The fingerprint card (`NodeCard.swift`/`KeyringCard.swift` layout and

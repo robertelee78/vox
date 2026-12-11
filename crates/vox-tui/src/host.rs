@@ -30,7 +30,6 @@ mod attention;
 mod computer;
 mod diagnostics;
 mod local_trust;
-mod phone;
 pub(crate) mod room_pause;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -106,8 +105,6 @@ struct Inner {
     metrics: Arc<DaemonMetrics>,
     stopping: AtomicBool,
     next_generation: AtomicU64,
-    /// One phone-approval pass at a time, and what the last ones could not do (ADR-057 IO-17).
-    phones: tokio::sync::Mutex<phone::PhoneWork>,
     /// One search at a time; concurrent clients do not multiply sockets or network traffic.
     anchor_search: tokio::sync::Mutex<()>,
     stop_asked: tokio::sync::Notify,
@@ -922,7 +919,6 @@ impl Router {
                     metrics: Arc::new(DaemonMetrics::default()),
                     stopping: AtomicBool::new(false),
                     next_generation: AtomicU64::new(1),
-                    phones: tokio::sync::Mutex::default(),
                     anchor_search: tokio::sync::Mutex::new(()),
                     stop_asked: tokio::sync::Notify::new(),
                     serve_only: Mutex::default(),
@@ -5309,11 +5305,6 @@ impl Router {
                                             node: node.clone(),
                                             fingerprint,
                                         });
-                                        // A node Ready now grants an approved phone before
-                                        // its attach is answered (ADR-057 IO-17).
-                                        if let Err(why) = self.reconcile_phones().await {
-                                            eprintln!("vox daemon: phone approval waits: {why}");
-                                        }
                                         // A saved registration is a durable opening obligation.
                                         for session in registered {
                                             self.watch_harness(
@@ -6249,17 +6240,9 @@ impl Dispatch for Router {
             | DaemonRequest::ComputerPreview { .. }
             | DaemonRequest::ComputerApprove { .. }
             | DaemonRequest::ComputerCancel { .. }
+            | DaemonRequest::ComputerPersonal { .. }
             | DaemonRequest::ComputerBinding { .. }
             | DaemonRequest::ComputerRemove { .. } => self.computer_request(request).await,
-            // Binding Vox.app to another node changes which nodes may grant an approved phone.
-            DaemonRequest::ComputerPersonal { .. } => {
-                let answer = self.computer_request(request).await;
-                if let Err(why) = self.reconcile_phones().await {
-                    eprintln!("vox daemon: phone approval waits: {why}");
-                }
-                answer
-            }
-            DaemonRequest::ComputerPhone { phone, name } => self.approve_phone(&phone, &name).await,
             DaemonRequest::Nodes => {
                 let computer = Arc::clone(&self.inner.defaults.computer.computer);
                 tokio::task::spawn_blocking(move || {
