@@ -8,7 +8,12 @@ import SwiftUI
 struct AnswerComposer: View {
     @ObservedObject var phone: Phone
     let room: String
-    let ask: RoomMessage
+    /// The ask's id: all the composer needs to answer it, before the ask itself is read.
+    let ask: String
+    /// Who asked it, once the ask is read.
+    let asker: String?
+    /// The answer was sent.
+    let sent: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var sending = false
@@ -19,7 +24,7 @@ struct AnswerComposer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s4) {
             HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
-                Text("Answering \(ask.writer(me: phone.fingerprint))")
+                Text(asker.map { "Answering \($0)" } ?? "Answering")
                     .font(Theme.small).secondaryText()
                 Spacer(minLength: Space.s4)
                 Button { dismiss() } label: { Image(systemName: "xmark") }
@@ -56,8 +61,9 @@ struct AnswerComposer: View {
         let said = text
         Task {
             do {
-                try await phone.answer(said, to: ask.id, in: room)
+                try await phone.answer(said, to: ask, in: room)
                 if text == said { text = "" }
+                sent()
             } catch {
                 refusal = sentence(error)
             }

@@ -3,19 +3,22 @@
 //! app's journey, driven through the app's screen, against the real scratch `vox daemon` H-7's leg
 //! ([`super::chat`]) joined the phone to. It starts in that room, open on the phone.
 //!
-//! The daemon posts a message R and a reply F in its thread, then two asks with `vox room post
-//! --type ask`: one to another member (its own node), in General, and one to the phone, A, in R's
-//! thread as a reply to F. What must hold, each a claim with its own assertion:
+//! The daemon posts a message R, a window's worth of replies in its thread ([`PAGE_ENTRIES`]) and a
+//! reply F, then two asks with `vox room post --type ask`: one to another member (its own node),
+//! in General, and one to the phone, A, in R's thread as a reply to F. So A is beyond the thread's
+//! first window: the person reaches it with Later replies. What must hold, each a claim with its
+//! own assertion:
 //!
 //! 1. **An ask shows as an ask, with who asked**: each is its own card ("Ask from studio"), the
 //!    phone's saying "to you" (in R's thread), the other's not (in General).
 //! 2. **The room is marked in Rooms for the ask to the person, not for the other** (W-2): its row
 //!    says one thing waits on the person, and that it is the phone's ask.
-//! 3. **Answering keeps the thread the ask is in**: Answer on A opens R's thread with the answer
-//!    composer, and F, already in that thread, is on the screen with A's card.
+//! 3. **Answering keeps the ask and its thread in view**: Answer on A, in R's thread past its first
+//!    window, opens the answer composer there, with A's card, F before it and the thread's first
+//!    reply all still on the screen.
 //! 4. **Answering posts a typed answer in reply to that ask**: the person types and sends; the
 //!    daemon's own `vox room read --json` shows an `answer` by the phone's node whose `re` is A,
-//!    in R's thread. The phone's card then reads "answered by you".
+//!    in R's thread. The phone's card, read through to the answer, then reads "answered by you".
 //! 5. **The mark clears**: Send gives the field back empty only once the answer is posted and the
 //!    room's asks are read again after it (`Phone.answer`); from then the room's row says nothing
 //!    waits on the person.
@@ -26,12 +29,16 @@
 //! app running, is CANNOT MEASURE (ADR-018 §6): nothing wrong was observed, only nothing yet.
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (2) an ask to another member
-//! marks the room (`asks_for_you` keeps every ask); (3) Answer opens the thread the ask starts
-//! rather than the one it is in (`root: message.id`); (4) the answer is posted as a plain message
+//! marks the room (`asks_for_you` keeps every ask); (3) Answer in a thread opens the thread
+//! afresh at its first window rather than answering in place (`answer: nil`); earlier, Answer
+//! opening the thread the ask starts (`root: message.id`) was red here too; (4) the answer is
+//! posted as a plain message
 //! (`Phone.answer` calls `post(room:text:)`); (5) an answer does not clear the room's asks
 //! (`readAsks` keeps an ask once counted).
 
 use std::time::{Duration, Instant};
+
+use vox_core::node::ipc::PAGE_ENTRIES;
 
 use super::chat::{full_id, Joined, ALIAS};
 use super::{Daemon, PhoneApp, TIMEOUT};
@@ -58,6 +65,10 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
 
     // The thread, then the two asks: the other member's in General, the phone's in the thread.
     let root = post(d, room, &[], ROOT);
+    let first = post(d, room, &["--re", &root], "checklist item 1");
+    for i in 2..=PAGE_ENTRIES {
+        post(d, room, &["--re", &root], &format!("checklist item {i}"));
+    }
     let earlier = post(d, room, &["--re", &root], EARLIER);
     let other = post(
         d,
@@ -82,6 +93,7 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
          {ALIAS:?} to someone else saying {FOR_OTHER:?}"
     );
     app.tap(&format!("thread-summary-{root}"), "(1) opening the thread");
+    later_to(app, &mine, "(1)");
     let label = card(app, &mine, "(1) the ask to the phone");
     assert!(
         label.starts_with(&format!("Ask from {ALIAS}, to you,")) && label.contains(FOR_PHONE),
@@ -103,22 +115,27 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
     );
     eprintln!("(2) the room's row: {marked}");
 
-    // (3) Answer on the ask opens the thread it is in: the reply before it is on the screen with
-    // it, from the same read.
+    // (3) Answer on the ask, past the thread's first window: the answer composer opens with the
+    // thread's first reply on the screen (its first window read), and the ask and F with it.
     app.tap(&row, "(3) opening the room");
     app.tap(&format!("thread-summary-{root}"), "(3) opening the thread");
+    later_to(app, &mine, "(3)");
     app.tap(&format!("ask-answer-{mine}"), "(3) Answer");
     app.see("answer-field", "(3) the answer composer");
-    app.see(&format!("ask-{mine}"), "(3) the ask, answering");
-    let kept = app
-        .ask(serde_json::json!({ "do": "find", "id": format!("message-{earlier}"), "within": 0 }));
-    assert!(
-        kept["ok"] == true,
-        "PRODUCT (3): answering the ask, which is in the thread of {ROOT:?}, the screen shows \
-         the ask but not {EARLIER:?}, the reply before it in that thread; screen: {}",
-        kept["screen"]
-    );
-    eprintln!("(3) answering keeps the thread: {}", kept["label"]);
+    app.see(&format!("message-{first}"), "(3) the thread's first reply");
+    for (id, what) in [
+        (format!("ask-{mine}"), FOR_PHONE),
+        (format!("message-{earlier}"), EARLIER),
+    ] {
+        let kept = app.ask(serde_json::json!({ "do": "find", "id": id, "within": 0 }));
+        assert!(
+            kept["ok"] == true,
+            "PRODUCT (3): answering the ask, past the first window of the thread of {ROOT:?}, the \
+             screen shows the thread's first reply but not {what:?}; screen: {}",
+            kept["screen"]
+        );
+    }
+    eprintln!("(3) answering keeps the ask and its thread in view");
 
     // (4) Send; the daemon reads a typed answer to that ask, in its thread.
     app.type_in("answer-field", ANSWER, "(4) the answer");
@@ -149,7 +166,6 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
 
     // (5) Send gave the field back: the asks were read after the answer. The
     // room's row, read once, must not count it.
-    app.act("back");
     app.act("back");
     app.act("back");
     let cleared = app.see(&row, "(5) the room's row");
@@ -202,6 +218,30 @@ fn post(d: &Daemon, room: &str, extra: &[&str], text: &str) -> String {
             panic!("PRODUCT (staging): `vox room post --json` gave no entry_hash: {row}")
         })
         .to_owned()
+}
+
+/// Later replies, as often as the thread offers it, until the ask `id` shows. A tap while a read is
+/// under way does nothing, so this is bounded by time: the ask not shown within [`TIMEOUT`], with
+/// the app running, is CANNOT MEASURE.
+fn later_to(app: &mut PhoneApp, id: &str, step: &str) {
+    let (card, plain) = (format!("ask-{id}"), format!("message-{id}"));
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let seen = app.on(
+            serde_json::json!({ "do": "first", "ids": [card, plain, "thread-later"] }),
+            step,
+        );
+        if seen["id"] != "thread-later" {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "CANNOT MEASURE {step}: the ask was not shown after Later replies within {}s",
+            TIMEOUT.as_secs()
+        );
+        app.tap("thread-later", &format!("{step} Later replies"));
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 /// The open room's card for the ask `id`: its spoken label. Shown as a plain message instead is

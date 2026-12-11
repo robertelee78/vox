@@ -31,9 +31,13 @@ struct ThreadScreen: View {
     let room: String
     /// The thread's start, in General.
     let root: String
-    /// The ask being answered here (S7, H-8), from its card's Answer: the answer composer, not the
-    /// reply composer.
-    var answering: RoomMessage? = nil
+    /// The id of the ask being answered here (S7, H-8), from its card's Answer in General: the
+    /// answer composer, not the reply composer.
+    var answering = ""
+    /// The ask in this thread the person chose to answer here, in place (H-8).
+    @State private var picked: String?
+    /// An answer was sent here: the windows are read through to the newest, where it is (H-8).
+    @State private var toNewest = false
     @State private var start: RoomMessage?
     /// The windows read, oldest first.
     @State private var replies: [RoomMessage] = []
@@ -46,6 +50,8 @@ struct ThreadScreen: View {
     @State private var loadingLater = false
 
     private var rows: [RoomMessage] { (start.map { [$0] } ?? []) + replies }
+    /// The ask being answered on this screen, if any (H-8).
+    private var asking: String? { picked ?? (answering.isEmpty ? nil : answering) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -65,14 +71,18 @@ struct ThreadScreen: View {
                         StateMark(kind: .danger, words: failure).accessibilityIdentifier("thread-failure")
                     }
                 }
-                .environment(\.heldRoom, HeldRoom(id: room, messages: rows, answering: answering?.id ?? ""))
+                .environment(\.heldRoom, HeldRoom(id: room, messages: rows, answering: asking ?? "",
+                                                  answer: { picked = $0 }))
                 .padding(Space.s16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom)
             .marksSeen(phone: phone, room: room, rows: rows)
-            if let answering {
-                AnswerComposer(phone: phone, room: room, ask: answering)
+            if let asking {
+                AnswerComposer(phone: phone, room: room, ask: asking,
+                               asker: rows.first { $0.id == asking }?.writer(me: phone.fingerprint)) {
+                    toNewest = true
+                }
             } else {
                 Composer(phone: phone, room: room, name: "thread", re: root)
             }
@@ -80,7 +90,7 @@ struct ThreadScreen: View {
         .contentSurface()
         .navigationTitle("Thread")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: [phone.arrivals[room, default: 0], phone.generation]) { await read() }
+        .task(id: [phone.arrivals[room, default: 0], phone.generation, toNewest ? 1 : 0]) { await read() }
         .task(id: phone.generation) {
             // Read records arrive with no callback: the words are read again every two seconds.
             while !Task.isCancelled {
@@ -114,12 +124,12 @@ struct ThreadScreen: View {
             let first = try await phone.threadRoot(room, root: root)
             var window = try await phone.thread(room, root: root)
             var read = window.messages
-            while let next = window.after, read.count < max(replies.count, 1) {
+            while let next = window.after, toNewest || read.count < max(replies.count, 1) {
                 // Continued only in the saved room the first window came from.
                 window = try await phone.thread(room, root: root, after: next, instance: window.instance)
                 read += window.messages
             }
-            guard generation == phone.generation else { return }
+            guard generation == phone.generation, !Task.isCancelled else { return }
             start = first
             replies = read.filter(\.isConversation)
             later = window.after

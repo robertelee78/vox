@@ -11,8 +11,9 @@ enum Screen: Hashable {
     /// A room, at General (S6): its id.
     case room(String)
     /// A thread of a room (S6's thread screen): the room's id and its starting message's; with
-    /// `answering`, the ask in it being answered (S7, H-8).
-    case thread(room: String, root: String, answering: RoomMessage? = nil)
+    /// `answering`, the id of the ask in it being answered (S7, H-8). Identifiers only: the path is
+    /// kept across a lock (IO-13).
+    case thread(room: String, root: String, answering: String = "")
 
     /// The view for this screen.
     @MainActor @ViewBuilder
