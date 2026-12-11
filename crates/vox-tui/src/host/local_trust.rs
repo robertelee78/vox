@@ -25,9 +25,7 @@ impl Router {
                     return;
                 }
                 let router = Router { inner };
-                // A phone approved here is granted from the same Ready nodes on the same pass.
-                let phones = router.reconcile_phones().await.err();
-                let error = router.reconcile_local_trust().await.err().or(phones);
+                let error = router.reconcile_local_trust().await.err();
                 if error != last_error {
                     if let Some(why) = &error {
                         eprintln!("vox daemon: local trust waits: {why}");

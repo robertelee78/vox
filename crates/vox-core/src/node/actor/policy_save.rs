@@ -186,10 +186,7 @@ impl Node {
         let managed = matches!(&policy, Policy::Managed(_));
         let needs_publication = matches!(&policy, Policy::Untrust { .. } | Policy::Grant { .. });
         let choice_target = match &policy {
-            Policy::Untrust {
-                target,
-                person: true,
-            } => Some(*target),
+            Policy::Untrust { target } => Some(*target),
             Policy::Grant { change, .. } if change.individual_choice() => Some(change.target()),
             _ => None,
         };
@@ -453,22 +450,18 @@ impl Node {
         reply: Reply,
     ) {
         self.publish().await;
-        // A grant the daemon withdrew leaves the person's offers as they were.
-        let bases = if operation.person {
-            self.view_tx
-                .borrow()
-                .open_channels
-                .iter()
-                .flat_map(|room| {
-                    room.offer_bases
-                        .iter()
-                        .filter(|basis| basis.member == operation.target)
-                        .map(|basis| (room.channel_id, *basis))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let bases = self
+            .view_tx
+            .borrow()
+            .open_channels
+            .iter()
+            .flat_map(|room| {
+                room.offer_bases
+                    .iter()
+                    .filter(|basis| basis.member == operation.target)
+                    .map(|basis| (room.channel_id, *basis))
+            })
+            .collect();
         let decision = operation.alias.as_ref().map(|alias| {
             (
                 self.decisions.clone(),
@@ -478,14 +471,9 @@ impl Node {
                     by: operation.target,
                     alias: Some(alias.clone()),
                     decided: crate::node::decisions::Decided::Untrusted,
-                    why: if operation.person {
-                        "this node's person removed them from the keyring: they read \
-                         nothing new from it and reach none of its services"
-                    } else {
-                        "the daemon withdrew what this computer's phone approval granted: this \
-                         node may no longer grant the phone anything"
-                    }
-                    .to_owned(),
+                    why: "this node's person removed them from the keyring: they read \
+                      nothing new from it and reach none of its services"
+                        .to_owned(),
                     room: None,
                 },
             )
@@ -515,9 +503,8 @@ impl Node {
                 fingerprint,
                 name,
                 capability,
-                phone,
             } => {
-                self.begin_owned_local_grant(fingerprint, name, capability, phone, lifetime, reply)
+                self.begin_owned_local_grant(fingerprint, name, capability, lifetime, reply)
                     .await
             }
             PolicyResume::Grant {
@@ -748,15 +735,11 @@ impl Node {
             journal,
         };
         self.begin_pending_policy(
-            Policy::Untrust {
-                target,
-                person: true,
-            },
+            Policy::Untrust { target },
             PolicyContinuation::Untrust {
                 lifetime,
                 target,
                 alias,
-                person: true,
             },
             Some(reply),
         )
@@ -802,14 +785,12 @@ impl Node {
         fingerprint: Digest32,
         name: String,
         capability: crate::node::trust::Capability,
-        phone: local_trust::PhoneGrant,
         reply: oneshot::Sender<Outcome>,
     ) {
-        // Computer mode owns trust between managed nodes. A phone approved here is no managed
-        // node (ADR-057 IO-17), so its grant stands beside computer mode, but never for a peer
-        // computer policy covers: that would give an agent node drive over another (FX-3).
-        if self.computer.as_ref().is_some_and(|c| c.grouped())
-            && (phone.is_none() || self.computer_covers(&fingerprint))
+        if self
+            .computer
+            .as_ref()
+            .is_some_and(|computer| computer.grouped())
         {
             let _ = reply.send(Outcome::Done);
             return;
@@ -831,7 +812,6 @@ impl Node {
                 fingerprint,
                 name,
                 capability,
-                phone,
                 Lifetime {
                     save: None,
                     transition: None,
@@ -855,82 +835,10 @@ impl Node {
                 fingerprint,
                 name,
                 capability,
-                phone,
             },
             Some(reply),
         )
         .await;
-    }
-
-    /// Withdraw what a phone approval granted (ADR-057 IO-17), as the entry itself records it:
-    /// back to the read its person had given before, or out of the keyring. An entry with no
-    /// approval origin is its person's and is left alone. Neither leaves a removal of the
-    /// person's.
-    pub(super) async fn begin_owned_phone_withdrawal(
-        &mut self,
-        fingerprint: Digest32,
-        reply: oneshot::Sender<Outcome>,
-    ) {
-        // What computer policy gives a peer it covers is the policy's: its application takes the
-        // entry over, and no withdrawal of the approval's may remove it first.
-        let Some((_, keep_read)) = self
-            .trust
-            .phone_origin(&fingerprint)
-            .filter(|_| !self.computer_covers(&fingerprint))
-        else {
-            let _ = reply.send(Outcome::Done);
-            return;
-        };
-        let lifetime = Lifetime {
-            save: None,
-            transition: None,
-            journal: None,
-        };
-        if keep_read {
-            self.begin_pending_policy(
-                Policy::Grant {
-                    change: trust_save::GrantChange::Narrow {
-                        target: fingerprint,
-                    },
-                    floor: 0,
-                },
-                PolicyContinuation::Grant {
-                    lifetime,
-                    source: GrantSource::PhoneNarrowed,
-                },
-                Some(reply),
-            )
-            .await;
-            return;
-        }
-        let alias = self.trust.petname(&fingerprint).map(str::to_owned);
-        self.begin_pending_policy(
-            Policy::Untrust {
-                target: fingerprint,
-                person: false,
-            },
-            PolicyContinuation::Untrust {
-                lifetime,
-                target: fingerprint,
-                alias,
-                person: false,
-            },
-            Some(reply),
-        )
-        .await;
-    }
-
-    /// Whether computer policy owns this node's trust in `peer` (ADR-035 CT-4), so a phone
-    /// approval neither grants nor withdraws it.
-    fn computer_covers(&self, peer: &Digest32) -> bool {
-        self.computer
-            .as_ref()
-            .filter(|c| c.grouped())
-            .is_some_and(|computer| {
-                self.profile.as_ref().is_none_or(|profile| {
-                    !matches!(computer.capability(profile.fingerprint(), peer), Ok(None))
-                })
-            })
     }
 
     /// Move the accepted Computer work and exclusive transition to the native worker.
@@ -1135,7 +1043,7 @@ async fn finish_detached_policy(returned: Returned, reply: Reply) {
             Ok(PolicyCompleted::Saved(Ok(saved))),
             PolicyContinuation::Grant {
                 lifetime,
-                source: GrantSource::Local { .. } | GrantSource::PhoneNarrowed,
+                source: GrantSource::Local { .. },
             },
         ) if saved.grant.is_none() => {
             if let Some(reply) = reply {

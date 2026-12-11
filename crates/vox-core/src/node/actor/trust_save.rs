@@ -19,9 +19,6 @@ pub(super) use startup::{
 enum PolicyWrite {
     Untrust {
         target: Digest32,
-        /// The node's person removed it; otherwise the daemon withdrew a grant it made, which
-        /// leaves no removal of the person's behind.
-        person: bool,
     },
     Managed {
         denied: Vec<Digest32>,
@@ -36,7 +33,6 @@ enum PolicyWrite {
 pub(super) enum Policy {
     Untrust {
         target: Digest32,
-        person: bool,
     },
     Managed(Managed),
     Grant {
@@ -71,8 +67,8 @@ pub(super) enum PolicyCompleted {
 impl Policy {
     pub(super) fn run(self, store: &Store, signer: &VaultRootSigner) -> PolicyCompleted {
         match self {
-            Self::Untrust { target, person } => {
-                PolicyCompleted::Saved(PolicyWrite::Untrust { target, person }.run(store, signer))
+            Self::Untrust { target } => {
+                PolicyCompleted::Saved(PolicyWrite::Untrust { target }.run(store, signer))
             }
             Self::ImportBlacklist { history } => {
                 PolicyCompleted::Saved(PolicyWrite::ImportBlacklist { history }.run(store, signer))
@@ -180,21 +176,10 @@ impl PolicyWrite {
         let mut newly = Vec::new();
         let mut changed_drive = Vec::new();
         let mut pending_changed = false;
-        let mut withdrawn = None;
         let (denied, grants, floor) = match self {
-            Self::Untrust { target, person } => {
+            Self::Untrust { target } => {
                 if !trust.is_trusted(&target) {
                     return Err(Error::Profile("identity is not trusted"));
-                }
-                if !person {
-                    // Only an entry a phone approval made, read from this same keyring: one its
-                    // person made or changed since is left as it is.
-                    if trust.phone_origin(&target).is_none() {
-                        return Err(Error::Profile(
-                            "the entry is its person's; the approval made nothing to withdraw",
-                        ));
-                    }
-                    withdrawn = Some(target);
                 }
                 (vec![target], Vec::new(), 0)
             }
@@ -221,14 +206,9 @@ impl PolicyWrite {
             trust.untrust(&target);
             removed.push(target);
         }
-        if let Some(target) = withdrawn {
-            trust.forget_local_removal(&target);
-        }
         for (target, alias, capability) in grants {
             locks.forget(&target);
             if trust.capability(&target) == Some(capability) {
-                // The entry is computer policy's now, not a phone approval's to withdraw.
-                trust.forget_phone_origin(&target);
                 continue;
             }
             let was_trusted = trust.is_trusted(&target);
@@ -702,7 +682,6 @@ pub(super) enum PolicyContinuation {
         lifetime: Lifetime,
         target: Digest32,
         alias: Option<String>,
-        person: bool,
     },
     Blacklist {
         lifetime: Lifetime,
@@ -713,7 +692,6 @@ pub(super) enum PolicyContinuation {
         fingerprint: Digest32,
         name: String,
         capability: Capability,
-        phone: local_trust::PhoneGrant,
     },
     Managed {
         lifetime: Lifetime,
@@ -740,7 +718,6 @@ pub(super) enum PolicyContinuation {
 pub(super) struct Untrust {
     pub(super) target: Digest32,
     pub(super) alias: Option<String>,
-    pub(super) person: bool,
 }
 
 impl PolicyContinuation {
@@ -781,7 +758,6 @@ pub(super) enum PolicyResume {
         fingerprint: Digest32,
         name: String,
         capability: Capability,
-        phone: local_trust::PhoneGrant,
     },
     FinishedUntrust {
         lifetime: Lifetime,
@@ -855,17 +831,12 @@ impl Node {
                     lifetime,
                     target,
                     alias,
-                    person,
                 },
             ) => {
                 self.install_owned_policy(saved);
                 PolicyResume::Untrusted {
                     lifetime,
-                    operation: Untrust {
-                        target,
-                        alias,
-                        person,
-                    },
+                    operation: Untrust { target, alias },
                 }
             }
             (
@@ -917,7 +888,6 @@ impl Node {
                     fingerprint,
                     name,
                     capability,
-                    phone,
                 },
             ) => {
                 self.install_owned_policy(saved);
@@ -927,7 +897,6 @@ impl Node {
                     fingerprint,
                     name,
                     capability,
-                    phone,
                 }
             }
             (
