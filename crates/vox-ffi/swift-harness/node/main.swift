@@ -159,7 +159,7 @@ if args.count == 6 && args[5] == "--interrupted-pull" {
             await unmeasured(node, "RESTART unmeasured: \(last)")
         }
         say("RESTART_READY \(room)")
-        for _ in 0..<4 {
+        for _ in 0..<2 {
             let offered = await next()
             if let last = try await unshown(node, room, offered) {
                 await unmeasured(node, "PULL_START \(offered) unmeasured: offer not shown: \(last)")

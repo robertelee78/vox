@@ -805,6 +805,7 @@ fn a_share_is_pulled_by_the_trusted_and_by_nobody_else() {
          daemon stopped; bob read the announcement's data as: {photo_data}"
     );
     alice.start(&spec);
+    stopped_pulls_retry(&mut alice, &mut bob, &room, &spec);
 
     // And one left behind when alice leaves the room: leaving ends it (F-2).
     let left_file = tmp.path().join("notes.txt");
@@ -1215,59 +1216,10 @@ fn restart_row(who: &Member, room: &str, text: &str) -> serde_json::Value {
     }
 }
 
-#[test]
-#[ignore = "two shipped daemons and owned-PID interruption; run by hand in release"]
-fn a_stopped_pull_succeeds_on_its_first_retry() {
-    watchdog::arm();
-    let scratch = tempfile::tempdir().unwrap().keep();
-    eprintln!("[#1666] scratch {}", scratch.display());
-    let anchor_dir = scratch.join("anchor");
-    std::fs::create_dir_all(anchor_dir.join("cfg")).unwrap();
-    let mut anchor = VoxProc::spawn(
-        "anchor",
-        &anchor_dir,
-        &args(&["node", "--listen", "127.0.0.1:0"]),
-    );
-    let spec = anchor
-        .expect_line("loopback anchor", |l| {
-            l.trim_start().contains("@/ip4/127.0.0.1/udp/")
-        })
-        .trim()
-        .to_owned();
-    let mut alice = member(&scratch, "alice");
-    let mut bob = member(&scratch, "bob");
-    alice.trust(&bob, "bob");
-    bob.trust(&alice, "alice");
-    alice.start(&spec);
-    bob.start(&spec);
-    let (ok, out, err) = vox(
-        &alice.dir,
-        &[
-            "room",
-            "create",
-            "--name",
-            "restart",
-            "--passphrase-file",
-            "-",
-        ],
-        Some(&format!("{ROOM_PASS}\n")),
-    );
-    assert!(ok, "PRODUCT (staging): create room: {out}{err}");
-    let (ok, list) = alice.run(&["room", "list"]);
-    assert!(ok, "PRODUCT (staging): list room: {list}");
-    let room = list.split_whitespace().next().unwrap().to_owned();
-    let (ok, link, err) = vox(&alice.dir, &["room", "link", &room], None);
-    assert!(ok, "PRODUCT (staging): link room: {link}{err}");
-    let (ok, out, err) = vox(
-        &bob.dir,
-        &["room", "join", "--passphrase-file", "-", link.trim()],
-        Some(&format!("{ROOM_PASS}\n")),
-    );
-    assert!(ok, "PRODUCT (staging): join room: {out}{err}");
-    let (ok, said) = alice.run(&["room", "post", &room, "ready to restart"]);
-    assert!(ok, "PRODUCT (staging): post: {said}");
-    restart_row(&bob, &room, "ready to restart");
-    let files = files_of(&bob, &room);
+// Extend the same room/member journey with an actual interrupted receiver; the
+// public daemon request is the client path used by the Mac app.
+fn stopped_pulls_retry(alice: &mut Member, bob: &mut Member, room: &str, spec: &str) {
+    let files = files_of(bob, room);
     let whole_room = files.file_name().unwrap().to_str().unwrap().to_owned();
     std::fs::create_dir_all(&files).unwrap();
     let sentinel = files.join("unrelated.txt");
@@ -1286,13 +1238,13 @@ fn a_stopped_pull_succeeds_on_its_first_retry() {
             "interrupted"
         };
         let address = service.address.to_string();
-        interrupted_pull::service_ready(|| alice.run(&["service", "add", &room, tag, &address]));
+        interrupted_pull::service_ready(|| alice.run(&["service", "add", room, tag, &address]));
         let mut announcement: serde_json::Value =
-            serde_json::from_str(&service.announcement(name, &alice.fp, folder)).unwrap();
+            serde_json::from_str(&service.announcement(name, &alice.fp)).unwrap();
         announcement["data"]["tag"] = tag.into();
-        let (ok, said) = alice.run(&["room", "post", &room, &announcement.to_string()]);
+        let (ok, said) = alice.run(&["room", "post", room, &announcement.to_string()]);
         assert!(ok, "PRODUCT (staging): announce controlled share: {said}");
-        let row = restart_row(&bob, &room, name);
+        let row = restart_row(bob, room, name);
         let entry = row["entry_hash"].as_str().unwrap().to_owned();
         if !folder {
             use std::os::unix::fs::symlink;
@@ -1309,15 +1261,8 @@ fn a_stopped_pull_succeeds_on_its_first_retry() {
                 "PRODUCT: a pull followed or removed an unrelated symbolic link: {refused:?}"
             );
             std::fs::remove_file(&reserved).unwrap();
-            std::fs::hard_link(&sentinel, &reserved).unwrap();
-            let refused = node_pull(bob.dir.clone(), whole_room.clone(), entry.clone())
-                .join()
-                .unwrap();
-            assert!(
-                refused.is_err() && reserved.exists(),
-                "PRODUCT: a pull changed or removed an unrelated hard link: {refused:?}"
-            );
-            std::fs::remove_file(&reserved).unwrap();
+            // A live receiver must still be left alone. The hard-link crash
+            // state below, unlike this lock, must be recoverable immediately.
             let held = std::fs::File::create(&reserved).unwrap();
             held.try_lock().unwrap();
             std::fs::write(&reserved, b"an active receiver owns these bytes").unwrap();
@@ -1337,19 +1282,46 @@ fn a_stopped_pull_succeeds_on_its_first_retry() {
                 Some(b"keep this person's file".as_slice()),
                 "PRODUCT: a pull changed an unrelated link's target"
             );
-            eprintln!(
-                "[#1666] symbolic link, hard link and active receiver refused without clobbering"
-            );
+            std::fs::hard_link(&sentinel, &reserved).unwrap();
+            eprintln!("[#1666] symbolic link and active receiver preserved; hard-link placement orphan staged");
         }
         let first = node_pull(bob.dir.clone(), whole_room.clone(), entry.clone());
-        let part = interrupted_pull::interrupted_part(&files);
+        let part = if folder {
+            interrupted_pull::interrupted_part(&files)
+        } else {
+            let digest = vox_core::node::link::b32_decode(&entry, "entry").unwrap();
+            let short: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let reserved = files.join(format!(".{name}.{short}.part"));
+            let until = Instant::now() + TIMEOUT;
+            loop {
+                if first.is_finished() {
+                    panic!(
+                        "PRODUCT: pull did not recover a hard-linked reserved part: {:?}",
+                        first.join().unwrap()
+                    );
+                }
+                if std::fs::metadata(&reserved).is_ok_and(|m| m.len() == 32768) {
+                    break reserved;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "CANNOT MEASURE (staging): recovered receiver has not written its prefix"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(
+            std::fs::read(&sentinel).ok().as_deref(),
+            Some(b"keep this person's file".as_slice()),
+            "PRODUCT: restarting a hard-linked reserved part changed its other link's bytes"
+        );
         let mut cli_get = if folder {
             None
         } else {
             let mut child = VoxProc::spawn(
                 "bob interrupted get",
                 &bob.dir,
-                &args(&["room", "get", &room, name]),
+                &args(&["room", "get", room, name]),
             );
             // Its own temporary file proves the CLI already attached to the daemon
             // we own. Otherwise killing before attachment could let the CLI start
@@ -1399,8 +1371,8 @@ fn a_stopped_pull_succeeds_on_its_first_retry() {
             part.display()
         );
         service.release();
-        bob.start(&spec);
-        restart_row(&bob, &room, name);
+        bob.start(spec);
+        restart_row(bob, room, name);
         let retry = node_pull(bob.dir.clone(), whole_room.clone(), entry.clone())
             .join()
             .unwrap();
@@ -1420,7 +1392,7 @@ fn a_stopped_pull_succeeds_on_its_first_retry() {
             "PRODUCT: interrupted .part left after first successful re-pull: {:?}",
             interrupted_pull::parts(&files)
         );
-        let (ok, said) = bob.run(&["room", "get", &room, name]);
+        let (ok, said) = bob.run(&["room", "get", room, name]);
         assert!(
             ok,
             "PRODUCT: FIRST vox room get after daemon restart failed: {said}"
@@ -1462,9 +1434,9 @@ fn a_stopped_pull_succeeds_on_its_first_retry() {
             let bad_name = format!("{name}-bad-{mode}");
             announcement["body"] = bad_name.clone().into();
             announcement["data"]["name"] = bad_name.clone().into();
-            let (ok, said) = alice.run(&["room", "post", &room, &announcement.to_string()]);
+            let (ok, said) = alice.run(&["room", "post", room, &announcement.to_string()]);
             assert!(ok, "PRODUCT (staging): bad-byte announcement: {said}");
-            let entry = restart_row(&bob, &room, &bad_name)["entry_hash"]
+            let entry = restart_row(bob, room, &bad_name)["entry_hash"]
                 .as_str()
                 .unwrap()
                 .to_owned();
@@ -1488,5 +1460,152 @@ fn a_stopped_pull_succeeds_on_its_first_retry() {
             );
             eprintln!("[#1666] {bad_name}: refused size/SHA-256 mismatch before final placement: {refused:?}");
         }
+    }
+
+    // Both collections are real clients in this same room. The fixture holds the
+    // first body until the other client has been served its listing and an
+    // unrelated daemon read has answered; no elapsed silence is a verdict.
+    for daemon_first in [true, false] {
+        let tag = if daemon_first {
+            "concurrent-daemon-cli"
+        } else {
+            "concurrent-cli-cli"
+        };
+        let name = tag;
+        let old_tag = format!("{tag}-old");
+        let old = interrupted_pull::Share::with_files(
+            Some(vec!["z-existing.bin".into()]),
+            vec![0x11; 64 * 1024],
+        );
+        old.release();
+        let address = old.address.to_string();
+        interrupted_pull::service_ready(|| {
+            alice.run(&["service", "add", room, &old_tag, &address])
+        });
+        let mut announcement: serde_json::Value =
+            serde_json::from_str(&old.announcement(name, &alice.fp)).unwrap();
+        announcement["data"]["tag"] = old_tag.clone().into();
+        let (ok, said) = alice.run(&["room", "post", room, &announcement.to_string()]);
+        assert!(ok, "PRODUCT (staging): announce old folder: {said}");
+        let entry = restart_row(bob, room, name)["entry_hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let initial = node_pull(bob.dir.clone(), whole_room.clone(), entry)
+            .join()
+            .unwrap();
+        assert!(
+            initial.is_ok(),
+            "PRODUCT (staging): collect old folder: {initial:?}"
+        );
+        let target = PathBuf::from(initial.unwrap());
+        assert_eq!(
+            std::fs::read(target.join("z-existing.bin")).ok().as_deref(),
+            Some(old.bytes.as_slice()),
+            "PRODUCT (staging): the original folder did not arrive intact"
+        );
+
+        let service = interrupted_pull::Share::with_files(
+            Some(vec!["a-new/deep/file.bin".into(), "z-existing.bin".into()]),
+            vec![0x22; 64 * 1024],
+        );
+        let address = service.address.to_string();
+        interrupted_pull::service_ready(|| alice.run(&["service", "add", room, tag, &address]));
+        let mut announcement: serde_json::Value =
+            serde_json::from_str(&service.announcement(name, &alice.fp)).unwrap();
+        let revised = format!("{tag} revised");
+        announcement["body"] = revised.clone().into();
+        announcement["data"]["tag"] = tag.into();
+        let (ok, said) = alice.run(&["room", "post", room, &announcement.to_string()]);
+        assert!(ok, "PRODUCT (staging): announce revised folder: {said}");
+        let entry = restart_row(bob, room, &revised)["entry_hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut first_cli = None;
+        let first_node = if daemon_first {
+            Some(node_pull(bob.dir.clone(), whole_room.clone(), entry))
+        } else {
+            first_cli = Some(VoxProc::spawn(
+                "first concurrent get",
+                &bob.dir,
+                &args(&["room", "get", room, name]),
+            ));
+            None
+        };
+        let part = interrupted_pull::interrupted_part(&files);
+        assert_eq!(
+            std::fs::read(&part).ok().as_deref(),
+            Some(&service.bytes[..32768]),
+            "APPARATUS: concurrent receiver did not stage the fixture's prefix"
+        );
+        service
+            .listings
+            .recv_timeout(TIMEOUT)
+            .expect("CANNOT MEASURE (staging): first folder listing was not served");
+        let mut second = VoxProc::spawn(
+            "second concurrent get",
+            &bob.dir,
+            &args(&["room", "get", room, name]),
+        );
+        service
+            .listings
+            .recv_timeout(TIMEOUT)
+            .expect("CANNOT MEASURE (staging): second folder listing was not served");
+        // This observes overlapping public collection requests, not a specific
+        // try_lock instruction or executor thread. The first body is still held.
+        let (ok, read) = bob.run(&["room", "read", room]);
+        assert!(
+            ok && read.contains(tag),
+            "PRODUCT: ordinary room read did not answer during concurrent collection: {read}"
+        );
+        assert_eq!(
+            std::fs::read(target.join("z-existing.bin")).ok().as_deref(),
+            Some(old.bytes.as_slice()),
+            "PRODUCT: an unreleased collection changed the old delivered file"
+        );
+        service.release();
+        if let Some(first) = first_node {
+            let result = first.join().unwrap();
+            assert!(
+                result.as_deref().ok() == target.to_str(),
+                "PRODUCT: concurrent daemon folder pull did not succeed at its original destination: {result:?}"
+            );
+        }
+        let delivered = format!("vox: {}/ (", target.display());
+        let finish_cli = |child: &mut VoxProc| {
+            let status = child.child.wait().expect("APPARATUS: reap concurrent get");
+            child.seen.extend(child.lines.iter());
+            let said = child.seen.join("\n");
+            assert!(
+                status.success()
+                    && said.contains(&delivered)
+                    && said.contains("matches its announced SHA-256s"),
+                "PRODUCT: concurrent vox room get failed ({status}): {said}"
+            );
+        };
+        if let Some(first) = first_cli.as_mut() {
+            finish_cli(first);
+        }
+        finish_cli(&mut second);
+        for path in ["a-new/deep/file.bin", "z-existing.bin"] {
+            let bytes = std::fs::read(target.join(path)).unwrap_or_else(|e| {
+                panic!("PRODUCT: concurrent folder did not deliver {path}: {e}")
+            });
+            assert!(
+                bytes == service.bytes && sha(&bytes) == service.sha,
+                "PRODUCT: concurrent folder delivered wrong bytes/size/SHA-256 at {path}"
+            );
+        }
+        assert!(
+            interrupted_pull::parts(&files).is_empty(),
+            "PRODUCT: successful concurrent folder collections left stale parts"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).ok().as_deref(),
+            Some(b"keep this person's file".as_slice()),
+            "PRODUCT: concurrent folder collections changed an unrelated file"
+        );
+        eprintln!("[#1666] {tag}: first prefix + second listing observed; ordinary room read answered before release; both callers succeeded with revised/nested bytes and no stale parts");
     }
 }

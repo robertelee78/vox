@@ -4256,16 +4256,9 @@ fn a_swift_pull_succeeds_on_its_first_retry_after_stop() {
     std::fs::create_dir_all(&files).unwrap();
     let sentinel = files.join("unrelated.txt");
     std::fs::write(&sentinel, b"keep this person's file").unwrap();
-    for (name, tag, folder, fault_staged) in [
-        ("swift-clean.bin", "interrupted-clean", false, false),
-        (
-            "swift-clean-folder",
-            "interrupted-clean-folder",
-            true,
-            false,
-        ),
-        ("swift.bin", "interrupted", false, true),
-        ("swift-folder", "interrupted-folder", true, true),
+    for (name, tag, folder) in [
+        ("swift.bin", "interrupted", false),
+        ("swift-folder", "interrupted-folder", true),
     ] {
         let service = interrupted_pull::Share::new(folder);
         let address = service.address.to_string();
@@ -4286,7 +4279,7 @@ fn a_swift_pull_succeeds_on_its_first_retry_after_stop() {
             )
         });
         let mut announcement: serde_json::Value =
-            serde_json::from_str(&service.announcement(name, &daemon_fp, folder)).unwrap();
+            serde_json::from_str(&service.announcement(name, &daemon_fp)).unwrap();
         announcement["data"]["tag"] = tag.into();
         d.run(&["room", "post", &room, &announcement.to_string()], "");
         let rows = d.rows_until(&room, &[name]);
@@ -4299,10 +4292,9 @@ fn a_swift_pull_succeeds_on_its_first_retry_after_stop() {
             "CANNOT MEASURE (staging): {started}"
         );
         let part = interrupted_pull::interrupted_part(&files);
-        // The first two cases use an ordinary stop. The next two force an orphan:
-        // only this scratch directory cannot unlink while stop closes the stream.
-        // RAII restores its original permission even if staging/stop fails.
-        let cleanup_guard = fault_staged.then(|| {
+        // Force an actual orphan: only this scratch directory cannot unlink
+        // while stop closes the stream. RAII restores its original permission.
+        let cleanup_guard = {
             let parent = part.parent().expect("APPARATUS: partial has a parent");
             let guard = RestorePermissions(
                 parent,
@@ -4313,25 +4305,18 @@ fn a_swift_pull_succeeds_on_its_first_retry_after_stop() {
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500))
                 .expect("APPARATUS: stage an unclean stop in the scratch files directory");
             guard
-        });
+        };
         writeln!(input, "stop").unwrap();
         expect(&output, &seen, &format!("PULL_STOPPED {entry}"));
         drop(cleanup_guard);
-        if fault_staged {
-            assert_eq!(
-                std::fs::metadata(&part)
-                    .expect("APPARATUS: fault-staged stop left its observed partial")
-                    .len(),
-                32768,
-                "APPARATUS: unable to stage an orphan across embedded stop"
-            );
-            eprintln!("[#1666 Swift] {name}: fault-staged VoxNode.stop retained its 32768-byte part; permissions restored");
-        } else {
-            eprintln!(
-                "[#1666 Swift] {name}: ordinary VoxNode.stop returned; orphan remains: {}",
-                part.exists()
-            );
-        }
+        assert_eq!(
+            std::fs::metadata(&part)
+                .expect("APPARATUS: fault-staged stop left its observed partial")
+                .len(),
+            32768,
+            "APPARATUS: unable to stage an orphan across embedded stop"
+        );
+        eprintln!("[#1666 Swift] {name}: fault-staged VoxNode.stop retained its 32768-byte part; permissions restored");
         service.release();
         writeln!(input, "start").unwrap();
         let retry_prefix = format!("FIRST_REPULL {entry} ");

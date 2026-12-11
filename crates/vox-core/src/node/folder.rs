@@ -419,102 +419,111 @@ async fn pull_inner(
         return Err((e, done));
     }
     for f in list {
-        let target = dir.join(&f.path);
-        let fail = |e: String, done: Pulled| Err((format!("{}: {e}", f.path), done));
-        match std::fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                let now = if meta.is_file() {
-                    let t = target.clone();
-                    tokio::task::spawn_blocking(move || digest(&t))
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .map(|(sha, _)| sha)
-                } else {
-                    None
-                };
-                if now.as_deref() == Some(f.sha256.as_str()) {
-                    done.here += 1;
-                    done.placed.push((f.path.clone(), f.sha256.clone()));
+        loop {
+            let target = dir.join(&f.path);
+            let fail = |e: String, done: Pulled| Err((format!("{}: {e}", f.path), done));
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) => {
+                    let now = if meta.is_file() {
+                        let t = target.clone();
+                        tokio::task::spawn_blocking(move || digest(&t))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|(sha, _)| sha)
+                    } else {
+                        None
+                    };
+                    if now.as_deref() == Some(f.sha256.as_str()) {
+                        done.here += 1;
+                        done.placed.push((f.path.clone(), f.sha256.clone()));
+                        break;
+                    }
+                    // Replaced only while it is still the copy an earlier pull put there.
+                    if now.is_none() || prior.get(&f.path) != now.as_ref() {
+                        done.kept.push(f.path.clone());
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return fail(e.to_string(), done),
+            }
+            let Some(parent) = target.parent() else {
+                return fail("no folder to put it in".into(), done);
+            };
+            if let Some(paths) = paths {
+                if let Err(e) = paths.verify_profile() {
+                    return fail(e.to_string(), done);
+                }
+            }
+            if let Err(e) = make_parents(dir, parent) {
+                return fail(e, done);
+            }
+            let part = if let Some(paths) = paths {
+                // Folder contents may have any ordinary dotfile name. Retry parts belong
+                // outside that namespace, on the profile's same filesystem.
+                let staging = paths.pulls_dir().join("parts");
+                if let Err(e) = crate::node::paths::create_private_dir(&staging) {
+                    return fail(e.to_string(), done);
+                }
+                let target_hash = crate::hash::sha256(target.as_os_str().as_encoded_bytes());
+                staging.join(format!("{}.{}.part", hex(&target_hash), f.sha256))
+            } else {
+                // An unmanaged destination keeps its original exclusive random temporary:
+                // never adopt an existing file in the person's chosen directory.
+                let name = target
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let mut nonce = [0u8; 8];
+                if getrandom::fill(&mut nonce).is_err() {
+                    return fail("no randomness for a temporary file".into(), done);
+                }
+                parent.join(format!(".{name}.{}.part", hex(&nonce)))
+            };
+            let opened = if paths.is_some() {
+                crate::node::pulls::open_part(&part)
+            } else {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&part)
+            };
+            let mut file = match opened {
+                Ok(file) => file,
+                Err(e) if paths.is_some() && e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Only lock contention (including an inode just placed by its
+                    // owner) waits. Recheck the target before trying to receive:
+                    // the other caller may have completed this very file.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                     continue;
                 }
-                // Replaced only while it is still the copy an earlier pull put there.
-                if now.is_none() || prior.get(&f.path) != now.as_ref() {
-                    done.kept.push(f.path.clone());
-                    continue;
+                Err(e) => return fail(format!("{}: {e}", part.display()), done),
+            };
+            let got = fetch(
+                bound,
+                &url_path(&f.path),
+                &part,
+                &mut file,
+                f.size,
+                &f.sha256,
+            )
+            .await;
+            if let Some(paths) = paths {
+                if let Err(e) = paths.verify_profile() {
+                    return fail(e.to_string(), done);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return fail(e.to_string(), done),
-        }
-        let Some(parent) = target.parent() else {
-            return fail("no folder to put it in".into(), done);
-        };
-        if let Some(paths) = paths {
-            if let Err(e) = paths.verify_profile() {
-                return fail(e.to_string(), done);
+            let placed = got.and_then(|()| {
+                std::fs::rename(&part, &target).map_err(|e| format!("putting it in place: {e}"))
+            });
+            if let Err(e) = placed {
+                let _ = std::fs::remove_file(&part);
+                return fail(e, done);
             }
+            done.fetched.push(f.path.clone());
+            done.placed.push((f.path.clone(), f.sha256.clone()));
+            break;
         }
-        if let Err(e) = make_parents(dir, parent) {
-            return fail(e, done);
-        }
-        let part = if let Some(paths) = paths {
-            // Folder contents may have any ordinary dotfile name. Retry parts belong
-            // outside that namespace, on the profile's same filesystem.
-            let staging = paths.pulls_dir().join("parts");
-            if let Err(e) = crate::node::paths::create_private_dir(&staging) {
-                return fail(e.to_string(), done);
-            }
-            let target_hash = crate::hash::sha256(target.as_os_str().as_encoded_bytes());
-            staging.join(format!("{}.{}.part", hex(&target_hash), f.sha256))
-        } else {
-            // An unmanaged destination keeps its original exclusive random temporary:
-            // never adopt an existing file in the person's chosen directory.
-            let name = target
-                .file_name()
-                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            let mut nonce = [0u8; 8];
-            if getrandom::fill(&mut nonce).is_err() {
-                return fail("no randomness for a temporary file".into(), done);
-            }
-            parent.join(format!(".{name}.{}.part", hex(&nonce)))
-        };
-        let opened = if paths.is_some() {
-            crate::node::pulls::open_part(&part)
-        } else {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&part)
-                .map_err(|e| format!("{}: {e}", part.display()))
-        };
-        let mut file = match opened {
-            Ok(file) => file,
-            Err(e) => return fail(e, done),
-        };
-        let got = fetch(
-            bound,
-            &url_path(&f.path),
-            &part,
-            &mut file,
-            f.size,
-            &f.sha256,
-        )
-        .await;
-        if let Some(paths) = paths {
-            if let Err(e) = paths.verify_profile() {
-                return fail(e.to_string(), done);
-            }
-        }
-        let placed = got.and_then(|()| {
-            std::fs::rename(&part, &target).map_err(|e| format!("putting it in place: {e}"))
-        });
-        if let Err(e) = placed {
-            let _ = std::fs::remove_file(&part);
-            return fail(e, done);
-        }
-        done.fetched.push(f.path.clone());
-        done.placed.push((f.path.clone(), f.sha256.clone()));
     }
     Ok(done)
 }
@@ -534,9 +543,18 @@ fn make_parents(dir: &Path, parent: &Path) -> Result<(), String> {
                     at.display()
                 ))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&at).map_err(|e| format!("{}: {e}", at.display()))?;
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&at) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+                        return Err(format!(
+                            "{} is in the way, and is not a folder",
+                            at.display()
+                        ));
+                    }
+                }
+                Err(e) => return Err(format!("{}: {e}", at.display())),
+            },
             Err(e) => return Err(format!("{}: {e}", at.display())),
         }
     }

@@ -14,26 +14,41 @@ pub struct Share {
     release: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     mode: Arc<AtomicU8>,
+    files: Option<Vec<String>>,
+    // The Swift orphan journey does not need the CLI concurrency staging barrier.
+    #[allow(dead_code)]
+    pub listings: std::sync::mpsc::Receiver<()>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Share {
     pub fn new(folder: bool) -> Self {
-        use sha2::Digest as _;
         let bytes: Vec<u8> = (0..128 * 1024).map(|i| ((i * 97) >> 3) as u8).collect();
+        Self::with_files(folder.then(|| vec!["file.bin".into()]), bytes)
+    }
+
+    pub fn with_files(files: Option<Vec<String>>, bytes: Vec<u8>) -> Self {
+        use sha2::Digest as _;
         let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+        let listing = files.as_ref().map(|files| {
+            serde_json::json!(files
+                .iter()
+                .map(|path| (path, bytes.len(), &sha))
+                .collect::<Vec<_>>())
+            .to_string()
+        });
+        let (listed, listings) = std::sync::mpsc::channel();
         let listener = TcpListener::bind("127.0.0.1:0").expect("APPARATUS: share listener");
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let release = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let mode = Arc::new(AtomicU8::new(0));
-        let (r, s, m, body, hash) = (
+        let (r, s, m, body) = (
             release.clone(),
             stop.clone(),
             mode.clone(),
             Arc::new(bytes.clone()),
-            sha.clone(),
         );
         let worker = std::thread::spawn(move || {
             let mut receivers = Vec::new();
@@ -65,9 +80,13 @@ impl Share {
                 if !request.ends_with(b"\r\n\r\n") {
                     continue;
                 }
-                if folder && request.starts_with(b"GET / HTTP/") {
-                    let list = serde_json::json!([["file.bin", body.len(), hash]]).to_string();
-                    let _ = write!(sock, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{list}");
+                if let Some(list) = listing
+                    .as_ref()
+                    .filter(|_| request.starts_with(b"GET / HTTP/"))
+                {
+                    if write!(sock, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{list}").is_ok() {
+                        let _ = listed.send(());
+                    }
                     continue;
                 }
                 let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
@@ -106,6 +125,8 @@ impl Share {
             release,
             stop,
             mode,
+            files,
+            listings,
             worker: Some(worker),
         }
     }
@@ -117,16 +138,20 @@ impl Share {
         self.mode.store(mode, Ordering::SeqCst);
     }
 
-    pub fn announcement(&self, name: &str, to: &str, folder: bool) -> String {
+    pub fn announcement(&self, name: &str, to: &str) -> String {
         let mut data = serde_json::json!({"name": name, "size": self.bytes.len(), "sha256": self.sha, "tag": "interrupted", "http": true});
-        if folder {
-            let list = vec![vox_core::node::folder::Listed {
-                path: "file.bin".into(),
-                size: self.bytes.len() as u64,
-                sha256: self.sha.clone(),
-            }];
+        if let Some(files) = &self.files {
+            let list: Vec<_> = files
+                .iter()
+                .map(|path| vox_core::node::folder::Listed {
+                    path: path.clone(),
+                    size: self.bytes.len() as u64,
+                    sha256: self.sha.clone(),
+                })
+                .collect();
             data["sha256"] = vox_core::node::folder::list_sha256(&list).into();
-            data["files"] = 1.into();
+            data["files"] = files.len().into();
+            data["size"] = (self.bytes.len() * files.len()).into();
         }
         serde_json::json!({"v":1,"type":"file","body":name,"to":[to],"data":data}).to_string()
     }
