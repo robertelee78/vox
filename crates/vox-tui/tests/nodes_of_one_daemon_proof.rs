@@ -1080,10 +1080,11 @@ fn computer_pair_json_reviews_without_approving_the_peer() {
     let peer = invitation["this_computer"]["fingerprint"]
         .as_str()
         .expect("APPARATUS: invitation omitted this computer's fingerprint");
-    let (ok, out, err) = a.run(&["computer", "phone", peer, "--name", "my-phone"], "y\n");
+    let (phone_ok, phone_out, phone_err) =
+        a.run(&["computer", "phone", peer, "--name", "my-phone"], "y\n");
     assert!(
-        !ok && err.contains("unrecognized subcommand 'phone'"),
-        "PRODUCT: the shipped vox still takes `vox computer phone`: {out}{err}"
+        !phone_ok && phone_err.contains("unrecognized subcommand 'phone'"),
+        "PRODUCT: the shipped vox still takes `vox computer phone`: {phone_out}{phone_err}"
     );
     assert!(
         err.contains(peer),
