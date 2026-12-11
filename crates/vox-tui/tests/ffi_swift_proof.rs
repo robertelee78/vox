@@ -1452,16 +1452,23 @@ fn a_computer(d: &Daemon, mut app: Calls, watch: &Watch, app_fp: &str, tmp: &Pat
         ],
         "room passphrase\n",
     );
-    let in_roster = |app: &mut Calls| {
-        app.ok(&format!("roster {own_room}"), "reading the room's members")
-            .as_array()
-            .is_some_and(|m| m.iter().any(|m| m == d2_node.as_str()))
+    // Whether the room's members, as its Pause menu captures them, name the second computer's
+    // node; none while the node asks to be tried again (its computer policy refreshing), as an
+    // app tries again.
+    let in_roster = |app: &mut Calls| match app.call(&format!("roster {own_room}")) {
+        Ok(members) => Some(
+            members
+                .as_array()
+                .is_some_and(|m| m.iter().any(|m| m == d2_node.as_str())),
+        ),
+        Err(said) if said.ends_with("; retry") => None,
+        Err(said) => panic!("PRODUCT: reading the room's members threw: {said}"),
     };
     until_shown(
         watch,
         "the second computer's node in the program's room",
         || in_roster(&mut app),
-        |shown| *shown,
+        |shown| *shown == Some(true),
     );
     let review = app.ok(
         &format!("review {d2_computer}"),
@@ -1491,7 +1498,7 @@ fn a_computer(d: &Daemon, mut app: Calls, watch: &Watch, app_fp: &str, tmp: &Pat
         watch,
         "the second computer's node gone from the program's room",
         || in_roster(&mut app),
-        |shown| !*shown,
+        |shown| *shown == Some(false),
     );
     let (_, d2_said, _) = until_shown(
         watch,
