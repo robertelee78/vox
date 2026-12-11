@@ -13,7 +13,7 @@ struct NodeReady: View {
                 Text("Your node is ready").title()
                 Text("\(phone.name ?? "") · Ready").accessibilityIdentifier("node-ready-name")
                 FingerprintView(fingerprint: phone.fingerprint)
-                Text("People add this fingerprint to their keyring to read what you write.")
+                Text("People who add this fingerprint to their keyring let you read what they write.")
                     .secondaryText()
                 Button("Continue") { phone.shown() }
                     .buttonStyle(.voxPrimary)
