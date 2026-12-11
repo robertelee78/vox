@@ -63,7 +63,7 @@ use std::time::Instant;
 
 use vox_core::node::ipc::PAGE_ENTRIES;
 
-use super::{Daemon, PhoneApp, Proc, TIMEOUT};
+use super::{mac_locked, Daemon, PhoneApp, Proc, TIMEOUT};
 
 /// The room's passphrase, typed in its own field and never part of the link.
 const ROOM_PASSPHRASE: &str = "room passphrase";
@@ -419,6 +419,13 @@ fn shows_while_open(
         "PRODUCT {step}: the app ended while the open room was to show {text:?}; screen: {}",
         answer["screen"]
     );
+    // The simulator takes Complete protection from the Mac's keybag: a Mac locked meanwhile
+    // stops the node, which is no verdict on the room.
+    assert!(
+        !mac_locked(),
+        "CANNOT MEASURE (precondition unmet) {step}: the Mac locked while the room was to show \
+         {text:?}"
+    );
     let open = answer["screen"].clone();
     app.act("back");
     let preview = app.see(
@@ -462,6 +469,10 @@ fn daemon_reads(
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    assert!(
+        !mac_locked(),
+        "CANNOT MEASURE (precondition unmet): the Mac locked while the daemon was to read {text:?}"
+    );
     // Does the phone hold its own post? Its room opened again and done reading its newest page
     // (Earlier messages or the room's beginning shows only then), then its rows.
     app.act("back");
