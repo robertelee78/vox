@@ -7048,10 +7048,13 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
                 .any(|v| v["computer"]["fingerprint"] == c_id && v["confirmed"] == false),
         "PRODUCT: removal/remaining offline application was not shown truthfully: {pending}"
     );
-    // #1703: a locked node is told to unlock, and only it. Judged once no unlock line names a
-    // Ready node of this computer: by then their captures have run, and a capture that ran for
-    // the locked node too would have taken its line. Mutant: the retry not guarded on an
-    // unlocked node: red PRODUCT.
+    // #1703: a locked node is told to unlock, and only it, judged once no unlock line names a
+    // Ready node of this computer. Mutant: the unlock line dropped for a node with no entry
+    // (`suppression_pending`, removal.rs): red PRODUCT. The tick's `is_unlocked()` guard has no
+    // mutant here: `vox node lock` detaches the actor, so this journey cannot stage a locked
+    // node whose actor ticks. The guard is kept because a core actor can hold a locked profile at
+    // its initial spawn and after a failed unlock (actor.rs, startup_save.rs), where an unguarded
+    // capture could change the unlock hint before a successful unlock; it rests on review.
     let unlock_lines = |pending: &serde_json::Value| -> Vec<String> {
         pending.as_array().map_or_else(Vec::new, |pending| {
             pending
