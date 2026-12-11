@@ -5181,16 +5181,13 @@ impl Router {
                     drop(manual);
                     return match started {
                         Ok((a, computer_deadline, startup_identity)) => {
+                            let handle = a.handle.clone();
+                            let computer = self.inner.defaults.computer_host.clone();
                             let mut pending = Some((a, w));
-                            loop {
-                                let Some(handle) = pending
-                                    .as_ref()
-                                    .map(|(attached, _)| attached.handle.clone())
-                                else {
-                                    break Err(failed(
-                                        "its Ready publication lost the attaching node".into(),
-                                    ));
-                                };
+                            // The Ready step every host of a computer takes (ADR-057 H-36):
+                            // published only while the node's startup computer trust is
+                            // settled, reconciled and tried again otherwise.
+                            let published = loop {
                                 let ingress = if pending
                                     .as_ref()
                                     .is_some_and(|(_, want)| matches!(want, Want::Session(_)))
@@ -5205,20 +5202,17 @@ impl Router {
                                     .cloned();
                                 let published = {
                                     let mut slots = lock(&self.inner.slots);
-                                    handle.with_computer_application_settled(
-                                        startup_identity,
-                                        || {
-                                            let Some((mut a, w)) = pending.take() else {
-                                                return Err(failed(
-                                                    "its Ready publication lost the attaching node"
-                                                        .into(),
-                                                ));
-                                            };
-                                            a.implicit =
-                                                !a.unprotected && !matches!(w, Want::Explicit(_));
-                                            let mut granted = if matches!(w, Want::Session(_))
-                                                && blocked.is_some()
-                                            {
+                                    computer.publish(node, &handle, startup_identity, || {
+                                        let Some((mut a, w)) = pending.take() else {
+                                            return Err(failed(
+                                                "its Ready publication lost the attaching node"
+                                                    .into(),
+                                            ));
+                                        };
+                                        a.implicit =
+                                            !a.unprotected && !matches!(w, Want::Explicit(_));
+                                        let mut granted =
+                                            if matches!(w, Want::Session(_)) && blocked.is_some() {
                                                 Err(Refusal::Failed {
                                                     node: node.clone(),
                                                     why: blocked.clone().unwrap_or_default(),
@@ -5226,92 +5220,80 @@ impl Router {
                                             } else {
                                                 self.grant(node, &mut a, w)
                                             };
-                                            // Attaching succeeded even if session registration was
-                                            // refused. Publish ownership before returning that refusal.
-                                            if let Ok(granted) = &mut granted {
-                                                granted.notes = a.notes.clone();
-                                                granted.attached_now = true;
-                                            }
-                                            let implicit = a.implicit;
-                                            let fingerprint = a.fingerprint;
-                                            let registered = crate::wake::registered(&a.paths);
-                                            let opening_handle = a.handle.clone();
-                                            let opening_detached = a.detached.subscribe();
-                                            // Drive input from members with drive (ADR-029 §3), while
-                                            // attached.
-                                            self.serve_drive(
-                                                node,
-                                                &a.handle,
-                                                a.detached.subscribe(),
-                                            );
-                                            self.serve_attention(&a.handle, a.detached.subscribe());
-                                            self.inner.defaults.computer_host.attached(
-                                                node.clone(),
-                                                a.handle.clone(),
-                                                a.fingerprint,
-                                            );
-                                            slots.insert(node.clone(), Slot::Attached(a));
-                                            self.inner
-                                                .metrics
-                                                .nodes_attached
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            let _ = tx.send(Some(Ok(())));
-                                            eprintln!(
-                                                "vox daemon: node {node} is Ready{}",
-                                                if implicit { " (implicitly)" } else { "" }
-                                            );
-                                            Ok((
-                                                granted,
-                                                fingerprint,
-                                                registered,
-                                                opening_handle,
-                                                opening_detached,
-                                            ))
-                                        },
-                                    )
+                                        // Attaching succeeded even if session registration was
+                                        // refused. Publish ownership before returning that refusal.
+                                        if let Ok(granted) = &mut granted {
+                                            granted.notes = a.notes.clone();
+                                            granted.attached_now = true;
+                                        }
+                                        let implicit = a.implicit;
+                                        let fingerprint = a.fingerprint;
+                                        let registered = crate::wake::registered(&a.paths);
+                                        let opening_handle = a.handle.clone();
+                                        let opening_detached = a.detached.subscribe();
+                                        // Drive input from members with drive (ADR-029 §3), while
+                                        // attached.
+                                        self.serve_drive(node, &a.handle, a.detached.subscribe());
+                                        self.serve_attention(&a.handle, a.detached.subscribe());
+                                        slots.insert(node.clone(), Slot::Attached(a));
+                                        self.inner
+                                            .metrics
+                                            .nodes_attached
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        let _ = tx.send(Some(Ok(())));
+                                        eprintln!(
+                                            "vox daemon: node {node} is Ready{}",
+                                            if implicit { " (implicitly)" } else { "" }
+                                        );
+                                        Ok((
+                                            granted,
+                                            fingerprint,
+                                            registered,
+                                            opening_handle,
+                                            opening_detached,
+                                        ))
+                                    })
                                 };
                                 drop(ingress);
-                                match published {
-                                    Some(Ok((
-                                        granted,
-                                        fingerprint,
-                                        registered,
-                                        opening_handle,
-                                        opening_detached,
-                                    ))) => {
-                                        self.inner.defaults.computer_host.roster_moved();
-                                        let _ = self.inner.events.send(DaemonEvent::Attached {
-                                            node: node.clone(),
-                                            fingerprint,
-                                        });
-                                        // A saved registration is a durable opening obligation.
-                                        for session in registered {
-                                            self.watch_harness(
-                                                node,
-                                                opening_handle.paths(),
-                                                &session,
-                                            );
-                                            self.watch_title(node, &session);
-                                            self.open_registered(
-                                                node,
-                                                &opening_handle,
-                                                opening_detached.clone(),
-                                                &session,
-                                            );
-                                        }
-                                        break granted;
-                                    }
-                                    Some(Err(refusal)) => break Err(refusal),
-                                    None => {}
+                                if let Some(published) = published {
+                                    break Ok(published);
                                 }
-                                if let Err(error) =
-                                    handle.reconcile_computer_startup(computer_deadline).await
+                                if let Err(why) = computer.settle(&handle, computer_deadline).await
                                 {
-                                    let refusal = failed(format!(
-                                        "its startup computer trust did not settle: {error}"
-                                    ));
+                                    break Err(why);
+                                }
+                            };
+                            match published {
+                                Ok(Ok((
+                                    granted,
+                                    fingerprint,
+                                    registered,
+                                    opening_handle,
+                                    opening_detached,
+                                ))) => {
+                                    computer.roster_moved();
+                                    let _ = self.inner.events.send(DaemonEvent::Attached {
+                                        node: node.clone(),
+                                        fingerprint,
+                                    });
+                                    // A saved registration is a durable opening obligation.
+                                    for session in registered {
+                                        self.watch_harness(node, opening_handle.paths(), &session);
+                                        self.watch_title(node, &session);
+                                        self.open_registered(
+                                            node,
+                                            &opening_handle,
+                                            opening_detached.clone(),
+                                            &session,
+                                        );
+                                    }
+                                    granted
+                                }
+                                Ok(Err(refusal)) => Err(refusal),
+                                Err(why) => {
+                                    let refusal = failed(why);
                                     let Some((mut a, _)) = pending.take() else {
-                                        break Err(refusal);
+                                        return Err(refusal);
                                     };
                                     if let Some(tasks) = a.tasks.take() {
                                         tasks.stop().await;
@@ -5319,7 +5301,7 @@ impl Router {
                                     stop_actor_fully(&a.handle, a.ended.clone()).await;
                                     lock(&self.inner.slots).remove(node);
                                     let _ = tx.send(Some(Err(refusal.clone())));
-                                    break Err(refusal);
+                                    Err(refusal)
                                 }
                             }
                         }
