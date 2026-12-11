@@ -3664,3 +3664,539 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
         "PRODUCT: the launch after a kill mid-stop must read the room: {read}"
     );
 }
+
+/// The iPhone app (`apps/ios`) and its driver (`apps/ios/VoxPhoneProofs`), built for the
+/// simulator against VoxFFI.xcframework built from this commit into `out`: the proof build, whose
+/// identity (`us.vox.app.proof`, "Vox Proof") is never the release's, as the Mac app's proofs'
+/// is not. Returns the `.xctestrun` file `xcodebuild test-without-building` runs.
+///
+/// ADR-057 IO-8 makes the simulator app a product participant (amending ADR-018 §9.1): it is
+/// driven through its screen as a person would, by XCUITest, the one way Apple gives to drive an
+/// app's UI in the simulator. The driver only acts and reads (`Driven.swift`); the journey, the
+/// scratch `vox daemon` and every verdict are here, beside the other phone proofs, so each red
+/// is attributed by one set of rules.
+fn phone_app(out: &Path) -> PathBuf {
+    build_xcframework(out, "simulator");
+    let derived = out.join("xcode");
+    let built = watchdog::temp_home::real_toolchain(
+        Command::new("xcodebuild")
+            .arg("build-for-testing")
+            .arg("-project")
+            .arg(root().join("apps/ios/Vox.xcodeproj"))
+            .args([
+                "-scheme",
+                "Vox",
+                "-destination",
+                "generic/platform=iOS Simulator",
+            ])
+            .arg("-derivedDataPath")
+            .arg(&derived)
+            .arg(format!("VOX_FFI_DIR={}", out.display()))
+            .args(["VOX_APP_ID=us.vox.app.proof", "VOX_APP_NAME=Vox Proof"])
+            // The proof's staging (`apps/ios/Vox/App/ProofStaging.swift`), in this build only.
+            .arg("SWIFT_ACTIVE_COMPILATION_CONDITIONS=VOX_PROOF"),
+    )
+    .output()
+    .expect("APPARATUS: could not start xcodebuild");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    assert!(
+        built.status.success(),
+        "PRODUCT (staging): xcodebuild could not build the iPhone app and its driver for the \
+         simulator; its errors: {:?}",
+        said.lines()
+            .filter(|l| l.contains("error"))
+            .take(20)
+            .collect::<Vec<_>>()
+    );
+    std::fs::read_dir(derived.join("Build/Products"))
+        .expect("APPARATUS: xcodebuild left no Build/Products")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "xctestrun"))
+        .expect("APPARATUS: xcodebuild build-for-testing left no .xctestrun")
+}
+
+/// The iPhone app on a simulator, driven through its screen by the XCUITest driver, which
+/// `xcodebuild test-without-building` runs and which connects back here.
+struct PhoneApp {
+    _xcodebuild: Proc,
+    /// xcodebuild's stdout through [`watch`]: its last line says if it ended or went unreadable.
+    runner: mpsc::Receiver<String>,
+    /// What xcodebuild said, for a reader of a red.
+    runner_said: Vec<String>,
+    to: Option<std::net::TcpStream>,
+    from: Option<std::io::BufReader<std::net::TcpStream>>,
+    /// Every request and answer, for a reader of a red.
+    said: Vec<String>,
+    /// xcodebuild's stderr.
+    log: PathBuf,
+}
+
+impl PhoneApp {
+    fn drive(xctestrun: &Path, sim: &Simulator, log: &Path) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("APPARATUS: could not listen for the driver");
+        let port = listener.local_addr().unwrap().port();
+        let log_file = std::fs::File::create(log).expect("APPARATUS: could not make the log");
+        let xcodebuild = Command::new("xcodebuild")
+            .arg("test-without-building")
+            .arg("-xctestrun")
+            .arg(xctestrun)
+            .arg("-destination")
+            .arg(format!("id={}", sim.udid))
+            .env("TEST_RUNNER_VOX_PROOF_PORT", port.to_string())
+            .stdout(Stdio::piped())
+            .stderr(log_file)
+            .spawn()
+            .expect("APPARATUS: could not start xcodebuild test-without-building");
+        let (xcodebuild, runner) = watch(xcodebuild);
+        let mut app = Self {
+            _xcodebuild: xcodebuild,
+            runner,
+            runner_said: Vec::new(),
+            to: None,
+            from: None,
+            said: Vec::new(),
+            log: log.to_path_buf(),
+        };
+        listener
+            .set_nonblocking(true)
+            .expect("APPARATUS: could not poll the listener");
+        let until = Instant::now() + TIMEOUT * 3;
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    app.runner_ended("connecting");
+                    assert!(
+                        Instant::now() < until,
+                        "CANNOT MEASURE: the XCUITest driver did not connect within {}s; \
+                         xcodebuild's log: {}",
+                        (TIMEOUT * 3).as_secs(),
+                        log.display()
+                    );
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) => panic!("APPARATUS: accepting the driver failed: {e}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("APPARATUS: could not block on the driver");
+        app.to = Some(stream.try_clone().unwrap());
+        app.from = Some(std::io::BufReader::new(stream));
+        app
+    }
+
+    /// If xcodebuild, which runs the driver, has ended or cannot be read: APPARATUS, since the
+    /// driver is the proof's own (the app ending is the driver's `state`, PRODUCT, in [`Self::on`]).
+    fn runner_ended(&mut self, step: &str) {
+        while let Ok(line) = self.runner.try_recv() {
+            let gone = line
+                .strip_prefix(ENDED)
+                .map(|how| format!("ended ({how})"))
+                .or_else(|| {
+                    line.strip_prefix(UNREADABLE)
+                        .map(|why| format!("could not be read ({why})"))
+                });
+            if let Some(gone) = gone {
+                panic!(
+                    "APPARATUS ({step}): xcodebuild, which runs the XCUITest driver, {gone}; it \
+                     said last: {:?}; its stderr is in {}; the driver was told: {:?}",
+                    &self.runner_said[self.runner_said.len().saturating_sub(30)..],
+                    self.log.display(),
+                    self.said
+                );
+            }
+            self.runner_said.push(line);
+        }
+    }
+
+    /// One request to the driver, and its answer. An answer with an alert on the screen is
+    /// PRODUCT: the app shows none in v0.5.0, and asks for no permission (ADR-057 IO-10).
+    fn ask(&mut self, request: serde_json::Value) -> serde_json::Value {
+        let within = request["within"].as_f64().unwrap_or(0.0);
+        let (Some(to), Some(from)) = (self.to.as_mut(), self.from.as_mut()) else {
+            panic!("APPARATUS: the driver is not connected");
+        };
+        from.get_ref()
+            .set_read_timeout(Some(Duration::from_secs_f64(within) + TIMEOUT))
+            .unwrap();
+        writeln!(to, "{request}").expect("APPARATUS: the driver is gone");
+        let mut line = String::new();
+        let read = from.read_line(&mut line);
+        match read {
+            Ok(n) if n > 0 => {}
+            Ok(_) => {
+                // The driver closed its end: xcodebuild says how it went, once it has.
+                let until = Instant::now() + TIMEOUT;
+                while Instant::now() < until {
+                    self.runner_ended(&format!("answering {request}"));
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                panic!(
+                    "APPARATUS: the XCUITest driver closed before answering {request}; it was \
+                     told: {:?}",
+                    self.said
+                );
+            }
+            Err(e) => {
+                self.runner_ended(&format!("answering {request}"));
+                panic!(
+                    "CANNOT MEASURE: the XCUITest driver, xcodebuild still running, did not \
+                     answer {request} ({e}); it was told: {:?}",
+                    self.said
+                );
+            }
+        }
+        let answer: serde_json::Value =
+            serde_json::from_str(&line).expect("APPARATUS: the driver answered no JSON");
+        self.said.push(format!("{request} -> {}", answer["label"]));
+        assert!(
+            answer["alerts"].as_array().is_none_or(Vec::is_empty),
+            "PRODUCT: an alert is on the screen (v0.5.0 shows none and asks for no notification \
+             permission, ADR-057 IO-10): {}",
+            answer["alerts"]
+        );
+        answer
+    }
+
+    /// Do `what` (launch, terminate, activate, home, lock, unlock).
+    fn act(&mut self, what: &str) {
+        let answer = self.ask(serde_json::json!({ "do": what }));
+        assert!(
+            answer["ok"] == true,
+            "APPARATUS: the driver could not {what}: {answer}"
+        );
+    }
+
+    /// The element `id` once the app shows it: its label. The app having ended is PRODUCT; the app
+    /// running without showing it within [`TIMEOUT`] is CANNOT MEASURE (ADR-018 §6), with the
+    /// screen it showed.
+    fn see(&mut self, id: &str, step: &str) -> String {
+        self.on(serde_json::json!({ "do": "find", "id": id }), step)["label"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// The value of the element `id` once the app shows it (a field's text).
+    fn value(&mut self, id: &str, step: &str) -> String {
+        self.on(serde_json::json!({ "do": "find", "id": id }), step)["value"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Launch the app afresh with `env` as its launch environment, which only a proof build
+    /// reads (`apps/ios/Vox/App/ProofStaging.swift`).
+    fn launch_with(&mut self, env: serde_json::Value) {
+        let answer = self.ask(serde_json::json!({ "do": "launch", "env": env }));
+        assert!(
+            answer["ok"] == true,
+            "APPARATUS: the driver could not launch: {answer}"
+        );
+    }
+
+    /// Tap the element `id` once the app shows it.
+    fn tap(&mut self, id: &str, step: &str) {
+        self.on(serde_json::json!({ "do": "tap", "id": id }), step);
+    }
+
+    /// Type `text` into the field `id` once the app shows it.
+    fn type_in(&mut self, id: &str, text: &str, step: &str) {
+        let answer = self.on(
+            serde_json::json!({ "do": "type", "id": id, "text": text }),
+            step,
+        );
+        // A secure field shows one bullet a character; a plain one shows the text.
+        let value = answer["value"].as_str().unwrap_or_default();
+        assert!(
+            value.chars().count() == text.chars().count(),
+            "APPARATUS ({step}): the driver's typing into {id} was not all taken: it holds \
+             {value:?}; the screen: {}",
+            answer["screen"]
+        );
+    }
+
+    fn on(&mut self, mut request: serde_json::Value, step: &str) -> serde_json::Value {
+        request["within"] = serde_json::json!(TIMEOUT.as_secs_f64());
+        let answer = self.ask(request.clone());
+        if answer["ok"] == true {
+            return answer;
+        }
+        // XCUIApplication.State: 1 is not running.
+        assert!(
+            answer["state"] != 1,
+            "PRODUCT ({step}): the app ended while the proof waited for {}; screen: {}",
+            request["id"],
+            answer["screen"]
+        );
+        panic!(
+            "CANNOT MEASURE ({step}): the app, running, did not come to {} {} within {}s; its \
+             screen: {}",
+            request["do"],
+            request["id"],
+            TIMEOUT.as_secs(),
+            answer["screen"]
+        );
+    }
+}
+
+impl Drop for PhoneApp {
+    fn drop(&mut self) {
+        if let Some(to) = self.to.as_mut() {
+            let _ = writeln!(to, "{}", serde_json::json!({ "do": "done" }));
+        }
+    }
+}
+
+/// ADR-057 H-6 — **a person installs the iPhone app, makes the phone's node, opens it again by
+/// unlocking the phone, and erases it from You** (IO-10, IO-13, IO-15, IO-24; screens S1, S2, S3,
+/// S10 and S27 of `docs/design/ios-app-screens.md`), driven through the app's screen in an iOS 27
+/// simulator against a real scratch `vox daemon` built from the same commit.
+///
+/// The app is `apps/ios`, built for the simulator by `xcodebuild` against VoxFFI.xcframework
+/// built from this commit ([`phone_app`]), and run in a simulator this test makes and deletes.
+/// What must hold:
+///
+/// 1. **No notification permission, no background work** (IO-10): the built app's Info.plist
+///    declares no background mode and its entitlements no push environment, and no alert is on
+///    the screen at any step of the journey (every answer of the driver says what alerts are up).
+/// 2. **First run** (S1, S2): Welcome, the node name pre-filled `iphone`; with an identity
+///    passphrase typed twice, Make Node makes the node and shows its whole fingerprint.
+/// 3. **Reopened by the Keychain alone**: launched again, the app opens the node with no
+///    passphrase asked and joins the daemon's room (staged, below); the daemon's roster names the
+///    fingerprint S2 showed.
+/// 4. **Lock, then unlock** (S3): with the phone locked the daemon stops seeing the node; unlocked,
+///    the app shows the room again and the daemon sees the node again, with no passphrase or
+///    Face ID asked.
+/// 5. **Erase** (S10, S27): Erase This Phone's Node… in You, confirmed; the app tells the room and
+///    comes back to Welcome saying the node was erased, naming no room it could not tell. The
+///    daemon then posts a message; once its read holds it with the room folded, its roster no
+///    longer names the phone. Nothing of the node is left in the app's container (no hidden
+///    copy), and Make Node then makes a node with another fingerprint, in no room.
+///
+/// The daemon's departure evidence is its roster, not `vox room read`: `room read` prints messages
+/// and, with `--notices`, only renames and retention changes (`notice_value`,
+/// `crates/vox-tui/src/room_cli.rs:1740`; the notice kinds, `crates/vox-core/src/node/channel/
+/// governance/view.rs:1689-1709`), never a member's departure.
+///
+/// **Staging, not product:** the join screen is H-7's, so the room is joined through the app's
+/// node owner by `App/ProofStaging.swift`, compiled only into this proof build (VOX_PROOF), from
+/// the link and passphrase given in the launch environment, which no other build reads.
+///
+/// **Precondition:** the Mac is unlocked (the simulator takes Complete protection from the Mac's
+/// keybag; see [`mac_locked`]). A give-up with the app running is CANNOT MEASURE; the app ending,
+/// or an alert on the screen, is PRODUCT. The erase's verdict is the daemon's roster read once,
+/// after the app said the room was told and the daemon's folded read holds a later message.
+///
+/// Mutants, each red PRODUCT on its own assertion: Erase reports every room told without leaving
+/// it (`leaveEveryRoom` replaced by the room list, `waiting: false`) — (5)'s roster; the app is
+/// signed with an `aps-environment` entitlement (`CODE_SIGN_ENTITLEMENTS`) — (1)'s declaration. Not measured: an app that asks `UNUserNotificationCenter` for authorization. In the
+/// iOS 27.2 simulator that request showed no prompt and left no record of the app in the
+/// simulator's BulletinBoard (run 2026-12-10), so (1)'s alert check cannot see it; that the app
+/// asks for none rests on its source, which imports no UserNotifications, and on H-22's device run.
+#[test]
+#[ignore = "builds the simulator xcframework and the iPhone app, makes and boots a simulator of its own, runs a real daemon, drives the app with XCUITest; run on macOS by hand"]
+fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
+    assert!(
+        !mac_locked(),
+        "CANNOT MEASURE (precondition unmet): the simulator takes Complete protection from the \
+         Mac's keybag and the Mac is locked"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let xctestrun = phone_app(&tmp.path().join("build"));
+    let sim = Simulator::new();
+    watchdog::arm();
+    eprintln!("the phone: an iPhone 17 Pro simulator on {}", sim.runtime);
+
+    // (1) What the built app declares.
+    let built = tmp
+        .path()
+        .join("build/xcode/Build/Products/Release-iphonesimulator/Vox.app");
+    let plist = Command::new("plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(built.join("Info.plist"))
+        .output()
+        .expect("APPARATUS: could not start plutil");
+    let plist: serde_json::Value = serde_json::from_slice(&plist.stdout)
+        .expect("APPARATUS: the built app's Info.plist did not convert to JSON");
+    // A simulator build carries its entitlements in the executable's __entitlements section.
+    let section = tmp.path().join("entitlements.plist");
+    let extracted = Command::new("segedit")
+        .arg(built.join("Vox"))
+        .args(["-extract", "__TEXT", "__entitlements"])
+        .arg(&section)
+        .status()
+        .expect("APPARATUS: could not start segedit");
+    assert!(
+        extracted.success(),
+        "APPARATUS: segedit could not read the app's entitlements"
+    );
+    let entitlements =
+        std::fs::read_to_string(&section).expect("APPARATUS: the app's entitlements did not read");
+    assert!(
+        entitlements.contains("application-identifier"),
+        "APPARATUS: what segedit read is not the app's entitlements: {entitlements}"
+    );
+    eprintln!("the app's entitlements: {entitlements}");
+    assert!(
+        plist.get("UIBackgroundModes").is_none() && !entitlements.contains("aps-environment"),
+        "PRODUCT: the app must declare no background mode and no push (ADR-057 IO-10, IO-11): \
+         UIBackgroundModes {}, entitlements {entitlements}",
+        plist["UIBackgroundModes"]
+    );
+
+    let d = Daemon {
+        data: tmp.path().join("daemon/data"),
+        cfg: tmp.path().join("daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let daemon_fp = d.id();
+    let (daemon, daemon_out) = d.start("daemon identity\n");
+    let watch: Watch = std::cell::RefCell::new(vec![Watched {
+        name: "the daemon (`vox daemon`)",
+        proc: daemon,
+        out: daemon_out,
+        seen: Arc::default(),
+    }]);
+    let (room, link) = d.room();
+    let log = tmp.path().join("xcodebuild-test.log");
+    let mut app = PhoneApp::drive(&xctestrun, &sim, &log);
+
+    // (2) First run: Welcome, then the node made and its fingerprint shown.
+    app.act("launch");
+    app.see("welcome-heading", "first launch");
+    let name = app.value("new-node-name", "first launch");
+    assert_eq!(
+        name, "iphone",
+        "PRODUCT: Welcome's node name must be pre-filled \"iphone\" (S1)"
+    );
+    app.type_in("new-node-passphrase", "phone identity", "first run");
+    app.type_in("new-node-passphrase-again", "phone identity", "first run");
+    app.tap("new-node-make", "first run");
+    let shown = app.see("fingerprint", "the node made");
+    let fp: String = shown.split_whitespace().collect();
+    eprintln!("the phone's fingerprint, as S2 shows it: {shown}");
+    assert_eq!(
+        fp.len(),
+        vox_core::node::link::B32_DIGEST_LEN,
+        "PRODUCT: Your node is ready (S2) must show the whole fingerprint; it shows {shown:?}"
+    );
+    app.tap("node-ready-continue", "the node made");
+    app.see("rooms-empty", "the node made");
+
+    // (3) Launched again: the node opens with the remembered passphrase alone, and the proof
+    // build joins the daemon's room through the app's node owner (staging).
+    app.act("terminate");
+    app.launch_with(serde_json::json!({
+        "VOX_PROOF_JOIN": format!("{link}\nroom passphrase")
+    }));
+    // The room's row, by the name the daemon gave it (`Daemon::room`).
+    let row = "calls";
+    app.see(row, "launched again, the room joined");
+    until_shown(
+        &watch,
+        "the daemon's roster naming the phone's node",
+        || said(&d, &["room", "roster", &room]),
+        |(ok, out, _)| *ok && out.contains(&fp),
+    );
+    // The daemon's person trusts the phone, as one would, so its status follows the connection.
+    d.run(&["trust", "add", &fp, "--name", "phone"], "");
+    d.until_connected(&fp, true, "before the lock");
+
+    // (4) Lock, then unlock.
+    app.act("lock");
+    let row_locked = d.until_connected(&fp, false, "after the lock");
+    eprintln!("locked: the daemon shows the phone: {row_locked}");
+    app.act("unlock");
+    app.see(row, "after the unlock");
+    let row_back = d.until_connected(&fp, true, "after the unlock");
+    eprintln!("unlocked: the daemon shows the phone: {row_back}");
+
+    // (5) Erase This Phone's Node.
+    app.tap("you-button", "erase");
+    app.see("you-node", "erase");
+    app.tap("erase-open", "erase");
+    app.tap("Erase This Phone's Node", "erase confirmed");
+    app.see("welcome-heading", "after the erase");
+    let note = app.see("erased-note", "after the erase");
+    eprintln!("Welcome after the erase says: {note}");
+    assert!(
+        note.starts_with("Node iphone was erased."),
+        "PRODUCT: after the erase Welcome must say node iphone was erased (S27); it says {note:?}"
+    );
+    assert!(
+        !note.contains("could not be told"),
+        "CANNOT MEASURE (NOT ESTABLISHED): the app could not tell the daemon's room within its \
+         bound, with the daemon running beside it; it says {note:?}"
+    );
+    // The app said the room was told: a member, the daemon, took the phone's departure (ADR-049
+    // LE-3: told only on a member's receipt). Once the daemon's read holds a message it posts now
+    // with its room folded, every control entry it holds is in its roster, so a roster still naming
+    // the phone is the product's, read once, with no clock in the verdict.
+    d.run(&["room", "post", &room, "MARK after the erase"], "");
+    holds(&watch, &d, &room, "MARK after the erase");
+    // The read must be a roster before an absence in it means anything: a failed read says
+    // nothing of the phone (an empty stdout is no roster), and a roster names the daemon itself.
+    let (ok, roster, err) = said(&d, &["room", "roster", &room]);
+    assert!(
+        ok && roster.contains(&daemon_fp),
+        "PRODUCT (staging): the daemon's `vox room roster` after the erase is no roster of the \
+         room (it succeeded: {ok}; it does not name the daemon {daemon_fp}), so it says nothing \
+         of the phone: stdout {roster:?}, stderr {err:?}"
+    );
+    assert!(
+        !roster.contains(&fp),
+        "PRODUCT: the app said the room was told and erased the phone's node, yet the daemon, its \
+         room folded, still names the phone ({fp}) in its roster: the leave did not reach the \
+         room: {roster}"
+    );
+    eprintln!("the daemon's roster after the erase: {roster}");
+
+    let container = simctl(&["get_app_container", &sim.udid, "us.vox.app.proof", "data"]);
+    let profile = PathBuf::from(String::from_utf8_lossy(&container.stdout).trim())
+        .join("Library/Application Support/vox");
+    assert!(
+        container.status.success(),
+        "APPARATUS: simctl gave no app container: {}",
+        String::from_utf8_lossy(&container.stderr)
+    );
+    let left: Vec<PathBuf> = if profile.exists() {
+        files(&profile).into_keys().collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        left.is_empty(),
+        "PRODUCT: the erase must keep no copy of the node or its rooms; the profile still holds \
+         {left:?}"
+    );
+    app.type_in(
+        "new-node-passphrase",
+        "new identity",
+        "a node made afterwards",
+    );
+    app.type_in(
+        "new-node-passphrase-again",
+        "new identity",
+        "a node made afterwards",
+    );
+    app.tap("new-node-make", "a node made afterwards");
+    let again: String = app
+        .see("fingerprint", "a node made afterwards")
+        .split_whitespace()
+        .collect();
+    assert!(
+        again.len() == fp.len() && again != fp,
+        "PRODUCT: a node made after the erase must be a new node: it shows {again:?}, the erased \
+         one was {fp:?}"
+    );
+    app.tap("node-ready-continue", "a node made afterwards");
+    app.see("rooms-empty", "a node made afterwards");
+}
