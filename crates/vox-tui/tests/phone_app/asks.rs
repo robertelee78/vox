@@ -20,8 +20,9 @@
 //!    A's card still on the screen.
 //! 5. **Answering posts a typed answer in reply to that ask**: the person types and sends; the
 //!    daemon's own `vox room read --json` shows an `answer` by the phone's node whose `re` is A,
-//!    in R's thread. Once the thread shows the answer's own row, A's card quotes it, "answered by
-//!    you at …".
+//!    in R's thread. Sent past every window the screen has read (the daemon posts another
+//!    window's worth of replies first), the answer's own row is on the screen as soon as Send gives
+//!    the field back, with A's card quoting it, "answered by you at …", no Later replies tapped.
 //! 6. **The mark clears**: Send gives the field back empty only once the answer is posted and the
 //!    room's asks are read again after it (`Phone.answer`); from then the room's row says nothing
 //!    waits on the person.
@@ -36,7 +37,8 @@
 //! afresh at its first window rather than answering in place (`answer: nil`); earlier, Answer
 //! opening the thread the ask starts (`root: message.id`) was red here too; (4) ✕ leaves the
 //! thread (`cancel: { dismiss() }`); (5) the answer is posted as a plain message (`Phone.answer`
-//! calls `post(room:text:)`), and, apart, the card quotes no answer (`kind == "answered"`); (6) an
+//! calls `post(room:text:)`), and, apart, the card quotes no answer (`kind == "answered"`), and,
+//! apart, the thread does not show the answer it sent (`sent: { _ in }`); (6) an
 //! answer does not clear the room's asks (`readAsks` keeps an ask once counted).
 
 use std::time::{Duration, Instant};
@@ -168,6 +170,11 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
         "(4) cancelling keeps the thread and the ask: {}",
         kept["label"]
     );
+
+    // Another window's worth of replies after A: the answer is to land past every window read.
+    for i in 1..=PAGE_ENTRIES {
+        post(d, room, &["--re", &root], &format!("follow-up {i}"));
+    }
     app.tap(&format!("ask-answer-{mine}"), "(5) Answer again");
 
     // (5) Send; the daemon reads a typed answer to that ask, in its thread.
@@ -190,10 +197,15 @@ pub fn a_person_answers_an_ask(app: &mut PhoneApp, joined: &Joined, phone_fp: &s
          {read}"
     );
     let answer = read["entry_hash"].as_str().unwrap_or_default();
-    // The answer's own row and the card's quote come from the same rows the thread shows.
-    app.see(
-        &format!("message-{answer}"),
-        "(5) the answer's row in the thread",
+    // Send gave the field back in the same update that put the sent answer in the thread's rows:
+    // its row and the card's quote are on the screen from then, read once each.
+    let row_shown = app
+        .ask(serde_json::json!({ "do": "find", "id": format!("message-{answer}"), "within": 0 }));
+    assert!(
+        row_shown["ok"] == true,
+        "PRODUCT (5): Send gave the field back ({given_back:?}) and the thread does not show the \
+         answer it sent, {ANSWER:?}; screen: {}",
+        row_shown["screen"]
     );
     let quoted = app.ask(
         serde_json::json!({ "do": "find", "id": format!("ask-answered-{answer}"), "within": 0 }),

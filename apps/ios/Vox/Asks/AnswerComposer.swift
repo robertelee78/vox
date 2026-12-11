@@ -12,8 +12,8 @@ struct AnswerComposer: View {
     let ask: String
     /// Who asked it, once the ask is read.
     let asker: String?
-    /// The answer was sent.
-    let sent: () -> Void
+    /// The answer was sent: as the node holds it, when it could be read back.
+    let sent: (RoomMessage?) -> Void
     /// ✕: answering is given up.
     let cancel: () -> Void
     @State private var text = ""
@@ -62,9 +62,9 @@ struct AnswerComposer: View {
         let said = text
         Task {
             do {
-                try await phone.answer(said, to: ask, in: room)
+                let posted = try await phone.answer(said, to: ask, in: room)
                 if text == said { text = "" }
-                sent()
+                sent(posted)
             } catch {
                 refusal = sentence(error)
             }

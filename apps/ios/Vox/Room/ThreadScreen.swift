@@ -36,9 +36,9 @@ struct ThreadScreen: View {
     var answering = ""
     /// The ask in this thread the person chose to answer here, in place (H-8).
     @State private var picked: String?
-    /// An answer to this ask was sent here: the windows are read on until this node's answer to it
-    /// is held, then this is cleared (H-8). Once, never the thread's whole live tail.
-    @State private var seeking: String?
+    /// The answer sent from here, as the node holds it, shown after the replies read until a
+    /// window read holds it (H-8): no reading on through the thread to find it.
+    @State private var sent: RoomMessage?
     @Environment(\.dismiss) private var dismiss
     @State private var start: RoomMessage?
     /// The windows read, oldest first.
@@ -51,7 +51,12 @@ struct ThreadScreen: View {
     /// A Later replies read is under way: another waits for it.
     @State private var loadingLater = false
 
-    private var rows: [RoomMessage] { (start.map { [$0] } ?? []) + replies }
+    private var rows: [RoomMessage] { (start.map { [$0] } ?? []) + shownReplies }
+    /// The replies read, and the answer sent from here when no window read holds it yet (H-8).
+    private var shownReplies: [RoomMessage] {
+        guard let sent, !replies.contains(where: { $0.id == sent.id }) else { return replies }
+        return replies + [sent]
+    }
     /// The ask being answered on this screen, if any (H-8).
     private var asking: String? { picked ?? (answering.isEmpty ? nil : answering) }
 
@@ -63,7 +68,7 @@ struct ThreadScreen: View {
                         row(start)
                         Hairline()
                     }
-                    ForEach(replies, id: \.id) { row($0) }
+                    ForEach(shownReplies, id: \.id) { row($0) }
                     if later != nil {
                         Button("Later replies") { Task { await readLater() } }
                             .disabled(loadingLater)
@@ -83,7 +88,7 @@ struct ThreadScreen: View {
             if let asking {
                 AnswerComposer(phone: phone, room: room, ask: asking,
                                asker: rows.first { $0.id == asking }?.writer(me: phone.fingerprint),
-                               sent: { seeking = asking },
+                               sent: { sent = $0 },
                                // In place, cancelling gives the thread its reply composer back; the
                                // thread opened from General to answer is left.
                                cancel: { if picked != nil { picked = nil } else { dismiss() } })
@@ -94,7 +99,7 @@ struct ThreadScreen: View {
         .contentSurface()
         .navigationTitle("Thread")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: "\(phone.arrivals[room, default: 0]) \(phone.generation) \(seeking ?? "")") { await read() }
+        .task(id: [phone.arrivals[room, default: 0], phone.generation]) { await read() }
         .task(id: phone.generation) {
             // Read records arrive with no callback: the words are read again every two seconds.
             while !Task.isCancelled {
@@ -110,7 +115,7 @@ struct ThreadScreen: View {
             instance = Data()
             footers = [:]
             failure = nil
-            seeking = nil
+            sent = nil
         }
     }
 
@@ -129,18 +134,12 @@ struct ThreadScreen: View {
             let first = try await phone.threadRoot(room, root: root)
             var window = try await phone.thread(room, root: root)
             var read = window.messages
-            let seek = seeking
-            while let next = window.after,
-                  read.count < max(replies.count, 1) || seek.map({ ask in
-                      !read.contains { $0.kind == "answer" && $0.re == ask && $0.author == phone.fingerprint }
-                  }) == true {
-                guard !Task.isCancelled else { return }
+            while let next = window.after, read.count < max(replies.count, 1) {
                 // Continued only in the saved room the first window came from.
                 window = try await phone.thread(room, root: root, after: next, instance: window.instance)
                 read += window.messages
             }
-            guard generation == phone.generation, !Task.isCancelled else { return }
-            if seek != nil, seek == seeking { seeking = nil }
+            guard generation == phone.generation else { return }
             start = first
             replies = read.filter(\.isConversation)
             later = window.after

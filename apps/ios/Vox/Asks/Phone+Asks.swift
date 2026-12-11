@@ -18,13 +18,16 @@ extension Phone {
     }
 
     /// Answer the ask `ask` (its id) in `room` with `text`: an `answer` in reply to it, which the
-    /// node gives the ask's thread and tags (TH-5). Once it returns, the room's asks are read
-    /// again after the answer, so its row no longer counts that ask.
-    func answer(_ text: String, to ask: String, in room: String) async throws {
+    /// node gives the ask's thread and tags (TH-5): that answer, as the node holds it, when it can
+    /// be read back. Once it returns, the room's asks are read again after the answer, so its row
+    /// no longer counts that ask.
+    func answer(_ text: String, to ask: String, in room: String) async throws -> RoomMessage? {
         guard let node else { throw VoxError.Failed(reason: "your node is not open") }
         try await node.postMessage(room: room, kind: .answer, text: text, re: ask, to: [], urgent: false)
+        let posted = try? await node.yourAnswer(room: room, ask: ask)
         await readAsks(room)
         heard(room)
+        return posted ?? nil
     }
 }
 
