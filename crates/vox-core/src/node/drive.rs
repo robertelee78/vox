@@ -104,7 +104,7 @@ pub struct DriveState {
     pub(crate) delivered: BTreeMap<Digest32, u64>,
     /// Entries opened in a render pass, placed once its batch has committed.
     pub(crate) pending: Vec<(SessionRow, u64)>,
-    /// The sessions with an entry placed here since the node last said so
+    /// Session ids and reserved room-wide Session-news markers not yet announced
     /// ([`crate::node::api::NodeEvent::SessionEntry`]).
     pub(crate) news: Vec<String>,
     /// Whether this node changed its key here and has written nothing under the new one yet, so

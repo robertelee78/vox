@@ -1845,6 +1845,12 @@ impl ChannelState {
 }
 
 impl ChannelState {
+    /// Coverage changed only inside Sessions, never in the room's conversation or unread.
+    fn note_session_gap_changed(&mut self) {
+        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.drive.news.push(session_gap::NEWS.to_owned());
+    }
+
     pub(crate) fn begin_session_gap(
         &mut self,
         store: &Store,
@@ -1926,8 +1932,7 @@ impl ChannelState {
             boundary.after,
         )?;
         batch.commit()?;
-        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.display_news = true;
+        self.note_session_gap_changed();
         Ok(next)
     }
 
@@ -1973,8 +1978,7 @@ impl ChannelState {
             return Ok(false);
         }
         batch.commit()?;
-        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.display_news = true;
+        self.note_session_gap_changed();
         Ok(changed)
     }
 
@@ -2011,8 +2015,7 @@ impl ChannelState {
             authority_changed,
         )?;
         batch.commit()?;
-        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.display_news = true;
+        self.note_session_gap_changed();
         Ok(())
     }
 }
