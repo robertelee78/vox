@@ -252,8 +252,12 @@ pub fn a_person_steers_a_session_from_the_phone(
         tab == format!("! {ALIAS} · waiting on you"),
         "PRODUCT (1): Session A's tab, waiting on the person, reads {tab:?}"
     );
+    // Back to the room, then to Rooms, each step done before the next (a tap while the stack is
+    // still moving is not a person's).
     app.act("back");
+    app.see("composer-field", "(1) back in the room");
     app.act("back");
+    settled(app, "composer-field", "(1) back in Rooms");
     let preview = until_shown(app, &format!("room-preview-{full}"), "a Session needs you");
     let mark = app.ask(
         serde_json::json!({ "do": "find", "id": format!("room-mark-{full}"),
@@ -270,6 +274,7 @@ pub fn a_person_steers_a_session_from_the_phone(
         mark["label"]
     );
     app.tap(&format!("room-{full}"), "(1) the room again");
+    app.see("composer-field", "(1) the room again");
     app.tap(&tab_a, "(1) Session A again");
 
     // (2) Earlier entries back to the Session's opening, with rounds while the phone has not
@@ -473,6 +478,19 @@ fn until_shown(app: &mut PhoneApp, id: &str, text: &str) -> String {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// The screen holding `id` has left the stack: the element is gone. Not gone within [`TIMEOUT`],
+/// with the app running, is CANNOT MEASURE.
+fn settled(app: &mut PhoneApp, id: &str, step: &str) {
+    let gone =
+        app.ask(serde_json::json!({ "do": "gone", "id": id, "within": TIMEOUT.as_secs_f64() }));
+    assert!(
+        gone["ok"] == true,
+        "CANNOT MEASURE ({step}): {id} was still on the screen after {}s; its screen: {}",
+        TIMEOUT.as_secs(),
+        gone["screen"]
+    );
 }
 
 /// Earlier entries, as often as offered, up to `most` reads: which of the transcript's top it
