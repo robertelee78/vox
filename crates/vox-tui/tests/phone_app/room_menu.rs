@@ -370,7 +370,10 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         if posted { "taken" } else { "refused" }
     );
     eprintln!("(8) removed: the daemon's post is refused: {}", err.trim());
-    app.type_in(
+    // The field holds the fingerprint just removed (the sheet keeps what was chosen); a person
+    // clears it and types the one to readmit.
+    replacing(
+        app,
         "membership-readmit-fingerprint",
         &d_fp,
         "(9) the fingerprint",
