@@ -209,8 +209,11 @@ mod lan_standin;
 mod asks;
 #[path = "phone_app/chat.rs"]
 mod chat;
+#[path = "phone_app/computers.rs"]
+mod computers;
 #[path = "phone_app/delivery.rs"]
 mod delivery;
+
 // The port forwards the iOS journey moves its node between, and what they are built on.
 #[path = "support/port_forward.rs"]
 mod port_forward;
@@ -5993,6 +5996,8 @@ impl Drop for PhoneApp {
 ///    daemon then posts a message; once its read holds it with the room folded, its roster no
 ///    longer names the phone. Nothing of the node is left in the app's container (no hidden
 ///    copy), and Make Node then makes a node with another fingerprint, in no room.
+/// 6. **My Computers** (H-15, IO-17; S12, S13, S19): the leg in `phone_app/computers.rs`, which
+///    says its claims and their mutants, run last with the node made after the erase.
 ///
 /// The daemon's departure evidence is its roster, not `vox room read`: `room read` prints messages
 /// and, with `--notices`, only renames and retention changes (`notice_value`,
@@ -6222,6 +6227,16 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     let chat = delivery::a_post_waits_for_a_member_and_the_app_says_how(&mut app, chat, &again);
     // ADR-057 H-8: read an ask and answer it (`phone_app/asks.rs`).
     asks::a_person_answers_an_ask(&mut app, &chat, &again);
+
+    // (6) My Computers.
+    computers::the_phone_is_one_of_my_computers(
+        &mut app,
+        &d,
+        &watch,
+        &again,
+        &sim.udid,
+        tmp.path(),
+    );
 }
 
 #[test]
