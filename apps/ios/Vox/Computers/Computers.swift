@@ -2,8 +2,9 @@
 // servers are (ADR-035), and this is the Mac app's My Computers sheet (`ComputerTrust.swift`) on
 // the phone: this computer and its name, the group's computers with their application and what is
 // known of reaching them, this phone's pairing code, Add Computer from another computer's code,
-// the review and Trust This Computer (S12), cancelling a pending pairing, Remove Computer with the
-// removal's room choices, and, once another computer removed this phone, Retire (S19).
+// pasted or scanned (H-37), the review and Trust This Computer (S12), cancelling a pending
+// pairing, Remove Computer with the removal's room choices, and, once another computer removed
+// this phone, Retire (S19).
 //
 // The words for states are the product's (`vox computer status`); the policy is the core's; the
 // application and connectivity words are the Mac's (`apps/shared/ComputerWords.swift`). The core's
@@ -19,6 +20,8 @@ struct Computers: View {
     @State private var code = ""
     @State private var copied: String?
     @State private var retiring = false
+    /// The scanner is open for a pairing code (H-37).
+    @State private var scanning = false
     @FocusState private var pasting: Bool
 
     var body: some View {
@@ -168,14 +171,29 @@ struct Computers: View {
             .accessibilityIdentifier("computer-pairing-begin")
             Text("Add Computer").eyebrow().secondaryText()
             Text("Or use a code from your other computer").secondaryText()
-            TextField("Pairing code", text: $code)
-                .voxField()
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-                .privacySensitive()
-                .focused($pasting)
-                .accessibilityIdentifier("computer-pairing-input")
+            HStack(spacing: Space.s8) {
+                TextField("Pairing code", text: $code)
+                    .voxField()
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .privacySensitive()
+                    .focused($pasting)
+                    .accessibilityIdentifier("computer-pairing-input")
+                // The one scanner (S28, H-33): a pairing code it reads goes where a paste goes,
+                // and the review follows as for a pasted code (H-37).
+                Button("Scan") { scanning = true }
+                    .buttonStyle(VoxButtonStyle())
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("computer-pairing-scan")
+                    .sheet(isPresented: $scanning) {
+                        Scanner(phone: phone, kind: .pairingCode) {
+                            code = $0
+                            pasting = false
+                            model.review(code: $0, phone)
+                        }
+                    }
+            }
             Button("Review Computer") {
                 let pasted = code
                 code = ""
