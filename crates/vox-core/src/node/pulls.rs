@@ -23,6 +23,7 @@
 //! A copy the person put elsewhere (`--dir`, `--out`) is theirs and is never recorded.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,6 +57,157 @@ pub const RESERVE: u64 = 1_000_000_000;
 
 /// How many bytes a transfer writes between looks at the free space.
 pub const CHECK_EVERY: u64 = 64 << 20;
+
+/// A transfer failure, retaining whether a tunnel refusal can explain it. Local filesystem,
+/// content and verification failures must never be replaced by an unrelated tunnel event.
+#[derive(Debug)]
+pub struct CollectionFailure {
+    why: String,
+    transport: bool,
+}
+
+impl CollectionFailure {
+    /// A failure while opening, asking or reading the transport.
+    pub fn transport(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            transport: true,
+        }
+    }
+
+    /// Whether a matching tunnel event may explain this failure.
+    #[must_use]
+    pub fn can_diagnose(&self) -> bool {
+        self.transport
+    }
+
+    /// The original diagnosis, when no matching refusal explains it.
+    #[must_use]
+    pub fn into_reason(self) -> String {
+        self.why
+    }
+
+    /// Add a path or request context without losing the kind of failure.
+    #[must_use]
+    pub fn at(mut self, path: &str) -> Self {
+        self.why = format!("{path}: {}", self.why);
+        self
+    }
+}
+
+impl From<String> for CollectionFailure {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            transport: false,
+        }
+    }
+}
+
+impl From<&str> for CollectionFailure {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
+}
+
+impl std::fmt::Display for CollectionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for CollectionFailure {}
+
+/// What the node observed for this offer's tunnel, not a guess from its socket error.
+#[derive(Debug)]
+pub enum CollectionRefusal {
+    /// The host cut access to a live stream; this alone does not establish withdrawn trust.
+    Withdrew(String),
+    /// The host's deliberately uniform service denial.
+    Refused(String),
+    /// A transport or capacity failure reported by the tunnel.
+    Unreachable(String),
+}
+
+impl CollectionRefusal {
+    /// Whether the current authenticated projection may establish withdrawn trust.
+    #[must_use]
+    pub fn needs_signed_evidence(&self) -> bool {
+        !matches!(self, Self::Unreachable(_))
+    }
+
+    /// The shared CLI/app diagnosis. Only existing signed evidence can name withdrawn trust.
+    #[must_use]
+    pub fn explain(&self, name: &str, who: &str, started: bool, trust_withdrawn: bool) -> String {
+        if self.needs_signed_evidence() && trust_withdrawn {
+            return format!(
+                "the offer of {name} cannot be collected: {who} withdrew trust in this node. \
+                 The announcement remains readable, but it does not grant access to the file"
+            );
+        }
+        match self {
+            Self::Withdrew(reason) => format!(
+                "access to the offer of {name} was withdrawn while it was being collected: \
+                 {who} cut this node's access ({reason}). This does not say whether the offer \
+                 is still shared with others"
+            ),
+            Self::Refused(reason) => {
+                let when = if started {
+                    "stopped partway"
+                } else {
+                    "cannot be collected"
+                };
+                format!(
+                    "the offer of {name} {when}: {who} refused to serve it to this node ({reason}). \
+                     The offer may be gone, this node may no longer have access, or the service \
+                     may not have answered; ask {who} whether it is still available to you"
+                )
+            }
+            Self::Unreachable(reason) => format!(
+                "the offer of {name} cannot be collected now: {who} could not be reached ({reason}). \
+                 The file is served only while {who} is online and sharing it"
+            ),
+        }
+    }
+}
+
+/// Read this offer's tunnel events within one absolute bounded deadline. Subscribe before
+/// opening its forward. A withdrawal outranks a uniform denial, which outranks a network error.
+/// Match the complete quoted service tag in the TCP producers' prefixes, never a substring.
+/// Each event returns the reader state, keeping borrowed readers' futures explicitly `Send`.
+pub async fn collection_refusal<S, F, Fut>(
+    tag: &str,
+    mut source: S,
+    mut next: F,
+) -> Option<CollectionRefusal>
+where
+    S: Send,
+    F: FnMut(S) -> Fut + Send,
+    Fut: Future<Output = Option<(crate::node::api::NodeEvent, S)>> + Send,
+{
+    use crate::node::api::NodeEvent;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let withdrew = format!("the host withdrew access to {tag:?} — ");
+    let refused = format!("the host refused {tag:?} — ");
+    let unreachable = format!("could not reach the host for {tag:?}: ");
+    let unopened = format!("{tag:?} was not opened: ");
+    let (mut denial, mut other) = (None, None);
+    while let Ok(Some((event, returned))) = tokio::time::timeout_at(deadline, next(source)).await {
+        source = returned;
+        let NodeEvent::ProxyRefused { reason } = event else {
+            continue;
+        };
+        if reason.starts_with(&withdrew) {
+            return Some(CollectionRefusal::Withdrew(reason));
+        }
+        if reason.starts_with(&refused) {
+            denial.get_or_insert(CollectionRefusal::Refused(reason));
+        } else if reason.starts_with(&unreachable) || reason.starts_with(&unopened) {
+            other.get_or_insert(CollectionRefusal::Unreachable(reason));
+        }
+    }
+    denial.or(other)
+}
 
 /// Free bytes for this user on the disk holding `dir`.
 ///
@@ -896,7 +1048,9 @@ pub async fn pull_driven(
         }
     };
     let received = match paths.verify_profile() {
-        Ok(()) => receive(bound, &part, &mut file, &offer).await,
+        Ok(()) => receive(bound, &part, &mut file, &offer)
+            .await
+            .map_err(CollectionFailure::into_reason),
         Err(e) => Err(e.to_string()),
     };
     let _ = handle
@@ -1343,6 +1497,62 @@ impl Pulls {
         rx.await.unwrap_or(Outcome::Failed(Fault::ShuttingDown))
     }
 
+    async fn why_not_collected(
+        &self,
+        offer: &Offer,
+        events: &mut tokio::sync::broadcast::Receiver<crate::node::api::NodeEvent>,
+        failure: CollectionFailure,
+        started: bool,
+    ) -> String {
+        if !failure.can_diagnose() {
+            return failure.into_reason();
+        }
+        let refusal = collection_refusal(&offer.tag, events, |events| async move {
+            loop {
+                match events.recv().await {
+                    Ok(event) => return Some((event, events)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        })
+        .await;
+        let Some(refusal) = refusal else {
+            return failure.into_reason();
+        };
+        // Read the current actor-authenticated facts only after waiting, with no view borrow
+        // or pull lock held across the wait. Labels are display-only, never access evidence.
+        let view = self.view.borrow();
+        let trust_withdrawn = refusal.needs_signed_evidence()
+            && view
+                .open_channels
+                .iter()
+                .find(|room| room.channel_id == offer.room)
+                .is_some_and(|room| room.withdrawn.contains(&offer.author));
+        let names: Vec<_> = view
+            .trusted
+            .iter()
+            .chain(
+                view.presented
+                    .iter()
+                    .filter(|(fp, _)| !view.trusted.iter().any(|(t, _)| t == fp)),
+            )
+            .cloned()
+            .collect();
+        let fingerprint = b32_encode(&offer.author);
+        let who = vox_text::alias::alias_of(&names, &offer.author, b32_encode)
+            .map(|name| {
+                let name = if view.trusted.iter().any(|(fp, _)| *fp == offer.author) {
+                    name
+                } else {
+                    format!("{name} · {} (not in keyring)", &fingerprint[..26])
+                };
+                vox_agentcomms::envelope::shown(&name, vox_agentcomms::envelope::SHOWN_NAME)
+            })
+            .unwrap_or_else(|| fingerprint[..26].to_owned());
+        refusal.explain(&offer.name, &who, started, trust_withdrawn)
+    }
+
     /// Look over every open room, and start what is due.
     async fn scan(self: Arc<Self>) {
         let now = now_ms();
@@ -1590,6 +1800,7 @@ impl Pulls {
         let name = safe_file_name(&offer.name);
         let part = self.part_of(offer);
         let mut file = open_part(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        let mut events = self.events.subscribe();
         let bound = match self
             .apply(NodeCommand::Forward {
                 channel_id: offer.room,
@@ -1609,10 +1820,21 @@ impl Pulls {
         };
         let received = match self.paths.verify_profile() {
             Ok(()) => receive(bound, &part, &mut file, offer).await,
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.to_string().into()),
         };
         let _ = self.apply(NodeCommand::StopForward { local: bound }).await;
         self.paths.verify_profile().map_err(|e| e.to_string())?;
+        let received = match received {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self
+                .why_not_collected(
+                    offer,
+                    &mut events,
+                    e,
+                    file.metadata().is_ok_and(|meta| meta.len() > 0),
+                )
+                .await),
+        };
         let placed = received.and_then(|()| place(&part, &dir, &name));
         let _ = std::fs::remove_file(&part);
         let path = placed?;
@@ -1636,6 +1858,7 @@ impl Pulls {
         self.paths.verify_profile().map_err(|e| e.to_string())?;
         let dir = folder_dir(&self.paths, base, &offer.room, &offer.author, &offer.name);
         crate::node::paths::create_private_dir(&dir).map_err(|e| e.to_string())?;
+        let mut events = self.events.subscribe();
         let bound = match self
             .apply(NodeCommand::Forward {
                 channel_id: offer.room,
@@ -1668,19 +1891,28 @@ impl Pulls {
                         crate::node::folder::pull_profile(bound, &dir, &list, &prior, &self.paths)
                             .await
                     }
-                    Err(e) => Err((e, crate::node::folder::Pulled::default())),
+                    Err(e) => Err((e.into(), crate::node::folder::Pulled::default())),
                 }
             }
             Err(e) => Err((e, crate::node::folder::Pulled::default())),
         };
         let _ = self.apply(NodeCommand::StopForward { local: bound }).await;
-        let done = pulled.map_err(|(e, _)| {
-            // A folder made for a pull that put nothing in it goes again.
-            if self.paths.verify_profile().is_ok() {
-                let _ = std::fs::remove_dir(&dir);
+        let done = match pulled {
+            Ok(done) => done,
+            Err((e, done)) => {
+                // Remove only an empty folder; verified files and the pending receipt survive.
+                if self.paths.verify_profile().is_ok() {
+                    let _ = std::fs::remove_dir(&dir);
+                }
+                let why = self
+                    .why_not_collected(offer, &mut events, e, !done.fetched.is_empty())
+                    .await;
+                return Err(format!(
+                    "{why}; {} fetched before it stopped, and a get of it again keeps them",
+                    done.fetched.len()
+                ));
             }
-            e
-        })?;
+        };
         pull.files = done.placed;
         finish(&self.paths, &pull)
     }
@@ -1955,12 +2187,12 @@ async fn receive(
     part: &Path,
     file: &mut std::fs::File,
     offer: &Offer,
-) -> Result<(), String> {
+) -> Result<(), CollectionFailure> {
     use sha2::{Digest as _, Sha256};
     let mut sock = tokio::time::timeout(READ_TIMEOUT, tokio::net::TcpStream::connect(bound))
         .await
-        .map_err(|_| "the forward did not answer".to_owned())?
-        .map_err(|e| format!("connecting to the forward: {e}"))?;
+        .map_err(|_| CollectionFailure::transport("the forward did not answer"))?
+        .map_err(|e| CollectionFailure::transport(format!("connecting to the forward: {e}")))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -1983,15 +2215,19 @@ async fn receive(
         );
         sock.write_all(req.as_bytes())
             .await
-            .map_err(|e| format!("asking for the share: {e}"))?;
+            .map_err(|e| CollectionFailure::transport(format!("asking for the share: {e}")))?;
         let mut head = Vec::new();
         let start = loop {
             let n = tokio::time::timeout(READ_TIMEOUT, sock.read(&mut buf))
                 .await
-                .map_err(|_| "the sharer did not answer".to_owned())?
-                .map_err(|e| format!("reading the reply: {e}"))?;
+                .map_err(|_| CollectionFailure::transport("the sharer did not answer"))?
+                .map_err(|e| CollectionFailure::transport(format!("reading the reply: {e}")))?;
             if n == 0 {
-                return Err("the sharer closed before answering".into());
+                return Err(if head.is_empty() {
+                    CollectionFailure::transport("the sharer closed before answering")
+                } else {
+                    "the sharer closed before answering".into()
+                });
             }
             head.extend_from_slice(&buf[..n]);
             if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -2009,8 +2245,8 @@ async fn receive(
     loop {
         let n = tokio::time::timeout(READ_TIMEOUT, sock.read(&mut buf))
             .await
-            .map_err(|_| "the transfer stalled".to_owned())?
-            .map_err(|e| format!("reading the transfer: {e}"))?;
+            .map_err(|_| CollectionFailure::transport("the transfer stalled"))?
+            .map_err(|e| CollectionFailure::transport(format!("reading the transfer: {e}")))?;
         if n == 0 {
             break;
         }
@@ -2024,7 +2260,8 @@ async fn receive(
             "the transfer does not match what was announced: expected sha256 {} over {} bytes, \
              got {got} over {total}",
             offer.sha256, offer.size
-        ));
+        )
+        .into());
     }
     Ok(())
 }

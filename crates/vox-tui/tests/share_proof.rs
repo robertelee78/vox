@@ -186,7 +186,7 @@ impl Member {
         while !vox(&self.dir, &["room", "list"], None).0 {
             if Instant::now() >= deadline {
                 panic!(
-                    "PRODUCT (staging): {}'s daemon never answered `vox room list`. It said:\n{}",
+                    "CANNOT MEASURE (staging): {}'s daemon never answered `vox room list`. It said:\n{}",
                     self.name,
                     p.transcript()
                 );
@@ -1041,13 +1041,13 @@ fn a_share_is_pulled_by_the_trusted_and_by_nobody_else() {
 }
 
 /// A readable announcement is not current access: removing bob's trust leaves carol's access
-/// intact. A stopped share produces the same uniform dial refusal, not evidence of its cause.
+/// intact. CLI and daemon pulls distinguish signed withdrawal, uniform refusal and no network.
 #[test]
 #[ignore = "an anchor, three scratch daemons and typed trust changes; run in release"]
 fn a_share_refusal_does_not_mistake_withdrawn_trust_for_a_gone_offer() {
     watchdog::arm();
-    let tmp = tempfile::tempdir().expect("APPARATUS: tempdir").keep();
-    eprintln!("[proof] retained scratch profiles: {}", tmp.display());
+    let scratch = tempfile::tempdir().expect("APPARATUS: tempdir");
+    let tmp = scratch.path();
     let anchor_dir = tmp.join("anchor");
     std::fs::create_dir_all(anchor_dir.join("cfg")).expect("APPARATUS: anchor config");
     let mut anchor = VoxProc::spawn(
@@ -1056,14 +1056,14 @@ fn a_share_refusal_does_not_mistake_withdrawn_trust_for_a_gone_offer() {
         &args(&["node", "--listen", "127.0.0.1:0"]),
     );
     let spec = anchor
-        .expect_line("an --anchor spec", |l| {
+        .expect_staging_within(SETUP, "an --anchor spec", |l| {
             l.trim_start().contains("@/ip4/127.0.0.1/udp/")
         })
         .trim()
         .to_owned();
-    let mut alice = member(&tmp, "alice");
-    let mut bob = member(&tmp, "bob");
-    let mut carol = member(&tmp, "carol");
+    let mut alice = member(tmp, "alice");
+    let mut bob = member(tmp, "bob");
+    let mut carol = member(tmp, "carol");
     alice.trust(&bob, "bob");
     alice.trust(&carol, "carol");
     bob.trust(&alice, "alice");
@@ -1108,8 +1108,8 @@ fn a_share_refusal_does_not_mistake_withdrawn_trust_for_a_gone_offer() {
     let (ok, said) = alice.run(&["share", &room, file.to_str().unwrap(), "--to", "carol"]);
     assert!(ok, "PRODUCT (staging): share: {said}");
     let tag = tag_of(&said);
-    bob.sees(&room, "still-shared.txt");
-    carol.sees(&room, "still-shared.txt");
+    restart_row(&bob, &room, "still-shared.txt");
+    restart_row(&carol, &room, "still-shared.txt");
     let (ok, said) = alice.run(&["trust", "remove", &bob.fp]);
     assert!(ok, "PRODUCT (staging): remove bob's trust: {said}");
     let (bob_ok, bob_said) = bob.run(&["room", "get", &room, &tag]);
@@ -1150,6 +1150,205 @@ fn a_share_refusal_does_not_mistake_withdrawn_trust_for_a_gone_offer() {
             && !said.contains("share it again"),
         "PRODUCT: a uniform refusal of the stopped offer must explain possible disappearance \
          without inventing withdrawn trust or a known cause; carol's get (ok {ok}) said: {said}"
+    );
+
+    // Carol was not addressed, so her daemon cannot satisfy these requests from an automatic
+    // copy. Stop each exact service while Alice is still online and still trusts Carol.
+    let carol_files = files_of(&carol, &room);
+    let whole_room = carol_files
+        .file_name()
+        .expect("APPARATUS: full room id")
+        .to_str()
+        .expect("APPARATUS: UTF-8 room id")
+        .to_owned();
+    let pull_error = |entry: &str| {
+        let answer = node_pull(carol.dir.clone(), whole_room.clone(), entry.to_owned())
+            .join()
+            .expect("APPARATUS: daemon pull client thread");
+        let why = match answer {
+            Ok(path) => {
+                panic!("PRODUCT: Request::Pull collected an unavailable offer {entry} into {path}")
+            }
+            Err(why) => why,
+        };
+        assert!(!why.starts_with("APPARATUS:"), "{why}");
+        let state_path = carol
+            .dir
+            .join("nodes/default/pulls/states")
+            .join(format!("{entry}.json"));
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap_or_else(|error| {
+                panic!(
+                    "PRODUCT: failed Request::Pull did not save its final reason at {}: {error}; \
+                     daemon said: {why}",
+                    state_path.display()
+                )
+            }))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "PRODUCT: failed Request::Pull saved unreadable state at {}: {error}",
+                    state_path.display()
+                )
+            });
+        assert_eq!(
+            state["state"]["Failed"]["why"].as_str(),
+            Some(why.as_str()),
+            "PRODUCT: the recorded final reason must equal Request::Pull's error word for word; \
+             saved at {}: {state}; daemon said: {why}",
+            state_path.display()
+        );
+        why
+    };
+    let stopped_file = tmp.join("stopped-file.txt");
+    std::fs::write(&stopped_file, b"a stopped file offer").expect("APPARATUS: write stopped file");
+    let stopped_folder = tmp.join("stopped-folder");
+    std::fs::create_dir(&stopped_folder).expect("APPARATUS: create stopped folder");
+    std::fs::write(stopped_folder.join("one.txt"), b"a stopped folder offer")
+        .expect("APPARATUS: write stopped folder's file");
+    for offered in [&stopped_file, &stopped_folder] {
+        let name = offered
+            .file_name()
+            .unwrap()
+            .to_str()
+            .expect("APPARATUS: UTF-8 offer name");
+        let (ok, said) = alice.run(&[
+            "share",
+            &room,
+            offered.to_str().expect("APPARATUS: UTF-8 share path"),
+            "--to",
+            &alice.fp,
+        ]);
+        assert!(ok, "PRODUCT (staging): share {name}: {said}");
+        let tag = tag_of(&said);
+        let row = restart_row(&carol, &room, name);
+        let entry = row["entry_hash"]
+            .as_str()
+            .expect("PRODUCT: offer has no entry hash");
+        let (ok, said) = alice.run(&["share", "stop", &room, &tag]);
+        assert!(
+            ok,
+            "PRODUCT (staging): stop exact service {tag} for {name}: {said}"
+        );
+        let why = pull_error(entry);
+        eprintln!("[#1720] daemon pull of stopped {name}: {why}");
+        let lower = why.to_lowercase();
+        assert!(
+            why.contains(name)
+                && why.contains("alice")
+                && why.contains("refused to serve it to this node")
+                && why.contains("may be gone")
+                && why.contains("may no longer have access")
+                && why.contains("may not have answered")
+                && !lower.contains("reset by peer")
+                && !lower.contains("broken pipe")
+                && !lower.contains("os error")
+                && !lower.contains("reading the reply")
+                && !lower.contains("closed before answering")
+                && !lower.contains("is gone")
+                && !lower.contains("no longer serves it")
+                && !lower.contains("withdrew trust")
+                && !lower.contains("share it again"),
+            "PRODUCT: Request::Pull of stopped {name} must name Alice's refusal to this node \
+             and the uncertain cause, not a socket error, withdrawn trust, a categorical gone \
+             offer or reshare advice; daemon said: {why}"
+        );
+    }
+
+    // Keep the size/SHA-256 negative control in this focused journey too: receiving bad content
+    // from a reachable service must not become a transport refusal. The existing interruption
+    // fixture serves only 128 KiB; neither the large-folder journey nor a new server is needed.
+    for folder in [false, true] {
+        let service = interrupted_pull::Share::new(folder);
+        service.release();
+        let tag = if folder {
+            "refusal-verification-folder"
+        } else {
+            "refusal-verification-file"
+        };
+        let address = service.address.to_string();
+        interrupted_pull::service_ready(|| alice.run(&["service", "add", &room, tag, &address]));
+        for mode in [1, 2] {
+            service.corrupt(mode);
+            let name = format!("{tag}-bad-{mode}");
+            let mut announcement: serde_json::Value =
+                serde_json::from_str(&service.announcement(&name, &alice.fp))
+                    .expect("APPARATUS: controlled verification announcement");
+            announcement["data"]["tag"] = tag.into();
+            let (ok, said) = alice.run(&["room", "post", &room, &announcement.to_string()]);
+            assert!(
+                ok,
+                "PRODUCT (staging): announce verification control {name}: {said}"
+            );
+            let row = restart_row(&carol, &room, &name);
+            let entry = row["entry_hash"]
+                .as_str()
+                .expect("PRODUCT: verification offer has no entry hash");
+            let why = pull_error(entry);
+            assert!(
+                why.contains("does not match")
+                    && !why.contains("refused to serve")
+                    && !why.contains("may be gone")
+                    && !why.contains("withdrew trust"),
+                "PRODUCT: Request::Pull must retain the size/SHA-256 verification failure for \
+                 {name}, not rewrite bad content as a refusal; daemon said: {why}"
+            );
+            assert!(
+                interrupted_pull::parts(&carol_files).is_empty(),
+                "PRODUCT: rejected verification control {name} left partial bytes"
+            );
+            eprintln!("[#1720] daemon verification control {name}: {why}");
+        }
+        let (ok, said) = alice.run(&["service", "remove", &room, tag]);
+        assert!(
+            ok,
+            "PRODUCT (staging): remove verification service {tag}: {said}"
+        );
+    }
+
+    // An unreachable sharer is not a service denial. Kill and reap only the daemon this proof
+    // started, after Carol has the announcement; trust, authorization and host networking stay
+    // unchanged. This offer is also addressed elsewhere, so no successful copy can mask it.
+    let offline_file = tmp.join("offline-file.txt");
+    std::fs::write(&offline_file, b"a file whose sharer is offline")
+        .expect("APPARATUS: write offline file");
+    let (ok, said) = alice.run(&[
+        "share",
+        &room,
+        offline_file.to_str().expect("APPARATUS: UTF-8 share path"),
+        "--to",
+        &alice.fp,
+    ]);
+    assert!(ok, "PRODUCT (staging): share offline file: {said}");
+    let row = restart_row(&carol, &room, "offline-file.txt");
+    let entry = row["entry_hash"]
+        .as_str()
+        .expect("PRODUCT: offline offer has no entry hash");
+    let mut daemon = alice.daemon.take().expect("APPARATUS: owned sharer daemon");
+    daemon.child.kill().expect("APPARATUS: stop owned sharer");
+    daemon.child.wait().expect("APPARATUS: reap owned sharer");
+    let why = pull_error(entry);
+    eprintln!("[#1720] daemon pull with owned sharer stopped: {why}");
+    let lower = why.to_lowercase();
+    assert!(
+        [
+            "could not be reached",
+            "could not reach",
+            "did not answer",
+            "closed before answering",
+            "reading the reply:",
+            "connecting to the forward:",
+            "asking for the share:",
+            "reading the transfer:",
+            "transfer stalled",
+        ]
+        .iter()
+        .any(|diagnosis| lower.contains(diagnosis))
+            && !lower.contains("refused")
+            && !lower.contains("may be gone")
+            && !lower.contains("withdrew trust")
+            && !lower.contains("share it again"),
+        "PRODUCT: Request::Pull while the owned sharer is offline must retain its network \
+         diagnosis, not invent a refusal or a gone offer; daemon said: {why}"
     );
     drop((alice, bob, carol, anchor));
 }
@@ -1300,15 +1499,17 @@ fn node_pull(
             .build()
             .unwrap()
             .block_on(async {
-                let mut client = IpcClient::open_at(&at).await.map_err(|e| e.to_string())?;
+                let mut client = IpcClient::open_at(&at)
+                    .await
+                    .map_err(|e| format!("APPARATUS: open daemon pull IPC: {e}"))?;
                 match tokio::time::timeout(TIMEOUT, client.request(&request))
                     .await
                     .expect("CANNOT MEASURE: daemon's pull request has not answered")
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| format!("APPARATUS: daemon pull IPC: {e}"))?
                 {
                     Frame::Pulled { path } => Ok(path),
                     Frame::Error { reason } => Err(reason),
-                    other => Err(format!("unexpected pull answer: {other:?}")),
+                    other => Err(format!("APPARATUS: unexpected pull answer: {other:?}")),
                 }
             })
     })

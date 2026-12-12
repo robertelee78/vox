@@ -7780,6 +7780,71 @@ final class FirstRunProof: XCTestCase {
             .split(separator: " ").first.map(String.init) ?? ""
         XCTAssertTrue(!ownWant.isEmpty && ownGot == ownWant,
                       "PRODUCT: the file Download pulled must be bob's, byte for byte, in alice's files (D5): want \(ownWant), \(aliceCopy.path) has \(ownGot.isEmpty ? "nothing" : ownGot)")
+        // #1720: the same Download path must show the node's refusal, not its reset socket.
+        let stoppedName = "stopped-download-1720.bin"
+        let stoppedFile = scratch.appendingPathComponent(stoppedName)
+        try stager.write(Data("a stopped Download offer".utf8), to: stoppedFile.path)
+        try staged(vox, ["share", "--node", "bob", room, stoppedFile.path, "--to", bobFp], env: bobSession)
+        guard words(ui, Key.id("file-addressed-" + stoppedName), timeout: 60,
+                    "the stopped-offer card must be shown before stopping it",
+                    until: { $0 == "Addressed to bob" }) != nil else { return }
+        let offeredRows = try staged(vox, ["room", "read", "--node", "alice", room, "--json"], env: voxEnv)
+        var stoppedEntry: String?, stoppedTag: String?
+        for line in offeredRows.split(separator: "\n") {
+            guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  row["author"] as? String == bobFp,
+                  let text = row["text"] as? String,
+                  let offer = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                  offer["type"] as? String == "file", let fields = offer["data"] as? [String: Any],
+                  fields["name"] as? String == stoppedName else { continue }
+            stoppedEntry = row["entry_hash"] as? String
+            stoppedTag = fields["tag"] as? String
+            break
+        }
+        guard let stoppedEntry, let stoppedTag else {
+            throw Apparatus("the exact stopped Download announcement was not staged in the room")
+        }
+        try staged(vox, ["share", "stop", "--node", "bob", room, stoppedTag], env: bobSession)
+        guard tap(ui, Key.id("file-download-" + stoppedName), "Download the stopped offer") else { return }
+        let failureUntil = Date().addingTimeInterval(90)
+        let statePath = URL(fileURLWithPath: data)
+            .appendingPathComponent("nodes/alice/pulls/states/\(stoppedEntry).json").path
+        var recordedReason: String?, displayedReason: String?
+        repeat {
+            if ui.state == .notRunning { throw Product("Vox ended while Download was pending") }
+            if locate(ui, Key.id("quick-look-" + stoppedName)) != nil {
+                throw Product("Download kept a file after its sharer stopped the offer")
+            }
+            let saved = stager.run(["/bin/cat", statePath], env: [:])
+            if saved.status == 0,
+               let record = try? JSONSerialization.jsonObject(with: Data(saved.out.utf8)) as? [String: Any],
+               let state = record["state"] as? [String: Any],
+               let failure = state["Failed"] as? [String: Any] {
+                recordedReason = failure["why"] as? String
+            }
+            if let failed = locate(ui, Key.showing("Not pulled: ")), let snapshot = try? failed.snapshot() {
+                displayedReason = snapshotShown(snapshot)
+            }
+            if recordedReason != nil && displayedReason != nil { break }
+            Thread.sleep(forTimeInterval: 0.25)
+        } while Date() < failureUntil
+        guard let recordedReason, let displayedReason else {
+            keepTree(ui, "the stopped Download's final error was not observed")
+            throw Apparatus("CANNOT MEASURE: Download has no observed final failure card and saved reason")
+        }
+        let lower = recordedReason.lowercased()
+        XCTAssertTrue(recordedReason.contains(stoppedName) && recordedReason.contains("bob")
+                      && recordedReason.contains("refused to serve it to this node")
+                      && recordedReason.contains("may be gone") && !lower.contains("reset by peer")
+                      && !lower.contains("os error") && !lower.contains("is gone"),
+                      "PRODUCT: stopped Download must name Bob's refusal and its uncertainty, not the socket: \(recordedReason)")
+        // The card's existing sentence presentation changes only its leading case/final mark.
+        let cardWords = displayedReason.trimmingCharacters(in: .punctuationCharacters).lowercased()
+        let savedWords = ("Not pulled: " + recordedReason).trimmingCharacters(in: .punctuationCharacters).lowercased()
+        XCTAssertEqual(cardWords, savedWords,
+                       "PRODUCT: the Download failure card must carry the node's saved reason word for word: \(displayedReason)")
+        print("[proof] stopped Download: \(displayedReason); saved reason: \(recordedReason)")
+
 
         // (7) The lanes view was removed (ADR-029 Sessions replace it; ADR-028 W-3 withdrawn).
 
