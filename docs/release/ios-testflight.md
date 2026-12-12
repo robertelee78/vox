@@ -132,8 +132,10 @@ advice; the answer is his, given in App Store Connect.
    algorithms not provided by Apple's operating system"**, not "proprietary": Apple calls
    non-standard only cryptography "not adopted or approved by a duly recognized international
    standards body ... and haven't otherwise been published".
-3. For that case Apple wants no document for TestFlight. Its one document for it is a French
-   encryption declaration, required only if the app is distributed on the App Store in France.
+3. For that case Apple's table names one document, a French encryption declaration, and
+   requires it only if the app is distributed on the App Store in France. Whatever his answers
+   make required must be uploaded before the build is submitted for TestFlight review
+   ([Determine and upload app encryption documentation](https://developer.apple.com/help/app-store-connect/manage-app-information/determine-and-upload-app-encryption-documentation/)).
 4. On the US side, BIS says publicly available encryption source code is not subject to its rules
    (the EAR), with a notification only for "non-standard cryptography"; Vox's source is public
    under the MIT licence. A free mass-market app is likewise not subject to them once it has been

@@ -98,10 +98,17 @@ if [[ $mode != unsigned ]]; then
 fi
 
 # Xcode's output, with the account's identifiers and the key's path replaced: its signing and
-# provisioning messages can name the team. pipefail keeps xcodebuild's exit status.
+# provisioning messages can name the team. One pass over one alternation, longest value first,
+# so the key's path (which holds the Key ID) is replaced whole before the Key ID alone could be.
+# pipefail keeps xcodebuild's exit status.
 redact() {
-    perl -pe 'BEGIN { $| = 1; @s = grep { defined && length } @ENV{qw(VOX_APPLE_TEAM_ID VOX_ASC_KEY_ID VOX_ASC_ISSUER_ID VOX_ASC_KEY_PATH)} }
-        for my $s (@s) { s/\Q$s\E/[redacted]/g }'
+    perl -pe 'BEGIN {
+            $| = 1;
+            my @s = sort { length $b <=> length $a } grep { defined && length }
+                @ENV{qw(VOX_APPLE_TEAM_ID VOX_ASC_KEY_ID VOX_ASC_ISSUER_ID VOX_ASC_KEY_PATH)};
+            $re = @s ? join("|", map { quotemeta } @s) : undef;
+        }
+        s/$re/[redacted]/go if defined $re'
 }
 
 rm -rf "$OUT"
