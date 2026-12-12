@@ -130,6 +130,9 @@ final class Phone: ObservableObject {
         }
         guard name != nil, node == nil else { return }
         phase = .opening
+        // Copies shared from this phone whose shares ended since are deleted before the node
+        // serves again (`Room/Phone+Files.swift`).
+        await Self.reclaim(dataDir)
         do {
             adopt(try await VoxNodeProfile.start(dataDir: dataDir, computerName: computerName,
                                                  listen: Self.listen))
@@ -224,6 +227,7 @@ final class Phone: ObservableObject {
             let bytes = Data(passphrase.utf8)
             do {
                 try VoxNodeProfile.prepare(self.dataDir)
+                await Self.reclaim(self.dataDir)
                 let handle = try Passphrase(bytes: bytes)
                 defer { handle.wipe() }
                 let node = try await VoxNode.start(dataDir: self.dataDir.path,

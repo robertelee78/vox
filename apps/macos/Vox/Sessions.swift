@@ -438,18 +438,9 @@ private struct SessionMediaView: View {
             do {
                 let bytes = try await model.sessionMedia(room: room, session: session, entry: media.entry)
                 guard scope == model.sessionMediaScope else { return }
-                guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
-                      let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                      let width = properties[kCGImagePropertyPixelWidth] as? Int,
-                      let height = properties[kCGImagePropertyPixelHeight] as? Int,
-                      width > 0, height > 0, width <= 4096, height <= 4096,
-                      width * height <= 16_000_000,
-                      let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 2048,
-                        kCGImageSourceShouldCacheImmediately: true
-                      ] as CFDictionary), scope == model.sessionMediaScope else {
-                    error = "Image is unsupported or exceeds display bounds."
+                guard let decoded = BoundedImage.decode(data: bytes),
+                      scope == model.sessionMediaScope else {
+                    error = BoundedImage.refused
                     return
                 }
                 image = NSImage(cgImage: decoded, size: .zero)
