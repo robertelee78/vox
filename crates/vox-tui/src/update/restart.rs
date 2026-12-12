@@ -2174,10 +2174,10 @@ fn launchd_text<'a>(bytes: &'a [u8], target: &str) -> Result<&'a str, crate::app
                 return Err(launchd_unknown("launchd returned a malformed section"));
             }
             depth += 1;
-        } else if depth == 0
-            && !line.contains(" = ")
-            && !line.ends_with(" =")
-            && !(target == "disabled services" && line.contains("\" => "))
+        } else if !(depth != 0
+            || line.contains(" = ")
+            || line.ends_with(" =")
+            || (target == "disabled services" && line.contains("\" => ")))
         {
             return Err(launchd_unknown(
                 "launchd returned an unsupported print shape",
@@ -3017,11 +3017,11 @@ impl BoundedOutput for Command {
         let stdout = child
             .stdout
             .take()
-            .expect("stdout was configured as a pipe");
+            .ok_or_else(|| std::io::Error::other("helper stdout was not captured"))?;
         let stderr = child
             .stderr
             .take()
-            .expect("stderr was configured as a pipe");
+            .ok_or_else(|| std::io::Error::other("helper stderr was not captured"))?;
         std::thread::scope(|scope| {
             // Drain both pipes while the helper runs; a full inventory can exceed pipe capacity.
             let stdout = scope.spawn(move || collect(stdout));
@@ -3046,12 +3046,16 @@ impl BoundedOutput for Command {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            let stdout = stdout.join().expect("stdout reader panicked");
-            let stderr = stderr.join().expect("stderr reader panicked");
+            let stdout = stdout
+                .join()
+                .map_err(|_| std::io::Error::other("helper stdout reader panicked"));
+            let stderr = stderr
+                .join()
+                .map_err(|_| std::io::Error::other("helper stderr reader panicked"));
             Ok(std::process::Output {
                 status: status?,
-                stdout: stdout?,
-                stderr: stderr?,
+                stdout: stdout??,
+                stderr: stderr??,
             })
         })
     }
