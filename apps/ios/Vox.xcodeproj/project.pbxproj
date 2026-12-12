@@ -373,7 +373,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "$(VOX_APP_NAME)";
 				/* Asked on the first scan (S28; ADR-057 IO-23, H-33). */
-				INFOPLIST_KEY_NSCameraUsageDescription = "Vox uses the camera only to read a QR code: a room link or a fingerprint. Nothing is recorded or sent.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Vox uses the camera only to read a QR code: a room link, a fingerprint or a computer's pairing code. Nothing is recorded or sent.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -402,7 +402,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "$(VOX_APP_NAME)";
 				/* Asked on the first scan (S28; ADR-057 IO-23, H-33). */
-				INFOPLIST_KEY_NSCameraUsageDescription = "Vox uses the camera only to read a QR code: a room link or a fingerprint. Nothing is recorded or sent.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Vox uses the camera only to read a QR code: a room link, a fingerprint or a computer's pairing code. Nothing is recorded or sent.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";

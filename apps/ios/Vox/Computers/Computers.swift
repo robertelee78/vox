@@ -2,8 +2,9 @@
 // servers are (ADR-035), and this is the Mac app's My Computers sheet (`ComputerTrust.swift`) on
 // the phone: this computer and its name, the group's computers with their application and what is
 // known of reaching them, this phone's pairing code, Add Computer from another computer's code,
-// the review and Trust This Computer (S12), cancelling a pending pairing, Remove Computer with the
-// removal's room choices, and, once another computer removed this phone, Retire (S19).
+// pasted or scanned (H-37), the review and Trust This Computer (S12), cancelling a pending
+// pairing, Remove Computer with the removal's room choices, and, once another computer removed
+// this phone, Retire (S19).
 //
 // The words for states are the product's (`vox computer status`); the policy is the core's; the
 // application and connectivity words are the Mac's (`apps/shared/ComputerWords.swift`). The core's
@@ -19,6 +20,8 @@ struct Computers: View {
     @State private var code = ""
     @State private var copied: String?
     @State private var retiring = false
+    /// The scanner is open for a pairing code (H-37).
+    @State private var scanning = false
     @FocusState private var pasting: Bool
 
     var body: some View {
@@ -132,26 +135,37 @@ struct Computers: View {
             review(preview, policy: status.policy)
         } else if let invitation = status.inviteLink, status.state != "quarantined" {
             Hairline()
-            Text("On your other computer, open My Computers and paste this pairing code.")
-            Text(invitation)
-                .font(Theme.mono)
-                .textSelection(.enabled)
-                .privacySensitive()
-                .accessibilityIdentifier("computer-pairing-code")
-            Button("Copy Pairing Code") { copy(invitation, said: "Pairing code copied.") }
-                .buttonStyle(VoxButtonStyle())
-                .accessibilityIdentifier("computer-copy-code")
-            Button("Copy Terminal Command") {
-                copy("vox computer pair \(invitation)", said: "Terminal command copied.")
-            }
-            .buttonStyle(VoxButtonStyle())
-            .accessibilityIdentifier("computer-copy-command")
-            Text("For a computer without the app, paste the terminal command into its own terminal.")
-                .secondaryText()
-            if let expiry = status.inviteExpiresMs {
-                Text(Self.expired(expiry) ? "This pairing code has expired."
-                     : "Expires at \(Self.date(expiry).formatted(date: .omitted, time: .shortened)).")
-                    .secondaryText()
+            // The code and its copy actions are shown only until it expires by this phone's clock,
+            // redrawn at that moment whether or not a refresh has arrived since: the last status
+            // is kept while a refresh fails.
+            let expiry = status.inviteExpiresMs.map(Self.date)
+            TimelineView(.explicit(expiry.map { [$0] } ?? [])) { _ in
+                VStack(alignment: .leading, spacing: Space.s16) {
+                    if let expiry, expiry.timeIntervalSinceNow <= 0 {
+                        Text("This pairing code has expired.").secondaryText()
+                    } else {
+                        Text("On your other computer, open My Computers and paste this pairing code.")
+                        Text(invitation)
+                            .font(Theme.mono)
+                            .textSelection(.enabled)
+                            .privacySensitive()
+                            .accessibilityIdentifier("computer-pairing-code")
+                        Button("Copy Pairing Code") { copy(invitation, said: "Pairing code copied.") }
+                            .buttonStyle(VoxButtonStyle())
+                            .accessibilityIdentifier("computer-copy-code")
+                        Button("Copy Terminal Command") {
+                            copy("vox computer pair \(invitation)", said: "Terminal command copied.")
+                        }
+                        .buttonStyle(VoxButtonStyle())
+                        .accessibilityIdentifier("computer-copy-command")
+                        Text("For a computer without the app, paste the terminal command into its own terminal.")
+                            .secondaryText()
+                        if let expiry {
+                            Text("Expires at \(expiry.formatted(date: .omitted, time: .shortened)).")
+                                .secondaryText()
+                        }
+                    }
+                }
             }
             if let copied { Text(copied).secondaryText() }
         } else if status.state != "quarantined", status.state != "removed" {
@@ -168,14 +182,29 @@ struct Computers: View {
             .accessibilityIdentifier("computer-pairing-begin")
             Text("Add Computer").eyebrow().secondaryText()
             Text("Or use a code from your other computer").secondaryText()
-            TextField("Pairing code", text: $code)
-                .voxField()
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-                .privacySensitive()
-                .focused($pasting)
-                .accessibilityIdentifier("computer-pairing-input")
+            HStack(spacing: Space.s8) {
+                TextField("Pairing code", text: $code)
+                    .voxField()
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .privacySensitive()
+                    .focused($pasting)
+                    .accessibilityIdentifier("computer-pairing-input")
+                // The one scanner (S28, H-33): a pairing code it reads goes where a paste goes,
+                // and the review follows as for a pasted code (H-37).
+                Button("Scan") { scanning = true }
+                    .buttonStyle(VoxButtonStyle())
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("computer-pairing-scan")
+                    .sheet(isPresented: $scanning) {
+                        Scanner(phone: phone, kind: .pairingCode) {
+                            code = $0
+                            pasting = false
+                            model.review(code: $0, phone)
+                        }
+                    }
+            }
             Button("Review Computer") {
                 let pasted = code
                 code = ""

@@ -493,16 +493,17 @@ There is no Sign Out: the phone holds one node, and Erase is how it is given up 
 
 ### S12. Add Computer: review and Trust This Computer
 
-**Purpose.** The person pastes another computer's pairing code (made by its My Computers' Create
-Pairing Code or by `vox computer pair`); the phone authenticates that computer and shows it, the
-group the pairing makes or joins, and the fixed policy; Trust This Computer approves exactly that
-operation, and the other computer approves it too (IO-17; ADR-035 CT-6–CT-11; ADR-038 FX-2; H-15).
+**Purpose.** The person pastes or scans another computer's pairing code (made by its My
+Computers' Create Pairing Code or by `vox computer pair`); the phone authenticates that computer
+and shows it, the group the pairing makes or joins, and the fixed policy; Trust This Computer
+approves exactly that operation, and the other computer approves it too (IO-17; ADR-035
+CT-6–CT-11; ADR-038 FX-2; H-15, H-37).
 
 ![S12 Add Computer](ios-app-screens/12-add-computer.svg)
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
-| Eyebrow, field | ADD COMPUTER · "Or use a code from your other computer" · field "Pairing code" | Takes a pasted code | IO-17 |
+| Eyebrow, field | ADD COMPUTER · "Or use a code from your other computer" · field "Pairing code" · **Scan** | Takes a pasted code; Scan opens the scanner (S28) | IO-17, IO-23 |
 | Button | Review Computer | Reads the code and authenticates the computer behind it | CT-6, CT-7 |
 | State | This computer is waiting for pairing. | | CT-9 |
 | Eyebrow, identity | COMPUTER TO ADD · its name (studio), its fingerprint, "Installation …" | | CT-7 |
@@ -515,7 +516,7 @@ operation, and the other computer approves it too (IO-17; ADR-035 CT-6–CT-11; 
 | Cancel | **Cancel Pairing** · "Leaving this screen leaves the pairing pending. Cancel Pairing cancels this unused code." | Cancels the pairing here | CT-6 |
 | A code from another group | Authenticated computer in a different group, its identity, "Current group: … Proposed group: …", **Keep Current Group and Close This Review** | Closes the review here | CT-11 |
 | Refusal | the core's sentence, `✕` in `danger` | | E-7 |
-| Scan | none until H-37: its scanner is to hand the code it reads to the same review (`ComputersModel.review(code:)`) | | H-37 |
+| Scan | the scanner (S28) asking for a pairing code: one it reads, checked by the parser a pasted code is reviewed with, fills the field and is reviewed as a pasted code is (`ComputersModel.review(code:)`); anything else is "This QR code is not a pairing code." and the scanner stays open | Reviews the scanned code | H-37 |
 
 **Reused.** `ComputerTrust.swift`'s pairing words. **Adapted.** The Mac's copy-command buttons for
 the other computer's approval are not on the phone.

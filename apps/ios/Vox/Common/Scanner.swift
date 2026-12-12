@@ -32,9 +32,8 @@ enum ScanKind {
     case roomLink
     /// A node's fingerprint, for Compare (S9).
     case fingerprint
-    /// A computer's pairing code, for Add Computer (H-37): `ComputersModel.review(code:)` reads
-    /// it, as it reads a pasted one, so H-37 opens this with
-    /// `Scanner(phone: phone, kind: .pairingCode) { code = $0; computers.review(code: $0) }`.
+    /// A computer's pairing code, for Add Computer (H-37), as the review of a pasted one parses
+    /// it; Add Computer reviews what is read as it reviews a pasted code.
     case pairingCode
 
     var title: String { "Scan a \(noun)" }
@@ -53,13 +52,13 @@ enum ScanKind {
 
     /// What `text` gives the screen that asked, or nil when it is not what was asked: a room link
     /// as `join_room` parses one (`isRoomLink`); the bare fingerprint of a fingerprint or a copied
-    /// identity (`parseCopiedIdentity`, the CLI's reader); a pairing code as it is, for the
-    /// review to read.
+    /// identity (`parseCopiedIdentity`, the CLI's reader); a pairing code as the review of a
+    /// pasted one parses it (`isComputerPairingCode`).
     func accepts(_ text: String) -> String? {
         switch self {
         case .roomLink: isRoomLink(text: text) ? text : nil
         case .fingerprint: (try? parseCopiedIdentity(text: text))?.fingerprint
-        case .pairingCode: text
+        case .pairingCode: isComputerPairingCode(text: text) ? text : nil
         }
     }
 }
