@@ -338,7 +338,7 @@ F-9–F-11; RR-1, RR-3, RR-4 (RR-2 is the daemon's); D-3; L-1–L-10; W-1–W-6;
     ending with a post that lands and a post that arrives. Where the skipped-release rollback
     must refuse, the proof shows the warning before the update and the named refusal.
 
-- **M-29e.** Proposed for v0.4.44: CLI lifecycle operations on a Mac MUST NOT require a
+- **M-29e.** Accepted for v0.4.44 (2026-12-11, ADR-058): CLI lifecycle operations on a Mac MUST NOT require a
   graphical login. Proven GUI-domain absence is distinct from an ownership-query failure;
   unknown ownership still refuses before stop or publication. ADR-058 HF-1 defines the
   ownership, target-engine, credential and proof boundaries. The set-aside M-29d stays set aside.

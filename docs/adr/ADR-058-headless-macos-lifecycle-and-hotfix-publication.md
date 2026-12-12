@@ -2,7 +2,7 @@
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 [RFC 2119] [RFC 8174] when, and only when, they appear in all capitals, as shown here.
 
-- **Status**: Proposed for v0.4.44. The decider approved the product and release boundaries on 2026-12-11; independent cross-family design review is still required before execution. Nothing here is built by this decision; implementation, acceptance and delivery belong to the source-bound issues.
+- **Status**: Accepted for v0.4.44 (the decider, 2026-12-11), after independent cross-family design review by Claude Opus 4.6 accepted proposal `a569f408a84fd0eb309fcb85325fd7448ce27922` with no P0 or P1 blockers. The review identified the error-swallowing manager observer and the main-branch index merge as implementation risks; HF-1a and HF-2 retain those obligations. Nothing here is built by this decision; implementation, acceptance and delivery belong to the source-bound issues.
 - **Date**: 2026-12-11
 - **Deciders**: Robert E. Lee
 - **Amends**: ADR-014 M-29, ADR-018 §11
