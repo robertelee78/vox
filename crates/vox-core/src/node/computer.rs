@@ -31,9 +31,9 @@ mod pairing;
 mod publication_gate;
 mod removal;
 pub use pairing::{
-    ComputerApplication, ComputerBindingAction, ComputerGroupConflict, ComputerGroupRetirement,
-    ComputerIdentity, ComputerNode, ComputerStatus, ExchangeRecord, Management, PairingPreview,
-    COMPUTER_PAIR_WITHIN,
+    is_pairing_code, ComputerApplication, ComputerBindingAction, ComputerGroupConflict,
+    ComputerGroupRetirement, ComputerIdentity, ComputerNode, ComputerStatus, ExchangeRecord,
+    Management, PairingPreview, COMPUTER_PAIR_WITHIN,
 };
 pub use removal::{RemovalProgress, RemovalRoom};
 

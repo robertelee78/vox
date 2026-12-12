@@ -22,9 +22,9 @@ a QR code to scan.
 
 1. **First scan asks for the camera.** In Rooms, + › Join Room…, tap **Scan**. Observe: iOS's
    camera dialog appears now, not before, with the reason "Vox uses the camera only to read a QR
-   code: a room link or a fingerprint. Nothing is recorded or sent." Allow it. Observe: the
-   camera's picture with a frame, the title "Scan a room link" and "Hold the QR code inside the
-   frame."
+   code: a room link, a fingerprint or a computer's pairing code. Nothing is recorded or sent."
+   Allow it. Observe: the camera's picture with a frame, the title "Scan a room link" and "Hold
+   the QR code inside the frame."
 2. **A room link scanned fills the link field only.** Show the room's link as a QR code (the
    computer: `vox room link <room>` put through any QR generator; or another phone's room-link
    QR when one exists). Scan it. Observe: the scanner closes, the link field holds the room's
@@ -70,6 +70,31 @@ a QR code to scan.
 10. **Real codes' size.** Record the distance and angle at which a room-link QR code shown on a
     Mac's screen and one on a second phone's screen scan, and how long a scan takes from
     pointing to the field filled.
+
+## H-37: a Mac's pairing code scanned (IO-17, IO-23)
+
+The Mac app's journey reads the Create Pairing Code sheet's QR code from the screen's pixels and
+finds the code the sheet shows (`apps/macos/VoxAppProofs/FirstRunProof.swift`), and the phone's
+journey gives a pairing code to Add Computer's scanner through its paste-or-type field
+(`crates/vox-tui/tests/phone_app/computers.rs`). A camera reading the Mac's screen rests on this
+spike.
+
+Before: the Mac app running, its daemon on a network the phone can reach, and the phone's node
+made, the phone in no computer group.
+
+1. **The Mac's pairing QR code scans.** On the Mac, open My Computers and click **Create Pairing
+   Code**. Observe: the code as a QR code above its text, and "On your iPhone, open Add Computer
+   and scan this QR code. On another Mac, open Add Computer and paste the pairing code." On the
+   phone, open You › My Computers, tap **Scan** beside the pairing code field, and point the
+   camera at the Mac's screen. Observe: the scanner closes, the field holds the code, and the
+   review shows the Mac's computer by its name, fingerprint and installation, with the policy;
+   Trust This Computer and the Mac's Approve then pair them as a pasted code does. Record the
+   distance and angle at which it scans, and how long from pointing to the review. Record also
+   the code's length in bytes (Copy Pairing Code, then `pbpaste | wc -c` on the Mac), the QR
+   code's size on the Mac's screen (its side in points, and in centimetres as measured), and the
+   error correction level it was drawn at: M for a code of up to 2,331 bytes, L above that.
+2. **Something else is said.** Tap **Scan** again and point it at a room-link QR code. Observe:
+   "This QR code is not a pairing code." and the scanner stays open.
 
 ## Lock and privacy: the cover over a sheet (S3; H-15)
 

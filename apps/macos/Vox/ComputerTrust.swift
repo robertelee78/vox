@@ -616,28 +616,18 @@ struct ComputerTrustView: View {
             }
         } else if let invitation = status.inviteLink, status.state != "quarantined" {
             Divider()
-            Text("On your other Mac, open Add Computer and paste this pairing code.")
-            Text(invitation).font(Theme.mono).textSelection(.enabled)
-                .lineLimit(4).privacySensitive()
-                .accessibilityIdentifier("computer-pairing-code")
-            HStack {
-                Button("Copy Pairing Code") { copy(invitation, said: "Pairing code copied.") }
-                    .accessibilityIdentifier("computer-copy-code")
-                    .focused($focused, equals: .copyCode)
-                    .id(ComputerTrustFocus.copyCode)
-                Button("Copy Terminal Command") {
-                    copy(shellCommand(words: ["vox", "computer", "pair", invitation]), said: "Terminal command copied.")
+            // The code, its QR code and its copy actions are shown only until it expires by this
+            // Mac's clock, redrawn at that moment whether or not a refresh has arrived since: the
+            // last status is kept while the daemon is unreachable.
+            let expiry = status.inviteExpiresMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) }
+            TimelineView(.explicit(expiry.map { [$0] } ?? [])) { _ in
+                VStack(alignment: .leading, spacing: Space.s16) {
+                    if let expiry, expiry.timeIntervalSinceNow <= 0 {
+                        Text("This pairing code has expired.").secondaryText()
+                    } else {
+                        invitationShown(invitation, expiry: expiry)
+                    }
                 }
-                .accessibilityIdentifier("computer-copy-command")
-                .focused($focused, equals: .copyCommand)
-                .id(ComputerTrustFocus.copyCommand)
-            }
-            Text("For a computer without the app, paste the terminal command into its own terminal.")
-                .secondaryText()
-            if let expiry = status.inviteExpiresMs {
-                Text(expired(expiry) ? "This pairing code has expired."
-                     : "Expires at \(Date(timeIntervalSince1970: Double(expiry) / 1_000).formatted(date: .omitted, time: .shortened)).")
-                    .secondaryText()
             }
             if let copied { Text(copied).secondaryText() }
         } else if status.state != "quarantined" {
@@ -727,6 +717,45 @@ struct ComputerTrustView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .contain)
+    }
+
+    /// An unexpired pairing code: how to use it, the same code as a QR code (H-37), its text and
+    /// copy actions, and when it expires.
+    @ViewBuilder private func invitationShown(_ invitation: String, expiry: Date?) -> some View {
+        Text("On your iPhone, open Add Computer and scan this QR code. On another Mac, open Add Computer and paste the pairing code.")
+            .fixedSize(horizontal: false, vertical: true)
+        // The same code, byte for byte, as a QR code. Only a code longer than any QR code holds
+        // is text alone.
+        if let qr = QRCode(text: invitation, label: "QR code of this pairing code", side: 280) {
+            qr.privacySensitive()
+                .accessibilityIdentifier("computer-pairing-qr")
+        } else {
+            Text("This pairing code is longer than any QR code holds, so it cannot be scanned: copy it and paste it on the other computer.")
+                .secondaryText()
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("computer-pairing-qr-too-long")
+        }
+        Text(invitation).font(Theme.mono).textSelection(.enabled)
+            .lineLimit(4).privacySensitive()
+            .accessibilityIdentifier("computer-pairing-code")
+        HStack {
+            Button("Copy Pairing Code") { copy(invitation, said: "Pairing code copied.") }
+                .accessibilityIdentifier("computer-copy-code")
+                .focused($focused, equals: .copyCode)
+                .id(ComputerTrustFocus.copyCode)
+            Button("Copy Terminal Command") {
+                copy(shellCommand(words: ["vox", "computer", "pair", invitation]), said: "Terminal command copied.")
+            }
+            .accessibilityIdentifier("computer-copy-command")
+            .focused($focused, equals: .copyCommand)
+            .id(ComputerTrustFocus.copyCommand)
+        }
+        Text("For a computer without the app, paste the terminal command into its own terminal.")
+            .secondaryText()
+        if let expiry {
+            Text("Expires at \(expiry.formatted(date: .omitted, time: .shortened)).")
+                .secondaryText()
+        }
     }
 
     private func expired(_ millis: UInt64) -> Bool {

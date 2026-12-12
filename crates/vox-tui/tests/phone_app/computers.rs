@@ -25,6 +25,12 @@
 //!    --keep-rooms`), My Computers says "This computer was removed from its group." and offers the
 //!    local retirement; once Retire Group Locally has finished, it says this computer is in no
 //!    group.
+//! 6. **Add Computer by scanning a code** (S12, S28; H-37): B's pairing code, given to the scanner
+//!    Add Computer's Scan opens, reaches Review Computer, which shows B's computer by its name, as
+//!    for a pasted code. The simulator has no camera: the code is given through the scanner's
+//!    paste-or-type field, whose Use goes through the same `read` as a code the camera saw (H-33).
+//! 7. **Something else, scanned there, is refused in the scanner's words**: A's room link, given
+//!    to that scanner, is "This QR code is not a pairing code.", and the scanner stays open.
 //!
 //! Attribution: a refusal on the screen, or a screen read once an action has finished (its
 //! "Working…" gone) that does not say what the action did, is PRODUCT; so is a daemon's own `vox`
@@ -32,16 +38,19 @@
 //! phone, a removal reaching B or the phone) has no clock-free end: a give-up with every program
 //! running is CANNOT MEASURE (ADR-018 §6).
 //!
-//! Not claims here: scanning a code (H-37); evicting a member (the evict choice is shown, Keep is
-//! taken: the phone's node is no admin of `computers`, so an eviction would be named for the room's
-//! creator, as `vox computer remove` names it); that a lock clears what My Computers shows (it is
-//! covered on the screen while it is, so nothing on the screen can tell).
+//! Not claims here: the camera reading a Mac's QR code from its screen (the simulator has none; the
+//! physical iPhone spike, H-22, `docs/release/ios-physical-iphone-spike.md`); evicting a member
+//! (the evict choice is shown, Keep is taken: the phone's node is no admin of `computers`, so an
+//! eviction would be named for the room's creator, as `vox computer remove` names it); that a lock
+//! clears what My Computers shows (it is covered on the screen while it is, so nothing on the
+//! screen can tell).
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (3) Cancel Pairing reads the
 //! status instead of cancelling; (1) the review shows this computer instead of the one to add;
 //! (2) the phone's node is not selected as its computer's personal node (`vox-ffi` `phone.rs`);
 //! (4) Remove Computer confirms with a review instead of the removal; (5) Retire Group Locally
-//! reads the status instead of retiring.
+//! reads the status instead of retiring; (6) Add Computer reviews the scanned code less its last
+//! character; (7) the scanner takes any text as a pairing code.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -51,11 +60,14 @@ use std::time::Instant;
 
 use vox_core::node::computer::POLICY;
 
+use super::qr::{refused, scan};
 use super::{said, simctl, until_shown, Daemon, PhoneApp, Watch, Watched, TIMEOUT};
 
 /// The refusal `vox computer pair --preview` gives for a code its maker cancelled.
 const CANCELLED: &str =
     "computer pairing code expired, cancelled, or unknown; no new trust was established";
+/// What the scanner says of a code that is not a pairing code (H-37).
+const NOT_A_PAIRING_CODE: &str = "This QR code is not a pairing code.";
 
 /// The leg. `a` is the journey's daemon; `phone_fp` is the phone's node; `udid` the simulated
 /// iPhone; scratch state goes under `tmp`.
@@ -203,7 +215,7 @@ pub fn the_phone_is_one_of_my_computers(
     );
 
     // (1) Add Computer: A's code pasted, reviewed and trusted; A approves.
-    let review = add(app, a, watch, "(1)");
+    let review = add(app, a, watch, "(1)", None);
     assert!(
         review.0 == a_name && review.1 == POLICY,
         "PRODUCT: Review Computer must show the computer whose code was pasted, A ({a_name:?}), \
@@ -263,11 +275,12 @@ pub fn the_phone_is_one_of_my_computers(
     );
     eprintln!("(2) A's agent keyring: {by_agent}");
 
-    // (4) B paired as A was, then removed with its room membership kept.
-    let review = add(app, &b, watch, "(4)");
+    // (4) B paired as A was, its code scanned (6), A's room link refused first (7); then B is
+    // removed with its room membership kept.
+    let review = add(app, &b, watch, "(4)", Some(&link));
     assert_eq!(
         review.0, b_name,
-        "PRODUCT (staging): Review Computer must show B, whose code was pasted"
+        "PRODUCT (6): Review Computer must show B, whose code was scanned"
     );
     until_label(
         app,
@@ -339,21 +352,51 @@ pub fn the_phone_is_one_of_my_computers(
     eprintln!("(5) removed: {removed}; retired: {retired}");
 }
 
-/// Paste `d`'s pairing code in Add Computer, review it and Trust This Computer, then approve on
-/// `d` as its person does: the name and the policy the review showed.
-fn add(app: &mut PhoneApp, d: &Daemon, watch: &Watch, claim: &str) -> (String, String) {
+/// Give `d`'s pairing code to Add Computer, review it and Trust This Computer, then approve on `d`
+/// as its person does: the name and the policy the review showed. The code is pasted, or, given
+/// `not_a_code`, scanned (6) once that has been refused by the scanner (7).
+fn add(
+    app: &mut PhoneApp,
+    d: &Daemon,
+    watch: &Watch,
+    claim: &str,
+    not_a_code: Option<&str>,
+) -> (String, String) {
     let code = status_of(d, &["computer", "pair", "--json"]);
     let code = text(&code["invite_link"]);
-    app.type_in(
-        "computer-pairing-input",
-        &code,
-        &format!("{claim} pasting the code"),
-    );
-    finish(
-        app,
-        "computer-pairing-preview",
-        &format!("{claim} Review Computer"),
-    );
+    if let Some(other) = not_a_code {
+        app.tap("computer-pairing-scan", "(7) Scan");
+        refused(
+            app,
+            other,
+            NOT_A_PAIRING_CODE,
+            "(7) a room link asked for a pairing code",
+        );
+        eprintln!("(7) a room link, scanned in Add Computer, was refused: {NOT_A_PAIRING_CODE:?}");
+        app.tap("computer-pairing-scan", "(6) Scan");
+        scan(app, &code, "(6) B's pairing code");
+        let (shown, words) = app.first(
+            &["computer-review-name", "computer-action-problem"],
+            "(6) the review of the scanned code",
+        );
+        assert!(
+            shown == "computer-review-name",
+            "PRODUCT (6): B's pairing code, scanned, must be reviewed as a pasted code is; My \
+             Computers refused it: {words:?}"
+        );
+        eprintln!("(6) B's pairing code, scanned, is reviewed: {words:?}");
+    } else {
+        app.type_in(
+            "computer-pairing-input",
+            &code,
+            &format!("{claim} pasting the code"),
+        );
+        finish(
+            app,
+            "computer-pairing-preview",
+            &format!("{claim} Review Computer"),
+        );
+    }
     let name = app.see("computer-review-name", &format!("{claim} the review"));
     let policy = app.see("computer-review-policy", &format!("{claim} the review"));
     finish(
