@@ -133,9 +133,10 @@ are not additional rulings of his.
   *(Amended, amendment 1:)* the privacy information MUST state that the app uses no remote push
   and no background refresh and sends no device token to anyone (IO-10, IO-11).
   *(Amended, amendment 4:)* there is one TestFlight upload for v0.5.0 (IO-19). The app's
-  identifier is `us.vox.app`, the same as the Mac app's (the option he chose). Its icon is the
-  approved Vox mark (`assets/brand/vox-mark.svg`, ADR-028 L-10) on `#0c0d0f`, full-bleed, 15%
-  larger than the Mac icon's proportions (the option he chose). Nothing in Vox's
+  identifier is `us.vox.app`, the same as the Mac app's (the option he chose). Its icon is to be
+  the approved Vox mark (`assets/brand/vox-mark.svg`, ADR-028 L-10) on `#0c0d0f`, full-bleed, 15%
+  larger than the Mac icon's proportions (the option he chose); the icon is committed on pull
+  request #1736, not yet merged. Nothing in Vox's
   cryptography changes for App Store paperwork, and the export-compliance answer in App Store
   Connect remains his to give (Amendment 4 (a) item 4).
 - **IO-8. Proof and release.** This is a scoped amendment to ADR-018 §9.1: the real iOS simulator
@@ -1009,11 +1010,12 @@ place is marked where it stands.
    iPhone app's identifier is `us.vox.app`.
 3. **The icon.** He typed: "/opt/voxlucis.us has images -- Ithink we can turn one into the app
    icon?". The only image there is `public/favicon.svg`, which turned out to be an older V, not the
-   approved Vox mark (ADR-028 L-10), so the approved mark was used. Shown four candidates (the
-   approved mark on dark; the same 15% larger; the approved mark on light; the website's older V),
-   the option he chose: "2: the same, 15% larger". The iPhone icon is the approved Vox mark
-   (`assets/brand/vox-mark.svg`) on `#0c0d0f`, full-bleed, 15% larger than the Mac icon's
-   proportions; this choice approves that artwork.
+   approved Vox mark (ADR-028 L-10), so the artwork shown to him was made from the approved mark.
+   Shown four candidates (the approved mark on dark; the same 15% larger; the approved mark on
+   light; the website's older V), the option he chose: "2: the same, 15% larger". The iPhone icon
+   is to be the approved Vox mark (`assets/brand/vox-mark.svg`) on `#0c0d0f`, full-bleed, 15%
+   larger than the Mac icon's proportions; this choice approves that artwork. It is committed on
+   pull request #1736, not yet merged.
 4. **Export compliance.** He typed: "I have no idea what this is talking about but we want to use
    the strong post quantum encryption where it is appropriate I don't want to weaken my standards
    for any bullshit reasons". Nothing in Vox's cryptography changes for App Store paperwork. The
