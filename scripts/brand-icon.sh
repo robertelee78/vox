@@ -63,13 +63,15 @@ trap 'rm -rf "$WORK"' EXIT
 SMALL_ICON="$WORK/vox-icon-small.svg"
 plate "$SMALL" 1.5 128 "$SMALL_ICON"
 
-# The iPhone icon has no plate: bg.base fills the whole square and iOS masks it. The mark keeps
-# the Mac icon's proportions to its plate, carried from the 824 px plate to the 1024 px square:
-# its scale and its offset from the plate's top both times 1024/824. So it sits a little low as
-# the Mac's does, and inside the middle 80% of the square, where iOS's mask never reaches.
+# The iPhone icon has no plate: bg.base fills the whole square and iOS masks it. The mark starts
+# from the Mac icon's proportions to its plate, carried from the 824 px plate to the 1024 px
+# square (its scale and its offset from the plate's top both times 1024/824, so it sits a little
+# low as the Mac's does), and is then drawn 15% larger about its own centre (y 274 of its 512
+# square): the decider's choice of 2026-12-12. It spans x 170-854 and y 240-900 of 1024, inside
+# the middle 80% of the square, where iOS's mask never reaches.
 PHONE_ICON="$ROOT/apps/ios/Vox/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
-phone_scale="$(awk 'BEGIN { printf "%g", 1.36 * 1024 / 824 }')"
-phone_ty="$(awk 'BEGIN { printf "%g", (186 - 100) * 1024 / 824 }')"
+phone_scale="$(awk 'BEGIN { printf "%g", 1.36 * 1024 / 824 * 1.15 }')"
+phone_ty="$(awk -v s="$phone_scale" 'BEGIN { printf "%g", (186 - 100) * 1024 / 824 + 274 * (s / 1.15 - s) }')"
 PHONE_SVG="$WORK/vox-icon-phone.svg"
 cat >"$PHONE_SVG" <<EOF
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">

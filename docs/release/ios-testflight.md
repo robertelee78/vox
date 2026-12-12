@@ -38,6 +38,18 @@ chosen without him (IO-7).
 
    A key's `.p8` downloads once; keep it outside the repository, readable by him only
    (`chmod 600`), with its Key ID and the Issuer ID shown above the keys.
+
+   **What this Mac already has** (looked at read-only on 2026-12-12, by name only): an App Store
+   Connect API key file (`AuthKey_<Key ID>.p8`) in `~/.private_keys`. The Developer ID
+   certificates and keys beside it sign the Mac app outside the App Store; they cannot sign an
+   iPhone app. Still needed for the iPhone upload:
+   - the team's **Issuer ID**, which pairs with that key (App Store Connect, Users and Access,
+     Integrations), and the key's role (Admin, above); or Xcode signed in with his Apple Account
+     instead;
+   - an **Apple Distribution certificate** and an **App Store provisioning profile for
+     `us.vox.app`**: automatic signing makes both during `--export` or `--upload` when the key has
+     the Admin role, or as the signed-in Account Holder;
+   - **the app record** in App Store Connect (item 3).
 3. **What is per app: the App ID and the app record**, made once. In Certificates, Identifiers &
    Profiles, an explicit App ID for **`us.vox.app`** (kept by his choice of 2026-12-12; the Mac
    app's identifier too), with no capability added: the app uses no push, no background mode, no
@@ -46,7 +58,8 @@ chosen without him (IO-7).
    stays "Vox" whatever it is). A record's bundle ID cannot change after its first build.
 4. **The icon.** `apps/ios/Vox/Assets.xcassets/AppIcon.appiconset/AppIcon.png` is committed,
    made by `scripts/brand-icon.sh` from the approved mark (`assets/brand/vox-mark.svg`, ADR-028
-   L-10): bg.base to every edge, 1024 px, no alpha channel. It awaits his approval (section 6).
+   L-10): bg.base to every edge, 1024 px, no alpha channel, the mark 15% larger than the Mac
+   icon's proportions. Approved 2026-12-12 (the option he chose: "2: the same, 15% larger").
 5. **This Mac**: Xcode 27 (the iOS 27 SDK), and the Rust targets
    `rustup target add aarch64-apple-ios aarch64-apple-darwin`.
 
@@ -307,13 +320,9 @@ log.
 
 ## 6. Decider items
 
-1. **The icon.** Approve `apps/ios/Vox/Assets.xcassets/AppIcon.appiconset/AppIcon.png` (the
-   approved mark on bg.base, at the Mac icon's proportions), or one of the two alternates shown
-   to him beside it (the mark 15% larger; the light mark, `vox-mark-light.svg`, on the light
-   bg.base), or other artwork.
-2. **The store name**: unique on the App Store; the home-screen name stays "Vox".
-3. **The export-compliance answer** (section 3a), given in App Store Connect.
-4. **The texts**: the Beta App Description, What to Test, the review notes, the feedback email
+1. **The store name**: unique on the App Store; the home-screen name stays "Vox".
+2. **The export-compliance answer** (section 3a), given in App Store Connect.
+3. **The texts**: the Beta App Description, What to Test, the review notes, the feedback email
    and the review contact.
-5. **Privacy**: a page for the Privacy Policy URL if App Store Connect asks for one, and his word
+4. **Privacy**: a page for the Privacy Policy URL if App Store Connect asks for one, and his word
    that his anchor keeps no record of the phones it relays, before answering Data Not Collected.
