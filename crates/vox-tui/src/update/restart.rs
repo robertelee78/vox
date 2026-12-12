@@ -2174,11 +2174,10 @@ fn launchd_text<'a>(bytes: &'a [u8], target: &str) -> Result<&'a str, crate::app
                 return Err(launchd_unknown("launchd returned a malformed section"));
             }
             depth += 1;
-        } else if line.contains(['{', '}'])
-            || (depth == 0
-                && !line.contains(" = ")
-                && !line.ends_with(" =")
-                && !(target == "disabled services" && line.contains("\" => ")))
+        } else if depth == 0
+            && !line.contains(" = ")
+            && !line.ends_with(" =")
+            && !(target == "disabled services" && line.contains("\" => "))
         {
             return Err(launchd_unknown(
                 "launchd returned an unsupported print shape",
@@ -3005,24 +3004,55 @@ trait BoundedOutput {
 }
 impl BoundedOutput for Command {
     fn bounded_output(&mut self) -> std::io::Result<std::process::Output> {
+        fn collect(mut stream: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+
         let mut child = self
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()?;
-        let began = Instant::now();
-        loop {
-            if child.try_wait()?.is_some() {
-                return child.wait_with_output();
-            }
-            if began.elapsed() >= STOP_WITHIN {
+        let stdout = child
+            .stdout
+            .take()
+            .expect("stdout was configured as a pipe");
+        let stderr = child
+            .stderr
+            .take()
+            .expect("stderr was configured as a pipe");
+        std::thread::scope(|scope| {
+            // Drain both pipes while the helper runs; a full inventory can exceed pipe capacity.
+            let stdout = scope.spawn(move || collect(stdout));
+            let stderr = scope.spawn(move || collect(stderr));
+            let began = Instant::now();
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) if began.elapsed() < STOP_WITHIN => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Ok(None) => {
+                        break Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the service manager or process lookup did not answer within 30 s",
+                        ))
+                    }
+                    Err(error) => break Err(error),
+                }
+            };
+            if status.is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "the service manager or process lookup did not answer within 30 s",
-                ));
             }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+            let stdout = stdout.join().expect("stdout reader panicked");
+            let stderr = stderr.join().expect("stderr reader panicked");
+            Ok(std::process::Output {
+                status: status?,
+                stdout: stdout?,
+                stderr: stderr?,
+            })
+        })
     }
 }
