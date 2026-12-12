@@ -44,11 +44,20 @@ chosen without him (IO-7).
    certificates and keys beside it sign the Mac app outside the App Store; they cannot sign an
    iPhone app.
 
-   **Done on 2026-12-12:** the decider chose to sign with his Xcode-signed-in account, and
-   `--export --version 0.5.0 --build 1` at source commit `266213dbb` signed and exported the app
-   on this Mac (not uploaded). That registered the App ID `us.vox.app` and made the App Store
-   profile ("iOS Team Store Provisioning Profile"). What remains is the app record in App Store
-   Connect (item 3) and his go for `--upload` from the commit H-24 proves.
+   **Done on 2026-12-12:**
+   - The decider chose to sign with his Xcode-signed-in account, and `--export --version 0.5.0
+     --build 1` at source commit `266213dbb` signed and exported the app on this Mac (not
+     uploaded). That registered the App ID `us.vox.app` and made the App Store profile ("iOS Team
+     Store Provisioning Profile").
+   - He created the app record for `us.vox.app` in App Store Connect (item 3).
+   - Apple's validation of that signed `.ipa` passed: `xcrun altool --validate-app` (section 2)
+     returned "VERIFY SUCCEEDED with no errors". Validation uploads no build. It does not
+     establish what Apple checks only while processing an uploaded build: the scan for
+     non-public API use (the app's `quinn-udp` calls Apple's private `sendmsg_x`/`recvmsg_x`, a
+     risk he accepted on 2026-09-25), export compliance (section 3a), or TestFlight's beta review.
+
+   What remains is his go for `--upload` from the commit H-24 proves, then the TestFlight steps
+   (sections 3 to 5).
 3. **What is per app: the App ID and the app record**, made once. In Certificates, Identifiers &
    Profiles, an explicit App ID for **`us.vox.app`** (kept by his choice of 2026-12-12; the Mac
    app's identifier too), with no capability added: the app uses no push, no background mode, no
@@ -108,6 +117,23 @@ at <UTC time>
 **Before `--upload`**, look at what the final build calls (section 3d): run `--unsigned` at the
 same commit and the `nm` line there; a required-reason API it lists that the manifest lacks is to
 be added first.
+
+**Optionally, before `--upload`**, have Apple validate the signed `.ipa` that `--export` made,
+without uploading a build. The password is an app-specific password for his Apple Account
+(account.apple.com, Sign-In and Security). Both come from the environment, so neither is written
+in the repository; the password is never an argument either, since altool reads it from the
+environment itself (`@env:`):
+
+```sh
+export VOX_APPLE_ID=...           # his Apple Account's email, typed in this shell only
+export VOX_APP_PASSWORD=...       # the app-specific password
+xcrun altool --validate-app -t ios \
+  -f target/ios-testflight/<version>-<build>/export/Vox.ipa \
+  -u "$VOX_APPLE_ID" -p @env:VOX_APP_PASSWORD
+```
+
+"VERIFY SUCCEEDED with no errors" is the pass. It covers what validation checks, not the checks
+Apple runs while processing an uploaded build (above, section 1).
 
 ## 3. What App Store Connect asks, and the answers
 
