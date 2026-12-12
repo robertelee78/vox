@@ -6060,19 +6060,11 @@ fn design_words(screen: &str, element: &str) -> String {
 
 /// The screen the app shows says, for each of `elements` of the design's `screen`, every
 /// sentence of the design's words, each within one element's label (what VoiceOver says of it).
-/// Read once the screen is shown: a sentence it does not say is PRODUCT.
+/// Read once the screen is shown ([`delivery::screen`]: the app ending is PRODUCT): a sentence it
+/// does not say is PRODUCT.
 fn says_the_design(app: &mut PhoneApp, screen: &str, elements: &[&str], step: &str) {
-    let answer = app.ask(serde_json::json!({ "do": "labels" }));
-    assert!(
-        answer["ok"] == true,
-        "APPARATUS ({step}): the driver could not read the screen: {answer}"
-    );
-    let labels: Vec<&str> = answer["shown"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e["label"].as_str())
-        .collect();
+    let shown = delivery::screen(app, step, |_| true);
+    let labels: Vec<&str> = shown.iter().map(|e| e.label.as_str()).collect();
     for element in elements {
         let words = design_words(screen, element);
         for sentence in words.split_inclusive(". ").map(str::trim) {
