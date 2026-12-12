@@ -40,7 +40,7 @@ impl VoxNode {
             .as_deref()
             .map(|id| digest(id, "Session opening"))
             .transpose()?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(
             async move { open_sessions_page(&mut asking(&node)?, channel_id, after).await },
         )
@@ -63,7 +63,7 @@ impl VoxNode {
             .as_deref()
             .map(|id| digest(id, "Session opening"))
             .transpose()?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { sessions_page_of(&mut asking(&node)?, channel_id, after).await })
             .await
     }
@@ -76,7 +76,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal (a room not open): never a made-up zero.
     pub async fn sessions_waiting(&self, room: String) -> Result<FfiSessionsWaiting, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { sessions_waiting_of(&mut asking(&node)?, channel_id).await })
             .await
     }
@@ -124,7 +124,7 @@ impl VoxNode {
     ) -> Result<FfiSessionRead, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let author = input_fingerprint(&node)?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             session_read_page(&mut asking(&node)?, channel_id, author, &session_id, before).await
         })

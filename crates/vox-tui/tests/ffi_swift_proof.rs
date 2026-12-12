@@ -140,6 +140,58 @@
 //!    pause and resume, the room's anchors, removal and readmission, leaving and ending each
 //!    show in the daemon's own `vox`, and an ordinary member is refused in the node's words.
 //!    `a_swift_app_runs_the_room_menu_from_its_embedded_node` says how, and its mutants.
+//! 7. **The embedded node is a computer** (ADR-057 IO-17, H-36): the app opened again on its data
+//!    directory runs My Computers (`swift-harness/node/computer.swift`) against the daemon, whose
+//!    computer has its node `default` selected as personal and an agent node `agent`:
+//!    (d) the program makes a pairing code and cancels it, and the daemon's `vox computer pair
+//!    --preview` of that code is refused in the daemon's words; (a) the program pastes the
+//!    daemon's code, sees the daemon's computer in its review, approves, the daemon approves, and
+//!    once both are confirmed the daemon's `vox computer status` says it is in a group with
+//!    "Swift Phone" (the name the app gave its computer) and lists it, and the program's status
+//!    lists the daemon's computer; (b) the daemon's `vox trust list` shows its agent node letting
+//!    the program's node read and drive and its personal node letting it read only, no policy
+//!    line of the daemon's names the program's node among those driven, and the program's status
+//!    names its node as its computer's personal node; (c) the daemon's agent node joins the room
+//!    the program shares with the daemon and opens a Session through its own `vox agent hook`
+//!    (Claude Code's hook JSON); the program's `sessionsOpenPage` lists that Session, open, with
+//!    `can_drive` true; a step of it asks permission through the hook and waits, and the program's
+//!    `drive` approving it, by the reference the daemon's own `vox room session` names, answers
+//!    ok, and the waiting hook gives Claude Code `{"behavior":"allow"}`; (g) a second daemon's
+//!    computer joins the group from the program's pairing code and its node joins a room the
+//!    program created; the program reviews removing that computer (its review names the one
+//!    room), removes it choosing to evict, and its saved removal keeps no room membership; the
+//!    node leaves the program's room roster (as the room's Pause menu captures it) and the second
+//!    daemon's `vox computer status` says it was removed from its group; (e) the daemon removes
+//!    the program's computer with `vox computer remove`, its review naming the program's node in
+//!    the room they share and the eviction taken as today; once the removal reaches the program
+//!    (its status offers the retirement review) its status says `removed`, and the daemon's
+//!    agent node no longer lists the program's node; (f) the program retires the old group and
+//!    its status says it is in no group.
+//!    NOT OBSERVED: that the program cannot read or drive a Session step the agent node writes
+//!    after (e). Staged, that later step never reached the agent's own `vox room session` within
+//!    120 s, with either room choice: the daemon said "Session activity is saved and waiting for
+//!    its room: node: this room's trust withdrawal is incomplete", a suspected product fault
+//!    being traced apart (the H-36 pull request says how it was staged).
+//!    Stopping the node ends its computer's management role and drops it with its signer
+//!    (IO-13), and returns only once every task of the node's runtime has been dropped: nothing a
+//!    person sees says the signer is gone, so it is not gated here; it rests on review of
+//!    `VoxNode::stop` and on one reported observation (the H-36 pull request: started again in
+//!    the same process, the node binds the same kept port).
+//!
+//! Mutants for (7), each run once, each red PRODUCT on its own claim's assertion:
+//! - (a) the computer is named after the node, not the name the app gave (`phone.rs` `launch`):
+//!   the daemon is in a group with "default", not "Swift Phone".
+//! - (b) the node is not selected as its computer's personal node (`phone.rs` `ready`): the
+//!   agent node lets it read only, and the daemon's personal node drives it.
+//! - (d) `cancelComputerPairing` answers without cancelling (`node_computer.rs`): the daemon's
+//!   preview of the code is not refused.
+//! - (c) the program's approval is sent as a rejection (`node_drive.rs` `drive`): the hook gives
+//!   Claude Code `deny`.
+//! - (e) a removed computer's status does not say `removed` (`vox-core` `Management::status`).
+//! - (f) `changeComputerBinding` answers without changing (`node_computer.rs`): the program's
+//!   status still says `removed`.
+//! - (g) `removeComputer` keeps the room memberships whatever the person chose
+//!   (`node_computer.rs`): the program's saved removal keeps them.
 
 #![cfg(target_os = "macos")]
 
@@ -741,7 +793,7 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         identity: "daemon identity",
     };
     let daemon_fp = d.id();
-    let (_daemon, _daemon_out) = d.start("daemon identity\n");
+    let (daemon, daemon_out) = d.start("daemon identity\n");
     let (room, link) = d.room();
 
     // The app.
@@ -1262,7 +1314,7 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
         .spawn()
         .unwrap();
     let mut to_again = again.stdin.take().unwrap();
-    let (_again, from_again) = watch(again);
+    let (again, from_again) = watch(again);
     let seen_again = Arc::new(Mutex::new(Vec::new()));
     let reopened = expect(&from_again, &seen_again, "REOPENED");
     if reopened != "REOPENED" {
@@ -1298,8 +1350,27 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
          {fetched}\n{corrupt}\nwhile closed: {said_closed}\nopened again: {said_back}\nno longer \
          trusted: {said_refused}"
     );
-    writeln!(to_again).unwrap();
-    expect(&from_again, &seen_again, "DONE");
+    // (6) The embedded node is a computer.
+    let watch: Watch = std::cell::RefCell::new(vec![Watched {
+        name: "the daemon (`vox daemon`)",
+        proc: daemon,
+        out: daemon_out,
+        seen: Arc::default(),
+    }]);
+    let app = Calls {
+        to: to_again,
+        from: from_again,
+        seen: seen_again,
+        _app: again,
+    };
+    a_computer(
+        &d,
+        app,
+        &watch,
+        &app_fp,
+        tmp.path(),
+        (&room, &link, &joined[7..]),
+    );
 
     eprintln!(
         "{joined}\ndaemon's read shows the app's post: {}\n{stream}\n{dgrams}\n{got}\nall the \
@@ -1319,6 +1390,444 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     );
     assert_eq!(dgrams, "DGRAMS 100", "all 100 datagrams must come back");
     assert_eq!(got, "GOT hello from daemon");
+}
+
+/// (6) The embedded node is a computer (ADR-057 IO-17, H-36): the app reopened on its data
+/// directory, `app` (`computer.swift`), pairs with the daemon's computer, is its personal node,
+/// drives the daemon's agent node's Session, is removed by it and retires the old group; each step
+/// is read where a person reads it, the program's status (the records the phone's My Computers
+/// shows), its Sessions, or the daemon's own `vox`. The last argument is the room the daemon
+/// created and the program joined: its id on the daemon, its link, and its id as the program
+/// names it. The claims are listed with their mutants in the module's doc.
+fn a_computer(
+    d: &Daemon,
+    mut app: Calls,
+    watch: &Watch,
+    app_fp: &str,
+    tmp: &Path,
+    (room, room_link, phone_room): (&str, &str, &str),
+) {
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = d.run(args, "");
+        serde_json::from_str(&out).unwrap_or_else(|e| {
+            panic!(
+                "PRODUCT (staging): `vox {}` showed no status: {e}: {out}",
+                args.join(" ")
+            )
+        })
+    };
+    // The daemon's computer: its node `default` selected as personal, and an agent node `agent`.
+    let agent_fp = d.run(&["id", "--node", "agent"], "").trim().to_owned();
+    d.run(
+        &["node", "unlock", "agent", "--passphrase-file", "-"],
+        "daemon identity\n",
+    );
+    d.run(&["computer", "personal", "default", "--json"], "");
+    let mac = json(&["computer", "status", "--json"])["this_computer"].clone();
+    let mac_name = mac["name"].as_str().unwrap_or_default().to_owned();
+
+    // (d) The program makes a pairing code and cancels it: the daemon pasting it is refused.
+    let code = app.ok("begin", "making a pairing code");
+    let (link, invite) = (
+        code["invite_link"].as_str().unwrap_or_default().to_owned(),
+        code["invite_id"].as_str().unwrap_or_default().to_owned(),
+    );
+    assert!(
+        link.starts_with("vox-computer://") && !invite.is_empty(),
+        "PRODUCT: `beginComputerPairing` must give a pairing code and its id: {code}"
+    );
+    app.ok(&format!("cancel {invite}"), "cancelling the pairing code");
+    let (pasted, _, refused) = said(d, &["computer", "pair", &link, "--preview", "--json"]);
+    let words =
+        "computer pairing code expired, cancelled, or unknown; no new trust was established";
+    assert!(
+        !pasted && refused.contains(words),
+        "PRODUCT: a pairing code the program cancelled must be refused to the daemon in its words \
+         ({words:?}); `vox computer pair --preview` {}: {refused}",
+        if pasted { "succeeded" } else { "failed" }
+    );
+
+    // (a) The program pastes the daemon's code, both approve, and each lists the other.
+    let code = json(&["computer", "pair", "--json"]);
+    let link = code["invite_link"].as_str().unwrap_or_default();
+    let preview = app.ok(
+        &format!("preview {link}"),
+        "reviewing the daemon's pairing code",
+    );
+    let operation = preview["pairing"]["operation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        preview["pairing"]["peer"] == mac_name.as_str()
+            && preview["pairing"]["approved_here"] == false,
+        "PRODUCT: the program's review of the daemon's code must show the daemon's computer, \
+         {mac_name:?}, not yet approved: {preview}"
+    );
+    app.ok(&format!("approve {operation}"), "approving the pairing");
+    let waiting = until_shown(
+        watch,
+        "the daemon's pairing waiting for its approval",
+        || json(&["computer", "status", "--json"]),
+        |s| s["state"] == "needs-approval",
+    );
+    let theirs = waiting["pairing"]["operation_id"]
+        .as_str()
+        .unwrap_or_default();
+    d.run(&["computer", "approve", theirs], "");
+    let (mac_status, phone_status) = until_shown(
+        watch,
+        "both computers confirmed",
+        || {
+            (
+                json(&["computer", "status", "--json"]),
+                app.ok("status", "reading the program's status"),
+            )
+        },
+        |(m, p)| m["state"] == "confirmed" && p["state"] == "confirmed",
+    );
+    let phone = phone_status["this"].clone();
+    let (_, mac_said, _) = said(d, &["computer", "status"]);
+    assert!(
+        mac_said.contains("This computer is in a group with Swift Phone.")
+            && mac_status["computers"].as_array().is_some_and(|c| c
+                .iter()
+                .any(|c| c["name"] == "Swift Phone" && c["fingerprint"] == phone["fingerprint"]))
+            && phone_status["computers"].as_array().is_some_and(|c| c
+                .iter()
+                .any(|c| c["name"] == mac_name.as_str() && c["fingerprint"] == mac["fingerprint"])),
+        "PRODUCT: paired, the daemon's `vox computer status` must list the program's computer by \
+         the name it was given, \"Swift Phone\", and the program's status the daemon's, \
+         {mac_name:?}: the daemon said {mac_said}; the program {phone_status}"
+    );
+
+    // (b) Policy, as the daemon's keyrings and policy show it: the agent node lets the program's
+    // node read and drive; the personal node lets it read only; nothing drives the program's node.
+    let ring = |node: &str| {
+        until_shown(
+            watch,
+            &format!("the program's node in {node}'s keyring"),
+            || said(d, &["trust", "list", "--node", node]),
+            |(ok, out, _)| *ok && out.contains(app_fp),
+        )
+        .1
+        .lines()
+        .find(|l| l.contains(app_fp))
+        .unwrap_or_default()
+        .to_owned()
+    };
+    let (by_agent, by_personal) = (ring("agent"), ring("default"));
+    let topology = json(&["computer", "status", "--json"])["topology"].clone();
+    let drives_phone = topology.as_array().is_some_and(|lines| {
+        lines.iter().filter_map(|l| l.as_str()).any(|l| {
+            l.split_once("can Drive:")
+                .is_some_and(|(_, driven)| driven.contains("(Swift Phone)"))
+        })
+    });
+    assert!(
+        by_agent.ends_with("read + drive")
+            && by_personal.ends_with("read")
+            && !drives_phone
+            && phone_status["selected_node"] == app_fp,
+        "PRODUCT: the program's node, its computer's personal node ({}), must be let read and \
+         drive by the daemon's agent node, read only by its personal node, and driven by none: \
+         agent's keyring: {by_agent:?}; personal's: {by_personal:?}; policy: {topology}",
+        phone_status["selected_node"]
+    );
+
+    // (c) The program drives the agent node's Session: the agent node joins the room the program
+    // shares with the daemon and opens a Session through its own hook, as Claude Code at a
+    // person's terminal does; the program lists it as one it may drive, and approves the step
+    // the Session's hook waits on.
+    d.run(
+        &[
+            "room",
+            "join",
+            "--node",
+            "agent",
+            "--passphrase-file",
+            "-",
+            room_link,
+        ],
+        "room passphrase\n",
+    );
+    let work = tmp.join("agent-work");
+    std::fs::create_dir_all(&work).expect("APPARATUS: the session's working directory");
+    std::fs::write(work.join(format!("{AGENT_SESSION}.jsonl")), "")
+        .expect("APPARATUS: its transcript");
+    let hook = |event: &str, extra: serde_json::Value| {
+        hook_done(d, "agent", room, &work, AGENT_SESSION, event, extra);
+    };
+    hook("SessionStart", serde_json::json!({ "source": "startup" }));
+    hook(
+        "UserPromptSubmit",
+        serde_json::json!({ "prompt": "make the release notes" }),
+    );
+    // The program's open Sessions, every page; none while the node asks to be tried again.
+    let listed = |app: &mut Calls| match app.call(&format!("sessions {phone_room}")) {
+        Ok(rows) => Some(rows.as_array().cloned().unwrap_or_default()),
+        Err(said) if said.ends_with("; retry") => None,
+        Err(said) => panic!("PRODUCT: listing the room's open Sessions threw: {said}"),
+    };
+    let agents = |rows: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        rows.iter()
+            .filter(|r| r["node"] == agent_fp.as_str() && r["id"] == AGENT_SESSION)
+            .cloned()
+            .collect()
+    };
+    let drivable = until_shown(
+        watch,
+        "the agent node's Session in the program's open Sessions",
+        || listed(&mut app),
+        |rows| rows.as_deref().is_some_and(|rows| !agents(rows).is_empty()),
+    )
+    .unwrap_or_default();
+    let row = agents(&drivable).pop().unwrap_or_default();
+    assert!(
+        row["open"] == true && row["can_drive"] == true,
+        "PRODUCT: the program must list the agent node's open Session as one it may drive: {row}"
+    );
+    // A step that asks permission, and waits for the answer: the daemon's own `vox room session`
+    // shows it waiting, under its reference.
+    let deploy = serde_json::json!({ "command": "./deploy.sh", "description": "Deploy" });
+    hook(
+        "PreToolUse",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": deploy, "tool_use_id": "toolu_D" }),
+    );
+    let asking = Proc::new(hook_of(
+        d,
+        "agent",
+        room,
+        &work,
+        AGENT_SESSION,
+        "PermissionRequest",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": deploy, "permission_suggestions": [] }),
+    ));
+    let waiting_ref = until_shown(
+        watch,
+        "the agent's step waiting, in the daemon's `vox room session`",
+        || agent_session(d, room),
+        |lines| lines.iter().any(|l| l["waiting"] == true),
+    )
+    .iter()
+    .find(|l| l["waiting"] == true)
+    .and_then(|l| l["ref"].as_str())
+    .unwrap_or_default()
+    .to_owned();
+    // The agent's node refuses an answer until it has read the request's transcript to its end,
+    // and says so: the program tries again, as a person would.
+    let approve = format!("approve-step {phone_room} {agent_fp} {AGENT_SESSION} {waiting_ref}");
+    let approved = until_shown(
+        watch,
+        "the agent's node taking the program's approval once it has read the request",
+        || app.ok(&approve, "approving the agent's waiting step"),
+        |a| {
+            !(a["ok"] == false
+                && a["said"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("retry when observation catches up")))
+        },
+    );
+    let given = decision(asking);
+    assert!(
+        approved["ok"] == true && given["behavior"] == "allow",
+        "PRODUCT: the program's approval of the agent's waiting step must be taken and reach \
+         Claude Code through the waiting hook as allow: the drive answered {approved}; the hook \
+         gave {given}"
+    );
+    // Claude Code takes the answer: its transcript records the call's result (apparatus, as the
+    // desktop drive proofs write it).
+    let took = serde_json::json!({ "type": "user", "sessionId": AGENT_SESSION,
+        "message": { "role": "user", "content": [ { "type": "tool_result",
+        "tool_use_id": waiting_ref, "content": "deployed", "is_error": false } ] } });
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(work.join(format!("{AGENT_SESSION}.jsonl")))
+        .and_then(|mut f| writeln!(f, "{took}"))
+        .expect("APPARATUS: the session's transcript");
+    eprintln!("(c) the program listed {row}; approved {approved}; the hook gave {given}");
+
+    // (g) The program removes a computer itself, with its room choice: a second daemon's
+    // computer joins the group from the program's pairing code, and its node joins a room the
+    // program created; the program reviews the removal and removes it, evicting that node.
+    let d2 = Daemon {
+        data: tmp.join("daemon2/data"),
+        cfg: tmp.join("daemon2/cfg"),
+        identity: "daemon2 identity",
+    };
+    let d2_node = d2.id();
+    let (d2_proc, d2_out) = d2.start("daemon2 identity\n");
+    watch.borrow_mut().push(Watched {
+        name: "the second daemon (`vox daemon`)",
+        proc: d2_proc,
+        out: d2_out,
+        seen: Arc::default(),
+    });
+    let code = app.ok("begin", "making a pairing code for the second computer");
+    let link = code["invite_link"].as_str().unwrap_or_default();
+    d2.run(&["computer", "pair", link, "--json"], "yes\n");
+    let asked = until_shown(
+        watch,
+        "the second computer's pairing waiting for the program's approval",
+        || app.ok("status", "reading the program's status"),
+        |p| p["state"] == "needs-approval",
+    );
+    let operation = asked["pairing"]["operation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    app.ok(
+        &format!("approve {operation}"),
+        "approving the second computer",
+    );
+    let d2_computer = until_shown(
+        watch,
+        "the second computer confirmed in the group",
+        || {
+            serde_json::from_str::<serde_json::Value>(
+                &d2.run(&["computer", "status", "--json"], ""),
+            )
+            .unwrap_or_default()
+        },
+        |s| s["state"] == "confirmed",
+    )["this_computer"]["fingerprint"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let own_room = app.ok("create phone-room", "creating a room");
+    let own_room = own_room.as_str().unwrap_or_default().to_owned();
+    let own_link = app.ok(&format!("link {own_room}"), "copying the room's link");
+    d2.run(
+        &[
+            "room",
+            "join",
+            "--passphrase-file",
+            "-",
+            own_link.as_str().unwrap_or_default(),
+        ],
+        "room passphrase\n",
+    );
+    // Whether the room's members, as its Pause menu captures them, name the second computer's
+    // node; none while the node asks to be tried again (its computer policy refreshing), as an
+    // app tries again.
+    let in_roster = |app: &mut Calls| match app.call(&format!("roster {own_room}")) {
+        Ok(members) => Some(
+            members
+                .as_array()
+                .is_some_and(|m| m.iter().any(|m| m == d2_node.as_str())),
+        ),
+        Err(said) if said.ends_with("; retry") => None,
+        Err(said) => panic!("PRODUCT: reading the room's members threw: {said}"),
+    };
+    until_shown(
+        watch,
+        "the second computer's node in the program's room",
+        || in_roster(&mut app),
+        |shown| *shown == Some(true),
+    );
+    let review = app.ok(
+        &format!("review {d2_computer}"),
+        "reviewing the second computer's removal",
+    );
+    assert!(
+        review["removal_rooms"].as_u64() == Some(1),
+        "PRODUCT: the program's removal review must name the one room where the second \
+         computer's node is a member: {review}"
+    );
+    let frontier = review["frontier"].as_str().unwrap_or_default();
+    let removing = app.ok(
+        &format!("remove {d2_computer} {frontier} evict"),
+        "removing the second computer",
+    );
+    let choice = removing["removals"]
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["computer"] == d2_computer.as_str()))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        choice["keep_rooms"] == false,
+        "PRODUCT: the program removed the second computer choosing to evict its node from the \
+         room, so its saved removal must not keep the room memberships: {removing}"
+    );
+    until_shown(
+        watch,
+        "the second computer's node gone from the program's room",
+        || in_roster(&mut app),
+        |shown| *shown == Some(false),
+    );
+    let (_, d2_said, _) = until_shown(
+        watch,
+        "the second daemon saying it was removed",
+        || said(&d2, &["computer", "status"]),
+        |(ok, out, _)| *ok && out.contains("This computer was removed from its group."),
+    );
+
+    // (e) The daemon removes the program's computer, its room choice taken as today (the
+    // program's node evicted from the room they share).
+    let mut remove = d
+        .command(&[
+            "computer",
+            "remove",
+            phone["fingerprint"].as_str().unwrap_or_default(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("APPARATUS: could not run vox computer remove");
+    remove.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let removal = remove
+        .wait_with_output()
+        .expect("APPARATUS: vox computer remove's output");
+    let reviewed = String::from_utf8_lossy(&removal.stderr).into_owned();
+    assert!(
+        removal.status.success()
+            && reviewed.contains("Remove computer Swift Phone (")
+            && reviewed.contains(&format!("{app_fp} in room "))
+            && reviewed.contains("evict through vox room remove-member"),
+        "PRODUCT (staging): the daemon's `vox computer remove` must review the program's node in \
+         the room they share and remove it: {}{reviewed}",
+        String::from_utf8_lossy(&removal.stdout)
+    );
+    let removed = until_shown(
+        watch,
+        "the program's status after the removal reached it",
+        || app.ok("status", "reading the program's status"),
+        |p| p["retirement"].is_object(),
+    );
+    assert!(
+        removed["state"] == "removed",
+        "PRODUCT: removed by the daemon, the program's status must say this computer was removed \
+         from its group (state \"removed\"): {removed}"
+    );
+    let after = until_shown(
+        watch,
+        "the agent node's keyring without the program's node",
+        || said(d, &["trust", "list", "--node", "agent"]),
+        |(ok, out, _)| *ok && !out.contains(app_fp),
+    );
+    assert!(
+        after.1.lines().any(|l| l.ends_with("read + drive")),
+        "PRODUCT (staging): the agent node's keyring must still let the daemon's personal node \
+         read and drive it: {}",
+        after.1
+    );
+
+    // (f) The program retires the old group, and its status shows it.
+    let retired = app.ok("retire", "retiring the old group");
+    assert!(
+        retired["state"] == "individual"
+            && retired["retirement"].is_null()
+            && retired["computers"].as_array().is_some_and(Vec::is_empty),
+        "PRODUCT: retired, the program's status must say this computer is in no group: {retired}"
+    );
+    app.ok("stop", "stopping the node");
+    eprintln!("(g) the program's removal: {removing}\nthe second daemon: {d2_said}");
+    eprintln!(
+        "(6) the daemon: {mac_said}\nthe program, paired: {phone_status}\nagent's keyring: \
+         {by_agent}\npersonal's: {by_personal}\nremoval: {reviewed}\nthe program, removed: \
+         {removed}\nretired: {retired}"
+    );
 }
 
 /// The Swift node program in `rooms` mode (`swift-harness/node/rooms.swift`): it makes one
@@ -1416,6 +1925,34 @@ fn read_watched(watch: &Watch, what: &str) {
             }
         }
     }
+}
+
+/// The Session the daemon's agent node opens in [`a_computer`], as Claude Code names a session.
+const AGENT_SESSION: &str = "a9e47c00-0000-4aaa-8bbb-c0a9e47c0000";
+
+/// The daemon's agent node's own read of [`AGENT_SESSION`] in `room`, `vox room session --json`:
+/// its lines, or none while it asks to be read again because the Session changed under it. Any
+/// other refusal is the staging's.
+fn agent_session(d: &Daemon, room: &str) -> Vec<serde_json::Value> {
+    let (ok, out, err) = said(
+        d,
+        &[
+            "room",
+            "session",
+            room,
+            AGENT_SESSION,
+            "--json",
+            "--node",
+            "agent",
+        ],
+    );
+    assert!(
+        ok || err.contains("refresh the page") || err.ends_with("; retry\n"),
+        "PRODUCT (staging): the agent node's `vox room session` failed: {err}"
+    );
+    out.lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
 }
 
 /// Run `vox` on `d`'s data root: whether it succeeded, its stdout and its stderr.
@@ -3834,11 +4371,13 @@ fn hook_event(
     payload
 }
 
-/// One `vox agent hook` of the daemon's node for the Session `session` in `room`, given Claude
-/// Code's own hook JSON for `event`, as Claude Code runs it at a person's terminal. None of this
-/// process's harness, terminal or Vox session reaches it. What it prints is kept for the caller.
+/// One `vox agent hook` of the daemon's node `node` for the Session `session` in `room`, given
+/// Claude Code's own hook JSON for `event`, as Claude Code runs it at a person's terminal. None of
+/// this process's harness, terminal or Vox session reaches it. What it prints is kept for the
+/// caller.
 fn hook_of(
     d: &Daemon,
+    node: &str,
     room: &str,
     work: &Path,
     session: &str,
@@ -3846,7 +4385,7 @@ fn hook_of(
     extra: serde_json::Value,
 ) -> Child {
     let payload = hook_event(session, event, work, extra);
-    let mut c = d.command(&["agent", "hook", "--node", "default", "--room", room]);
+    let mut c = d.command(&["agent", "hook", "--node", node, "--room", room]);
     for (k, _) in std::env::vars_os() {
         let name = k.to_string_lossy();
         if [
@@ -3886,13 +4425,14 @@ fn hook_of(
 /// achieved by the product's own hook.
 fn hook_done(
     d: &Daemon,
+    node: &str,
     room: &str,
     work: &Path,
     session: &str,
     event: &str,
     extra: serde_json::Value,
 ) {
-    let child = Proc::new(hook_of(d, room, work, session, event, extra));
+    let child = Proc::new(hook_of(d, node, room, work, session, event, extra));
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         let status = child.0.lock().unwrap().try_wait();
@@ -4479,6 +5019,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     std::fs::write(work.join(format!("{session}.jsonl")), "").expect("APPARATUS: its transcript");
     hook_done(
         &d,
+        "default",
         &room,
         &work,
         session,
@@ -4488,6 +5029,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     let ls = serde_json::json!({ "command": "ls", "description": "List the files" });
     hook_done(
         &d,
+        "default",
         &room,
         &work,
         session,
@@ -4496,6 +5038,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     );
     hook_done(
         &d,
+        "default",
         &room,
         &work,
         session,
@@ -4601,6 +5144,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     let touch = serde_json::json!({ "command": "touch e1", "description": "Make e1" });
     hook_done(
         &d,
+        "default",
         &room,
         &work,
         session,
@@ -4610,6 +5154,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     // Asks permission, and waits for an answer it is never given: the request stays open.
     let asking = Proc::new(hook_of(
         &d,
+        "default",
         &room,
         &work,
         session,
@@ -4899,6 +5444,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
     let request = |id: &str, tool: &str, input: &serde_json::Value| -> Proc {
         hook_done(
             &d,
+            "default",
             &room,
             &work,
             session,
@@ -4907,6 +5453,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         );
         let hook = Proc::new(hook_of(
             &d,
+            "default",
             &room,
             &work,
             session,

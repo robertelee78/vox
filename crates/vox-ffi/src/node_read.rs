@@ -30,7 +30,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal (the room not open).
     pub async fn unread_summary(&self, room: String) -> Result<RoomUnread, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { unread_summary_on(&mut asking(&node)?, channel_id).await })
             .await
     }
@@ -42,7 +42,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal (the room not open).
     pub async fn unread(&self, room: String) -> Result<Vec<RoomMessage>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { unread_on(&mut asking(&node)?, channel_id).await })
             .await
     }
@@ -57,7 +57,7 @@ impl VoxNode {
         let Some(req) = mark_read_request(&room, &ids)? else {
             return Ok(());
         };
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { done(&mut asking(&node)?, &req).await })
             .await
     }
@@ -75,7 +75,7 @@ impl VoxNode {
         ids: Vec<String>,
     ) -> Result<(), VoxError> {
         let (actor, req) = mark_read_at_request(&room, &node, instance, &ids)?;
-        let handle = self.node.clone();
+        let handle = self.node()?;
         self.on_node(async move { mark_read_at_on(&mut asking(&handle)?, actor, &req).await })
             .await
     }
@@ -88,7 +88,7 @@ impl VoxNode {
     pub async fn mark_room_read(&self, room: String, node: String) -> Result<u64, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let actor = input_fingerprint(&node)?;
-        let handle = self.node.clone();
+        let handle = self.node()?;
         self.on_node(
             async move { mark_room_read_on(&mut asking(&handle)?, channel_id, actor).await },
         )
@@ -102,7 +102,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal.
     pub async fn read_by(&self, room: String) -> Result<Vec<ReadBy>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             let (open, names, _) = snap_on(&mut asking(&node)?, channel_id).await?;
             Ok(read_by_of(open, &names))
@@ -117,7 +117,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal.
     pub async fn whereabouts(&self, room: String) -> Result<Vec<Whereabouts>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             let (open, _, me) = snap_on(&mut asking(&node)?, channel_id).await?;
             Ok(whereabouts_of(open, me))

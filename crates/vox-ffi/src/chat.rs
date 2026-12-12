@@ -82,9 +82,9 @@ impl VoxNode {
             .as_deref()
             .map(|h| digest(h, "message id"))
             .transpose()?;
-        let (names, me) = names_and_me(&self.node.view());
-        let history = self.node.history_reader();
-        let node = self.node.clone();
+        let node = self.node()?;
+        let (names, me) = names_and_me(&node.view());
+        let history = node.history_reader();
         self.on_node(async move {
             // The page and the saved room instance it is of are read together: the instance
             // before and after the read the same, or the read is made again (a room removed and
@@ -143,7 +143,10 @@ impl VoxNode {
     /// each with the name its node presents; empty while the identity is locked.
     #[must_use]
     pub fn offers(&self) -> Vec<OfferInfo> {
-        let view = self.node.view();
+        let Ok(node) = self.node() else {
+            return Vec::new();
+        };
+        let view = node.view();
         let presented: HashMap<_, _> = view.presented.into_iter().collect();
         view.offers
             .into_iter()
@@ -168,7 +171,7 @@ impl VoxNode {
     /// A malformed room id, or the node's refusal.
     pub async fn roster(&self, room: String) -> Result<Vec<Member>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             let mut c =
                 vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
@@ -210,8 +213,8 @@ impl VoxNode {
                     .map_err(|_| failed("invalid saved room instance"))
             })
             .transpose()?;
-        let (names, me) = names_and_me(&self.node.view());
-        let node = self.node.clone();
+        let node = self.node()?;
+        let (names, me) = names_and_me(&node.view());
         self.on_node(async move {
             let mut c =
                 vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
@@ -242,8 +245,8 @@ impl VoxNode {
     ) -> Result<Option<RoomMessage>, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let root = digest(&root, "thread root")?;
-        let (names, me) = names_and_me(&self.node.view());
-        let node = self.node.clone();
+        let node = self.node()?;
+        let (names, me) = names_and_me(&node.view());
         self.on_node(async move {
             let mut c =
                 vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
@@ -285,7 +288,7 @@ impl VoxNode {
                 })
             })
             .collect::<Result<Vec<_>, VoxError>>()?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             let mut c =
                 vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;

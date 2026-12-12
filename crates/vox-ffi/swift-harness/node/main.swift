@@ -51,8 +51,9 @@
 //                           within a minute, with what the node last said; then it ends)
 //   (waits for a line on stdin: it stops trusting the daemon)
 //   UNTRUSTED
-//   (waits for a line on stdin)
-//   DONE
+//   then My Computers, a call a line, until `stop` (computer.swift)
+//
+// Its computer (ADR-057 IO-17) is named "Swift Phone" when the first start makes it.
 
 import CryptoKit
 import Foundation
@@ -153,7 +154,7 @@ if args.count == 6 && args[5] == "--interrupted-pull" {
             await Task.detached { readLine() ?? "" }.value
         }
         let identity = try Passphrase(bytes: Data("harness identity".utf8))
-        var node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+        var node = try await VoxNode.start(dataDir: dataDir, computerName: "Swift Phone", passphrase: identity, listen: "127.0.0.1:0")
         say("FP \(node.fingerprint())")
         let room = try await node.joinRoom(link: link, passphrase: try Passphrase(bytes: Data(roomPassphrase.utf8)))
         try await node.trust(fingerprint: daemon, name: "daemon", passphrase: identity)
@@ -181,7 +182,7 @@ if args.count == 6 && args[5] == "--interrupted-pull" {
             _ = await pulling.result
             say("PULL_STOPPED \(offered)")
             _ = await next() // the server now permits a complete transfer
-            node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+            node = try await VoxNode.start(dataDir: dataDir, computerName: "Swift Phone", passphrase: identity, listen: "127.0.0.1:0")
             for _ in 0..<240 where !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
                 try await Task.sleep(nanoseconds: 250_000_000)
             }
@@ -217,7 +218,7 @@ if args.count == 6 && args[5] == "--interrupted-pull" {
 if args.count == 6 && args[5] != "sessions" {
     do {
         let identity = try Passphrase(bytes: Data("harness identity".utf8))
-        let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+        let node = try await VoxNode.start(dataDir: dataDir, computerName: "Swift Phone", passphrase: identity, listen: "127.0.0.1:0")
         let room = args[5]
         // The node opens its saved rooms by itself, no passphrase asked; for up to a minute.
         for _ in 0..<240 where !node.rooms().contains(where: { $0.id == room && $0.open && !$0.preparing }) {
@@ -233,9 +234,8 @@ if args.count == 6 && args[5] != "sessions" {
         _ = readLine()
         try await node.untrust(fingerprint: daemon, passphrase: identity)
         say("UNTRUSTED")
-        _ = readLine()
-        say("DONE")
-        await node.stop()
+        // My Computers, a call a line (computer.swift), until `stop`.
+        await computerCalls(node)
         exit(0)
     } catch {
         say("ERROR \(error)")
@@ -483,7 +483,7 @@ func drives(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
 
 do {
     let identity = try Passphrase(bytes: Data("harness identity".utf8))
-    let node = try await VoxNode.start(dataDir: dataDir, passphrase: identity, listen: "127.0.0.1:0")
+    let node = try await VoxNode.start(dataDir: dataDir, computerName: "Swift Phone", passphrase: identity, listen: "127.0.0.1:0")
     say("FP \(node.fingerprint())")
     node.subscribe(listener: Listener())
 

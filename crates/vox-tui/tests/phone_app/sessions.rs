@@ -103,8 +103,9 @@ pub fn a_person_steers_a_session_from_the_phone(
     let work = dir.join("sessions-work");
     std::fs::create_dir_all(&work).expect("APPARATUS: the session's working directory");
     std::fs::write(work.join(format!("{SESSION}.jsonl")), "").expect("APPARATUS: its transcript");
-    let hook =
-        |event: &str, extra: serde_json::Value| hook_done(d, room, &work, SESSION, event, extra);
+    let hook = |event: &str, extra: serde_json::Value| {
+        hook_done(d, "default", room, &work, SESSION, event, extra)
+    };
     hook("UserPromptSubmit", serde_json::json!({ "prompt": PROMPT }));
     let ls = serde_json::json!({ "command": "ls", "description": "List the files" });
     hook(
@@ -172,6 +173,7 @@ pub fn a_person_steers_a_session_from_the_phone(
     let request = |id: &str, tool: &str, input: &serde_json::Value| -> Proc {
         hook_done(
             d,
+            "default",
             room,
             &work,
             SESSION,
@@ -180,6 +182,7 @@ pub fn a_person_steers_a_session_from_the_phone(
         );
         let waiting = Proc::new(hook_of(
             d,
+            "default",
             room,
             &work,
             SESSION,
