@@ -89,7 +89,10 @@ made, the phone in no computer group.
    camera at the Mac's screen. Observe: the scanner closes, the field holds the code, and the
    review shows the Mac's computer by its name, fingerprint and installation, with the policy;
    Trust This Computer and the Mac's Approve then pair them as a pasted code does. Record the
-   distance and angle at which it scans, and how long from pointing to the review.
+   distance and angle at which it scans, and how long from pointing to the review. Record also
+   the code's length in bytes (Copy Pairing Code, then `pbpaste | wc -c` on the Mac), the QR
+   code's size on the Mac's screen (its side in points, and in centimetres as measured), and the
+   error correction level it was drawn at: M for a code of up to 2,331 bytes, L above that.
 2. **Something else is said.** Tap **Scan** again and point it at a room-link QR code. Observe:
    "This QR code is not a pairing code." and the scanner stays open.
 
