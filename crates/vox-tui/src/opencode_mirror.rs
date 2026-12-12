@@ -53,6 +53,7 @@ const MAX_ASKS: usize = 64;
 const MAX_ASK_BYTES: usize = 4 << 20;
 const MAX_COMMANDS: usize = 32;
 const MAX_COMMAND_BYTES: usize = 64 << 10;
+const ANSWER_TOO_LARGE: &str = "the answer is too large for OpenCode's 64 KiB native command; the request is still waiting for a smaller answer";
 const CALL_WITHIN: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -208,8 +209,6 @@ impl OpenCodeMirror {
 
 /// An approval OpenCode asked.
 struct Ask {
-    of: &'static str,
-    answered: Option<Given>,
     /// Exactly this request's first-answer waiter; no detached forwarding task survives it.
     receiver: Option<oneshot::Receiver<Given>>,
 }
@@ -253,11 +252,6 @@ fn given_bytes(given: &Given) -> usize {
             n.saturating_add(q.len()).saturating_add(a.len())
         }),
     }
-}
-
-fn ask_bytes(id: &str, ask: &Ask) -> usize {
-    id.len()
-        .saturating_add(ask.answered.as_ref().map_or(0, given_bytes))
 }
 
 fn now_ms() -> u64 {
@@ -358,10 +352,6 @@ impl Follow {
                     }
                     // At most 64 exact waiters examined and one answer sent per turn.
                     if let Some((id, given)) = self.take_answer() {
-                        if given_bytes(&given) > MAX_COMMAND_BYTES {
-                            self.fail("an answer exceeds the control byte bound; it was not sent to OpenCode").await;
-                            break;
-                        }
                         let Some(call) = self.answer_call(&id, given) else {
                             self.fail("an accepted answer could not enter the bounded control queue; it was not sent to OpenCode").await;
                             break;
@@ -515,31 +505,8 @@ impl Follow {
     }
 
     fn answer_call(&mut self, request: &str, given: Given) -> Option<String> {
-        let ask = self.asks.get_mut(request)?;
-        let mut m = Map::new();
-        match (&given, ask.of) {
-            (Given::Approve { allow, why }, "approval") => {
-                m.insert("action".into(), json!("permission"));
-                m.insert("request".into(), json!(request));
-                m.insert(
-                    "reply".into(),
-                    json!(if *allow { "once" } else { "reject" }),
-                );
-                if let Some(w) = why.as_ref().filter(|w| !w.trim().is_empty()) {
-                    m.insert("message".into(), json!(w));
-                }
-            }
-            _ => return None,
-        }
-        ask.answered = Some(given);
-        if self
-            .asks
-            .iter()
-            .fold(0usize, |n, (id, ask)| n.saturating_add(ask_bytes(id, ask)))
-            > MAX_ASK_BYTES
-        {
-            return None;
-        }
+        self.asks.get(request)?;
+        let m = permission_body(request, &given)?;
         // Its result is OpenCode's `permission.replied`, not this call's.
         let (reply, _) = oneshot::channel();
         self.call(m, reply, String::new())
@@ -622,10 +589,10 @@ impl Follow {
         );
         let mut entry = self.envelope(&self.session, "notice", None);
         entry.insert(
-            "summary".into(),
+            "text".into(),
             json!(format!("OpenCode observation stopped: {why}")),
         );
-        self.post(split(entry, "summary")).await;
+        self.post(split(entry, "text")).await;
         self.failed = true;
     }
 
@@ -1030,17 +997,17 @@ impl Follow {
             })),
         );
         e.insert("input".into(), json!(input));
-        self.ask(id, "approval", Value::Object(e).to_string()).await;
+        self.ask(id, Value::Object(e).to_string()).await;
     }
 
-    async fn ask(&mut self, id: String, of: &'static str, entry: String) {
+    async fn ask(&mut self, id: String, entry: String) {
         if self.asks.contains_key(&id) {
             return;
         }
         let used = self
             .asks
-            .iter()
-            .fold(0usize, |n, (id, ask)| n.saturating_add(ask_bytes(id, ask)));
+            .keys()
+            .fold(0usize, |n, id| n.saturating_add(id.len()));
         let added = id.len();
         if self.asks.len() >= MAX_ASKS
             || added > MAX_ASK_BYTES.saturating_sub(used)
@@ -1049,20 +1016,54 @@ impl Follow {
             self.fail("pending requests exceed 64 requests or 4 MiB; no permission was answered, observation must restart").await;
             return;
         }
-        let Some(rx) = self.sink.request(&self.node, &self.session, entry).await else {
+        let check_id = id.clone();
+        let Some(rx) = self
+            .sink
+            .request(&self.node, &self.session, entry, move |given| {
+                if given_bytes(given) > MAX_COMMAND_BYTES {
+                    return Err(ANSWER_TOO_LARGE.into());
+                }
+                let Some(mut body) = permission_body(&check_id, given) else {
+                    return Err(
+                        "OpenCode is waiting for an approval or rejection, not a question answer"
+                            .into(),
+                    );
+                };
+                // The sequence can advance before the mirror writes this answer. Reserve its
+                // largest representation, including the newline, before consuming the waiter.
+                body.insert("type".into(), json!("call"));
+                body.insert("id".into(), json!(u64::MAX));
+                if Value::Object(body).to_string().len() + 1 > MAX_COMMAND_BYTES {
+                    Err(ANSWER_TOO_LARGE.into())
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+        else {
             self.fail("a pending request could not be admitted; no permission was answered")
                 .await;
             return;
         };
-        self.asks.insert(
-            id,
-            Ask {
-                of,
-                answered: None,
-                receiver: Some(rx),
-            },
-        );
+        self.asks.insert(id, Ask { receiver: Some(rx) });
     }
+}
+
+fn permission_body(request: &str, given: &Given) -> Option<Map<String, Value>> {
+    let Given::Approve { allow, why } = given else {
+        return None;
+    };
+    let mut body = Map::new();
+    body.insert("action".into(), json!("permission"));
+    body.insert("request".into(), json!(request));
+    body.insert(
+        "reply".into(),
+        json!(if *allow { "once" } else { "reject" }),
+    );
+    if let Some(why) = why.as_ref().filter(|why| !why.trim().is_empty()) {
+        body.insert("message".into(), json!(why));
+    }
+    Some(body)
 }
 
 /// A tool call's input as text: a command for `bash`, the path for a file tool, else its JSON.

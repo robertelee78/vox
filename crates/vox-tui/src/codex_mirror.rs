@@ -323,16 +323,16 @@ struct Ask {
     session: String,
     ticket: RequestTicket,
     /// The JSON-RPC id Codex is waiting on.
-    rpc: Value,
+    rpc: Arc<Value>,
     of: &'static str,
     method: String,
-    params: Value,
+    params: Arc<Value>,
     /// What Vox answered, if it did, so a refusal shows as such.
     answered: Option<Given>,
     /// `serverRequest/resolved` arrived; for an approval the outcome waits for its item.
     resolved: bool,
     receiver: Option<oneshot::Receiver<Given>>,
-    /// Serialized metadata and bounded answer bytes retained for this request.
+    /// Serialized request metadata, bounded before admission.
     bytes: usize,
 }
 
@@ -1185,9 +1185,9 @@ impl Conn {
         // Never replace an active receiver with another request sharing only its item ID.
         if let Some(old) = self.asks.get(&r) {
             if old.session != thread
-                || old.rpc != rpc
+                || *old.rpc != rpc
                 || old.method != method
-                || old.params != params
+                || *old.params != params
             {
                 self.failed =
                     Some("Codex reused an active request identity with different contents".into());
@@ -1214,7 +1214,26 @@ impl Conn {
         } else {
             approval_entry(&thread, &r, method, &params)
         };
-        let Some((receiver, ticket)) = self.sink.request_observed(&node, &thread, entry).await
+        let rpc = Arc::new(rpc);
+        let params = Arc::new(params);
+        let check_params = Arc::clone(&params);
+        let check_rpc = Arc::clone(&rpc);
+        let check_method = method.to_owned();
+        let Some((receiver, ticket)) = self
+            .sink
+            .request_observed(&node, &thread, entry, move |given| {
+                if given_bytes(given) > MAX_COMMAND_BYTES
+                    || answer_body(&check_rpc, &check_method, &check_params, given)
+                        .to_string()
+                        .len()
+                        > MAX_COMMAND_BYTES
+                {
+                    Err("the answer is too large for Codex's 64 KiB native command; the request is still waiting for a smaller answer".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .await
         else {
             self.failed = Some("Codex request could not be admitted to the Session".into());
             return;
@@ -1239,22 +1258,12 @@ impl Conn {
 
     /// A written answer is still waiting for Codex's resolution; a failed write is uncertain.
     async fn answer(&mut self, ws: &mut Ws, r: &str, given: Given) {
-        let bytes = given_bytes(&given);
-        let retained: usize = self.asks.values().map(|ask| ask.bytes).sum();
-        if bytes > MAX_COMMAND_BYTES || bytes > MAX_ASK_BYTES.saturating_sub(retained) {
-            self.failed = Some("Codex answer exceeds its byte bound; it was not sent".into());
-            return;
-        }
+        // The sink checked this exact encoding before consuming its waiter.
+        // The asynchronous write can still have an unknown outcome.
         let Some(ask) = self.asks.get_mut(r) else {
             return;
         };
-        let result = response(&ask.method, &ask.params, &given);
-        let body = json!({"jsonrpc": "2.0", "id": ask.rpc, "result": result});
-        if body.to_string().len() > MAX_COMMAND_BYTES {
-            self.failed = Some("encoded Codex answer exceeds 64 KiB; it was not sent".into());
-            return;
-        }
-        ask.bytes += bytes;
+        let body = answer_body(&ask.rpc, &ask.method, &ask.params, &given);
         ask.answered = Some(given);
         if let Err(why) = send(ws, &body).await {
             self.failed = Some(why);
@@ -1266,7 +1275,7 @@ impl Conn {
         let Some((r, a)) = self
             .asks
             .iter_mut()
-            .find(|(_, a)| a.session == thread && a.rpc == rpc)
+            .find(|(_, a)| a.session == thread && *a.rpc == rpc)
         else {
             return;
         };
@@ -1518,6 +1527,10 @@ fn question_entry(session: &str, r: &str, p: &Value) -> String {
     let mut e = envelope(session, "question", Some(r));
     e.insert("questions".into(), json!(questions));
     Value::Object(e).to_string()
+}
+
+fn answer_body(rpc: &Value, method: &str, params: &Value, given: &Given) -> Value {
+    json!({"jsonrpc": "2.0", "id": rpc, "result": response(method, params, given)})
 }
 
 /// Codex's answer to its request `method`, from what a member with drive gave.
