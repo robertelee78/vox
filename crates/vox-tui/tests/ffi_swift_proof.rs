@@ -6428,6 +6428,7 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         &mut app,
         &sim,
         &again,
+        "new identity",
         &mut chat,
         tmp.path(),
     );
@@ -6503,6 +6504,7 @@ fn the_iphone_app_creates_a_room_and_uses_its_menu() {
         &mut app,
         &sim,
         &fp,
+        "phone identity",
         &mut joined,
         tmp.path(),
     );

@@ -17,10 +17,10 @@ use vox_core::node::ipc::{IpcClient, NodeSocket};
 use vox_core::node::link::b32_encode;
 
 use crate::client::{
-    member_observation_of, retention, room_menu, snap_on, AnchorSummary, FfiStepRetention,
-    Passphrase, RoomAdmins, RoomAnchorConfiguration, RoomAnchorEndpoint, RoomLink, RoomLinkPreview,
-    RoomMemberObservation, RoomPauseContinuation, RoomPausePage, RoomPauseSelection,
-    RoomPauseState,
+    member_observation_of, retention, room_menu, snap_on, AnchorSummary, FfiOwnRetention,
+    FfiStepRetention, Passphrase, RoomAdmins, RoomAnchorConfiguration, RoomAnchorEndpoint,
+    RoomLink, RoomLinkPreview, RoomMemberObservation, RoomPauseContinuation, RoomPausePage,
+    RoomPauseSelection, RoomPauseState,
 };
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
@@ -127,12 +127,17 @@ impl VoxNode {
             .await
     }
 
-    /// Keep the room's message bodies for `ttl_secs` seconds (0: forever); its creator or an
-    /// admin only.
+    /// Keep the room's message bodies for `ttl_secs` seconds (0: forever). `None` when the room's
+    /// rule was set (its creator or an admin); else the node set only this member's own shorter
+    /// rule, and what it came to.
     ///
     /// # Errors
     /// A malformed id, or the node's refusal.
-    pub async fn set_retention(&self, room: String, ttl_secs: u64) -> Result<(), VoxError> {
+    pub async fn set_retention(
+        &self,
+        room: String,
+        ttl_secs: u64,
+    ) -> Result<Option<FfiOwnRetention>, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let node = self.node()?;
         self.on_node(async move {
@@ -141,11 +146,16 @@ impl VoxNode {
         .await
     }
 
-    /// Set the room's Session-step lifetime, or this member's shorter one.
+    /// Set the room's Session-step lifetime, or this member's shorter one: what it came to, as
+    /// [`Self::set_retention`].
     ///
     /// # Errors
     /// A malformed id, a choice above the room cap by a member, or the node's refusal.
-    pub async fn set_step_retention(&self, room: String, seconds: u64) -> Result<(), VoxError> {
+    pub async fn set_step_retention(
+        &self,
+        room: String,
+        seconds: u64,
+    ) -> Result<Option<FfiOwnRetention>, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let node = self.node()?;
         self.on_node(async move {

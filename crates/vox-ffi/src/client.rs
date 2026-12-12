@@ -297,6 +297,17 @@ pub struct FfiStepRetention {
     pub local_seconds: Option<u64>,
 }
 
+/// What a retention change came to when the node set only its own shorter rule, because the
+/// member is not the room's creator or an admin (`Frame::OwnRetention`, V030-32): nothing
+/// changed for anyone else. Zero seconds means forever.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiOwnRetention {
+    /// What this node keeps now; equal to `room` when its own rule was cleared.
+    pub own: u64,
+    /// The room's rule, which only its creator or an admin changes.
+    pub room: u64,
+}
+
 /// The message domain of one native room window. All adds Session lifecycle notices
 /// separately; its message domain is the same General roots, not every thread reply.
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -5527,7 +5538,8 @@ impl VoxClient {
     pub async fn set_retention(&self, room: String, ttl_secs: u64) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
         on_held!(self, |c| room_menu::set_retention(c, channel_id, ttl_secs)
-            .await)
+            .await
+            .map(drop))
     }
 
     /// Set the room's Session-step lifetime, or this member's shorter local lifetime.
@@ -5540,7 +5552,8 @@ impl VoxClient {
         on_held!(self, |c| room_menu::set_step_retention(
             c, channel_id, seconds
         )
-        .await)
+        .await
+        .map(drop))
     }
 
     /// `room`'s admins, its creator first, as fingerprints.

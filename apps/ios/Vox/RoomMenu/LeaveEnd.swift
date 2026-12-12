@@ -45,8 +45,11 @@ private struct Departure: View {
     /// What this phone offers in the room and goes with it, in the Mac's words (S25); nil when
     /// it offers nothing.
     @State private var offered: String?
-    /// The offers could not be read, in the node's words.
+    /// The offers could not be read: that, in the node's words.
     @State private var offeredUnread: String?
+    /// What goes with the room has been said (or that it could not be read): until then the
+    /// confirmation is not offered.
+    @State private var disclosed = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -64,6 +67,9 @@ private struct Departure: View {
                     } else if let offeredUnread {
                         StateMark(kind: .attention, words: offeredUnread)
                             .accessibilityIdentifier("departure-offered")
+                    } else if !disclosed {
+                        Text("Checking what this phone offers here…")
+                            .accessibilityIdentifier("departure-offered-checking")
                     }
                     if ending && !gone {
                         if mayEnd == nil {
@@ -82,7 +88,7 @@ private struct Departure: View {
                     } else {
                         Button(ending ? "End for Everyone" : "Leave", role: .destructive) { go() }
                             .buttonStyle(VoxButtonStyle())
-                            .disabled(working || (ending && mayEnd != true))
+                            .disabled(working || !disclosed || (ending && mayEnd != true))
                             .accessibilityIdentifier(ending ? "end-confirm" : "leave-confirm")
                         if working { ProgressView() }
                     }
@@ -109,6 +115,7 @@ private struct Departure: View {
         .task(id: phone.generation) {
             guard !gone else { return }
             (mayEnd, reason, offered, offeredUnread, failed, working) = (nil, nil, nil, nil, nil, false)
+            disclosed = false
             let generation = phone.generation
             do {
                 // The file shares this phone offers here (it offers no other service, IO-20).
@@ -117,8 +124,10 @@ private struct Departure: View {
                 offered = RoomMenuWords.offered(shares.map(\.tag))
             } catch {
                 guard phone.generation == generation else { return }
-                offeredUnread = sentence(error)
+                offeredUnread = "Could not read what this phone offers here, which would go with "
+                    + "it: " + sentence(error)
             }
+            disclosed = true
             guard ending else { return }
             do {
                 let may = try await phone.isAdmin(room)

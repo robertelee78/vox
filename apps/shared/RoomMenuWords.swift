@@ -94,6 +94,18 @@ enum Retention {
         let scope = admin ? "The room's Session step rule is" : "This node's Session step rule is"
         return "\(scope) \(words(seconds)). Message retention still applies."
     }
+
+    /// What a change came to when the node set only this node's own rule, the person being
+    /// neither the room's creator nor an admin (`Frame::OwnRetention`), in `vox room retention`'s
+    /// words; `kind` is "messages" or "Session steps".
+    static func ownSet(_ kind: String, own: UInt64, room: UInt64) -> String {
+        let lasting = own == 0 ? "forever" : "for \(words(own))"
+        let keeps = own == room
+            ? "You follow the room's retention again: this node keeps its \(kind) \(lasting)."
+            : "You set your own retention: this node keeps its \(kind) \(lasting)."
+        return keeps + " The room's is \(words(room)), and only its creator or an admin changes "
+            + "that; nothing changed for anyone else."
+    }
 }
 
 /// What each Room menu action says (E-5), the Mac's sheets' words.

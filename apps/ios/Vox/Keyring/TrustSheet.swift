@@ -14,6 +14,9 @@ import SwiftUI
 struct TrustSheet: View {
     @ObservedObject var phone: Phone
     let offer: OfferInfo
+    /// What shows the node trusted, done before the sheet says so (a member's node card reads the
+    /// member again).
+    let trusted: @MainActor () async -> Void
     @State private var alias: String
     /// The node said the identity passphrase is needed for this change.
     @State private var needed = false
@@ -24,9 +27,10 @@ struct TrustSheet: View {
     @State private var refusal: String?
     @Environment(\.dismiss) private var dismiss
 
-    init(phone: Phone, offer: OfferInfo) {
+    init(phone: Phone, offer: OfferInfo, trusted: @escaping @MainActor () async -> Void = {}) {
         self.phone = phone
         self.offer = offer
+        self.trusted = trusted
         _alias = State(initialValue: offer.presentedName)
     }
 
@@ -127,6 +131,7 @@ struct TrustSheet: View {
         Task {
             do {
                 try await phone.trust(offer.fingerprint, as: name, passphrase: typed)
+                await trusted()
                 done = "You now trust \(name)."
             } catch VoxError.PassphraseNeeded {
                 needed = true

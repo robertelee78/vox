@@ -43,6 +43,21 @@ extension Phone {
         try await roster(room).map(\.fingerprint)
     }
 
+    /// Remove `fingerprint` from the keyring (a member's node card, as the Mac's `NodeCard`): it
+    /// reads nothing this node writes from now on; its room membership is left alone. A keyring
+    /// change, as `trust`: with `passphrase` nil it is made only within the keyring window, else
+    /// it throws `VoxError.PassphraseNeeded` (ADR-028 K-11 – K-13).
+    func untrust(_ fingerprint: String, passphrase: String?) async throws {
+        let node = try acting
+        let handle = try passphrase.map { try Passphrase(bytes: Data($0.utf8)) }
+        defer { handle?.wipe() }
+        try await node.untrust(fingerprint: fingerprint, passphrase: handle)
+        refresh()
+        // Its messages are no longer shown under the alias: each room on the screen reads them
+        // again.
+        for room in rooms { arrivals[room.id, default: 0] += 1 }
+    }
+
     /// A member as the Room menu names them: this node, else by `names` (`memberNames`), else its
     /// fingerprint.
     func memberName(_ fingerprint: String, names: [String: String]) -> String {

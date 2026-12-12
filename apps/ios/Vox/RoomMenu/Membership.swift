@@ -9,8 +9,6 @@ struct Membership: View {
     @ObservedObject var phone: Phone
     let room: String
     let name: String
-    /// A member chosen elsewhere (Room details' Remove…): the sheet opens at its confirmation.
-    var removing: String?
     @State private var members: [String] = []
     @State private var names: [String: String] = [:]
     @State private var member = ""
@@ -103,9 +101,6 @@ struct Membership: View {
             member = ""
             names = await phone.memberNames(room)
             do { members = try await phone.members(room) } catch { failure = sentence(error) }
-            if let removing, members.contains(removing) {
-                (member, readmit, confirming) = (removing, false, true)
-            }
         }
     }
 

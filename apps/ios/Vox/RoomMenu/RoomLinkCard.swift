@@ -3,7 +3,6 @@
 // holds the link alone, never the passphrase (ADR-057 IO-13, IO-23). Shown in Room details (S8)
 // and at the top of a room this phone has just created (S20).
 
-import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UIKit
 
@@ -20,15 +19,8 @@ struct RoomLinkCard: View {
             if let link {
                 Text(link.url).font(Theme.mono).textSelection(.enabled)
                     .accessibilityIdentifier("room-link-url")
-                if let code = Self.qr(link.url) {
-                    Image(uiImage: code)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 220)
-                        .accessibilityLabel("The room link as a QR code")
-                        .accessibilityIdentifier("room-link-qr")
-                }
+                QRCode(text: link.url, label: "QR code of this room's link")
+                    .accessibilityIdentifier("room-link-qr")
                 if !link.note.isEmpty { Text(link.note).secondaryText() }
                 Button("Copy") {
                     UIPasteboard.general.string = link.url
@@ -69,15 +61,6 @@ struct RoomLinkCard: View {
                 try? await Task.sleep(for: .seconds(3))
             }
         }
-    }
-
-    /// `text` as a QR code, one pixel a module, scaled up by the view without smoothing.
-    private static func qr(_ text: String) -> UIImage? {
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(text.utf8)
-        guard let image = filter.outputImage,
-              let drawn = CIContext().createCGImage(image, from: image.extent) else { return nil }
-        return UIImage(cgImage: drawn)
     }
 }
 

@@ -1,20 +1,43 @@
 // A member's node card, opened from Room details (S8; ADR-028 K-3, K-5, K-16, K-26): its
-// fingerprint, its name and trust both ways, and what the person may do about it: Trust… when it is
-// not in the keyring (S9, the Trust sheet), Compare… its fingerprint group by group, and Remove…
-// from this room (S30, at its confirmation). As the Mac's inspector does with a member.
+// fingerprint, its name and trust both ways, and the keyring actions, as the Mac's `NodeCard`:
+// Trust… when it is not in the keyring (S9, the Trust sheet), Compare… its fingerprint group by
+// group, and Remove… from the keyring when it is in it. Removing it from the keyring leaves its
+// room membership alone (removing a member from the room is Remove or Readmit Member, S30). Each
+// keyring change passes the passphrase gate as the Trust sheet's does (K-11 to K-13); after one,
+// the card reads the member again and shows its trust and name as they are now.
 
 import SwiftUI
 
 struct MemberCard: View {
     @ObservedObject var phone: Phone
     let room: String
-    let roomName: String
-    let member: Member
-    let trust: Trust
+    /// Room details reads the room again: its rows show a keyring change made here.
+    let changed: @MainActor () async -> Void
+    /// The member and its trust as last read: from Room details, then again after a change here.
+    @State private var member: Member
+    @State private var trust: Trust
     @State private var trusting = false
     @State private var comparing = false
+    /// Remove… chosen: what it does is said, and done only when confirmed (E-5).
     @State private var removing = false
+    /// The node said the identity passphrase is needed for the removal.
+    @State private var needed = false
+    @State private var passphrase = ""
+    @State private var working = false
+    @State private var did: String?
+    @State private var failed: String?
     @Environment(\.dismiss) private var dismiss
+
+    init(phone: Phone, room: String, member: Member, trust: Trust,
+         changed: @escaping @MainActor () async -> Void) {
+        self.phone = phone
+        self.room = room
+        self.changed = changed
+        _member = State(initialValue: member)
+        _trust = State(initialValue: trust)
+    }
+
+    private var name: String { Phone.shown(member) }
 
     /// Its offer when the node offers it, else one naming it as it presents itself.
     private var offer: OfferInfo {
@@ -27,8 +50,9 @@ struct MemberCard: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Space.s16) {
-                    TrustMark(name: Phone.shown(member), trust: trust)
-                    Text(trust.sentence(Phone.shown(member))).secondaryText()
+                    TrustMark(name: name, trust: trust)
+                        .accessibilityIdentifier("member-trust-mark")
+                    Text(trust.sentence(name)).secondaryText()
                         .fixedSize(horizontal: false, vertical: true)
                     FingerprintView(fingerprint: member.fingerprint)
                     if !trust.inKeyring {
@@ -40,18 +64,26 @@ struct MemberCard: View {
                         .buttonStyle(VoxButtonStyle())
                         .accessibilityIdentifier("member-compare-open")
                     if comparing {
-                        CompareField(fingerprint: member.fingerprint, name: Phone.shown(member),
-                                     id: "member")
+                        CompareField(fingerprint: member.fingerprint, name: name, id: "member")
                     }
-                    Button("Remove…", role: .destructive) { removing = true }
-                        .buttonStyle(VoxButtonStyle())
-                        .accessibilityIdentifier("member-remove")
+                    if trust.inKeyring {
+                        Button("Remove…", role: .destructive) { removing = true }
+                            .buttonStyle(VoxButtonStyle())
+                            .accessibilityIdentifier("member-remove")
+                        if removing { removal }
+                    }
+                    if let did {
+                        Text(did).accessibilityIdentifier("member-did")
+                    }
+                    if let failed {
+                        StateMark(kind: .danger, words: failed).accessibilityIdentifier("member-failed")
+                    }
                 }
                 .padding(Space.s20)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .panelSurface()
-            .navigationTitle(Phone.shown(member))
+            .navigationTitle(name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -60,11 +92,101 @@ struct MemberCard: View {
             }
         }
         .presentationDetents([.large])
-        .sheet(isPresented: $trusting) { TrustSheet(phone: phone, offer: offer) }
-        .sheet(isPresented: $removing) {
-            Membership(phone: phone, room: room, name: roomName, removing: member.fingerprint)
+        .interactiveDismissDisabled(working)
+        // Trusted from here, the card and Room details read the member again before the Trust
+        // sheet says it is done, so what it says and what they show agree.
+        .sheet(isPresented: $trusting) {
+            TrustSheet(phone: phone, offer: offer, trusted: { await shown() })
         }
-        // The node stopped or opened again: the card is for a node read under the stopped one.
+        // The node stopped or opened again: the card is for a node read under the stopped one,
+        // and nothing typed in it is kept.
         .onChange(of: phone.generation) { dismiss() }
+    }
+
+    /// Remove it from the keyring: what that does said first (the Mac's `Effects.removing`,
+    /// without its services clause: the phone binds no service), the identity passphrase asked
+    /// when the node says it is needed, done only when confirmed.
+    @ViewBuilder private var removal: some View {
+        Text("Removing \(name): it reads nothing you write from now on, and you read nothing it "
+            + "writes. What it already read stays read. Your sender key is rotated, and everyone "
+            + "you still trust is re-keyed.")
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("member-remove-effect")
+        if needed {
+            VStack(alignment: .leading, spacing: Space.s8) {
+                Text("keyring: locked").font(Theme.mono)
+                Text("Type your identity passphrase to remove \(name).").secondaryText()
+                SecureField("Identity passphrase", text: $passphrase)
+                    .textContentType(.oneTimeCode)
+                    .voxField()
+                    .accessibilityLabel("Identity passphrase, to remove \(name)")
+                    .accessibilityIdentifier("keyring-passphrase")
+            }
+        }
+        Button("Remove", role: .destructive) { untrust() }
+            .buttonStyle(VoxButtonStyle())
+            .disabled(working)
+            .accessibilityIdentifier("member-remove-confirm")
+        if working {
+            HStack(spacing: Space.s8) {
+                ProgressView()
+                Text("Updating your keyring…")
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func untrust() {
+        guard !working else { return }
+        working = true
+        (did, failed) = (nil, nil)
+        // The field as typed, empty included: an identity may have no passphrase (V030-36).
+        let typed: String? = needed ? passphrase : nil
+        passphrase = ""
+        let removed = name
+        let generation = phone.generation
+        Task {
+            do {
+                try await phone.untrust(member.fingerprint, passphrase: typed)
+                guard phone.generation == generation else { return }
+                (removing, needed) = (false, false)
+                // Said done once the card and Room details show what the node holds now.
+                await shown()
+                guard phone.generation == generation else { return }
+                did = "Removed \(removed) from your keyring. Your sender key is rotated, and "
+                    + "everyone you still trust is re-keyed."
+            } catch VoxError.PassphraseNeeded {
+                guard phone.generation == generation else { return }
+                needed = true
+            } catch {
+                guard phone.generation == generation else { return }
+                failed = sentence(error)
+            }
+            working = false
+        }
+    }
+
+    /// The card and Room details read the member again after a keyring change made here.
+    private func shown() async {
+        await reread()
+        await changed()
+    }
+
+    /// Read the member again, as Room details reads it: its alias and its trust both ways now. A
+    /// read the node stopping or opening again overtook shows nothing; one that fails says so.
+    private func reread() async {
+        let generation = phone.generation
+        do {
+            let observed = try await phone.acting.roomMemberObservation(room: room)
+            guard phone.generation == generation else { return }
+            guard let now = observed.members.first(where: { $0.fingerprint == member.fingerprint })
+            else { return }
+            member = now
+            trust = Trust.of(inKeyring: !now.name.isEmpty,
+                             trustsYou: observed.inbound.contains(now.fingerprint))
+        } catch {
+            guard phone.generation == generation else { return }
+            failed = sentence(error)
+        }
     }
 }

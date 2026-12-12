@@ -58,11 +58,14 @@ struct RoomDetails: View {
             (retention, members, inbound, creator, admins, card) = (nil, [], [], nil, [], nil)
             await read()
         }
+        // A member trusted or removed from the keyring on its card: the card has the rows read
+        // again before it says so.
         .sheet(item: $card) { card in
             let member = card.member
-            MemberCard(phone: phone, room: id, roomName: name, member: member,
+            MemberCard(phone: phone, room: id, member: member,
                        trust: Trust.of(inKeyring: !member.name.isEmpty,
-                                       trustsYou: inbound.contains(member.fingerprint)))
+                                       trustsYou: inbound.contains(member.fingerprint)),
+                       changed: { await read() })
         }
         .refreshable { await read() }
     }

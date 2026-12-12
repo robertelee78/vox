@@ -143,7 +143,10 @@ struct RetentionSheet: View {
     }
 
     /// Set what the room keeps; said done only once the room's values are read again, so the
-    /// sheet shows what it says. A read that fails says so instead.
+    /// sheet shows what it says, in the words of what the node did: the room's rule, or only this
+    /// node's own when the person is not the room's creator or an admin (whatever the sheet
+    /// read when it opened). A read that fails says so instead; a node stopped or opened again
+    /// before the read back ends says nothing here.
     private func set() {
         let chosen = seconds
         setting = true
@@ -151,10 +154,13 @@ struct RetentionSheet: View {
         let generation = phone.generation
         Task {
             do {
-                try await phone.acting.setRetention(room: room, ttlSecs: chosen)
+                let own = try await phone.acting.setRetention(room: room, ttlSecs: chosen)
                 guard phone.generation == generation else { return }
                 let failed = await read()
-                said = failed.map { ($0, true) } ?? (Retention.set(chosen), false)
+                guard phone.generation == generation else { return }
+                said = failed.map { ($0, true) }
+                    ?? (own.map { Retention.ownSet("messages", own: $0.own, room: $0.room) }
+                        ?? Retention.set(chosen), false)
             } catch {
                 guard phone.generation == generation else { return }
                 said = (sentence(error), true)
@@ -164,16 +170,19 @@ struct RetentionSheet: View {
     }
 
     private func setSteps() {
-        let chosen = stepSeconds, scope = admin
+        let chosen = stepSeconds
         setting = true
         stepSaid = nil
         let generation = phone.generation
         Task {
             do {
-                try await phone.acting.setStepRetention(room: room, seconds: chosen)
+                let own = try await phone.acting.setStepRetention(room: room, seconds: chosen)
                 guard phone.generation == generation else { return }
                 let failed = await read()
-                stepSaid = failed.map { ($0, true) } ?? (Retention.stepSet(chosen, admin: scope), false)
+                guard phone.generation == generation else { return }
+                stepSaid = failed.map { ($0, true) }
+                    ?? (own.map { Retention.ownSet("Session steps", own: $0.own, room: $0.room) }
+                        ?? Retention.stepSet(chosen, admin: true), false)
             } catch {
                 guard phone.generation == generation else { return }
                 stepSaid = (sentence(error), true)
