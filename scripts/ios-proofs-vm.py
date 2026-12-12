@@ -300,10 +300,9 @@ def leftovers(guest, stamp, env, say):
     # A run's xcodebuild logs (`Vox-<hash>`, a new hash every run, 0.2 to 0.5 GB each).
     for old in (Path(env["HOME"]) / "Library/Developer/Xcode/DerivedData").glob("Vox-*"):
         shutil.rmtree(old, ignore_errors=True)
-    # A killed journey's scratch: its tempfile directories and temporary HOME.
-    for pattern in (".tmp*", "vox-proof-home-*"):
-        for old in Path(env["TMPDIR"]).glob(pattern):
-            shutil.rmtree(old, ignore_errors=True)
+    # The journeys' temporary root is the runner's own (`TMPDIR`): a killed journey's scratch.
+    shutil.rmtree(env["TMPDIR"], ignore_errors=True)
+    Path(env["TMPDIR"]).mkdir()
     listed = json.loads(subprocess.run(["xcrun", "simctl", "list", "devices", "-j"], env=env,
                                        capture_output=True, text=True).stdout or "{}")
     for devices in listed.get("devices", {}).values():
@@ -348,10 +347,10 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
     home = os.environ["HOME"]
     env = {"HOME": home, "USER": os.environ.get("USER", ""), "LOGNAME": os.environ.get("LOGNAME", ""),
            "SHELL": "/bin/zsh", "LANG": "en_US.UTF-8", "TERM": "dumb",
-           "TMPDIR": os.environ.get("TMPDIR") or run(["getconf", "DARWIN_USER_TEMP_DIR"],
-                                                    capture_output=True, text=True).stdout.strip(),
+           "TMPDIR": str(guest / "tmp"),
            "PATH": f"{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
            "RUSTC_WRAPPER": "", "CARGO_PROFILE_RELEASE_STRIP": "none"}
+    Path(env["TMPDIR"]).mkdir(exist_ok=True)
 
     def step(*argv, cwd=source):
         done = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE,
