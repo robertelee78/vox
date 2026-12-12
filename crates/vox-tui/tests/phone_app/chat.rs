@@ -69,7 +69,7 @@ use super::{mac_locked, Daemon, PhoneApp, Proc, TIMEOUT};
 /// The room's passphrase, typed in its own field and never part of the link.
 const ROOM_PASSPHRASE: &str = "room passphrase";
 /// The alias the person gives the daemon's node.
-const ALIAS: &str = "studio";
+pub const ALIAS: &str = "studio";
 
 /// What the leg leaves for the journey's next leg: the daemon, running, and its room. Held
 /// until the journey ends; the next legs (H-8, H-20) read it.
@@ -341,7 +341,7 @@ fn post_reply(d: &Daemon, room: &str, re: &str, text: &str) -> String {
 
 /// The whole id of the room `vox room list` names by `short`, as the daemon's `vox status --json`
 /// gives it: the id the phone holds the room by.
-fn full_id(d: &Daemon, short: &str) -> String {
+pub fn full_id(d: &Daemon, short: &str) -> String {
     let status: serde_json::Value = serde_json::from_str(&d.run(&["status", "--json"], ""))
         .expect("PRODUCT (staging): `vox status --json` must print JSON");
     status["rooms"]

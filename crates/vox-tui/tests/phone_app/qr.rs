@@ -2,7 +2,7 @@
 //! to join and scans a fingerprint to compare it** (IO-23; screens S5, S9, S10, S28 of
 //! `docs/design/ios-app-screens.md`): one leg of the iPhone app's journey, driven through the
 //! app's screen, against the journey's first scratch `vox daemon`, in a room it makes for this
-//! leg. The journey calls it after H-7's leg, the app in a room.
+//! leg. The journey calls it after H-8's leg, the app on Rooms.
 //!
 //! The simulator gives the app no camera. The scanner (S28) then says so and offers a field to
 //! paste or type into, whose Use goes through the same `read` a code the camera saw goes through
@@ -38,7 +38,7 @@
 
 use super::{said, until_shown, Daemon, PhoneApp, Watch, TIMEOUT};
 
-/// The leg. `app` is in a room; `phone_fp` is the phone's node; `d` the journey's first daemon,
+/// The leg. `app` shows Rooms; `phone_fp` is the phone's node; `d` the journey's first daemon,
 /// running in `watch`. The room joined by a scan is one `d` makes here, "scans": the phone already
 /// holds a room named "calls", and a node holds one room of a name.
 pub fn a_person_shows_and_scans_qr_codes(
@@ -50,7 +50,6 @@ pub fn a_person_shows_and_scans_qr_codes(
     let (room, link) = d.room_named("scans");
 
     // (1) You's QR code.
-    app.act("back");
     app.tap("you-button", "(1) You");
     let read = app.on(
         serde_json::json!({ "do": "codes", "id": "you-qr" }),

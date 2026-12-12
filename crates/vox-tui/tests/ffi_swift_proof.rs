@@ -205,6 +205,8 @@ mod watchdog;
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
 
+#[path = "phone_app/asks.rs"]
+mod asks;
 #[path = "phone_app/chat.rs"]
 mod chat;
 #[path = "phone_app/qr.rs"]
@@ -1340,9 +1342,13 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     assert!(
         !pulled_refused
             && !refused_at.exists()
-            && said_refused.contains("the offer of later.bin is gone: swift no longer serves it"),
-        "PRODUCT: a member the app no longer trusts must be refused its share, and nothing \
-         written; the daemon's `vox room get` said: {said_refused}"
+            && (said_refused.contains("swift withdrew trust in this node")
+                || said_refused.contains("swift refused to serve it to this node"))
+            && !said_refused.contains("is gone")
+            && !said_refused.contains("share it again"),
+        "PRODUCT: a member the app no longer trusts must hear a truthful refusal, not a \
+         categorical gone offer or resharing advice, with nothing written; \
+         the daemon's `vox room get` said: {said_refused}"
     );
     eprintln!(
         "{shared_file}\n{listed_files}\n`vox room get` of it: {said}\n{progress}\nFETCHED \
@@ -6195,6 +6201,8 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     // (`phone_app/chat.rs`).
     let _chat =
         chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
+    // ADR-057 H-8: read an ask and answer it (`phone_app/asks.rs`).
+    asks::a_person_answers_an_ask(&mut app, &_chat, &again);
 
     // ADR-057 H-33: the fingerprint's QR code, and a room link and a fingerprint scanned
     // (`phone_app/qr.rs`), against this journey's first daemon.

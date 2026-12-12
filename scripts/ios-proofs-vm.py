@@ -15,7 +15,7 @@ docs/release/app-proof-vm.md.
 
 The journey runs as `cargo test -p vox-tui --release --test ffi_swift_proof <journey> -- --ignored
 --exact --nocapture --test-threads=1` in the guest, with only the guest account's own environment.
-Its whole output and exit status come back unchanged to `target/ios-vm-results/<time>-<commit>/`
+Its whole output and exit status come back unchanged to `target/ios-vm-results/<time>-<commit>-<vm>/`
 in the worktree (`test.log`, `test.status`). The runner's own failures say `APPARATUS:` and exit 2.
 """
 import argparse
@@ -79,7 +79,8 @@ def boot(tart, vm, state):
     if machine is None:
         raise RuntimeError(f"VM {vm!r} is missing; see docs/release/app-proof-vm.md")
     if str(machine.get("State", machine.get("state", ""))).lower() != "running":
-        run([tart, "set", vm, "--cpu", "10", "--memory", "32768", "--display", "1512x982"])
+        # Its CPUs and memory are the guest's own (`tart set`): two guests share this Mac.
+        run([tart, "set", vm, "--display", "1512x982"])
         with (state / "vm.log").open("wb") as log:
             proc = subprocess.Popen([tart, "run", vm, "--no-graphics", "--no-clipboard",
                                      "--no-audio", "--no-usb-accessories", "--vnc-experimental"],
@@ -185,7 +186,7 @@ def main(args):
     if mutant is not None and not mutant.is_file():
         raise RuntimeError(f"mutant script missing: {mutant}")
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out = worktree / "target/ios-vm-results" / (stamp + "-" + sha[:9])
+    out = worktree / "target/ios-vm-results" / (stamp + "-" + sha[:9] + "-" + vm)
     record = {"holder": os.environ.get("VOX_IOS_PROOF_HOLDER", os.environ.get("USER", "?")),
               "worktree": str(worktree), "commit": sha, "journey": args.journey,
               "mutant": str(mutant) if mutant else None, "results": str(out),
@@ -205,7 +206,10 @@ def host_locked():
 
 
 def execute(args, tart, vm, user, state, worktree, bundled, sha, mutant, stamp, out):
-    out.mkdir(parents=True)
+    try:
+        out.mkdir(parents=True)
+    except FileExistsError:
+        raise RuntimeError(f"APPARATUS: the results directory {out} already exists; not overwriting it")
     began = time.monotonic()
     ip = boot(tart, vm, state)
     ssh, options, destination = connect(vm, user, ip, state)
