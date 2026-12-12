@@ -70,7 +70,7 @@ extension NodeModel {
         let placed = notices.filter { $0.after.isEmpty || shown.contains($0.after) }
         var items = placed.filter { $0.after.isEmpty }.map(item)
         for m in messages {
-            if m.thread.isEmpty && Preview.shows(m) { items.append(.message(m)) }
+            if m.thread.isEmpty && m.isConversation { items.append(.message(m)) }
             items += placed.filter { $0.after == m.id }.map(item)
         }
         for n in notices where !n.after.isEmpty && !shown.contains(n.after) {
@@ -170,23 +170,8 @@ extension NodeModel {
     var copiedLines: String {
         timelineItems.compactMap(\.message)
             .filter { selectedMessages.contains($0.id) }
-            .map { "\(Self.author($0, me: me)), \(Self.copiedTime($0.createdMillis)): \(Self.body($0))" }
+            .map { "\($0.writer(me: me)), \(Self.copiedTime($0.createdMillis)): \($0.shownBody)" }
             .joined(separator: "\n")
-    }
-
-    /// Who wrote it, as its row names them: you, the alias, or the fingerprint's first 12
-    /// characters.
-    static func author(_ m: RoomMessage, me: String) -> String {
-        if m.author == me { return "you" }
-        return m.authorName.isEmpty ? String(m.author.prefix(12)) : m.authorName
-    }
-
-    /// What it says: its text; a share, its file or folder and its note; one still owed, that.
-    static func body(_ m: RoomMessage) -> String {
-        if m.owed { return "not received yet" }
-        guard let file = m.file else { return m.text }
-        let what = "\(file.folder ? "folder" : "file") \(file.name)"
-        return file.note.isEmpty ? what : "\(what): \(file.note)"
     }
 
     /// When it was written, in this Mac's time zone, to the minute: 2026-10-08 19:42.
@@ -246,50 +231,8 @@ extension NodeModel {
     }
 }
 
-/// When a message or a line happened, as the timeline says it. Every time is kept in milliseconds
-/// and rounded only here, for display.
-enum TimelineTime {
-    static func date(_ millis: UInt64) -> Date {
-        Date(timeIntervalSince1970: TimeInterval(millis) / 1_000)
-    }
-
-    /// The time of day, local, in the person's own form: "9:41 AM", or "09:41".
-    static func short(_ millis: UInt64) -> String {
-        date(millis).formatted(.dateTime.hour().minute())
-    }
-
-    /// The whole date and time, for the tooltip and VoiceOver: "Sunday, October 4, 2026 at
-    /// 9:41:07 AM".
-    static func full(_ millis: UInt64) -> String {
-        date(millis).formatted(date: .complete, time: .standard)
-    }
-
-    /// Whether `millis` is a time to place a day by: a line kept at the end (`.max`) or without a
-    /// time (0) has none.
-    static func placed(_ millis: UInt64) -> Bool { millis != 0 && millis != .max }
-
-    /// The local day `millis` falls on, as a key: "2026-10-04".
-    static func day(_ millis: UInt64) -> String {
-        let c = Calendar.current.dateComponents([.year, .month, .day], from: date(millis))
-        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
-    }
-
-    /// The day as a divider says it: "Today", "Yesterday", "Sunday, October 4", and the year when
-    /// it is not this one.
-    static func dayWords(_ millis: UInt64, now: Date = Date()) -> String {
-        let when = date(millis)
-        let calendar = Calendar.current
-        if calendar.isDate(when, inSameDayAs: now) { return "Today" }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
-           calendar.isDate(when, inSameDayAs: yesterday) {
-            return "Yesterday"
-        }
-        if calendar.component(.year, from: when) == calendar.component(.year, from: now) {
-            return when.formatted(.dateTime.weekday(.wide).month(.wide).day())
-        }
-        return when.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
-    }
-
+/// The timeline's day dividers (`TimelineTime` is shared with the iPhone app, apps/shared).
+extension TimelineTime {
     /// The items a day divider goes above, each with its day's key: the first item, and each one
     /// whose local day is not the day of the item above it that has a time.
     static func dividers(_ items: [TimelineItem]) -> [String: String] {

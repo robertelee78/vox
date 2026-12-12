@@ -78,7 +78,7 @@ impl VoxNode {
                 answers: answers.into_iter().collect(),
             },
         };
-        let handle = self.node.clone();
+        let handle = self.node()?;
         self.on_node(async move {
             let at = vox_core::node::ipc::in_process_socket(&handle)
                 .map_err(|e| failed(e.to_string()))?;

@@ -109,15 +109,7 @@ final class NodeModel: ObservableObject {
         @MainActor init(_ m: RoomMessage, me: String) {
             id = m.id
             millis = m.createdMillis
-            let said = m.owed ? "" : NodeModel.body(m)
-                .split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-            words = said.isEmpty ? "new message" : "\(NodeModel.author(m, me: me)): \(said)"
-        }
-
-        /// Conversation can be previewed and drawn in General. Reserved Session announcements
-        /// and node plumbing remain available to their own readers, never matched by body text.
-        static func shows(_ m: RoomMessage) -> Bool {
-            !["hello", "bye", "session", "session-end", "ping", "pong"].contains(m.kind)
+            words = m.preview(me: me)
         }
     }
 
@@ -1399,7 +1391,7 @@ final class NodeModel: ObservableObject {
                     throw VoxError.Failed(reason: "The saved room changed while reading its preview.")
                 }
                 let current = previewArrivals[room, default: 0] == arrivals
-                if let shown = page.messages.last(where: Preview.shows) {
+                if let shown = page.messages.last(where: \.isConversation) {
                     guard let i = rooms.firstIndex(where: { $0.id == room }),
                           current || shown.createdMillis >= rooms[i].last?.millis ?? 0 else { return }
                     let preview = Preview(shown, me: me)
@@ -2030,7 +2022,7 @@ final class NodeModel: ObservableObject {
         for i in rooms.indices {
             let here = offers.filter { $0.rooms.contains { $0.id == rooms[i].id } }
             if rooms[i].offered != here.count { rooms[i].offered = here.count }
-            let said = here.first.map { "\($0.short)… \($0.whyWords) — trust?" } ?? ""
+            let said = here.first?.waiting ?? ""
             if rooms[i].offerSaid != said { rooms[i].offerSaid = said }
         }
         await readHealth()
@@ -3248,7 +3240,7 @@ final class NodeModel: ObservableObject {
                   rooms.contains(where: { $0.id == id }) else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(link.url, forType: .string)
-            report(operation: operation, done: link.note.isEmpty ? "Room link copied." : "Room link copied. \(link.note)")
+            report(operation: operation, done: link.note.isEmpty ? RoomMenuWords.linkCopied : "\(RoomMenuWords.linkCopied) \(link.note)")
         } catch {
             guard nodeObservationEpoch == epoch, me == actor else { return }
             report(error, operation: operation)
@@ -3268,9 +3260,7 @@ final class NodeModel: ObservableObject {
             guard !Task.isCancelled, me == actor, nodeObservationEpoch == epoch,
                   rooms.contains(where: { $0.id == room }) else { return }
             scheduleUnread(room)
-            report(operation: operation, done: count == 0
-                   ? "No received messages from other members to mark read in this room."
-                   : "Room marked as read.")
+            report(operation: operation, done: RoomMenuWords.markedRead(count))
             await refresh()
         } catch {
             guard me == actor, nodeObservationEpoch == epoch else { return }
@@ -3287,7 +3277,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return "No room is on screen to leave." }
         do {
             if endingIt { try await client.end(room: id) } else { try await client.leave(room: id) }
-            report(operation: operation, done: endingIt ? "The room is ended for everyone." : "You left the room.")
+            report(operation: operation, done: endingIt ? RoomMenuWords.ended : RoomMenuWords.left)
             selection = nil
             await refresh()
             return nil
@@ -3305,8 +3295,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return false }
         do {
             try await client.setRetention(room: id, ttlSecs: seconds)
-            report(operation: operation, done: seconds == 0 ? "Messages here are kept for good."
-                : "Messages here are kept for \(Retention.words(seconds)), then deleted everywhere.")
+            report(operation: operation, done: Retention.set(seconds))
             return true
         } catch {
             report(error, operation: operation)
@@ -3484,8 +3473,7 @@ final class NodeModel: ObservableObject {
             stepRetentionRead = UUID()
             stepRetentionLoading = false
             await loadStepRetention()
-            let scope = stepRetentionAdmin ? "The room's Session step rule is" : "This node's Session step rule is"
-            report(operation: operation, done: "\(scope) \(Retention.words(seconds)). Message retention still applies.")
+            report(operation: operation, done: Retention.stepSet(seconds, admin: stepRetentionAdmin))
             return true
         } catch {
             report(error, operation: operation)
@@ -3504,7 +3492,7 @@ final class NodeModel: ObservableObject {
             let entry = try await client.renameRoom(room: id, name: name)
             report(
                 operation: operation,
-                done: "The room is now \(name) for every member. Entry \(entry).")
+                done: RoomMenuWords.renamed(name, entry: entry))
             await refresh()
             return true
         } catch {
@@ -3553,12 +3541,12 @@ final class NodeModel: ObservableObject {
         guard current() else { return nil }
         do {
             guard try await canEndRoom(room) else {
-                return "Only this room's creator or an admin can end it for everyone."
+                return RoomMenuWords.endRefused
             }
             guard current() else { return nil }
             try await client.end(room: room)
             guard current() else { return nil }
-            report(operation: operation, done: "The room is ended for everyone.")
+            report(operation: operation, done: RoomMenuWords.ended)
             sheet = nil
             select(nil)
             await refresh()
@@ -3585,7 +3573,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return }
         do {
             try await client.setAdmin(room: id, member: member, admin: admin)
-            report(operation: operation, done: admin ? "Made the member an admin." : "Removed the member's admin role.")
+            report(operation: operation, done: RoomMenuWords.admin(admin))
         } catch {
             report(error, operation: operation)
         }
@@ -3835,8 +3823,8 @@ final class NodeModel: ObservableObject {
             pendingReadIDs.removeAll()
             readMarkEpoch = nodeObservationEpoch
         }
-        guard case .room(room) = selection, byID[message.id] != nil, message.author != me,
-              !message.owed, let instance = roomInstance else { return }
+        guard case .room(room) = selection, byID[message.id] != nil,
+              ReadRule.marks(message, me: me), let instance = roomInstance else { return }
         let context = ReadContext(room: room, actor: me, instance: instance)
         let mark = ReadMark(context: context, id: message.id)
         guard !marked.contains(mark), !pendingReadIDs.contains(mark) else { return }
@@ -4335,7 +4323,7 @@ final class NodeModel: ObservableObject {
             notifier.post(message, room: room, roomName: name, me: me)
         }
         // The room's row previews it.
-        if Preview.shows(message) {
+        if message.isConversation {
             previewArrivals[room, default: 0] += 1
             if let i = rooms.firstIndex(where: { $0.id == room }),
                message.createdMillis >= rooms[i].last?.millis ?? 0 {

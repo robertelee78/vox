@@ -656,12 +656,11 @@ private struct RoomRow: View {
     private var unread: Int { room.addressed + room.new }
     private var waits: Bool { room.need == .needsYou }
     /// The badge's number: what is unread, else what waits.
-    private var count: Int { unread > 0 ? unread : room.waiting + room.offered }
+    private var count: Int { RoomMarks.badge(unread: unread, waiting: room.waiting + room.offered) }
 
     /// MK-1: the mark supplements the count. A trust offer alone is not an addressed message.
     private var attention: String? {
-        if room.waiting > 0 || (room.addressed > 0 && room.urgent > 0) { return "@!" }
-        return room.addressed > 0 ? "@" : nil
+        RoomMarks.mark(addressed: room.addressed, urgent: room.urgent, waiting: room.waiting)
     }
 
     private var preview: String {
@@ -726,21 +725,6 @@ private struct RoomRow: View {
 
     private var secondary: Color {
         selected ? VoxTokens.Colors.selectionSecondary : VoxTokens.Colors.textSecondary
-    }
-}
-
-/// When a room's newest message came, as its row says it, as a chat list does: the time today,
-/// "Yesterday", the weekday within the week, else the date.
-enum RoomTime {
-    static func words(_ millis: UInt64, now: Date = Date()) -> String {
-        let when = TimelineTime.date(millis)
-        let calendar = Calendar.current
-        if calendar.isDate(when, inSameDayAs: now) { return TimelineTime.short(millis) }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
-           calendar.isDate(when, inSameDayAs: yesterday) { return "Yesterday" }
-        if let week = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now)),
-           when >= week { return when.formatted(.dateTime.weekday(.wide)) }
-        return when.formatted(date: .numeric, time: .omitted)
     }
 }
 
@@ -1069,7 +1053,7 @@ private struct OfferBanner: View {
                 HStack(spacing: Space.s8) {
                     Circle().fill(VoxTokens.Colors.accent).frame(width: 6, height: 6)
                         .accessibilityHidden(true)
-                    Text("\(offer.short)… \(offer.whyWords) — trust?")
+                    Text(offer.waiting)
                     Spacer()
                     Text(open ? "Hide" : "Review…").foregroundStyle(VoxTokens.Colors.accent)
                 }
@@ -2251,10 +2235,7 @@ private struct RoomTimelineView: View {
                                    _ scroller: ScrollViewProxy, _ why: String) {
         if rowFrames != frames { rowFrames = frames }
         let bounds = CGRect(origin: .zero, size: size)
-        let visible = Set(frames.compactMap { id, frame in
-            let shown = frame.intersection(bounds)
-            return !shown.isNull && shown.height * 2 >= frame.height ? id : nil
-        })
+        let visible = ReadRule.seen(frames, in: bounds)
         if inView != visible { inView = visible }
         model.threadRootsVisible(in: room, ids: visible)
         let tail = model.timelineItems.suffix(3).map { item in
@@ -2467,33 +2448,13 @@ private struct MessageRow: View {
 
     /// The row as one sentence: who, to whom, how, what, and what became of it.
     private var spoken: String {
-        var parts = [author]
-        if message.to.contains(me) { parts.append("to you") }
-        if message.urgent { parts.append("urgent") }
-        if message.late { parts.append("arrived late") }
-        parts.append("at \(TimelineTime.full(message.createdMillis))")
-        var said = parts.joined(separator: ", ") + ": "
-        if let file = message.file {
-            said += "\(file.folder ? "folder" : "file") \(file.name)"
-            if !file.note.isEmpty { said += ", \(file.note)" }
-        } else {
-            said += message.owed ? "not received yet" : message.text
-        }
-        if let card = message.card, !card.title.isEmpty { said += ", link: \(card.title)" }
-        if !message.tags.isEmpty { said += ", tagged \(message.tags.joined(separator: ", "))" }
-        if !pulledBy.isEmpty { said += ", pulled by \(pulledBy.joined(separator: ", "))" }
-        if !readBy.isEmpty {
-            said += ", read by \(readBy.joined(separator: ", "))"
-        } else if let whereabouts, message.author == me {
-            said += ", \(whereabouts)"
-        }
-        return said
+        message.spoken(me: me, pulledBy: pulledBy, readBy: readBy, whereabouts: whereabouts)
     }
 
     /// A share's text is its note.
     private var shownText: String { message.file?.note ?? message.text }
 
-    private var author: String { NodeModel.author(message, me: me) }
+    private var author: String { message.writer(me: me) }
 }
 
 /// The clock observes an in-flight read; it never changes node state or retires content.
@@ -3304,7 +3265,7 @@ private struct ThreadSummaryLine: View {
         VStack(alignment: .leading, spacing: Space.s4) {
             if let summary = model.threadSummaries[message.id], summary.replyCount > 0 {
                 Button { model.showThread(message) } label: {
-                    Text("\(summary.replyCount) \(summary.replyCount == 1 ? "reply" : "replies") · \(authors(summary)) · \(TimelineTime.short(summary.lastReplyMillis))")
+                    Text(summary.words)
                         .caption().fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
@@ -3336,11 +3297,6 @@ private struct ThreadSummaryLine: View {
                 }
             }
         }
-    }
-
-    private func authors(_ summary: ThreadSummary) -> String {
-        let names = summary.authors.map { $0.name.isEmpty ? String($0.fingerprint.prefix(12)) : $0.name }
-        return names.joined(separator: ", ") + (summary.nextAuthor == nil ? "" : ", …")
     }
 }
 
@@ -3418,7 +3374,7 @@ private struct ThreadPanel: View {
                     copied: {
                         guard model.threadSelectionIsCurrent(room: room, root: root, generation: generation) else { return nil }
                         return model.threadReplies.filter { model.selectedMessages.contains($0.id) }
-                            .map { "\(NodeModel.author($0, me: model.me)), \(NodeModel.copiedTime($0.createdMillis)): \(NodeModel.body($0))" }
+                            .map { "\($0.writer(me: model.me)), \(NodeModel.copiedTime($0.createdMillis)): \($0.shownBody)" }
                             .joined(separator: "\n")
                     }))
                 .id(focusNotification)

@@ -60,7 +60,7 @@ impl VoxNode {
         for_secs: u64,
     ) -> Result<FileShare, VoxError> {
         let draft = share_draft(&room, &path, &to, &note, &re, urgent)?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { share_on(&mut asking(&node)?, draft, count, for_secs).await })
             .await
     }
@@ -72,7 +72,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal.
     pub async fn shares(&self, room: String) -> Result<Vec<FileShare>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             share_rows(&mut asking(&node)?, &Request::ShareList { channel_id }).await
         })
@@ -93,7 +93,7 @@ impl VoxNode {
             channel_id: digest(&room, "room id")?,
             selector,
         };
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { share_rows(&mut asking(&node)?, &req).await })
             .await
     }
@@ -110,7 +110,7 @@ impl VoxNode {
     pub async fn get(&self, room: String, entry: String) -> Result<String, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let entry = digest(&entry, "message id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { pull_on(&mut asking(&node)?, channel_id, entry).await })
             .await
     }
@@ -123,7 +123,7 @@ impl VoxNode {
     /// A malformed id, or the node's refusal.
     pub async fn pull_states(&self, room: String) -> Result<Vec<OfferPull>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             pull_states_on(&mut asking(&node)?, &Request::PullStates { channel_id }).await
         })
@@ -137,7 +137,7 @@ impl VoxNode {
     /// A malformed id, or more receipts than one reply holds.
     pub async fn pulled(&self, room: String) -> Result<Vec<PulledFile>, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { pulled_in(node.paths(), channel_id) })
             .await
     }
