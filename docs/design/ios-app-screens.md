@@ -276,6 +276,11 @@ remembered identity (IO-13, H-6), with no second Face ID prompt, at the screen t
 **Reused.** The unlock sheet's words (`RootView.swift`, "Unlock node …"). **New.** The privacy
 cover, the opening and syncing subtitles, and the no-member-online row line.
 
+Raising the cover also ends editing, so the keyboard and its candidate bar go away; no field takes
+focus back by itself when it comes down. The simulator journey cannot show the app switcher's
+snapshot, so the physical-iPhone spike (SP-3, H-22) is to check: with a sheet open and the
+predictive keyboard up, open the app switcher: the app's card shows the cover, no keyboard.
+
 ### S4. Rooms
 
 **Purpose.** The rooms this phone holds, as one chat list, the newest activity first, with what

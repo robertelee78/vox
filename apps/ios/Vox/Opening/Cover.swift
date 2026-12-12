@@ -19,7 +19,10 @@ struct Cover: View {
 
 /// The cover in a window of its own, above the app's window: a sheet, a menu or a confirmation
 /// dialog is presented over the app's views, so a cover drawn among them would sit under it. One
-/// window above them all covers every presentation, now and in any screen added later.
+/// window above them all covers every presentation, now and in any screen added later. The
+/// system keyboard is above every app window, so raising the cover also ends editing: the
+/// keyboard, and its candidate bar's text, go away, and no field takes focus back by itself when
+/// the cover comes down.
 @MainActor
 final class CoverWindow {
     private var window: UIWindow?
@@ -33,6 +36,7 @@ final class CoverWindow {
         }
         guard window == nil, let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first else { return }
+        for shown in scene.windows { shown.endEditing(true) }
         let window = UIWindow(windowScene: scene)
         window.windowLevel = .alert + 1
         let cover = UIHostingController(rootView: Cover())
