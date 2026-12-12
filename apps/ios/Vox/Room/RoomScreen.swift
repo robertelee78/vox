@@ -166,7 +166,10 @@ struct RoomScreen: View {
             // and so is where its file offers' pulls stand, which nothing tells of either.
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
+                // Not after the room left the screen, nor while the node is not open.
+                guard !Task.isCancelled, phone.phase == .open else { continue }
                 await readFooters()
+                guard !Task.isCancelled, phone.phase == .open else { continue }
                 await readPulls()
             }
         }

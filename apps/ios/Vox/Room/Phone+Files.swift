@@ -31,8 +31,8 @@ extension Phone {
     /// `re` (in its thread) when it is not empty. A copy is made inside the profile directory first,
     /// away from the screen's work, and that copy is served, only while Vox is open (IO-20).
     /// `scoped`: the picker's URL, whose access is asked for while it is copied. A copy that
-    /// finishes after the node stopped is deleted and not shared; cancelling the calling task stops
-    /// the copy.
+    /// finishes after the node stopped, or after the calling task was cancelled, is deleted and not
+    /// shared; cancelling the calling task also stops the copy.
     func share(_ picked: URL, scoped: Bool, in room: String, re: String, to: [String], note: String,
                urgent: Bool) async throws {
         let node = try open
@@ -55,7 +55,9 @@ extension Phone {
     private func share(_ copy: URL, node: VoxNode, generation: Int, in room: String, re: String,
                        to: [String], note: String, urgent: Bool) async throws {
         do {
-            // Copied while the node stopped: not shared from a later open.
+            // Cancelled, or copied while the node stopped: not shared from a later open. Checked
+            // last before the node's call, which cancelling cannot stop.
+            try Task.checkCancellation()
             guard generation == self.generation else { throw CancellationError() }
             _ = try await node.share(room: room, path: copy.path, to: to, note: note, re: re,
                                      urgent: urgent, count: 0, forSecs: 0)
@@ -166,20 +168,34 @@ extension Phone {
 
     /// Delete the copies under `<dataDir>/sharing` that no share record of the node names: their
     /// shares ended. Called before the node opens, when its records (`nodes/<node>/shares/*.json`,
-    /// each naming the path it serves) say every share it is to serve again.
+    /// each naming the path it serves) say every share it is to serve again. Only records all read
+    /// may say a copy is not named: a directory or record that cannot be read, or a record that
+    /// names no path, leaves every copy as it is.
     nonisolated static func reclaim(_ dataDir: URL) async {
         let fm = FileManager.default
-        guard let copies = try? fm.contentsOfDirectory(at: sharing(in: dataDir),
-                                                         includingPropertiesForKeys: nil) else { return }
-        let nodes = (try? fm.contentsOfDirectory(at: dataDir.appendingPathComponent("nodes"),
-                                                 includingPropertiesForKeys: nil)) ?? []
-        let records = nodes.flatMap { node in
-            ((try? fm.contentsOfDirectory(at: node.appendingPathComponent("shares"),
-                                          includingPropertiesForKeys: nil)) ?? [])
-                .filter { $0.pathExtension == "json" }
-                .compactMap { try? String(contentsOf: $0, encoding: .utf8) }
+        // What `dir` holds: nothing when it does not exist; nil when it cannot be read.
+        func listing(_ dir: URL) -> [URL]? {
+            do {
+                return try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            } catch CocoaError.fileReadNoSuchFile {
+                return []
+            } catch {
+                return nil
+            }
         }
-        for copy in copies where !records.contains(where: { $0.contains("/sharing/\(copy.lastPathComponent)/") }) {
+        guard let copies = listing(sharing(in: dataDir)), !copies.isEmpty,
+              let nodes = listing(dataDir.appendingPathComponent("nodes")) else { return }
+        var served: [String] = []
+        for node in nodes {
+            guard let records = listing(node.appendingPathComponent("shares")) else { return }
+            for record in records where record.pathExtension == "json" {
+                guard let data = try? Data(contentsOf: record),
+                      let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let path = fields["served"] as? String else { return }
+                served.append(path)
+            }
+        }
+        for copy in copies where !served.contains(where: { $0.contains("/sharing/\(copy.lastPathComponent)/") }) {
             try? fm.removeItem(at: copy)
         }
     }

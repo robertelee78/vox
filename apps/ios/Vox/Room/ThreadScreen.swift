@@ -108,10 +108,13 @@ struct ThreadScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: [phone.arrivals[room, default: 0], phone.generation]) { await read() }
         .task(id: phone.generation) {
-            // Read records arrive with no callback: the words are read again every two seconds.
+            // Read records arrive with no callback: the words are read again every two seconds,
+            // only while the thread is on the screen and the node is open.
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, phone.phase == .open else { continue }
                 await readFooters()
+                guard !Task.isCancelled, phone.phase == .open else { continue }
                 await readPulls()
             }
         }

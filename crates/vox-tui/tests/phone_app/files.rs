@@ -37,6 +37,11 @@
 //!    the app container), the thread, opened from General, shows its card offering Quick Look.
 //! 7. **Who pulled the phone's share** (F-7; S26): after the daemon pulled the phone's file in
 //!    (3), the phone's own card, its room opened again, says "pulled by studio".
+//! 8. **An image too large to draw is said so** (F-9; ADR-057 H-29): the daemon shares a 5000 ×
+//!    5000 PNG of one grey, small in bytes, which it announces as an image with its thumbnail
+//!    (that it does not is PRODUCT (staging)); the phone's node pulls it; the person opens it
+//!    full screen and the app says it cannot draw it (`image-unreadable`), not an image decoded
+//!    past its bounds of 4096 pixels a side and 16 million in all (`image-viewer`).
 //!
 //! Attribution: the app ending, a wrong value on its screen or in its files, or a refusal where
 //! none is due, is PRODUCT. A wait that ends with the app running and nothing completed is
@@ -54,7 +59,8 @@
 //! pulled without asking the node, so the app's files hold no copy; (2) the viewer draws a 320
 //! pixel crop of the copy; (3) Share posts nothing; (4) the card drops the node's reason; (5) the
 //! size is converted to `Int64` unchecked; (6) the thread passes its cards no pull state; (7) the
-//! card leaves out who pulled it.
+//! card leaves out who pulled it; (8) the image bounds are raised to 8192 pixels a side and 64
+//! million in all.
 //!
 //! Known (reported for its owner, not this leg's): for a share its sharer stopped, the phone's
 //! node gives the transfer's socket error ("reading the reply: Connection reset by peer") where
@@ -128,6 +134,33 @@ pub fn a_person_shares_and_opens_files(
     );
     app.tap("image-close", "(2) Done");
     eprintln!("(2) the daemon's image, pulled by the node and opened: {drawn:?}");
+
+    // (8) A member's image small in bytes but over the pixels the app draws: opened full screen,
+    // the app says it cannot draw it.
+    let vast = dir.join("vast.png");
+    image::GrayImage::from_pixel(5000, 5000, image::Luma([128]))
+        .save(&vast)
+        .expect("APPARATUS: could not write the PNG");
+    let entry = daemon_shares(d, room, &vast, None, "too many pixels");
+    let rows = d.rows_until(room, &["too many pixels"]);
+    let announced = &row(&rows, "too many pixels")["envelope"]["data"]["image"];
+    assert!(
+        announced["width"] == 5000 && announced["height"] == 5000,
+        "PRODUCT (staging): the daemon's share of a 5000 by 5000 PNG announces no such image: \
+         {announced}"
+    );
+    app.tap(&format!("image-open-{entry}"), "(8) the pulled image");
+    let (seen, said) = app.first(
+        &["image-unreadable", "image-viewer"],
+        "(8) the image full screen",
+    );
+    assert!(
+        seen == "image-unreadable",
+        "PRODUCT (8): the daemon's 5000 by 5000 image, over the 4096 pixels a side the app draws, \
+         opened from its card, is drawn as {seen} ({said:?}), not said unreadable"
+    );
+    app.tap("image-close", "(8) Done");
+    eprintln!("(8) the daemon's 5000 by 5000 image, opened: {seen} ({said:?})");
 
     // (5) An announcement of the largest size a share can say, addressed to the daemon's node so
     // that the phone's node leaves it be.
