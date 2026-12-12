@@ -332,7 +332,7 @@ struct Ask {
     /// `serverRequest/resolved` arrived; for an approval the outcome waits for its item.
     resolved: bool,
     receiver: Option<oneshot::Receiver<Given>>,
-    /// Serialized metadata plus one reserved native command, bounded before admission.
+    /// Serialized request metadata, bounded before admission.
     bytes: usize,
 }
 
@@ -1199,8 +1199,7 @@ impl Conn {
             .saturating_add(thread.len())
             .saturating_add(method.len())
             .saturating_add(rpc.to_string().len())
-            .saturating_add(params.to_string().len())
-            .saturating_add(MAX_COMMAND_BYTES);
+            .saturating_add(params.to_string().len());
         let retained: usize = self.asks.values().map(|ask| ask.bytes).sum();
         if r.is_empty()
             || r.len() > MAX_ID_BYTES
@@ -1259,8 +1258,8 @@ impl Conn {
 
     /// A written answer is still waiting for Codex's resolution; a failed write is uncertain.
     async fn answer(&mut self, ws: &mut Ws, r: &str, given: Given) {
-        // Admission reserved one command's answer bytes; the sink checked this exact encoding
-        // before consuming its waiter. The asynchronous write can still have an unknown outcome.
+        // The sink checked this exact encoding before consuming its waiter.
+        // The asynchronous write can still have an unknown outcome.
         let Some(ask) = self.asks.get_mut(r) else {
             return;
         };

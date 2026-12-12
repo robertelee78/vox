@@ -507,7 +507,6 @@ impl Follow {
     fn answer_call(&mut self, request: &str, given: Given) -> Option<String> {
         self.asks.get(request)?;
         let m = permission_body(request, &given)?;
-        // One native command was reserved when the request was admitted.
         // Its result is OpenCode's `permission.replied`, not this call's.
         let (reply, _) = oneshot::channel();
         self.call(m, reply, String::new())
@@ -590,10 +589,10 @@ impl Follow {
         );
         let mut entry = self.envelope(&self.session, "notice", None);
         entry.insert(
-            "summary".into(),
+            "text".into(),
             json!(format!("OpenCode observation stopped: {why}")),
         );
-        self.post(split(entry, "summary")).await;
+        self.post(split(entry, "text")).await;
         self.failed = true;
     }
 
@@ -1005,10 +1004,11 @@ impl Follow {
         if self.asks.contains_key(&id) {
             return;
         }
-        let used = self.asks.keys().fold(0usize, |n, id| {
-            n.saturating_add(id.len()).saturating_add(MAX_COMMAND_BYTES)
-        });
-        let added = id.len().saturating_add(MAX_COMMAND_BYTES);
+        let used = self
+            .asks
+            .keys()
+            .fold(0usize, |n, id| n.saturating_add(id.len()));
+        let added = id.len();
         if self.asks.len() >= MAX_ASKS
             || added > MAX_ASK_BYTES.saturating_sub(used)
             || entry.len() > MAX_LINE
