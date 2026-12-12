@@ -196,6 +196,33 @@ written again from its start.
 - **D-1.3 Out-of-order arrival is an insertion.** A record that arrives with a position before
   the view's newest MUST be inserted at its place, not answered by a rebuild.
 
+**v0.5.0 amendment (#1670, 2026-12-10): the author's recorded display order.** The
+[decider's ruling](https://github.com/robertelee78/vox/issues/1670#issuecomment-7604322588)
+amends D-1.1's arrival boundary and the arrival-order dependency scopes above. Session page
+selectors, visible multipart joins, drive/result predecessors, latest-only outcomes and OMP
+resets MUST use recorded creation time, body sequence and an immutable authenticated-entry
+tie-breaker. Pending multipart joins use that same order. Late key delivery and IO-26 recovery
+are insertions at that position, not appends to the displayed transcript. Counts and byte
+weights remain counted-tree prefix sums; physical arrivals remain body and retention
+locators. Public entry-hash cursors resolve through the retained immutable fact.
+
+The derived form MUST identify its ordering truthfully. Its transition uses D-2's existing
+bounded source-arrival walk and atomic root publication; each copied fact is inserted at its
+recorded display position, including the related dependency selectors. The published old
+form remains readable as that form, marked catching up, until the switch. Canonical records,
+retention, read entitlement, public cursors and producer clock policy are unchanged. No new
+wire format or second transcript engine is authorized.
+
+The existing unused raw `ActivityCreated` tree is reused as the bounded recorded-order
+suffix-to-physical-arrival locator: counted leaves must retain their byte weights, and
+dependency joins retain their origin locators. Its fixed-size keys use creation time,
+sequence and 128 authenticated hash bits; admission checks the full canonical hash and
+refuses a distinct fact with the same suffix, never falling back to local arrival. Each
+bounded copied fact replaces its old raw-created locator in the same transaction; published
+old selectors do not consult that tree. Each retention removal deletes both locator forms
+with the fact. The existing root switch publishes only the completed new selectors, and
+their stored form identifies the ordering; no navigation registry or new tree is introduced.
+
 ### D-2. A rebuild is a migration, and it converges
 
 A whole pass over a view's source remains only for a change of stored format and for repair

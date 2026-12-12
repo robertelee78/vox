@@ -27,7 +27,7 @@ pub(super) enum ActivityTree {
     PendingJoin,
     RoomPending,
     PendingCount,
-    /// Repairs of a scope carried over steps: the scope's position, the kind last (D-1.2).
+    /// Repairs at exact selector positions; the value holds the kinds owed (D-1.2).
     Repairs,
 }
 pub(super) const ACTIVITY_TREES: usize = 19;
@@ -77,6 +77,10 @@ pub(super) mod legacy {
 #[derive(Clone)]
 pub(super) enum Roots {
     Counted([u64; ACTIVITY_TREES]),
+    /// Counted selectors keyed by local arrival, retained only until the order switch.
+    Arrival([u64; 19]),
+    /// Abandoned old-form work and retired roots, owned only by cleanup.
+    Discard(Vec<u64>),
     /// The stored-rank form, kept as it was until the switch (ADR-056 D-2).
     Legacy([u64; legacy::TREES]),
 }
@@ -84,6 +88,8 @@ impl Roots {
     pub fn all(&self) -> &[u64] {
         match self {
             Self::Counted(roots) => roots,
+            Self::Arrival(roots) => roots,
+            Self::Discard(roots) => roots,
             Self::Legacy(roots) => roots,
         }
     }
@@ -124,6 +130,8 @@ impl Default for ActivityState {
 fn put_roots(e: &mut Encoder, roots: &Roots) {
     let (tag, all) = match roots {
         Roots::Counted(roots) => (0, &roots[..]),
+        Roots::Arrival(roots) => (2, &roots[..]),
+        Roots::Discard(roots) => (3, &roots[..]),
         Roots::Legacy(roots) => (1, &roots[..]),
     };
     e.array(2).uint(tag).array(all.len());
@@ -166,7 +174,7 @@ impl ActivityState {
         Ok(())
     }
     pub fn put(&self, e: &mut Encoder) {
-        e.array(7).uint(4);
+        e.array(7).uint(5);
         put_roots(e, &self.published);
         e.uint(self.applied)
             .uint(self.invalidated)
@@ -197,36 +205,64 @@ impl ActivityState {
             }
             Ok(roots)
         };
+        let arity = d.array()?;
+        let version = if arity == 7 { d.uint()? } else { 0 };
         let roots = |d: &mut Decoder<'_>| -> Result<Roots> {
             if d.array()? != 2 {
                 return Err(invalid());
             }
             Ok(match d.uint()? {
-                0 => Roots::Counted(
+                0 if version == 4 => {
+                    Roots::Arrival(fixed(d, 19)?.try_into().map_err(|_| invalid())?)
+                }
+                0 if version == 5 => Roots::Counted(
                     fixed(d, ACTIVITY_TREES)?
                         .try_into()
                         .map_err(|_| invalid())?,
                 ),
+                2 if version == 5 => {
+                    Roots::Arrival(fixed(d, 19)?.try_into().map_err(|_| invalid())?)
+                }
+                3 if version == 5 => {
+                    let n = d.array()?;
+                    if n > 70 {
+                        return Err(invalid());
+                    }
+                    let mut all = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let root = d.uint()?;
+                        if root >= next {
+                            return Err(invalid());
+                        }
+                        all.push(root);
+                    }
+                    Roots::Discard(all)
+                }
                 1 => Roots::Legacy(fixed(d, legacy::TREES)?.try_into().map_err(|_| invalid())?),
                 _ => return Err(invalid()),
             })
         };
-        let arity = d.array()?;
-        let version = if arity == 7 { d.uint()? } else { 0 };
-        if arity == 7 && version == 4 {
+        if arity == 7 && matches!(version, 4 | 5) {
             let published = roots(d)?;
+            if matches!(published, Roots::Discard(_)) {
+                return Err(invalid());
+            }
             let applied = d.uint()?;
             let invalidated = d.uint()?;
+            let mut abandoned = Vec::new();
             let pass = match d.array()? {
                 0 => None,
                 1 => {
-                    let Roots::Counted(roots) = roots(d)? else {
-                        return Err(invalid());
-                    };
-                    Some(Pass {
-                        roots,
-                        after: d.uint()?,
-                    })
+                    let copy = roots(d)?;
+                    let after = d.uint()?;
+                    match copy {
+                        Roots::Counted(roots) if version == 5 => Some(Pass { roots, after }),
+                        Roots::Arrival(roots) if version == 4 => {
+                            abandoned.extend(roots);
+                            None
+                        }
+                        _ => return Err(invalid()),
+                    }
                 }
                 _ => return Err(invalid()),
             };
@@ -236,7 +272,26 @@ impl ActivityState {
                 _ => return Err(invalid()),
             };
             let waiting = super::waiting::State::read(d, next)?;
-            if matches!(published, Roots::Legacy(_)) && pass.is_none() {
+            if version == 4 && matches!(published, Roots::Legacy(_)) && abandoned.is_empty() {
+                return Err(invalid());
+            }
+            if version == 4 {
+                if let Some(retired) = retired {
+                    abandoned.extend_from_slice(retired.all());
+                }
+                let mut state = Self {
+                    published,
+                    applied,
+                    invalidated,
+                    pass: None,
+                    retired: (!abandoned.is_empty()).then_some(Roots::Discard(abandoned)),
+                    waiting,
+                };
+                state.begin_pass();
+                state.bump()?;
+                return Ok(state);
+            }
+            if !matches!(published, Roots::Counted(_)) && pass.is_none() {
                 return Err(invalid());
             }
             return Ok(Self {
