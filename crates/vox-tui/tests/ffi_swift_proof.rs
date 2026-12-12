@@ -571,22 +571,21 @@ impl Daemon {
 
     /// A room this daemon's node creates, and its link.
     fn room(&self) -> (String, String) {
+        self.room_named("calls")
+    }
+
+    /// A room it makes named `name`, with the passphrase "room passphrase": its id and its link.
+    fn room_named(&self, name: &str) -> (String, String) {
         self.run(
-            &[
-                "room",
-                "create",
-                "--passphrase-file",
-                "-",
-                "--name",
-                "calls",
-            ],
+            &["room", "create", "--passphrase-file", "-", "--name", name],
             "room passphrase\n",
         );
-        let room = self
-            .run(&["room", "list"], "")
-            .split_whitespace()
-            .next()
-            .unwrap()
+        let list = self.run(&["room", "list"], "");
+        let room = list
+            .lines()
+            .find(|l| l.split_whitespace().nth(1) == Some(name))
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap_or_else(|| panic!("PRODUCT (staging): `vox room list` lacks {name}: {list}"))
             .to_owned();
         let link = self.run(&["room", "link", &room], "").trim().to_owned();
         (room, link)
@@ -2486,23 +2485,8 @@ fn a_swift_app_runs_the_room_menu_from_its_embedded_node() {
 
     // (6) Leaving, each in a room of the daemon's. The room is gone from the leaving node at
     // once (RL-8.1a); the daemon's roster dropping it is a wait only (see the test's doc).
-    let d_room = |name: &str| {
-        d.run(
-            &["room", "create", "--passphrase-file", "-", "--name", name],
-            "room passphrase\n",
-        );
-        let list = d.run(&["room", "list"], "");
-        let short = list
-            .lines()
-            .find(|l| l.split_whitespace().nth(1) == Some(name))
-            .and_then(|l| l.split_whitespace().next())
-            .unwrap_or_else(|| panic!("PRODUCT (staging): `vox room list` lacks {name}: {list}"))
-            .to_owned();
-        let link = d.run(&["room", "link", &short], "").trim().to_owned();
-        (short, link)
-    };
-    let (alone, alone_link) = d_room("leave-one");
-    let (every, every_link) = d_room("leave-every");
+    let (alone, alone_link) = d.room_named("leave-one");
+    let (every, every_link) = d.room_named("leave-every");
     let alone_id = fp(app.ok(&format!("join member {alone_link}"), "joining"));
     let every_id = fp(app.ok(&format!("join leaver {every_link}"), "joining"));
     for (short, node) in [(&alone, &member), (&every, &leaver)] {
@@ -6213,8 +6197,8 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
 
     // ADR-057 H-33: the fingerprint's QR code, and a room link and a fingerprint scanned
-    // (`phone_app/qr.rs`), against this journey's first daemon and its room.
-    qr::a_person_shows_and_scans_qr_codes(&mut app, &watch, &again, &d, &room, &link);
+    // (`phone_app/qr.rs`), against this journey's first daemon.
+    qr::a_person_shows_and_scans_qr_codes(&mut app, &watch, &again, &d);
 }
 
 #[test]

@@ -1,9 +1,8 @@
 //! ADR-057 H-33 (#1658) — **a person shows the phone's fingerprint as a QR code, scans a room link
 //! to join and scans a fingerprint to compare it** (IO-23; screens S5, S9, S10, S28 of
 //! `docs/design/ios-app-screens.md`): one leg of the iPhone app's journey, driven through the
-//! app's screen, against the journey's first scratch `vox daemon` and its room, which the phone's
-//! node made after the erase has not joined. The journey calls it after H-7's leg, the app in a
-//! room.
+//! app's screen, against the journey's first scratch `vox daemon`, in a room it makes for this
+//! leg. The journey calls it after H-7's leg, the app in a room.
 //!
 //! The simulator gives the app no camera. The scanner (S28) then says so and offers a field to
 //! paste or type into, whose Use goes through the same `read` a code the camera saw goes through
@@ -40,15 +39,16 @@
 use super::{said, until_shown, Daemon, PhoneApp, Watch, TIMEOUT};
 
 /// The leg. `app` is in a room; `phone_fp` is the phone's node; `d` the journey's first daemon,
-/// running in `watch`, whose room `room` has the link `link` and the passphrase "room passphrase".
+/// running in `watch`. The room joined by a scan is one `d` makes here, "scans": the phone already
+/// holds a room named "calls", and a node holds one room of a name.
 pub fn a_person_shows_and_scans_qr_codes(
     app: &mut PhoneApp,
     watch: &Watch,
     phone_fp: &str,
     d: &Daemon,
-    room: &str,
-    link: &str,
 ) {
+    let (room, link) = d.room_named("scans");
+
     // (1) You's QR code.
     app.act("back");
     app.tap("you-button", "(1) You");
@@ -78,7 +78,7 @@ pub fn a_person_shows_and_scans_qr_codes(
     app.tap("join-scan", "(2) Scan");
     let (shown, words) = app.first(&["scan-no-camera", "scan-camera-off"], "(2) the scanner");
     eprintln!("(2) the scanner, with no camera to read: {shown}: {words:?}");
-    scan(app, link, "(2)");
+    scan(app, &link, "(2)");
     let filled = app.value("join-link", "(2) the link field");
     assert_eq!(
         filled, link,
@@ -94,7 +94,7 @@ pub fn a_person_shows_and_scans_qr_codes(
     until_shown(
         watch,
         "the daemon's roster naming the phone's node after the scanned join",
-        || said(d, &["room", "roster", room]),
+        || said(d, &["room", "roster", &room]),
         |(ok, out, _)| *ok && out.contains(phone_fp),
     );
     eprintln!("(2) joined the daemon's room from the scanned link; its roster names the phone");
