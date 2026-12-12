@@ -48,6 +48,12 @@ does; the phone joins rooms one at a time and has the Mac's Room menu.* *(Amende
   *(Corrected 2026-12-11, not a ruling and no decision changed: two statements of amendment 3 are
   made true to the code, IO-13's order of the computer vault and the node's unlock, and the
   removal's one evict-or-keep choice for all the rooms it lists; each place is marked.)*
+  *(Amended 2026-12-12, amendment 4, recording the decider's answers of that day on a question
+  form and in his typed words, and one review finding: one TestFlight upload, so no separate chat
+  beta build (IO-8, IO-19, H-21, H-25); the app's identifier `us.vox.app` and its icon from the Vox
+  mark (IO-7); export compliance changes nothing in Vox's cryptography (IO-7); the local-network
+  usage description and what H-22 is to record (IO-14, SP-3, H-22). The text was not put to him.
+  All in the section "Amendment 4"; each amended place is marked. Nothing is built.)*
 - **Release**: v0.5.0. "one of the biggest wants that I have for v0.5.0 is iOS app" (the decider,
   2026-12-07).
 - **Tags**: ios, app, embedded-node, sessions, drive, anchors, files *(Amended, amendment 1.)*
@@ -126,6 +132,11 @@ are not additional rulings of his.
   is chosen without him (his form choice).
   *(Amended, amendment 1:)* the privacy information MUST state that the app uses no remote push
   and no background refresh and sends no device token to anyone (IO-10, IO-11).
+  *(Amended, amendment 4:)* there is one TestFlight upload for v0.5.0 (IO-19). The app's
+  identifier is `us.vox.app`, the same as the Mac app's (the option he chose). Its icon is to be
+  made from the Vox mark and shown to him for approval; it is not yet approved. Nothing in Vox's
+  cryptography changes for App Store paperwork, and the export-compliance answer in App Store
+  Connect remains his to give (Amendment 4 (a) item 4).
 - **IO-8. Proof and release.** This is a scoped amendment to ADR-018 §9.1: the real iOS simulator
   app, including its embedded node, is a product participant. The final-v0.5.0 blocking on-demand release journey MUST drive its actual UI/accessibility against a real scratch daemon from the same
   commit, not an FFI harness. It MUST show joining and reading a room, posting and answering an ask,
@@ -146,7 +157,8 @@ are not additional rulings of his.
   no separate receipt system or per-build physical-device gate.
   The early chat beta is distinct from final v0.5.0, which includes Sessions. The earlier chat beta
   does not wait for Session features or a Session-approval proof; its evidence covers the features
-  it offers. ADR-052 RG-15
+  it offers. *(Amended, amendment 4: no separate chat-beta build is uploaded; the one upload is
+  made from the commit the extended journey (H-24) proves.)* ADR-052 RG-15
   supersedes ADR-045's fleet, not the other way around.
 - **IO-9. Not in v0.5.0.** Calls ("0.5.0 won't have voice calls .. maybe in v0.5.1 or later") and
   search ("push to v0.5.1"). Android is not a v0.5.0 platform (PRD-001 R31).
@@ -204,7 +216,11 @@ are not additional rulings of his.
   (ADR-029 SC-2a).
 - **IO-14. No nearby search.** The iOS configuration MUST disable custom nearby multicast, not
   merely hide its UI. The phone uses links and anchors; v0.5.0 does not request the multicast
-  entitlement. Mapping discovery is separately nonfatal under IO-4.
+  entitlement. Mapping discovery is separately nonfatal under IO-4. The app is to carry
+  `NSLocalNetworkUsageDescription` ("Vox connects directly to your other computers and to room
+  members on this network."), because the node dials peers' LAN addresses over UDP, which iOS
+  gates behind the local-network permission (Apple TN3179) *(amended, amendment 4: a recorded
+  review finding, not a ruling of the decider's)*.
 - **IO-15. The lowest iOS version is 27** ("I run 27+"). The app, any extension, Rust build and
   provisioning floors MUST match; older devices are intentionally excluded. Required SDK,
   simulator and physical-device availability MUST be identified before implementation is ready.
@@ -246,7 +262,9 @@ are not additional rulings of his.
   rooms (IO-21).
 - **IO-19. Chat first.** *(Amended, amendment 1.)* The first TestFlight build is to have rooms,
   reading, posting, and asks and answers (push removed; no alerts, IO-10). Files, the Room menu,
-  light and dark, and QR follow before final v0.5.0 (the option he chose). Final v0.5.0
+  light and dark, and QR follow before final v0.5.0 (the option he chose). *(Amended, amendment
+  4: no first TestFlight build is uploaded. There is one upload, made once the Room menu and
+  Sessions are in and the extended journey (H-24) is green; the build order stands.)* Final v0.5.0
   MUST also provide only these phone Session controls: approve or reject, answer, type a prompt,
   interrupt, and read the transcript (form choice). A prompt that begins with "/" is sent as
   typed, and the harness may run it as a command (the option he chose); the phone has no
@@ -387,7 +405,13 @@ No new room store for a headless anchor is proposed.
   processed app size, peak and steady RSS, unlock and catch-up responsiveness, battery and thermal
   observations, and a large Session turn. Also observe that no local-network permission prompt
   appears on first launch, join and use, including when a peer's LAN address is dialled; the
-  simulator cannot show whether iOS would ask (Apple TN3179) *(amended, amendment 1)*. Record
+  simulator cannot show whether iOS would ask (Apple TN3179) *(amended, amendment 1)*. *(Amended,
+  amendment 4, a recorded review finding, not a ruling of the decider's: the sentence "Also observe
+  that no local-network permission prompt appears on first launch, join and use, including when a
+  peer's LAN address is dialled" is replaced by: record whether iOS asks for local-network
+  permission and with what words, and what the app says for a LAN peer when the person refuses and
+  when the person allows; a raw socket error shown when the person refuses is a defect to be filed;
+  IO-14.)* Record
   results, not an invented threshold.
 - **SP-4. Performed: a member that was away reads on its return** *(amended, amendment 1)*. Run
   2026-12-08 with this staging: a member admitted and trusted had its daemon stopped when a
@@ -435,6 +459,8 @@ rewritten; H-11, H-12, H-13 and H-23 are removed and keep their numbers; H-27 to
 *(Amended, amendment 2: H-6, H-7, H-9, H-14, H-16 and H-18 are rewritten.)*
 *(Amended, amendment 3: part 4 is renamed from "A computer delegates to the phone"; H-6, H-14, H-15,
 H-22 and H-24 are rewritten; H-16 is withdrawn and keeps its number; H-35 to H-37 are added.)*
+*(Amended, amendment 4: H-21, H-22 and H-25 are rewritten; the chat beta of parts 1 to 3 is a
+stage of the build, not an upload.)*
 
 The work is cut by what a person can use at the end of each part. The order below is the build
 order (IO-19): parts 1 to 3 make the chat beta, parts 4 and 5 complete v0.5.0, and part 6 runs
@@ -489,11 +515,11 @@ option he chose, IO-19). Each line is one piece of work; its requirement is the 
 ### 6. Proof and delivery
 
 - **H-20.** A simulator journey drives the chat beta's app against a real scratch daemon, with a mutant for each claim (IO-8).
-- **H-21.** The chat beta reaches testers through a public TestFlight link, after signing, upload, the export-compliance answer and Apple's beta review (IO-7).
-- **H-22.** One physical iPhone spike, SP-3, is to report cellular through the public anchor, network moves, lock and unlock, NAT64, that no local-network prompt appears, scanning a Mac's pairing code (H-37) *(amended, amendment 3)*, and the app's size, memory and battery cost (IO-8).
+- **H-21.** The submission path for the one TestFlight upload: signing, upload from the commit the extended journey (H-24) proves, the export-compliance answer and Apple's beta review; it is the same upload as H-25's (IO-7) *(amended, amendment 4: it said "The chat beta reaches testers through a public TestFlight link, after signing, upload, the export-compliance answer and Apple's beta review")*.
+- **H-22.** One physical iPhone spike, SP-3, is to report cellular through the public anchor, network moves, lock and unlock, NAT64, whether iOS asks for local-network permission and with what words, and what the app says for a LAN peer when the person refuses and when the person allows *(amended, amendment 4, a recorded review finding: it said "that no local-network prompt appears")*, scanning a Mac's pairing code (H-37) *(amended, amendment 3)*, and the app's size, memory and battery cost (IO-8).
 - **H-23.** Removed by amendment 1: no Apple push (IO-10).
 - **H-24.** The simulator journey is extended to Sessions and computers: through the app's UI it pairs with a scratch daemon's computer, shows the group in My Computers, approves an agent Session's step, cancels a pending pairing, removes a second computer choosing evict *(corrected 2026-12-11)*, and retires after being removed; it blocks final v0.5.0 (IO-8, IO-17).
-- **H-25.** Final v0.5.0, with Sessions, reaches testers through TestFlight (IO-7, IO-19).
+- **H-25.** Final v0.5.0, with Sessions, reaches testers through TestFlight, by H-21's upload (IO-7, IO-19) *(amended, amendment 4)*.
 - **H-26.** The scoped changes to the existing ADRs are to be applied as listed in the amendment table, without widening the selected phone policies (IO-2, IO-7, IO-8, IO-17, IO-19, IO-20, IO-21, IO-22, IO-23, IO-24, IO-25).
 
 ## What is deliberately not designed here
@@ -953,3 +979,75 @@ spike's words are quoted where it observed them.
     so the phone's scan rests on review plus the physical iPhone spike (H-22, SP-3), which is run
     and reported; that spike is not a gate. Pairing by paste is proved in H-24.
   - Depends on: H-15, H-33.
+
+## Amendment 4 (2026-12-12): one TestFlight upload, and three recorded decisions
+
+*(Added 2026-12-12, amendment 4, from the decider's answers of 2026-12-12 on a question form and
+in his typed words, and from one review finding. Where he typed words they are quoted; otherwise
+the option he chose is described. The text was not put to him. Nothing is built.)* Each amended
+place is marked where it stands.
+
+### (a) What was decided
+
+1. **One TestFlight upload.** Asked which build goes to TestFlight first, the option he chose:
+   "One upload: skip the separate chat beta; upload once the Room menu and Sessions are in and the
+   final journey is green". So IO-19's separate early chat-beta build is not made. H-21 (the
+   submission path: signing, upload, the export-compliance answer, Apple's beta review) and H-25
+   (final v0.5.0 on TestFlight) are met by the same upload, made from the commit the extended
+   journey (H-24) proves. H-20, the chat beta's simulator journey, is unchanged and remains the
+   proof that the installed app is the app under proof. H-21 is to wait for H-24 and H-31, as
+   H-25 does.
+2. **The app's identifier.** The option he chose: "Keep us.vox.app, the same as the Mac app". The
+   iPhone app's identifier is `us.vox.app`.
+3. **The icon.** He typed: "/opt/voxlucis.us has images -- Ithink we can turn one into the app
+   icon?". The only image there is `public/favicon.svg`, the Vox mark on its `#0c0d0f` plate. The
+   iPhone icon is to be made from the Vox mark and shown to him for approval; it is not yet
+   approved.
+4. **Export compliance.** He typed: "I have no idea what this is talking about but we want to use
+   the strong post quantum encryption where it is appropriate I don't want to weaken my standards
+   for any bullshit reasons". Nothing in Vox's cryptography changes for App Store paperwork. The
+   answer in App Store Connect remains his to give, and it is to be explained to him plainly.
+5. **A review finding, not yet landed, and not a ruling of the decider's.** An independent review
+   of the TestFlight preparation found that the node dials LAN addresses over UDP (room-link
+   endpoints keep them; `ConnectionManager::connect_to`), which Apple TN3179 places under
+   local-network privacy, so a prompt is to be expected and App Review requires the usage string.
+   The app is to carry `NSLocalNetworkUsageDescription`, worded on pull request #1736 "Vox connects
+   directly to your other computers and to room members on this network." (IO-14). SP-3's sentence
+   "Also observe that no local-network permission prompt appears on first launch, join and use,
+   including when a peer's LAN address is dialled" is replaced: the physical iPhone run (H-22,
+   SP-3) is to record whether iOS asks and with what words, and what the app says for a LAN peer
+   when the person refuses and when the person allows. A raw socket error shown when the person
+   refuses is a defect to be filed.
+
+### (b) The rules
+
+IO-7, IO-8, IO-14, IO-19 and SP-3 are amended; H-21, H-22 and H-25 are rewritten. Nothing else
+changes.
+
+### (c) H-21's text, for the tracker
+
+Each superseded sentence of H-21's story, with its replacement:
+
+- Why: "IO-7, IO-19: public TestFlight, subject to Apple's beta review; the first build is the chat
+  beta." becomes "IO-7, IO-19 as amended by amendment 4: one public TestFlight upload, subject to
+  Apple's beta review; it is the same upload as H-25's."
+- What: "A person with an iPhone on iOS 27 installs the Vox chat beta from a public TestFlight
+  link: rooms, reading, posting, and asks and answers." becomes "A person with an iPhone on iOS 27
+  installs Vox v0.5.0 from a public TestFlight link."
+- Acceptance: "The app is signed and provisioned with the decider's Apple Developer account and
+  uploaded to App Store Connect from the commit H-20 proved." becomes "The app is signed and
+  provisioned with the decider's Apple Developer account and uploaded to App Store Connect once,
+  from the commit the extended journey (H-24) proved; this is H-25's upload."
+- Acceptance: "The build carries what IO-19 names for the first build: rooms, reading, posting,
+  and asks and answers, with no alerts; files, the Room menu, light and dark, and QR follow before
+  final v0.5.0." becomes "The build is the final v0.5.0 build that H-25 describes; no earlier
+  chat-beta build is uploaded."
+- Acceptance, added: "The export-compliance answer is the decider's to give; nothing in Vox's
+  cryptography changes for it."
+- Depends on: H-20 becomes H-20, H-24 and H-31.
+
+### (d) What it costs
+
+1. **Testers get nothing before final v0.5.0**: the first TestFlight build waits for the Room menu,
+   Sessions and the extended journey.
+2. **Apple's beta review is met once, late**: anything it asks for is found with the final build.
