@@ -4063,6 +4063,12 @@ impl Computer {
             })
     }
 
+    /// The node saved as this computer's personal node, if one is.
+    #[must_use]
+    pub fn selected(&self) -> Option<Digest32> {
+        lock(&self.state).selected
+    }
+
     /// The policy replaces a covered individual entry, including stronger drive. Aliases remain
     /// local metadata. Callers use `None` only when this pair is outside computer mode.
     pub fn capability(

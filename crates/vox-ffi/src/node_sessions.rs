@@ -37,7 +37,7 @@ impl VoxNode {
             .as_deref()
             .map(|id| digest(id, "Session opening"))
             .transpose()?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(
             async move { open_sessions_page(&mut asking(&node)?, channel_id, after).await },
         )
@@ -87,7 +87,7 @@ impl VoxNode {
     ) -> Result<FfiSessionRead, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let author = input_fingerprint(&node)?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             session_read_page(&mut asking(&node)?, channel_id, author, &session_id, before).await
         })
