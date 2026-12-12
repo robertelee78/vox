@@ -42,14 +42,13 @@ chosen without him (IO-7).
    **What this Mac already has** (looked at read-only on 2026-12-12, by name only): an App Store
    Connect API key file (`AuthKey_<Key ID>.p8`) in `~/.private_keys`. The Developer ID
    certificates and keys beside it sign the Mac app outside the App Store; they cannot sign an
-   iPhone app. Still needed for the iPhone upload:
-   - the team's **Issuer ID**, which pairs with that key (App Store Connect, Users and Access,
-     Integrations), and the key's role (Admin, above); or Xcode signed in with his Apple Account
-     instead;
-   - an **Apple Distribution certificate** and an **App Store provisioning profile for
-     `us.vox.app`**: automatic signing makes both during `--export` or `--upload` when the key has
-     the Admin role, or as the signed-in Account Holder;
-   - **the app record** in App Store Connect (item 3).
+   iPhone app.
+
+   **Done on 2026-12-12:** the decider chose to sign with his Xcode-signed-in account, and
+   `--export --version 0.5.0 --build 1` at source commit `266213dbb` signed and exported the app
+   on this Mac (not uploaded). That registered the App ID `us.vox.app` and made the App Store
+   profile ("iOS Team Store Provisioning Profile"). What remains is the app record in App Store
+   Connect (item 3) and his go for `--upload` from the commit H-24 proves.
 3. **What is per app: the App ID and the app record**, made once. In Certificates, Identifiers &
    Profiles, an explicit App ID for **`us.vox.app`** (kept by his choice of 2026-12-12; the Mac
    app's identifier too), with no capability added: the app uses no push, no background mode, no
@@ -328,3 +327,12 @@ log.
    and the review contact.
 4. **Privacy**: a page for the Privacy Policy URL if App Store Connect asks for one, and his word
    that his anchor keeps no record of the phones it relays, before answering Data Not Collected.
+
+## 7. Troubleshooting
+
+- **`error: exportArchive Copy failed`, EXPORT FAILED** (after provisioning succeeded). Xcode's
+  distribution step copies with `/usr/bin/rsync`, which starts its other side by name from
+  `PATH`; with Homebrew's rsync first in `PATH`, that side refuses Apple's options
+  (`IDEDistributionPipeline.log`: "rsync: on remote machine: --extended-attributes: unknown
+  option … [server=3.5.1]"). Seen on this Mac on 2026-12-12; the script now runs the export and
+  the upload with `/usr/bin` first in `PATH`.
