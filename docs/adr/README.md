@@ -68,6 +68,11 @@ primitive) precedes ADR-007 (consent, which is stored on the log) in build order
 | [056](ADR-056-derived-state-follows-the-log-and-work-names-what-it-waits-for.md) | Derived State Follows the Log, and Work Names What It Waits For (a view is changed by the change and never written again from its start; ranks are summed in the tree; a rebuild is a migration that does not restart; no write waits for a view; a view that is behind says so; expiry refuses at the deadline and cleans up within a minute; parked work is resumed by what it waits for) — accepted and built for v0.4.43 | 018, 037, 044, 047, 052, 053 |
 | [057](ADR-057-the-ios-app.md) | The iOS App (Accepted 2026-12-07, not built: independent phone node; computer-to-phone agent delegation; TestFlight chat then Sessions; amendment 1 accepted 2026-12-09 after one independent review, its further answers not reviewed again: no push and no background work, the app catches up when opened; files and text, the Mac's Room menu, system light or dark and QR after the first build; Erase This Phone's Node; a Session-steps fault and a link-local dial fault to be fixed in v0.5.0; amendment 2 accepted 2026-12-10: delivery wording, phone-approval protection, and H-6/H-7/H-18 clarifications; amendment 3 accepted 2026-12-11: the phone is a computer, paired as any two computers pair under existing computer policy, replacing the computer-to-phone delegation; the Mac also shows its pairing code as a QR code for the phone to scan) | 010, 012, 014, 018, 023, 026, 028, 029, 031, 032, 033, 035, 038, 052, 055 |
 
+[ADR-058: A Mac Needs No Graphical Login for CLI Lifecycle Operations](ADR-058-headless-macos-lifecycle-and-hotfix-publication.md)
+is accepted for v0.4.44 after independent cross-family review. It depends on ADR-014, ADR-018,
+ADR-026 and ADR-052; it preserves ownership protection and defines the explicitly scoped
+hotfix publication exception. Its implementation and release remain separate obligations.
+
 ## Tiers
 
 User documentation: [ADR-027 — One user manual, automatically skinned by voxlucis.us](ADR-027-user-manual-and-website-skin.md)

@@ -653,9 +653,10 @@ async fn wait_for_restart(account: &Account, within: Duration) -> Result<bool, A
         .await
         {
             Ok(Ok(_)) => return Ok(true),
-            Ok(Err(vox_core::error::Error::Ipc(vox_core::error::IpcHandshake::Unreachable {
-                ..
-            }))) => {}
+            Ok(Err(vox_core::error::Error::Ipc(
+                vox_core::error::IpcHandshake::Unreachable { .. }
+                | vox_core::error::IpcHandshake::ClosedBeforeHello,
+            ))) => {}
             Ok(Err(error)) => return Err(AppError::Core(error)),
             Err(_) => return Ok(false),
         }
@@ -828,6 +829,10 @@ async fn start_daemon_bounded(
                     | vox_core::error::IpcHandshake::Silent { .. },
                 )))
                 | Err(_) => {}
+                // The captured predecessor can accept and close while the owned child replaces it.
+                Ok(Err(vox_core::error::Error::Ipc(
+                    vox_core::error::IpcHandshake::ClosedBeforeHello,
+                ))) if replacing.is_some() => {}
                 Ok(Err(error)) => break Err(AppError::Core(error)),
             }
         }

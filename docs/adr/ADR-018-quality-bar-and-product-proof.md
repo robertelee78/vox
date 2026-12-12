@@ -230,6 +230,9 @@ MUST be reproduced by the harness when its fix is reverted.
    FG-3). *(Amended 2026-11-13 by ADR-045.)*
    `release.yml` MUST run no proof. Its first job, `ci-passed`, MUST pass only if CI's `push` run on
    `main` succeeded for exactly the tagged SHA, and every build MUST depend on it.
+   Accepted exception for v0.4.44 only (2026-12-11): ADR-058 HF-2 permits that exact-SHA push run on
+   `hotfix/v0.4.44`, with the repository, branch and tag bound explicitly; all other tags
+   retain the main-only rule and the signing, notarization and proof bar is unchanged.
 2. Every `cargo test` in CI MUST run `--no-fail-fast`.
 3. A proof MUST NOT be excluded from the gate by name. A proof is blocking, optional (§10.2), or deleted.
 4. If CI on the tagged commit fails and a re-run of that run passes, the release workflow MUST be re-run.

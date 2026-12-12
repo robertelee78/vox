@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, hotfix/v0.4.44]
   pull_request:
 
 # A newer run on an integrate/* branch covers the one before it, so it cancels it: three runs at
