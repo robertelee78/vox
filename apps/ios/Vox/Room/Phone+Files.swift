@@ -5,7 +5,7 @@
 //
 // Where the bytes are, and how they are kept (IO-13):
 // - What the node pulled is in its files directory, inside the profile directory
-//   (`<profile>/nodes/default/files/<room>/`).
+//   (`<profile>/nodes/<node>/files/<room>/`).
 // - What the person shares is first copied into the profile directory (`<profile>/sharing/`),
 //   because the node reads a share again from its path each time it serves it, and a picked file's
 //   access ends with the picker. It stays there while the node may serve it again when it next
