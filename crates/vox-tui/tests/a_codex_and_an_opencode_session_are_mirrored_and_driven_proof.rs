@@ -34,6 +34,11 @@
 //!    told no Session of the room has that name, and nothing of S1, not even its name, is shown.
 //! 6. The app-server goes away: `--say` to S1 is refused and says why (DR-5, DR-6).
 //!
+//! Oversized answers (#1721) are refused before the waiting request is consumed: ASCII,
+//! multibyte and JSON-escaped text, and Codex's exact encoded boundary. A fitting answer then
+//! reaches the same native request. A permissions reply copied from Codex's own request is
+//! also bounded before handoff. OpenCode exercises oversized rejection reasons and recovery.
+//!
 //! Between 4 and 5, Codex renames S1's thread (`thread/name/updated`): Session S1 reads the new
 //! name with no message posted (ADR-029 MD-1). The OpenCode session is titled before Vox follows
 //! it, and its Session reads that title with no `session.updated` after the follow; then it is
@@ -691,6 +696,88 @@ fn a_codex_session_is_mirrored_and_driven() {
          Vox's answer) and the turn's end; it showed:\n{turn1}"
     );
 
+    // #1721: refuse before consuming; the same question can still receive a fitting answer.
+    let question = "question-1721";
+    app.tell_subscribers(
+        S1,
+        "item/tool/requestUserInput",
+        json!({"threadId": S1, "turnId": turn, "itemId": question,
+            "questions": [{"id": "q", "header": "Plan", "question": "What next for 1721?",
+                "options": [], "isOther": true}]}),
+        Some(1721),
+    );
+    w.read_until(S1, "What next for 1721?", within);
+    let overhead = json!({"jsonrpc": "2.0", "id": 1721,
+        "result": {"answers": {"q": {"answers": [""]}}}})
+    .to_string()
+    .len();
+    let fitting = "x".repeat((64 << 10) - overhead);
+    for (case, text) in [
+        ("70 KiB ASCII", "x".repeat(70 << 10)),
+        ("JSON escaping", "\"".repeat(33 << 10)),
+        ("multibyte UTF-8", "界".repeat(23 << 10)),
+        ("encoded limit plus one", format!("{fitting}x")),
+    ] {
+        let pair = format!("q={text}");
+        let (ok, said) = w.drive(PERSON, S1, &["--answer", question, &pair]);
+        println!("[proof] #1721 {case}: {said}");
+        assert!(
+            !ok && said.contains("too large for Codex") && said.contains("still waiting"),
+            "PRODUCT: {case} must be refused before taking the waiting Codex question; vox said: {said}"
+        );
+        assert!(
+            app.received(Duration::ZERO, |v| v["id"] == 1721
+                && v.get("result").is_some())
+                .is_none(),
+            "PRODUCT: a refused oversized answer must not reach Codex"
+        );
+    }
+    let pair = format!("q={fitting}");
+    let (ok, said) = w.drive(PERSON, S1, &["--answer", question, &pair]);
+    assert!(ok, "PRODUCT: the same question must still accept an answer at the encoded 64 KiB limit; vox said: {said}");
+    let received = app.received(within, |v| v["id"] == 1721 && v.get("result").is_some());
+    assert!(
+        received
+            .as_ref()
+            .and_then(|v| v.pointer("/result/answers/q/answers/0"))
+            == Some(&json!(fitting)),
+        "PRODUCT: the full fitting answer must reach the original Codex question"
+    );
+    app.tell_subscribers(
+        S1,
+        "serverRequest/resolved",
+        json!({"threadId": S1, "requestId": 1721}),
+        None,
+    );
+    // A short approval can copy a large permissions object from Codex's own request.
+    app.tell_subscribers(
+        S1,
+        "item/permissions/requestApproval",
+        json!({"threadId": S1, "turnId": turn, "itemId": "permissions-1721",
+            "permissions": {"description": "p".repeat(70 << 10)}}),
+        Some(1722),
+    );
+    w.read_until(S1, "permissions-1721", within);
+    let (ok, said) = w.drive(PERSON, S1, &["--approve", "permissions-1721"]);
+    assert!(!ok && said.contains("too large for Codex"), "PRODUCT: a large encoded permissions reply must be refused before taking its waiter; vox said: {said}");
+    let (ok, said) = w.drive(PERSON, S1, &["--reject", "permissions-1721"]);
+    assert!(ok, "PRODUCT: the same permissions request must still accept a fitting rejection; vox said: {said}");
+    let rejected = app.received(within, |v| v["id"] == 1722 && v.get("result").is_some());
+    assert!(
+        rejected
+            .as_ref()
+            .and_then(|v| v.pointer("/result/permissions"))
+            == Some(&json!({})),
+        "PRODUCT: the fitting rejection must reach the original Codex permissions request"
+    );
+    app.tell_subscribers(
+        S1,
+        "serverRequest/resolved",
+        json!({"threadId": S1, "requestId": 1722}),
+        None,
+    );
+    println!("[proof] #1721 all oversized Codex answers refused; exact-limit answer and permissions rejection reached their original requests");
+
     // ---- (4) S1 closes and is resumed under its id: its next turn reaches the Session ----
     app.close(S1);
     std::thread::sleep(Duration::from_millis(500));
@@ -981,6 +1068,40 @@ fn an_opencode_session_is_mirrored_and_driven() {
         "PRODUCT: an interrupt must reach OpenCode as the interrupt of session {OC}; the plugin \
          made {calls}"
     );
+
+    // #1721: OpenCode has the same consumption order for rejection reasons.
+    let permission = "permission-1721";
+    host.event(json!({"type": "permission.asked", "data": {
+        "sessionID": OC, "id": permission, "action": "bash", "resources": ["1721-output"]}}));
+    w.read_until(OC, permission, within);
+    for (case, reason) in [
+        ("70 KiB ASCII", "x".repeat(70 << 10)),
+        ("JSON escaping", "\"".repeat(33 << 10)),
+        ("multibyte UTF-8", "界".repeat(23 << 10)),
+    ] {
+        let (ok, said) = w.drive(PERSON, OC, &["--reject", permission, &reason]);
+        println!("[proof] #1721 OpenCode {case}: {said}");
+        assert!(
+            !ok && said.contains("too large for OpenCode") && said.contains("still waiting"),
+            "PRODUCT: {case} must be refused before taking the waiting OpenCode permission; vox said: {said}"
+        );
+    }
+    let (ok, said) = w.drive(PERSON, OC, &["--reject", permission, "not yet"]);
+    assert!(ok, "PRODUCT: the same OpenCode permission must still accept a fitting rejection; vox said: {said}");
+    let calls = host.ask("calls 30 2", within)["calls"].clone();
+    let replies: Vec<_> = calls
+        .as_array()
+        .expect("APPARATUS: host calls array")
+        .iter()
+        .filter(|c| c["method"] == "permission.reply" && c["input"]["requestID"] == permission)
+        .collect();
+    assert!(
+        replies.len() == 1 && replies[0]["input"]["decision"] == "reject"
+            && replies[0]["input"]["message"] == "not yet",
+        "PRODUCT: only the fitting rejection must reach the original OpenCode permission; plugin calls: {calls}"
+    );
+    host.event(json!({"type": "permission.replied", "data": {
+        "sessionID": OC, "requestID": permission, "reply": "reject"}}));
 
     // ---- (5) `opencode run`: headless, so no Session (ADR-029 SE-1) ----
     // The same shipped plugin, hosted as `opencode run` loads it: OpenCode 1.18.35's own argv
