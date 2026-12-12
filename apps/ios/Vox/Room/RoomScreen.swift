@@ -72,6 +72,8 @@ struct RoomScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // The tab row: General and the Sessions this phone may drive (S17, H-19).
+            SessionTabs(phone: phone, room: id, current: nil, path: $path)
             ScrollView {
                 // Not lazy: every message held is on the screen's page, as the Mac's timeline
                 // keeps it, and bounded by the pages the person asked for.

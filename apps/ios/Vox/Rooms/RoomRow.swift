@@ -15,26 +15,44 @@ struct RoomRow: View {
     let me: String
     /// Its unread state, as the node says it, once read.
     var unread: RoomUnread? = nil
+    /// The approvals and questions its Sessions hold for the person, as the node counts them.
+    var sessions: FfiSessionsWaiting? = nil
 
     private var unreadCount: Int { Int((unread?.addressed ?? 0) + (unread?.new ?? 0)) }
     /// The badge's number: what is unread, else what waits (the Mac's rule, `RoomMarks`).
     private var count: Int { RoomMarks.badge(unread: unreadCount, waiting: waits.count) }
     private var mark: String? {
         RoomMarks.mark(addressed: Int(unread?.addressed ?? 0), urgent: Int(unread?.urgent ?? 0),
-                       waiting: 0)
+                       waiting: Int(sessions?.waiting ?? 0))
     }
     /// Something waits on the person: the badge in `accent`, else `accent.deep` (W-2).
     private var needsYou: Bool { !waits.isEmpty || (unread?.addressed ?? 0) > 0 }
 
     /// What waits on the person here, each in the words its row says it in, the first shown.
-    /// An ask waits as its row would preview it: "studio: the question".
-    private var waits: [String] { offers.map(\.waiting) + asks.map { $0.preview(me: me) } }
+    /// An ask waits as its row would preview it: "studio: the question". Each Session request is
+    /// one wait; they are said together, in the Mac's words (CL-2).
+    private var waits: [String] {
+        var words = offers.map(\.waiting) + asks.map { $0.preview(me: me) }
+        let requests = Int(sessions?.waiting ?? 0)
+        if requests > 0 {
+            let said = requests == 1 ? "a Session needs you" : "\(requests) Session requests need you"
+            words += Array(repeating: said, count: requests)
+        }
+        return words
+    }
 
     private var name: String { room.name.isEmpty ? String(room.id.prefix(12)) : room.name }
 
     private var preview: String {
         if room.preparing {
             return room.waiting.isEmpty ? "Preparing room history" : "Preparing: waiting for \(room.waiting)"
+        }
+        // A count still catching up is said to be so, a zero too, whichever wait the line leads
+        // with: it is what the node holds so far, not the room's (ADR-056 D-4).
+        if sessions?.catchingUp == true {
+            guard let first = waits.first else { return "Session requests: catching up" }
+            let sessionLeads = offers.isEmpty && asks.isEmpty
+            return first + (sessionLeads ? ", catching up" : " · Session requests catching up")
         }
         return waits.first ?? latest?.preview(me: me) ?? ""
     }
@@ -72,6 +90,9 @@ struct RoomRow: View {
             }
         }
         .padding(.vertical, Space.s4)
+        // The whole row is the room's: a tap between its words opens it too (a plain button takes
+        // only what it draws, so a short preview left most of the row dead).
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(name)\(preview.isEmpty ? "" : ", \(preview)")"
             + (waits.isEmpty ? "" : ", \(waits.count) waiting on you"))

@@ -17,6 +17,7 @@ extension Phone {
             // subscription rereads its arrivals.
             while let phone = self, phone.node === node {
                 phone.refresh()
+                await phone.readWaiting()
                 try? await Task.sleep(for: .seconds(2))
             }
         }
