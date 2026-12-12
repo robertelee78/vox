@@ -7,6 +7,7 @@
 #
 #   XCFRAMEWORK_SLICES=macos scripts/build-xcframework.sh       # the macOS slice only
 #   XCFRAMEWORK_SLICES=simulator scripts/build-xcframework.sh   # simulator and macOS slices
+#   XCFRAMEWORK_SLICES=device scripts/build-xcframework.sh      # device and macOS slices
 #
 # Slices: aarch64-apple-ios (devices), aarch64-apple-ios-sim (Apple-silicon simulators),
 # and aarch64-apple-darwin. Each is a static library: an app links the node in, nothing is
@@ -14,7 +15,8 @@
 # on macOS 13 or later only (ADR-014 M-26a). With XCFRAMEWORK_SLICES=macos only the macOS
 # slice is built, which is all Vox.app links (the release job needs no iOS target). With
 # XCFRAMEWORK_SLICES=simulator the device slice is left out: the phone proof runs in a simulator
-# (the macOS slice is where the bindings are generated from).
+# (the macOS slice is where the bindings are generated from). With XCFRAMEWORK_SLICES=device the
+# simulator slice is left out: a TestFlight build runs on phones only (scripts/ios-testflight.sh).
 #
 # Needs those Rust targets (`rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 # aarch64-apple-darwin`, or only the last for the macOS slice) and Xcode's command-line
@@ -37,8 +39,9 @@ case "${XCFRAMEWORK_SLICES:-all}" in
     all) TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin) ;;
     macos) TARGETS=(aarch64-apple-darwin) ;;
     simulator) TARGETS=(aarch64-apple-ios-sim aarch64-apple-darwin) ;;
+    device) TARGETS=(aarch64-apple-ios aarch64-apple-darwin) ;;
     *)
-        echo "build-xcframework: XCFRAMEWORK_SLICES is all, macos or simulator, not ${XCFRAMEWORK_SLICES}" >&2
+        echo "build-xcframework: XCFRAMEWORK_SLICES is all, macos, simulator or device, not ${XCFRAMEWORK_SLICES}" >&2
         exit 1
         ;;
 esac

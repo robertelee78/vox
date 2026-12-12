@@ -368,6 +368,8 @@
 		82000000000000000000B001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				/* The home-screen icon: one 1024 px image, no alpha (scripts/ios-testflight.sh checks it). */
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -397,6 +399,8 @@
 		82000000000000000000B002 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				/* The home-screen icon: one 1024 px image, no alpha (scripts/ios-testflight.sh checks it). */
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
