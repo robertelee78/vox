@@ -24,7 +24,9 @@
 //!    group) before the picker opens, as a person would have saved it there.
 //! 4. **A refused pull says why, in the node's words** (E-7): the daemon shares a file addressed to
 //!    itself, then stops sharing it (`vox share stop`); the person taps Download and the card says
-//!    "Not pulled: " and the reason the phone's node gave.
+//!    "Not pulled: " and, word for word as a sentence, the reason the phone's node gave, as the
+//!    node recorded the failed pull in its profile (apparatus: read through the app container).
+//!    What that reason says is the node's: it is the core's to make truthful, not this leg's.
 //!
 //! Attribution: the app ending, a wrong value on its screen or in its files, or a refusal where
 //! none is due, is PRODUCT. A wait that ends with the app running and nothing completed is
@@ -41,6 +43,10 @@
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Download says the file
 //! pulled without asking the node, so the app's files hold no copy; (2) the viewer draws a 320
 //! pixel thumbnail of the copy; (3) Share posts nothing; (4) the card drops the node's reason.
+//!
+//! Known (reported for its owner, not this leg's): for a share its sharer stopped, the phone's
+//! node gives the transfer's socket error ("reading the reply: Connection reset by peer") where
+//! ADR-020 11.8 asks for the sharer's refusal.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -183,11 +189,14 @@ pub fn a_person_shares_and_opens_files(
         "(4) the refused pull",
     );
     let state = app.see(&format!("file-state-{entry}"), "(4) the refused pull");
-    let why = state.strip_prefix("Not pulled: ").unwrap_or_default();
+    // What the phone's node said when it refused, as it recorded the failed pull in its profile
+    // (apparatus: read through the app container): the card must say it, as a sentence.
+    let why = node_said(sim, &entry);
+    let want = format!("Not pulled: {}", as_sentence(&why));
     assert!(
-        seen == format!("file-retry-{entry}") && !why.trim().is_empty(),
-        "PRODUCT (4): a pull of a file its sharer no longer serves must say \"Not pulled: \" and \
-         the node's reason: the card shows {seen} ({said:?}), saying {state:?}"
+        seen == format!("file-retry-{entry}") && state == want,
+        "PRODUCT (4): a pull of a file its sharer no longer serves must say {want:?}, the phone's \
+         node's reason: the card shows {seen} ({said:?}), saying {state:?}"
     );
     eprintln!("(4) the refused pull says: {state:?}");
 }
@@ -291,6 +300,47 @@ fn pick(app: &mut PhoneApp, stem: &str, step: &str) {
         "CANNOT MEASURE {step}: the document picker did not show the staged file: {}",
         answer["screen"]
     );
+}
+
+/// Why the phone's node says its pull of `entry` failed, as it recorded it in its profile
+/// (`pulls/states/<entry>.json`), read through the app container (apparatus).
+fn node_said(sim: &Simulator, entry: &str) -> String {
+    let container = simctl(&["get_app_container", &sim.udid, APP, "data"]);
+    let profile = PathBuf::from(String::from_utf8_lossy(&container.stdout).trim())
+        .join("Library/Application Support/vox");
+    let name = format!("{entry}.json");
+    let saved = files(&profile)
+        .into_keys()
+        .find(|p| {
+            p.file_name().is_some_and(|n| n == name.as_str())
+                && p.parent().is_some_and(|d| d.ends_with("pulls/states"))
+        })
+        .unwrap_or_else(|| {
+            panic!("PRODUCT (4): the phone's node keeps no record of the failed pull {entry}")
+        });
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&saved).expect("APPARATUS: the failed pull's record did not read"),
+    )
+    .expect("APPARATUS: the failed pull's record is not JSON");
+    state["state"]["Failed"]["why"]
+        .as_str()
+        .unwrap_or_else(|| panic!("PRODUCT (4): the node recorded the pull as {state}, not failed"))
+        .to_owned()
+}
+
+/// `text` as the app says a reason (`asSentence`, apps/shared/Sentence.swift): begun with a
+/// capital and ended with a full stop.
+fn as_sentence(text: &str) -> String {
+    let said = text.trim();
+    let mut chars = said.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out: String = first.to_uppercase().chain(chars).collect();
+    if !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
 }
 
 /// SHA-256, hex.
