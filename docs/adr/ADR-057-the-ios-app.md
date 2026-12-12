@@ -158,8 +158,9 @@ are not additional rulings of his.
   no separate receipt system or per-build physical-device gate.
   The early chat beta is distinct from final v0.5.0, which includes Sessions. The earlier chat beta
   does not wait for Session features or a Session-approval proof; its evidence covers the features
-  it offers. *(Amended, amendment 4: no separate chat-beta build is uploaded; the one upload is
-  made from the commit the extended journey (H-24) proves.)* ADR-052 RG-15
+  it offers. *(Amended, amendment 4: these two sentences are withdrawn. No separate early chat-beta
+  build is to be made; the one TestFlight upload is the v0.5.0 build, from the commit the extended
+  journey (H-24) proves.)* ADR-052 RG-15
   supersedes ADR-045's fleet, not the other way around.
 - **IO-9. Not in v0.5.0.** Calls ("0.5.0 won't have voice calls .. maybe in v0.5.1 or later") and
   search ("push to v0.5.1"). Android is not a v0.5.0 platform (PRD-001 R31).
@@ -264,8 +265,11 @@ are not additional rulings of his.
 - **IO-19. Chat first.** *(Amended, amendment 1.)* The first TestFlight build is to have rooms,
   reading, posting, and asks and answers (push removed; no alerts, IO-10). Files, the Room menu,
   light and dark, and QR follow before final v0.5.0 (the option he chose). *(Amended, amendment
-  4: no first TestFlight build is uploaded. There is one upload, made once the Room menu and
-  Sessions are in and the extended journey (H-24) is green; the build order stands.)* Final v0.5.0
+  4: the sentence "The first TestFlight build is to have rooms, reading, posting, and asks and
+  answers" is withdrawn and replaced by: no separate early build is to be made; the one TestFlight
+  upload is the v0.5.0 build, from the commit the extended journey (H-24) proves, once the Room
+  menu and Sessions are in. That files, the Room menu, light and dark, and QR follow is build
+  order, not an upload.)* Final v0.5.0
   MUST also provide only these phone Session controls: approve or reject, answer, type a prompt,
   interrupt, and read the transcript (form choice). A prompt that begins with "/" is sent as
   typed, and the harness may run it as a command (the option he chose); the phone has no
@@ -467,6 +471,8 @@ The work is cut by what a person can use at the end of each part. The order belo
 order (IO-19): parts 1 to 3 make the chat beta, parts 4 and 5 complete v0.5.0, and part 6 runs
 beside them. H-28 to H-33 follow the first build and complete v0.5.0 with parts 4 and 5 (the
 option he chose, IO-19). Each line is one piece of work; its requirement is the IO it names.
+*(Amended, amendment 4: "the chat beta" and "the first build" here name a stage of the build; no
+separate chat-beta build is uploaded.)*
 
 ### 1. The embedded node is ready for a phone
 
@@ -615,7 +621,8 @@ marked where it stands.
    the Mac's Room menu with the four actions the built Mac app adds; the system's light or dark
    appearance; QR codes; Erase This Phone's Node, which first tells the rooms it can reach; the
    screens of story H-5, whose design he approved; a Session prompt that begins with "/"; and the
-   release cut, in which files, the Room menu, light and dark, and QR follow the first build.
+   release cut, in which files, the Room menu, light and dark, and QR follow the first build
+   *(amended, amendment 4: the first build is a stage of the build, not an upload; IO-19)*.
    Story H-3's review added that only a physical iPhone can show whether iOS asks for
    local-network permission (SP-3).
 
@@ -1025,10 +1032,10 @@ place is marked where it stands.
 
 ### (b) The rules
 
-IO-7, IO-8, IO-14, IO-19 and SP-3 are amended; H-21, H-22 and H-25 are rewritten. Nothing else
-changes.
+IO-7, IO-8, IO-14, IO-19 and SP-3 are amended; H-21, H-22 and H-25 are rewritten; the build-order
+paragraph of "How this ships" and Amendment 1 (a) item 6 are marked. Nothing else changes.
 
-### (c) H-21's text, for the tracker
+### (c) H-21's and H-25's text, for the tracker
 
 Each superseded sentence of H-21's story, with its replacement:
 
@@ -1050,8 +1057,22 @@ Each superseded sentence of H-21's story, with its replacement:
   cryptography changes for it."
 - Depends on: H-20 becomes H-20, H-24 and H-31.
 
+Each superseded sentence of H-25's story, with its replacement (its acceptance, validation and
+dependencies stand):
+
+- Why: "IO-7, IO-19: the early chat beta is distinct from final v0.5.0, which includes Sessions;
+  files, the Room menu, light and dark, and QR follow the first build." becomes "IO-7, IO-19 as
+  amended by amendment 4: the one TestFlight upload is the v0.5.0 build, which includes Sessions;
+  there is no earlier chat-beta build."
+- What: "Testers on the public TestFlight link receive the v0.5.0 build, which adds to the chat
+  beta files, the Room menu, light and dark, QR, Sessions, and the phone as a computer: My
+  Computers, with pairing by QR code or paste." becomes "Testers on the public TestFlight link
+  receive the v0.5.0 build: rooms, reading, posting, and asks and answers, with files, the Room
+  menu, light and dark, QR, Sessions, and the phone as a computer: My Computers, with pairing by
+  QR code or paste."
+
 ### (d) What it costs
 
-1. **Testers get nothing before final v0.5.0**: the first TestFlight build waits for the Room menu,
+1. **Testers get nothing before final v0.5.0**: the one TestFlight build waits for the Room menu,
    Sessions and the extended journey.
 2. **Apple's beta review is met once, late**: anything it asks for is found with the final build.
