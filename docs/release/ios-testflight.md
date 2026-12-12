@@ -2,8 +2,9 @@
 
 The iPhone app reaches testers through a public TestFlight link, after Apple's beta review
 (ADR-057 IO-7). This file is the decider's, in order: what he must have, the one command, what
-App Store Connect then asks, and what goes on the issue. Nothing here has been run against an
-Apple account yet: signing, upload, the export-compliance answer and Apple's review are his.
+App Store Connect then asks, and what goes on the issue. On 2026-12-12 a signed export and
+Apple's validation of it were run with his account (section 1); nothing has been uploaded as a
+build. The upload, the export-compliance answer and Apple's review are his.
 
 **One upload.** By the decider's choice of 2026-12-12, H-21's upload and H-25's are the same
 upload: one build, final v0.5.0, uploaded once the Room menu (H-31) and Sessions are in and the
