@@ -50,7 +50,8 @@ extension Phone {
         }
     }
 
-    private var open: VoxNode {
+    /// The node, open; else why it cannot be asked.
+    var open: VoxNode {
         get throws {
             guard let node else { throw VoxError.Failed(reason: "your node is not open") }
             return node
