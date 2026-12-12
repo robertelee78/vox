@@ -2829,18 +2829,65 @@ final class FirstRunProof: XCTestCase {
         guard tap(pairingUI, Key.id("computer-remove-" + managementFp), "Review removing computer A") else { return }
         _ = try reviewedComputerControl(Key.id("computer-removal-keep-rooms"))
         try reviewedRoom(fullKeptRoom, consequence: "Evict through this node.")
-        try staged(vox, ["room", "join", "--node", "paired-personal", "--passphrase-file", computerPass, scopeLink],
-                   env: computerA)
-        let scopeUntil = Date().addingTimeInterval(45)
-        var scopeRoster = ""
-        repeat {
-            scopeRoster = try staged(vox, ["room", "roster", "--node", "protected", scopeRoom], env: computerB)
-            if scopeRoster.contains(personalFp) { break }
-            Thread.sleep(forTimeInterval: 0.25)
-        } while Date() < scopeUntil
-        guard scopeRoster.contains(personalFp) else {
-            throw Apparatus("CANNOT MEASURE: the new membership was not observed before confirming the stale review")
+        // Hold the CLI's real review too, then change membership before either confirmation.
+        // Its refusal is the oracle; the UI may change sentence case/punctuation, not words.
+        let staleRemovalOracle = #"""
+        import json, os, select, subprocess, sys, time
+        r = json.load(sys.stdin)
+        p = subprocess.Popen([r["vox"], "computer", "remove", r["computer"]],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            preview = bytearray()
+            deadline = time.monotonic() + 30
+            while b"[y/N] " not in preview:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([p.stdout], [], [], remaining)[0]:
+                    raise RuntimeError("CANNOT MEASURE: CLI removal review did not reach confirmation")
+                part = os.read(p.stdout.fileno(), 4096)
+                if not part:
+                    raise RuntimeError("CANNOT MEASURE: CLI ended before confirmation: " + preview.decode())
+                preview.extend(part)
+            subprocess.run([r["vox"], "room", "join", "--node", "paired-personal",
+                            "--passphrase-file", r["pass"], r["link"]],
+                           env=r["joinEnv"], capture_output=True, check=True, timeout=60)
+            deadline = time.monotonic() + 45
+            while True:
+                roster = subprocess.run([r["vox"], "room", "roster", "--node", "protected", r["room"]],
+                                        capture_output=True, text=True, check=True, timeout=30)
+                if r["member"] in roster.stdout:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("CANNOT MEASURE: changed room membership was not observed")
+                time.sleep(0.25)
+            out, _ = p.communicate(b"y\n", timeout=30)
+            print(json.dumps({"status": p.returncode, "out": out.decode(), "review": preview.decode()}))
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+        """#
+        let oracleInput = try JSONSerialization.data(withJSONObject: [
+            "vox": vox, "computer": managementFp, "joinEnv": computerA, "pass": computerPass,
+            "link": scopeLink, "member": personalFp, "room": scopeRoom
+        ] as [String: Any])
+        let oracle = stager.run(["/usr/bin/python3", "-c", staleRemovalOracle], env: computerB,
+                                input: String(decoding: oracleInput, as: UTF8.self))
+        guard oracle.status == 0,
+              let reference = (try? JSONSerialization.jsonObject(with: Data(oracle.out.utf8))) as? [String: Any],
+              let cliStatus = reference["status"] as? Int, cliStatus != 0,
+              let cliOutput = reference["out"] as? String else {
+            throw Apparatus("CANNOT MEASURE: the CLI did not stage and refuse the same stale removal: \(oracle.out)")
         }
+        var displayedCLIRefusal = String(try line(cliOutput) { $0.hasPrefix("vox computer: ") }.dropFirst("vox computer: ".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = displayedCLIRefusal.first {
+            displayedCLIRefusal = first.uppercased() + displayedCLIRefusal.dropFirst()
+        }
+        if let last = displayedCLIRefusal.last, !".!?".contains(last) { displayedCLIRefusal += "." }
         guard tap(pairingUI, Key.id("computer-confirm"), "Confirm the stale room review") else { return }
         let staleRemovalUntil = Date().addingTimeInterval(30)
         var staleRefusal = ""
@@ -2858,8 +2905,8 @@ final class FirstRunProof: XCTestCase {
         guard !staleRefusal.isEmpty else {
             throw Apparatus("CANNOT MEASURE: the stale removal produced no observed refusal or removal")
         }
-        guard staleRefusal.contains("the rooms changed since you reviewed them; review again") else {
-            throw Product("the stale room review must be refused in the daemon's words; the app shows \(staleRefusal)")
+        guard staleRefusal == displayedCLIRefusal else {
+            throw Product("the stale room review must show the CLI's refusal under the app's sentence rule; CLI \(displayedCLIRefusal); app \(staleRefusal)")
         }
         guard tap(pairingUI, Key.id("computer-remove-" + managementFp), "Review the changed room scope again") else { return }
         _ = try reviewedComputerControl(Key.id("computer-removal-keep-rooms"))
