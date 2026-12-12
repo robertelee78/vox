@@ -123,6 +123,7 @@ struct RoomScreen: View {
                         MessageRow(phone: phone, room: id, message: message,
                                    readBy: footers[message.id]?.readBy ?? [],
                                    whereabouts: footers[message.id]?.whereabouts,
+                                   pulledBy: footers[message.id]?.pulledBy ?? [],
                                    pulled: pulled[message.id], pulling: pulling[message.id])
                             .timelineRow(message.id)
                             .contextMenu {
@@ -259,11 +260,12 @@ struct RoomScreen: View {
         if read != footers { footers = read }
     }
 
-    /// Where the room's file offers stand on this node (S26), read only while a card is shown.
+    /// Where the room's file offers shown stand on this node (S26), read for those alone.
     private func readPulls() async {
         let generation = phone.generation
-        guard held.contains(where: { $0.file != nil }),
-              let read = try? await phone.pulls(id), generation == phone.generation else { return }
+        let offers = held.filter { $0.file != nil }.map(\.id)
+        guard !offers.isEmpty,
+              let read = try? await phone.pulls(id, of: offers), generation == phone.generation else { return }
         if read.pulled != pulled { pulled = read.pulled }
         if read.pulling != pulling { pulling = read.pulling }
     }

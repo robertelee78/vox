@@ -47,6 +47,9 @@ struct ThreadScreen: View {
     @State private var later: String?
     @State private var instance = Data()
     @State private var footers: [String: MessageFooter] = [:]
+    /// The file offers' verified copies here and the pulls not done, as the node last said (S26).
+    @State private var pulled: [String: String] = [:]
+    @State private var pulling: [String: PullState] = [:]
     @State private var failure: String?
     /// A Later replies read is under way: another waits for it.
     @State private var loadingLater = false
@@ -109,6 +112,7 @@ struct ThreadScreen: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 await readFooters()
+                await readPulls()
             }
         }
         // Stopped: what the thread showed is cleared, the route kept (IO-13, IO-25 ruling 7).
@@ -118,6 +122,8 @@ struct ThreadScreen: View {
             later = nil
             instance = Data()
             footers = [:]
+            pulled = [:]
+            pulling = [:]
             failure = nil
             sent = []
         }
@@ -125,7 +131,9 @@ struct ThreadScreen: View {
 
     private func row(_ message: RoomMessage) -> some View {
         MessageRow(phone: phone, room: room, message: message,
-                   readBy: footers[message.id]?.readBy ?? [], whereabouts: footers[message.id]?.whereabouts)
+                   readBy: footers[message.id]?.readBy ?? [], whereabouts: footers[message.id]?.whereabouts,
+                   pulledBy: footers[message.id]?.pulledBy ?? [],
+                   pulled: pulled[message.id], pulling: pulling[message.id])
             .timelineRow(message.id)
     }
 
@@ -143,7 +151,14 @@ struct ThreadScreen: View {
                 window = try await phone.thread(room, root: root, after: next, instance: window.instance)
                 read += window.messages
             }
+            // Where its files stand, read before the rows are shown: a card is drawn with them.
+            let offers = ((first.map { [$0] } ?? []) + read).filter { $0.file != nil }.map(\.id)
+            let files = offers.isEmpty ? nil : try? await phone.pulls(room, of: offers)
             guard generation == phone.generation else { return }
+            if let files {
+                pulled = files.pulled
+                pulling = files.pulling
+            }
             start = first
             replies = read.filter(\.isConversation)
             later = window.after
@@ -173,6 +188,16 @@ struct ThreadScreen: View {
             guard generation == phone.generation else { return }
             failure = sentence(error)
         }
+    }
+
+    /// Where the file offers shown here stand on this node (S26), read for those alone.
+    private func readPulls() async {
+        let generation = phone.generation
+        let offers = rows.filter { $0.file != nil }.map(\.id)
+        guard !offers.isEmpty, let read = try? await phone.pulls(room, of: offers),
+              generation == phone.generation else { return }
+        if read.pulled != pulled { pulled = read.pulled }
+        if read.pulling != pulling { pulling = read.pulling }
     }
 
     /// The words under this node's own messages here, read exactly for them (R-6).

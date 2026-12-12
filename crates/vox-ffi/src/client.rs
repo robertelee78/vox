@@ -2265,6 +2265,26 @@ pub(crate) async fn pull_states_on(
     }
 }
 
+/// The verified copies the node at `paths` holds of the offers `entries` of `room`, oldest first.
+pub(crate) fn pulled_entries(
+    paths: &vox_core::node::paths::Paths,
+    channel_id: Digest32,
+    entries: &[Digest32],
+) -> Vec<PulledFile> {
+    let mut pulled: Vec<PulledFile> = entries
+        .iter()
+        .filter_map(|entry| vox_core::node::pulls::recorded_entry(paths, entry))
+        .filter(|p| p.room == channel_id)
+        .map(|p| PulledFile {
+            entry: b32_encode(&p.entry),
+            path: p.path.to_string_lossy().into_owned(),
+            created: p.created_ms / 1_000,
+        })
+        .collect();
+    pulled.sort_by_key(|p| p.created);
+    pulled
+}
+
 /// What the node at `paths` pulled in `room` and verified, oldest first.
 ///
 /// # Errors
@@ -3622,18 +3642,7 @@ impl VoxClient {
             let paths = account
                 .node_paths(&node)
                 .map_err(|e| failed(format!("node {node}: {e}")))?;
-            let mut pulled: Vec<PulledFile> = entries
-                .iter()
-                .filter_map(|entry| vox_core::node::pulls::recorded_entry(&paths, entry))
-                .filter(|p| p.room == channel_id)
-                .map(|p| PulledFile {
-                    entry: b32_encode(&p.entry),
-                    path: p.path.to_string_lossy().into_owned(),
-                    created: p.created_ms / 1_000,
-                })
-                .collect();
-            pulled.sort_by_key(|p| p.created);
-            Ok(pulled)
+            Ok(pulled_entries(&paths, channel_id, &entries))
         })
         .await
     }

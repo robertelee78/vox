@@ -29,8 +29,13 @@ struct FileCard: View {
     let pulled: String?
     /// The pull not done, as the node last said.
     let pulling: PullState?
+    /// Under this node's own share: who pulled it (its completed fetches, F-7) and who read it,
+    /// by the person's names for them, else where it is (R-6).
+    var pulledBy: [String] = []
     var readBy: [String] = []
     var whereabouts: String? = nil
+    /// The announced thumbnail, decoded within bounds (`BoundedImage`).
+    @State private var thumb: CGImage?
     /// A Download asked for here: its copy, or why not.
     @State private var got: String?
     @State private var refused: String?
@@ -41,7 +46,7 @@ struct FileCard: View {
     private var copy: String? { got ?? pulled }
     private var mine: Bool { message.author == phone.fingerprint }
     private var sharer: String { message.writer(me: phone.fingerprint) }
-    private var size: String { ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file) }
+    private var size: String { bytes(file.size) }
 
     /// "Addressed to studio": whom it is for, when not the whole room (F-1: the room sees it too).
     private var addressed: String? {
@@ -90,22 +95,21 @@ struct FileCard: View {
             }
             .padding(Space.s8)
             .cardOutline()
-            if mine {
-                if !readBy.isEmpty {
-                    Text("read by \(readBy.joined(separator: ", "))").font(Theme.small).secondaryText()
-                        .accessibilityIdentifier("read-by-\(message.id)")
-                } else if let whereabouts {
-                    Text(whereabouts).font(Theme.small).secondaryText()
-                        .accessibilityIdentifier("whereabouts-\(message.id)")
-                }
+            if mine, let receipts {
+                Text(receipts).font(Theme.small).secondaryText()
+                    .accessibilityIdentifier("receipts-\(message.id)")
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(sharer): \(file.folder ? "folder" : "file") \(file.name), \(size)"
-            + (file.note.isEmpty ? "" : ", \(file.note)"))
+            + (file.note.isEmpty ? "" : ", \(file.note)") + (mine ? receipts.map { ", \($0)" } ?? "" : ""))
         .accessibilityIdentifier("message-\(message.id)")
         .quickLookPreview($looking)
         .fullScreenCover(item: $viewing) { ImageViewer(viewing: $0) }
+        .task(id: message.id) {
+            guard let data = message.image?.thumb else { return }
+            thumb = await Task.detached { BoundedImage.decode(data: data) }.value
+        }
         // Stopped: what was opened is closed, and what was asked here forgotten (IO-13).
         .onChange(of: phone.generation) {
             looking = nil
@@ -119,8 +123,8 @@ struct FileCard: View {
     /// The thumbnail its share announced (F-9), which opens the verified image full screen; else
     /// the file or folder glyph.
     @ViewBuilder private var preview: some View {
-        if let image = message.image, let thumb = UIImage(data: image.thumb) {
-            let drawn = Image(uiImage: thumb)
+        if let image = message.image, let thumb {
+            let drawn = Image(thumb, scale: 1, label: Text("image \(image.width) by \(image.height)"))
                 .resizable()
                 .aspectRatio(CGFloat(image.width) / CGFloat(max(image.height, 1)), contentMode: .fit)
                 .frame(maxWidth: 160, maxHeight: 120)
@@ -160,8 +164,7 @@ struct FileCard: View {
             HStack(spacing: Space.s8) {
                 ProgressView(value: Double(progress.bytes), total: Double(max(progress.of, 1)))
                     .frame(maxWidth: 160)
-                Text("\(ByteCountFormatter.string(fromByteCount: Int64(progress.bytes), countStyle: .file)) of "
-                    + ByteCountFormatter.string(fromByteCount: Int64(progress.of), countStyle: .file))
+                Text("\(bytes(progress.bytes)) of \(bytes(progress.of))")
                     .secondaryText()
             }
             .accessibilityElement(children: .combine)
@@ -195,6 +198,15 @@ struct FileCard: View {
                 }
             }
         }
+    }
+
+    /// Under this node's own share, the S26 line: "pulled by ann · read by ann, bea", else where
+    /// it is.
+    private var receipts: String? {
+        var said: [String] = []
+        if !pulledBy.isEmpty { said.append("pulled by \(pulledBy.joined(separator: ", "))") }
+        if !readBy.isEmpty { said.append("read by \(readBy.joined(separator: ", "))") }
+        return said.isEmpty ? whereabouts : said.joined(separator: " · ")
     }
 
     /// How much of it has come: while the node pulls it, or once Download is asked here.
@@ -236,11 +248,11 @@ struct Viewing: Identifiable {
     var id: String { path }
 }
 
-/// A verified image, full screen, drawn from the node's copy: its pixels are read when it opens
-/// and dropped when it closes.
+/// A verified image, full screen, drawn from the node's copy within bounds (`BoundedImage`): its
+/// pixels are read when it opens and dropped when it closes.
 struct ImageViewer: View {
     let viewing: Viewing
-    @State private var image: UIImage?
+    @State private var image: CGImage?
     @State private var unreadable = false
     @Environment(\.dismiss) private var dismiss
 
@@ -248,14 +260,13 @@ struct ImageViewer: View {
         NavigationStack {
             Group {
                 if let image {
-                    Image(uiImage: image)
+                    Image(image, scale: 1, label: Text("image \(image.width) by \(image.height)"))
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                        .accessibilityLabel("image \(Int(image.size.width * image.scale)) by "
-                            + "\(Int(image.size.height * image.scale))")
+                        .accessibilityLabel("image \(image.width) by \(image.height)")
                         .accessibilityIdentifier("image-viewer")
                 } else if unreadable {
-                    StateMark(kind: .danger, words: "This copy cannot be drawn as an image.")
+                    StateMark(kind: .danger, words: BoundedImage.refused)
                         .accessibilityIdentifier("image-unreadable")
                 } else {
                     ProgressView()
@@ -273,11 +284,17 @@ struct ImageViewer: View {
         }
         .task {
             let path = viewing.path
-            let read = await Task.detached { UIImage(contentsOfFile: path) }.value
+            let read = await Task.detached { BoundedImage.decode(path: path) }.value
             image = read
             unreadable = read == nil
         }
     }
+}
+
+/// `n` bytes in words, a size beyond what the formatter takes said as the most it takes: an
+/// announcement's size is the sharer's to say, and any `UInt64` must draw.
+func bytes(_ n: UInt64) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(clamping: n), countStyle: .file)
 }
 
 /// What the person picked to share, waiting for its To: and note.
@@ -314,6 +331,8 @@ struct AttachSheet: View {
     @State private var note = ""
     @State private var sharing = false
     @State private var refusal: String?
+    /// The copy and share under way: cancelled when the sheet goes or the node stops (IO-13).
+    @State private var work: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
 
     init(phone: Phone, room: String, re: String, attaching: Attaching, members: [Addressee],
@@ -389,6 +408,8 @@ struct AttachSheet: View {
             }
         }
         .interactiveDismissDisabled(sharing)
+        .onDisappear { work?.cancel() }
+        .onChange(of: phone.generation) { work?.cancel() }
     }
 
     private func share() {
@@ -397,7 +418,7 @@ struct AttachSheet: View {
         refusal = nil
         let (recipients, text, marked) = (to.sorted(), note, urgent)
         let generation = phone.generation
-        Task {
+        work = Task {
             do {
                 switch attaching.source {
                 case let .file(url):

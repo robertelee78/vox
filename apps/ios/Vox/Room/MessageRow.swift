@@ -13,6 +13,8 @@ struct MessageRow: View {
     var readBy: [String] = []
     /// Under this node's own message nobody has read: where it is (R-6, D9).
     var whereabouts: String? = nil
+    /// Under this node's own share: who pulled it (F-7; H-29).
+    var pulledBy: [String] = []
     /// A file offer's verified copy on this node, as the node last said (H-29).
     var pulled: String? = nil
     /// A file offer's pull not done, as the node last said (H-29).
@@ -24,7 +26,7 @@ struct MessageRow: View {
         // A share's announcement: its card (S26).
         case _ where message.file != nil && !message.owed:
             FileCard(phone: phone, room: room, message: message, file: message.file!, pulled: pulled,
-                     pulling: pulling, readBy: readBy, whereabouts: whereabouts)
+                     pulling: pulling, pulledBy: pulledBy, readBy: readBy, whereabouts: whereabouts)
         default:
             SayRow(message: message, me: phone.fingerprint, readBy: readBy, whereabouts: whereabouts)
         }

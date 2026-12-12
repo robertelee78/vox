@@ -29,6 +29,15 @@
 //!    node recorded the failed pull in its profile (apparatus: read through the app container).
 //!    What that reason says is the node's: it is the core's to make truthful, not this leg's.
 //!
+//! 5. **A card for any announced size** (ADR-028 F-1): the daemon posts a file announcement whose
+//!    size is the largest a share can announce (`u64::MAX`), as `vox room post` posts any
+//!    envelope; the phone shows its card, by its name, and keeps running.
+//! 6. **A file in a thread opens there** (ADR-033 TH-2; F-3): the daemon shares a file to the room
+//!    in reply to its own post; once the phone's node holds it (apparatus: its copy read through
+//!    the app container), the thread, opened from General, shows its card offering Quick Look.
+//! 7. **Who pulled the phone's share** (F-7; S26): after the daemon pulled the phone's file in
+//!    (3), the phone's own card, its room opened again, says "pulled by studio".
+//!
 //! Attribution: the app ending, a wrong value on its screen or in its files, or a refusal where
 //! none is due, is PRODUCT. A wait that ends with the app running and nothing completed is
 //! CANNOT MEASURE (ADR-018 §6), with the screen. A staging step the daemon refuses is PRODUCT
@@ -43,7 +52,9 @@
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Download says the file
 //! pulled without asking the node, so the app's files hold no copy; (2) the viewer draws a 320
-//! pixel thumbnail of the copy; (3) Share posts nothing; (4) the card drops the node's reason.
+//! pixel crop of the copy; (3) Share posts nothing; (4) the card drops the node's reason; (5) the
+//! size is converted to `Int64` unchecked; (6) the thread passes its cards no pull state; (7) the
+//! card leaves out who pulled it.
 //!
 //! Known (reported for its owner, not this leg's): for a share its sharer stopped, the phone's
 //! node gives the transfer's socket error ("reading the reply: Connection reset by peer") where
@@ -111,6 +122,79 @@ pub fn a_person_shares_and_opens_files(
     app.tap("image-close", "(2) Done");
     eprintln!("(2) the daemon's image, pulled by the node and opened: {drawn:?}");
 
+    // (5) An announcement of the largest size a share can say, addressed to the daemon's node so
+    // that the phone's node leaves it be.
+    let huge = serde_json::json!({
+        "v": 1, "type": "file", "body": "the largest size", "to": [joined.daemon_fp],
+        "data": { "name": "huge.bin", "size": u64::MAX, "sha256": "ab".repeat(32), "tag": "huge" }
+    });
+    d.run(&["room", "post", room, &huge.to_string()], "");
+    let rows = d.rows_until(room, &["the largest size"]);
+    let entry = row(&rows, "the largest size")["entry_hash"]
+        .as_str()
+        .unwrap_or_else(|| panic!("PRODUCT (staging): the daemon's announcement has no id"))
+        .to_owned();
+    let card = app.see(&format!("message-{entry}"), "(5) the largest size's card");
+    assert!(
+        card.contains("huge.bin"),
+        "PRODUCT (5): the card of a file announced at {} bytes must name it: it says {card:?}",
+        u64::MAX
+    );
+    eprintln!("(5) a file announced at {} bytes: {card:?}", u64::MAX);
+
+    // (6) A file shared in a thread, pulled by the phone's node; the thread offers it to open.
+    let root = d.run(&["room", "post", room, "--json", "a thread for a file"], "");
+    let root: serde_json::Value = serde_json::from_str(&root)
+        .unwrap_or_else(|e| panic!("PRODUCT (staging): `vox room post --json` said {root:?}: {e}"));
+    let root = root["entry_hash"].as_str().unwrap_or_default().to_owned();
+    let threaded = dir.join("in-the-thread.txt");
+    std::fs::write(&threaded, b"a file in a thread").unwrap();
+    d.run(
+        &[
+            "share",
+            room,
+            threaded.to_str().unwrap(),
+            "--re",
+            &root,
+            "-m",
+            "a file in the thread",
+        ],
+        "",
+    );
+    let rows = d.rows_until(room, &["a file in the thread"]);
+    let entry = row(&rows, "a file in the thread")["entry_hash"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let until = std::time::Instant::now() + TIMEOUT;
+    while copy_in_app(sim, &full, "in-the-thread.txt").is_none() {
+        assert!(
+            std::time::Instant::now() < until,
+            "CANNOT MEASURE (6): the phone's node had not pulled the thread's file within {}s",
+            TIMEOUT.as_secs()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    app.tap(&format!("thread-summary-{root}"), "(6) the thread");
+    app.see(
+        &format!("message-{entry}"),
+        "(6) the file's card in the thread",
+    );
+    let (offered, said) = app.first(
+        &[
+            &format!("file-look-{entry}"),
+            &format!("file-download-{entry}"),
+        ],
+        "(6) the file's card in the thread",
+    );
+    assert!(
+        offered == format!("file-look-{entry}"),
+        "PRODUCT (6): the phone's node holds the thread's file, and its card in the thread offers \
+         {offered} ({said:?}), not Quick Look"
+    );
+    app.act("back");
+    eprintln!("(6) the thread's file, held by the node: its card in the thread offers {said:?}");
+
     // (3) The phone shares a file picked with Files…; the daemon pulls it while the app is open.
     let name = "phone-share.txt";
     let phone_bytes: Vec<u8> = (0..1500u32).map(|i| (i * 13 + 1) as u8).collect();
@@ -174,6 +258,11 @@ pub fn a_person_shares_and_opens_files(
          while the app is open; it said: {said}"
     );
     eprintln!("(3) the daemon pulled the phone's {name}, the same bytes: {said}");
+    let shared_entry = announced
+        .as_ref()
+        .and_then(|r| r["entry_hash"].as_str())
+        .unwrap_or_default()
+        .to_owned();
 
     // (4) A pull the sharer refuses: shared, then no longer served.
     let refused = dir.join("withdrawn.txt");
@@ -200,6 +289,18 @@ pub fn a_person_shares_and_opens_files(
          node's reason: the card shows {seen} ({said:?}), saying {state:?}"
     );
     eprintln!("(4) the refused pull says: {state:?}");
+
+    // (7) The room opened again: the words under the phone's own share are read afresh, and say
+    // who pulled it in (3).
+    app.act("back");
+    app.tap(&format!("room-{full}"), "(7) the room again");
+    let receipts = app.see(&format!("receipts-{shared_entry}"), "(7) the phone's share");
+    assert!(
+        receipts.contains("pulled by studio"),
+        "PRODUCT (7): the daemon (studio) pulled the phone's {name} in (3), and the phone's card \
+         says {receipts:?}"
+    );
+    eprintln!("(7) the phone's own share says: {receipts:?}");
 }
 
 /// The daemon shares `path` in `room`, with `note`, addressed to `to` (none: the room): its
