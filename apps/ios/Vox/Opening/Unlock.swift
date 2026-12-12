@@ -10,27 +10,29 @@ struct Unlock: View {
 
     var body: some View {
         let name = phone.name ?? ""
-        VStack(alignment: .leading, spacing: Space.s12) {
-            Text("Unlock node \(name)").title()
-            Text("Type node \(name)'s identity passphrase, or leave it empty for a node made with none.")
-                .secondaryText()
-            SecureField("Identity passphrase", text: $passphrase)
-                .textContentType(.oneTimeCode)
-                .voxField()
-                .accessibilityIdentifier("unlock-passphrase")
-            if let refusal = phone.refusal {
-                StateMark(kind: .danger, words: refusal).accessibilityIdentifier("unlock-refusal")
+        ScrollView {
+            VStack(alignment: .leading, spacing: Space.s12) {
+                Text("Unlock node \(name)").title()
+                Text("Type node \(name)'s identity passphrase, or leave it empty for a node made with none.")
+                    .secondaryText()
+                SecureField("Identity passphrase", text: $passphrase)
+                    .textContentType(.oneTimeCode)
+                    .voxField()
+                    .accessibilityIdentifier("unlock-passphrase")
+                if let refusal = phone.refusal {
+                    StateMark(kind: .danger, words: refusal).accessibilityIdentifier("unlock-refusal")
+                }
+                Button("Unlock") {
+                    let typed = passphrase
+                    passphrase = ""
+                    phone.unlock(passphrase: typed)
+                }
+                .buttonStyle(.voxPrimary)
+                .accessibilityIdentifier("unlock")
             }
-            Button("Unlock") {
-                let typed = passphrase
-                passphrase = ""
-                phone.unlock(passphrase: typed)
-            }
-            .buttonStyle(.voxPrimary)
-            .accessibilityIdentifier("unlock")
-            Spacer()
+            .padding(Space.s20)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(Space.s20)
         .panelSurface()
     }
 }

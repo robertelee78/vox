@@ -1,6 +1,7 @@
 // Join a room (S5): its link and its passphrase, two entries typed apart; the passphrase is never
-// read from a link or a QR code (ADR-057 IO-13, IO-18; ADR-028 R-4). The words are the Mac's
-// `RoomForm` (`Commands.swift`).
+// read from a link or a QR code (ADR-057 IO-13, IO-18; ADR-028 R-4). The link is typed, pasted or
+// scanned (S28, IO-23): a scan only fills the link field, and joining is still the person's Join.
+// The words are the Mac's `RoomForm` (`Commands.swift`).
 
 import SwiftUI
 
@@ -13,6 +14,7 @@ struct Join: View {
     @State private var joining = false
     /// The node's refusal, in its sentence; the sheet stays open with what was typed.
     @State private var refusal: String?
+    @State private var scanning = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -34,8 +36,9 @@ struct Join: View {
                                 if let first = pasted.first { link = first }
                             }
                             .accessibilityIdentifier("join-paste")
-                            // Scan (S28, H-33) goes here: it puts a scanned room link in `link`,
-                            // never a passphrase.
+                            Button("Scan") { scanning = true }
+                                .buttonStyle(VoxButtonStyle())
+                                .accessibilityIdentifier("join-scan")
                         }
                     }
                     VStack(alignment: .leading, spacing: Space.s8) {
@@ -85,6 +88,9 @@ struct Join: View {
                 }
             }
             .disabled(joining)
+            .sheet(isPresented: $scanning) {
+                Scanner(phone: phone, kind: .roomLink) { link = $0 }
+            }
         }
         .presentationDetents([.medium, .large])
         .interactiveDismissDisabled(joining)
