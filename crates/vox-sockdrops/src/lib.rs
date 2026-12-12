@@ -394,6 +394,66 @@ pub fn nat64_synthesized(v4: std::net::Ipv4Addr) -> Option<std::net::Ipv6Addr> {
     found
 }
 
+/// Interface indices of up interfaces that have an IPv6 link-local address.
+///
+/// A link-local address received without a zone must be dialled on a local link. The OS owns
+/// these indices; a peer's index has no meaning on this machine.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub fn ipv6_link_local_scopes() -> io::Result<Vec<u32>> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `list` is writable; a successful call returns a list freed once below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut scopes = Vec::new();
+    let mut at = list;
+    while !at.is_null() {
+        // SAFETY: `at` belongs to the live list returned by `getifaddrs`.
+        let info = unsafe { &*at };
+        if info.ifa_flags & libc::IFF_UP as u32 != 0 && !info.ifa_addr.is_null() {
+            // SAFETY: a non-null interface address starts with a `sockaddr` family.
+            let family = unsafe { (*info.ifa_addr).sa_family };
+            if i32::from(family) == libc::AF_INET6 {
+                // SAFETY: an AF_INET6 interface address is a `sockaddr_in6`.
+                let address =
+                    unsafe { info.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned() };
+                if std::net::Ipv6Addr::from(address.sin6_addr.s6_addr).is_unicast_link_local() {
+                    // SAFETY: the OS supplied this entry's NUL-terminated interface name.
+                    let scope = unsafe { libc::if_nametoindex(info.ifa_name) };
+                    if scope != 0 {
+                        scopes.push(scope);
+                    }
+                }
+            }
+        }
+        at = info.ifa_next;
+    }
+    // SAFETY: `list` is the successful `getifaddrs` result, freed once.
+    unsafe { libc::freeifaddrs(list) };
+    scopes.sort_unstable();
+    scopes.dedup();
+    Ok(scopes)
+}
+
+/// Interface enumeration is unavailable on this platform.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+pub fn ipv6_link_local_scopes() -> io::Result<Vec<u32>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "IPv6 link-local interface enumeration is unavailable",
+    ))
+}
+
 /// `KERN_PROCARGS2`'s layout: `argc` (a native `i32`), the executable's path and its terminating
 /// NULs, then `argc` NUL-terminated strings (the environment follows, and is not read).
 #[cfg(target_os = "macos")]
