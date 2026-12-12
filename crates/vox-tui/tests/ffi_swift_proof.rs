@@ -162,16 +162,17 @@
 //!    room), removes it choosing to evict, and its saved removal keeps no room membership; the
 //!    node leaves the program's room roster (as the room's Pause menu captures it) and the second
 //!    daemon's `vox computer status` says it was removed from its group; (e) the daemon removes
-//!    the program's computer with `vox computer remove`, its review naming the program's node in
-//!    the room they share and the eviction taken as today; once the removal reaches the program
-//!    (its status offers the retirement review) its status says `removed`, and the daemon's
-//!    agent node no longer lists the program's node; (f) the program retires the old group and
-//!    its status says it is in no group.
-//!    NOT OBSERVED: that the program cannot read or drive a Session step the agent node writes
-//!    after (e). Staged, that later step never reached the agent's own `vox room session` within
-//!    120 s, with either room choice: the daemon said "Session activity is saved and waiting for
-//!    its room: node: this room's trust withdrawal is incomplete", a suspected product fault
-//!    being traced apart (the H-36 pull request says how it was staged).
+//!    the program's computer with `vox computer remove --keep-rooms` (the program's node stays in
+//!    the room they share, so what it loses there is what the removal took from its computer;
+//!    evicting is (g)'s), its review naming the program's node in that room; once the removal
+//!    reaches the program (its status offers the retirement review) its status says `removed`;
+//!    once the removal is applied (the daemon's `vox computer status` confirmed, no node
+//!    applying, nothing of the removal pending; the program's status naming no node applying),
+//!    a later step of the agent's Session, typed through its hook, is shown by the agent's own
+//!    `vox room session`, while the program's open Sessions no longer list that Session and its
+//!    read of it is refused in the node's words ("this node cannot read that Session"); and the
+//!    daemon's agent node no longer lists the program's node; (f) the program retires the old
+//!    group and its status says it is in no group.
 //!    Stopping the node ends its computer's management role and drops it with its signer
 //!    (IO-13), and returns only once every task of the node's runtime has been dropped: nothing a
 //!    person sees says the signer is gone, so it is not gated here; it rests on review of
@@ -188,6 +189,12 @@
 //! - (c) the program's approval is sent as a rejection (`node_drive.rs` `drive`): the hook gives
 //!   Claude Code `deny`.
 //! - (e) a removed computer's status does not say `removed` (`vox-core` `Management::status`).
+//! - (e) the removal takes no Drive grant away: the remaining computer's node keeps a removed
+//!   node it lets drive (`PolicyWrite::run_checked` in `trust_save.rs` skips untrusting a Drive
+//!   holder), and the removed computer's node keeps its grants (its plan in `computer.rs`
+//!   `derive_plan` denies nothing): the program still lists the agent's Session with `can_drive`
+//!   true and reads its later step. Either half alone leaves the claim green: each side's
+//!   revocation alone cuts the program off.
 //! - (f) `changeComputerBinding` answers without changing (`node_computer.rs`): the program's
 //!   status still says `removed`.
 //! - (g) `removeComputer` keeps the room memberships whatever the person chose
@@ -1766,14 +1773,13 @@ fn a_computer(
         |(ok, out, _)| *ok && out.contains("This computer was removed from its group."),
     );
 
-    // (e) The daemon removes the program's computer, its room choice taken as today (the
-    // program's node evicted from the room they share).
+    // (e) The daemon removes the program's computer, keeping the program's node in the room they
+    // share (`--keep-rooms`; evicting is (g)'s): what the program may still read of the agent's
+    // Session there is then what the removal took from its computer, not what leaving the room
+    // took.
+    let phone_computer = phone["fingerprint"].as_str().unwrap_or_default().to_owned();
     let mut remove = d
-        .command(&[
-            "computer",
-            "remove",
-            phone["fingerprint"].as_str().unwrap_or_default(),
-        ])
+        .command(&["computer", "remove", &phone_computer, "--keep-rooms"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1788,7 +1794,7 @@ fn a_computer(
         removal.status.success()
             && reviewed.contains("Remove computer Swift Phone (")
             && reviewed.contains(&format!("{app_fp} in room "))
-            && reviewed.contains("evict through vox room remove-member"),
+            && reviewed.contains("keep membership"),
         "PRODUCT (staging): the daemon's `vox computer remove` must review the program's node in \
          the room they share and remove it: {}{reviewed}",
         String::from_utf8_lossy(&removal.stdout)
@@ -1803,6 +1809,85 @@ fn a_computer(
         removed["state"] == "removed",
         "PRODUCT: removed by the daemon, the program's status must say this computer was removed \
          from its group (state \"removed\"): {removed}"
+    );
+    // The removal applied on the daemon: its status keeps the removal with nothing of it pending,
+    // names no node still applying, and the computer's trust is confirmed.
+    let applied = until_shown(
+        watch,
+        "the daemon's removal of the program's computer applied",
+        || json(&["computer", "status", "--json"]),
+        |s| {
+            let removals = s["removals"].as_array();
+            s["state"] == "confirmed"
+                && s["pending_nodes"].as_array().is_some_and(Vec::is_empty)
+                && removals.is_some_and(|r| r.iter().any(|r| r["computer"] == phone_computer))
+                && removals.is_some_and(|r| {
+                    r.iter()
+                        .all(|r| r["pending"].as_array().is_some_and(Vec::is_empty))
+                })
+        },
+    );
+    // A later step of the agent's Session, a prompt typed at its terminal through its hook: the
+    // agent's own `vox room session` shows it.
+    hook(
+        "UserPromptSubmit",
+        serde_json::json!({ "prompt": "after-removal: ship it" }),
+    );
+    until_shown(
+        watch,
+        "the agent's later step in its own `vox room session`",
+        || agent_session(d, room),
+        |lines| {
+            lines.iter().any(|l| {
+                l["line"]
+                    .as_str()
+                    .is_some_and(|l| l.contains("after-removal"))
+            })
+        },
+    );
+    // The removal applied on the program's side too: its status names no node still applying.
+    let phone_applied = until_shown(
+        watch,
+        "the program's computer having applied its removal to its node",
+        || app.ok("status", "reading the program's status"),
+        |p| {
+            p["pending_nodes"]
+                .as_array()
+                .is_some_and(|pending| pending.is_empty())
+        },
+    );
+    // What the program may drive and read of the agent's Session now: its open Sessions, and its
+    // read of that Session, each answered (a node asking to be tried again is asked again).
+    let still = until_shown(
+        watch,
+        "the program's open Sessions answered",
+        || listed(&mut app),
+        Option::is_some,
+    )
+    .unwrap_or_default();
+    let read_later = until_shown(
+        watch,
+        "the program's read of the agent's Session answered",
+        || match app.call(&format!(
+            "read-session {phone_room} {agent_fp} {AGENT_SESSION}"
+        )) {
+            Err(said) if said.ends_with("; retry") => None,
+            answered => Some(answered),
+        },
+        Option::is_some,
+    )
+    .unwrap_or_else(|| Err(String::new()));
+    eprintln!(
+        "(e) the daemon, removal applied: {applied}\nthe program, applied: {phone_applied}\nits \
+         open Sessions: {still:?}\nits read of the agent's Session: {read_later:?}"
+    );
+    let words = "this node cannot read that Session";
+    assert!(
+        agents(&still).is_empty() && read_later.as_ref().is_err_and(|said| said.contains(words)),
+        "PRODUCT: removed, the program must list the agent's Session as none it may drive, and \
+         its read of that Session, whose later step the agent's own `vox room session` shows, \
+         must be refused in the node's words ({words:?}): its open Sessions {still:?}; its read \
+         {read_later:?}"
     );
     let after = until_shown(
         watch,
