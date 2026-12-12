@@ -2,7 +2,7 @@
 //! IO-14; ADR-014 M-21; screens S8, S20, S21, S22–S25, S29–S31 of `docs/design/ios-app-screens.md`):
 //! one leg of the iPhone app's journey, driven through the app's screen against the real scratch
 //! `vox daemon` of H-7's leg ([`Joined`]) and a real headless anchor (`vox node`), all on loopback
-//! and built from the same commit. The journey calls it after H-8's leg, with the app on Rooms,
+//! and built from the same commit. The journey calls it after H-19's leg, with the app on Rooms,
 //! and leaves the app on Rooms for H-29's leg; `the_iphone_app_creates_a_room_and_uses_its_menu`
 //! calls it alone, after first run.
 //!
@@ -279,8 +279,11 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
     );
     eprintln!("(3b) the daemon keeps the room's Session steps {steps} s");
 
-    // (13) Before the daemon trusts the phone with drive, pausing it is refused by the daemon's
-    // node (ADR-033 PA-3), and the sheet says so in that node's words (`host.rs`).
+    // (13) While the daemon trusts the phone with read only, pausing it is refused by the
+    // daemon's node (ADR-033 PA-3), and the sheet says so in that node's words (`host.rs`). In
+    // the journey H-19's leg gave the phone drive on this daemon: it is taken back first, as a
+    // person types `vox trust read` (staging).
+    d.run(&["trust", "read", phone_fp], "");
     menu(app, "menu-pause", "(13) the menu");
     app.see(&format!("pause-target-{d_fp}"), "(13) the daemon's node");
     app.tap("pause-confirm", "(13) confirm");
