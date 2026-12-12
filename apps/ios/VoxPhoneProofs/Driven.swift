@@ -15,7 +15,9 @@
 //   {"do":"gone","id":ID,"within":S} wait up to S seconds for the element to be gone
 //   {"do":"tap","id":ID,"within":S}  find it, then tap it
 //   {"do":"type","id":ID,"text":T,"within":S}   find it, tap it, type T ("replace":true: delete
-//                                     what the field holds first, as a person clears it)
+//                                     what the field holds first, as a person clears it;
+//                                     "at_once":true: one typeText for a long text, plain fields
+//                                     only)
 //   {"do":"first","ids":[ID…],"within":S}  wait up to S seconds for any of the elements; which
 //   {"do":"labeled","text":T,"within":S}   wait up to S seconds for an element whose label holds T
 //   {"do":"press","id":ID,"within":S}   find it, then press and hold it, as a long press
@@ -135,7 +137,11 @@ final class Driven: XCTestCase {
                     let held = "\(field.value ?? "")"
                     field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: held.count))
                 }
-                for key in text { field.typeText(String(key)) }
+                if request["at_once"] as? Bool == true {
+                    field.typeText(text)
+                } else {
+                    for key in text { field.typeText(String(key)) }
+                }
                 let value = "\(field.value ?? "")"
                 answer["value"] = value
                 if value.count != text.count { answer["screen"] = screen() }

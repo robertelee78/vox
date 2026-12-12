@@ -4,18 +4,25 @@
 // screen that opened it, which puts it where a paste goes: a scan opens, joins and trusts nothing.
 //
 // - What a code holds is untrusted: it is trimmed, refused when longer than any QR code can hold
-//   (2,953 bytes: version 40 at error correction L), and read by the parser that screen's entry
-//   is read with (`ScanKind.accepts`). A code that is not what was asked is said, and the scanner
+//   (`most`: version 40 at error correction L), and read by the parser that screen's entry is
+//   read with (`ScanKind.accepts`). A code that is not what was asked is said, and the scanner
 //   stays open.
 // - The camera is asked for on the first scan, iOS showing the Info.plist's
-//   NSCameraUsageDescription. When it is off for Vox, that is said with Open Settings; when it is
-//   off or there is no camera (the simulator has none), a field to paste or type into goes
-//   through the same `read` as a code the camera saw.
-// - IO-13: while Vox is not the active app or the node is not open, the camera session is stopped
-//   and its preview covered (S3's cover); it starts again when both are back. What the field
-//   holds is cleared when the node's generation moves.
+//   NSCameraUsageDescription, and asked again whenever Vox returns to the screen while it is off
+//   (the person may have turned it on in Settings). When it is off for Vox, that is said with Open
+//   Settings; when it is off, interrupted (a call, another app) or there is no camera (the
+//   simulator has none), a field to paste or type into goes through the same `read` as a code
+//   the camera saw.
+// - Each capture run hands its codes to `read` only while it is the current run: stopping it, the
+//   scanner going away, Vox leaving the screen or the node's generation moving end it, and a code
+//   it had already queued is dropped.
+// - IO-13: while Vox is not the active app or the node is not open, no capture runs and the
+//   camera's picture is not drawn. The whole sheet, field included, is to be covered by H-15's
+//   window-level privacy cover (S3), so this screen draws no cover of its own; the field is
+//   cleared when the node's generation moves.
 
 import AVFoundation
+import Combine
 import SwiftUI
 
 /// What a scan is for: its title, what is said of a code that is something else, and the reader
@@ -30,21 +37,19 @@ enum ScanKind {
     /// `Scanner(phone: phone, kind: .pairingCode) { code = $0; computers.review(code: $0) }`.
     case pairingCode
 
-    var title: String {
+    var title: String { "Scan a \(noun)" }
+
+    var noun: String {
         switch self {
-        case .roomLink: "Scan a room link"
-        case .fingerprint: "Scan a fingerprint"
-        case .pairingCode: "Scan a pairing code"
+        case .roomLink: "room link"
+        case .fingerprint: "fingerprint"
+        case .pairingCode: "pairing code"
         }
     }
 
-    var notThis: String {
-        switch self {
-        case .roomLink: "This QR code is not a room link."
-        case .fingerprint: "This QR code is not a fingerprint."
-        case .pairingCode: "This QR code is not a pairing code."
-        }
-    }
+    var notThis: String { "This QR code is not a \(noun)." }
+
+    var tooLong: String { "This is longer than any QR code holds, so it is not a \(noun)." }
 
     /// What `text` gives the screen that asked, or nil when it is not what was asked: a room link
     /// as `join_room` parses one (`isRoomLink`); the bare fingerprint of a fingerprint or a copied
@@ -69,6 +74,8 @@ struct Scanner: View {
         /// Asking iOS for it, or starting it.
         case asking
         case on
+        /// A call or another app took it, or it failed; it is tried again when free.
+        case interrupted
         /// The person turned it off for Vox, or it is restricted.
         case off
         /// This device gives the app no camera.
@@ -96,17 +103,21 @@ struct Scanner: View {
                     switch state {
                     case .asking, .on:
                         ZStack {
-                            if state == .on { CameraPreview(session: camera.session) }
+                            if state == .on && active { CameraPreview(session: camera.session) }
                             RoundedRectangle(cornerRadius: 12)
                                 .stroke(VoxTokens.Colors.accent, lineWidth: 3)
                                 .padding(Space.s20)
-                            if !active { Cover() }
                         }
                         .aspectRatio(1, contentMode: .fit)
                         .frame(maxWidth: .infinity)
+                        .background(VoxTokens.Colors.bgBase)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                         .accessibilityHidden(true)
                         Text("Hold the QR code inside the frame.").secondaryText()
+                    case .interrupted:
+                        Text("The camera stopped: a call or another app is using it. Paste or type "
+                            + "instead; scanning starts again when the camera is free.")
+                            .accessibilityIdentifier("scan-interrupted")
                     case .off:
                         Text("The camera is off for Vox. Paste or type instead, or turn the camera on in "
                             + "Settings.")
@@ -122,7 +133,7 @@ struct Scanner: View {
                         Text("This iPhone gives Vox no camera to scan with. Paste or type instead.")
                             .accessibilityIdentifier("scan-no-camera")
                     }
-                    if state == .off || state == .none {
+                    if state == .interrupted || state == .off || state == .none {
                         TextField("Paste or type it", text: $entry)
                             .font(Theme.mono)
                             .textInputAutocapitalization(.never)
@@ -158,38 +169,83 @@ struct Scanner: View {
                 }
             }
         }
-        .task { await start() }
+        .task { await prepare() }
         .onChange(of: active) { _, now in
-            if now && state == .on { camera.start() } else { camera.stop() }
+            guard now else {
+                camera.stop()
+                return
+            }
+            switch state {
+            // Back from Settings, perhaps with the camera turned on.
+            case .off:
+                state = .asking
+                Task { await prepare() }
+            case .on, .interrupted: run()
+            case .asking, .none: break
+            }
         }
         .onChange(of: phone.generation) {
+            camera.stop()
             entry = ""
             said = nil
+            if active && state == .on { run() }
         }
         .onDisappear { camera.stop() }
+        .onReceive(told(AVCaptureSession.wasInterruptedNotification)) { _ in
+            if state == .on { state = .interrupted }
+        }
+        .onReceive(told(AVCaptureSession.interruptionEndedNotification)) { _ in
+            if state == .interrupted && active { run() }
+        }
+        .onReceive(told(AVCaptureSession.didStartRunningNotification)) { _ in
+            if state == .interrupted && active { state = .on }
+        }
+        .onReceive(told(AVCaptureSession.runtimeErrorNotification)) { note in
+            guard state == .on || state == .interrupted else { return }
+            state = .interrupted
+            // Media services reset: the session is to be started again; any other failure waits
+            // for the next return to the screen.
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? AVError
+            if error?.code == .mediaServicesWereReset && active { run() }
+        }
     }
 
-    /// The camera, asked for on the first scan.
-    private func start() async {
+    /// The camera session's notification `name`, on the main queue.
+    private func told(_ name: Notification.Name) -> AnyPublisher<Notification, Never> {
+        NotificationCenter.default.publisher(for: name, object: camera.session)
+            .receive(on: DispatchQueue.main)
+            .eraseToAnyPublisher()
+    }
+
+    /// The camera, asked for when it has not been, then set up and run while it may.
+    private func prepare() async {
         guard let device = AVCaptureDevice.default(for: .video) else {
             state = .none
             return
         }
-        var allowed = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
-        if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
-            allowed = await AVCaptureDevice.requestAccess(for: .video)
-        }
-        guard allowed else {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            break
+        case .notDetermined:
+            guard await AVCaptureDevice.requestAccess(for: .video) else {
+                state = .off
+                return
+            }
+        default:
             state = .off
             return
         }
-        guard camera.configure(device) else {
+        guard camera.configured || camera.configure(device) else {
             state = .none
             return
         }
-        camera.read = { read($0) }
         state = .on
-        if active { camera.start() }
+        if active { run() }
+    }
+
+    /// A new capture run, ending any before it.
+    private func run() {
+        camera.run { read($0) }
     }
 
     /// What a code held, or what was pasted or typed instead: handed over once when it is what
@@ -197,11 +253,14 @@ struct Scanner: View {
     private func read(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        guard text.utf8.count <= Self.most, let value = kind.accepts(text) else {
+        guard text.utf8.count <= Self.most else {
+            said = kind.tooLong
+            return
+        }
+        guard let value = kind.accepts(text) else {
             said = kind.notThis
             return
         }
-        camera.read = nil
         camera.stop()
         found(value)
         dismiss()
@@ -209,42 +268,59 @@ struct Scanner: View {
 }
 
 /// The camera, read for QR codes. Its session starts and stops on a queue of its own, as
-/// AVCaptureSession asks; what it reads arrives on the main queue.
-final class QRCamera: NSObject, AVCaptureMetadataOutputObjectsDelegate {
+/// AVCaptureSession asks; what a run reads arrives on the main queue, where runs start and stop.
+final class QRCamera {
     let session = AVCaptureSession()
-    /// Given each QR code's text as it is seen.
-    var read: ((String) -> Void)?
+    private let output = AVCaptureMetadataOutput()
     private let queue = DispatchQueue(label: "vox.scanner")
+    /// The current run's reader; a code queued for an earlier one finds its `read` gone.
+    private var reader: Reader?
+
+    var configured: Bool { !session.inputs.isEmpty }
 
     /// Whether the session reads `device`'s QR codes.
     func configure(_ device: AVCaptureDevice) -> Bool {
-        guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input)
+        guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input),
+              session.canAddOutput(output)
         else { return false }
         session.addInput(input)
-        let output = AVCaptureMetadataOutput()
-        guard session.canAddOutput(output) else { return false }
         session.addOutput(output)
-        output.setMetadataObjectsDelegate(self, queue: .main)
         output.metadataObjectTypes = [.qr]
         return true
     }
 
-    func start() {
+    /// Start a run whose codes go to `read`, ending any run before it.
+    func run(_ read: @escaping (String) -> Void) {
+        stop()
+        let reader = Reader(read)
+        self.reader = reader
+        output.setMetadataObjectsDelegate(reader, queue: .main)
         let session = session
         queue.async { if !session.isRunning { session.startRunning() } }
     }
 
+    /// End the run: codes it already queued are dropped, and its `read` (which holds the screen
+    /// that started it) is let go.
     func stop() {
+        reader?.read = nil
+        reader = nil
+        output.setMetadataObjectsDelegate(nil, queue: nil)
         let session = session
         queue.async { if session.isRunning { session.stopRunning() } }
     }
 
-    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject],
-                        from connection: AVCaptureConnection) {
-        guard let code = objects.lazy
-            .compactMap({ ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }).first
-        else { return }
-        read?(code)
+    private final class Reader: NSObject, AVCaptureMetadataOutputObjectsDelegate {
+        var read: ((String) -> Void)?
+
+        init(_ read: @escaping (String) -> Void) { self.read = read }
+
+        func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject],
+                            from connection: AVCaptureConnection) {
+            guard let read, let code = objects.lazy
+                .compactMap({ ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }).first
+            else { return }
+            read(code)
+        }
     }
 }
 

@@ -41,20 +41,35 @@ a QR code to scan.
    put through a QR generator). Observe: "✓ Matches …, all 13 groups." Scan another node's
    fingerprint QR. Observe: "Group n does not match: … This is not the node you were given: do
    not trust it." Observe that nothing was trusted: Cancel leaves the offer in the room.
-6. **The preview is covered and the camera stops when Vox is not active (IO-13).** With the
-   scanner open and the camera running: (a) pull down Control Center or open the app switcher;
-   observe the preview is covered by the Vox mark at once, and the camera-in-use indicator (the
-   green dot) goes out. Return; observe the picture comes back. (b) Lock the phone with the
-   scanner open; unlock; observe the preview stays covered until the node has opened again, then
-   the camera runs again. (c) In the app switcher, observe the snapshot shows no camera picture.
-7. **Camera off for Vox.** In Settings › Privacy & Security › Camera, turn Vox off. Open a
-   scanner. Observe: "The camera is off for Vox. Paste or type instead, or turn the camera on in
-   Settings.", **Open Settings** opens Vox's page in Settings, and the field below takes a pasted
-   room link with **Paste** or a typed one with **Use**, filling the link field as a scan does.
-   Turn the camera on again.
-8. **Real codes' size.** Record the distance and angle at which a room-link QR code shown on a
-   Mac's screen and one on a second phone's screen scan, and how long a scan takes from pointing
-   to the field filled.
+6. **The camera stops and its picture goes when Vox is not active (IO-13).** With the scanner
+   open and the camera running: (a) pull down Control Center or open the app switcher; observe
+   the whole scanner is covered by the window's privacy cover (H-15) at once, the keyboard gone,
+   and the camera-in-use indicator (the green dot) goes out. Return; observe the picture comes
+   back. (b) Lock the phone with the scanner open; unlock; observe no picture until the node has
+   opened again, then the camera runs again. (c) In the app switcher, observe the snapshot shows
+   no camera picture and no typed text.
+7. **Camera off for Vox, then turned on.** In Settings › Privacy & Security › Camera, turn Vox
+   off. Open a scanner. Observe: "The camera is off for Vox. Paste or type instead, or turn the
+   camera on in Settings.", **Open Settings** opens Vox's page in Settings, and the field below
+   takes a pasted room link with **Paste** or a typed one with **Use**, filling the link field
+   as a scan does. Then open a scanner again, tap **Open Settings**, turn the camera on, and
+   return to Vox (the app switcher or the back link): observe the same scanner now shows the
+   camera's picture and scans, without being closed and opened again.
+8. **A capture interrupted, and its recovery.** With the scanner open and the camera running,
+   (a) take a phone call (or a FaceTime call) and (b) separately, open a camera-using app over
+   Vox in Split View or Slide Over where the iPhone allows, or pull down Control Center and use
+   its camera or code scanner control. Observe while interrupted: "The camera stopped: a call or
+   another app is using it. Paste or type instead; scanning starts again when the camera is
+   free." with the field to paste or type. End the call or close the other use; observe the
+   picture returns and a room link then scans.
+9. **Cancel during capture.** With the camera running, point it at a room-link QR code and tap
+   **Cancel** at once (repeat a few times, cancelling as the code comes into the frame). Observe:
+   the scanner closes and the link field stays as it was: a code read just before Cancel never
+   fills it. Likewise, lock the phone while a code is in the frame; on unlock, the field is
+   unchanged unless the scanner had closed with the code before the lock.
+10. **Real codes' size.** Record the distance and angle at which a room-link QR code shown on a
+    Mac's screen and one on a second phone's screen scan, and how long a scan takes from
+    pointing to the field filled.
 
 ## Lock and privacy: the cover over a sheet (S3; H-15)
 
