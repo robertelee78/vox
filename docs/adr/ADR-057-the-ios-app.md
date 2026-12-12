@@ -50,8 +50,8 @@ does; the phone joins rooms one at a time and has the Mac's Room menu.* *(Amende
   removal's one evict-or-keep choice for all the rooms it lists; each place is marked.)*
   *(Amended 2026-12-12, amendment 4, recording the decider's answers of that day on a question
   form and in his typed words, and one review finding: one TestFlight upload, so no separate chat
-  beta build (IO-8, IO-19, H-21, H-25); the app's identifier `us.vox.app` and its icon from the Vox
-  mark (IO-7); export compliance changes nothing in Vox's cryptography (IO-7); the local-network
+  beta build (IO-8, IO-19, H-21, H-25); the app's identifier `us.vox.app` and its icon, the
+  approved Vox mark he chose (IO-7); export compliance changes nothing in Vox's cryptography (IO-7); the local-network
   usage description and what H-22 is to record (IO-14, SP-3, H-22). The text was not put to him.
   All in the section "Amendment 4"; each amended place is marked. Nothing is built.)*
 - **Release**: v0.5.0. "one of the biggest wants that I have for v0.5.0 is iOS app" (the decider,
@@ -133,8 +133,9 @@ are not additional rulings of his.
   *(Amended, amendment 1:)* the privacy information MUST state that the app uses no remote push
   and no background refresh and sends no device token to anyone (IO-10, IO-11).
   *(Amended, amendment 4:)* there is one TestFlight upload for v0.5.0 (IO-19). The app's
-  identifier is `us.vox.app`, the same as the Mac app's (the option he chose). Its icon is to be
-  made from the Vox mark and shown to him for approval; it is not yet approved. Nothing in Vox's
+  identifier is `us.vox.app`, the same as the Mac app's (the option he chose). Its icon is the
+  approved Vox mark (`assets/brand/vox-mark.svg`, ADR-028 L-10) on `#0c0d0f`, full-bleed, 15%
+  larger than the Mac icon's proportions (the option he chose). Nothing in Vox's
   cryptography changes for App Store paperwork, and the export-compliance answer in App Store
   Connect remains his to give (Amendment 4 (a) item 4).
 - **IO-8. Proof and release.** This is a scoped amendment to ADR-018 §9.1: the real iOS simulator
@@ -980,7 +981,7 @@ spike's words are quoted where it observed them.
     and reported; that spike is not a gate. Pairing by paste is proved in H-24.
   - Depends on: H-15, H-33.
 
-## Amendment 4 (2026-12-12): one TestFlight upload, and three recorded decisions
+## Amendment 4 (2026-12-12): one TestFlight upload, and four recorded decisions
 
 *(Added 2026-12-12, amendment 4, from the decider's answers of 2026-12-12 on a question form and
 in his typed words, and from one review finding. Where he typed words they are quoted; otherwise
@@ -1000,9 +1001,12 @@ place is marked where it stands.
 2. **The app's identifier.** The option he chose: "Keep us.vox.app, the same as the Mac app". The
    iPhone app's identifier is `us.vox.app`.
 3. **The icon.** He typed: "/opt/voxlucis.us has images -- Ithink we can turn one into the app
-   icon?". The only image there is `public/favicon.svg`, the Vox mark on its `#0c0d0f` plate. The
-   iPhone icon is to be made from the Vox mark and shown to him for approval; it is not yet
-   approved.
+   icon?". The only image there is `public/favicon.svg`, which turned out to be an older V, not the
+   approved Vox mark (ADR-028 L-10), so the approved mark was used. Shown four candidates (the
+   approved mark on dark; the same 15% larger; the approved mark on light; the website's older V),
+   the option he chose: "2: the same, 15% larger". The iPhone icon is the approved Vox mark
+   (`assets/brand/vox-mark.svg`) on `#0c0d0f`, full-bleed, 15% larger than the Mac icon's
+   proportions; this choice approves that artwork.
 4. **Export compliance.** He typed: "I have no idea what this is talking about but we want to use
    the strong post quantum encryption where it is appropriate I don't want to weaken my standards
    for any bullshit reasons". Nothing in Vox's cryptography changes for App Store paperwork. The
