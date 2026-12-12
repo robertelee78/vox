@@ -92,12 +92,13 @@
 //!
 //! ## IO-27 — two nodes on a link-local address reach each other directly
 //!
-//! **The staging.** Two `vox daemon`s, each listening on this box's link-local loopback address
-//! (`fe80::1%lo0` on macOS) and given no anchor: one creates a room and gives its link, which names
-//! the host at `/ip6/fe80::1/udp/P` (an address carries no scope); the other joins by that link.
-//! Each trusts the other and posts once. A box whose loopback has no link-local address that
-//! carries traffic (Linux's `lo` has none unless one is added) cannot stage it, and the run says
-//! APPARATUS.
+//! **The staging.** A `vox daemon` on this box's link-local loopback address (`fe80::1%lo0` on
+//! macOS) gives a room link naming `/ip6/fe80::1/udp/P` (an address carries no scope). A second
+//! daemon joins, first bound to that link and then, with fresh profiles, bound to `[::]`.
+//! Each trusts the other and posts once, without an anchor. Held loopback UDP sinks replace
+//! mapping servers under `test-knobs`; UPnP is disabled, so the wildcard case touches no router.
+//! A box whose loopback has no traffic-carrying link-local address (Linux's `lo` has none unless
+//! one is added) cannot stage it, and the run says APPARATUS.
 //!
 //! **Asserted:** the join gets in, and each reads the other's post (ADR-012 N-1, N-2: the same
 //! link needs no anchor). A post not read within [`READ_WITHIN`] is CANNOT MEASURE.
@@ -106,6 +107,8 @@
 //! link-local candidate without the socket's scope (the arm that gives it `l.scope_id()`
 //! removed): the host's answers come from `[fe80::1%1]:P`, not the `[fe80::1]:P` dialled, QUIC drops
 //! each, and the join says "the room's host did not answer" (`board (unreached)`).
+//! Removing only the wildcard scope expansion must likewise fail the wildcard guest's join,
+//! while the original bound guest still joins and reads.
 
 #![cfg(unix)]
 
@@ -761,6 +764,7 @@ fn loopback_link_local() -> Option<std::net::SocketAddrV6> {
 #[ignore = "production Argon2id + a real PoW; run in release"]
 fn two_daemons_on_a_link_local_address_join_and_read_each_other() {
     watchdog::arm();
+    test_knobs::require(&["VOX_TEST_GATEWAY"]);
     let Some(at) = loopback_link_local() else {
         panic!(
             "APPARATUS: this box's loopback interface has no link-local address that carries \
@@ -768,131 +772,152 @@ fn two_daemons_on_a_link_local_address_join_and_read_each_other() {
              nodes on one link cannot be staged"
         );
     };
-    let listen = format!("[{}%{}]:0", at.ip(), at.scope_id());
-    let tmp = world::tempdir();
-    let (host_dir, guest_dir) = (tmp.path().join("host"), tmp.path().join("guest"));
-    let mut fps = Vec::new();
-    let mut daemons = Vec::new();
-    for (name, dir) in [("host", &host_dir), ("guest", &guest_dir)] {
-        world::mkdir(&dir.join("cfg"));
-        let (ok, fp, err) = vox_once(dir, &args(&["id"]));
-        assert!(ok, "PRODUCT (staging): vox id ({name}): {err}");
-        fps.push(fp.trim().to_owned());
-        let pass = dir.join("daemon-passphrase");
-        std::fs::write(&pass, format!("{}\n", world::IDENTITY))
-            .unwrap_or_else(|e| panic!("APPARATUS: could not write {}: {e}", pass.display()));
-        let mut d = VoxProc::spawn(
-            name,
-            dir,
+    // Both address families must have a parseable override: an absent family would leave its
+    // real gateway discovery available. Keep the sinks bound until every daemon has stopped.
+    let sink4 =
+        UdpSocket::bind("127.0.0.1:0").expect("APPARATUS: could not bind the IPv4 mapping sink");
+    let sink6 =
+        UdpSocket::bind("[::1]:0").expect("APPARATUS: could not bind the IPv6 mapping sink");
+    let gateways = format!(
+        "{},{}",
+        sink4.local_addr().expect("APPARATUS: IPv4 sink address"),
+        sink6.local_addr().expect("APPARATUS: IPv6 sink address")
+    );
+    let mapping_env = [
+        ("VOX_TEST_GATEWAY", gateways.as_str()),
+        ("VOX_TEST_UPNP", ""),
+    ];
+    let host_listen = format!("[{}%{}]:0", at.ip(), at.scope_id());
+    for guest_listen in [host_listen.as_str(), "[::]:0"] {
+        let tmp = world::tempdir();
+        let (host_dir, guest_dir) = (tmp.path().join("host"), tmp.path().join("guest"));
+        let mut fps = Vec::new();
+        let mut daemons = Vec::new();
+        for (name, dir, listen) in [
+            ("host", &host_dir, host_listen.as_str()),
+            ("guest", &guest_dir, guest_listen),
+        ] {
+            world::mkdir(&dir.join("cfg"));
+            let (ok, fp, err) = vox_once(dir, &args(&["id"]));
+            assert!(ok, "PRODUCT (staging): vox id ({name}): {err}");
+            fps.push(fp.trim().to_owned());
+            let pass = dir.join("daemon-passphrase");
+            std::fs::write(&pass, format!("{}\n", world::IDENTITY))
+                .unwrap_or_else(|e| panic!("APPARATUS: could not write {}: {e}", pass.display()));
+            let mut d = VoxProc::spawn_env(
+                name,
+                dir,
+                &args(&[
+                    "daemon",
+                    "--passphrase-file",
+                    &world::utf8(&pass),
+                    "--listen",
+                    listen,
+                ]),
+                &mapping_env,
+            );
+            d.expect_staging("the daemon's control socket", |l| {
+                l.contains("control socket")
+            });
+            daemons.push(d);
+        }
+        for (dir, fp, name) in [(&host_dir, &fps[1], "guest"), (&guest_dir, &fps[0], "host")] {
+            let (ok, out, err) = vox_once(dir, &args(&["trust", "add", fp, "--name", name]));
+            assert!(ok, "PRODUCT (staging): trust add {name}: {out}\n{err}");
+        }
+        let pass = world::room_pass_file(tmp.path(), "a room on one link");
+        let (ok, out, err) = vox_once(
+            &host_dir,
             &args(&[
-                "daemon",
+                "room",
+                "create",
                 "--passphrase-file",
-                &world::utf8(&pass),
-                "--listen",
-                &listen,
+                &pass,
+                "--name",
+                "one-link",
             ]),
         );
-        d.expect_staging("the daemon's control socket", |l| {
-            l.contains("control socket")
-        });
-        daemons.push(d);
-    }
-    for (dir, fp, name) in [(&host_dir, &fps[1], "guest"), (&guest_dir, &fps[0], "host")] {
-        let (ok, out, err) = vox_once(dir, &args(&["trust", "add", fp, "--name", name]));
-        assert!(ok, "PRODUCT (staging): trust add {name}: {out}\n{err}");
-    }
-    let pass = world::room_pass_file(tmp.path(), "a room on one link");
-    let (ok, out, err) = vox_once(
-        &host_dir,
-        &args(&[
-            "room",
-            "create",
-            "--passphrase-file",
-            &pass,
-            "--name",
-            "one-link",
-        ]),
-    );
-    assert!(ok, "PRODUCT (staging): room create: {out}\n{err}");
-    let listed = vox_once(&host_dir, &args(&["room", "list"])).1;
-    let room = listed
-        .split_whitespace()
-        .find(|w| w.len() >= 12 && w.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or_else(|| panic!("PRODUCT (staging): no room id in `vox room list`: {listed}"))
-        .to_owned();
-    let (ok, link, err) = vox_once(&host_dir, &args(&["room", "link", &room]));
-    let link = link.trim().to_owned();
-    assert!(
-        ok && link.contains(&format!("b=/ip6/{}/udp/", at.ip())),
-        "PRODUCT (staging): the host on {listen} gave no link naming it there: {link}\n{err}"
-    );
+        assert!(ok, "PRODUCT (staging): room create: {out}\n{err}");
+        let listed = vox_once(&host_dir, &args(&["room", "list"])).1;
+        let room = listed
+            .split_whitespace()
+            .find(|w| w.len() >= 12 && w.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or_else(|| panic!("PRODUCT (staging): no room id in `vox room list`: {listed}"))
+            .to_owned();
+        let (ok, link, err) = vox_once(&host_dir, &args(&["room", "link", &room]));
+        let link = link.trim().to_owned();
+        assert!(
+            ok && link.contains(&format!("b=/ip6/{}/udp/", at.ip())),
+            "PRODUCT (staging): the host on {host_listen} gave no link naming it there: {link}\n{err}"
+        );
 
-    let t0 = Instant::now();
-    let (ok, out, err) = vox_once(
-        &guest_dir,
-        &args(&["room", "join", "--passphrase-file", &pass, &link]),
-    );
-    eprintln!(
-        "[proof] guest on {listen} joining a host on {listen}: joined {ok} after {:?}",
-        t0.elapsed()
-    );
-    assert!(
-        ok && format!("{out}{err}").contains("joined one-link"),
-        "PRODUCT: a guest on {listen} did not get into the room of a host on its link, by the \
-         link {link}:\nstdout:\n{out}\nstderr:\n{err}\nhost:\n{}",
-        daemons[0].transcript()
-    );
-
-    let posts = [
-        (&host_dir, "a post from the host on its link"),
-        (&guest_dir, "a post from the guest on its link"),
-    ];
-    for (dir, text) in posts {
-        let (ok, out, err) = vox_once(dir, &args(&["room", "post", &room, text]));
-        assert!(ok, "PRODUCT: room post {text:?}: {out}\n{err}");
-    }
-    // `vox room read` as `vox_once` runs it while a daemon holds the root, keeping how it ended: a
-    // read that refuses or crashes is the product's answer at once, not a read still to come.
-    let reads = |dir: &std::path::Path| {
-        let out = std::process::Command::new(world::VOX)
-            .args(["room", "read", &room])
-            .env("VOX_TEST_KEYCHAIN", world::attach::keychain(dir))
-            .env("VOX_PROXY", world::proxy())
-            .env("VOX_DATA_DIR", dir)
-            .env("VOX_CONFIG_DIR", dir.join("cfg"))
-            .env("VOX_IDENTITY_PASSPHRASE", world::IDENTITY)
-            .env_remove("VOX_ROOM_PASSPHRASE")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap_or_else(|e| panic!("APPARATUS: could not run vox room read: {e}"));
-        let (said, err) = (
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
+        let t0 = Instant::now();
+        let (ok, out, err) = vox_once(
+            &guest_dir,
+            &args(&["room", "join", "--passphrase-file", &pass, &link]),
+        );
+        eprintln!(
+            "[proof] guest on {guest_listen} joining a host on {host_listen}: joined {ok} after {:?}",
+            t0.elapsed()
         );
         assert!(
-            out.status.success(),
-            "PRODUCT: `vox room read` in {} ended {}:\nstdout:\n{said}\nstderr:\n{err}",
-            dir.display(),
-            out.status
+            ok && format!("{out}{err}").contains("joined one-link"),
+            "PRODUCT: a guest on {guest_listen} did not get into the room of a host on its link, by the \
+             link {link}:\nstdout:\n{out}\nstderr:\n{err}\nhost:\n{}",
+            daemons[0].transcript()
         );
-        said
-    };
-    let t0 = Instant::now();
-    let (mut host_read, mut guest_read) = (String::new(), String::new());
-    while t0.elapsed() < READ_WITHIN {
-        host_read = reads(&host_dir);
-        guest_read = reads(&guest_dir);
-        if host_read.contains(posts[1].1) && guest_read.contains(posts[0].1) {
-            eprintln!(
-                "[proof] each read the other's post within {:?}",
-                t0.elapsed()
-            );
-            return;
+
+        let posts = [
+            (&host_dir, "a post from the host on its link"),
+            (&guest_dir, "a post from the guest on its link"),
+        ];
+        for (dir, text) in posts {
+            let (ok, out, err) = vox_once(dir, &args(&["room", "post", &room, text]));
+            assert!(ok, "PRODUCT: room post {text:?}: {out}\n{err}");
         }
-        std::thread::sleep(Duration::from_millis(250));
+        // A refused or crashed read is the product's answer, not a read still to come.
+        let reads = |dir: &std::path::Path| {
+            let out = std::process::Command::new(world::VOX)
+                .args(["room", "read", &room])
+                .env("VOX_TEST_KEYCHAIN", world::attach::keychain(dir))
+                .env("VOX_PROXY", world::proxy())
+                .env("VOX_DATA_DIR", dir)
+                .env("VOX_CONFIG_DIR", dir.join("cfg"))
+                .env("VOX_IDENTITY_PASSPHRASE", world::IDENTITY)
+                .env_remove("VOX_ROOM_PASSPHRASE")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap_or_else(|e| panic!("APPARATUS: could not run vox room read: {e}"));
+            let (said, err) = (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            );
+            assert!(
+                out.status.success(),
+                "PRODUCT: `vox room read` in {} ended {}:\nstdout:\n{said}\nstderr:\n{err}",
+                dir.display(),
+                out.status
+            );
+            said
+        };
+        let t0 = Instant::now();
+        let (mut host_read, mut guest_read) = (String::new(), String::new());
+        while t0.elapsed() < READ_WITHIN {
+            host_read = reads(&host_dir);
+            guest_read = reads(&guest_dir);
+            if host_read.contains(posts[1].1) && guest_read.contains(posts[0].1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert!(
+            host_read.contains(posts[1].1) && guest_read.contains(posts[0].1),
+            "CANNOT MEASURE: within {READ_WITHIN:?} of both posts, each did not read the other's.\n\
+             the host read:\n{host_read}\nthe guest read:\n{guest_read}"
+        );
+        eprintln!(
+            "[proof] guest on {guest_listen} and host each read the other's post within {:?}",
+            t0.elapsed()
+        );
     }
-    panic!(
-        "CANNOT MEASURE: within {READ_WITHIN:?} of both posts, each did not read the other's.\n\
-         the host read:\n{host_read}\nthe guest read:\n{guest_read}"
-    );
 }
