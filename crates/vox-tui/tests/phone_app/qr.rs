@@ -119,6 +119,9 @@ pub fn a_person_shows_and_scans_qr_codes(
         NOT_A_ROOM_LINK,
         "(5) a pairing code asked for a room link",
     );
+    // The code is cancelled: the computers leg after this one pairs this daemon afresh.
+    let invite = pair["invite_id"].as_str().unwrap_or_default();
+    d.run(&["computer", "cancel", invite, "--json"], "");
     app.tap("join-scan", "(6) Scan again");
     let most = most();
     let long = format!("{link}&{}", "p".repeat(most - link.len()));

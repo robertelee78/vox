@@ -29,7 +29,7 @@
 //! `redb` has one writer at a time; the `Node` actor is that writer.
 //!
 //! ## Space
-//! Deleting (TTL pruning) does not shrink the file; [`Store::compact`] does, and
+//! Deleting (TTL pruning) does not shrink the file; compaction does, and
 //! the node schedules it after pruning (ADR-016 §Consequences).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1736,7 +1736,7 @@ impl Store {
     /// Begin an atomic multi-write batch. Nothing is visible until
     /// [`Batch::commit`]; a dropped batch writes nothing. It commits flushed to disk unless it
     /// says it holds only derived state ([`Batch::derived`]); received entries outside the
-    /// ruled set begin through [`Self::received_batch`]. A batch that then queues something of the
+    /// ruled set begin through `Self::received_batch`. A batch that then queues something of the
     /// ruled set is flushed anyway ([`Batch::ruled`]) (ADR-038 FX-30).
     pub fn batch(&self) -> Result<Batch<'_>> {
         if let Some(flow) = ReceivedFlow::current() {
@@ -1793,7 +1793,7 @@ impl Store {
     /// flush, every row on disk after a SIGKILL). It holds redb's one writer for the whole disk
     /// flush. No measured duration is a correctness bound: FX-31 moves flush latency off paths
     /// that do not depend on it. Nothing to flush costs one `F_FULLFSYNC` all the same, so callers
-    /// present an exact [`ReceivedDebt`] (ADR-038 FX-30).
+    /// present an exact `ReceivedDebt` (ADR-038 FX-30).
     ///
     /// # Errors
     /// The transaction cannot be begun or committed.
@@ -2975,7 +2975,7 @@ impl Batch<'_> {
     }
 
     /// Commit every queued write atomically: flushed to disk unless the batch said it holds
-    /// only derived state or a received entry outside the ruled set ([`Class`]).
+    /// only derived state or a received entry outside the ruled set (`Class`).
     pub fn commit(self) -> Result<()> {
         let Self {
             mut txn,

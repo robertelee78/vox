@@ -1138,9 +1138,10 @@ impl Node {
                     });
                     IngressReason::Publication { token, task }
                 }
-                (_, Fault::ComputerPolicy) | (Error::ComputerPolicySuperseded, _) => {
-                    IngressReason::Authority
-                }
+                // A trust withdrawal still running in this room: its completion
+                // (`governance_save.rs`, the room marked reconciled) wakes Authority waits.
+                (_, Fault::ComputerPolicy | Fault::TrustRemovalIncomplete)
+                | (Error::ComputerPolicySuperseded, _) => IngressReason::Authority,
                 _ => IngressReason::Permanent,
             };
             self.session_ingress_waits.insert(

@@ -165,10 +165,10 @@ struct Scanner: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                            camera.stop()
-                            dismiss()
-                        }
-                        .accessibilityIdentifier("scan-cancel")
+                        camera.stop()
+                        dismiss()
+                    }
+                    .accessibilityIdentifier("scan-cancel")
                 }
             }
         }

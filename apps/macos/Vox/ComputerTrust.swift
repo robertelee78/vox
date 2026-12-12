@@ -246,16 +246,12 @@ struct ComputerTrustView: View {
                                         .accessibilityIdentifier("computer-remove-" + application.computer.fingerprint)
                                         .focused($focused, equals: .remove(application.computer.fingerprint))
                                         .id(ComputerTrustFocus.remove(application.computer.fingerprint))
-                                        Text(applicationState(application, status: status))
+                                        Text(ComputerWords.application(application, state: status.state,
+                                                                       reachable: model.reachable))
                                             .secondaryText()
                                             .accessibilityIdentifier("computer-application-" + application.computer.fingerprint)
-                                        Text(application.computer.fingerprint == status.thisComputer.fingerprint
-                                             ? "Connectivity: this computer"
-                                             : application.exchangeInFlight
-                                             ? "Connectivity: exchange in progress; current reachability unknown"
-                                             : application.exchangeFailures > 0
-                                             ? "Connectivity: last exchange failed; current reachability unknown"
-                                             : "Connectivity: current reachability unknown")
+                                        Text(ComputerWords.connectivity(application,
+                                                                        thisComputer: status.thisComputer.fingerprint))
                                             .secondaryText()
                                         DisclosureGroup("Exchange diagnostics") {
                                         Text("Exchanged \(application.exchanges) time(s) in \(application.exchangeAttempts) attempt(s) · \(application.exchangeFailures) failed in a row")
@@ -710,21 +706,6 @@ struct ComputerTrustView: View {
             Text("Your approval has been sent and cannot be withdrawn here. You can close this window while pairing finishes.")
                 .secondaryText()
         }
-    }
-
-    private func applicationState(_ application: ComputerApplication, status: ComputerStatus) -> String {
-        var states: [String] = []
-        if status.state == "quarantined" { states.append("Trust suspended") }
-        let confirmation = application.confirmed ? "Application confirmed" : "Awaiting application confirmation"
-        states.append(model.reachable ? confirmation : "Last known: \(confirmation.lowercased())")
-        if application.convergenceState == "repaired-late" {
-            states.append("Repaired late")
-        } else if application.convergenceState == "expired" {
-            states.append("Expired before convergence")
-        } else if application.convergenceState == "replaced" {
-            states.append("Expired revision replaced")
-        }
-        return states.joined(separator: "; ")
     }
 
     private func convergenceEvidence(_ application: ComputerApplication) -> String {

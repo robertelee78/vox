@@ -17,6 +17,10 @@ struct NodeReady: View {
                     .accessibilityIdentifier("node-ready-qr")
                 Text("People who add this fingerprint to their keyring let you read what they write.")
                     .secondaryText()
+                Text("To steer your computers' agents from this phone, pair it with a computer in "
+                    + "You › My Computers.")
+                    .secondaryText()
+                    .accessibilityIdentifier("node-ready-computers")
                 Button("Continue") { phone.shown() }
                     .buttonStyle(.voxPrimary)
                     .accessibilityIdentifier("node-ready-continue")

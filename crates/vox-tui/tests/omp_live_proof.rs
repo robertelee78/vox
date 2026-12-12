@@ -53,8 +53,15 @@
 //! return for a decided delivery removed, the race v0.4.39 lost was not reached here and this
 //! proof stayed green.
 //!
-//! Optional (decider, 2026-10-01 and 2026-12-04): it blocks nothing, and only a build with
-//! `live-model-sandbox` starts a model. docs/release/optional-proofs.md says how to run it.
+//! **#1683, contended guards** ([`contended_omp_conversations_still_register_and_post`]): four
+//! real OMP conversations on one node, driven by a loopback script instead of a model. One
+//! conversation's native guard is held in short spans while all four stream tool output. Then a
+//! conversation started afterwards registers and posts, and the contended one posts. It needs
+//! no model and no sign-in, so it runs without `live-model-sandbox`; each OMP is confined by
+//! `oc_sandbox::offline_profile`, as the stand-in proofs confine their harnesses.
+//!
+//! Optional (decider, 2026-10-01 and 2026-12-04): both block nothing, and only a build with
+//! `live-model-sandbox` starts a model. docs/release/optional-proofs.md says how to run them.
 
 #![cfg_attr(not(feature = "optional-proofs"), allow(dead_code, unused_imports))]
 #![cfg(unix)]
@@ -64,7 +71,10 @@ mod unlock_staging;
 
 #[path = "support/optional_proof.rs"]
 mod optional_proof;
-optional_proof::not_run!(a_live_omp_conversation_keeps_its_turn_its_room_news_and_its_posts);
+optional_proof::not_run!(
+    a_live_omp_conversation_keeps_its_turn_its_room_news_and_its_posts,
+    contended_omp_conversations_still_register_and_post
+);
 
 #[path = "../../vox-core/tests/support/watchdog.rs"]
 mod watchdog;
@@ -484,60 +494,65 @@ impl Omp {
         if let Some(id) = resume {
             cmd.args(["--resume", id]);
         }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap_or_else(|e| panic!("APPARATUS: cannot start OMP's terminal: {e}"));
-        let stdin = child
-            .stdin
-            .take()
-            .expect("APPARATUS: the terminal driver's stdin");
-        let out = child
-            .stdout
-            .take()
-            .expect("APPARATUS: the terminal driver's stdout");
-        let (tx, lines) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut tui = Tui {
-            child,
-            stdin,
-            lines,
-            screen,
-            keep: kept(&format!("{nth}.screen")),
-        };
-        // OMP's status line names the directory it runs in.
-        let ready = tui.shows(90, PROJECT);
-        let drawn = String::from_utf8_lossy(&tui.drawn()).into_owned();
-        // Nothing is typed into OMP's setup screen, which a new agent directory opens on unless
-        // told otherwise, and which takes a prompt for a search.
-        assert!(
-            !drawn.contains("Setup step") && !drawn.contains("Sign in to your providers"),
-            "APPARATUS, CANNOT MEASURE: OMP opened on its setup screen; nothing was typed into \
-             it. Its terminal is kept at {}",
-            tui.keep.display()
-        );
-        assert!(
-            !drawn.contains("Failed to load extension"),
-            "PRODUCT: OMP refused the extension `vox agent plugin omp --node {NODE}` printed; \
-             its terminal is kept at {}",
-            tui.keep.display()
-        );
-        assert!(
-            ready,
-            "APPARATUS: OMP did not reach its prompt in 90 s; no prompt was typed. Its terminal \
-             is kept at {}",
-            tui.keep.display()
-        );
-        tui
+        open_tui(cmd, screen, kept(&format!("{nth}.screen")))
     }
+}
+
+/// OMP's terminal driver started by `cmd`, once OMP is at its prompt.
+fn open_tui(mut cmd: Command, screen: PathBuf, keep: PathBuf) -> Tui {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot start OMP's terminal: {e}"));
+    let stdin = child
+        .stdin
+        .take()
+        .expect("APPARATUS: the terminal driver's stdin");
+    let out = child
+        .stdout
+        .take()
+        .expect("APPARATUS: the terminal driver's stdout");
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut tui = Tui {
+        child,
+        stdin,
+        lines,
+        screen,
+        keep,
+    };
+    // OMP's status line names the directory it runs in.
+    let ready = tui.shows(90, PROJECT);
+    let drawn = String::from_utf8_lossy(&tui.drawn()).into_owned();
+    // Nothing is typed into OMP's setup screen, which a new agent directory opens on unless
+    // told otherwise, and which takes a prompt for a search.
+    assert!(
+        !drawn.contains("Setup step") && !drawn.contains("Sign in to your providers"),
+        "APPARATUS, CANNOT MEASURE: OMP opened on its setup screen; nothing was typed into \
+         it. Its terminal is kept at {}",
+        tui.keep.display()
+    );
+    assert!(
+        !drawn.contains("Failed to load extension"),
+        "PRODUCT: OMP refused the extension `vox agent plugin omp --node {NODE}` printed; \
+         its terminal is kept at {}",
+        tui.keep.display()
+    );
+    assert!(
+        ready,
+        "APPARATUS: OMP did not reach its prompt in 90 s; no prompt was typed. Its terminal \
+         is kept at {}",
+        tui.keep.display()
+    );
+    tui
 }
 
 /// The name of the agent's project directory, which OMP's status line shows.
@@ -835,6 +850,80 @@ fn open_session(data: &Path, cfg: &Path, room: &str, what: &str) -> String {
     }
 }
 
+/// The person and the agent's node, one room, `project` bound to it, each node trusting the
+/// other: the daemon (stopped when dropped) and the room's id.
+fn stage_room(data: &Path, cfg: &Path, project: &Path) -> (Daemon, String) {
+    for node in [PERSON, NODE] {
+        staged_as(data, cfg, node, &["node", "create", node], None);
+    }
+    let (ok, said) = vox_as(data, cfg, PERSON, &["node", "attach", PERSON], None);
+    let daemon = Daemon(data.to_path_buf());
+    assert!(
+        ok,
+        "APPARATUS (staging): `vox node attach {PERSON}` failed: {said}"
+    );
+    staged_as(data, cfg, NODE, &["node", "attach", NODE], None);
+    staged_as(
+        data,
+        cfg,
+        PERSON,
+        &["room", "create", "--passphrase-file", "-", "--name", "work"],
+        Some("room passphrase\n"),
+    );
+    let list = staged_as(data, cfg, PERSON, &["room", "list"], None);
+    let room = list
+        .split_whitespace()
+        .next()
+        .unwrap_or_else(|| panic!("APPARATUS (staging): `vox room list` shows no room: {list:?}"))
+        .to_owned();
+    let said = staged_as(data, cfg, PERSON, &["room", "link", &room], None);
+    let link = said
+        .split_whitespace()
+        .find(|w| w.starts_with("vox://"))
+        .unwrap_or_else(|| panic!("APPARATUS (staging): `vox room link` printed no link: {said}"))
+        .to_owned();
+    let fingerprint = |node: &str| {
+        staged_as(data, cfg, node, &["id"], None)
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let (person_fp, agent_fp) = (fingerprint(PERSON), fingerprint(NODE));
+    staged_as(
+        data,
+        cfg,
+        PERSON,
+        &["trust", "add", &agent_fp, "--name", NODE],
+        None,
+    );
+    let bound = project.display().to_string();
+    staged_as(
+        data,
+        cfg,
+        NODE,
+        &[
+            "room",
+            "join",
+            "--passphrase-file",
+            "-",
+            &link,
+            "--bind",
+            &bound,
+        ],
+        Some("room passphrase\n"),
+    );
+    staged_as(
+        data,
+        cfg,
+        NODE,
+        &["trust", "add", &person_fp, "--name", PERSON],
+        None,
+    );
+    println!("[proof] (1) room {room}: {NODE} joined it with {bound} bound to it");
+    (daemon, room)
+}
+
 #[cfg(feature = "optional-proofs")]
 #[test]
 #[ignore = "drives a live OMP conversation's model turns; optional, on the decider's request, in release"]
@@ -896,79 +985,14 @@ fn a_live_omp_conversation_keeps_its_turn_its_room_news_and_its_posts() {
         .unwrap_or_else(|e| panic!("APPARATUS: cannot put vox on the sandbox's PATH: {e}"));
 
     // ---- (1) the person and the agent's node, one room, the project bound to it ----
-    for node in [PERSON, NODE] {
-        staged_as(&data, &cfg, node, &["node", "create", node], None);
-    }
-    let (ok, said) = vox_as(&data, &cfg, PERSON, &["node", "attach", PERSON], None);
-    let _daemon = Daemon(data.clone());
-    assert!(
-        ok,
-        "APPARATUS (staging): `vox node attach {PERSON}` failed: {said}"
-    );
-    staged_as(&data, &cfg, NODE, &["node", "attach", NODE], None);
-    staged_as(
-        &data,
-        &cfg,
-        PERSON,
-        &["room", "create", "--passphrase-file", "-", "--name", "work"],
-        Some("room passphrase\n"),
-    );
-    let list = staged_as(&data, &cfg, PERSON, &["room", "list"], None);
-    let room = list
-        .split_whitespace()
-        .next()
-        .unwrap_or_else(|| panic!("APPARATUS (staging): `vox room list` shows no room: {list:?}"))
-        .to_owned();
-    let said = staged_as(&data, &cfg, PERSON, &["room", "link", &room], None);
-    let link = said
-        .split_whitespace()
-        .find(|w| w.starts_with("vox://"))
-        .unwrap_or_else(|| panic!("APPARATUS (staging): `vox room link` printed no link: {said}"))
-        .to_owned();
-    let fingerprint = |node: &str| {
-        staged_as(&data, &cfg, node, &["id"], None)
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let (person_fp, agent_fp) = (fingerprint(PERSON), fingerprint(NODE));
-    staged_as(
-        &data,
-        &cfg,
-        PERSON,
-        &["trust", "add", &agent_fp, "--name", NODE],
-        None,
-    );
-    let bound = project.display().to_string();
-    staged_as(
-        &data,
-        &cfg,
-        NODE,
-        &[
-            "room",
-            "join",
-            "--passphrase-file",
-            "-",
-            &link,
-            "--bind",
-            &bound,
-        ],
-        Some("room passphrase\n"),
-    );
-    staged_as(
-        &data,
-        &cfg,
-        NODE,
-        &["trust", "add", &person_fp, "--name", PERSON],
-        None,
-    );
-    println!("[proof] (1) room {room}: {NODE} joined it with {bound} bound to it");
+    let (_daemon, room) = stage_room(&data, &cfg, &project);
 
     // ---- (2) OMP, confined, loading the extension vox prints ----
     let plugin = Command::new(VOX)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("VOX_DATA_DIR", &data)
+        .env("VOX_CONFIG_DIR", &cfg)
         .args(["agent", "plugin", "omp", "--node", NODE])
         .output()
         .unwrap_or_else(|e| panic!("APPARATUS: cannot run vox agent plugin omp: {e}"));
@@ -1272,4 +1296,490 @@ fn a_live_omp_conversation_keeps_its_turn_its_room_news_and_its_posts() {
             "APPARATUS: the sign-in handed to OMP reached the live OMP conversation's {what}"
         );
     }
+}
+
+/// How many times [`contended_omp_conversations_still_register_and_post`] stages contention
+/// before it asks. Before #1683 was fixed, its reproduction stranded the guard in the second
+/// staging of its first run.
+const CONTENDED_ROUNDS: u32 = 4;
+
+/// One real OMP conversation on the stand-in model (`support/model_standin.py --script`, its own
+/// instance): its terminal, the directory holding its one conversation, and the stand-in's
+/// script. [`Scripted::run`] appends a command and starts a turn: the stand-in answers that turn
+/// with one bash call of the newest line. OMP runs under `oc_sandbox::offline_profile` (the
+/// live-model sandbox's file rules, no network but its stand-in's port).
+struct Scripted {
+    tui: Tui,
+    sessions: PathBuf,
+    script: PathBuf,
+    standin: std::process::Child,
+}
+
+impl Drop for Scripted {
+    fn drop(&mut self) {
+        let _ = self.standin.kill();
+        let _ = self.standin.wait();
+    }
+}
+
+impl Scripted {
+    fn start(
+        (omp, omp_dir): (&Path, &Path),
+        root: &Path,
+        project: &Path,
+        extension: &Path,
+        (data, cfg): (&Path, &Path),
+        name: &str,
+    ) -> Self {
+        let (agent, script, sessions) = (
+            root.join(format!("agent-{name}")),
+            root.join(format!("script-{name}")),
+            root.join(format!("sessions-{name}")),
+        );
+        for d in [&agent, &script, &sessions] {
+            std::fs::create_dir_all(d)
+                .unwrap_or_else(|e| panic!("APPARATUS: cannot make {d:?}: {e}"));
+        }
+        let port_file = root.join(format!("model-{name}.port"));
+        let standin = Command::new("/usr/bin/python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/model_standin.py"
+            ))
+            .arg(&port_file)
+            .arg(root.join(format!("model-{name}.jsonl")))
+            .arg("--script")
+            .arg(&script)
+            .env_clear()
+            .env("PATH", oc_sandbox::SANDBOX_PATH)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("APPARATUS: cannot start the stand-in model: {e}"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let port: u16 = loop {
+            if let Some(p) = std::fs::read_to_string(&port_file)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "CANNOT MEASURE (staging): the stand-in model did not listen within 20 s"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        std::fs::write(
+            agent.join("models.yml"),
+            format!(
+                "providers:\n  standin:\n    baseUrl: http://127.0.0.1:{port}/v1\n    api: \
+                 openai-completions\n    auth: none\n    models:\n      - id: standin\n        \
+                 name: Standin\n        reasoning: false\n        input: [text]\n        \
+                 contextWindow: 128000\n        maxTokens: 4096\n"
+            ),
+        )
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot write OMP's models: {e}"));
+        std::fs::write(
+            agent.join("config.yml"),
+            "startup:\n  setupWizard: false\n  quiet: true\ntui:\n  motion: none\n",
+        )
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot write OMP's config: {e}"));
+        let profile = root.join(format!("omp-{name}.sb"));
+        std::fs::write(
+            &profile,
+            oc_sandbox::offline_profile(&[root, data, cfg], &[omp_dir, Path::new(VOX)], port),
+        )
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot write the sandbox profile: {e}"));
+        let screen = root.join(format!("tui-{name}.screen"));
+        let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pty/live_tui.py");
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.arg(&driver)
+            .arg(&screen)
+            .arg("/usr/bin/sandbox-exec")
+            .arg("-f")
+            .arg(&profile)
+            .arg(omp)
+            .args(["--no-extensions", "-e"])
+            .arg(extension)
+            .arg("--session-dir")
+            .arg(&sessions)
+            .args([
+                "--no-lsp",
+                "--no-skills",
+                "--no-rules",
+                "--no-context-files",
+                "--no-title",
+                "--offline",
+                "--model",
+                "standin/standin",
+                "--tools",
+                "bash",
+            ])
+            .env_clear()
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    root.join("bin").display(),
+                    oc_sandbox::SANDBOX_PATH
+                ),
+            )
+            .env("HOME", root.join("home"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("LANG", "en_US.UTF-8")
+            .env("TERM", "xterm-256color")
+            .env("COLUMNS", "200")
+            .env("LINES", "50")
+            .env("PI_CODING_AGENT_DIR", &agent)
+            .env("VOX_DATA_DIR", data)
+            .env("VOX_CONFIG_DIR", cfg)
+            .env("VOX_BIN", root.join("bin/vox"))
+            .env("VOX_PROXY", "127.0.0.1:0")
+            .current_dir(project);
+        let tui = open_tui(cmd, screen, kept(&format!("{name}.screen")));
+        Self {
+            tui,
+            sessions,
+            script,
+            standin,
+        }
+    }
+
+    /// Give the stand-in `command` as this conversation's next one, and start a turn.
+    fn run(&mut self, command: &str) {
+        let mut cmds = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.script.join("opencode.cmds"))
+            .unwrap_or_else(|e| panic!("APPARATUS: the stand-in's script: {e}"));
+        writeln!(cmds, "{command}")
+            .unwrap_or_else(|e| panic!("APPARATUS: the stand-in's script: {e}"));
+        self.tui.type_line("go on");
+    }
+
+    /// [`Self::run`], then what OMP recorded from the prompt on, once the turn ended.
+    fn turn(&mut self, command: &str) -> Vec<Value> {
+        let before = conversation(&self.sessions);
+        self.run(command);
+        let t0 = Instant::now();
+        loop {
+            let all = conversation(&self.sessions);
+            if ended(&all) > ended(&before) {
+                return all[before.len()..].to_vec();
+            }
+            assert!(
+                t0.elapsed() < TURN,
+                "CANNOT MEASURE: a stand-in turn did not end within {TURN:?} of {command:?}; \
+                 OMP's terminal is kept at {}",
+                self.tui.keep.display()
+            );
+            self.tui.shows(1, "VOXNEVERDRAWN");
+        }
+    }
+
+    fn id(&self) -> String {
+        conversation(&self.sessions)
+            .iter()
+            .find(|e| e["type"] == "session")
+            .and_then(|e| e["id"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("APPARATUS: OMP recorded no conversation id"))
+    }
+}
+
+/// Lets every terminal draw for about `secs` seconds; the driver reads OMP's output only while
+/// it is answering a command.
+fn let_draw(tuis: &mut [&mut Tui], secs: u64) {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(secs) {
+        for tui in tuis.iter_mut() {
+            tui.shows(1, "VOXNEVERDRAWN");
+        }
+    }
+}
+
+/// The OMP fence instance whose binding names native Session `id` (staging only: which inode
+/// the apparatus holds).
+fn instance_of(data: &Path, id: &str) -> Option<PathBuf> {
+    std::fs::read_dir(data.join(".daemon/omp-instances"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|dir| {
+            std::fs::read(dir.join("binding"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|b| b["session"] == id)
+        })
+}
+
+/// #1683. Four OMP conversations on one node stream tool output. Meanwhile the apparatus holds
+/// one conversation's native `mutation` inode in short spans, as that conversation's own
+/// `vox room post` does while it checks the conversation and posts. Then, with every client
+/// let go, **a conversation started afterwards registers and its `vox room post` exits 0**, and
+/// **the contended conversation's next `vox room post` exits 0**. Both are read by `person`.
+///
+/// Before the fix, the daemon's Session receipt driver could strand one of its own receipt
+/// continuations, and with it that inode and its `posting` lock, for as long as it ran. A later
+/// conversation's registration was then refused with "ask again" after its own bound, a
+/// completed answer, so its post said "is not registered on this node". The contended
+/// conversation's post blocked in `flock`, which can be told only by waiting (its tool's bound).
+///
+/// Optional and a rate: a green shows this many stagings on this machine, not every
+/// interleaving. OMP is real, confined as the stand-in proofs confine their harnesses; each
+/// conversation's model is its own `model_standin.py --script`, so no model and no sign-in
+/// take part.
+#[cfg(feature = "optional-proofs")]
+#[test]
+#[ignore = "drives five real OMP conversations on a stand-in model; optional, a troubleshooting proof for #1683"]
+fn contended_omp_conversations_still_register_and_post() {
+    watchdog::arm();
+    assert!(
+        Path::new("/usr/bin/sandbox-exec").is_file(),
+        "APPARATUS, CANNOT MEASURE: no /usr/bin/sandbox-exec; the stand-in sandbox is macOS's"
+    );
+    let (omp_bin, omp_dir) = omp_install();
+    std::fs::create_dir_all("/private/tmp/vc")
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot make /private/tmp/vc: {e}"));
+    let tmp = tempfile::Builder::new()
+        .prefix("omp-guard-")
+        .tempdir_in("/private/tmp/vc")
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot make a temp directory: {e}"));
+    let base = oc_sandbox::real(tmp.path());
+    let (data, cfg, root) = (base.join("vd"), base.join("vc"), base.join("sb"));
+    let project = root.join(PROJECT);
+    for d in [
+        root.join("home"),
+        root.join("tmp"),
+        root.join("bin"),
+        project.clone(),
+    ] {
+        std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("APPARATUS: cannot make {d:?}: {e}"));
+    }
+    std::os::unix::fs::symlink(VOX, root.join("bin/vox"))
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot put vox on OMP's PATH: {e}"));
+    let (_daemon, room) = stage_room(&data, &cfg, &project);
+    let plugin = Command::new(VOX)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("VOX_DATA_DIR", &data)
+        .env("VOX_CONFIG_DIR", &cfg)
+        .args(["agent", "plugin", "omp", "--node", NODE])
+        .output()
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot run vox agent plugin omp: {e}"));
+    assert!(
+        plugin.status.success(),
+        "PRODUCT: `vox agent plugin omp --node {NODE}` failed"
+    );
+    let extension = root.join("vox.ts");
+    std::fs::write(&extension, plugin.stdout)
+        .unwrap_or_else(|e| panic!("APPARATUS: cannot save the extension: {e}"));
+    let start = |name: &str| {
+        Scripted::start(
+            (&omp_bin, &omp_dir),
+            &root,
+            &project,
+            &extension,
+            (&data, &cfg),
+            name,
+        )
+    };
+
+    // ---- (2) four conversations; the first one's registered instance found ----
+    let mut convs: Vec<Scripted> = ["a", "b", "c", "d"].into_iter().map(start).collect();
+    let new = convs[0].turn("echo ready");
+    assert!(
+        results(&new).iter().any(|r| r.contains("ready")),
+        "CANNOT MEASURE: the stand-in turn did not run its command: {}",
+        safe(results(&new))
+    );
+    let a_id = convs[0].id();
+    let t0 = Instant::now();
+    let mutation = loop {
+        if let Some(dir) = instance_of(&data, &a_id) {
+            break dir.join("mutation");
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "CANNOT MEASURE (staging): within 120 s conversation {a_id} has no registered OMP \
+             instance; nothing was contended"
+        );
+        convs[0].tui.shows(1, "VOXNEVERDRAWN");
+    };
+    println!("[proof] (2) four OMP conversations; the contended one is {a_id}");
+
+    // ---- (3) contention: streamed tool output while A's guard is held in short spans ----
+    for round in 0..CONTENDED_ROUNDS {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder = {
+            let (stop, mutation) = (std::sync::Arc::clone(&stop), mutation.clone());
+            std::thread::spawn(move || {
+                use rustix::fs::{flock, FlockOperation};
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&mutation)
+                    .unwrap_or_else(|e| panic!("APPARATUS: cannot open {mutation:?}: {e}"));
+                let spans = [(300, 40), (550, 120), (800, 200), (420, 80), (650, 150)];
+                let mut next = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    let (held, gap) = spans[next % spans.len()];
+                    next += 1;
+                    std::thread::sleep(Duration::from_millis(held));
+                    let _ = flock(&file, FlockOperation::Unlock);
+                    std::thread::sleep(Duration::from_millis(gap));
+                }
+            })
+        };
+        let before: Vec<usize> = convs
+            .iter()
+            .map(|c| ended(&conversation(&c.sessions)))
+            .collect();
+        for (i, conv) in convs.iter_mut().enumerate() {
+            conv.run(&format!(
+                "for i in $(seq 1 2500); do echo c{i}r{round} line $i; sleep 0.01; done"
+            ));
+        }
+        let_draw(
+            &mut convs.iter_mut().map(|c| &mut c.tui).collect::<Vec<_>>(),
+            45,
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        holder
+            .join()
+            .unwrap_or_else(|_| panic!("APPARATUS: the guard holder panicked"));
+        let t0 = Instant::now();
+        while convs
+            .iter()
+            .zip(&before)
+            .any(|(c, before)| ended(&conversation(&c.sessions)) <= *before)
+        {
+            assert!(
+                t0.elapsed() < TURN,
+                "CANNOT MEASURE: a stand-in turn of staging {round} did not end within {TURN:?}"
+            );
+            let_draw(
+                &mut convs.iter_mut().map(|c| &mut c.tui).collect::<Vec<_>>(),
+                2,
+            );
+        }
+        println!("[proof] (3) staging {round} ended; the apparatus holds nothing");
+    }
+
+    // A stand-in turn runs the conversation's own `vox room post`; its exit is a completed
+    // answer, and `person` reads what it posted.
+    let post = |conv: &mut Scripted, word: &str, who: &str| {
+        let new = conv.turn(&format!("vox room post {room} '{word}' 2>&1; echo EXIT=$?"));
+        let printed = results(&new);
+        let exits: Vec<&str> = printed
+            .iter()
+            .flat_map(|p| p.lines())
+            .filter(|l| l.starts_with("EXIT="))
+            .collect();
+        assert!(
+            exits.len() == 1,
+            "CANNOT MEASURE: {who}'s stand-in turn did not run its post once; it printed {}",
+            safe(&printed)
+        );
+        let refused_registration =
+            squeezed(&conv.tui.drawn()).contains("registrationtemporarilyunavailable");
+        assert!(
+            exits == ["EXIT=0"],
+            "PRODUCT: after the contention ended, {who}'s own `vox room post` was refused: {}{}. \
+             Its terminal is kept at {}",
+            safe(&printed),
+            if refused_registration {
+                "; its terminal said its registration was temporarily unavailable"
+            } else {
+                ""
+            },
+            conv.tui.keep.display()
+        );
+        let (read, said) = reads(&data, &cfg, PERSON, &room, word);
+        assert!(
+            read,
+            "PRODUCT: {who}'s `vox room post` exited 0, yet a minute later {PERSON} does not \
+             read {word}; `vox room read` said: {}",
+            safe(&said)
+        );
+    };
+
+    // ---- (4) a conversation started now registers and posts ----
+    // The extension registers a new conversation by itself. The daemon's answer is either the
+    // Session opening or the hook's refusal, which the terminal prints: "registration
+    // temporarily unavailable" (exit 75) once the registration has been told to ask again
+    // after its own 8 s bound. That refusal is a completed answer.
+    // The listing is the shipped `vox room sessions --json`: a refusal or a line that is not a
+    // Session record is said, never read as "no new Session".
+    let open = || -> std::collections::BTreeSet<String> {
+        let (ok, json) = vox_as(
+            &data,
+            &cfg,
+            NODE,
+            &["room", "sessions", &room, "--json"],
+            None,
+        );
+        let rows: Vec<Value> = json
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "PRODUCT: `vox room sessions {room} --json` as {NODE} printed a line that is \
+                     not JSON ({e}): {}",
+                    safe(&json)
+                )
+            });
+        assert!(
+            ok,
+            "PRODUCT: `vox room sessions {room} --json` as {NODE} failed: {}",
+            safe(&json)
+        );
+        rows.iter()
+            .filter(|s| s["harness"] == "omp" && s["open"] == true)
+            .filter_map(|s| s["id"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let before = open();
+    let mut e = start("e");
+    let t0 = Instant::now();
+    loop {
+        assert!(
+            !squeezed(&e.tui.drawn()).contains("registrationtemporarilyunavailable"),
+            "PRODUCT: after the contention ended, a newly started OMP conversation was refused \
+             its registration: its terminal said \"registration temporarily unavailable\" (the \
+             hook's exit 75). Its terminal is kept at {}",
+            e.tui.keep.display()
+        );
+        if !open().is_subset(&before) {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "CANNOT MEASURE: within 60 s a newly started OMP conversation was neither shown as an \
+             open Session by `vox room sessions` nor refused; its terminal is kept at {}",
+            e.tui.keep.display()
+        );
+        e.tui.shows(1, "VOXNEVERDRAWN");
+    }
+    e.turn("echo ready");
+    let pid = std::process::id();
+    post(
+        &mut e,
+        &format!("VOXAFTER-{pid}"),
+        "a conversation started after the contention",
+    );
+    println!("[proof] (4) a conversation started after the contention registered and posted");
+
+    // ---- (5) the contended conversation's next post lands ----
+    post(
+        &mut convs[0],
+        &format!("VOXCONTENDED-{pid}"),
+        "the contended conversation",
+    );
+    println!("[proof] (5) the contended conversation's next post exited 0 and {PERSON} read it");
 }

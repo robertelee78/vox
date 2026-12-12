@@ -1205,7 +1205,7 @@ pub struct AgentSetupArgs {
     pub profile: AccountArgs,
     /// The harness to wire: `claude`, `codex`, `opencode` or `omp`.
     pub harness: String,
-    /// The node's name; defaults to <harness>-<host>, folded to a valid node name.
+    /// The node's name; defaults to `<harness>-<host>`, folded to a valid node name.
     #[arg(long)]
     pub node: Option<String>,
     /// Complete only the hook wiring for a node the app already made and kept.

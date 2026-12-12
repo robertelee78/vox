@@ -23,6 +23,8 @@
 //   {"do":"press","id":ID,"within":S}   find it, then press and hold it, as a long press
 //   {"do":"back"}                     the navigation bar's back button, as a person goes back
 //   {"do":"codes","id":ID,"within":S} scroll to it, then the QR codes CoreImage finds in its pixels
+//   {"do":"labels"}                   every element on the screen with an identifier or a label:
+//                                     `shown`, [{"id","label"}] (what VoiceOver says of each)
 //   {"do":"done"}                     end
 //
 // Every answer carries `ok`, the app's state (XCUIApplication.State: 1 not running, 4 running in
@@ -97,6 +99,19 @@ final class Driven: XCTestCase {
                                                  object: element(id))
             let ok = XCTWaiter().wait(for: [gone], timeout: within) == .completed
             return ok ? ["ok": true] : ["ok": false, "screen": screen()]
+        case "labels":
+            guard app.state == .runningForeground, let root = try? app.snapshot() else {
+                return ["ok": false, "screen": screen()]
+            }
+            var shown: [[String: String]] = []
+            var left: [any XCUIElementSnapshot] = [root]
+            while let next = left.popLast() {
+                if !next.identifier.isEmpty || !next.label.isEmpty {
+                    shown.append(["id": next.identifier, "label": next.label])
+                }
+                left += next.children
+            }
+            return ["ok": true, "shown": shown]
         case "press":
             var answer = seen(element(id), within)
             if answer["ok"] as? Bool == true { element(id).press(forDuration: 1.2) }
