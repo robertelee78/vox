@@ -55,3 +55,8 @@ a QR code to scan.
 8. **Real codes' size.** Record the distance and angle at which a room-link QR code shown on a
    Mac's screen and one on a second phone's screen scan, and how long a scan takes from pointing
    to the field filled.
+
+## Lock and privacy: the cover over a sheet (S3; H-15)
+
+1. With a sheet open and the predictive keyboard up, open the app switcher: the app's card shows
+   the cover, no keyboard.
