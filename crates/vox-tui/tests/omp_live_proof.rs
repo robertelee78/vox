@@ -57,7 +57,8 @@
 //! real OMP conversations on one node, driven by a loopback script instead of a model. One
 //! conversation's native guard is held in short spans while all four stream tool output. Then a
 //! conversation started afterwards registers and posts, and the contended one posts. It needs
-//! no model and no sign-in, so it runs unconfined and without `live-model-sandbox`.
+//! no model and no sign-in, so it runs without `live-model-sandbox`; each OMP is confined by
+//! `oc_sandbox::offline_profile`, as the stand-in proofs confine their harnesses.
 //!
 //! Optional (decider, 2026-10-01 and 2026-12-04): both block nothing, and only a build with
 //! `live-model-sandbox` starts a model. docs/release/optional-proofs.md says how to run them.
@@ -990,6 +991,8 @@ fn a_live_omp_conversation_keeps_its_turn_its_room_news_and_its_posts() {
     let plugin = Command::new(VOX)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("VOX_DATA_DIR", &data)
+        .env("VOX_CONFIG_DIR", &cfg)
         .args(["agent", "plugin", "omp", "--node", NODE])
         .output()
         .unwrap_or_else(|e| panic!("APPARATUS: cannot run vox agent plugin omp: {e}"));
@@ -1362,7 +1365,7 @@ impl Scripted {
             }
             assert!(
                 Instant::now() < deadline,
-                "APPARATUS: the stand-in model did not listen within 20 s"
+                "CANNOT MEASURE (staging): the stand-in model did not listen within 20 s"
             );
             std::thread::sleep(Duration::from_millis(100));
         };
@@ -1558,6 +1561,8 @@ fn contended_omp_conversations_still_register_and_post() {
     let plugin = Command::new(VOX)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("VOX_DATA_DIR", &data)
+        .env("VOX_CONFIG_DIR", &cfg)
         .args(["agent", "plugin", "omp", "--node", NODE])
         .output()
         .unwrap_or_else(|e| panic!("APPARATUS: cannot run vox agent plugin omp: {e}"));
@@ -1595,8 +1600,8 @@ fn contended_omp_conversations_still_register_and_post() {
         }
         assert!(
             t0.elapsed() < Duration::from_secs(120),
-            "APPARATUS (staging): conversation {a_id} has no registered OMP instance; nothing \
-             was contended"
+            "CANNOT MEASURE (staging): within 120 s conversation {a_id} has no registered OMP \
+             instance; nothing was contended"
         );
         convs[0].tui.shows(1, "VOXNEVERDRAWN");
     };
@@ -1707,16 +1712,34 @@ fn contended_omp_conversations_still_register_and_post() {
     // Session opening or the hook's refusal, which the terminal prints: "registration
     // temporarily unavailable" (exit 75) once the registration has been told to ask again
     // after its own 8 s bound. That refusal is a completed answer.
+    // The listing is the shipped `vox room sessions --json`: a refusal or a line that is not a
+    // Session record is said, never read as "no new Session".
     let open = || -> std::collections::BTreeSet<String> {
-        let (_, json) = vox_as(
+        let (ok, json) = vox_as(
             &data,
             &cfg,
             NODE,
             &["room", "sessions", &room, "--json"],
             None,
         );
-        json.lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        let rows: Vec<Value> = json
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "PRODUCT: `vox room sessions {room} --json` as {NODE} printed a line that is \
+                     not JSON ({e}): {}",
+                    safe(&json)
+                )
+            });
+        assert!(
+            ok,
+            "PRODUCT: `vox room sessions {room} --json` as {NODE} failed: {}",
+            safe(&json)
+        );
+        rows.iter()
             .filter(|s| s["harness"] == "omp" && s["open"] == true)
             .filter_map(|s| s["id"].as_str().map(str::to_owned))
             .collect()
@@ -1724,29 +1747,25 @@ fn contended_omp_conversations_still_register_and_post() {
     let before = open();
     let mut e = start("e");
     let t0 = Instant::now();
-    let registered = loop {
+    loop {
+        assert!(
+            !squeezed(&e.tui.drawn()).contains("registrationtemporarilyunavailable"),
+            "PRODUCT: after the contention ended, a newly started OMP conversation was refused \
+             its registration: its terminal said \"registration temporarily unavailable\" (the \
+             hook's exit 75). Its terminal is kept at {}",
+            e.tui.keep.display()
+        );
         if !open().is_subset(&before) {
-            break true;
+            break;
         }
-        if t0.elapsed() > Duration::from_secs(60) {
-            break false;
-        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "CANNOT MEASURE: within 60 s a newly started OMP conversation was neither shown as an \
+             open Session by `vox room sessions` nor refused; its terminal is kept at {}",
+            e.tui.keep.display()
+        );
         e.tui.shows(1, "VOXNEVERDRAWN");
-    };
-    let refused = squeezed(&e.tui.drawn()).contains("registrationtemporarilyunavailable");
-    assert!(
-        registered && !refused,
-        "PRODUCT: after the contention ended, a newly started OMP conversation was {}. Its \
-         terminal is kept at {}",
-        if refused {
-            "refused its registration: its terminal said \"registration temporarily \
-             unavailable\" (the hook's exit 75)"
-        } else {
-            "not shown as an open Session by `vox room sessions` within 60 s, with no refusal \
-             drawn (an elapsed observation)"
-        },
-        e.tui.keep.display()
-    );
+    }
     e.turn("echo ready");
     let pid = std::process::id();
     post(
