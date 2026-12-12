@@ -6258,8 +6258,8 @@ fn the_iphone_app_creates_a_room_and_uses_its_menu() {
         .collect();
     app.tap("node-ready-continue", "the node made");
     app.see("rooms-empty", "the node made");
-    // The daemon's person trusts the phone, as H-7's leg leaves it.
-    d.run(&["trust", "add", &fp, "--name", "phone"], "");
+    // The phone and the daemon trust each other, as H-7's leg leaves them.
+    room_menu::trusting_each_other(&mut app, &d, &fp, &daemon_fp, "phone identity");
     let mut joined = chat::Joined {
         daemon: d,
         process,

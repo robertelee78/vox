@@ -545,6 +545,67 @@ fn room_of_link(url: &str) -> String {
     vox_core::node::link::b32_encode(&parsed.channel_id)
 }
 
+/// Staging for [`a_person_creates_a_room_and_uses_its_menu`] run alone: what H-7's leg leaves.
+/// The phone joins a room of the daemon's `d` from its link, the daemon trusts the phone as
+/// "phone", and the person trusts the daemon's node back from its offer, giving the identity
+/// passphrase `identity` when asked (a member reads only what an author that trusts it posted).
+/// The app is left on Rooms. A step that does not come to pass is PRODUCT (staging).
+pub fn trusting_each_other(
+    app: &mut PhoneApp,
+    d: &Daemon,
+    phone_fp: &str,
+    daemon_fp: &str,
+    identity: &str,
+) {
+    let (_, link) = d.room();
+    app.tap("rooms-add", "staging: + menu");
+    app.tap("rooms-join", "staging: Join Room…");
+    app.type_in("join-link", &link, "staging: the link");
+    app.type_in(
+        "join-passphrase",
+        "room passphrase",
+        "staging: the passphrase",
+    );
+    app.tap("join-submit", "staging: join");
+    let (opened, said_) = first(app, &["composer-field", "join-refusal"], "staging: join");
+    assert!(
+        opened == "composer-field",
+        "PRODUCT (staging): the phone could not join the daemon's room: {said_}"
+    );
+    d.run(&["trust", "add", phone_fp, "--name", "phone"], "");
+    app.tap(
+        &format!("offer-trust-{}", &daemon_fp[..12]),
+        "staging: the offer's Trust…",
+    );
+    replacing(app, "trust-alias", "studio", "staging: the alias");
+    app.tap("trust-submit", "staging: Trust");
+    let (step, said_) = first(
+        app,
+        &["keyring-passphrase", "trust-done", "trust-refusal"],
+        "staging: trust",
+    );
+    if step == "keyring-passphrase" {
+        app.type_in(
+            "keyring-passphrase",
+            identity,
+            "staging: the identity passphrase",
+        );
+        app.tap("trust-submit", "staging: Trust, with the passphrase");
+    } else {
+        assert!(
+            step == "trust-done",
+            "PRODUCT (staging): trusting the daemon's node was refused: {said_}"
+        );
+    }
+    let (step, said_) = first(app, &["trust-done", "trust-refusal"], "staging: trusted");
+    assert!(
+        step == "trust-done",
+        "PRODUCT (staging): trusting the daemon's node was refused: {said_}"
+    );
+    app.tap("trust-close", "staging: Done");
+    app.act("back");
+}
+
 /// Whichever of `ids` the app shows first, and its label. The app ending is PRODUCT; none shown
 /// with the app running is CANNOT MEASURE ([`PhoneApp::on`]).
 fn first(app: &mut PhoneApp, ids: &[&str], step: &str) -> (String, String) {
