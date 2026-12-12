@@ -49,23 +49,9 @@ Write down:
   (here called *agent*) with a real Claude Code or OMP session in home, running inside tmux
   (typing into it needs tmux); the phone gets drive over it by pairing (step 3.3). One of its
   Sessions with a long transcript.
-- **A room with more than one page of Sessions** (a page holds 64, `SESSIONS_PAGE_ROWS`). Make a
-  room called *paging* on the agent node, then open 66 Sessions in it through the real hook, in a
-  plain Terminal window (not inside tmux or Claude Code):
-
-  ```sh
-  mkdir -p ~/vox-paging && cd ~/vox-paging
-  for n in $(seq 1 66); do
-    id=$(printf 'c0de%04x-0000-4aaa-8bbb-%012x' "$n" "$n")
-    : > "$id.jsonl"
-    printf '{"session_id":"%s","transcript_path":"%s/%s.jsonl","cwd":"%s","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"page prompt %d"}' \
-      "$id" "$PWD" "$id" "$PWD" "$n" \
-      | env -u TMUX -u VOX_SESSION -u VOX_NODE CLAUDE_CODE_ENTRYPOINT=cli \
-        vox agent hook --node agent --room paging
-  done
-  ```
-
-  This is how the simulator observation of 2026-12-12 opened them (H-19, the table at the end).
+- **A room for paging:** a room called *paging* on the agent node, with its passphrase at hand.
+  Its Sessions are opened in step 3.7, after the phone has joined it: the phone reads a Session's
+  steps only from the later of its join and its drive (ADR-029 SC-2a).
 - **QR codes to scan:** home's room link, paging's room link and one web address, each put through
   any QR generator (on the Mac, `vox room link <room>` gives a link), shown on the Mac's screen or
   printed.
@@ -126,13 +112,34 @@ network. Post one message in home now.
 **3.6 Join paging.** Join paging from its link (scan or paste) with its passphrase.
 - Write down: joined ☐ yes ☐ no
 
+**3.7 Open more than one page of Sessions in paging.** A page holds 64 Sessions
+(`SESSIONS_PAGE_ROWS`). Now that the phone has paired (3.3) and joined paging (3.6), open 66
+Sessions in it through the real hook, on the Mac, in a plain Terminal window (not inside tmux or
+Claude Code). This is how the simulator observation of 2026-12-12 opened them (H-19, the table at
+the end).
+
+```sh
+mkdir -p ~/vox-paging && cd ~/vox-paging
+for n in $(seq 1 66); do
+  id=$(printf 'c0de%04x-0000-4aaa-8bbb-%012x' "$n" "$n")
+  : > "$id.jsonl"
+  printf '{"session_id":"%s","transcript_path":"%s/%s.jsonl","cwd":"%s","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"page prompt %d"}' \
+    "$id" "$PWD" "$id" "$PWD" "$n" \
+    | env -u TMUX -u VOX_SESSION -u VOX_NODE CLAUDE_CODE_ENTRYPOINT=cli \
+      vox agent hook --node agent --room paging
+done
+```
+
+- Write down: the loop ended without an error ☐ yes ☐ no
+
 ## 4. In use, on Wi-Fi
 
 **4.1 More than one page of Sessions (H-19).** In paging, open the Open Sessions menu beside the
-tabs and tap **More open Sessions**; open the newest Session's tab.
-- Look for: the next page of tabs comes in, and the newest Session opens with its prompt "page
-  prompt 65" or "page prompt 66".
-- Write down: next page ☐ came in · Session opened ☐ yes ☐ no
+tabs and tap **More open Sessions**; open one of the tabs that page brings in.
+- Look for: the next page brings in tabs that were not there before; the Session opened shows its
+  prompt, "page prompt" and its number. Each of these Sessions was opened after the phone joined
+  paging and got drive, so its prompt is one the phone may read.
+- Write down: next page ☐ came in · Session opened with its prompt ☐ yes ☐ no
 
 **4.2 Approve a real agent prompt (H-19, H-25).** In home, open agent's Session tab. Ask the agent
 (at the Mac) to run a harmless command, so that it asks for approval. Approve it from the phone.
@@ -215,14 +222,17 @@ switcher.
 **5.3 The scanner while Vox is not active (H-33, IO-13).** Open a scanner (Join Room… › Scan)
 with the camera running. (a) Pull down Control Center; return. (b) Open the app switcher; look at
 Vox's card; return. (c) Point the camera at home's room-link QR code and, while the code is in the
-frame, lock the phone; unlock.
+frame, lock the phone. While it is locked, cover the QR code or take it away, so that the camera
+cannot see it after the unlock. Then unlock.
 - Look for: (a) the whole scanner is covered at once and the green camera dot goes out; on return
   the picture comes back. (b) the card shows no camera picture and no typed text. (c) no picture
   until Vox has opened again. A code that was in the frame at the lock is dropped, not delivered
   after the unlock: the link field is unchanged, unless the scanner had already closed with the
-  link before the lock (then it was read before the lock, which is right).
+  link before the lock (then it was read before the lock, which is right). With the code out of
+  view after the unlock, a field that fills then is not a fresh scan.
 - Write down: (a) ☐ (b) ☐ (c) field after unlock ☐ unchanged ☐ filled, scanner had closed
-  before the lock ☐ filled, scanner was still open at the lock (a defect)
+  before the lock ☐ filled, scanner was still open at the lock and the code out of view (a
+  defect)
 
 **5.4 The camera taken, then turned off and on (H-33).** With the scanner open, have someone call
 the phone; with the call showing as a banner, leave it ringing a moment, then decline it. Then turn
@@ -400,7 +410,7 @@ Afterwards, the paging room and `~/vox-paging` on the Mac can be deleted.
 | The Mac's pairing QR scanned; bytes, size, error correction; a room link refused | 3.3 | H-37 (#1696) candidate report; ReviewH37-1/-2 ("Pending H-22") |
 | Camera permission, scanning a room link and a fingerprint | 3.3, 3.4, 4.7 | H-33 (#1658) candidate reports; ReviewH33-1/-3 ("required in H-22") |
 | Local-network question, refused and allowed | 3.5, 5.8 | ADR-057 amendment 4; H-22's acceptance; ReviewH3, ReviewH3c (#1620) |
-| More than one page of Sessions | 2, 4.1 | H-19 (#1636) candidate round 2, observation (i), run `20261212T123239Z` (66 Sessions through the real hook); ReviewH19-1 |
+| More than one page of Sessions | 3.7, 4.1 | H-19 (#1636) candidate round 2, observation (i), run `20261212T123239Z` (66 Sessions through the real hook); ReviewH19-1; ADR-029 SC-2a (read from the later of join and drive) |
 | A real agent prompt approved, a question answered, typing, a long transcript, catching-up words | 4.2–4.5 | H-19 (#1636) candidate reports and ReviewH19-1/-2 ("a live harness taking an answer"); H-25's validation (#1642); typing NOT OBSERVED in the spike of ADR-057 amendment 3 (a) |
 | Photos, Files, waiting words with the sharer offline, Quick Look, Save a Copy, a very large photo | 4.6 | H-29 (#1654) candidate report and ReviewH29-1/-3 |
 | The phone's QR code read in dark appearance | 4.8 | H-33 (#1658) condition; `found-defects.md`, note for H-22 |
