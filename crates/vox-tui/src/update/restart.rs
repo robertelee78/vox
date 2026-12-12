@@ -1807,6 +1807,7 @@ async fn wait_for_replacement(
                 ));
             }
         }
+        let waiting_for_first_replacement = previous_pid.is_some() && held.is_none();
         let observed = tokio::time::timeout_at(deadline, async {
             #[cfg(target_os = "linux")]
             {
@@ -1831,6 +1832,9 @@ async fn wait_for_replacement(
                                 vox_core::error::IpcHandshake::Unreachable { .. }
                                 | vox_core::error::IpcHandshake::Silent { .. },
                             )) => Ok(None),
+                            Err(vox_core::error::Error::Ipc(
+                                vox_core::error::IpcHandshake::ClosedBeforeHello,
+                            )) if waiting_for_first_replacement => Ok(None),
                             Err(error) => Err(AppError::Core(error)),
                         };
                     }
@@ -1858,6 +1862,9 @@ async fn wait_for_replacement(
                     vox_core::error::IpcHandshake::Unreachable { .. }
                     | vox_core::error::IpcHandshake::Silent { .. },
                 )) => Ok(None),
+                Err(vox_core::error::Error::Ipc(
+                    vox_core::error::IpcHandshake::ClosedBeforeHello,
+                )) if waiting_for_first_replacement => Ok(None),
                 Err(error) => Err(AppError::Core(error)),
             }
         }).await;
@@ -2508,12 +2515,21 @@ impl DaemonManager {
                     .ok_or_else(|| {
                         launchd_unknown("launchd returned malformed disabled-job metadata")
                     })?;
-                if depth != 0 || name.is_empty() || !matches!(value, "true" | "false") {
+                if depth != 0 || name.is_empty() {
                     return Err(launchd_unknown(
                         "launchd returned malformed disabled-job metadata",
                     ));
                 }
-                if name == label && job_disabled.replace(value == "true").is_some() {
+                let is_disabled = match value {
+                    "true" | "disabled" => true,
+                    "false" | "enabled" => false,
+                    _ => {
+                        return Err(launchd_unknown(
+                            "launchd returned an unknown disabled-job value",
+                        ))
+                    }
+                };
+                if name == label && job_disabled.replace(is_disabled).is_some() {
                     return Err(launchd_unknown(
                         "launchd returned duplicate disabled-job metadata",
                     ));
@@ -2568,6 +2584,9 @@ impl DaemonManager {
                 Ok(Ok(hello)) if Some(hello.pid) != previous => return Ok(()),
                 Ok(Ok(hello)) => current = Some(hello.pid),
                 Ok(Err(Error::Ipc(IpcHandshake::Unreachable { .. }))) => current = None,
+                Ok(Err(Error::Ipc(IpcHandshake::ClosedBeforeHello))) if previous.is_some() => {
+                    current = None;
+                }
                 Ok(Err(error)) => return Err(AppError::Core(error)),
                 Err(_) => return Err(Self::not_ready(previous, current)),
             }
