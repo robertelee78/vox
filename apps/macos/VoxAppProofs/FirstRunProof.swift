@@ -2083,6 +2083,43 @@ final class FirstRunProof: XCTestCase {
         }
         let pairingUI = voxApp(appPath)
         defer { pairingUI.terminate() }
+        // A preview is asynchronous. A still-missing review is staging not achieved, never
+        // evidence that an authenticated approval or removal was refused by the product.
+        func reviewedComputerControl(_ key: Key) throws -> String {
+            let until = Date().addingTimeInterval(30)
+            repeat {
+                if pairingUI.state == .notRunning {
+                    throw Product("Vox ended while its computer review was being opened")
+                }
+                if let control = locate(pairingUI, key), let snapshot = try? control.snapshot() {
+                    return snapshotShown(snapshot)
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            } while Date() < until
+            keepTree(pairingUI, "the computer review was not shown")
+            let focus = pairingUI.state == .runningForeground ? "" : "; Vox is not foreground"
+            throw Apparatus("CANNOT MEASURE: the computer review never showed \(key)\(focus)")
+        }
+
+        func reviewedRoom(_ room: String, consequence: String) throws {
+            let list = el(pairingUI, Key.id("computer-confirm-affected"))
+            for _ in 0..<8 {
+                if let row = locate(pairingUI, Key.showing(room)), let snapshot = try? row.snapshot() {
+                    let text = snapshotShown(snapshot)
+                    guard text.contains(consequence) else {
+                        throw Product("the reviewed room \(room) shows the wrong consequence: \(text)")
+                    }
+                    return
+                }
+                if locate(pairingUI, Key.showing("No room memberships are currently listed.")) != nil {
+                    throw Product("the removal review says no memberships despite the staged shared room \(room)")
+                }
+                guard list.exists else { throw Apparatus("the removal review's room list is unavailable") }
+                list.scroll(byDeltaX: 0, deltaY: -160)
+            }
+            keepTree(pairingUI, "the affected room could not be read")
+            throw Apparatus("CANNOT MEASURE: the affected-room list never showed \(room) while scrolling")
+        }
         func openComputers(_ environment: [String: String]) throws {
             pairingUI.launchEnvironment = environment
             let account = try computerStatus(environment)
@@ -2687,11 +2724,16 @@ final class FirstRunProof: XCTestCase {
         try openComputers(computerC)
         type(pairingUI, Key.id("computer-pairing-input"), freshCode, "the fresh destination invitation")
         tap(pairingUI, Key.id("computer-pairing-preview"), "Review the fresh proposal")
+        // The policy text is always shown, even before a preview. Wait for the authenticated
+        // operation itself, not that unconditional text or elapsed time after the click.
+        let shownFreshReview = try reviewedComputerControl(Key.id("computer-pairing-operation"))
         let freshReview = try computerStatus(computerC)
         guard let freshPair = freshReview["pairing"] as? [String: Any],
               let freshOperation = freshPair["operation_id"] as? String else {
             throw Product("the fresh invitation did not offer an authenticated approval")
         }
+        XCTAssertTrue(shownFreshReview.contains(freshOperation),
+                      "PRODUCT: the shown authenticated review and daemon operation differ: \(shownFreshReview)")
         XCTAssertNotEqual(freshOperation, rejectedOperation, "PRODUCT: replacement must not reuse the old operation")
         tap(pairingUI, Key.id("computer-pairing-approve"), "Approve the fresh proposal on this computer")
         let destinationApproval = run(vox, ["computer", "approve", freshOperation], env: computerA)
@@ -2758,6 +2800,100 @@ final class FirstRunProof: XCTestCase {
         try quitComputerAccount()
         _ = try computerCommand(computerB, ["personal", "--clear"])
         }
+        // #1708: review the actual shared rooms, refuse a changed scope, then keep all listed
+        // memberships. The CLI observes completion before judging membership, not a timer.
+        try staged(vox, ["room", "create", "--node", "protected", "--name", "removal-scope",
+                         "--passphrase-file", computerPass], env: computerB)
+        let scopeRooms = try staged(vox, ["room", "list", "--node", "protected"], env: computerB)
+        let scopeRoom = try line(scopeRooms) { $0.contains(" removal-scope") }
+            .split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+        guard !scopeRoom.isEmpty else { throw Apparatus("the changed-scope room was not staged") }
+        let scopeLink = try line(staged(vox, ["room", "link", "--node", "protected", scopeRoom], env: computerB)) {
+            $0.hasPrefix("vox://")
+        }
+        let fullScopeRoom = String(scopeLink.dropFirst("vox://".count).prefix { $0 != "?" && $0 != "/" })
+        func removalFinished(_ computer: String) throws {
+            let until = Date().addingTimeInterval(45)
+            repeat {
+                let status = try computerStatus(computerB)
+                if let removal = (status["removals"] as? [[String: Any]])?.first(where: { $0["computer"] as? String == computer }),
+                   let pending = removal["pending"] as? [Any], pending.isEmpty,
+                   let unchecked = removal["unchecked_nodes"] as? [Any], unchecked.isEmpty {
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            } while Date() < until
+            throw Apparatus("CANNOT MEASURE: computer removal still has unfinished room checks")
+        }
+        try openComputers(computerB)
+        guard tap(pairingUI, Key.id("computer-remove-" + managementFp), "Review removing computer A") else { return }
+        _ = try reviewedComputerControl(Key.id("computer-removal-keep-rooms"))
+        try reviewedRoom(fullKeptRoom, consequence: "Evict through this node.")
+        try staged(vox, ["room", "join", "--node", "paired-personal", "--passphrase-file", computerPass, scopeLink],
+                   env: computerA)
+        let scopeUntil = Date().addingTimeInterval(45)
+        var scopeRoster = ""
+        repeat {
+            scopeRoster = try staged(vox, ["room", "roster", "--node", "protected", scopeRoom], env: computerB)
+            if scopeRoster.contains(personalFp) { break }
+            Thread.sleep(forTimeInterval: 0.25)
+        } while Date() < scopeUntil
+        guard scopeRoster.contains(personalFp) else {
+            throw Apparatus("CANNOT MEASURE: the new membership was not observed before confirming the stale review")
+        }
+        guard tap(pairingUI, Key.id("computer-confirm"), "Confirm the stale room review") else { return }
+        let staleRemovalUntil = Date().addingTimeInterval(30)
+        var staleRefusal = ""
+        repeat {
+            if let problem = locate(pairingUI, Key.id("computer-action-problem")), let snapshot = try? problem.snapshot() {
+                staleRefusal = snapshotShown(snapshot)
+                break
+            }
+            let status = try computerStatus(computerB)
+            if (status["removed"] as? [[String: Any]])?.contains(where: { $0["fingerprint"] as? String == managementFp }) == true {
+                throw Product("the app removed computer A using a room scope the person had not reviewed")
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        } while Date() < staleRemovalUntil
+        guard !staleRefusal.isEmpty else {
+            throw Apparatus("CANNOT MEASURE: the stale removal produced no observed refusal or removal")
+        }
+        guard staleRefusal.contains("the rooms changed since you reviewed them; review again") else {
+            throw Product("the stale room review must be refused in the daemon's words; the app shows \(staleRefusal)")
+        }
+        guard tap(pairingUI, Key.id("computer-remove-" + managementFp), "Review the changed room scope again") else { return }
+        _ = try reviewedComputerControl(Key.id("computer-removal-keep-rooms"))
+        guard tap(pairingUI, Key.id("computer-removal-keep-rooms"), "Keep membership in all listed rooms") else { return }
+        try reviewedRoom(fullKeptRoom, consequence: "Keep membership.")
+        try reviewedRoom(fullScopeRoom, consequence: "Keep membership.")
+        guard tap(pairingUI, Key.id("computer-confirm"), "Remove computer A and keep its memberships") else { return }
+        try removalFinished(managementFp)
+        let keptOriginal = try staged(vox, ["room", "roster", "--node", "protected", keptRoom], env: computerB)
+        let keptNew = try staged(vox, ["room", "roster", "--node", "protected", scopeRoom], env: computerB)
+        checkNonUI {
+            XCTAssertTrue(keptOriginal.contains(personalFp) && keptOriginal.contains(ordinaryFp) && keptNew.contains(personalFp),
+                          "PRODUCT: choosing Keep for all reviewed rooms must preserve both nodes' memberships: \(keptOriginal); \(keptNew)")
+        }
+        let remainingC = computerEnv("r1")
+        let cStatus = try computerStatus(remainingC)
+        guard let cIdentity = cStatus["this_computer"] as? [String: Any],
+              let cFingerprint = cIdentity["fingerprint"] as? String else {
+            throw Apparatus("the remaining computer C identity is unavailable")
+        }
+        let cNode = try line(staged(vox, ["id", "--node", "move-native"], env: remainingC)) { $0.count == 52 }
+        guard keptOriginal.contains(cNode) else { throw Apparatus("computer C is not a member of the reviewed room") }
+        guard tap(pairingUI, Key.id("computer-remove-" + cFingerprint), "Review computer C with eviction") else { return }
+        _ = try reviewedComputerControl(Key.id("computer-removal-keep-rooms"))
+        try reviewedRoom(fullKeptRoom, consequence: "Evict through this node.")
+        guard tap(pairingUI, Key.id("computer-confirm"), "Remove computer C and evict its listed membership") else { return }
+        try removalFinished(cFingerprint)
+        let evictedC = try staged(vox, ["room", "roster", "--node", "protected", keptRoom], env: computerB)
+        checkNonUI {
+            XCTAssertFalse(evictedC.contains(cNode), "PRODUCT: choosing eviction must remove computer C's listed membership: \(evictedC)")
+        }
+        try quitComputerAccount()
+        print("[proof] Remove Computer: rooms and consequences reviewed; changed scope refused; Keep preserves all listed memberships; eviction removes the listed member")
+
 
         // The ordinary app must explain a real storage refusal, not retain its old confirmation.
         try staged(vox, ["node", "create", "storage-failure"],

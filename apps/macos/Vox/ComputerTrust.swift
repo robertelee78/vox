@@ -131,6 +131,7 @@ struct ComputerTrustView: View {
     @State private var link = ""
     @State private var copied: String?
     @State private var removal: RemovalChoice?
+    @State private var keepRemovalRooms = false
     @State private var bindingChoice: BindingChoice?
     @State private var replacement: ComputerGroupConflict?
     @State private var handoff: ComputerGroupConflict?
@@ -149,6 +150,7 @@ struct ComputerTrustView: View {
         let computer: ComputerIdentity
         let frontier: String
         let nodes: [ComputerNode]
+        let rooms: [ComputerRemovalRoom]
     }
 
     var body: some View {
@@ -239,8 +241,14 @@ struct ComputerTrustView: View {
                                         .accessibilityIdentifier("computer-node-status-" + application.computer.fingerprint)
                                         Button(application.computer.fingerprint == status.thisComputer.fingerprint
                                                ? "Remove This Computer" : "Remove Computer") {
-                                            removal = RemovalChoice(computer: application.computer, frontier: status.frontier,
-                                                nodes: status.nodes.filter { $0.computer == application.computer.fingerprint })
+                                            Task { await model.perform { client in
+                                                let review = try await client.reviewComputerRemoval(computer: application.computer.fingerprint)
+                                                keepRemovalRooms = false
+                                                removal = RemovalChoice(computer: application.computer, frontier: review.frontier,
+                                                    nodes: review.nodes.filter { $0.computer == application.computer.fingerprint },
+                                                    rooms: review.removalRooms)
+                                                return review
+                                            } }
                                         }
                                         .disabled(model.busy || !model.reachable || status.state == "removed" || status.state == "quarantined")
                                         .accessibilityIdentifier("computer-remove-" + application.computer.fingerprint)
@@ -452,15 +460,23 @@ struct ComputerTrustView: View {
                 ComputerTrustConfirmation(
                     title: "Remove Computer?",
                     message: "Remove \(choice.computer.name) (\(choice.computer.fingerprint)) and all trust in its nodes, including individual grants made before pairing?",
-                    affected: choice.nodes.isEmpty ? ["No authenticated nodes are currently listed."] : choice.nodes.map { "\($0.name) · \($0.fingerprint)" },
-                    footnote: "Offline computers remain pending until they apply this removal. Data already received is not erased.",
+                    affected: (choice.rooms.isEmpty ? ["No room memberships are currently listed."] : choice.rooms.map {
+                        "\($0.member) in room \($0.room): \(removalConsequence($0))"
+                    }) + choice.nodes.map { "\($0.name) · \($0.fingerprint)" },
+                    footnote: "The membership choice applies to every listed room. Offline computers remain pending until they apply this removal. Data already received is not erased.",
                     confirmLabel: "Remove Computer",
+                    keepRooms: $keepRemovalRooms,
                     cancel: { removal = nil },
                     confirm: {
                         let computer = choice.computer.fingerprint
                         let frontier = choice.frontier
+                        let rooms = choice.rooms
+                        let keepRooms = keepRemovalRooms
                         removal = nil
-                        Task { await model.perform { try await $0.removeComputer(computer: computer, frontier: frontier) } }
+                        Task { await model.perform {
+                            try await $0.removeComputer(computer: computer, frontier: frontier,
+                                                        keepRooms: keepRooms, rooms: rooms)
+                        } }
                     }
                 )
             }
@@ -712,6 +728,16 @@ struct ComputerTrustView: View {
         }
     }
 
+    private func removalConsequence(_ room: ComputerRemovalRoom) -> String {
+        if keepRemovalRooms { return "Keep membership." }
+        guard let command = room.commandNode else {
+            return "Check membership and authority when this room opens."
+        }
+        return command == room.localNode
+            ? "Evict through this node."
+            : "Ask the creator or an admin to remove this member."
+    }
+
     private func applicationState(_ application: ComputerApplication, status: ComputerStatus) -> String {
         var states: [String] = []
         if status.state == "quarantined" { states.append("Trust suspended") }
@@ -767,6 +793,7 @@ private struct ComputerTrustConfirmation: View {
     let confirmLabel: String
     var confirmIdentifier = "computer-confirm"
     var cancelIdentifier = "computer-confirm-cancel"
+    let keepRooms: Binding<Bool>?
     let cancel: () -> Void
     let confirm: () -> Void
     @State private var inspected: Int?
@@ -775,6 +802,7 @@ private struct ComputerTrustConfirmation: View {
     init(title: String, message: String, affected: [String], footnote: String? = nil,
          confirmLabel: String, confirmIdentifier: String = "computer-confirm",
          cancelIdentifier: String = "computer-confirm-cancel",
+         keepRooms: Binding<Bool>? = nil,
          cancel: @escaping () -> Void, confirm: @escaping () -> Void) {
         self.title = title
         self.message = message
@@ -784,6 +812,7 @@ private struct ComputerTrustConfirmation: View {
         self.confirmLabel = confirmLabel
         self.confirmIdentifier = confirmIdentifier
         self.cancelIdentifier = cancelIdentifier
+        self.keepRooms = keepRooms
         self.cancel = cancel
         self.confirm = confirm
     }
@@ -803,8 +832,13 @@ private struct ComputerTrustConfirmation: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .frame(height: Theme.scaled(200))
+            .accessibilityIdentifier("computer-confirm-affected")
             if let footnote {
                 Text(footnote).fixedSize(horizontal: false, vertical: true)
+            }
+            if let keepRooms {
+                Toggle("Keep membership in all listed rooms", isOn: keepRooms)
+                    .accessibilityIdentifier("computer-removal-keep-rooms")
             }
             Button("Copy Selected Identity") {
                 guard let inspected, affected.indices.contains(inspected) else { return }
