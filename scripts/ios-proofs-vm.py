@@ -15,7 +15,7 @@ docs/release/app-proof-vm.md.
 
 The journey runs as `cargo test -p vox-tui --release --test ffi_swift_proof <journey> -- --ignored
 --exact --nocapture --test-threads=1` in the guest, with only the guest account's own environment.
-Its whole output and exit status come back unchanged to `target/ios-vm-results/<time>-<commit>/`
+Its whole output and exit status come back unchanged to `target/ios-vm-results/<time>-<commit>-<vm>/`
 in the worktree (`test.log`, `test.status`). The runner's own failures say `APPARATUS:` and exit 2.
 """
 import argparse
@@ -79,7 +79,8 @@ def boot(tart, vm, state):
     if machine is None:
         raise RuntimeError(f"VM {vm!r} is missing; see docs/release/app-proof-vm.md")
     if str(machine.get("State", machine.get("state", ""))).lower() != "running":
-        run([tart, "set", vm, "--cpu", "10", "--memory", "32768", "--display", "1512x982"])
+        # Its CPUs and memory are the guest's own (`tart set`): two guests share this Mac.
+        run([tart, "set", vm, "--display", "1512x982"])
         with (state / "vm.log").open("wb") as log:
             proc = subprocess.Popen([tart, "run", vm, "--no-graphics", "--no-clipboard",
                                      "--no-audio", "--no-usb-accessories", "--vnc-experimental"],
@@ -185,7 +186,7 @@ def main(args):
     if mutant is not None and not mutant.is_file():
         raise RuntimeError(f"mutant script missing: {mutant}")
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out = worktree / "target/ios-vm-results" / (stamp + "-" + sha[:9])
+    out = worktree / "target/ios-vm-results" / (stamp + "-" + sha[:9] + "-" + vm)
     record = {"holder": os.environ.get("VOX_IOS_PROOF_HOLDER", os.environ.get("USER", "?")),
               "worktree": str(worktree), "commit": sha, "journey": args.journey,
               "mutant": str(mutant) if mutant else None, "results": str(out),
@@ -205,7 +206,10 @@ def host_locked():
 
 
 def execute(args, tart, vm, user, state, worktree, bundled, sha, mutant, stamp, out):
-    out.mkdir(parents=True)
+    try:
+        out.mkdir(parents=True)
+    except FileExistsError:
+        raise RuntimeError(f"APPARATUS: the results directory {out} already exists; not overwriting it")
     began = time.monotonic()
     ip = boot(tart, vm, state)
     ssh, options, destination = connect(vm, user, ip, state)
@@ -277,6 +281,40 @@ def execute(args, tart, vm, user, state, worktree, bundled, sha, mutant, stamp, 
     return result
 
 
+# One run's build and simulator write at most this much: a cold build of the release, macOS and
+# simulator slices (about 5 GB), the app's build (under 1 GB), the simulator device and the
+# journey's scratch (about 1.5 GB), with room to spare. The guest refuses a run that would not
+# leave the product's pull reserve (`RESERVE`, read from the commit) after it.
+RUN_ROOM = 12_000_000_000
+
+
+def gigabytes(n):
+    return f"{n / 1e9:.1f} GB"
+
+
+def leftovers(guest, stamp, env, say):
+    """Remove what earlier runs left behind; every run makes its own anew."""
+    for old in (guest / "incoming").iterdir():
+        if old.name != stamp:
+            shutil.rmtree(old, ignore_errors=True)
+    # A run's xcodebuild logs (`Vox-<hash>`, a new hash every run, 0.2 to 0.5 GB each).
+    for old in (Path(env["HOME"]) / "Library/Developer/Xcode/DerivedData").glob("Vox-*"):
+        shutil.rmtree(old, ignore_errors=True)
+    # The journeys' temporary root is the runner's own (`TMPDIR`): a killed journey's scratch.
+    shutil.rmtree(env["TMPDIR"], ignore_errors=True)
+    Path(env["TMPDIR"]).mkdir()
+    listed = json.loads(subprocess.run(["xcrun", "simctl", "list", "devices", "-j"], env=env,
+                                       capture_output=True, text=True).stdout or "{}")
+    for devices in listed.get("devices", {}).values():
+        for device in devices:
+            if device.get("name", "").startswith("vox-phone-proof-"):
+                say(f"deleting abandoned simulator {device['name']}")
+                subprocess.run(["xcrun", "simctl", "shutdown", device["udid"]], env=env,
+                               capture_output=True)
+                subprocess.run(["xcrun", "simctl", "delete", device["udid"]], env=env,
+                               capture_output=True)
+
+
 def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
     """Inside the guest: check out the commit, apply a mutant, run the journey, restore."""
     guest = Path(guest)
@@ -309,10 +347,10 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
     home = os.environ["HOME"]
     env = {"HOME": home, "USER": os.environ.get("USER", ""), "LOGNAME": os.environ.get("LOGNAME", ""),
            "SHELL": "/bin/zsh", "LANG": "en_US.UTF-8", "TERM": "dumb",
-           "TMPDIR": os.environ.get("TMPDIR") or run(["getconf", "DARWIN_USER_TEMP_DIR"],
-                                                    capture_output=True, text=True).stdout.strip(),
+           "TMPDIR": str(guest / "tmp"),
            "PATH": f"{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
            "RUSTC_WRAPPER": "", "CARGO_PROFILE_RELEASE_STRIP": "none"}
+    Path(env["TMPDIR"]).mkdir(exist_ok=True)
 
     def step(*argv, cwd=source):
         done = subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.PIPE,
@@ -335,6 +373,7 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
         step("sw_vers", cwd=guest)
         step("xcodebuild", "-version", cwd=guest)
         step("xcrun", "simctl", "list", "runtimes", "iOS", cwd=guest)
+        leftovers(guest, stamp, env, say)
         if not source.exists():
             step("git", "init", "-q", str(source), cwd=guest)
         step("git", "fetch", "-q", "--no-tags", str(incoming / "source.bundle"), bundled)
@@ -348,6 +387,23 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
         step("rustup", "toolchain", "install")
         step("rustup", "target", "add", "aarch64-apple-ios", "aarch64-apple-ios-sim")
         step("rustc", "--version")
+        found = re.search(r"pub const RESERVE: u64 = ([\d_]+);", (
+            source / "crates/vox-core/src/node/pulls.rs").read_text())
+        if not found:
+            raise RuntimeError("APPARATUS: cannot read the product's pull reserve (RESERVE in "
+                               "crates/vox-core/src/node/pulls.rs)")
+        floor = int(found.group(1).replace("_", "")) + RUN_ROOM
+        free = shutil.disk_usage(home).free
+        if free < floor + RUN_ROOM:
+            # Debug artefacts gain new hashes run after run (about 0.5 GB each); all rebuildable.
+            shutil.rmtree(source / "target/debug", ignore_errors=True)
+            pruned, free = free, shutil.disk_usage(home).free
+            say(f"{gigabytes(pruned)} free: removed target/debug; now {gigabytes(free)} free")
+        if free < floor:
+            raise RuntimeError(f"APPARATUS: guest has {gigabytes(free)} free; needs at least "
+                               f"{gigabytes(floor)} (the product's pull reserve plus "
+                               f"{gigabytes(RUN_ROOM)} for one run)")
+        say(f"guest disk: {gigabytes(free)} free (floor {gigabytes(floor)})")
         if mutant != "-":
             step("bash", str(incoming / mutant))
             diff = step("git", "diff")
@@ -355,17 +411,6 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
             if not diff.strip():
                 raise RuntimeError("the mutant script changed nothing")
             say("mutant applied (mutant.diff)")
-        # A journey that was killed leaves its simulator; only one run is ever here.
-        listed = json.loads(subprocess.run(["xcrun", "simctl", "list", "devices", "-j"], env=env,
-                                           capture_output=True, text=True).stdout or "{}")
-        for devices in listed.get("devices", {}).values():
-            for device in devices:
-                if device.get("name", "").startswith("vox-phone-proof-"):
-                    say(f"deleting abandoned simulator {device['name']}")
-                    subprocess.run(["xcrun", "simctl", "shutdown", device["udid"]], env=env,
-                                   capture_output=True)
-                    subprocess.run(["xcrun", "simctl", "delete", device["udid"]], env=env,
-                                   capture_output=True)
         locked = subprocess.run(["ioreg", "-n", "Root", "-d1"], capture_output=True, text=True).stdout
         say("guest screen locked: " + ("yes" if '"CGSSessionScreenIsLocked"=Yes' in locked else "no"))
         command = ["cargo", "test", "-p", "vox-tui", "--release"] \
@@ -425,6 +470,7 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
                                        + check.stdout)
                 say("mutant undone: the checkout is the commit again")
         finally:
+            leftovers(guest, stamp, env, say)
             pidfile.unlink(missing_ok=True)
 
 

@@ -8971,6 +8971,18 @@ impl Node {
                     self.note_peers_seen();
                     self.recover_storage();
                     self.resume_session_retirements();
+                    // #1703: an unlocked node whose rooms the Computer has not yet checked for
+                    // a removed computer's trust offers takes that capture here, however it got
+                    // here (a busy writer at the policy, an unlock or restart after a removal). A
+                    // room's own trust work captures only its room. A locked node is left as it
+                    // is: its status keeps telling a person to unlock it.
+                    if let (Some(profile), Some(computer)) = (&self.profile, &self.computer) {
+                        if profile.is_unlocked()
+                            && computer.offer_boundaries_owed(profile.fingerprint(), &[])
+                        {
+                            let _ = self.capture_open_computer_offer_boundaries().await;
+                        }
+                    }
                     self.retry_upgrades_if_due().await;
                     self.maintain_prekeys();
                     self.renew_records_if_due().await;

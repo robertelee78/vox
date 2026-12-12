@@ -66,7 +66,7 @@ pub(crate) const MAX_KEY_PACKAGE: usize = 64 * 1024;
 /// One sealed sender-key message for one member, as it sits in the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyPackage {
-    /// Its body version: [`KEY_PACKAGE_VERSION`], or 1 for a package parsed for structure only.
+    /// Its body version: `KEY_PACKAGE_VERSION`, or 1 for a package parsed for structure only.
     pub version: u64,
     /// Who it is for.
     pub recipient: Digest32,

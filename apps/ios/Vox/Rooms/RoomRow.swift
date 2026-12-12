@@ -10,6 +10,8 @@ struct RoomRow: View {
     let latest: RoomMessage?
     /// The trust offers it holds (K-15).
     let offers: [OfferInfo]
+    /// The asks in it addressed to the person and not answered (H-8).
+    let asks: [RoomMessage]
     let me: String
     /// Its unread state, as the node says it, once read.
     var unread: RoomUnread? = nil
@@ -27,10 +29,10 @@ struct RoomRow: View {
     private var needsYou: Bool { !waits.isEmpty || (unread?.addressed ?? 0) > 0 }
 
     /// What waits on the person here, each in the words its row says it in, the first shown.
-    /// Another kind of wait (an ask for the person, H-8) adds its words here.
+    /// An ask waits as its row would preview it: "studio: the question". Each Session request is
+    /// one wait; they are said together, in the Mac's words (CL-2).
     private var waits: [String] {
-        var words = offers.map(\.waiting)
-        // Each Session request is one wait; they are said together, in the Mac's words (CL-2).
+        var words = offers.map(\.waiting) + asks.map { $0.preview(me: me) }
         let requests = Int(sessions?.waiting ?? 0)
         if requests > 0 {
             let said = requests == 1 ? "a Session needs you" : "\(requests) Session requests need you"
@@ -45,10 +47,12 @@ struct RoomRow: View {
         if room.preparing {
             return room.waiting.isEmpty ? "Preparing room history" : "Preparing: waiting for \(room.waiting)"
         }
-        // A count still catching up is said to be so, a zero too: it is what the node holds so
-        // far, not the room's (ADR-056 D-4).
-        if sessions?.catchingUp == true && offers.isEmpty {
-            return (waits.first.map { "\($0), " } ?? "Session requests: ") + "catching up"
+        // A count still catching up is said to be so, a zero too, whichever wait the line leads
+        // with: it is what the node holds so far, not the room's (ADR-056 D-4).
+        if sessions?.catchingUp == true {
+            guard let first = waits.first else { return "Session requests: catching up" }
+            let sessionLeads = offers.isEmpty && asks.isEmpty
+            return first + (sessionLeads ? ", catching up" : " · Session requests catching up")
         }
         return waits.first ?? latest?.preview(me: me) ?? ""
     }
@@ -90,6 +94,7 @@ struct RoomRow: View {
         // only what it draws, so a short preview left most of the row dead).
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(name)\(preview.isEmpty ? "" : ", \(preview)")")
+        .accessibilityLabel("\(name)\(preview.isEmpty ? "" : ", \(preview)")"
+            + (waits.isEmpty ? "" : ", \(waits.count) waiting on you"))
     }
 }

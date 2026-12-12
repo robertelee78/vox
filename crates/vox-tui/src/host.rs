@@ -4526,7 +4526,7 @@ impl Router {
         let weak = Arc::downgrade(&self.inner);
         let wake = Arc::clone(&self.inner.session_holds_wake);
         self.inner.rt.spawn(async move {
-            let mut pending: FuturesUnordered<SessionReceiptFuture> = FuturesUnordered::new();
+            let mut pending: FuturesUnordered<ReceiptTask> = FuturesUnordered::new();
             let mut retry = tokio::time::interval(HELD_RETRY);
             loop {
                 let completion = tokio::select! {
@@ -4544,7 +4544,7 @@ impl Router {
                     schedule = complete_session_hold(&router, &mut holds, &key, &owner, receipt);
                 }
                 for future in holds.ready.drain(..) {
-                    pending.push(future);
+                    pending.push(ReceiptTask(tokio::spawn(future)));
                 }
                 if schedule {
                     let keys: Vec<_> = holds.sessions.keys().cloned().collect();
@@ -4588,7 +4588,7 @@ impl Router {
                         );
                     }
                     for future in holds.ready.drain(..) {
-                        pending.push(future);
+                        pending.push(ReceiptTask(tokio::spawn(future)));
                     }
                 }
             }
@@ -6510,6 +6510,35 @@ const NOTICE_BYTES: usize = 64
 type SessionKey = (NodeName, String);
 type SessionReceiptFuture =
     std::pin::Pin<Box<dyn Future<Output = (SessionKey, Arc<()>, SessionReceipt)> + Send>>;
+
+/// One receipt continuation, on its own task (#1683). Some continuations wait for `posting`
+/// while holding their Session's native guard. Before, only the driver polled them, and the
+/// driver waits for `posting` too. tokio hands a released lock to the first waiter in line, so a
+/// continuation queued before the driver was handed the lock and never polled again: `posting`
+/// and the guard stayed taken for as long as the daemon ran. On its own task the runtime polls
+/// it. Dropping the driver's set aborts the task, as dropping the inline future did, which drops
+/// the guard. A panic in the continuation still ends the driver.
+struct ReceiptTask(tokio::task::JoinHandle<(SessionKey, Arc<()>, SessionReceipt)>);
+
+impl Future for ReceiptTask {
+    type Output = (SessionKey, Arc<()>, SessionReceipt);
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // Cancellation comes only from this type's own drop, after which nothing polls it, or
+        // from runtime shutdown, which also stops the driver.
+        std::pin::Pin::new(&mut self.0)
+            .poll(cx)
+            .map(|done| done.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic())))
+    }
+}
+
+impl Drop for ReceiptTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 enum SessionReceipt {
     Physical(vox_core::node::session_ingress::OwnedAdmission),

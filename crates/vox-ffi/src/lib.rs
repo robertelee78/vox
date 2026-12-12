@@ -35,6 +35,7 @@ use vox_core::node::link::{b32_decode, b32_encode};
 
 uniffi::setup_scaffolding!();
 
+mod asks;
 mod chat;
 mod client;
 mod computer;
@@ -396,7 +397,7 @@ impl VoxNode {
     /// held open when it last stopped opens again with no passphrase asked (ADR-010 AR-25); a
     /// room closed on purpose stays closed until [`Self::open_room`] (AR-26).
     ///
-    /// The node started is the one `data_dir` holds ([`phone::node_on_disk`]), or `default` in a
+    /// The node started is the one `data_dir` holds (`phone::node_on_disk`), or `default` in a
     /// directory that holds none; the iPhone's node is made by name with [`Self::make`].
     ///
     /// The data root is a computer (ADR-057 IO-17): its computer starts first, then the node, as
@@ -1049,4 +1050,12 @@ pub fn parse_copied_identity(text: String) -> Result<CopiedIdentity, VoxError> {
         fingerprint: b32_encode(&fp),
         name,
     })
+}
+
+/// Whether `text` reads as a room link, by the parser `join_room` reads it with: what a scanned QR
+/// code is checked with before it fills the join screen's link field (ADR-057 IO-23, H-33).
+#[uniffi::export]
+#[must_use]
+pub fn is_room_link(text: String) -> bool {
+    vox_core::node::link::InviteLink::parse(text.trim()).is_ok()
 }

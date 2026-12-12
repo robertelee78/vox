@@ -69,7 +69,7 @@ use super::{mac_locked, Daemon, PhoneApp, Proc, TIMEOUT};
 /// The room's passphrase, typed in its own field and never part of the link.
 const ROOM_PASSPHRASE: &str = "room passphrase";
 /// The alias the person gives the daemon's node.
-const ALIAS: &str = "studio";
+pub const ALIAS: &str = "studio";
 
 /// What the leg leaves for the journey's next leg: the daemon, running, and its room. Held
 /// until the journey ends; the next legs (H-8, H-20) read it.
@@ -487,7 +487,7 @@ fn pages_back_to(app: &mut PhoneApp, id: &str) {
 impl PhoneApp {
     /// Whichever of `ids` the app shows first, and its label. The app ending is PRODUCT; none
     /// shown within [`TIMEOUT`] with the app running is CANNOT MEASURE.
-    pub fn first(&mut self, ids: &[&str], step: &str) -> (String, String) {
+    pub(super) fn first(&mut self, ids: &[&str], step: &str) -> (String, String) {
         let answer = self.on(serde_json::json!({ "do": "first", "ids": ids }), step);
         (
             answer["id"].as_str().unwrap_or_default().to_owned(),

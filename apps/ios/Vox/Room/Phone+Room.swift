@@ -45,6 +45,7 @@ extension Phone {
                 let state = try? await node?.unreadSummary(room: room)
                 if let newest = page?.messages.last(where: \.isConversation) { latest[room] = newest }
                 if let state { unread[room] = state }
+                await readAsks(room)
             } while previewAgain.contains(room)
             previewing.remove(room)
         }

@@ -780,8 +780,8 @@ fn a_node_keeps_less_than_its_room_and_never_shows_what_arrives_expired() {
     );
 
     // **F-5 on the node that keeps a minute**: its copy of bob's share goes with the message, and
-    // the share it made stops being served, so bob, whose node keeps the announcement a week, is
-    // told the offer is gone. bob's own copy of it stays: his message has not expired.
+    // the share it made stops being served. Bob, whose node keeps the announcement a week, hears
+    // that the refused offer may be gone. His own copy stays: his message has not expired.
     let copy_gone = within(20, || !alice_copy.exists());
     let copy_age = shared_at.elapsed().as_secs();
     let stopped = within(20, || {
@@ -816,10 +816,14 @@ fn a_node_keeps_less_than_its_room_and_never_shows_what_arrives_expired() {
         alice_copy.display()
     );
     assert!(
-        !get_ok && get_said.contains("the offer of from-alice.txt is gone"),
+        !get_ok
+            && get_said.contains("from-alice.txt")
+            && get_said.contains("refused to serve it to this node")
+            && !get_said.contains("is gone")
+            && !get_said.contains("withdrew trust"),
         "PRODUCT: alice's share expired on her node, so she must stop serving it and bob's pull \
-         must be told the offer is gone (alice's share list dropped it: {stopped}); bob's \
-         `vox room get` said (ok {get_ok}): {}",
+         must explain the refusal without inventing its cause (alice's share list dropped it: \
+         {stopped}); bob's `vox room get` said (ok {get_ok}): {}",
         get_said.trim()
     );
     assert!(

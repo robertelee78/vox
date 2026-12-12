@@ -136,8 +136,10 @@ struct RoomScreen: View {
                             path.append(.thread(room: id, root: message.id))
                         }
                     }
-                    // The general sentence on how messages reach this phone (H-9) goes here, under
-                    // the newest message.
+                    .environment(\.heldRoom, HeldRoom(id: id, messages: held))
+                    // The general sentence on how messages reach this phone (H-9), under the
+                    // newest message.
+                    DeliverySentence().padding(.top, Space.s8)
                 }
                 .padding(Space.s16)
                 .frame(maxWidth: .infinity, alignment: .leading)
