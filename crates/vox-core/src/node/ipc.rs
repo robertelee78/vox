@@ -926,7 +926,7 @@ pub enum Request {
     /// frame, or with a plain error when they do not fit one (ADR-034 FR-2).
     ///
     /// The previous release's read, served for its clients only: this build reads them in pages
-    /// ([`Request::SessionsPage`], [`IpcClient::sessions`]).
+    /// ([`Request::SessionsPage`], [`IpcClient::sessions_page`]).
     Sessions {
         /// The room.
         channel_id: Digest32,
@@ -11033,7 +11033,7 @@ impl IpcClient {
     /// selects that body, so each try carries fewer. Past [`ANSWER_WITHIN`] of tries the answer
     /// is returned as it is. A read the node ended partway while it still runs (a body crossed
     /// its deadline mid-write, and no byte of it went) is asked again once, on a new connection
-    /// to the same attachment ([`read_may_be_cut`]).
+    /// to the same attachment (`read_may_be_cut`).
     pub async fn request(&mut self, req: &Request) -> Result<Frame> {
         let began = std::time::Instant::now();
         let mut cut = false;
