@@ -38,8 +38,6 @@
 <polygon points="28.00,84.00,34.00,90.00,28.00,90.00" fill="#0c0d0f"/>
 <polygon points="34.00,84.00,40.00,84.00,34.00,90.00" fill="#0c0d0f"/>
 <polygon points="46.00,84.00,46.00,90.00,40.00,90.00" fill="#0c0d0f"/>
-<circle cx="46" cy="61" r="9" fill="#5ec8ff"/>
-<text x="46" y="65.5" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#0c0d0f" text-anchor="middle">1</text>
 <text x="372" y="84" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="30" font-weight="300" fill="#f0ece4" text-anchor="end">+</text>
 <text x="20" y="140" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" fill="#f0ece4" text-anchor="start">Rooms</text>
 <text x="20" y="164" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#5ec8ff" text-anchor="start">Syncing…</text>
