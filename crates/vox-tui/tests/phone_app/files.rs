@@ -81,6 +81,13 @@ pub fn a_person_shares_and_opens_files(
     let d = &joined.daemon;
     let room = &joined.room;
     let full = full_id(d, room);
+    // The node refuses a pull that would leave its disk under its reserve: a guest that full
+    // cannot show a pull, which is no verdict on the app.
+    let short = vox_core::node::pulls::short_of_space(&profile(sim), 1 << 20);
+    assert!(
+        short.is_none(),
+        "CANNOT MEASURE (precondition unmet): the simulator's disk is too full for any pull: {short:?}"
+    );
     // From Rooms, where the asks leg ends: the room opened afresh, its newest messages at the
     // bottom, where the cards arrive.
     app.tap(&format!("room-{full}"), "files: the room");
@@ -339,19 +346,24 @@ fn pulled(app: &mut PhoneApp, entry: &str, step: &str) {
 /// The copy named `name` in the phone's node's files directory for `room`, read from the test's
 /// side through the simulator's app container (apparatus).
 fn copy_in_app(sim: &Simulator, room: &str, name: &str) -> Option<PathBuf> {
+    let profile = profile(sim);
+    let files_dir = Path::new("files").join(room);
+    files(&profile).into_keys().find(|p| {
+        p.file_name().is_some_and(|n| n == name)
+            && p.parent().is_some_and(|d| d.ends_with(&files_dir))
+    })
+}
+
+/// The phone's profile directory, through the simulator's app container (apparatus).
+fn profile(sim: &Simulator) -> PathBuf {
     let container = simctl(&["get_app_container", &sim.udid, APP, "data"]);
     assert!(
         container.status.success(),
         "APPARATUS: simctl gave no app container: {}",
         String::from_utf8_lossy(&container.stderr)
     );
-    let profile = PathBuf::from(String::from_utf8_lossy(&container.stdout).trim())
-        .join("Library/Application Support/vox");
-    let files_dir = Path::new("files").join(room);
-    files(&profile).into_keys().find(|p| {
-        p.file_name().is_some_and(|n| n == name)
-            && p.parent().is_some_and(|d| d.ends_with(&files_dir))
-    })
+    PathBuf::from(String::from_utf8_lossy(&container.stdout).trim())
+        .join("Library/Application Support/vox")
 }
 
 /// Put `bytes` as `name` in the simulator's On My iPhone storage, where the document picker finds
@@ -407,9 +419,7 @@ fn pick(app: &mut PhoneApp, stem: &str, step: &str) {
 /// Why the phone's node says its pull of `entry` failed, as it recorded it in its profile
 /// (`pulls/states/<entry>.json`), read through the app container (apparatus).
 fn node_said(sim: &Simulator, entry: &str) -> String {
-    let container = simctl(&["get_app_container", &sim.udid, APP, "data"]);
-    let profile = PathBuf::from(String::from_utf8_lossy(&container.stdout).trim())
-        .join("Library/Application Support/vox");
+    let profile = profile(sim);
     let name = format!("{entry}.json");
     let saved = files(&profile)
         .into_keys()
