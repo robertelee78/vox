@@ -616,7 +616,19 @@ struct ComputerTrustView: View {
             }
         } else if let invitation = status.inviteLink, status.state != "quarantined" {
             Divider()
-            Text("On your other Mac, open Add Computer and paste this pairing code.")
+            Text("On your iPhone, open Add Computer and scan this QR code. On another Mac, open Add Computer and paste the pairing code.")
+                .fixedSize(horizontal: false, vertical: true)
+            // The same code, byte for byte, as a QR code (H-37); gone with the code when it is
+            // cancelled or expires. Only a code longer than any QR code holds is text alone.
+            if let qr = QRCode(text: invitation, label: "QR code of this pairing code", side: 280) {
+                qr.privacySensitive()
+                    .accessibilityIdentifier("computer-pairing-qr")
+            } else {
+                Text("This pairing code is longer than any QR code holds, so it cannot be scanned: copy it and paste it on the other computer.")
+                    .secondaryText()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("computer-pairing-qr-too-long")
+            }
             Text(invitation).font(Theme.mono).textSelection(.enabled)
                 .lineLimit(4).privacySensitive()
                 .accessibilityIdentifier("computer-pairing-code")
