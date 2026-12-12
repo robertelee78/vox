@@ -179,8 +179,10 @@ else
 </dict>
 </plist>
 EOF
-    xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$OUT/ExportOptions.plist" \
-        -exportPath "$OUT/export" "${auth[@]}" 2>&1 | redact
+    # Export and upload copy with /usr/bin/rsync, which starts its other side by name from PATH: a
+    # Homebrew rsync first in PATH refuses Apple's options and the export fails "exportArchive Copy failed".
+    PATH="/usr/bin:$PATH" xcodebuild -exportArchive -archivePath "$archive" \
+        -exportOptionsPlist "$OUT/ExportOptions.plist" -exportPath "$OUT/export" "${auth[@]}" 2>&1 | redact
     if [[ $mode == upload ]]; then
         outcome="signed and uploaded to App Store Connect; it processes the build next"
     else
