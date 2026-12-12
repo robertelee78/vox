@@ -18,6 +18,7 @@
 //                                     what the field holds first, as a person clears it)
 //   {"do":"first","ids":[ID…],"within":S}  wait up to S seconds for any of the elements; which
 //   {"do":"labeled","text":T,"within":S}   wait up to S seconds for an element whose label holds T
+//                                     ("tap":true: then tap it, as a person taps a row they read)
 //   {"do":"press","id":ID,"within":S}   find it, then press and hold it, as a long press
 //   {"do":"back"}                     the navigation bar's back button, as a person goes back
 //   {"do":"done"}                     end
@@ -86,7 +87,10 @@ final class Driven: XCTestCase {
             let found = app.descendants(matching: .any)
                 .matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
             var answer = seen(found, within)
-            if answer["ok"] as? Bool == true { answer["id"] = found.identifier }
+            if answer["ok"] as? Bool == true {
+                answer["id"] = found.identifier
+                if request["tap"] as? Bool == true { found.tap() }
+            }
             return answer
         case "gone":
             let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
