@@ -6424,7 +6424,10 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     // shared (`phone_app/files.rs`).
     files::a_person_shares_and_opens_files(&mut app, &chat, &again, &sim, tmp.path());
     // H-29's leg ends on the room's screen; H-33's starts on Rooms.
-    app.act("back");
+    app.on(
+        serde_json::json!({ "do": "back" }),
+        "H-29 to H-33: back to Rooms",
+    );
 
     // ADR-057 H-33: the fingerprint's QR code, and a room link and a fingerprint scanned
     // (`phone_app/qr.rs`), against this journey's first daemon.
