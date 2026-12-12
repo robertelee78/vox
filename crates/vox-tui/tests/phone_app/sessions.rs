@@ -36,6 +36,11 @@
 //! 9. **An ended Session is read from Ended, read only**: once the tab row no longer lists Session
 //!    B open, the same read offers Ended, and Session B opened from it shows its transcript and no
 //!    prompt field.
+//! 10. **A tool step's Details shows its whole output** (S18): the Bash call's step, at the
+//!     Session's opening, folds to one line that says the output's first line ("Bash: ls →
+//!     a.txt"); its own Details, opened, shows the output's second line, b.txt, too. The step is
+//!     found by its folded line and its Details by that step's identifier: the turn's prompt has
+//!     Details as well.
 //!
 //! Attribution: the app ending, a refusal or a wrong value on its screen is PRODUCT. A wait the app
 //! does not end within [`TIMEOUT`] with the app running is CANNOT MEASURE (ADR-018 §6), except
@@ -52,15 +57,15 @@
 //! §10 item 2); the tool results written into Session A's transcript after each answer are
 //! apparatus that let the session's node settle the request. Not claims here, with no observation
 //! free of a clock: the screens clearing what they show when the node stops (covered while it is),
-//! More open Sessions and history pages past the first (more Sessions than a page holds), Details
-//! (a first claim on it read the folded line, and its mutant stayed green), and Session
-//! catching-up words (the staging cannot make the node catch up on demand); they rest on review.
+//! More open Sessions and history pages past the first (more Sessions than a page holds), and
+//! Session catching-up words (the staging cannot make the node catch up on demand); they rest on
+//! review and a one-off run of the real app, reported with the story.
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) the tab leaves out the
 //! waiting mark; (2) Earlier entries keeps none of the page it read; (3) Approve sends a rejection;
 //! (4) Reject drops its reason; (5) the typed answer is not sent, the first option instead;
 //! (6) a prompt beginning with "/" is sent without it; (7) Interrupt sends nothing but a prompt;
-//! (8) a refusal is said as taken; (9) Ended lists no Session.
+//! (8) a refusal is said as taken; (9) Ended lists no Session; (10) Details opened shows nothing.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -308,6 +313,7 @@ pub fn a_person_steers_a_session_from_the_phone(
         let first = shows(app, &format!("reply 1 of {REPLIES}"));
         if reached == "session-beginning" && prompt && first {
             eprintln!("(2) Earlier entries reached the Session's opening, its prompt and first reply shown");
+            details(app);
             break;
         }
         // The phone showed the prompt before the replies were written (the staging), so its node
@@ -509,6 +515,44 @@ pub fn a_person_steers_a_session_from_the_phone(
          \"hello\" shown: {}) and no prompt field (shown: {})",
         prompt["ok"],
         field["ok"]
+    );
+}
+
+/// (10) The Bash step's Details, on the page that holds the Session's opening. Its button saying
+/// "Hide details" is the render that opened it: the same render shows the Details, or does not.
+fn details(app: &mut PhoneApp) {
+    let line = app.ask(serde_json::json!({ "do": "labeled", "text": "Bash: ls", "within": 0 }));
+    let entry = line["id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("entry-line-"))
+        .map(str::to_owned);
+    let Some(entry) = entry else {
+        panic!(
+            "PRODUCT (10): the page with the Session's opening shows no folded line for its Bash \
+             step: {line}"
+        );
+    };
+    let toggle = format!("entry-details-{entry}");
+    app.tap(&toggle, "(10) the Bash step's Details");
+    let said = until_shown(app, &toggle, "Hide details");
+    assert!(
+        said == "Hide details",
+        "CANNOT MEASURE (10): the Bash step's Details, tapped, never said Hide details: {said:?}"
+    );
+    let shown = app.ask(
+        serde_json::json!({ "do": "find", "id": format!("entry-details-text-{entry}"),
+        "within": 0 }),
+    );
+    let text = shown["label"].as_str().unwrap_or_default();
+    eprintln!(
+        "(10) the Bash step's Details, opened, shows {text:?} (folded: {})",
+        line["label"]
+    );
+    assert!(
+        shown["ok"] == true && text.contains("a.txt") && text.contains("b.txt"),
+        "PRODUCT (10): the Bash step's Details, opened, must show its whole output, a.txt and \
+         b.txt: it shows {text:?} (shown: {})",
+        shown["ok"]
     );
 }
 
