@@ -2687,8 +2687,8 @@ private struct FileCard: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: Space.s12 * scale) {
-            if let image, let thumb = NSImage(data: image.thumb) {
-                Image(nsImage: thumb)
+            if let image, let thumb = BoundedImage.decode(data: image.thumb) {
+                Image(nsImage: NSImage(cgImage: thumb, size: .zero))
                     .resizable()
                     .aspectRatio(CGFloat(image.width) / CGFloat(max(image.height, 1)), contentMode: .fit)
                     .frame(maxWidth: 160, maxHeight: 120)
