@@ -20,6 +20,7 @@
 //   {"do":"labeled","text":T,"within":S}   wait up to S seconds for an element whose label holds T
 //   {"do":"press","id":ID,"within":S}   find it, then press and hold it, as a long press
 //   {"do":"back"}                     the navigation bar's back button, as a person goes back
+//   {"do":"codes","id":ID,"within":S} scroll to it, then the QR codes CoreImage finds in its pixels
 //   {"do":"done"}                     end
 //
 // Every answer carries `ok`, the app's state (XCUIApplication.State: 1 not running, 4 running in
@@ -27,6 +28,7 @@
 // prompt is the system's), so the proof can attribute what it was not given: a give-up with the
 // app running is the proof's to call, never this test's.
 
+import CoreImage
 import XCTest
 
 final class Driven: XCTestCase {
@@ -139,6 +141,17 @@ final class Driven: XCTestCase {
                 if value.count != text.count { answer["screen"] = screen() }
             }
             return answer
+        case "codes":
+            // The QR codes the element's rendered pixels hold, as a camera would read them.
+            var answer = seen(element(id), within)
+            guard answer["ok"] as? Bool == true else { return answer }
+            let target = element(id)
+            for _ in 0..<40 where !(target.isHittable && app.frame.contains(target.frame)) {
+                app.swipeUp()
+            }
+            answer = seen(target, within)
+            answer.merge(codes(in: target.screenshot().image)) { $1 }
+            return answer
         default:
             return ["ok": false, "why": "APPARATUS: the driver has no \(what)"]
         }
@@ -156,6 +169,17 @@ final class Driven: XCTestCase {
         guard element.waitForExistence(timeout: within) else { return ["ok": false, "screen": screen()] }
         return ["ok": true, "label": element.label, "value": "\(element.value ?? "")",
                 "enabled": element.isEnabled]
+    }
+
+    /// The payloads of the QR codes CoreImage's detector finds in `image`. (Vision's newer barcode
+    /// revisions need an inference context the simulator may not give.)
+    private func codes(in image: UIImage) -> [String: Any] {
+        guard let cg = image.cgImage else { return ["codes_error": "the screenshot has no bitmap"] }
+        guard let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
+                                        options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
+        else { return ["codes_error": "CoreImage gave no QR detector"] }
+        let found = detector.features(in: CIImage(cgImage: cg))
+        return ["codes": found.compactMap { ($0 as? CIQRCodeFeature)?.messageString }]
     }
 
     /// What is on the screen, for a reader of a give-up.
