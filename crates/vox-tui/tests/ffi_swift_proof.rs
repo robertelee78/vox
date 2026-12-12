@@ -211,6 +211,8 @@ mod watchdog;
 
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
+#[path = "phone_app/appearance.rs"]
+mod phone_appearance;
 
 #[path = "phone_app/asks.rs"]
 mod asks;
@@ -6175,6 +6177,7 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     // (2) First run: Welcome, then the node made and its fingerprint shown.
     app.act("launch");
     app.see("welcome-heading", "first launch");
+    phone_appearance::the_first_run_screen_follows_the_system(&mut app, &sim, tmp.path());
     let name = app.value("new-node-name", "first launch");
     assert_eq!(
         name, "iphone",
@@ -6307,6 +6310,9 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     // (`phone_app/chat.rs`).
     let chat =
         chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
+    // ADR-057 H-32: the room screen follows the system's light or dark appearance
+    // (`phone_app/appearance.rs`); it ends in the room, opened again from Rooms.
+    phone_appearance::the_room_screen_follows_the_system(&mut app, &sim, &chat, tmp.path());
     // ADR-057 H-9: a post waits for a member, and the app says how (`phone_app/delivery.rs`).
     // It starts and ends on the room's screen, the daemon started again; H-8's leg starts there.
     let chat = delivery::a_post_waits_for_a_member_and_the_app_says_how(&mut app, chat, &again);
