@@ -4822,6 +4822,18 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         ("late", &late, &cli_late),
         ("recovering", &recovering, &cli_recovering),
     ] {
+        assert_eq!(
+            view.entries.len(),
+            expected.len(),
+            "PRODUCT D5: {name}'s transcript has an incomplete entry count after its private rounds"
+        );
+        for key in ["line", "kind", "waiting"] {
+            assert_eq!(
+                pick(&view.entries, key),
+                pick(expected, key),
+                "PRODUCT D5: {name}'s complete pages differ from the author's recorded order ({key})"
+            );
+        }
         let missing: Vec<_> = staged
             .iter()
             .map(String::as_str)
@@ -4838,24 +4850,14 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
             })
             .collect();
         assert!(
-            missing.is_empty() && view.entries.len() == expected.len(),
-            "PRODUCT D5: {name}'s transcript is incomplete after its private rounds; missing \
-             {missing:?}; {} of {} lines",
-            view.entries.len(),
-            expected.len()
+            missing.is_empty(),
+            "PRODUCT D5: {name}'s transcript selected the wrong snapshot/outcome; missing {missing:?}"
         );
         assert!(
             bounded(&view.pages),
             "PRODUCT D5: {name}'s complete transcript is not bounded/reachable: {:?}",
             view.pages
         );
-        for key in ["line", "kind", "waiting"] {
-            assert_eq!(
-                pick(&view.entries, key),
-                pick(expected, key),
-                "PRODUCT D5: {name}'s complete pages differ from the author's recorded order ({key})"
-            );
-        }
         for (expected, actual) in expected.iter().zip(&view.entries) {
             let details = actual["details"].as_str().unwrap_or_default();
             for value in expected["details"]
