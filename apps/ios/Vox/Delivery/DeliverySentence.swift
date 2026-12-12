@@ -7,8 +7,8 @@
 import SwiftUI
 
 struct DeliverySentence: View {
-    /// The statement, on one line: the iPhone proof (`crates/vox-tui/tests/phone_app/delivery.rs`)
-    /// reads it from here.
+    /// The statement: the decider's words (ruling R25), which the iPhone proof
+    /// (`crates/vox-tui/tests/phone_app/delivery.rs`) compares the screen with.
     static let words = "Vox keeps no messages on a server. When you open Vox, it catches up from any member's node that stayed on; if none did, a message waits until a node that has it and this phone are open at the same time. While Vox is closed, nothing arrives and nothing alerts you."
 
     var body: some View {

@@ -6,8 +6,8 @@
 //! What must hold, each a claim with its own assertion:
 //!
 //! 1. **One short general statement** says how messages reach this phone: the room screen shows
-//!    it, its words the source's ([`statement`], read from `DeliverySentence.swift`, never copied
-//!    here), the decider's words (ADR-057 Amendment 2 (a) 1).
+//!    it in the decider's words ([`R25`], ADR-057 Amendment 2 (a) 1), pinned here: a ruling, not
+//!    the app's constant, so a wrong word in the app is red.
 //! 2. **No room claims a member that stays on**: on the room screen and on Rooms no element but
 //!    that statement, and none that a person wrote (a message, its author's alias), speaks of a
 //!    member or node that stays on (or is always on).
@@ -18,9 +18,9 @@
 //!    (ADR-028 RR-1, R-6) and not judged here.
 //! 4. **You says it too** (S10): the same statement, in the same words.
 //! 5. **The post arrives once the members overlap**: the daemon started again, its own
-//!    `vox room read --json` shows the phone's post, authored by the phone's node. Its arrival has
-//!    no clock-free observable: not read within [`TIMEOUT`] is CANNOT MEASURE, and no mutant gates
-//!    it; only its author is a completed value.
+//!    `vox room read --json` shows the phone's post, authored by the phone's node. The journey
+//!    finishes only when it does; a give-up after [`TIMEOUT`] with nothing read is CANNOT MEASURE
+//!    (elapsed time alone), and no mutant gates the arrival; its author is a completed value.
 //!
 //! The nodes are named by the person's alias for them: H-7's leg asserts it (its claim 3).
 //!
@@ -29,8 +29,9 @@
 //! shown within [`TIMEOUT`] with the app running is CANNOT MEASURE (ADR-018 §6).
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) the room screen does not
-//! show the statement; (2) the room screen says its member stays on; (3) this node's posts show a
-//! read receipt whether or not one was received; (4) You does not show the statement.
+//! show the statement; (1) one word of the app's statement changed; (2) the room screen says its
+//! member stays on; (3) this node's posts show a read receipt whether or not one was received;
+//! (4) You does not show the statement.
 
 use std::time::{Duration, Instant};
 
@@ -46,20 +47,11 @@ const POSTED: &str = "posted while studio was stopped";
 /// Words that claim a member stays on.
 const STAYS_ON: [&str; 5] = ["stays on", "stay on", "stayed on", "always on", "always-on"];
 
-/// The statement as `apps/ios/Vox/Delivery/DeliverySentence.swift` holds it.
-fn statement() -> &'static str {
-    const SOURCE: &str = include_str!("../../../../apps/ios/Vox/Delivery/DeliverySentence.swift");
-    let words = SOURCE
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("static let words = \""))
-        .and_then(|l| l.strip_suffix('"'))
-        .expect("APPARATUS: DeliverySentence.swift holds no one-line `static let words = \"…\"`");
-    assert!(
-        !words.contains('\\'),
-        "APPARATUS: the statement holds an escape this reader does not decode: {words:?}"
-    );
-    words
-}
+/// The decider's words on how messages reach this phone (ruling R25; ADR-057 Amendment 2 (a) 1).
+const R25: &str = "Vox keeps no messages on a server. When you open Vox, it catches up from any \
+                   member's node that stayed on; if none did, a message waits until a node that \
+                   has it and this phone are open at the same time. While Vox is closed, nothing \
+                   arrives and nothing alerts you.";
 
 /// One element on the screen: its accessibility identifier and its label.
 #[derive(Debug)]
@@ -81,7 +73,7 @@ pub fn a_post_waits_for_a_member_and_the_app_says_how(
         room,
         daemon_fp,
     } = joined;
-    let words = statement();
+    let words = R25;
 
     // (1, 2) The room screen, its messages shown.
     let shown = screen(app, "(1) the room screen", |s| {
@@ -234,7 +226,7 @@ fn screen(app: &mut PhoneApp, step: &str, ready: impl Fn(&[Shown]) -> bool) -> V
     }
 }
 
-/// The screen shows the statement, in the source's words.
+/// The screen shows the statement, in the decider's words.
 fn says_how(shown: &[Shown], words: &str, step: &str) {
     let said = shown.iter().find(|e| e.id == STATEMENT).unwrap_or_else(|| {
         panic!(
@@ -244,8 +236,8 @@ fn says_how(shown: &[Shown], words: &str, step: &str) {
     });
     assert!(
         said.label == words,
-        "PRODUCT ({step}): the statement on how messages reach this phone says {:?}; its source \
-         says {words:?}",
+        "PRODUCT ({step}): the statement on how messages reach this phone says {:?}; the \
+         decider's words (R25) are {words:?}",
         said.label
     );
 }
