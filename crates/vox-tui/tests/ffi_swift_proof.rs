@@ -6059,7 +6059,8 @@ fn says_the_design(app: &mut PhoneApp, screen: &str, elements: &[&str], step: &s
 /// identity differs ([`phone_app`]). The chat beta's claims, by leg and number, each with its
 /// mutant named in its leg's doc:
 /// - this leg (H-6, with H-15's onboarding words): (1), (2), (3), (4), (5);
-/// - `phone_app/chat.rs` (H-7): (1), (2), (3), (4), (5), (6), (7), (10), (11);
+/// - `phone_app/chat.rs` (H-7): (1), (2), (3), (4), (5), (6), (7), (10), (11); its (1)'s mutant
+///   (Join passes an empty passphrase) turns this leg's (3) red first, the journey's first join;
 /// - `phone_app/delivery.rs` (H-9): (1), (2), (3), (4); its (5), the post arriving once the
 ///   members overlap, must finish for the journey to pass, and has no PRODUCT verdict;
 /// - `phone_app/asks.rs` (H-8): (1), (2), (3), (4), (5), (6).
