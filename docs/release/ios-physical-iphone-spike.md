@@ -193,10 +193,13 @@ You; scan its fingerprint QR code with the second device. Set the phone to dark 
 - Write down: light ☐ read · dark ☐ read
 
 **4.9 The Room menu (H-31).** H-31 has not merged; this step is to be done once it has. Create a
-room with no anchor; use Share…; show the room's QR code and read it with the second device.
+room with no anchor; use Share…; show the room's QR code and read it with the second device. Then
+open New Room again, type a name and a passphrase, and lock the phone; unlock.
 - Look for: the room is made with no anchor. Share… offers the link. The second device reads the
-  room's link from the QR code.
+  room's link from the QR code. After the unlock, the typed name and passphrase are gone from New
+  Room.
 - Write down: ☐ not merged yet · no-anchor room ☐ made · Share ☐ worked · QR read as the link ☐
+  · name and passphrase cleared on lock ☐ yes ☐ no
 
 ## 5. Lock, the app switcher, and privacy
 
@@ -238,14 +241,16 @@ cannot see it after the unlock. Then unlock.
 the phone; with the call showing as a banner, leave it ringing a moment, then decline it. Then turn
 Vox off in Settings › Privacy & Security › Camera, return to Vox and open a scanner; tap **Open
 Settings**, turn the camera back on, and return to Vox.
-- Look for: while the banner shows, "The camera stopped: a call or another app is using it. Paste
-  or type instead; scanning starts again when the camera is free.", and the picture back
-  afterwards. (If the call takes the whole screen, Vox is no longer active and is covered: that
-  is 5.3's case, not a fault.) With the camera off, "The camera is off for Vox. Paste or type
+- Look for: if the call takes the camera, the scanner says "The camera stopped: a call or another
+  app is using it. Paste or type instead; scanning starts again when the camera is free.", and
+  the picture comes back after the call. A ringing banner does not always take the camera: if the
+  live picture goes on while the banner shows, the interruption was not staged; that is not a
+  defect. (If the call takes the whole screen, Vox is no longer active and is covered: that is
+  5.3's case, not a fault.) With the camera off, "The camera is off for Vox. Paste or type
   instead, or turn the camera on in Settings." and a field that takes a pasted link. After
   turning it on, the same scanner shows the picture without being closed and opened again.
-- Write down: call words ☐ seen ☐ covered instead · camera-off words ☐ seen · back without
-  reopening ☐ yes ☐ no
+- Write down: call words ☐ seen ☐ picture went on, not staged ☐ covered instead · camera-off
+  words ☐ seen · back without reopening ☐ yes ☐ no
 
 **5.5 Cancel during a scan (H-33).** Open a scanner and point it at home's room-link QR code,
 tapping **Cancel** as the code comes into the frame; repeat a few times.
@@ -350,8 +355,9 @@ under the newest message, the composer), a Session and My Computers. Put the siz
 **8.1 Size.** Settings › General › iPhone Storage › Vox: app size ___ MB, documents and data ___ MB.
 
 **8.2 Memory** (development-build route only). Xcode's Debug navigator shows a memory gauge: the
-app's memory footprint (not its resident size). Footprint, highest seen during the run: ___ MB;
-footprint with Vox open and idle: ___ MB.
+app's memory footprint. Footprint, highest seen during the run: ___ MB; footprint with Vox open
+and idle: ___ MB. Resident size (RSS), which SP-3 names, is **not measured**: no tool in this
+checklist reports it for an app installed on the phone.
 
 **8.3 Catch-up after unlock.** Lock the phone with Vox open on home; post from the Mac; unlock.
 From unlocking to the message shown: ___ s. This is the time to catch up once Vox is open again.
