@@ -370,7 +370,7 @@ pub(crate) async fn wait_for_managed(
     use vox_core::error::IpcHandshake;
     let (manager, previous) = match error {
         Error::Ipc(IpcHandshake::DaemonStopping { pid }) => {
-            let Some(manager) = crate::update::restart::managed_daemon(*pid) else {
+            let Some(manager) = crate::update::restart::managed_daemon(*pid)? else {
                 return Ok(false);
             };
             (manager, Some(*pid))

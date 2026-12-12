@@ -2141,6 +2141,270 @@ async fn request_stop(account: &Account, pid: u32) -> Result<(), crate::app::App
     })?
 }
 
+#[cfg(target_os = "macos")]
+fn launchd_unknown(why: impl std::fmt::Display) -> crate::app::AppError {
+    crate::app::AppError::Usage(format!("cannot establish daemon startup authority: {why}"))
+}
+
+/// Accept only a complete launchctl print root. Braces delimit whole lines in this format;
+/// an unsupported shape is uncertainty, never evidence that a job or domain is absent.
+#[cfg(target_os = "macos")]
+fn launchd_text<'a>(bytes: &'a [u8], target: &str) -> Result<&'a str, crate::app::AppError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| launchd_unknown("launchd returned invalid UTF-8"))?
+        .trim();
+    let (contents, close) = text
+        .rsplit_once('\n')
+        .ok_or_else(|| launchd_unknown("launchd returned an incomplete print root"))?;
+    if close.trim() != "}" {
+        return Err(launchd_unknown("launchd returned an incomplete print root"));
+    }
+    let (root, body) = contents.split_once('\n').unwrap_or((contents, ""));
+    if root.trim().strip_suffix(" = {") != Some(target) {
+        return Err(launchd_unknown("launchd returned a different print root"));
+    }
+    let mut depth = 0usize;
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if line == "}" {
+            depth = depth
+                .checked_sub(1)
+                .ok_or_else(|| launchd_unknown("launchd returned an extra closing brace"))?;
+        } else if let Some(name) = line.strip_suffix(" = {") {
+            if name.is_empty() || name.contains(['{', '}']) {
+                return Err(launchd_unknown("launchd returned a malformed section"));
+            }
+            depth += 1;
+        } else if line.contains(['{', '}'])
+            || (depth == 0
+                && !line.contains(" = ")
+                && !line.ends_with(" =")
+                && !(target == "disabled services" && line.contains("\" => ")))
+        {
+            return Err(launchd_unknown(
+                "launchd returned an unsupported print shape",
+            ));
+        }
+    }
+    if depth != 0 {
+        return Err(launchd_unknown("launchd returned an incomplete section"));
+    }
+    Ok(body)
+}
+
+/// The validated print body's fields, with root fields at depth zero.
+#[cfg(target_os = "macos")]
+fn launchd_lines(body: &str) -> impl Iterator<Item = (usize, &str)> {
+    body.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .scan(0usize, |depth, line| {
+            let at = *depth;
+            if line == "}" {
+                *depth -= 1;
+            } else if line.ends_with(" = {") {
+                *depth += 1;
+            }
+            Some((at, line))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_value<'a>(body: &'a str, prefix: &str) -> Result<Option<&'a str>, crate::app::AppError> {
+    let mut found = None;
+    for (_, line) in launchd_lines(body).filter(|(depth, _)| *depth == 0) {
+        if let Some(value) = line.strip_prefix(prefix) {
+            if found.replace(value).is_some() {
+                return Err(launchd_unknown(
+                    "launchd returned a duplicate ownership field",
+                ));
+            }
+        } else if line.starts_with(prefix.trim_end()) {
+            return Err(launchd_unknown(
+                "launchd returned a malformed ownership field",
+            ));
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_job<'a>(
+    out: &'a std::process::Output,
+    target: &str,
+) -> Result<Option<&'a str>, crate::app::AppError> {
+    if out.status.code() == Some(113) {
+        return Ok(None);
+    }
+    if !out.status.success() {
+        return Err(launchd_unknown(format!(
+            "launchd ownership query failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let body = launchd_text(&out.stdout, target)?;
+    if launchd_value(body, "type = ")?.is_none_or(str::is_empty)
+        || launchd_value(body, "active count = ")?
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_none()
+    {
+        return Err(launchd_unknown("launchd returned incomplete job metadata"));
+    }
+    let phase = launchd_value(body, "state = ")?;
+    // A stopped job can omit its PID. An invalid or duplicate PID is not an absent owner.
+    let pid = launchd_value(body, "pid = ")?;
+    if pid.is_some_and(|value| value.parse::<u32>().ok().is_none_or(|pid| pid == 0))
+        || (matches!(phase, Some("running" | "SIGTERMed")) && pid.is_none())
+    {
+        return Err(launchd_unknown("launchd returned an invalid owner PID"));
+    }
+    for prefix in ["runs = ", "exit timeout = ", "minimum runtime = "] {
+        if launchd_value(body, prefix)?.is_some_and(|value| value.parse::<u64>().is_err()) {
+            return Err(launchd_unknown("launchd returned invalid job progress"));
+        }
+    }
+    Ok(Some(body))
+}
+
+/// Exit 125 is ambiguous. Only a successful, complete matching user inventory with neither
+/// GUI marker corroborates absence. Native no-GUI inventories omit the subdomains block.
+#[cfg(target_os = "macos")]
+fn absent_gui(out: &std::process::Output, uid: u32) -> Result<bool, crate::app::AppError> {
+    if !out.status.success() {
+        return Err(launchd_unknown(format!(
+            "launchd user-domain inventory failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let body = launchd_text(&out.stdout, &format!("user/{uid}"))?;
+    if launchd_value(body, "type = ")? != Some("user")
+        || launchd_value(body, "handle = ")?.and_then(|value| value.parse::<u32>().ok())
+            != Some(uid)
+    {
+        return Err(launchd_unknown(
+            "launchd returned mismatched user-domain metadata",
+        ));
+    }
+    let gui_asid = launchd_value(body, "gui asid = ")?;
+    if gui_asid.is_some_and(|value| value.parse::<u64>().ok().is_none_or(|asid| asid == 0)) {
+        return Err(launchd_unknown(
+            "launchd returned an invalid GUI session marker",
+        ));
+    }
+    let mut security = false;
+    let mut security_uid = None;
+    let mut security_asid = None;
+    let mut subdomains = false;
+    let mut gui = false;
+    let mut section = "";
+    for (depth, line) in launchd_lines(body) {
+        if depth == 0 {
+            section = match line {
+                "security context = {" if !security => {
+                    security = true;
+                    "security"
+                }
+                "subdomains = {" if !subdomains => {
+                    subdomains = true;
+                    "subdomains"
+                }
+                "security context = {" | "subdomains = {" => {
+                    return Err(launchd_unknown(
+                        "launchd returned duplicate domain sections",
+                    ));
+                }
+                _ if line.starts_with("security context =") || line.starts_with("subdomains =") => {
+                    return Err(launchd_unknown(
+                        "launchd returned malformed domain sections",
+                    ));
+                }
+                _ => "",
+            };
+        } else if section == "security" && line != "}" {
+            let (key, value) = line
+                .split_once(" = ")
+                .ok_or_else(|| launchd_unknown("launchd returned malformed security metadata"))?;
+            if depth != 1 {
+                return Err(launchd_unknown(
+                    "launchd returned unsupported security metadata",
+                ));
+            }
+            let duplicate = match key {
+                "uid" => security_uid
+                    .replace(value.parse::<u32>().map_err(|_| {
+                        launchd_unknown("launchd returned an invalid security-context UID")
+                    })?)
+                    .is_some(),
+                "asid" => security_asid
+                    .replace(value.parse::<u64>().map_err(|_| {
+                        launchd_unknown("launchd returned an invalid security-context session")
+                    })?)
+                    .is_some(),
+                _ => {
+                    return Err(launchd_unknown(
+                        "launchd returned unsupported security metadata",
+                    ))
+                }
+            };
+            if duplicate {
+                return Err(launchd_unknown(
+                    "launchd returned duplicate security metadata",
+                ));
+            }
+        } else if section == "subdomains" && line != "}" {
+            if depth != 1
+                || line
+                    .strip_prefix("gui/")
+                    .and_then(|value| value.parse::<u32>().ok())
+                    != Some(uid)
+                || gui
+            {
+                return Err(launchd_unknown(
+                    "launchd returned an unsupported subdomain inventory",
+                ));
+            }
+            gui = true;
+        }
+    }
+    if !security || security_uid != Some(uid) {
+        return Err(launchd_unknown(
+            "launchd returned incomplete security-context metadata",
+        ));
+    }
+    Ok(gui_asid.is_none() && !gui)
+}
+
+#[cfg(target_os = "macos")]
+async fn launchctl_output(args: &[&str]) -> Result<std::process::Output, crate::app::AppError> {
+    tokio::time::timeout(
+        STOP_WITHIN,
+        tokio::process::Command::new("/bin/launchctl")
+            .args(args)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| launchd_unknown("launchd query timed out"))?
+    .map_err(|error| launchd_unknown(format!("launchd query could not run: {error}")))
+}
+
+#[cfg(target_os = "macos")]
+async fn login_item_output(
+    target: &str,
+) -> Result<Option<std::process::Output>, crate::app::AppError> {
+    let out = launchctl_output(&["print", target]).await?;
+    if out.status.code() == Some(125) {
+        let uid = rustix::process::getuid().as_raw();
+        let inventory = launchctl_output(&["print", &format!("user/{uid}")]).await?;
+        if absent_gui(&inventory, uid)? {
+            return Ok(None);
+        }
+    }
+    launchd_job(&out, target)?;
+    Ok(out.status.success().then_some(out))
+}
+
 /// A service manager whose ownership was confirmed against the refusing daemon's PID.
 #[cfg(target_os = "macos")]
 pub(crate) struct DaemonManager(Started);
@@ -2160,15 +2424,10 @@ impl DaemonManager {
     pub(crate) async fn progress(&self) -> Result<Option<ManagerProgress>, crate::app::AppError> {
         use vox_core::node::ipc::ANSWER_WITHIN;
         if let Started::LoginItem(target) = &self.0 {
-            let out = tokio::process::Command::new("/bin/launchctl")
-                .args(["print", target])
-                .kill_on_drop(true)
-                .output()
-                .await?;
-            if !out.status.success() {
+            let Some(out) = login_item_output(target).await? else {
                 return Ok(None);
-            }
-            let text = String::from_utf8_lossy(&out.stdout);
+            };
+            let text = launchd_text(&out.stdout, target)?;
             #[cfg(feature = "test-knobs")]
             let omit =
                 std::env::var_os("VOX_TEST_MANAGER_FIELDS_ABSENT").is_some_and(|v| !v.is_empty());
@@ -2184,57 +2443,85 @@ impl DaemonManager {
                         "state = " | "minimum runtime = " | "exit timeout = "
                     )
                 {
-                    return None;
-                }
-                text.lines()
-                    .find_map(|line| line.trim().strip_prefix(prefix))
-            };
-            let phase = match value("state = ") {
-                Some("running") => Some("running"),
-                Some("SIGTERMed") => Some("SIGTERMed"),
-                Some("spawn scheduled") => Some("spawn scheduled"),
-                Some("spawning") => Some("spawning"),
-                Some("spawn requested") => Some("spawn requested"),
-                Some("not running") => Some("not running"),
-                _ => None,
-            };
-            let pid_text = value("pid = ");
-            let pid = pid_text.and_then(|s| s.parse().ok());
-            let runs = value("runs = ").and_then(|s| s.parse::<u64>().ok());
-            let seconds = value("exit timeout = ")
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|seconds| *seconds > 0)
-                .zip(
-                    value("minimum runtime = ")
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .filter(|seconds| *seconds > 0),
-                )
-                .and_then(|(stop, spawn)| stop.checked_add(spawn))
-                .and_then(|seconds| seconds.checked_add(ANSWER_WITHIN.as_secs()));
-            let mut known = phase.is_some()
-                && runs.is_some()
-                && seconds.is_some()
-                && (pid_text.is_none() || pid.is_some())
-                && (!matches!(phase, Some("running" | "SIGTERMed")) || pid.is_some());
-            if let Some((domain, label)) = target.rsplit_once('/') {
-                let disabled = tokio::process::Command::new("/bin/launchctl")
-                    .args(["print-disabled", domain])
-                    .kill_on_drop(true)
-                    .output()
-                    .await?;
-                let disabled_text = String::from_utf8_lossy(&disabled.stdout);
-                known &=
-                    disabled.status.success() && disabled_text.contains("disabled services = {");
-                if disabled_text.lines().any(|line| {
-                    line.trim()
-                        .strip_prefix('"')
-                        .and_then(|line| line.split_once("\" => "))
-                        .is_some_and(|(name, value)| name == label && value.trim() == "true")
-                }) {
                     return Ok(None);
                 }
-            } else {
-                known = false;
+                launchd_value(text, prefix)
+            };
+            let phase = match value("state = ")? {
+                phase @ Some(
+                    "running" | "SIGTERMed" | "spawn scheduled" | "spawning" | "spawn requested"
+                    | "not running",
+                ) => phase,
+                _ => None,
+            };
+            let number = |prefix| {
+                value(prefix)?
+                    .map(|value| {
+                        value
+                            .parse::<u64>()
+                            .map_err(|_| launchd_unknown("launchd returned invalid job progress"))
+                    })
+                    .transpose()
+            };
+            let pid = value("pid = ")?
+                .map(|value| {
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| launchd_unknown("launchd returned an invalid owner PID"))
+                })
+                .transpose()?;
+            if matches!(phase, Some("running" | "SIGTERMed")) && pid.is_none() {
+                return Err(launchd_unknown(
+                    "launchd omitted the running job's owner PID",
+                ));
+            }
+            let runs = number("runs = ")?;
+            let stop = number("exit timeout = ")?;
+            let spawn = number("minimum runtime = ")?;
+            let seconds = match stop.zip(spawn) {
+                Some((stop, spawn)) => Some(
+                    stop.checked_add(spawn)
+                        .and_then(|seconds| seconds.checked_add(ANSWER_WITHIN.as_secs()))
+                        .ok_or_else(|| {
+                            launchd_unknown("launchd returned overflowing job patience")
+                        })?,
+                ),
+                None => None,
+            };
+            let known = phase.is_some() && runs.is_some() && seconds.is_some();
+            let (domain, label) = target
+                .rsplit_once('/')
+                .ok_or_else(|| launchd_unknown("the login item target is malformed"))?;
+            let disabled = launchctl_output(&["print-disabled", domain]).await?;
+            if !disabled.status.success() {
+                return Err(launchd_unknown(format!(
+                    "launchd disabled-job query failed ({}): {}",
+                    disabled.status,
+                    String::from_utf8_lossy(&disabled.stderr).trim()
+                )));
+            }
+            let disabled_text = launchd_text(&disabled.stdout, "disabled services")?;
+            let mut job_disabled = None;
+            for (depth, line) in launchd_lines(disabled_text) {
+                let (name, value) = line
+                    .strip_prefix('"')
+                    .and_then(|line| line.split_once("\" => "))
+                    .ok_or_else(|| {
+                        launchd_unknown("launchd returned malformed disabled-job metadata")
+                    })?;
+                if depth != 0 || name.is_empty() || !matches!(value, "true" | "false") {
+                    return Err(launchd_unknown(
+                        "launchd returned malformed disabled-job metadata",
+                    ));
+                }
+                if name == label && job_disabled.replace(value == "true").is_some() {
+                    return Err(launchd_unknown(
+                        "launchd returned duplicate disabled-job metadata",
+                    ));
+                }
+            }
+            if job_disabled == Some(true) {
+                return Ok(None);
             }
             return Ok(Some(ManagerProgress {
                 runs: known.then_some(runs).flatten(),
@@ -2353,13 +2640,13 @@ impl DaemonManager {
 
 /// Keep the confirmed manager identity, not a lock owned by the restart caller.
 #[cfg(target_os = "macos")]
-pub(crate) fn managed_daemon(pid: u32) -> Option<DaemonManager> {
-    let started = how_started(pid).ok()?;
-    if matches!(started, Started::ByClient | Started::ByHand) {
+pub(crate) fn managed_daemon(pid: u32) -> Result<Option<DaemonManager>, crate::app::AppError> {
+    let started = how_started(pid)?;
+    Ok(if matches!(started, Started::ByClient | Started::ByHand) {
         None
     } else {
         Some(DaemonManager(started))
-    }
+    })
 }
 
 /// Find a loaded login item due to start this account's daemon.
@@ -2376,17 +2663,10 @@ pub(crate) async fn pending_login_item(
         }
     }
     let target = format!("gui/{}/{LOGIN_ITEM}", rustix::process::getuid().as_raw());
-    let out = tokio::process::Command::new("/bin/launchctl")
-        .args(["print", &target])
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let Ok(text) = std::str::from_utf8(&out.stdout) else {
+    let Some(out) = login_item_output(&target).await? else {
         return Ok(None);
     };
+    let text = launchd_text(&out.stdout, &target)?;
 
     // launchctl prints inherited, default and job environment separately, in precedence order.
     // Do not infer ownership from the label: another profile can load the same job.
@@ -2401,48 +2681,109 @@ pub(crate) async fn pending_login_item(
     let mut section = "";
     let mut environments = 0;
     let mut saw_arguments = false;
-    for line in text.lines().map(str::trim) {
-        if section.is_empty() {
-            match line {
+    let mut environment_fields = 0u8;
+    for (depth, line) in launchd_lines(text) {
+        if depth == 0 {
+            section = match line {
                 "inherited environment = {" | "default environment = {" | "environment = {" => {
-                    section = "environment";
+                    let expected = [
+                        "inherited environment = {",
+                        "default environment = {",
+                        "environment = {",
+                    ];
+                    if expected.get(environments) != Some(&line) {
+                        return Err(launchd_unknown(
+                            "launchd returned duplicate or unordered job environments",
+                        ));
+                    }
                     environments += 1;
+                    environment_fields = 0;
+                    "environment"
+                }
+                "arguments = {" if !saw_arguments => {
+                    saw_arguments = true;
+                    "arguments"
                 }
                 "arguments = {" => {
-                    section = "arguments";
-                    saw_arguments = true;
+                    return Err(launchd_unknown("launchd returned duplicate job arguments"))
                 }
-                _ => {}
-            }
+                _ if line.starts_with("inherited environment =")
+                    || line.starts_with("default environment =")
+                    || line.starts_with("environment =")
+                    || line.starts_with("arguments =") =>
+                {
+                    return Err(launchd_unknown(
+                        "launchd returned malformed job startup sections",
+                    ));
+                }
+                _ => "",
+            };
         } else if line == "}" {
+            if !value_for.is_empty() {
+                return Err(launchd_unknown(
+                    "launchd returned an incomplete profile argument",
+                ));
+            }
             section = "";
+        } else if !section.is_empty() && (depth != 1 || line.ends_with(" = {")) {
+            return Err(launchd_unknown(
+                "launchd returned malformed job startup metadata",
+            ));
         } else if section == "environment" {
-            if let Some((name, value)) = line.split_once(" => ") {
-                match name {
-                    "VOX_DATA_DIR" => data = Some(value),
-                    "VOX_CONFIG_DIR" => config = Some(value),
-                    "HOME" => job_home = Some(value),
-                    "XDG_DATA_HOME" => xdg_data = Some(value),
-                    "XDG_CONFIG_HOME" => xdg_config = Some(value),
-                    _ => {}
+            let (name, value) = line
+                .split_once(" => ")
+                .ok_or_else(|| launchd_unknown("launchd returned malformed job environment"))?;
+            let (slot, bit) = match name {
+                "VOX_DATA_DIR" => (&mut data, 1),
+                "VOX_CONFIG_DIR" => (&mut config, 2),
+                "HOME" => (&mut job_home, 4),
+                "XDG_DATA_HOME" => (&mut xdg_data, 8),
+                "XDG_CONFIG_HOME" => (&mut xdg_config, 16),
+                _ => continue,
+            };
+            if environment_fields & bit != 0 {
+                return Err(launchd_unknown(
+                    "launchd returned duplicate profile environment fields",
+                ));
+            }
+            environment_fields |= bit;
+            *slot = Some(value);
+        } else if section == "arguments" {
+            if value_for == "--data-dir" {
+                if argument_data.replace(line).is_some() {
+                    return Err(launchd_unknown(
+                        "launchd returned duplicate data-root arguments",
+                    ));
+                }
+                value_for = "";
+            } else if value_for == "--config-dir" {
+                if argument_config.replace(line).is_some() {
+                    return Err(launchd_unknown(
+                        "launchd returned duplicate config-root arguments",
+                    ));
+                }
+                value_for = "";
+            } else if matches!(line, "--data-dir" | "--config-dir") {
+                value_for = line;
+            } else if let Some(value) = line.strip_prefix("--data-dir=") {
+                if value.is_empty() || argument_data.replace(value).is_some() {
+                    return Err(launchd_unknown(
+                        "launchd returned invalid data-root arguments",
+                    ));
+                }
+            } else if let Some(value) = line.strip_prefix("--config-dir=") {
+                if value.is_empty() || argument_config.replace(value).is_some() {
+                    return Err(launchd_unknown(
+                        "launchd returned invalid config-root arguments",
+                    ));
                 }
             }
-        } else if value_for == "--data-dir" {
-            argument_data = Some(line);
-            value_for = "";
-        } else if value_for == "--config-dir" {
-            argument_config = Some(line);
-            value_for = "";
-        } else if matches!(line, "--data-dir" | "--config-dir") {
-            value_for = line;
-        } else if let Some(value) = line.strip_prefix("--data-dir=") {
-            argument_data = Some(value);
-        } else if let Some(value) = line.strip_prefix("--config-dir=") {
-            argument_config = Some(value);
         }
     }
     if !section.is_empty() || !value_for.is_empty() || environments != 3 || !saw_arguments {
-        return Ok(None);
+        return Err(launchd_unknown(
+            "launchd returned incomplete job startup metadata",
+        ));
     }
     let home = if argument_data.or(data).is_none() || argument_config.or(config).is_none() {
         job_home.map(std::path::PathBuf::from).or_else(|| {
@@ -2466,14 +2807,13 @@ pub(crate) async fn pending_login_item(
             _ => None,
         },
     );
-    let Ok((data, config)) = resolved else {
-        return Ok(None);
-    };
-    if !data.is_absolute()
-        || data != account.data_root
-        || !config.is_absolute()
-        || config != account.config_dir
-    {
+    let (data, config) = resolved.map_err(|error| {
+        launchd_unknown(format!("cannot resolve the login item's profile: {error}"))
+    })?;
+    if !data.is_absolute() || !config.is_absolute() {
+        return Err(launchd_unknown("launchd returned relative profile roots"));
+    }
+    if data != account.data_root || config != account.config_dir {
         return Ok(None);
     }
     let manager = DaemonManager(Started::LoginItem(target));
@@ -2490,30 +2830,31 @@ pub(crate) async fn pending_login_item(
 fn how_started(pid: u32) -> Result<Started, crate::app::AppError> {
     #[cfg(target_os = "macos")]
     {
-        let target = format!("gui/{}/{LOGIN_ITEM}", rustix::process::getuid().as_raw());
+        let uid = rustix::process::getuid().as_raw();
+        let target = format!("gui/{uid}/{LOGIN_ITEM}");
         let out = Command::new("/bin/launchctl")
             .args(["print", &target])
-            .bounded_output()?;
-        if out.status.success() {
-            let text = std::str::from_utf8(&out.stdout).map_err(|_| {
-                crate::app::AppError::Usage("launchd returned invalid ownership text".into())
-            })?;
-            let launchd_pid = text
-                .lines()
-                .find_map(|line| line.trim().strip_prefix("pid = "));
-            if launchd_pid.is_some_and(|value| value.parse::<u32>().is_err()) {
-                return Err(crate::app::AppError::Usage(
-                    "launchd returned an invalid owner PID".into(),
-                ));
+            .bounded_output()
+            .map_err(|error| launchd_unknown(format!("launchd query could not run: {error}")))?;
+        let absent = if out.status.code() == Some(125) {
+            let inventory = Command::new("/bin/launchctl")
+                .args(["print", &format!("user/{uid}")])
+                .bounded_output()
+                .map_err(|error| {
+                    launchd_unknown(format!("launchd inventory could not run: {error}"))
+                })?;
+            absent_gui(&inventory, uid)?
+        } else {
+            false
+        };
+        if !absent {
+            if let Some(text) = launchd_job(&out, &target)? {
+                if launchd_value(text, "pid = ")?.and_then(|value| value.parse::<u32>().ok())
+                    == Some(pid)
+                {
+                    return Ok(Started::LoginItem(target));
+                }
             }
-            if launchd_pid == Some(pid.to_string().as_str()) {
-                return Ok(Started::LoginItem(target));
-            }
-        } else if out.status.code() != Some(113) {
-            return Err(crate::app::AppError::Usage(format!(
-                "launchd ownership check failed; no restart attempted: {}",
-                String::from_utf8_lossy(&out.stderr).trim(),
-            )));
         }
     }
     #[cfg(target_os = "linux")]
