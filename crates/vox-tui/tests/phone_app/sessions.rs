@@ -650,7 +650,7 @@ pub fn a_person_steers_a_session_from_the_phone(
 /// What a person could read when Session A's tab did not show: the tab row's sentence (the node's
 /// refusal or catching-up words), the room screen's notes and every label on the screen; and the
 /// daemon's own `vox room sessions --json` for the room. Read after the wait ended.
-fn what_was_said(app: &mut PhoneApp, d: &super::Daemon, room: &str) -> String {
+pub(super) fn what_was_said(app: &mut PhoneApp, d: &super::Daemon, room: &str) -> String {
     let mut said = Vec::new();
     for id in ["session-tabs-said", "room-failure", "room-preparing"] {
         let found = app.ask(serde_json::json!({ "do": "find", "id": id, "within": 0 }));
@@ -799,7 +799,12 @@ fn outcome(app: &mut PhoneApp, id: &str, step: &str) -> (String, String) {
 /// typed as the reason; or `words` typed as the answer and sent. A refusal saying the session's
 /// node has not yet read the request ("retry when observation catches up") is tapped again; still
 /// so at the bound, or an outcome not known, is CANNOT MEASURE. What the app said.
-fn answer(app: &mut PhoneApp, reference: &str, act: &str, words: Option<&str>) -> (String, String) {
+pub(super) fn answer(
+    app: &mut PhoneApp,
+    reference: &str,
+    act: &str,
+    words: Option<&str>,
+) -> (String, String) {
     let step = format!("({act}) {reference}");
     match (act, words) {
         ("reject", Some(why)) => app.type_in(&format!("request-why-{reference}"), why, &step),

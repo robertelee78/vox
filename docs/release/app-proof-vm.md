@@ -94,3 +94,8 @@ scripts/ios-proofs-vm.py the_iphone_app_makes_reopens_and_erases_the_phones_node
 scripts/ios-proofs-vm.py --worktree ../other --mutant edit.sh the_iphone_app_makes_reopens_and_erases_the_phones_node
 scripts/ios-proofs-vm.py --who
 ```
+
+The iPhone app's journey, `the_iphone_app_makes_reopens_and_erases_the_phones_node`, blocks the
+release (ADR-057 IO-8; final v0.5.0's claims, H-24): `scripts/release-gate.sh` skips it in its
+release suite and runs it once through this runner, in `vox-ios-proofs`, on the commit it gates.
+It runs in no CI workflow.
