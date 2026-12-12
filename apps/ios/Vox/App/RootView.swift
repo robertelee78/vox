@@ -11,19 +11,19 @@ struct RootView: View {
     /// Where the person is in the stack; kept across a lock, so the unlock returns them there
     /// (IO-25 ruling 7).
     @State private var path: [Screen] = []
+    /// The privacy cover, above every sheet, menu and dialog as well as the screens (S3).
+    @State private var cover = CoverWindow()
 
     var body: some View {
-        ZStack {
-            content
-            if covered || phone.phase == .stopped {
-                Cover()
+        content
+            .task { phone.foreground() }
+            .onChange(of: covered || phone.phase == .stopped, initial: true) { _, up in
+                cover.show(up)
             }
-        }
-        .task { phone.foreground() }
-        // A node erased leaves nothing to return to: the next node starts at Rooms.
-        .onChange(of: phone.phase) { _, now in
-            if now == .welcome { path = [] }
-        }
+            // A node erased leaves nothing to return to: the next node starts at Rooms.
+            .onChange(of: phone.phase) { _, now in
+                if now == .welcome { path = [] }
+            }
     }
 
     @ViewBuilder private var content: some View {

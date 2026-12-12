@@ -1551,15 +1551,44 @@ fn paired_ready_nodes_read_both_ways_and_survive_reselection() {
 }
 
 /// FX-40/FX-44: an offline private Session reaches its paired driver without resubmission.
+///
+/// Then the worker's computer removes the driver's computer while the removal's withdrawal in the
+/// shared room is held (apparatus, `VOX_TEST_RG3_HOLD_WITHDRAWAL`), and the worker's next Session
+/// step, sent through the real hook meanwhile, waits for it. Once the withdrawal is released and
+/// `vox computer status` shows the removal applied (the driver's node evicted), the worker's own
+/// `vox room session` shows the step and `vox status` no longer says it waits: no lock, unlock or
+/// restart in between. Mutant: a Session step refused by the unfinished withdrawal waits as
+/// `IngressReason::Permanent` again (`session_save.rs`): red PRODUCT.
 #[test]
 #[ignore = "real binaries with production Argon2id; run in release with test-knobs"]
 fn private_session_opened_offline_reaches_its_paired_driver() {
     watchdog::arm();
+    test_knobs::require(&["VOX_TEST_RG3_HOLD_WITHDRAWAL"]);
     let driver = Account::new();
     let worker = Account::new();
+    let hold = worker._tmp.path().join("withdrawal-hold");
+    let hold_env = [(
+        "VOX_TEST_RG3_HOLD_WITHDRAWAL",
+        hold.to_str().expect("APPARATUS: hold path"),
+    )];
+    let mut driver_fp = String::new();
     for (account, node) in [(&driver, "tail-driver"), (&worker, "tail-worker")] {
-        account.make_node(node);
-        let (ok, out, err) = account.run(&["node", "unlock", node, "--passphrase-file", "-"], PASS);
+        // The worker's daemon carries the inert hold from its start; it engages only once armed.
+        let env: &[(&str, &str)] = if node == "tail-worker" {
+            &hold_env
+        } else {
+            &[]
+        };
+        let (ok, id, err) = account.run_env(&["id", "--node", node], "", env);
+        assert!(ok, "PRODUCT (staging): vox id for {node}: {id}{err}");
+        if node == "tail-driver" {
+            driver_fp = id.trim().to_owned();
+        }
+        let (ok, out, err) = account.run_env(
+            &["node", "unlock", node, "--passphrase-file", "-"],
+            PASS,
+            env,
+        );
         assert!(
             ok,
             "APPARATUS: stage protected Ready node {node}: {out}{err}"
@@ -1593,6 +1622,7 @@ fn private_session_opened_offline_reaches_its_paired_driver() {
         "APPARATUS: obtain fresh two-member room link: {out}{err}"
     );
     let link = out.lines().find(|line| line.starts_with("vox://")).unwrap();
+    let full_room = full_room_id(link, &room);
     let (ok, out, err) = driver.run(
         &[
             "room",
@@ -1771,6 +1801,132 @@ fn private_session_opened_offline_reaches_its_paired_driver() {
         delivered,
         "PRODUCT: the paired driver could not read the original private Session after real peer return, without resubmitting it: stdout {}; stderr {}; worker log {}; driver log {}",
         shown.1, shown.2, worker.log(), driver.log()
+    );
+
+    // The worker's computer removes the driver's computer, its node evicted from the room they
+    // share. The removal's withdrawal there is held; the worker's next step is sent meanwhile.
+    let driver_computer = computer(&driver, &["status"])["this_computer"]["fingerprint"]
+        .as_str()
+        .expect("APPARATUS: the driver's computer fingerprint")
+        .to_owned();
+    let frontier = computer(&worker, &["status"])["frontier"]
+        .as_str()
+        .expect("APPARATUS: the worker's removal frontier")
+        .to_owned();
+    std::fs::write(&hold, &full_room).expect("APPARATUS: arm the withdrawal hold");
+    computer(
+        &worker,
+        &["remove", &driver_computer, "--confirm", &frontier],
+    );
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, || hold
+            .with_extension("engaged")
+            .is_file()),
+        "CANNOT MEASURE: the removal's withdrawal in the shared room never reached its hold within its bound; worker log {}",
+        worker.log()
+    );
+    // Two steps of the same Session while the withdrawal is held: the first is refused by it,
+    // the second queues behind the first.
+    const LATER: &str = "FX-step-sent-while-the-removal-withdraws";
+    const NEXT: &str = "FX-next-step-of-the-same-session";
+    let step = |prompt: &str| {
+        let payload = serde_json::json!({
+            "session_id": SESSION,
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": worker._tmp.path(),
+            "transcript_path": transcript,
+            "prompt": prompt,
+        });
+        let (ok, out, err) = worker.run_env(
+            &[
+                "agent",
+                "hook",
+                "--node",
+                "tail-worker",
+                "--room",
+                &room,
+                "--format",
+                "text",
+            ],
+            &payload.to_string(),
+            &[("CLAUDE_CODE_ENTRYPOINT", "cli")],
+        );
+        assert!(
+            ok,
+            "PRODUCT (staging): the hook refused the step {prompt}: {out}{err}"
+        );
+    };
+    step(LATER);
+    let session = || {
+        worker.run(
+            &[
+                "room",
+                "session",
+                &room,
+                SESSION,
+                "--node",
+                "tail-worker",
+                "--json",
+            ],
+            "",
+        )
+    };
+    let status = || worker.run(&["status", "--node", "tail-worker"], "").1;
+    const WAITING: &str = "this room's trust withdrawal is incomplete";
+    assert!(
+        wait_until(RETURN_WITHIN, || status().contains(WAITING)),
+        "CANNOT MEASURE: the later step was not shown waiting for the held withdrawal within its bound; vox status: {}; session: {}",
+        status(),
+        session().1
+    );
+    step(NEXT);
+    std::fs::remove_file(&hold).expect("APPARATUS: release the withdrawal hold");
+    // Completion boundary: the removal applied, its eviction done. The eviction runs only once
+    // the room's withdrawal has finished (`computer_removal.rs`).
+    let applied = || {
+        let shown = computer(&worker, &["status"]);
+        let done = shown["removals"].as_array().is_some_and(|removals| {
+            removals
+                .iter()
+                .any(|r| r["computer"] == driver_computer.as_str())
+                && removals
+                    .iter()
+                    .all(|r| r["pending"].as_array().is_some_and(Vec::is_empty))
+        });
+        let (ok, roster, _) = worker.run(&["room", "roster", &room, "--node", "tail-worker"], "");
+        done && ok && !roster.contains(&driver_fp)
+    };
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, applied),
+        "CANNOT MEASURE: the released removal did not show as applied (driver's node evicted) within its bound; computer status {}; worker log {}",
+        computer(&worker, &["status"]),
+        worker.log()
+    );
+    // Each held step once, in the order sent.
+    let shown_order = |json: &str| -> Vec<&'static str> {
+        json.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|row| {
+                let line = row["line"].as_str()?.to_owned();
+                [LATER, NEXT].into_iter().find(|p| line.contains(p))
+            })
+            .collect()
+    };
+    let mut later = (false, String::new(), String::new());
+    assert!(
+        wait_until(RETURN_WITHIN, || {
+            later = session();
+            later.0 && shown_order(&later.1) == [LATER, NEXT]
+        }),
+        "PRODUCT: the removal is applied, yet the worker's own `vox room session` does not show the two steps sent while its withdrawal ran, once each and in order: {}{}; vox status: {}",
+        later.1,
+        later.2,
+        status()
+    );
+    let said = status();
+    assert!(
+        !said.contains(WAITING),
+        "PRODUCT: the held step is shown, yet vox status still says it waits for the withdrawal: {said}"
     );
 }
 
@@ -7013,6 +7169,9 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
         true,
     );
     offline_for_enrollment(&c, "removal observer");
+    // `moving` is in no room and is locked across the removal (#1703).
+    let (ok, out, err) = a.run(&["node", "lock", "moving"], "");
+    assert!(ok, "PRODUCT (staging): lock moving: {out}{err}");
     let status = computer(&a, &["status"]);
     computer(
         &a,
@@ -7044,6 +7203,60 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
                 .iter()
                 .any(|v| v["computer"]["fingerprint"] == c_id && v["confirmed"] == false),
         "PRODUCT: removal/remaining offline application was not shown truthfully: {pending}"
+    );
+    // #1703: a locked node is told to unlock, and only it, judged once no unlock line names a
+    // Ready node of this computer. Mutant: the unlock line dropped for a node with no entry
+    // (`suppression_pending`, removal.rs): red PRODUCT. The tick's `is_unlocked()` guard has no
+    // mutant here: `vox node lock` detaches the actor, so this journey cannot stage a locked
+    // node whose actor ticks. The guard is kept because a core actor can hold a locked profile at
+    // its initial spawn and after a failed unlock (actor.rs, startup_save.rs), where an unguarded
+    // capture could change the unlock hint before a successful unlock; it rests on review.
+    let unlock_lines = |pending: &serde_json::Value| -> Vec<String> {
+        pending.as_array().map_or_else(Vec::new, |pending| {
+            pending
+                .iter()
+                .filter_map(|line| line.as_str())
+                .filter(|line| line.contains("run vox node unlock"))
+                .map(str::to_owned)
+                .collect()
+        })
+    };
+    let mut told = serde_json::Value::Null;
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, || {
+            told = computer(&a, &["status"])["pending_nodes"].clone();
+            unlock_lines(&told)
+                .iter()
+                .all(|line| !line.contains(&old) && !line.contains(&new))
+        }),
+        "CANNOT MEASURE: status kept telling Ready nodes to unlock within its bound, so the locked node's line cannot be judged: {told}"
+    );
+    assert!(
+        unlock_lines(&told)
+            .iter()
+            .any(|line| line.contains(&format!("run vox node unlock fp:{moving}"))),
+        "PRODUCT: the locked node `moving` is not told to unlock: {told}"
+    );
+    ready(&a, "moving");
+    // #1703: once `moving` is unlocked and this computer has applied the removal, its status
+    // tells a person to unlock none of its nodes: all are Ready, and `moving` is in no room, so
+    // only the removed-computer offer capture's own retry settles it. Mutant: no retry, the
+    // capture made only when a live policy is applied: red PRODUCT.
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, || computer(&a, &["status"])["applications"]
+            .as_array()
+            .is_some_and(|applications| applications
+                .iter()
+                .any(|v| v["computer"]["fingerprint"] == a_id && v["confirmed"] == true))),
+        "CANNOT MEASURE: this computer never showed its own application of the removal confirmed: {}",
+        computer(&a, &["status"])
+    );
+    assert!(
+        wait_until(RETURN_WITHIN, || {
+            told = computer(&a, &["status"])["pending_nodes"].clone();
+            told.as_array().is_some() && unlock_lines(&told).is_empty()
+        }),
+        "PRODUCT: this computer applied the removal and its nodes are Ready, yet its status still tells a person to unlock one: {told}"
     );
     drive(
         &b,

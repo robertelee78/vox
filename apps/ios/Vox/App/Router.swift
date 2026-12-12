@@ -8,10 +8,14 @@ import SwiftUI
 enum Screen: Hashable {
     /// You (S10).
     case you
+    /// My Computers (S13).
+    case computers
     /// A room, at General (S6): its id.
     case room(String)
-    /// A thread of a room (S6's thread screen): the room's id and its starting message's.
-    case thread(room: String, root: String)
+    /// A thread of a room (S6's thread screen): the room's id and its starting message's; with
+    /// `answering`, the id of the ask in it being answered (S7, H-8). Identifiers only: the path is
+    /// kept across a lock (IO-13).
+    case thread(room: String, root: String, answering: String = "")
     /// A room's details (S8, H-31): its id.
     case roomDetails(String)
 
@@ -20,8 +24,10 @@ enum Screen: Hashable {
     func view(phone: Phone, path: Binding<[Screen]>) -> some View {
         switch self {
         case .you: You(phone: phone)
+        case .computers: Computers(phone: phone)
         case let .room(id): RoomScreen(phone: phone, id: id, path: path)
-        case let .thread(room, root): ThreadScreen(phone: phone, room: room, root: root)
+        case let .thread(room, root, answering):
+            ThreadScreen(phone: phone, room: room, root: root, answering: answering)
         case let .roomDetails(id): RoomDetails(phone: phone, id: id)
         }
     }

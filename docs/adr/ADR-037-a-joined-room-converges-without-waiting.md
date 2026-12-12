@@ -162,6 +162,19 @@ replacements and multipart bodies reach other derived trees and still rebuild. A
 generation is freed page by page in one turn, never key by key. The answer a page gives is
 unchanged: exact counts over the rows the node holds and has not expired.
 
+**v0.5.0 amendment (#1670, 2026-12-10): recovered Session pages match the author's view.**
+The [decider's ruling](https://github.com/robertelee78/vox/issues/1670#issuecomment-7604322588)
+supersedes the arrival-order wording above: every member MUST select every Session page by
+recorded creation time and body sequence, with an immutable authenticated-entry tie-breaker,
+including steps opened after a late key or recovered after a skipped private pull. This is
+the author's existing display order, not a new guarantee across a producer's clock reversal.
+The existing counted selectors and their dependency selectors are rebuilt in bounded steps
+and published by one atomic root switch (ADR-056 D-2). Canonical records, physical arrivals,
+retention, access and entitlement stay unchanged. Public paging links remain entry hashes;
+the retained fact supplies their immutable ordering boundary. Newer steps do not move that
+boundary; recovered insertions into an interval already read require a refresh, not frozen
+membership. No whole-history reconstruction or page-local sorting substitutes for selection.
+
 **v0.4.26 correction (#1206): a lagging control frontier is answered per author and caught up
 unasked.** An author's Session control frontier (`private_index::control(author).through`)
 advances in the receive path only through a contiguous row; a page of bounded sync or a row

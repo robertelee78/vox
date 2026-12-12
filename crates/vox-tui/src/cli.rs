@@ -856,7 +856,7 @@ pub struct ShareArgs {
 #[derive(Subcommand, Debug, Clone)]
 pub enum ShareCmd {
     /// Stop serving a share of this node's: named by its name, its tag, or a prefix of its
-    /// SHA-256. A member who pulls it afterwards is told it is gone.
+    /// SHA-256. A later refusal says the offer may be gone; its announcement stays readable.
     Stop(ShareStopArgs),
     /// This node's shares in a room, and how often each was fetched.
     List(ShareListArgs),
@@ -1205,7 +1205,7 @@ pub struct AgentSetupArgs {
     pub profile: AccountArgs,
     /// The harness to wire: `claude`, `codex`, `opencode` or `omp`.
     pub harness: String,
-    /// The node's name; defaults to <harness>-<host>, folded to a valid node name.
+    /// The node's name; defaults to `<harness>-<host>`, folded to a valid node name.
     #[arg(long)]
     pub node: Option<String>,
     /// Complete only the hook wiring for a node the app already made and kept.

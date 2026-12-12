@@ -60,7 +60,7 @@ impl VoxNode {
         self.session_page(room, node, session_id, None).await
     }
 
-    /// The page of the Session's entries before `before` (an [`FfiSessionRead::before`]).
+    /// The page of the Session's entries before `before` (an `FfiSessionRead::before`).
     ///
     /// # Errors
     /// As [`VoxNode::session_read`], or `before` not among the Session's entries.

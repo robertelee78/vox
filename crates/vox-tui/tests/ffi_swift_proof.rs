@@ -205,10 +205,17 @@ mod watchdog;
 #[path = "support/lan_standin.rs"]
 mod lan_standin;
 
+#[path = "phone_app/asks.rs"]
+mod asks;
 #[path = "phone_app/chat.rs"]
 mod chat;
+#[path = "phone_app/computers.rs"]
+mod computers;
+#[path = "phone_app/delivery.rs"]
+mod delivery;
 #[path = "phone_app/room_menu.rs"]
 mod room_menu;
+
 // The port forwards the iOS journey moves its node between, and what they are built on.
 #[path = "support/port_forward.rs"]
 mod port_forward;
@@ -1341,9 +1348,13 @@ fn a_swift_app_embeds_the_node_and_talks_to_a_daemon() {
     assert!(
         !pulled_refused
             && !refused_at.exists()
-            && said_refused.contains("the offer of later.bin is gone: swift no longer serves it"),
-        "PRODUCT: a member the app no longer trusts must be refused its share, and nothing \
-         written; the daemon's `vox room get` said: {said_refused}"
+            && (said_refused.contains("swift withdrew trust in this node")
+                || said_refused.contains("swift refused to serve it to this node"))
+            && !said_refused.contains("is gone")
+            && !said_refused.contains("share it again"),
+        "PRODUCT: a member the app no longer trusts must hear a truthful refusal, not a \
+         categorical gone offer or resharing advice, with nothing written; \
+         the daemon's `vox room get` said: {said_refused}"
     );
     eprintln!(
         "{shared_file}\n{listed_files}\n`vox room get` of it: {said}\n{progress}\nFETCHED \
@@ -5987,6 +5998,8 @@ impl Drop for PhoneApp {
 ///    daemon then posts a message; once its read holds it with the room folded, its roster no
 ///    longer names the phone. Nothing of the node is left in the app's container (no hidden
 ///    copy), and Make Node then makes a node with another fingerprint, in no room.
+/// 6. **My Computers** (H-15, IO-17; S12, S13, S19): the leg in `phone_app/computers.rs`, which
+///    says its claims and their mutants, run last with the node made after the erase.
 ///
 /// The daemon's departure evidence is its roster, not `vox room read`: `room read` prints messages
 /// and, with `--notices`, only renames and retention changes (`notice_value`,
@@ -6209,16 +6222,31 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
 
     // ADR-057 H-7: join a room by its link and passphrase, trust, read and post
     // (`phone_app/chat.rs`).
-    let mut chat =
+    let chat =
         chat::a_person_joins_a_room_reads_and_posts(&mut app, &again, "new identity", tmp.path());
-
-    // ADR-057 H-31: create a room and use the Room menu (`phone_app/room_menu.rs`), from Rooms.
-    app.act("back");
+    // ADR-057 H-9: a post waits for a member, and the app says how (`phone_app/delivery.rs`).
+    // It starts and ends on the room's screen, the daemon started again; H-8's leg starts there.
+    let chat = delivery::a_post_waits_for_a_member_and_the_app_says_how(&mut app, chat, &again);
+    // ADR-057 H-8: read an ask and answer it (`phone_app/asks.rs`).
+    asks::a_person_answers_an_ask(&mut app, &chat, &again);
+    // ADR-057 H-31: create a room and use the Room menu (`phone_app/room_menu.rs`). H-8's leg
+    // ends on Rooms, where this one starts and ends.
+    let mut chat = chat;
     room_menu::a_person_creates_a_room_and_uses_its_menu(
         &mut app,
         &sim,
         &again,
         &mut chat,
+        tmp.path(),
+    );
+
+    // (6) My Computers.
+    computers::the_phone_is_one_of_my_computers(
+        &mut app,
+        &d,
+        &watch,
+        &again,
+        &sim.udid,
         tmp.path(),
     );
 }
