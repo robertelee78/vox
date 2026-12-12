@@ -257,9 +257,10 @@ fn refused(app: &mut PhoneApp, text: &str, words: &str, step: &str) {
             );
             break;
         }
-        let gone = app.ask(serde_json::json!({ "do": "gone", "id": "scan-entry", "within": 0 }));
+        // Present at once or not: a "gone" with no wait never completes its expectation.
+        let open = app.ask(serde_json::json!({ "do": "find", "id": "scan-entry", "within": 0 }));
         assert!(
-            gone["ok"] != true,
+            open["ok"] == true,
             "PRODUCT {step}: the scanner took what it must refuse with {words:?}, and closed"
         );
         assert!(
