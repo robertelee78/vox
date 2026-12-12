@@ -6229,7 +6229,9 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         "PRODUCT (3): joining the daemon's room with its link and its passphrase was refused: \
          {said_there}"
     );
-    app.act("back");
+    // Back to Rooms. The room screen has just been pushed: its back button can come a moment
+    // after its composer (seen once at 71dd0fa0f), so the driver waits for it.
+    app.on(serde_json::json!({ "do": "back" }), "(3) back to Rooms");
     // The room's row, by the name the daemon gave it (`Daemon::room`).
     let row = "calls";
     app.see(row, "launched again, the room joined");
