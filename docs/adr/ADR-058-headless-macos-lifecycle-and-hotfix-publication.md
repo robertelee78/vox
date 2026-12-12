@@ -4,7 +4,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 - **Status**: Accepted for v0.4.44 (the decider, 2026-12-11), after independent cross-family design review by Claude Opus 4.6 accepted proposal `a569f408a84fd0eb309fcb85325fd7448ce27922` with no P0 or P1 blockers. The review identified the error-swallowing manager observer and the main-branch index merge as implementation risks; HF-1a and HF-2 retain those obligations. Nothing here is built by this decision; implementation, acceptance and delivery belong to the source-bound issues.
 - **Date**: 2026-12-11
-- **Amendment 1 (2026-12-12)**: The decider approved the postpublication delivery boundary below. Its technical clarification is proposed, pending independent cross-family review by ClaudeDelta. This amendment claims neither implementation nor completed proof.
+- **Amendment 1 (2026-12-12)**: Accepted on 2026-12-12 after independent different-model-family technical review by Claude Opus 4.6 (ClaudeDelta) of amendment wording at `82dab04dcc03ee466990ed0e5a17b7e9a8a7a7ac`. The decider approved the postpublication delivery boundary below. This amendment claims neither implementation nor completed proof.
 - **Deciders**: Robert E. Lee
 - **Amends**: ADR-014 M-29, ADR-018 §11
 - **Related**: ADR-026, ADR-028, ADR-052
