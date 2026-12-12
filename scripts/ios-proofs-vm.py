@@ -281,6 +281,41 @@ def execute(args, tart, vm, user, state, worktree, bundled, sha, mutant, stamp, 
     return result
 
 
+# One run's build and simulator write at most this much: a cold build of the release, macOS and
+# simulator slices (about 5 GB), the app's build (under 1 GB), the simulator device and the
+# journey's scratch (about 1.5 GB), with room to spare. The guest refuses a run that would not
+# leave the product's pull reserve (`RESERVE`, read from the commit) after it.
+RUN_ROOM = 12_000_000_000
+
+
+def gigabytes(n):
+    return f"{n / 1e9:.1f} GB"
+
+
+def leftovers(guest, stamp, env, say):
+    """Remove what earlier runs left behind; every run makes its own anew."""
+    for old in (guest / "incoming").iterdir():
+        if old.name != stamp:
+            shutil.rmtree(old, ignore_errors=True)
+    # A run's xcodebuild logs (`Vox-<hash>`, a new hash every run, 0.2 to 0.5 GB each).
+    for old in (Path(env["HOME"]) / "Library/Developer/Xcode/DerivedData").glob("Vox-*"):
+        shutil.rmtree(old, ignore_errors=True)
+    # A killed journey's scratch: its tempfile directories and temporary HOME.
+    for pattern in (".tmp*", "vox-proof-home-*"):
+        for old in Path(env["TMPDIR"]).glob(pattern):
+            shutil.rmtree(old, ignore_errors=True)
+    listed = json.loads(subprocess.run(["xcrun", "simctl", "list", "devices", "-j"], env=env,
+                                       capture_output=True, text=True).stdout or "{}")
+    for devices in listed.get("devices", {}).values():
+        for device in devices:
+            if device.get("name", "").startswith("vox-phone-proof-"):
+                say(f"deleting abandoned simulator {device['name']}")
+                subprocess.run(["xcrun", "simctl", "shutdown", device["udid"]], env=env,
+                               capture_output=True)
+                subprocess.run(["xcrun", "simctl", "delete", device["udid"]], env=env,
+                               capture_output=True)
+
+
 def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
     """Inside the guest: check out the commit, apply a mutant, run the journey, restore."""
     guest = Path(guest)
@@ -339,6 +374,7 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
         step("sw_vers", cwd=guest)
         step("xcodebuild", "-version", cwd=guest)
         step("xcrun", "simctl", "list", "runtimes", "iOS", cwd=guest)
+        leftovers(guest, stamp, env, say)
         if not source.exists():
             step("git", "init", "-q", str(source), cwd=guest)
         step("git", "fetch", "-q", "--no-tags", str(incoming / "source.bundle"), bundled)
@@ -352,6 +388,23 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
         step("rustup", "toolchain", "install")
         step("rustup", "target", "add", "aarch64-apple-ios", "aarch64-apple-ios-sim")
         step("rustc", "--version")
+        found = re.search(r"pub const RESERVE: u64 = ([\d_]+);", (
+            source / "crates/vox-core/src/node/pulls.rs").read_text())
+        if not found:
+            raise RuntimeError("APPARATUS: cannot read the product's pull reserve (RESERVE in "
+                               "crates/vox-core/src/node/pulls.rs)")
+        floor = int(found.group(1).replace("_", "")) + RUN_ROOM
+        free = shutil.disk_usage(home).free
+        if free < floor + RUN_ROOM:
+            # Debug artefacts gain new hashes run after run (about 0.5 GB each); all rebuildable.
+            shutil.rmtree(source / "target/debug", ignore_errors=True)
+            pruned, free = free, shutil.disk_usage(home).free
+            say(f"{gigabytes(pruned)} free: removed target/debug; now {gigabytes(free)} free")
+        if free < floor:
+            raise RuntimeError(f"APPARATUS: guest has {gigabytes(free)} free; needs at least "
+                               f"{gigabytes(floor)} (the product's pull reserve plus "
+                               f"{gigabytes(RUN_ROOM)} for one run)")
+        say(f"guest disk: {gigabytes(free)} free (floor {gigabytes(floor)})")
         if mutant != "-":
             step("bash", str(incoming / mutant))
             diff = step("git", "diff")
@@ -359,17 +412,6 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
             if not diff.strip():
                 raise RuntimeError("the mutant script changed nothing")
             say("mutant applied (mutant.diff)")
-        # A journey that was killed leaves its simulator; only one run is ever here.
-        listed = json.loads(subprocess.run(["xcrun", "simctl", "list", "devices", "-j"], env=env,
-                                           capture_output=True, text=True).stdout or "{}")
-        for devices in listed.get("devices", {}).values():
-            for device in devices:
-                if device.get("name", "").startswith("vox-phone-proof-"):
-                    say(f"deleting abandoned simulator {device['name']}")
-                    subprocess.run(["xcrun", "simctl", "shutdown", device["udid"]], env=env,
-                                   capture_output=True)
-                    subprocess.run(["xcrun", "simctl", "delete", device["udid"]], env=env,
-                                   capture_output=True)
         locked = subprocess.run(["ioreg", "-n", "Root", "-d1"], capture_output=True, text=True).stdout
         say("guest screen locked: " + ("yes" if '"CGSSessionScreenIsLocked"=Yes' in locked else "no"))
         command = ["cargo", "test", "-p", "vox-tui", "--release"] \
@@ -429,6 +471,7 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
                                        + check.stdout)
                 say("mutant undone: the checkout is the commit again")
         finally:
+            leftovers(guest, stamp, env, say)
             pidfile.unlink(missing_ok=True)
 
 
