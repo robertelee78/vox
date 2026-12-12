@@ -4277,18 +4277,38 @@ impl VoxClient {
         self.computer_request(DaemonRequest::ComputerPersonal { node })
             .await
     }
-    /// Remove the exact displayed computer and policy frontier after operator confirmation.
-    pub async fn remove_computer(
+    /// Review removing this computer, including the exact rooms and policy frontier to confirm.
+    pub async fn review_computer_removal(
         &self,
         computer: String,
-        frontier: String,
     ) -> Result<crate::ComputerStatus, VoxError> {
         vox_core::node::computer::operator_only().map_err(|e| failed(e.to_string()))?;
         self.computer_request(DaemonRequest::ComputerRemove {
             computer,
-            frontier,
+            frontier: String::new(),
             keep_rooms: false,
             rooms: None,
+        })
+        .await
+    }
+    /// Remove the displayed computer with its reviewed room scope and one membership choice.
+    pub async fn remove_computer(
+        &self,
+        computer: String,
+        frontier: String,
+        keep_rooms: bool,
+        rooms: Vec<crate::computer::ComputerRemovalRoom>,
+    ) -> Result<crate::ComputerStatus, VoxError> {
+        vox_core::node::computer::operator_only().map_err(|e| failed(e.to_string()))?;
+        let rooms = rooms
+            .iter()
+            .map(vox_core::node::computer::RemovalRoom::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.computer_request(DaemonRequest::ComputerRemove {
+            computer,
+            frontier,
+            keep_rooms,
+            rooms: Some(rooms),
         })
         .await
     }

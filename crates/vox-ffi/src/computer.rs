@@ -286,6 +286,26 @@ impl From<core::RemovalRoom> for ComputerRemovalRoom {
         }
     }
 }
+impl TryFrom<&ComputerRemovalRoom> for core::RemovalRoom {
+    type Error = crate::VoxError;
+
+    fn try_from(room: &ComputerRemovalRoom) -> Result<Self, Self::Error> {
+        let id = |text: &str, what: &'static str| {
+            vox_core::node::link::b32_decode(text, what)
+                .map_err(|error| crate::failed(error.to_string()))
+        };
+        Ok(Self {
+            room: id(&room.room, "room id")?,
+            member: id(&room.member, "node fingerprint")?,
+            local_node: id(&room.local_node, "node fingerprint")?,
+            command_node: match &room.command_node {
+                Some(node) => id(node, "node fingerprint")?,
+                None => [0; 32],
+            },
+            revision: room.revision,
+        })
+    }
+}
 /// A saved removal of a computer and the room memberships it still waits on.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ComputerRemoval {
