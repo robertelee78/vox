@@ -164,7 +164,10 @@ struct Scanner: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                            camera.stop()
+                            dismiss()
+                        }
                         .accessibilityIdentifier("scan-cancel")
                 }
             }
