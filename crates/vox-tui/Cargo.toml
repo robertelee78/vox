@@ -150,3 +150,7 @@ rustls-post-quantum.workspace = true
 # V210-85's proof stops `vox connect` at its passphrase prompts, which it shows only on a terminal:
 # the test opens a pty of its own and reads the terminal's modes back after the stop.
 rustix = { workspace = true, features = ["pty", "termios"] }
+# H-32's leg of the iPhone app's journey reads the colours it expects from the token file, as the
+# apps' build does, and the simulator's screenshot they are drawn in.
+vox-theme = { path = "../vox-theme" }
+image.workspace = true

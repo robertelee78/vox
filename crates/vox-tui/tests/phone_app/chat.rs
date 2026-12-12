@@ -487,7 +487,7 @@ fn pages_back_to(app: &mut PhoneApp, id: &str) {
 impl PhoneApp {
     /// Whichever of `ids` the app shows first, and its label. The app ending is PRODUCT; none
     /// shown within [`TIMEOUT`] with the app running is CANNOT MEASURE.
-    fn first(&mut self, ids: &[&str], step: &str) -> (String, String) {
+    pub(super) fn first(&mut self, ids: &[&str], step: &str) -> (String, String) {
         let answer = self.on(serde_json::json!({ "do": "first", "ids": ids }), step);
         (
             answer["id"].as_str().unwrap_or_default().to_owned(),

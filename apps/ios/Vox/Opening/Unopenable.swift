@@ -8,20 +8,21 @@ struct Unopenable: View {
     let said: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.s16) {
-            Text("Node \(phone.name ?? "") could not be opened").title()
-            StateMark(kind: .danger, words: said)
-                .textSelection(.enabled)
-                .accessibilityIdentifier("unopenable-said")
-            HStack(spacing: Space.s12) {
-                Button("Copy") { UIPasteboard.general.string = said }
-                Button("Try Again") { phone.foreground() }.buttonStyle(.voxPrimary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: Space.s16) {
+                Text("Node \(phone.name ?? "") could not be opened").title()
+                StateMark(kind: .danger, words: said)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("unopenable-said")
+                SideBySide {
+                    Button("Copy") { UIPasteboard.general.string = said }
+                    Button("Try Again") { phone.foreground() }.buttonStyle(.voxPrimary)
+                }
+                .buttonStyle(VoxButtonStyle())
             }
-            .buttonStyle(VoxButtonStyle())
-            Spacer()
+            .padding(Space.s20)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(Space.s20)
-        .frame(maxWidth: .infinity, alignment: .leading)
         .contentSurface()
     }
 }

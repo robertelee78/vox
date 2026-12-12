@@ -1,5 +1,5 @@
-// Your node is ready (S2): the new node's fingerprint, shown once after Make Node (ADR-057 H-6;
-// ADR-028 K-1).
+// Your node is ready (S2): the new node's fingerprint, as text and as a QR code, shown once after
+// Make Node (ADR-057 H-6, IO-23; ADR-028 K-1).
 
 import SwiftUI
 
@@ -13,6 +13,8 @@ struct NodeReady: View {
                 Text("Your node is ready").title()
                 Text("\(phone.name ?? "") · Ready").accessibilityIdentifier("node-ready-name")
                 FingerprintView(fingerprint: phone.fingerprint)
+                QRCode(text: phone.fingerprint, label: "QR code of this node's fingerprint")
+                    .accessibilityIdentifier("node-ready-qr")
                 Text("People who add this fingerprint to their keyring let you read what they write.")
                     .secondaryText()
                 Text("To steer your computers' agents from this phone, pair it with a computer in "

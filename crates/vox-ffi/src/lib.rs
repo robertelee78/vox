@@ -1052,3 +1052,11 @@ pub fn parse_copied_identity(text: String) -> Result<CopiedIdentity, VoxError> {
         name,
     })
 }
+
+/// Whether `text` reads as a room link, by the parser `join_room` reads it with: what a scanned QR
+/// code is checked with before it fills the join screen's link field (ADR-057 IO-23, H-33).
+#[uniffi::export]
+#[must_use]
+pub fn is_room_link(text: String) -> bool {
+    vox_core::node::link::InviteLink::parse(text.trim()).is_ok()
+}

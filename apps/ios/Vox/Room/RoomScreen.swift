@@ -33,6 +33,10 @@ struct RoomScreen: View {
     @State private var trusting: Trusting?
     /// The words under this node's own messages shown (R-6), by id, read exactly for them.
     @State private var footers: [String: MessageFooter] = [:]
+    /// The file offers' verified copies on this node, by message id, and the pulls not done, as
+    /// the node last said (S26, H-29).
+    @State private var pulled: [String: String] = [:]
+    @State private var pulling: [String: PullState] = [:]
     /// The saved room instance the rows shown were read from.
     @State private var instance = Data()
     /// Moves each time the held window is begun again: an Earlier read begun on another window is
@@ -118,9 +122,11 @@ struct RoomScreen: View {
                             .accessibilityIdentifier("room-empty")
                     }
                     ForEach(shown, id: \.id) { message in
-                        MessageRow(message: message, me: phone.fingerprint,
+                        MessageRow(phone: phone, room: id, message: message,
                                    readBy: footers[message.id]?.readBy ?? [],
-                                   whereabouts: footers[message.id]?.whereabouts)
+                                   whereabouts: footers[message.id]?.whereabouts,
+                                   pulledBy: footers[message.id]?.pulledBy ?? [],
+                                   pulled: pulled[message.id], pulling: pulling[message.id])
                             .timelineRow(message.id)
                             .contextMenu {
                                 // S6's long press (ADR-033 TH-3): a reply goes in the thread the
@@ -159,10 +165,15 @@ struct RoomScreen: View {
         }
         .task(id: phone.generation) {
             // A read record arrives with no callback to hear (the listener tells of messages): the
-            // words under this node's own messages are read again every two seconds while open.
+            // words under this node's own messages are read again every two seconds while open,
+            // and so is where its file offers' pulls stand, which nothing tells of either.
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
+                // Not after the room left the screen, nor while the node is not open.
+                guard !Task.isCancelled, phone.phase == .open else { continue }
                 await readFooters()
+                guard !Task.isCancelled, phone.phase == .open else { continue }
+                await readPulls()
             }
         }
         .onChange(of: phone.generation) { clear() }
@@ -204,6 +215,7 @@ struct RoomScreen: View {
                 read = true
                 if let last = page.messages.last(where: \.isConversation) { phone.latest[id] = last }
                 await readFooters()
+                await readPulls()
                 return
             } catch {
                 guard generation == phone.generation else { return }
@@ -254,6 +266,16 @@ struct RoomScreen: View {
         if read != footers { footers = read }
     }
 
+    /// Where the room's file offers shown stand on this node (S26), read for those alone.
+    private func readPulls() async {
+        let generation = phone.generation
+        let offers = held.filter { $0.file != nil }.map(\.id)
+        guard !offers.isEmpty,
+              let read = try? await phone.pulls(id, of: offers), generation == phone.generation else { return }
+        if read.pulled != pulled { pulled = read.pulled }
+        if read.pulling != pulling { pulling = read.pulling }
+    }
+
     /// Forget everything the room showed: the node stopped or opened anew (IO-13).
     private func clear() {
         newest = []
@@ -266,6 +288,8 @@ struct RoomScreen: View {
         failure = nil
         trusting = nil
         footers = [:]
+        pulled = [:]
+        pulling = [:]
         instance = Data()
         window += 1
     }

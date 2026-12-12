@@ -20,6 +20,8 @@
 //                          and pending
 //   approve-step <room> <node> <session> <ref>
 //                          drive(approve: ref) of that node's Session: what the drive answered
+//   read-session <room> <node> <session>
+//                          sessionRead: each entry's line and kind, and the page's note
 //   stop                   stop the node, and end
 
 import Foundation
@@ -122,6 +124,12 @@ func computerCalls(_ node: VoxNode) async {
                 let a = try await node.drive(
                     room: w[1], node: w[2], sessionId: w[3], action: .approve(reference: w[4]))
                 value = ["ok": a.ok, "said": a.said]
+            case "read-session":
+                let page = try await node.sessionRead(room: w[1], node: w[2], sessionId: w[3])
+                value = [
+                    "entries": page.entries.map { ["line": $0.line, "kind": $0.kind] },
+                    "note": page.note ?? NSNull(),
+                ] as [String: Any]
             default:
                 value = "unknown command"
             }

@@ -1,6 +1,16 @@
 {
   "images" : [
     {
+      "filename" : "vox-mark-light.svg",
+      "idiom" : "universal"
+    },
+    {
+      "appearances" : [
+        {
+          "appearance" : "luminosity",
+          "value" : "dark"
+        }
+      ],
       "filename" : "vox-mark.svg",
       "idiom" : "universal"
     }

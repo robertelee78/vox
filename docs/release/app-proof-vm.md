@@ -83,7 +83,10 @@ A journey name that selects no test, a build that runs none, and a mutant not un
 the same time: `VOX_IOS_PROOF_VM=vox-ios-proofs-2` selects it, with its own lock, state
 directory, SSH key and address. Each has 8 CPUs and 32 GB (`tart set`; the runner keeps a
 guest's own size). macOS runs two macOS guests at a time, so `vox-app-proofs` stays stopped
-while both run.
+while both run. Before and after each run the runner removes what runs leave in a guest (their
+xcodebuild logs, simulators, scratch and old transfers); it removes the rebuildable debug build
+when space runs short, and refuses with `APPARATUS` a run that would leave less than the
+product's pull reserve (`RESERVE` in `crates/vox-core/src/node/pulls.rs`) plus 12 GB for the run.
 
 ```sh
 scripts/ios-proofs-vm.py the_iphone_app_makes_reopens_and_erases_the_phones_node
