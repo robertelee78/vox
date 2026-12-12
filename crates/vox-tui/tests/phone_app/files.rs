@@ -27,7 +27,8 @@
 //!    itself, then stops sharing it (`vox share stop`); the person taps Download and the card says
 //!    "Not pulled: " and, word for word as a sentence, the reason the phone's node gave, as the
 //!    node recorded the failed pull in its profile (apparatus: read through the app container).
-//!    What that reason says is the node's: it is the core's to make truthful, not this leg's.
+//!    The reason must name studio's refusal of withdrawn.txt and preserve uncertainty about why,
+//!    without leaking the socket error or claiming the offer is gone.
 //!
 //! 5. **A card for any announced size** (ADR-028 F-1): the daemon posts a file announcement whose
 //!    size is the largest a share can announce (`u64::MAX`), as `vox room post` posts any
@@ -57,14 +58,12 @@
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Download says the file
 //! pulled without asking the node, so the app's files hold no copy; (2) the viewer draws a 320
-//! pixel crop of the copy; (3) Share posts nothing; (4) the card drops the node's reason; (5) the
-//! size is converted to `Int64` unchecked; (6) the thread passes its cards no pull state; (7) the
+//! pixel crop of the copy; (3) Share posts nothing; (4) the card drops the node's reason, or the
+//! core returns the raw socket error instead of a truthful, uncertain refusal; (5) the size is
+//! converted to `Int64` unchecked; (6) the thread passes its cards no pull state; (7) the
 //! card leaves out who pulled it; (8) the image bounds are raised to 8192 pixels a side and 64
 //! million in all.
 //!
-//! Known (reported for its owner, not this leg's): for a share its sharer stopped, the phone's
-//! node gives the transfer's socket error ("reading the reply: Connection reset by peer") where
-//! ADR-020 11.8 asks for the sharer's refusal.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -322,6 +321,19 @@ pub fn a_person_shares_and_opens_files(
     // What the phone's node said when it refused, as it recorded the failed pull in its profile
     // (apparatus: read through the app container): the card must say it, as a sentence.
     let why = node_said(sim, &entry);
+    let lower = why.to_lowercase();
+    assert!(
+        why.contains("withdrawn.txt")
+            && why.contains("studio refused to serve it to this node")
+            && why.contains("may be gone")
+            && !lower.contains("reset by peer")
+            && !lower.contains("os error")
+            && !lower.contains("reading the reply")
+            && !lower.contains("is gone")
+            && !lower.contains("share it again"),
+        "PRODUCT (4): the phone's node must name studio's refusal of withdrawn.txt with truthful \
+         uncertainty, not a socket error, a known disappearance or reshare advice; it said: {why:?}"
+    );
     let want = format!("Not pulled: {}", as_sentence(&why));
     assert!(
         seen == format!("file-retry-{entry}") && state == want,
