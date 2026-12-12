@@ -103,15 +103,15 @@ struct Pause: View {
             }
         }
         .interactiveDismissDisabled(working)
+        // The node stopped or opened again: its capture, and every read or change begun under it,
+        // are over, and nothing read under it is kept (IO-13); the person reloads targets before
+        // another action, as S29 and the Mac say.
         .onChange(of: phone.generation) {
-            guard capture != nil || working else { return }
             invalidate()
+            (members, names, selected, states, stateErrors, outcomes) = ([], [:], [], [:], [:], [:])
             failure = RoomMenuWords.pauseChanged
         }
-        .task {
-            names = await phone.memberNames(room)
-            await load()
-        }
+        .task { await load() }
     }
 
     /// Capture the room's members now, all selected, under the node as it is open now.
@@ -122,6 +122,7 @@ struct Pause: View {
         failure = nil
         defer { loading = false }
         let generation = phone.generation
+        names = await phone.memberNames(room)
         do {
             let value = try await phone.acting.roomPauseCapture(room: room)
             guard phone.generation == generation, !Task.isCancelled else { return }

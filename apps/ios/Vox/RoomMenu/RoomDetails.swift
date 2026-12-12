@@ -1,6 +1,7 @@
 // Room details (S8; ADR-028 R-5, R-7, W-5; K-3, L-4): the room's retention, its members by the
 // person's alias with their trust both ways and their role (creator, admin), and its link with its
-// QR code, Copy and Share…. Opened from the room's title and the Room menu.
+// QR code, Copy and Share…, and how messages reach this phone (H-9's sentence). A member opens its
+// node card. Opened from the room's title and the Room menu.
 
 import SwiftUI
 
@@ -14,6 +15,8 @@ struct RoomDetails: View {
     @State private var creator: String?
     @State private var admins: Set<String> = []
     @State private var failure: String?
+    /// The member whose node card is open.
+    @State private var card: Card?
 
     private var name: String {
         let room = phone.rooms.first { $0.id == id }
@@ -29,28 +32,19 @@ struct RoomDetails: View {
                 }
                 Text("Members").eyebrow().secondaryText()
                 ForEach(members, id: \.fingerprint) { member in
-                    VStack(alignment: .leading, spacing: Space.s4) {
-                        if member.fingerprint == phone.fingerprint {
-                            Text(phone.memberName(member.fingerprint, names: [:])).fontWeight(.bold)
-                        } else {
-                            // By the person's alias, with its trust both ways in glyph and words
-                            // (K-3, L-4), as the Mac's inspector shows a member.
-                            TrustMark(name: Phone.shown(member),
-                                      trust: Trust.of(inKeyring: !member.name.isEmpty,
-                                                      trustsYou: inbound.contains(member.fingerprint)))
-                        }
-                        if let role = role(member.fingerprint) { Text(role).secondaryText() }
-                        if let waits = member.keyWaits { Text(waits).secondaryText() }
-                        Text(member.fingerprint).font(Theme.mono).secondaryText().textSelection(.enabled)
+                    if member.fingerprint == phone.fingerprint {
+                        row(member)
+                    } else {
+                        // A member opens its node card: Trust…, Compare…, Remove… (S8).
+                        Button { card = Card(member: member) } label: { row(member) }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("details-member-\(member.fingerprint)")
                     }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("details-member-\(member.fingerprint)")
                 }
                 if let failure {
                     StateMark(kind: .danger, words: failure).accessibilityIdentifier("details-failure")
                 }
-                // The general sentence on how messages reach this phone (H-9, "How messages reach
-                // this phone") goes here, under the members.
+                DeliverySentence()
                 RoomLinkCard(phone: phone, room: id)
             }
             .padding(Space.s16)
@@ -59,8 +53,37 @@ struct RoomDetails: View {
         .contentSurface()
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: "\(id)/\(phone.generation)") { await read() }
+        .task(id: "\(id)/\(phone.generation)") {
+            // Nothing read under the stopped node is kept.
+            (retention, members, inbound, creator, admins, card) = (nil, [], [], nil, [], nil)
+            await read()
+        }
+        .sheet(item: $card) { card in
+            let member = card.member
+            MemberCard(phone: phone, room: id, roomName: name, member: member,
+                       trust: Trust.of(inKeyring: !member.name.isEmpty,
+                                       trustsYou: inbound.contains(member.fingerprint)))
+        }
         .refreshable { await read() }
+    }
+
+    /// A member's row: by the person's alias with its trust both ways in glyph and words (K-3,
+    /// L-4), as the Mac's inspector shows one; this node by its name.
+    private func row(_ member: Member) -> some View {
+        VStack(alignment: .leading, spacing: Space.s4) {
+            if member.fingerprint == phone.fingerprint {
+                Text(phone.memberName(member.fingerprint, names: [:])).fontWeight(.bold)
+            } else {
+                TrustMark(name: Phone.shown(member),
+                          trust: Trust.of(inKeyring: !member.name.isEmpty,
+                                          trustsYou: inbound.contains(member.fingerprint)))
+            }
+            if let role = role(member.fingerprint) { Text(role).secondaryText() }
+            if let waits = member.keyWaits { Text(waits).secondaryText() }
+            Text(member.fingerprint).font(Theme.mono).secondaryText().textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private func role(_ member: String) -> String? {
@@ -95,4 +118,10 @@ struct RoomDetails: View {
             failure = sentence(error)
         }
     }
+}
+
+/// The member a node card is open for.
+private struct Card: Identifiable {
+    let member: Member
+    var id: String { member.fingerprint }
 }

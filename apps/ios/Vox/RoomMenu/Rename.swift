@@ -55,6 +55,8 @@ struct Rename: View {
         }
         .interactiveDismissDisabled(renaming)
         .onAppear { name = current }
+        // The node stopped or opened again: a rename begun under it says nothing here.
+        .onChange(of: phone.generation) { (name, refusal, renaming) = (current, nil, false) }
     }
 
     private func submit() {
@@ -62,13 +64,16 @@ struct Rename: View {
         guard !renaming, !typed.isEmpty else { return }
         renaming = true
         refusal = nil
+        let generation = phone.generation
         Task {
             do {
                 let entry = try await phone.acting.renameRoom(room: room, name: typed)
+                guard phone.generation == generation else { return }
                 phone.refresh()
                 said(RoomMenuWords.renamed(typed, entry: entry))
                 dismiss()
             } catch {
+                guard phone.generation == generation else { return }
                 refusal = sentence(error)
             }
             renaming = false

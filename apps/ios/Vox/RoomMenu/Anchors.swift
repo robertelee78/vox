@@ -1,7 +1,8 @@
 // Room Anchors (S31; ADR-032 AN-5, AN-8 as amended; ADR-057 IO-14, IO-21): the room's own anchors
 // as this node holds them, each with Remove from Room, and the anchor field to add one: typed,
-// pasted or scanned, never searched for. Any member may look; the node refuses a change by anyone
-// but the room's creator or an admin, in its own words. The words are the Mac's
+// pasted or scanned, never searched for. Each anchor says this node's reach of it, as the Mac says
+// the machine's (a phone is one machine with one node). Any member may look; the node refuses a
+// change by anyone but the room's creator or an admin, in its own words. The words are the Mac's
 // `RoomAnchorEditor` (`Network.swift`, shared as `RoomMenuWords`).
 
 import SwiftUI
@@ -13,6 +14,10 @@ struct Anchors: View {
     /// The configuration was read at least once.
     @State private var known = false
     @State private var stale = false
+    /// This node's reach words for each anchor it observed, by fingerprint.
+    @State private var reach: [String: String] = [:]
+    /// The reach observation could not be read now: `reach` is the last known.
+    @State private var reachStale = false
     @State private var working = false
     @State private var problem: String?
     @Environment(\.dismiss) private var dismiss
@@ -32,6 +37,10 @@ struct Anchors: View {
                             Text(anchor.fingerprint).font(Theme.mono).textSelection(.enabled)
                             Text(anchor.addresses.joined(separator: ", ")).font(Theme.mono)
                             Text(stale ? RoomMenuWords.anchorsStale : RoomMenuWords.fromRoom).secondaryText()
+                            Text(RoomMenuWords.identityReach(reach[anchor.fingerprint],
+                                                             available: !stale && !reachStale))
+                                .secondaryText()
+                                .accessibilityIdentifier("anchors-reach-\(anchor.fingerprint)")
                             Button("Remove from Room") {
                                 change { try await $0.removeRoomAnchor(room: room, fingerprint: anchor.fingerprint) }
                             }
@@ -77,18 +86,33 @@ struct Anchors: View {
             }
         }
         .interactiveDismissDisabled(working)
-        .task { await read() }
+        // Read under the node as it is open now, and again when it opens again; a change begun
+        // under the stopped node says nothing here.
+        .task(id: phone.generation) {
+            (anchors, known, stale, reach, problem, working) = ([], false, false, [:], nil, false)
+            await read()
+        }
     }
 
-    /// Read the room's anchors as this node holds them; a failed read keeps the last known.
+    /// Read the room's anchors as this node holds them, and its reach of each; a failed read keeps
+    /// the last known, said as such.
     private func read() async {
+        let generation = phone.generation
         do {
-            anchors = try await phone.acting.roomAnchorConfiguration(room: room).anchors
-            known = true
-            stale = false
+            let read = try await phone.acting.roomAnchorConfiguration(room: room).anchors
+            guard phone.generation == generation else { return }
+            (anchors, known, stale) = (read, true, false)
         } catch {
+            guard phone.generation == generation else { return }
             stale = known
             problem = sentence(error)
+        }
+        do {
+            let observed = try phone.acting.anchorReach()
+            reach = Dictionary(observed.map { ($0.fingerprint, $0.reachText) }) { first, _ in first }
+            reachStale = false
+        } catch {
+            reachStale = true
         }
     }
 
@@ -97,12 +121,14 @@ struct Anchors: View {
         guard !working else { return }
         working = true
         problem = nil
+        let generation = phone.generation
         Task {
             do {
                 try await act(phone.acting)
-                RoomLinks.shared.changed(room)
+                guard phone.generation == generation else { return }
                 await read()
             } catch {
+                guard phone.generation == generation else { return }
                 problem = sentence(error)
             }
             working = false

@@ -16,6 +16,12 @@ struct AnchorField: View {
     @State private var problem: String?
 
     var body: some View {
+        content
+            // The node stopped or opened again: what was typed and found is not kept.
+            .onChange(of: phone.generation) { (input, found, problem, resolving) = ("", [], nil, false) }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
             TextField("fingerprint@address or host:port", text: $input)
                 .font(Theme.mono)
@@ -65,10 +71,14 @@ struct AnchorField: View {
         guard !value.isEmpty, !resolving else { return }
         resolving = true
         problem = nil
+        let generation = phone.generation
         Task {
             do {
-                found = try await phone.acting.resolveAnchorEndpoints(input: value)
+                let resolved = try await phone.acting.resolveAnchorEndpoints(input: value)
+                guard phone.generation == generation else { return }
+                found = resolved
             } catch {
+                guard phone.generation == generation else { return }
                 problem = sentence(error)
             }
             resolving = false

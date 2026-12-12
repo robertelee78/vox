@@ -86,6 +86,8 @@ private struct RoomMenu: ViewModifier {
                     .disabled(phone.phase != .open)
                 }
             }
+            // What an action came to under the stopped node is not kept.
+            .onChange(of: phone.generation) { said = nil }
             .sheet(item: $sheet) { which in
                 Group {
                     switch which {
@@ -133,10 +135,14 @@ private struct RoomMenu: ViewModifier {
     /// Mark Room as Read (the Mac's Room menu; ADR-028 R-8a), said as the Mac says it.
     private func markRead() {
         said = nil
+        let generation = phone.generation
         Task {
             do {
-                said = Said(words: try await phone.markRoomReadSaying(room), refused: false)
+                let words = try await phone.markRoomReadSaying(room)
+                guard phone.generation == generation else { return }
+                said = Said(words: words, refused: false)
             } catch {
+                guard phone.generation == generation else { return }
                 said = Said(words: sentence(error), refused: true)
             }
         }
@@ -155,6 +161,7 @@ private struct RoomMenu: ViewModifier {
                 said = Said(words: [RoomMenuWords.linkCopied, link.note, RoomMenuWords.passphraseApart]
                     .filter { !$0.isEmpty }.joined(separator: " "), refused: false)
             } catch {
+                guard phone.generation == generation else { return }
                 said = Said(words: sentence(error), refused: true)
             }
         }

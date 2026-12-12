@@ -9,6 +9,8 @@ struct Membership: View {
     @ObservedObject var phone: Phone
     let room: String
     let name: String
+    /// A member chosen elsewhere (Room details' Remove…): the sheet opens at its confirmation.
+    var removing: String?
     @State private var members: [String] = []
     @State private var names: [String: String] = [:]
     @State private var member = ""
@@ -41,7 +43,7 @@ struct Membership: View {
                                 .accessibilityIdentifier("membership-remove-\(row)")
                             }
                         }
-                        if let failure { StateMark(kind: .danger, words: failure) }
+                        if let failure { StateMark(kind: .danger, words: failure).accessibilityIdentifier("membership-failure") }
                         Text(RoomMenuWords.readmitLead).fixedSize(horizontal: false, vertical: true)
                         TextField("Full fingerprint", text: $member)
                             .font(Theme.mono)
@@ -94,15 +96,25 @@ struct Membership: View {
             }
         }
         .interactiveDismissDisabled(working)
-        .task {
+        // Read under the node as it is open now, and again when it opens again; nothing chosen or
+        // typed under the stopped node is kept, and an action begun under it says nothing here.
+        .task(id: phone.generation) {
+            (members, names, result, failure, confirming, working) = ([], [:], nil, nil, false, false)
+            member = ""
             names = await phone.memberNames(room)
             do { members = try await phone.members(room) } catch { failure = sentence(error) }
+            if let removing, members.contains(removing) {
+                (member, readmit, confirming) = (removing, false, true)
+            }
         }
     }
 
+    /// Remove or readmit; said done only once the roster is read again and shown, so what it
+    /// says and the list agree. A read that fails says so instead.
     private func submit() {
         guard !working else { return }
         let target = member, restoring = readmit
+        let generation = phone.generation
         working = true
         Task {
             do {
@@ -112,11 +124,20 @@ struct Membership: View {
                 } else {
                     try await node.removeRoomMember(room: room, member: target)
                 }
-                // Said once the roster is read again, so what it says and the list agree.
-                members = (try? await phone.members(room)) ?? members
-                confirming = false
-                result = RoomMenuWords.membershipApplied(readmit: restoring, member: target, room: name, id: room)
+                guard phone.generation == generation else { return }
+                do {
+                    let read = try await phone.members(room)
+                    guard phone.generation == generation else { return }
+                    members = read
+                    confirming = false
+                    result = RoomMenuWords.membershipApplied(readmit: restoring, member: target, room: name, id: room)
+                } catch {
+                    guard phone.generation == generation else { return }
+                    confirming = false
+                    failure = sentence(error)
+                }
             } catch {
+                guard phone.generation == generation else { return }
                 result = RoomMenuWords.membershipFailed(readmit: restoring, member: target, room: name,
                                                         id: room, why: sentence(error))
             }

@@ -17,9 +17,10 @@ use vox_core::node::ipc::{IpcClient, NodeSocket};
 use vox_core::node::link::b32_encode;
 
 use crate::client::{
-    member_observation_of, retention, room_menu, snap_on, FfiStepRetention, Passphrase, RoomAdmins,
-    RoomAnchorConfiguration, RoomAnchorEndpoint, RoomLink, RoomLinkPreview, RoomMemberObservation,
-    RoomPauseContinuation, RoomPausePage, RoomPauseSelection, RoomPauseState,
+    member_observation_of, retention, room_menu, snap_on, AnchorSummary, FfiStepRetention,
+    Passphrase, RoomAdmins, RoomAnchorConfiguration, RoomAnchorEndpoint, RoomLink, RoomLinkPreview,
+    RoomMemberObservation, RoomPauseContinuation, RoomPausePage, RoomPauseSelection,
+    RoomPauseState,
 };
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
@@ -250,6 +251,28 @@ impl VoxNode {
             room_menu::anchor_configuration(&mut asking(&node)?, channel_id, me).await
         })
         .await
+    }
+
+    /// This node's own observation of each anchor it has dialled, as the daemon's anchor list
+    /// gives it for a machine ([`crate::VoxClient::anchors`]), with the same reach words: a phone
+    /// is one machine with one node, so its sources are this node's. Room Anchors (S31) shows each
+    /// room anchor's "Identity reach across this machine's sources".
+    ///
+    /// # Errors
+    /// The node is not running.
+    pub fn anchor_reach(&self) -> Result<Vec<AnchorSummary>, VoxError> {
+        let reach = self.node()?.view().anchor_reach;
+        Ok(reach
+            .into_iter()
+            .map(|(fingerprint, reach)| {
+                AnchorSummary::from(vox_core::node::daemonipc::AnchorInfo {
+                    fingerprint,
+                    addresses: Vec::new(),
+                    sources: Vec::new(),
+                    reach: Some(reach),
+                })
+            })
+            .collect())
     }
 
     /// Add a pinned `fingerprint@address` (one [`VoxNode::resolve_anchor_endpoints`] gave, or

@@ -105,8 +105,14 @@ struct NewRoom: View {
         }
         .presentationDetents([.large])
         .interactiveDismissDisabled(creating)
-        // What the link will carry, read again each time the kept anchors change.
-        .task(id: kept.map { $0.fingerprint + "@" + $0.addresses.joined(separator: ",") }) {
+        // The node stopped or opened again (a lock): nothing typed is kept, and a create begun
+        // under the stopped node says nothing here (IO-13).
+        .onChange(of: phone.generation) {
+            (name, passphrase, kept, refusal, creating) = ("", "", [], nil, false)
+        }
+        // What the link will carry, read again each time the kept anchors change or the node
+        // opens again.
+        .task(id: [String(phone.generation)] + kept.map { $0.fingerprint + "@" + $0.addresses.joined(separator: ",") }) {
             preview = nil
             previewProblem = nil
             do {
@@ -150,12 +156,15 @@ struct NewRoom: View {
         creating = true
         refusal = nil
         let secret = passphrase
+        let generation = phone.generation
         Task {
             do {
                 let room = try await phone.create(typed, passphrase: secret, anchors: kept)
+                guard phone.generation == generation else { return }
                 passphrase = ""
                 created(room)
             } catch {
+                guard phone.generation == generation else { return }
                 refusal = sentence(error)
             }
             creating = false

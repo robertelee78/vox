@@ -155,6 +155,45 @@ enum RoomMenuWords {
         "Could not confirm \(readmit ? "readmission" : "removal") of \(member) in \(room) (\(id)): \(why). If the connection failed after sending, the outcome may be unknown."
     }
 
+    /// Identity reach across this machine's sources, as Room Anchors says it of an anchor: `reach`
+    /// its reach words (the daemon's for a Mac, the node's own for a phone), nil when none is
+    /// observed; `available` false when they could not be read now, `reach` then the last known.
+    static func identityReach(_ reach: String?, available: Bool) -> String {
+        "Identity reach across this machine's sources: "
+            + (available ? (reach ?? "No current observation.") : "unavailable; last known: " + (reach ?? "none"))
+    }
+
+    /// "Your services offered here go with it: 2 shared files and ssh." as `vox room leave`
+    /// says it; a share's service is named by its hash, which no one reads, so shares are
+    /// counted. Nothing when this node offers nothing here.
+    static func offered(_ tags: [String]) -> String? {
+        if tags.isEmpty { return nil }
+        var named: [String] = []
+        var files = 0
+        for tag in tags {
+            if isShareTag(tag) { files += 1 } else { named.append(tag) }
+        }
+        if files == 1 { named.append("1 shared file") }
+        if files > 1 { named.append("\(files) shared files") }
+        let list: String
+        switch named.count {
+        case 1: list = named[0]
+        case 2: list = "\(named[0]) and \(named[1])"
+        default: list = named.dropLast().joined(separator: ", ") + " and " + named[named.count - 1]
+        }
+        return "Your services offered here go with it: \(list)."
+    }
+
+    /// `file-<16 lowercase hex>-<16 lowercase hex>`, as a share's service is tagged.
+    private static func isShareTag(_ tag: String) -> Bool {
+        let parts = tag.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "file" else { return false }
+        let hex16 = { (s: Substring) -> Bool in
+            s.count == 16 && s.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+        }
+        return hex16(parts[1]) && hex16(parts[2])
+    }
+
     static let anchorsLead = "Anchors bridge peers that cannot connect directly. Changes apply to this room's members only; direct connections do not need one."
     static let noAnchors = "This room has no anchors."
     static let fromRoom = "From this room's configuration."

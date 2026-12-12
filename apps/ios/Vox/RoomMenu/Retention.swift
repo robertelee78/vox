@@ -108,38 +108,55 @@ struct RetentionSheet: View {
             }
         }
         .interactiveDismissDisabled(setting)
-        .task { await read() }
+        // Read under the node as it is open now, and again when it opens again; what was shown
+        // under the stopped node is not kept, and a set begun under it says nothing here.
+        .task(id: phone.generation) {
+            (current, steps, said, stepSaid, setting) = (nil, nil, nil, nil, false)
+            await read()
+        }
     }
 
-    /// Read what the room keeps, and whether this node sets the room's step rule.
-    private func read() async {
+    /// Read what the room keeps, and whether this node sets the room's step rule: nil once read,
+    /// else why not, in the node's words (also shown under the sheet).
+    @discardableResult
+    private func read() async -> String? {
         reading = true
         readFailure = nil
         defer { reading = false }
+        let generation = phone.generation
         do {
             let node = try phone.acting
             let kept = try await node.retentionSecs(room: room)
             let value = try await node.stepRetention(room: room)
             let isAdmin = try await phone.isAdmin(room)
+            guard phone.generation == generation else { return nil }
             current = kept
             seconds = kept
             (steps, admin) = (value, isAdmin)
             stepSeconds = Retention.stepCurrent(value, admin: isAdmin)
+            return nil
         } catch {
+            guard phone.generation == generation else { return nil }
             readFailure = sentence(error)
+            return readFailure
         }
     }
 
+    /// Set what the room keeps; said done only once the room's values are read again, so the
+    /// sheet shows what it says. A read that fails says so instead.
     private func set() {
         let chosen = seconds
         setting = true
         said = nil
+        let generation = phone.generation
         Task {
             do {
                 try await phone.acting.setRetention(room: room, ttlSecs: chosen)
-                said = (Retention.set(chosen), false)
-                await read()
+                guard phone.generation == generation else { return }
+                let failed = await read()
+                said = failed.map { ($0, true) } ?? (Retention.set(chosen), false)
             } catch {
+                guard phone.generation == generation else { return }
                 said = (sentence(error), true)
             }
             setting = false
@@ -150,12 +167,15 @@ struct RetentionSheet: View {
         let chosen = stepSeconds, scope = admin
         setting = true
         stepSaid = nil
+        let generation = phone.generation
         Task {
             do {
                 try await phone.acting.setStepRetention(room: room, seconds: chosen)
-                stepSaid = (Retention.stepSet(chosen, admin: scope), false)
-                await read()
+                guard phone.generation == generation else { return }
+                let failed = await read()
+                stepSaid = failed.map { ($0, true) } ?? (Retention.stepSet(chosen, admin: scope), false)
             } catch {
+                guard phone.generation == generation else { return }
                 stepSaid = (sentence(error), true)
             }
             setting = false

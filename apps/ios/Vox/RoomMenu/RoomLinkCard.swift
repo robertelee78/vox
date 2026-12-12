@@ -10,18 +10,9 @@ import UIKit
 struct RoomLinkCard: View {
     @ObservedObject var phone: Phone
     let room: String
-    @ObservedObject private var links = RoomLinks.shared
     @State private var link: RoomLink?
     @State private var failure: String?
     @State private var said: String?
-
-    /// What the link is read again on: the room, the node opening again (its routes and port may
-    /// be new) and the room's anchors changing.
-    private struct Read: Equatable {
-        let room: String
-        let generation: Int
-        let anchors: Int
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
@@ -36,6 +27,7 @@ struct RoomLinkCard: View {
                         .scaledToFit()
                         .frame(maxWidth: 220)
                         .accessibilityLabel("The room link as a QR code")
+                        .accessibilityIdentifier("room-link-qr")
                 }
                 if !link.note.isEmpty { Text(link.note).secondaryText() }
                 Button("Copy") {
@@ -58,17 +50,23 @@ struct RoomLinkCard: View {
         .padding(Space.s12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardOutline()
-        .task(id: Read(room: room, generation: phone.generation, anchors: links.revision[room, default: 0])) {
-            // Nothing stale is offered while the link is read again; a read the next one
-            // replaced (its task cancelled) shows nothing.
+        // Read under the node as it is open now, and again every three seconds while shown, as
+        // the Mac reads a room's anchors again: what the link carries changes when any admin
+        // changes the room's anchors, or this node's routes change. Nothing read under the
+        // stopped node is kept.
+        .task(id: "\(room)/\(phone.generation)") {
             (link, failure, said) = (nil, nil, nil)
-            do {
-                let read = try await phone.acting.link(room: room)
-                guard !Task.isCancelled else { return }
-                link = read
-            } catch {
-                guard !Task.isCancelled else { return }
-                failure = sentence(error)
+            while !Task.isCancelled {
+                do {
+                    let read = try await phone.acting.link(room: room)
+                    guard !Task.isCancelled else { return }
+                    if read.url != link?.url || read.note != link?.note { (link, said) = (read, nil) }
+                    failure = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    (link, failure) = (nil, sentence(error))
+                }
+                try? await Task.sleep(for: .seconds(3))
             }
         }
     }
@@ -81,15 +79,6 @@ struct RoomLinkCard: View {
               let drawn = CIContext().createCGImage(image, from: image.extent) else { return nil }
         return UIImage(cgImage: drawn)
     }
-}
-
-/// Moves each time a room's anchors are changed on this phone: a link shown for it is read again,
-/// since the routes it carries changed.
-@MainActor final class RoomLinks: ObservableObject {
-    static let shared = RoomLinks()
-    @Published private(set) var revision: [String: Int] = [:]
-
-    func changed(_ room: String) { revision[room, default: 0] += 1 }
 }
 
 /// The rooms this phone created since the app opened: each opens with its link at the top of

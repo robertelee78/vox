@@ -42,6 +42,11 @@ private struct Departure: View {
     @State private var working = false
     @State private var failed: String?
     @State private var gone = false
+    /// What this phone offers in the room and goes with it, in the Mac's words (S25); nil when
+    /// it offers nothing.
+    @State private var offered: String?
+    /// The offers could not be read, in the node's words.
+    @State private var offeredUnread: String?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -54,6 +59,12 @@ private struct Departure: View {
                         .accessibilityIdentifier("departure-room")
                     Text(ending ? RoomMenuWords.endEffect : RoomMenuWords.leaveEffect)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let offered {
+                        Text(offered).accessibilityIdentifier("departure-offered")
+                    } else if let offeredUnread {
+                        StateMark(kind: .attention, words: offeredUnread)
+                            .accessibilityIdentifier("departure-offered")
+                    }
                     if ending && !gone {
                         if mayEnd == nil {
                             Text(RoomMenuWords.endChecking).accessibilityIdentifier("end-reason")
@@ -93,13 +104,29 @@ private struct Departure: View {
             }
         }
         .interactiveDismissDisabled(working || gone)
-        .task {
+        // Read under the node as it is open now, and again when it opens again; a leave or end
+        // begun under the stopped node says nothing here.
+        .task(id: phone.generation) {
+            guard !gone else { return }
+            (mayEnd, reason, offered, offeredUnread, failed, working) = (nil, nil, nil, nil, nil, false)
+            let generation = phone.generation
+            do {
+                // The file shares this phone offers here (it offers no other service, IO-20).
+                let shares = try await phone.acting.shares(room: room)
+                guard phone.generation == generation else { return }
+                offered = RoomMenuWords.offered(shares.map(\.tag))
+            } catch {
+                guard phone.generation == generation else { return }
+                offeredUnread = sentence(error)
+            }
             guard ending else { return }
             do {
                 let may = try await phone.isAdmin(room)
+                guard phone.generation == generation else { return }
                 reason = may ? nil : RoomMenuWords.endRefused
                 mayEnd = may
             } catch {
+                guard phone.generation == generation else { return }
                 reason = "Cannot check who may end this room. " + sentence(error)
                 mayEnd = false
             }
@@ -110,11 +137,14 @@ private struct Departure: View {
     private func go() {
         working = true
         failed = nil
+        let generation = phone.generation
         Task {
             do {
                 try await phone.leave(room, ending: ending)
+                guard phone.generation == generation else { return }
                 gone = true
             } catch {
+                guard phone.generation == generation else { return }
                 failed = sentence(error)
             }
             working = false

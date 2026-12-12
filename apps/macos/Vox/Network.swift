@@ -156,10 +156,8 @@ struct RoomAnchorsView: View {
                         Text("from room " + model.roomName(room)
                              + (model.roomAnchorSnapshotCurrent ? "" : " (last known configuration)"))
                             .secondaryText()
-                        Text("Identity reach across this machine's sources: "
-                             + (model.roomAnchorSnapshotCurrent && model.roomAnchorReachError == nil
-                                ? (model.roomAnchorReach[anchor.fingerprint] ?? "No current observation.")
-                                : "unavailable; last known: " + (model.roomAnchorReach[anchor.fingerprint] ?? "none")))
+                        Text(RoomMenuWords.identityReach(model.roomAnchorReach[anchor.fingerprint],
+                             available: model.roomAnchorSnapshotCurrent && model.roomAnchorReachError == nil))
                             .secondaryText().accessibilityIdentifier("anchor-reach-" + anchor.fingerprint)
                     }
                     .textSelection(.enabled)
@@ -222,10 +220,8 @@ struct RoomAnchorEditor: View {
                                          ? RoomMenuWords.fromRoom
                                          : RoomMenuWords.anchorsStale)
                                         .secondaryText()
-                                    Text("Identity reach across this machine's sources: "
-                                         + (model.roomAnchorReachError == nil
-                                            ? (model.roomAnchorReach[anchor.fingerprint] ?? "No current observation.")
-                                            : "unavailable; last known: " + (model.roomAnchorReach[anchor.fingerprint] ?? "none")))
+                                    Text(RoomMenuWords.identityReach(model.roomAnchorReach[anchor.fingerprint],
+                                         available: model.roomAnchorReachError == nil))
                                         .secondaryText()
                                         .accessibilityIdentifier("room-anchor-reach-" + anchor.fingerprint)
                                 }

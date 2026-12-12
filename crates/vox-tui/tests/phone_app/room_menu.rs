@@ -2,7 +2,7 @@
 //! IO-14; ADR-014 M-21; screens S20, S21, S22–S25, S29–S31 of `docs/design/ios-app-screens.md`):
 //! one leg of the iPhone app's journey, driven through the app's screen against the real scratch
 //! `vox daemon` of H-7's leg ([`Joined`]) and a real headless anchor (`vox node`), all on loopback
-//! and built from the same commit. The journey calls it after H-7's leg, with the app on Rooms;
+//! and built from the same commit. The journey calls it after H-8's leg, with the app on Rooms;
 //! `the_iphone_app_creates_a_room_and_uses_its_menu` calls it alone, after first run.
 //!
 //! What must hold, each a claim with its own assertion and its own mutant:
@@ -11,8 +11,11 @@
 //!    `fingerprint@address`, Keep for This Room keeps it, and the room created with it has a link
 //!    that names it as an anchor. **Copy Room Link** (S21) puts that link on the phone's
 //!    pasteboard, read by `simctl pbpaste` as another app would paste it; the daemon joins from it.
+//!    The QR code the room's card shows reads as that link, read from a screenshot as a scanning
+//!    app reads it (`support/qr_payload.swift`).
 //! 2. **Rename…**: the daemon's `vox room list` shows the new name.
-//! 3. **Retention…**: the daemon's `vox status --json` shows the room keeping messages 1 year.
+//! 3. **Retention…**: the daemon's `vox status --json` shows the room keeping messages 1 year,
+//!    and (3b) its Session steps 1 day, the room's rule its creator set.
 //! 4. **Pause…** and 5. **Resume…** of the daemon's node, which trusts the phone with drive and has
 //!    a Session in the room through its real hook: each outcome is said in the sheet, and the
 //!    daemon's own `vox room session` says the Session is paused by the phone, then is not.
@@ -20,7 +23,7 @@
 //!    room's anchors says so at once; given again in the field, it is back. The daemon's `vox
 //!    anchor list --json` shows each (a wait: giving it up is CANNOT MEASURE).
 //! 7. **Admins…**, Make a Member Admin, confirmed: the phone's admin list names the daemon at once,
-//!    and the daemon's `vox room admin list` names it.
+//!    and the daemon's `vox room admin list` names it. (7b) Remove Admin: neither names it.
 //! 8. **Remove or Readmit Member…**, Remove, confirmed: the phone's roster no longer names the
 //!    daemon at once; once the daemon's own roster no longer names it (a wait), its `vox room
 //!    post` is refused in the node's words. 9. Readmit, confirmed: the phone's roster names the
@@ -41,13 +44,19 @@
 //! has not shown the change when this stops waiting, with every program still running, is CANNOT
 //! MEASURE (ADR-018 §6); a program that ended is PRODUCT (staging).
 //!
+//! Observed and printed (`OBSERVED …`), not asserted: the pause refused while the daemon gives
+//! the phone no drive; the anchor's reach; Room details' member card; Mark Room as Read's words;
+//! Leave's offered-files line (the phone offers nothing in that room); a room created with no
+//! anchor.
+//!
 //! Mutants, each run once, each red PRODUCT on its claim's own assertion: (1) New Room creates with
-//! no anchor; (1) Copy Room Link copies nothing; (2) Rename… says renamed and sends nothing; (3)
-//! Retention… sends nothing; (4) Pause… sends a resume; (5) Resume… sends a pause; (6) Remove from
-//! Room sends nothing; (6) Keep for This Room sends nothing; (7) Make Admin sends nothing; (8)
-//! Remove sends nothing; (9) Readmit sends nothing; (10) End for Everyone sends nothing; (11) the
-//! refusal is swallowed and the sheet closes; (11) End for Everyone is offered to anyone; (12)
-//! Leave sends nothing.
+//! no anchor; (1) Copy Room Link copies nothing; (1) the QR code holds the room's id; (2) Rename…
+//! says renamed and sends nothing; (3) Retention… sends nothing; (3b) the step rule sends nothing;
+//! (4) Pause… sends a resume; (5) Resume… sends a pause; (6) Remove from Room sends nothing; (6)
+//! Keep for This Room sends nothing; (7) Make Admin sends nothing; (7b) Remove Admin sends nothing;
+//! (8) Remove sends nothing; (9) Readmit sends nothing; (10) End for Everyone sends nothing; (11)
+//! the refusal is said as done; (11) End for Everyone is offered to anyone; (12) Leave sends
+//! nothing.
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -68,6 +77,8 @@ const RENAMED: &str = "renamedroom";
 /// One year, as Retention…'s choice "1 year" keeps messages (`Retention.choices`,
 /// `apps/shared/RoomMenuWords.swift`).
 const YEAR: u64 = 365 * 86_400;
+/// One day, as the choice "1 day" keeps Session steps (the same `Retention.choices`).
+const DAY: u64 = 86_400;
 /// The daemon's Session, opened through its real hook.
 const SESSION: &str = "a31a31a3-0000-4aaa-8bbb-5e55fe550531";
 
@@ -126,7 +137,17 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         step == "room-link-url",
         "PRODUCT (1): creating the room with its anchor was refused: {said_}"
     );
-    let room = room_of_link(&app.see("room-link-url", "(1) the new room's link"));
+    let shown = app.see("room-link-url", "(1) the new room's link");
+    let room = room_of_link(&shown);
+    // The QR code the room's card shows is its link, read from the screen as a scanning phone
+    // reads it.
+    app.see("room-link-qr", "(1) the link's QR code");
+    let scanned = qr_on_screen(sim, dir);
+    assert!(
+        scanned.contains(&shown),
+        "PRODUCT (1): the room's QR code reads {scanned:?}, not its link {shown}"
+    );
+    eprintln!("(1) the room's QR code reads its link");
 
     // Copy Room Link, from the Room menu; the link on the pasteboard, as another app pastes it.
     let _ = Command::new("xcrun")
@@ -204,15 +225,45 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         words == "Messages here are kept for 1 year, then deleted everywhere.",
         "PRODUCT (3): Set message retention said {words:?}"
     );
+    // (3b) The room's Session-step rule, set by its creator for every member.
+    app.tap("step-retention-choice", "(3b) Room keeps steps");
+    app.tap("1 day", "(3b) 1 day");
+    app.tap("step-retention-submit", "(3b) Set Session step retention");
+    let words = app.see("step-retention-said", "(3b) set");
+    assert!(
+        words == "The room's Session step rule is 1 day. Message retention still applies.",
+        "PRODUCT (3b): Set Session step retention said {words:?}"
+    );
     app.tap("retention-done", "(3) Done");
     mark(app, &wait, d, &room, "MARK-retention");
-    let kept = retention(d, &room);
+    let (kept, steps) = retention(d, &room);
     assert!(
         kept == YEAR,
         "PRODUCT (3): the phone set messages to be kept {YEAR} s, and the daemon holds what the \
          phone posted after, yet its `vox status --json` keeps them {kept} s"
     );
     eprintln!("(3) the daemon keeps the room's messages {kept} s");
+    assert!(
+        steps == DAY,
+        "PRODUCT (3b): the phone set the room's Session steps to be kept {DAY} s, and the daemon \
+         holds what the phone posted after, yet its `vox status --json` keeps them {steps} s"
+    );
+    eprintln!("(3b) the daemon keeps the room's Session steps {steps} s");
+
+    // Observed, not gated: before the daemon trusts the phone with drive, pausing it is refused
+    // by the daemon's node (ADR-033 PA-3), and the sheet says so.
+    menu(app, "menu-pause", "no drive: the menu");
+    app.see(
+        &format!("pause-target-{d_fp}"),
+        "no drive: the daemon's node",
+    );
+    app.tap("pause-confirm", "no drive: confirm");
+    until_enabled(app, "pause-confirm", "no drive");
+    let outcome = app.see(&format!("pause-outcome-{d_fp}"), "no drive");
+    eprintln!(
+        "OBSERVED (drive refusal): the phone's pause of the daemon, without drive: {outcome}"
+    );
+    app.tap("pause-done", "no drive: Done");
 
     // (4, 5) Pause and resume the daemon's Session: the daemon trusts the phone with drive.
     d.run(&["trust", "drive", phone_fp], "");
@@ -261,6 +312,11 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
 
     // (6) Anchors…: off, then given again in the field.
     menu(app, "menu-anchors", "(6) Anchors…");
+    let reach = app.see(
+        &format!("anchors-reach-{anchor_fp}"),
+        "(6) the anchor's reach",
+    );
+    eprintln!("OBSERVED (anchor reach): {reach}");
     app.tap(
         &format!("anchors-remove-{anchor_fp}"),
         "(6) Remove from Room",
@@ -339,6 +395,48 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
          posted after, yet its `vox room admin list` says: {admins}"
     );
     eprintln!("(7) the daemon is an admin, as its own admin list says");
+
+    // (7b) Remove Admin: the daemon is no longer an admin.
+    menu(app, "menu-admins", "(7b) Admins…");
+    app.tap(&format!("admins-remove-{d_fp}"), "(7b) Remove Admin");
+    let words = app.see("admins-said", "(7b) removed");
+    assert!(
+        words == "Removed the member's admin role.",
+        "PRODUCT (7b): Remove Admin said {words:?}"
+    );
+    let listed = app.ask(
+        serde_json::json!({ "do": "find", "id": format!("admins-admin-{d_fp}"), "within": 0 }),
+    );
+    assert!(
+        listed["ok"] != true,
+        "PRODUCT (7b): the app said the daemon's admin role was removed, yet its admin list still \
+         names it"
+    );
+    app.tap("admins-done", "(7b) Done");
+    mark(app, &wait, d, &room, "MARK-admin-removed");
+    let (_, admins, _) = said(d, &["room", "admin", "list", &room]);
+    assert!(
+        !admins.contains(&d_fp),
+        "PRODUCT (7b): the phone removed the daemon's admin role, and the daemon holds what the \
+         phone posted after, yet its `vox room admin list` still names it: {admins}"
+    );
+    eprintln!("(7b) the daemon is no longer an admin, as its own admin list says");
+
+    // Observed, not gated: Room details opens a member's node card, with Trust (when not in the
+    // keyring), Compare and Remove.
+    app.tap("room-title", "member card: the room's title");
+    app.tap(
+        &format!("details-member-{d_fp}"),
+        "member card: the daemon's row",
+    );
+    let compare = app.ask(serde_json::json!({ "do": "find", "id": "member-compare-open", "within": TIMEOUT.as_secs_f64() }));
+    let remove = app.ask(serde_json::json!({ "do": "find", "id": "member-remove", "within": 0 }));
+    eprintln!(
+        "OBSERVED (member card): Compare… shown {}, Remove… shown {}",
+        compare["ok"], remove["ok"]
+    );
+    app.tap("member-done", "member card: Done");
+    app.act("back");
 
     // (8) Remove the daemon's node; (9) readmit it.
     menu(app, "menu-membership", "(8) Remove or Readmit Member…");
@@ -522,7 +620,23 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
     );
 
     // (12) Leave….
+    // Observed, not gated: Mark Room as Read, said in the Mac's words.
+    d.run(&["room", "post", &short, "for the phone to mark read"], "");
+    menu(app, "menu-mark-read", "mark read: the menu");
+    let marked = app.see("room-menu-said", "mark read: said");
+    eprintln!("OBSERVED (Mark Room as Read): {marked}");
     menu(app, "menu-leave", "(12) Leave…");
+    app.see("leave-confirm", "(12) the confirmation");
+    let offered =
+        app.ask(serde_json::json!({ "do": "find", "id": "departure-offered", "within": 0 }));
+    eprintln!(
+        "OBSERVED (offered files): the phone offers nothing here; the confirmation says {}",
+        if offered["ok"] == true {
+            offered["label"].to_string()
+        } else {
+            "nothing of offers".into()
+        }
+    );
     app.tap("leave-confirm", "(12) Leave");
     app.see("departure-done", "(12) left");
     app.tap("departure-close", "(12) Done");
@@ -539,6 +653,25 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         |(ok, out, _)| *ok && !out.contains(phone_fp),
     );
     eprintln!("(12) left: the daemon's roster no longer names the phone");
+
+    // Observed, not gated: a room created with no anchor, its link carrying none, said so.
+    app.tap("rooms-add", "no anchor: + menu");
+    app.tap("rooms-new", "no anchor: New Room…");
+    app.type_in("new-room-name", "plainroom", "no anchor: the name");
+    let cost = app.see("new-room-no-anchor", "no anchor: what it costs");
+    let preview = app.see("new-room-link-preview", "no anchor: the preview");
+    app.tap("new-room-create", "no anchor: Create");
+    let link = app.see("room-link-url", "no anchor: the link");
+    let parsed = vox_core::node::link::InviteLink::parse(&link)
+        .unwrap_or_else(|e| panic!("PRODUCT: the app shows {link:?} as the room's link: {e}"));
+    let me = vox_core::node::link::b32_decode(phone_fp, "phone")
+        .expect("APPARATUS: the phone's fingerprint is malformed");
+    eprintln!(
+        "OBSERVED (no anchor): New room said {cost:?} and {preview:?}; the link names {} anchors \
+         other than the phone itself: {link}",
+        parsed.anchors.iter().filter(|a| a.id != me).count()
+    );
+    app.act("back");
 }
 
 /// The room id a `vox://` link names, base32.
@@ -607,6 +740,39 @@ pub fn trusting_each_other(
     );
     app.tap("trust-close", "staging: Done");
     app.act("back");
+}
+
+/// The text of every QR code on the simulator's screen now, read from a screenshot as a scanning
+/// app reads it (`support/qr_payload.swift`). A screenshot or reader that fails is APPARATUS.
+fn qr_on_screen(sim: &Simulator, dir: &std::path::Path) -> Vec<String> {
+    let shot = dir.join("menu-qr.png");
+    let taken = Command::new("xcrun")
+        .args(["simctl", "io", &sim.udid, "screenshot"])
+        .arg(&shot)
+        .output()
+        .expect("APPARATUS: could not run simctl io screenshot");
+    assert!(
+        taken.status.success(),
+        "APPARATUS: the simulator's screenshot failed: {}",
+        String::from_utf8_lossy(&taken.stderr)
+    );
+    let reader =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/qr_payload.swift");
+    let read = Command::new("xcrun")
+        .arg("swift")
+        .arg(&reader)
+        .arg(&shot)
+        .output()
+        .expect("APPARATUS: could not run the QR reader");
+    assert!(
+        read.status.success(),
+        "APPARATUS: the QR reader failed: {}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    String::from_utf8_lossy(&read.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whichever of `ids` the app shows first, and its label. The app ending is PRODUCT; none shown
@@ -720,8 +886,9 @@ fn mark(app: &mut PhoneApp, wait: &Waits, d: &Daemon, room: &str, marker: &str) 
     );
 }
 
-/// How long the daemon's `vox status --json` says `room` keeps messages, in seconds.
-fn retention(d: &Daemon, room: &str) -> u64 {
+/// How long the daemon's `vox status --json` says `room` keeps messages and Session steps, in
+/// seconds.
+fn retention(d: &Daemon, room: &str) -> (u64, u64) {
     let (_, status, _) = said(d, &["status", "--json"]);
     let status: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
     status["rooms"]
@@ -731,7 +898,7 @@ fn retention(d: &Daemon, room: &str) -> u64 {
                 .iter()
                 .find(|r| r["id"].as_str().is_some_and(|id| room.starts_with(id)))
         })
-        .and_then(|r| r["retention"].as_u64())
+        .and_then(|r| Some((r["retention"].as_u64()?, r["step_retention"].as_u64()?)))
         .unwrap_or_else(|| {
             panic!(
                 "PRODUCT: the daemon's `vox status --json` gives no retention of {room}: {status}"

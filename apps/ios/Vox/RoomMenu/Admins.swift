@@ -39,10 +39,10 @@ struct Admins: View {
                             }
                         }
                         if page.next != nil {
-                            Button("Next Admins") { Task { await read(after: page) } }
+                            Button("Next Admins") { Task { if let why = await read(after: page) { said = (why, true) } } }
                                 .buttonStyle(VoxButtonStyle())
                         }
-                        Button("First Page") { Task { await read(after: nil) } }
+                        Button("First Page") { Task { if let why = await read(after: nil) { said = (why, true) } } }
                             .buttonStyle(VoxButtonStyle())
                         Menu("Make a Member Admin") {
                             ForEach(members.filter { $0 != page.creator && !page.members.contains($0) },
@@ -64,7 +64,7 @@ struct Admins: View {
                         StateMark(kind: said.refused ? .danger : .plain, words: said.words)
                             .accessibilityIdentifier("admins-said")
                     }
-                    Button("Reload Admins") { Task { await read(after: nil) } }
+                    Button("Reload Admins") { Task { if let why = await read(after: nil) { said = (why, true) } } }
                         .buttonStyle(VoxButtonStyle())
                 }
                 .padding(Space.s20)
@@ -89,33 +89,46 @@ struct Admins: View {
             }
         }
         .interactiveDismissDisabled(working)
-        .task {
+        // Read under the node as it is open now, and again when it opens again; what was shown
+        // under the stopped node is not kept, and a change begun under it says nothing here.
+        .task(id: phone.generation) {
+            (page, members, names, said, asking, working) = (nil, [], [:], nil, nil, false)
             names = await phone.memberNames(room)
             members = (try? await phone.members(room)) ?? []
-            await read(after: nil)
+            if let why = await read(after: nil) { said = (why, true) }
         }
     }
 
-    /// The first page, or the one after `after`.
-    private func read(after: RoomAdmins?) async {
+    /// Show the first page, or the one after `after`: nil once shown, else why not, in the
+    /// node's words.
+    private func read(after: RoomAdmins?) async -> String? {
+        let generation = phone.generation
         do {
-            page = try await phone.acting.adminsPage(room: room, after: after?.next,
-                                                     revision: after?.revision)
+            let read = try await phone.acting.adminsPage(room: room, after: after?.next,
+                                                         revision: after?.revision)
+            guard phone.generation == generation else { return nil }
+            page = read
+            return nil
         } catch {
-            said = (sentence(error), true)
+            return sentence(error)
         }
     }
 
+    /// Make `member` an admin, or take it back; said done only once the list is read again and
+    /// shown, so what it says and the list agree. A read that fails says so instead.
     private func change(_ member: String, admin: Bool) {
         working = true
         said = nil
+        let generation = phone.generation
         Task {
             do {
                 try await phone.acting.setAdmin(room: room, member: member, admin: admin)
-                // Said once the list it changed is read again, so what it says and the list agree.
-                await read(after: nil)
-                said = (RoomMenuWords.admin(admin), false)
+                guard phone.generation == generation else { return }
+                let failed = await read(after: nil)
+                guard phone.generation == generation else { return }
+                said = failed.map { ($0, true) } ?? (RoomMenuWords.admin(admin), false)
             } catch {
+                guard phone.generation == generation else { return }
                 said = (sentence(error), true)
             }
             working = false
