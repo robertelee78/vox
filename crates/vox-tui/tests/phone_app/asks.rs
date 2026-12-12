@@ -34,7 +34,8 @@
 //! with no refusal, a row not marked, or a field not given back, each within [`TIMEOUT`] with the
 //! app running, is CANNOT MEASURE (ADR-018 §6): nothing wrong was observed, only nothing yet.
 //!
-//! Mutants, each run once, each red PRODUCT on its claim's assertion: (2) an ask to another member
+//! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) the card never says
+//! "to you" (`spoken` leaves out `forMe`'s part); (2) an ask to another member
 //! marks the room (`asks_for_you` keeps every ask); (3) Answer in a thread opens the thread
 //! afresh at its first window rather than answering in place (`answer: nil`); earlier, Answer
 //! opening the thread the ask starts (`root: message.id`) was red here too; (4) ✕ leaves the

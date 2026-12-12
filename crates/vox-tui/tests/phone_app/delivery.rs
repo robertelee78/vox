@@ -55,9 +55,9 @@ const R25: &str = "Vox keeps no messages on a server. When you open Vox, it catc
 
 /// One element on the screen: its accessibility identifier and its label.
 #[derive(Debug)]
-struct Shown {
+pub(super) struct Shown {
     id: String,
-    label: String,
+    pub(super) label: String,
 }
 
 /// The leg. `joined` is H-7's room, the app on its screen; `phone_fp` is the phone's node. The
@@ -190,7 +190,11 @@ pub fn a_post_waits_for_a_member_and_the_app_says_how(
 
 /// What the screen shows once `ready` holds of it. The app ending is PRODUCT; `ready` not holding
 /// within [`TIMEOUT`] with the app running is CANNOT MEASURE.
-fn screen(app: &mut PhoneApp, step: &str, ready: impl Fn(&[Shown]) -> bool) -> Vec<Shown> {
+pub(super) fn screen(
+    app: &mut PhoneApp,
+    step: &str,
+    ready: impl Fn(&[Shown]) -> bool,
+) -> Vec<Shown> {
     let until = Instant::now() + TIMEOUT;
     loop {
         let answer = app.ask(serde_json::json!({ "do": "labels" }));

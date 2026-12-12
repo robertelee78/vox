@@ -6,8 +6,7 @@
 // It connects to the proof on 127.0.0.1:$VOX_PROOF_PORT (given to xcodebuild as
 // TEST_RUNNER_VOX_PROOF_PORT) and answers one JSON line for each JSON line it is sent:
 //
-//   {"do":"launch"}                   launch the app afresh (`"env"`: its launch environment, which
-//                                     only a proof build reads, App/ProofStaging.swift)
+//   {"do":"launch"}                   launch the app afresh
 //   {"do":"terminate"} {"do":"activate"}
 //   {"do":"home"}                     press the Home button: Vox leaves the screen
 //   {"do":"lock"} {"do":"unlock"}     lock the simulated phone; wake and unlock it
@@ -67,7 +66,6 @@ final class Driven: XCTestCase {
         switch what {
         case "launch":
             app = XCUIApplication()
-            app.launchEnvironment = request["env"] as? [String: String] ?? [:]
             app.launch()
             return ["ok": true]
         case "terminate":

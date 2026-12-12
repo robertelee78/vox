@@ -167,9 +167,6 @@ final class Phone: ObservableObject {
         refresh()
         hear(node)
         phase = .open
-        #if VOX_PROOF
-        stageProofJoin()
-        #endif
     }
 
     /// Read the node's rooms and offers again.
