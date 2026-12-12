@@ -36,12 +36,12 @@ struct RemoveComputer: View {
                             .accessibilityIdentifier("computer-removal-room")
                     }
                     if !keep {
-                        Text("Only the room creator can readmit an evicted member.").secondaryText()
+                        Text(ComputerWords.removalReadmitWarning).secondaryText()
                     }
                 }
                 Text("Offline computers remain pending until they apply this removal. Data already received is not erased.")
                     .secondaryText()
-                Text("This computer cannot be added back to this group. To put it in a group with any remaining computer again, both must leave and retire this group, then pair into a new group; computers that stay here will no longer share computer trust with them.")
+                Text(ComputerWords.removalRejoinWarning)
                     .secondaryText()
                 Button("Remove Computer", role: .destructive) { remove() }
                     .buttonStyle(VoxButtonStyle())
@@ -74,10 +74,7 @@ struct RemoveComputer: View {
     /// What the removal does in `row`'s room, as `vox computer remove` reviews it.
     private func words(_ row: ComputerRemovalRoom) -> String {
         let node = review.nodes.first { $0.fingerprint == row.member }?.name ?? row.member
-        let does = keep ? "keep membership"
-            : row.commandNode == nil ? "check membership and authority when this room opens"
-            : row.commandNode == row.localNode ? "evict from this room"
-            : "ask the creator or an admin to remove this member"
+        let does = ComputerWords.removalConsequence(row, keepRooms: keep)
         return "\(node) in room \(phone.roomName(row.room)): \(does)."
     }
 
