@@ -7,7 +7,8 @@
 # fmt, clippy -D warnings, the debug suite, rustdoc -D warnings, and the release `--ignored`
 # suite, with no gap accepted. And it checks **the CI run on this commit** passed, with every job
 # inside two-thirds of its `timeout-minutes` (V210-14, #187). release.yml publishes only a commit
-# whose CI passed on main (#186); this refuses earlier, and says which job is near its limit.
+# whose CI passed on main (#186), or hotfix/v0.4.44 for v0.4.44 only (ADR-058 HF-2); this
+# refuses earlier, and says which job is near its limit.
 #
 # **The optional proofs do not run here** (decider, 2026-10-01: "Fully optional"): the live-model
 # proofs, the PRD-001 timing proofs (R40, R41, R42) and the heavy ones block nothing, here or in
@@ -67,21 +68,27 @@ step "release suite (every blocking proof; each optional one says NOT RUN)" \
 
 # ---- the CI run on this commit: passed, and every job well inside its limit ----
 note "CI on $head ..."
-python3 - "$head" <<'PY' || fail=1
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+python3 - "$head" "v$version" <<'PY' || fail=1
 import json, re, subprocess, sys
 from datetime import datetime
-head = sys.argv[1]
+head, tag = sys.argv[1:3]
+repo = "robertelee78/vox"
+branch = "hotfix/v0.4.44" if tag == "v0.4.44" else "main"
 def gh(*a):
     return json.loads(subprocess.check_output(["gh", *a], text=True))
-runs = gh("run", "list", "--workflow", "ci.yml", "--commit", head,
-          "--json", "databaseId,status,conclusion,event,headBranch")
-runs = [r for r in runs if r["event"] == "push" and r["headBranch"] == "main"]
+runs = gh("api", f"repos/{repo}/actions/workflows/ci.yml/runs", "--method", "GET",
+          "-f", f"head_sha={head}", "-f", "event=push", "-f", f"branch={branch}",
+          "-f", "per_page=1")["workflow_runs"]
+runs = [r for r in runs if r["event"] == "push" and r["head_branch"] == branch
+        and r["head_sha"] == head and r["repository"]["full_name"] == repo
+        and r["head_repository"]["full_name"] == repo]
 if not runs:
-    print(f"release-gate: RED: no CI run on main for {head}: push it to main and let CI finish")
+    print(f"release-gate: RED: no qualifying CI push run on {branch} in {repo} for {head}")
     sys.exit(1)
 run = runs[0]
 if run["status"] != "completed" or run["conclusion"] != "success":
-    print(f"release-gate: RED: CI run {run['databaseId']} is {run['status']}/{run['conclusion']}")
+    print(f"release-gate: RED: CI run {run['id']} is {run['status']}/{run['conclusion']}")
     sys.exit(1)
 # timeout-minutes per job, by the job's display name prefix, from ci.yml itself.
 limits, name = {}, None
@@ -92,7 +99,7 @@ for line in open(".github/workflows/ci.yml"):
     m = re.match(r"\s{4}timeout-minutes:\s*(\d+)", line)
     if m and name:
         limits[name.split("(")[0].strip()] = int(m.group(1))
-jobs = gh("run", "view", str(run["databaseId"]), "--json", "jobs")["jobs"]
+jobs = gh("run", "view", str(run["id"]), "--repo", repo, "--json", "jobs")["jobs"]
 ok = True
 for j in jobs:
     t = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))
