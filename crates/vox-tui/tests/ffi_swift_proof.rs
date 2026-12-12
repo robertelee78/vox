@@ -5682,9 +5682,18 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
 }
 
 /// The iPhone app (`apps/ios`) and its driver (`apps/ios/VoxPhoneProofs`), built for the
-/// simulator against VoxFFI.xcframework built from this commit into `out`: the proof build, whose
-/// identity (`us.vox.app.proof`, "Vox Proof") is never the release's, as the Mac app's proofs'
-/// is not. Returns the `.xctestrun` file `xcodebuild test-without-building` runs.
+/// simulator against VoxFFI.xcframework built from this commit into `out` by the script CI uses.
+/// Returns the `.xctestrun` file `xcodebuild test-without-building` runs.
+///
+/// The app is built as CI's "iPhone app builds" job builds it: scheme `Vox`, its Release
+/// configuration (every action of the scheme builds Release), for the simulator, with no
+/// compilation condition of its own. What differs, and why it must: its identity
+/// (`us.vox.app.proof`, "Vox Proof"), so it never shares the release's Keychain items or data
+/// container on a machine that also runs Vox, as the Mac app's proofs' does not; `VOX_FFI_DIR`,
+/// where this proof put the xcframework; signing, which CI turns off (`CODE_SIGNING_ALLOWED=NO`)
+/// and this build leaves as the project sets it, so the app carries the entitlements a person's
+/// copy carries and claim (1) reads them; and `build-for-testing`, which also builds the driver,
+/// a separate bundle the app does not contain.
 ///
 /// ADR-057 IO-8 makes the simulator app a product participant (amending ADR-018 §9.1): it is
 /// driven through its screen as a person would, by XCUITest, the one way Apple gives to drive an
@@ -5708,9 +5717,7 @@ fn phone_app(out: &Path) -> PathBuf {
             .arg("-derivedDataPath")
             .arg(&derived)
             .arg(format!("VOX_FFI_DIR={}", out.display()))
-            .args(["VOX_APP_ID=us.vox.app.proof", "VOX_APP_NAME=Vox Proof"])
-            // The proof's staging (`apps/ios/Vox/App/ProofStaging.swift`), in this build only.
-            .arg("SWIFT_ACTIVE_COMPILATION_CONDITIONS=VOX_PROOF"),
+            .args(["VOX_APP_ID=us.vox.app.proof", "VOX_APP_NAME=Vox Proof"]),
     )
     .output()
     .expect("APPARATUS: could not start xcodebuild");
@@ -5908,16 +5915,6 @@ impl PhoneApp {
             .to_owned()
     }
 
-    /// Launch the app afresh with `env` as its launch environment, which only a proof build
-    /// reads (`apps/ios/Vox/App/ProofStaging.swift`).
-    fn launch_with(&mut self, env: serde_json::Value) {
-        let answer = self.ask(serde_json::json!({ "do": "launch", "env": env }));
-        assert!(
-            answer["ok"] == true,
-            "APPARATUS: the driver could not launch: {answer}"
-        );
-    }
-
     /// Tap the element `id` once the app shows it.
     fn tap(&mut self, id: &str, step: &str) {
         self.on(serde_json::json!({ "do": "tap", "id": id }), step);
@@ -5971,6 +5968,52 @@ impl Drop for PhoneApp {
     }
 }
 
+/// The words the approved design (`docs/design/ios-app-screens.md`) gives `element` on `screen`
+/// ("S1"): the Words cell of that element's row in the screen's table.
+fn design_words(screen: &str, element: &str) -> String {
+    let design = std::fs::read_to_string(root().join("docs/design/ios-app-screens.md"))
+        .expect("APPARATUS: could not read the approved design");
+    let heading = format!("### {screen}. ");
+    design
+        .lines()
+        .skip_while(|l| !l.starts_with(&heading))
+        .skip(1)
+        .take_while(|l| !l.starts_with("### "))
+        .find_map(|l| {
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            (cells.len() > 2 && cells[1] == element).then(|| cells[2].to_owned())
+        })
+        .unwrap_or_else(|| panic!("APPARATUS: the design's {screen} has no row {element:?}"))
+}
+
+/// The screen the app shows says, for each of `elements` of the design's `screen`, every
+/// sentence of the design's words, each within one element's label (what VoiceOver says of it).
+/// Read once the screen is shown: a sentence it does not say is PRODUCT.
+fn says_the_design(app: &mut PhoneApp, screen: &str, elements: &[&str], step: &str) {
+    let answer = app.ask(serde_json::json!({ "do": "labels" }));
+    assert!(
+        answer["ok"] == true,
+        "APPARATUS ({step}): the driver could not read the screen: {answer}"
+    );
+    let labels: Vec<&str> = answer["shown"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["label"].as_str())
+        .collect();
+    for element in elements {
+        let words = design_words(screen, element);
+        for sentence in words.split_inclusive(". ").map(str::trim) {
+            assert!(
+                labels.iter().any(|l| l.contains(sentence)),
+                "PRODUCT {step}: the screen does not say {sentence:?}, the approved design's \
+                 {screen} {element}; it says {labels:?}"
+            );
+        }
+        eprintln!("{step} says the design's {screen} {element}: {words}");
+    }
+}
+
 /// ADR-057 H-6 — **a person installs the iPhone app, makes the phone's node, opens it again by
 /// unlocking the phone, and erases it from You** (IO-10, IO-13, IO-15, IO-24; screens S1, S2, S3,
 /// S10 and S27 of `docs/design/ios-app-screens.md`), driven through the app's screen in an iOS 27
@@ -5983,14 +6026,20 @@ impl Drop for PhoneApp {
 /// 1. **No notification permission, no background work** (IO-10): the built app's Info.plist
 ///    declares no background mode and its entitlements no push environment, and no alert is on
 ///    the screen at any step of the journey (every answer of the driver says what alerts are up).
-/// 2. **First run** (S1, S2): Welcome, the node name pre-filled `iphone`; with an identity
-///    passphrase typed twice, Make Node makes the node and shows its whole fingerprint.
+/// 2. **First run** (S1, S2), in the approved design's words: Welcome, the node name pre-filled
+///    `iphone`, says each sentence the design gives its heading, why, field hint, the empty and
+///    the typed passphrase, no backup and Make Node; with an identity passphrase typed twice,
+///    Make Node makes the node, and Your node is ready shows its whole fingerprint and says the
+///    design's title, node, hint (to pair this phone with a computer in You › My Computers, H-15)
+///    and Continue. The words are read from `docs/design/ios-app-screens.md`, not copied here.
 /// 3. **Reopened by the Keychain alone**: launched again, the app opens the node with no
-///    passphrase asked and joins the daemon's room (staged, below); the daemon's roster names the
-///    fingerprint S2 showed.
+///    passphrase asked (Rooms, not Unlock); the person joins the daemon's room on the join screen
+///    (S5) with its link and passphrase, typed apart; the daemon's roster names the fingerprint S2
+///    showed.
 /// 4. **Lock, then unlock** (S3): with the phone locked the daemon stops seeing the node; unlocked,
-///    the app shows the room again and the daemon sees the node again, with no passphrase or
-///    Face ID asked.
+///    the app opens it again with no passphrase asked and shows the room, and the daemon sees the
+///    node again. The daemon's sight of the node, either way, has no end but a bound: a give-up
+///    is NO RESULT, so the claim's verdict is the app's.
 /// 5. **Erase** (S10, S27): Erase This Phone's Node… in You, confirmed; the app tells the room and
 ///    comes back to Welcome saying the node was erased, naming no room it could not tell. The
 ///    daemon then posts a message; once its read holds it with the room folded, its roster no
@@ -6004,18 +6053,34 @@ impl Drop for PhoneApp {
 /// `crates/vox-tui/src/room_cli.rs:1740`; the notice kinds, `crates/vox-core/src/node/channel/
 /// governance/view.rs:1689-1709`), never a member's departure.
 ///
-/// **Staging, not product:** the join screen is H-7's, so the room is joined through the app's
-/// node owner by `App/ProofStaging.swift`, compiled only into this proof build (VOX_PROOF), from
-/// the link and passphrase given in the launch environment, which no other build reads.
+/// **H-20: the chat beta's blocking proof** (ADR-057 IO-8). Every step goes through the app's
+/// screens as a person's would; the app is the one a person installs, built as CI builds it (no
+/// build of it reads a launch environment or compiles anything only for a proof); only its
+/// identity differs ([`phone_app`]). The chat beta's claims, by leg and number, each with its
+/// mutant named in its leg's doc:
+/// - this leg (H-6, with H-15's onboarding words): (1), (2), (3), (4), (5);
+/// - `phone_app/chat.rs` (H-7): (1), (2), (3), (4), (5), (6), (7), (10), (11);
+/// - `phone_app/delivery.rs` (H-9): (1), (2), (3), (4); its (5), the post arriving once the
+///   members overlap, must finish for the journey to pass, and has no PRODUCT verdict;
+/// - `phone_app/asks.rs` (H-8): (1), (2), (3), (4), (5), (6).
+///
+/// H-24's, not the chat beta's: (6) here, `phone_app/computers.rs`'s (1)–(5), and approving a
+/// Session's step, which IO-8 names and this journey does not yet drive. Light and dark
+/// appearance carry no claim here.
 ///
 /// **Precondition:** the Mac is unlocked (the simulator takes Complete protection from the Mac's
 /// keybag; see [`mac_locked`]). A give-up with the app running is CANNOT MEASURE; the app ending,
 /// or an alert on the screen, is PRODUCT. The erase's verdict is the daemon's roster read once,
 /// after the app said the room was told and the daemon's folded read holds a later message.
 ///
-/// Mutants, each red PRODUCT on its own assertion: Erase reports every room told without leaving
-/// it (`leaveEveryRoom` replaced by the room list, `waiting: false`) — (5)'s roster; the app is
-/// signed with an `aps-environment` entitlement (`CODE_SIGN_ENTITLEMENTS`) — (1)'s declaration. Not measured: an app that asks `UNUserNotificationCenter` for authorization. In the
+/// Mutants, each red PRODUCT on its own assertion: (1) the app is signed with an
+/// `aps-environment` entitlement (`CODE_SIGN_ENTITLEMENTS`), the declaration; (2) Your node is
+/// ready says its words from before H-15 ("approve this phone on that computer with this
+/// fingerprint"), S2's hint; (3) Make Node does not remember the passphrase
+/// (`VoxNodeProfile.remember` left out), the app launched again asking for it; (4) opening the
+/// node after a stop asks for the passphrase, the app unlocked asking for it; (5) Erase reports
+/// every room told without leaving it (`leaveEveryRoom` replaced by the room list, `waiting:
+/// false`), the roster. Not measured: an app that asks `UNUserNotificationCenter` for authorization. In the
 /// iOS 27.2 simulator that request showed no prompt and left no record of the app in the
 /// simulator's BulletinBoard (run 2026-12-10), so (1)'s alert check cannot see it; that the app
 /// asks for none rests on its source, which imports no UserNotifications, and on H-22's device run.
@@ -6087,7 +6152,8 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     let log = tmp.path().join("xcodebuild-test.log");
     let mut app = PhoneApp::drive(&xctestrun, &sim, &log);
 
-    // (2) First run: Welcome, then the node made and its fingerprint shown.
+    // (2) First run: Welcome, then the node made and its fingerprint shown, each in the approved
+    // design's words.
     app.act("launch");
     app.see("welcome-heading", "first launch");
     let name = app.value("new-node-name", "first launch");
@@ -6095,8 +6161,27 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         name, "iphone",
         "PRODUCT: Welcome's node name must be pre-filled \"iphone\" (S1)"
     );
+    says_the_design(
+        &mut app,
+        "S1",
+        &[
+            "Heading (Inter Display 800)",
+            "Why",
+            "Field hint",
+            "Under the fields, when empty",
+            "No backup",
+            "Primary button",
+        ],
+        "(2) Welcome",
+    );
     app.type_in("new-node-passphrase", "phone identity", "first run");
     app.type_in("new-node-passphrase-again", "phone identity", "first run");
+    says_the_design(
+        &mut app,
+        "S1",
+        &["Under the fields, when filled"],
+        "(2) Welcome, a passphrase typed",
+    );
     app.tap("new-node-make", "first run");
     let shown = app.see("fingerprint", "the node made");
     let fp: String = shown.split_whitespace().collect();
@@ -6106,15 +6191,44 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         vox_core::node::link::B32_DIGEST_LEN,
         "PRODUCT: Your node is ready (S2) must show the whole fingerprint; it shows {shown:?}"
     );
+    says_the_design(
+        &mut app,
+        "S2",
+        &["Title", "Node", "Hint", "Primary button"],
+        "(2) Your node is ready",
+    );
     app.tap("node-ready-continue", "the node made");
     app.see("rooms-empty", "the node made");
 
-    // (3) Launched again: the node opens with the remembered passphrase alone, and the proof
-    // build joins the daemon's room through the app's node owner (staging).
+    // (3) Launched again: the node opens with the remembered passphrase alone, and the person
+    // joins the daemon's room on the join screen.
     app.act("terminate");
-    app.launch_with(serde_json::json!({
-        "VOX_PROOF_JOIN": format!("{link}\nroom passphrase")
-    }));
+    app.act("launch");
+    let (opened, said_there) = app.first(
+        &["rooms-empty", "unlock-passphrase", "unopenable-said"],
+        "(3) launched again",
+    );
+    assert!(
+        opened == "rooms-empty",
+        "PRODUCT (3): launched again, the app must open the node with the passphrase it \
+         remembered and show Rooms; it shows {opened} ({said_there:?})"
+    );
+    app.tap("rooms-add", "(3) join: + menu");
+    app.tap("rooms-join", "(3) join: Join Room…");
+    app.type_in("join-link", &link, "(3) join: the link");
+    app.type_in(
+        "join-passphrase",
+        "room passphrase",
+        "(3) join: the passphrase",
+    );
+    app.tap("join-submit", "(3) join");
+    let (opened, said_there) = app.first(&["composer-field", "join-refusal"], "(3) join");
+    assert!(
+        opened == "composer-field",
+        "PRODUCT (3): joining the daemon's room with its link and its passphrase was refused: \
+         {said_there}"
+    );
+    app.act("back");
     // The room's row, by the name the daemon gave it (`Daemon::room`).
     let row = "calls";
     app.see(row, "launched again, the room joined");
@@ -6133,7 +6247,12 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     let row_locked = d.until_connected(&fp, false, "after the lock");
     eprintln!("locked: the daemon shows the phone: {row_locked}");
     app.act("unlock");
-    app.see(row, "after the unlock");
+    let (back, said_there) = app.first(&[row, "unlock-passphrase"], "(4) after the unlock");
+    assert!(
+        back == row,
+        "PRODUCT (4): unlocked, the app must open the node again with no passphrase asked; it \
+         asks for it: {said_there:?}"
+    );
     let row_back = d.until_connected(&fp, true, "after the unlock");
     eprintln!("unlocked: the daemon shows the phone: {row_back}");
 
