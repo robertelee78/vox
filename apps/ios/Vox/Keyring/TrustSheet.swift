@@ -64,8 +64,8 @@ struct TrustSheet: View {
                         .buttonStyle(VoxButtonStyle())
                         .accessibilityIdentifier("trust-compare")
                     if comparing {
-                        // Scan (S28, H-33) goes beside this field.
-                        CompareField(fingerprint: offer.fingerprint, name: named, id: "trust")
+                        CompareField(fingerprint: offer.fingerprint, name: named, id: "trust",
+                                     phone: phone)
                     }
                     if needed && done == nil {
                         VStack(alignment: .leading, spacing: Space.s8) {

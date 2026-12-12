@@ -15,11 +15,14 @@
 //   {"do":"gone","id":ID,"within":S} wait up to S seconds for the element to be gone
 //   {"do":"tap","id":ID,"within":S}  find it, then tap it
 //   {"do":"type","id":ID,"text":T,"within":S}   find it, tap it, type T ("replace":true: delete
-//                                     what the field holds first, as a person clears it)
+//                                     what the field holds first, as a person clears it;
+//                                     "at_once":true: one typeText for a long text, plain fields
+//                                     only)
 //   {"do":"first","ids":[ID…],"within":S}  wait up to S seconds for any of the elements; which
 //   {"do":"labeled","text":T,"within":S}   wait up to S seconds for an element whose label holds T
 //   {"do":"press","id":ID,"within":S}   find it, then press and hold it, as a long press
 //   {"do":"back"}                     the navigation bar's back button, as a person goes back
+//   {"do":"codes","id":ID,"within":S} scroll to it, then the QR codes CoreImage finds in its pixels
 //   {"do":"labels"}                   every element on the screen with an identifier or a label:
 //                                     `shown`, [{"id","label"}] (what VoiceOver says of each)
 //   {"do":"read","id":ID,"within":S} scroll to it, then the words recognised in its pixels
@@ -30,6 +33,7 @@
 // prompt is the system's), so the proof can attribute what it was not given: a give-up with the
 // app running is the proof's to call, never this test's.
 
+import CoreImage
 import Vision
 import XCTest
 
@@ -150,7 +154,11 @@ final class Driven: XCTestCase {
                     let held = "\(field.value ?? "")"
                     field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: held.count))
                 }
-                for key in text { field.typeText(String(key)) }
+                if request["at_once"] as? Bool == true {
+                    field.typeText(text)
+                } else {
+                    for key in text { field.typeText(String(key)) }
+                }
                 let value = "\(field.value ?? "")"
                 answer["value"] = value
                 if value.count != text.count { answer["screen"] = screen() }
@@ -167,6 +175,17 @@ final class Driven: XCTestCase {
             answer = seen(target, within)
             answer["hittable"] = target.isHittable
             answer.merge(words(in: target.screenshot().image)) { $1 }
+            return answer
+        case "codes":
+            // The QR codes the element's rendered pixels hold, as a camera would read them.
+            var answer = seen(element(id), within)
+            guard answer["ok"] as? Bool == true else { return answer }
+            let target = element(id)
+            for _ in 0..<40 where !(target.isHittable && app.frame.contains(target.frame)) {
+                app.swipeUp()
+            }
+            answer = seen(target, within)
+            answer.merge(codes(in: target.screenshot().image)) { $1 }
             return answer
         default:
             return ["ok": false, "why": "APPARATUS: the driver has no \(what)"]
@@ -201,6 +220,17 @@ final class Driven: XCTestCase {
             return ["read_error": "\(error)"]
         }
         return ["text": (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }]
+    }
+
+    /// The payloads of the QR codes CoreImage's detector finds in `image`. (Vision's newer barcode
+    /// revisions need an inference context the simulator may not give.)
+    private func codes(in image: UIImage) -> [String: Any] {
+        guard let cg = image.cgImage else { return ["codes_error": "the screenshot has no bitmap"] }
+        guard let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
+                                        options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
+        else { return ["codes_error": "CoreImage gave no QR detector"] }
+        let found = detector.features(in: CIImage(cgImage: cg))
+        return ["codes": found.compactMap { ($0 as? CIQRCodeFeature)?.messageString }]
     }
 
     /// What is on the screen, for a reader of a give-up.
