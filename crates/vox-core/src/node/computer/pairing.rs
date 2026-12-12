@@ -322,6 +322,14 @@ pub struct ComputerStatus {
     pub problem: Option<String>,
 }
 
+/// Whether `text` reads as a computer pairing code, by the parser that previewing a pasted code
+/// reads it with: what the phone's scanner checks a QR code with before Add Computer reviews it
+/// (ADR-057 H-37).
+#[must_use]
+pub fn is_pairing_code(text: &str) -> bool {
+    Link::parse(text).is_ok()
+}
+
 struct Link {
     target: Digest32,
     invite: Digest32,

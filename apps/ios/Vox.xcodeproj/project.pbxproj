@@ -375,7 +375,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "$(VOX_APP_NAME)";
 				/* Asked on the first scan (S28; ADR-057 IO-23, H-33). */
-				INFOPLIST_KEY_NSCameraUsageDescription = "Vox uses the camera only to read a QR code: a room link or a fingerprint. Nothing is recorded or sent.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Vox uses the camera only to read a QR code: a room link, a fingerprint or a computer's pairing code. Nothing is recorded or sent.";
 				/* The node dials room members and computers at their LAN addresses, which iOS asks about (Apple TN3179). It browses and advertises no Bonjour service, so there is no NSBonjourServices. */
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Vox connects directly to your other computers and to room members on this network.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -408,7 +408,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "$(VOX_APP_NAME)";
 				/* Asked on the first scan (S28; ADR-057 IO-23, H-33). */
-				INFOPLIST_KEY_NSCameraUsageDescription = "Vox uses the camera only to read a QR code: a room link or a fingerprint. Nothing is recorded or sent.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Vox uses the camera only to read a QR code: a room link, a fingerprint or a computer's pairing code. Nothing is recorded or sent.";
 				/* The node dials room members and computers at their LAN addresses, which iOS asks about (Apple TN3179). It browses and advertises no Bonjour service, so there is no NSBonjourServices. */
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Vox connects directly to your other computers and to room members on this network.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;

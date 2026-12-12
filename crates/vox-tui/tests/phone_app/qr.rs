@@ -202,7 +202,7 @@ pub fn a_person_shows_and_scans_qr_codes(
 
 /// Give `text` to the open scanner as a person with no camera does, through its field and Use,
 /// and wait for the scanner to close.
-fn scan(app: &mut PhoneApp, text: &str, step: &str) {
+pub(super) fn scan(app: &mut PhoneApp, text: &str, step: &str) {
     app.type_in("scan-entry", text, step);
     app.tap("scan-use", step);
     let closed = app.ask(serde_json::json!({
@@ -232,7 +232,7 @@ fn scan(app: &mut PhoneApp, text: &str, step: &str) {
 
 /// Give `text` to the open scanner through its field and Use: it must stay open and say
 /// `words`. Then Cancel.
-fn refused(app: &mut PhoneApp, text: &str, words: &str, step: &str) {
+pub(super) fn refused(app: &mut PhoneApp, text: &str, words: &str, step: &str) {
     let typed = app.on(
         serde_json::json!({ "do": "type", "id": "scan-entry", "text": text, "at_once": true }),
         step,
