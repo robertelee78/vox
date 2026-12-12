@@ -75,3 +75,28 @@ a QR code to scan.
 
 1. With a sheet open and the predictive keyboard up, open the app switcher: the app's card shows
    the cover, no keyboard.
+
+## Local network: the permission and a refused LAN peer (IO-4; SP-3)
+
+The node dials a room member or a computer at its LAN address when a room link or the member
+gives one, and iOS may ask for local-network permission when an app first sends to an address on
+the local network (Apple TN3179). SP-3 is to observe whether it asks; the simulator cannot show
+it. The app carries the reason "Vox connects directly to your other computers and to room
+members on this network." (`NSLocalNetworkUsageDescription`, `apps/ios/Vox.xcodeproj`).
+
+Before: the app freshly installed (so iOS has never asked it), the phone and a computer running
+`vox` on the same Wi-Fi, and a room on that computer whose link names its LAN address.
+
+1. **Whether iOS asks, and with what words.** Make the node, then join the room from its link.
+   Record whether a local-network dialog appears, and when: on first launch, on join, or the first
+   time the computer's LAN address is dialled. If it appears, record its words; the reason must be
+   the one above, word for word. ADR-057 SP-3 expected no prompt: a prompt is recorded as seen,
+   with the step it came at, not as a failure of the spike.
+2. **Refused.** If it asked, tap Don't Allow (or later turn Vox off in Settings › Privacy &
+   Security › Local Network) and, with cellular off, post in the room. Record what the app says
+   when the computer cannot be reached on the LAN, word for word, and whether the post reaches the
+   computer another way (the public anchor) once cellular is back on. If what it says is a socket
+   error (an errno, "Operation not permitted", "No route to host") rather than words a person can
+   act on, that is a defect: file it with the words seen.
+3. **Allowed.** Turn Local Network back on for Vox, post again with cellular off, and observe the
+   post arrives over the LAN.
