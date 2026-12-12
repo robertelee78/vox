@@ -12,8 +12,8 @@ use vox_core::node::actor::NodeHandle;
 use vox_core::node::ipc::IpcClient;
 
 use crate::client::{
-    open_sessions_page, session_read_page, sessions_page_of, sessions_waiting_of, FfiSessionRead,
-    FfiSessionsPage, FfiSessionsWaiting,
+    open_sessions_page, session_read_page, session_requests_read, sessions_page_of,
+    sessions_waiting_of, FfiSessionRead, FfiSessionsPage, FfiSessionsWaiting,
 };
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
@@ -111,6 +111,42 @@ impl VoxNode {
         let before = digest(&before, "entry")?;
         self.session_page(room, node, session_id, Some(before))
             .await
+    }
+
+    /// The pending requests of the Session `session_id` of the node `node`, or, given
+    /// `reference`, that one request's own entries with what became of it, from the node's request
+    /// index, as [`crate::VoxClient::session_requests_page`] gives it: how a request held on an
+    /// older page is read again without walking the transcript.
+    ///
+    /// # Errors
+    /// As [`VoxNode::session_read`], or an invalid continuation.
+    pub async fn session_requests_page(
+        &self,
+        room: String,
+        node: String,
+        session_id: String,
+        reference: Option<String>,
+        before: Option<String>,
+    ) -> Result<FfiSessionRead, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let author = input_fingerprint(&node)?;
+        let before = before
+            .as_deref()
+            .map(|id| digest(id, "entry"))
+            .transpose()?;
+        let node = self.node()?;
+        self.on_node(async move {
+            session_requests_read(
+                &mut asking(&node)?,
+                channel_id,
+                author,
+                &session_id,
+                reference,
+                before,
+            )
+            .await
+        })
+        .await
     }
 }
 

@@ -3,7 +3,8 @@
 //! and interrupts** (IO-1, IO-19; screens S4, S17 and S18 of `docs/design/ios-app-screens.md`):
 //! one leg of the iPhone app's journey, driven through the app's screen, against the scratch
 //! `vox daemon` of the chat leg (`chat.rs`), whose node runs the Sessions. The journey calls it
-//! after the chat leg, with the app in that room, which the phone's node trusts as "studio".
+//! after H-8's leg (`asks.rs`), with the app on Rooms, where it leaves it; the leg opens the chat
+//! leg's room, whose node the phone's node trusts as "studio".
 //!
 //! Staging, as H-17's and H-18's embedded journey stages it: the daemon's person gives the phone's
 //! node drive (`vox trust drive`, as typed at a terminal) before any Session opens; Session A runs
@@ -41,8 +42,20 @@
 //!     a.txt"); its own Details, opened, shows the output's second line, b.txt, too. The step is
 //!     found by its folded line and its Details by that step's identifier: the turn's prompt has
 //!     Details as well.
+//! 11. **A request older than the newest page keeps its controls**: an approval left waiting, then
+//!     more steps than a page holds after it; paged back to with Earlier entries, its card shows
+//!     Approve, and Approve reaches the hook (`allow`), the app saying it was taken. The card and
+//!     its buttons are one render: a card with no Approve is the app's.
+//! 12. **The Ended menu stays in reach beside many tabs**: with five open Sessions' tabs, wider
+//!     together than the screen, Ended (pinned beside the tab row with Open Sessions) is within
+//!     the window, not scrolled past it. Read once the fifth tab is shown: tabs and menu are laid
+//!     out in one render.
 //!
-//! Attribution: the app ending, a refusal or a wrong value on its screen is PRODUCT. A wait the app
+//! Attribution: the app ending, a refusal or a wrong value on its screen is PRODUCT. Session A's tab
+//! not shown in staging is CANNOT MEASURE, and its message quotes what a person could read then:
+//! the tab row's sentence (the node's refusal or catching-up words), the room screen's notes and
+//! every label on the screen, and the daemon's own `vox room sessions --json`, all read after the
+//! wait ended, so nothing is read during it that the app's own reads do not. A wait the app
 //! does not end within [`TIMEOUT`] with the app running is CANNOT MEASURE (ADR-018 §6), except
 //! where the app's own screen shows the node held what was waited for (claim 1's tab, when the
 //! request's own card is on the screen). A drive answered "retry when observation catches up" is
@@ -56,16 +69,20 @@
 //! NOT OBSERVED: a live Claude Code or OMP taking the answer and going on (an optional proof, ADR-018
 //! §10 item 2); the tool results written into Session A's transcript after each answer are
 //! apparatus that let the session's node settle the request. Not claims here, with no observation
-//! free of a clock: the screens clearing what they show when the node stops (covered while it is),
-//! More open Sessions and history pages past the first (more Sessions than a page holds), and
-//! Session catching-up words (the staging cannot make the node catch up on demand); they rest on
-//! review and a one-off run of the real app, reported with the story.
+//! free of a clock or staging without a knob: the screens clearing what they show when the node
+//! stops (covered while it is), More open Sessions and history pages past the first (more
+//! Sessions than a page holds) and the row scrolling back to the start of a page asked for, a
+//! refused Session read said in the node's words, and Session catching-up words (the staging
+//! cannot make the node refuse or catch up on demand); they rest on review and one-off runs of
+//! the real app, reported with the story.
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) the tab leaves out the
 //! waiting mark; (2) Earlier entries keeps none of the page it read; (3) Approve sends a rejection;
 //! (4) Reject drops its reason; (5) the typed answer is not sent, the first option instead;
 //! (6) a prompt beginning with "/" is sent without it; (7) Interrupt sends nothing but a prompt;
-//! (8) a refusal is said as taken; (9) Ended lists no Session; (10) Details opened shows nothing.
+//! (8) a refusal is said as taken; (9) Ended lists no Session; (10) Details opened shows nothing;
+//! (11) a request's controls only while the newest page is followed; (12) the menus back among
+//! the scrolling tabs.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -85,9 +102,16 @@ const SESSION: &str = "a17e5e55-0000-4aaa-8bbb-5e55fe55a17e";
 const TYPED_INTO: &str = "b0b0b0b0-0000-4aaa-8bbb-5e55fe55b0b0";
 /// The person's name for the daemon's node (the chat leg's).
 const ALIAS: &str = "studio";
+/// More Sessions of the daemon's node, opened for claim 12's tabs.
+const MORE: [&str; 4] = [
+    "c0de0001-0000-4aaa-8bbb-5e55fe55c0de",
+    "c0de0002-0000-4aaa-8bbb-5e55fe55c0de",
+    "c0de0003-0000-4aaa-8bbb-5e55fe55c0de",
+    "c0de0004-0000-4aaa-8bbb-5e55fe55c0de",
+];
 
-/// The leg. `app` shows the chat leg's room; `phone_fp` is the phone's node; `dir` holds the
-/// stand-in's files and the scratch tmux server's socket.
+/// The leg. `app` shows Rooms, and is left there; `joined` is the chat leg's room; `phone_fp` is
+/// the phone's node; `dir` holds the stand-in's files and the scratch tmux server's socket.
 pub fn a_person_steers_a_session_from_the_phone(
     app: &mut PhoneApp,
     joined: &Joined,
@@ -100,6 +124,8 @@ pub fn a_person_steers_a_session_from_the_phone(
     let full = full_id(d, room);
     let tab_a = format!("session-tab-{}", &SESSION[..8]);
     let tab_b = format!("session-tab-{}", &TYPED_INTO[..8]);
+    app.tap(&format!("room-{full}"), "the chat leg's room");
+    app.see("composer-field", "the chat leg's room");
 
     // The daemon's person gives the phone drive before any Session opens.
     d.run(&["trust", "drive", phone_fp], "");
@@ -125,7 +151,21 @@ pub fn a_person_steers_a_session_from_the_phone(
         }),
     );
     // The phone holds the Session's key before the rest is written: its tab shows, and its
-    // transcript shows the prompt.
+    // transcript shows the prompt. Not shown, the give-up quotes what was there to read.
+    let shown = app.ask(serde_json::json!({ "do": "find", "id": tab_a,
+        "within": TIMEOUT.as_secs_f64() }));
+    if shown["ok"] != true {
+        assert!(
+            shown["state"] != 1,
+            "PRODUCT (staging: Session A's tab): the app ended while the proof waited for it"
+        );
+        panic!(
+            "CANNOT MEASURE (staging: Session A's tab): the app, running, did not show Session \
+             A's tab within {}s. {}",
+            TIMEOUT.as_secs(),
+            what_was_said(app, d, room)
+        );
+    }
     app.tap(&tab_a, "staging: Session A's tab");
     let held = app.ask(serde_json::json!({ "do": "labeled", "text": PROMPT,
         "within": TIMEOUT.as_secs_f64() }));
@@ -419,6 +459,60 @@ pub fn a_person_steers_a_session_from_the_phone(
         false,
     );
 
+    // (11) A request older than the newest page: left waiting, then more steps than a page holds.
+    let waiting = request(
+        "toolu_O",
+        "Bash",
+        &serde_json::json!({ "command": "touch older" }),
+    );
+    for n in 1..=REPLIES {
+        append(&format!("after the request {n} of {REPLIES}"));
+    }
+    let last = format!("after the request {REPLIES} of {REPLIES}");
+    let newest = app.ask(serde_json::json!({ "do": "labeled", "text": last,
+        "within": TIMEOUT.as_secs_f64() }));
+    assert!(
+        newest["ok"] == true,
+        "CANNOT MEASURE (11): the app never showed {last:?}, the newest step, on the Session's \
+         newest page; its screen: {}",
+        newest["screen"]
+    );
+    let card = "request-toolu_O";
+    let mut asked = 0;
+    loop {
+        let (seen, _) = app.first(&[card, "session-earlier"], "(11) the older request");
+        if seen == card {
+            break;
+        }
+        assert!(
+            asked < 4,
+            "CANNOT MEASURE (11): Earlier entries, read {asked} times, never reached the request \
+             left waiting before {REPLIES} steps"
+        );
+        app.tap("session-earlier", "(11) Earlier entries");
+        asked += 1;
+    }
+    let approve = app.ask(
+        serde_json::json!({ "do": "find", "id": "request-approve-toolu_O",
+        "within": 0 }),
+    );
+    assert!(
+        approve["ok"] == true,
+        "PRODUCT (11): the request left waiting, shown on an older page, offers no Approve"
+    );
+    let approved = answer(app, "toolu_O", "approve", None);
+    let given = decision(waiting);
+    eprintln!(
+        "(11) the request older than the newest page: Approve shown; the app said {approved:?}; \
+         the hook gave {given}"
+    );
+    assert!(
+        approved.0 == "taken" && given["behavior"] == "allow",
+        "PRODUCT (11): Approve on a request older than the newest page must reach Claude Code and \
+         say it was taken: the app said {approved:?}; the hook gave {given}"
+    );
+    took("toolu_O", "", false);
+
     // Session B: a stand-in Claude Code in a pane of a scratch tmux server.
     let t = Tmux::new(dir, d);
     let pane = t.run(&["new-window", "-P", "-F", "#{pane_id}", "/bin/sh"]);
@@ -486,20 +580,50 @@ pub fn a_person_steers_a_session_from_the_phone(
          and nothing reach it: the app said {said:?}; the session was given {given:?}"
     );
 
+    // More open Sessions of the daemon's node, for claim 12's tabs.
+    for id in MORE {
+        std::fs::write(work.join(format!("{id}.jsonl")), "").expect("APPARATUS: a transcript");
+        hook_done(
+            d,
+            "default",
+            room,
+            &work,
+            id,
+            "UserPromptSubmit",
+            serde_json::json!({ "prompt": "one more" }),
+        );
+    }
+
     // (9) The ended Session in Ended, read only: once the tab row, read again, no longer lists it
     // open, the same read lists it among the ended, and opened from there it shows its transcript
     // with no prompt field.
     app.tap("session-general", "(9) General");
     app.see("composer-field", "(9) the room");
     settled(app, &tab_b, "(9) Session B's tab leaving the open ones");
+    app.see(
+        &format!("session-tab-{}", &MORE[3][..8]),
+        "(12) the fifth open Session's tab",
+    );
     let menu = app.ask(serde_json::json!({ "do": "find", "id": "sessions-ended", "within": 0 }));
     assert!(
         menu["ok"] == true,
         "PRODUCT (9): the tab row no longer lists Session B open, and offers no Ended menu"
     );
+    // (12) Ended beside five tabs wider together than the screen: within the window.
+    let (x, width, window) = (
+        menu["frame"][0].as_f64().unwrap_or(f64::NAN),
+        menu["frame"][2].as_f64().unwrap_or(f64::NAN),
+        menu["window"][0].as_f64().unwrap_or(f64::NAN),
+    );
+    eprintln!("(12) Ended, beside five open Sessions' tabs: x {x}, width {width}, window {window}");
+    assert!(
+        x >= 0.0 && x + width <= window,
+        "PRODUCT (12): the Ended menu, beside five open Sessions' tabs, is at x {x} with width \
+         {width}, outside the window's {window} points"
+    );
     app.tap("sessions-ended", "(9) Ended");
     let item = format!("session-ended-{}", &TYPED_INTO[..8]);
-    let label = format!("{ALIAS} · {TYPED_INTO}");
+    let label = format!("{ALIAS} · {}", &TYPED_INTO[..8]);
     let (found, _) = app.first(&[item.as_str(), label.as_str()], "(9) Session B in Ended");
     app.tap(&found, "(9) Session B from Ended");
     app.see("session-coverage", "(9) Session B read");
@@ -516,6 +640,60 @@ pub fn a_person_steers_a_session_from_the_phone(
         prompt["ok"],
         field["ok"]
     );
+    // Back to Rooms, where H-33's leg starts.
+    app.act("back");
+    app.see("composer-field", "back in the room");
+    app.act("back");
+    settled(app, "composer-field", "back in Rooms");
+}
+
+/// What a person could read when Session A's tab did not show: the tab row's sentence (the node's
+/// refusal or catching-up words), the room screen's notes and every label on the screen; and the
+/// daemon's own `vox room sessions --json` for the room. Read after the wait ended.
+fn what_was_said(app: &mut PhoneApp, d: &super::Daemon, room: &str) -> String {
+    let mut said = Vec::new();
+    for id in ["session-tabs-said", "room-failure", "room-preparing"] {
+        let found = app.ask(serde_json::json!({ "do": "find", "id": id, "within": 0 }));
+        if found["ok"] == true {
+            said.push(format!("{id}: {}", found["label"]));
+        }
+    }
+    let folding = app.ask(serde_json::json!({ "do": "labeled",
+        "text": "Still folding the room's control entries", "within": 0 }));
+    if folding["ok"] == true {
+        said.push(format!("the room's note: {}", folding["label"]));
+    }
+    let labels = app.ask(serde_json::json!({ "do": "labels" }));
+    let shown: Vec<String> = labels["shown"]
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .map(|e| format!("{}={}", e["id"].as_str().unwrap_or(""), e["label"]))
+                .collect()
+        })
+        .unwrap_or_default();
+    let out = d
+        .command(&["room", "sessions", room, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("APPARATUS: could not run vox room sessions");
+    format!(
+        "The app said: {}. The daemon's `vox room sessions --json` ({}): {} {}. Every label on \
+         the screen: {}",
+        if said.is_empty() {
+            "no tab-row sentence, no room note".to_owned()
+        } else {
+            said.join("; ")
+        },
+        out.status,
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim(),
+        if shown.is_empty() {
+            labels.to_string()
+        } else {
+            shown.join(" | ")
+        }
+    )
 }
 
 /// (10) The Bash step's Details, on the page that holds the Session's opening. Its button saying

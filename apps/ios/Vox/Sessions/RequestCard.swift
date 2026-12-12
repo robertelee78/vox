@@ -30,6 +30,7 @@ struct RequestCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
             Text(request.isQuestion ? "Question" : "Approval").eyebrow().secondaryText()
+                .accessibilityIdentifier("request-\(reference)")
             Text(about).font(Theme.mono).fixedSize(horizontal: false, vertical: true)
             if let state = request.state {
                 Text(state).secondaryText()

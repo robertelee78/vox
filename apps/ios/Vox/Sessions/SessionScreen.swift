@@ -38,9 +38,6 @@ struct SessionScreen: View {
     @State private var back = 0
     @State private var note: String?
     @State private var catchingUp = false
-    /// The entries of the newest page last read: a request held outside it cannot be read again
-    /// here, so it is not answered from here.
-    @State private var newestIDs: Set<String> = []
     @State private var read = false
     @State private var readingEarlier = false
     @State private var failure: String?
@@ -71,8 +68,7 @@ struct SessionScreen: View {
                     ForEach(pages.entries, id: \.id) { entry in
                         if let s = session {
                             EntryRow(phone: phone, room: room, session: s, entry: entry,
-                                     answerable: drives && newestIDs.contains(entry.id),
-                                     current: newestIDs.contains(entry.id))
+                                     answerable: drives)
                         }
                     }
                     if pages.hasNewer {
@@ -227,7 +223,10 @@ struct SessionScreen: View {
         }
     }
 
-    /// Read the newest page: followed while no older page is held; else only said to be there.
+    /// Read the newest page: followed while no older page is held; else only said to be there,
+    /// and each request held outside it that waits is read again by its own reference from the
+    /// node's request index, so one answered or expired meanwhile shows what became of it and one
+    /// still waiting keeps its controls; the window stays.
     private func readNewest() async {
         let generation = phone.generation
         guard phone.phase == .open, let s = session, s.canDrive else { return }
@@ -236,16 +235,30 @@ struct SessionScreen: View {
             guard generation == phone.generation, session?.opening == s.opening else { return }
             var next = pages
             next.newest(page, following: back == 0)
-            // A request held on an older page that the newest page holds too is read again from
-            // it, so one answered or expired meanwhile loses its buttons; the window stays.
             if back > 0 { next.refreshRequests(page.entries) }
             if next != pages { pages = next }
-            newestIDs = Set(page.entries.map(\.id))
             // What the node says of the Session holds wherever the reader is in it.
             note = page.note
             catchingUp = page.catchingUp
             failure = nil
             read = true
+            guard back > 0 else { return }
+            let newest = Set(page.entries.map(\.id))
+            let held = pages.entries.compactMap { entry in
+                entry.request.flatMap { $0.state == nil && !newest.contains(entry.id) ? $0.reference : nil }
+            }
+            var current: [FfiSessionEntry] = []
+            for reference in held {
+                let found = try await phone.sessionRequest(room, s, reference: reference)
+                guard generation == phone.generation, session?.opening == s.opening else { return }
+                if found.instance == pages.instance,
+                   let row = found.entries.last(where: { $0.request?.reference == reference }) {
+                    current.append(row)
+                }
+            }
+            var again = pages
+            again.refreshRequests(current)
+            if again != pages { pages = again }
         } catch {
             guard generation == phone.generation else { return }
             failure = sentence(error)
@@ -311,7 +324,6 @@ struct SessionScreen: View {
         back = 0
         note = nil
         catchingUp = false
-        newestIDs = []
         read = false
         readingEarlier = false
         failure = nil
@@ -331,8 +343,6 @@ private struct EntryRow: View {
     let session: FfiSession
     let entry: FfiSessionEntry
     let answerable: Bool
-    /// Whether the newest page holds it: what its request says is current.
-    let current: Bool
     @State private var details = false
 
     private var whole: Bool { ["reply", "question", "approval"].contains(entry.kind) }
@@ -342,11 +352,6 @@ private struct EntryRow: View {
             if let request = entry.request {
                 RequestCard(phone: phone, room: room, session: session, request: request,
                             about: entry.line, answerable: answerable)
-                if request.state == nil && !current {
-                    Text("Older than the newest entries: what became of it is read from Latest entries.")
-                        .font(Theme.small).secondaryText()
-                        .accessibilityIdentifier("request-older-\(request.reference)")
-                }
                 if !entry.details.isEmpty {
                     Text(entry.details).font(request.isQuestion ? Theme.text : Theme.mono)
                         .fixedSize(horizontal: false, vertical: true)

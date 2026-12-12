@@ -64,6 +64,13 @@ extension Phone {
                                                before: before)
     }
 
+    /// The request `reference` of the Session `s` of `room`, with what became of it, read by its
+    /// reference from the node's request index: no transcript is walked to find it.
+    func sessionRequest(_ room: String, _ s: FfiSession, reference: String) async throws -> FfiSessionRead {
+        try await sessionsNode.sessionRequestsPage(room: room, node: s.nodeFingerprint, sessionId: s.sessionId,
+                                                   reference: reference, before: nil)
+    }
+
     /// Drive the Session `s` of `room` with `action`, and say what came of it (DR-6): what the
     /// session's node answered, or why no answer is known.
     func drive(_ room: String, _ s: FfiSession, _ action: NodeDriveAction) async -> DriveResult {
@@ -76,14 +83,16 @@ extension Phone {
         }
     }
 
-    /// How a tab, a title and a prompt name the Session `s` (the Mac's `sessionTabLabel`): the
-    /// person's name for its node, and its own name too when `named` (its node has several).
+    /// How a tab, a title and a prompt name the Session `s` (the Mac's `sessionTabLabel`, but for
+    /// an unnamed Session's short id): the person's name for its node, and its own name too when
+    /// `named` (its node has several).
     func sessionName(_ s: FfiSession, named: Bool) -> String {
         let alias = !s.nodeAlias.isEmpty ? s.nodeAlias
             : s.nodeFingerprint == fingerprint ? (name ?? "you") : String(s.nodeFingerprint.prefix(12))
         guard named else { return alias }
-        // Without a name, the id as the node shows it; `sessionId` stays what selects it.
-        let own = s.name.flatMap { $0.isEmpty ? nil : $0 } ?? s.shownId
+        // Without a name, its id's first eight characters, as the CLI and the TUI label it;
+        // `sessionId` stays what selects it.
+        let own = s.name.flatMap { $0.isEmpty ? nil : $0 } ?? s.shortId
         return "\(alias) · \(own)"
     }
 }
