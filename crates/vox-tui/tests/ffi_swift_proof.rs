@@ -228,6 +228,8 @@ mod files;
 mod qr;
 #[path = "phone_app/room_menu.rs"]
 mod room_menu;
+#[path = "phone_app/sessions.rs"]
+mod sessions;
 // The port forwards the iOS journey moves its node between, and what they are built on.
 #[path = "support/port_forward.rs"]
 mod port_forward;
@@ -6421,8 +6423,12 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     let chat = delivery::a_post_waits_for_a_member_and_the_app_says_how(&mut app, chat, &again);
     // ADR-057 H-8: read an ask and answer it (`phone_app/asks.rs`).
     asks::a_person_answers_an_ask(&mut app, &chat, &again);
-    // ADR-057 H-31: create a room and use the Room menu (`phone_app/room_menu.rs`). H-8's leg
-    // ends on Rooms, where this one starts and ends.
+    // ADR-057 H-19: the Sessions waiting on the person, a transcript, and the five controls, in
+    // the chat leg's room (`phone_app/sessions.rs`). It starts and ends on Rooms, where H-8's leg
+    // leaves the app.
+    sessions::a_person_steers_a_session_from_the_phone(&mut app, &chat, &again, tmp.path());
+    // ADR-057 H-31: create a room and use the Room menu (`phone_app/room_menu.rs`). It starts and
+    // ends on Rooms, where H-19's leg leaves the app and H-29's starts.
     let mut chat = chat;
     room_menu::a_person_creates_a_room_and_uses_its_menu(
         &mut app,

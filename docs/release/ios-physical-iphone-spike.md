@@ -22,9 +22,9 @@ a QR code to scan.
 
 1. **First scan asks for the camera.** In Rooms, + › Join Room…, tap **Scan**. Observe: iOS's
    camera dialog appears now, not before, with the reason "Vox uses the camera only to read a QR
-   code: a room link or a fingerprint. Nothing is recorded or sent." Allow it. Observe: the
-   camera's picture with a frame, the title "Scan a room link" and "Hold the QR code inside the
-   frame."
+   code: a room link, a fingerprint or a computer's pairing code. Nothing is recorded or sent."
+   Allow it. Observe: the camera's picture with a frame, the title "Scan a room link" and "Hold
+   the QR code inside the frame."
 2. **A room link scanned fills the link field only.** Show the room's link as a QR code (the
    computer: `vox room link <room>` put through any QR generator; or another phone's room-link
    QR when one exists). Scan it. Observe: the scanner closes, the link field holds the room's
@@ -71,7 +71,57 @@ a QR code to scan.
     Mac's screen and one on a second phone's screen scan, and how long a scan takes from
     pointing to the field filled.
 
+## H-37: a Mac's pairing code scanned (IO-17, IO-23)
+
+The Mac app's journey reads the Create Pairing Code sheet's QR code from the screen's pixels and
+finds the code the sheet shows (`apps/macos/VoxAppProofs/FirstRunProof.swift`), and the phone's
+journey gives a pairing code to Add Computer's scanner through its paste-or-type field
+(`crates/vox-tui/tests/phone_app/computers.rs`). A camera reading the Mac's screen rests on this
+spike.
+
+Before: the Mac app running, its daemon on a network the phone can reach, and the phone's node
+made, the phone in no computer group.
+
+1. **The Mac's pairing QR code scans.** On the Mac, open My Computers and click **Create Pairing
+   Code**. Observe: the code as a QR code above its text, and "On your iPhone, open Add Computer
+   and scan this QR code. On another Mac, open Add Computer and paste the pairing code." On the
+   phone, open You › My Computers, tap **Scan** beside the pairing code field, and point the
+   camera at the Mac's screen. Observe: the scanner closes, the field holds the code, and the
+   review shows the Mac's computer by its name, fingerprint and installation, with the policy;
+   Trust This Computer and the Mac's Approve then pair them as a pasted code does. Record the
+   distance and angle at which it scans, and how long from pointing to the review. Record also
+   the code's length in bytes (Copy Pairing Code, then `pbpaste | wc -c` on the Mac), the QR
+   code's size on the Mac's screen (its side in points, and in centimetres as measured), and the
+   error correction level it was drawn at: M for a code of up to 2,331 bytes, L above that.
+2. **Something else is said.** Tap **Scan** again and point it at a room-link QR code. Observe:
+   "This QR code is not a pairing code." and the scanner stays open.
+
 ## Lock and privacy: the cover over a sheet (S3; H-15)
 
 1. With a sheet open and the predictive keyboard up, open the app switcher: the app's card shows
    the cover, no keyboard.
+
+## Local network: the permission and a refused LAN peer (IO-4; SP-3)
+
+The node dials a room member or a computer at its LAN address when a room link or the member
+gives one, and iOS may ask for local-network permission when an app first sends to an address on
+the local network (Apple TN3179). SP-3 is to observe whether it asks; the simulator cannot show
+it. The app carries the reason "Vox connects directly to your other computers and to room
+members on this network." (`NSLocalNetworkUsageDescription`, `apps/ios/Vox.xcodeproj`).
+
+Before: the app freshly installed (so iOS has never asked it), the phone and a computer running
+`vox` on the same Wi-Fi, and a room on that computer whose link names its LAN address.
+
+1. **Whether iOS asks, and with what words.** Make the node, then join the room from its link.
+   Record whether a local-network dialog appears, and when: on first launch, on join, or the first
+   time the computer's LAN address is dialled. If it appears, record its words; the reason must be
+   the one above, word for word. ADR-057 SP-3 expected no prompt: a prompt is recorded as seen,
+   with the step it came at, not as a failure of the spike.
+2. **Refused.** If it asked, tap Don't Allow (or later turn Vox off in Settings › Privacy &
+   Security › Local Network) and, with cellular off, post in the room. Record what the app says
+   when the computer cannot be reached on the LAN, word for word, and whether the post reaches the
+   computer another way (the public anchor) once cellular is back on. If what it says is a socket
+   error (an errno, "Operation not permitted", "No route to host") rather than words a person can
+   act on, that is a defect: file it with the words seen.
+3. **Allowed.** Turn Local Network back on for Vox, post again with cellular off, and observe the
+   post arrives over the LAN.

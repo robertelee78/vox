@@ -4,22 +4,6 @@
 
 import SwiftUI
 
-/// What came of driving a Session: taken, refused (not delivered or not sent), or not known
-/// (no answer: it may or may not have arrived), with what to say of it (D13).
-enum DriveResult {
-    case taken(String)
-    case refused(String)
-    case unknown(String)
-    case queued(String, String)
-    case unconfirmed(String, String)
-
-    var said: String {
-        switch self {
-        case let .taken(s), let .refused(s), let .unknown(s), let .queued(s, _), let .unconfirmed(s, _): return s
-        }
-    }
-}
-
 extension NodeModel {
     /// Send `action` to the Session `s` of `room`, the destination its control was drawn for (D3),
     /// and say what came of it (DR-6), as `vox room session` and the TUI say it.
@@ -34,26 +18,9 @@ extension NodeModel {
         }
         do {
             let answer = try await drive(room: room, node: s.nodeFingerprint, session: s.sessionId, action: action)
-            switch answer.delivery {
-            case .answered:
-                if case .some(.queued) = answer.phase {
-                    return .queued("\(s.label): \(answer.said)", answer.operation)
-                }
-                return answer.ok ? .taken("\(s.label): \(answer.said)")
-                    : .refused("not delivered to \(s.label): \(answer.said)")
-            case .unreachable:
-                // A file the node could not serve says "not sent: …" already.
-                let why = answer.said.hasPrefix("not sent: ") ? String(answer.said.dropFirst(10)) : answer.said
-                return .refused("not sent to \(s.label): \(why)")
-            case .noAnswer:
-                if case .some(.unconfirmed) = answer.phase {
-                    return .unconfirmed("no answer from \(s.label): delivery is unconfirmed", answer.operation)
-                }
-                return .unknown("no answer from \(s.label): it may or may not have been delivered")
-            }
+            return DriveResult.of(answer, to: s.label)
         } catch {
-            if Outcome.kind(of: error) == .unknown { return .unknown(sentence(error)) }
-            return .refused(sentence(error))
+            return DriveResult.of(error)
         }
     }
 }

@@ -493,16 +493,17 @@ There is no Sign Out: the phone holds one node, and Erase is how it is given up 
 
 ### S12. Add Computer: review and Trust This Computer
 
-**Purpose.** The person pastes another computer's pairing code (made by its My Computers' Create
-Pairing Code or by `vox computer pair`); the phone authenticates that computer and shows it, the
-group the pairing makes or joins, and the fixed policy; Trust This Computer approves exactly that
-operation, and the other computer approves it too (IO-17; ADR-035 CT-6–CT-11; ADR-038 FX-2; H-15).
+**Purpose.** The person pastes or scans another computer's pairing code (made by its My
+Computers' Create Pairing Code or by `vox computer pair`); the phone authenticates that computer
+and shows it, the group the pairing makes or joins, and the fixed policy; Trust This Computer
+approves exactly that operation, and the other computer approves it too (IO-17; ADR-035
+CT-6–CT-11; ADR-038 FX-2; H-15, H-37).
 
 ![S12 Add Computer](ios-app-screens/12-add-computer.svg)
 
 | Element | Words | Does | Governs |
 |---|---|---|---|
-| Eyebrow, field | ADD COMPUTER · "Or use a code from your other computer" · field "Pairing code" | Takes a pasted code | IO-17 |
+| Eyebrow, field | ADD COMPUTER · "Or use a code from your other computer" · field "Pairing code" · **Scan** | Takes a pasted code; Scan opens the scanner (S28) | IO-17, IO-23 |
 | Button | Review Computer | Reads the code and authenticates the computer behind it | CT-6, CT-7 |
 | State | This computer is waiting for pairing. | | CT-9 |
 | Eyebrow, identity | COMPUTER TO ADD · its name (studio), its fingerprint, "Installation …" | | CT-7 |
@@ -515,7 +516,7 @@ operation, and the other computer approves it too (IO-17; ADR-035 CT-6–CT-11; 
 | Cancel | **Cancel Pairing** · "Leaving this screen leaves the pairing pending. Cancel Pairing cancels this unused code." | Cancels the pairing here | CT-6 |
 | A code from another group | Authenticated computer in a different group, its identity, "Current group: … Proposed group: …", **Keep Current Group and Close This Review** | Closes the review here | CT-11 |
 | Refusal | the core's sentence, `✕` in `danger` | | E-7 |
-| Scan | none until H-37: its scanner is to hand the code it reads to the same review (`ComputersModel.review(code:)`) | | H-37 |
+| Scan | the scanner (S28) asking for a pairing code: one it reads, checked by the parser a pasted code is reviewed with, fills the field and is reviewed as a pasted code is (`ComputersModel.review(code:)`); anything else is "This QR code is not a pairing code." and the scanner stays open | Reviews the scanned code | H-37 |
 
 **Reused.** `ComputerTrust.swift`'s pairing words. **Adapted.** The Mac's copy-command buttons for
 the other computer's approval are not on the phone.
@@ -585,7 +586,7 @@ five controls of IO-19 (read the transcript is the fifth), and no others (H-19).
 | Older entries | **Earlier entries** at the top | Loads the page before; the current turn is always whole, from its prompt to its end | DR-1.1, IO-19 |
 | History limits | "Earlier steps were removed after 2 days, this room's Session-step retention." · "Earlier activity is not available to this phone: drive was given on 2 Dec." · "Loading…" | | IO-19, SC-2a, SE-5 |
 | Approval card | eyebrow **APPROVAL**, what it asks ("Run: git push origin release/v0.5.0-beta.1"), **Approve** · **Reject**, field "Why (optional, told to the model)" | Approve or reject; the outcome replaces the buttons: "approved here", "rejected here", "answered in the terminal: approved", "answered in Vox by robert-mac: approved", "expired: the session moved on before an answer" | DR-1.4, DR-4, Mac `RequestView` |
-| Question card | eyebrow **QUESTION**, each part's text and its options as buttons; **Send answers** for several parts | Answers | DR-1.5, Mac `RequestView` |
+| Question card | eyebrow **QUESTION**, each part's text and its options as buttons, and under them the field "Or answer in your own words"; **Send answer** once words are typed, **Send answers** for several parts | An option answers a one-part question at once; typed words answer it as Claude Code takes an answer typed under its options | DR-1.5, Mac `RequestView`; free-text answer added while building H-19 |
 | Wait | Sending your answer… | | Mac `RequestView` |
 | Composer | the field "Prompt to codex@studio", **Send**; above it, **Interrupt** | Send types the text into the session as its operator, exactly as typed: a prompt that begins with "/" is sent as typed and the harness may run it as a command; there is no slash-command menu. Interrupt interrupts the turn it is running | DR-1.2, DR-1.3 (Esc only), R9 |
 | Waits | Sending to codex@studio… · Interrupting codex@studio… | | Mac `SessionComposer` |

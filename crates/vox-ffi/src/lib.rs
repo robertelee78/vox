@@ -37,16 +37,15 @@ uniffi::setup_scaffolding!();
 
 mod asks;
 mod chat;
-mod node_drive;
-mod node_sessions;
-
 mod client;
 mod computer;
 mod network;
 mod node_computer;
+mod node_drive;
 mod node_files;
 mod node_read;
 mod node_rooms;
+mod node_sessions;
 mod phone;
 mod reply;
 pub use chat::{RoomPage, ThreadWindow};
@@ -1032,6 +1031,15 @@ impl AppStream {
             .ok()
             .flatten()
     }
+}
+
+/// Whether `text` reads as a computer pairing code, by the parser that previewing a pasted code
+/// reads it with: what a scanned QR code is checked with before Add Computer reviews it (ADR-057
+/// IO-23, H-37).
+#[uniffi::export]
+#[must_use]
+pub fn is_computer_pairing_code(text: String) -> bool {
+    vox_core::node::computer::is_pairing_code(text.trim())
 }
 
 /// Parsed supported copied identity; its name is only a user-editable hint.
