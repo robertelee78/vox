@@ -33,6 +33,9 @@
 //! 8. **A Session that ended refuses a prompt in the product's words**: after the stand-in's
 //!    Session ends, a prompt sent from its screen is said refused, in the node's words, and the
 //!    pane is given nothing.
+//! 9. **An ended Session is read from Ended, read only**: once the tab row no longer lists Session
+//!    B open, the same read offers Ended, and Session B opened from it shows its transcript and no
+//!    prompt field.
 //!
 //! Attribution: the app ending, a refusal or a wrong value on its screen is PRODUCT. A wait the app
 //! does not end within [`TIMEOUT`] with the app running is CANNOT MEASURE (ADR-018 §6), except
@@ -49,15 +52,15 @@
 //! §10 item 2); the tool results written into Session A's transcript after each answer are
 //! apparatus that let the session's node settle the request. Not claims here, with no observation
 //! free of a clock: the screens clearing what they show when the node stops (covered while it is),
-//! the Ended menu and More open Sessions (no Session ends or pages here before the claims need
-//! it), Details, and Session catching-up words (the staging cannot make the node catch up on
-//! demand); they rest on review.
+//! More open Sessions and history pages past the first (more Sessions than a page holds), Details
+//! (a first claim on it read the folded line, and its mutant stayed green), and Session
+//! catching-up words (the staging cannot make the node catch up on demand); they rest on review.
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) the tab leaves out the
 //! waiting mark; (2) Earlier entries keeps none of the page it read; (3) Approve sends a rejection;
 //! (4) Reject drops its reason; (5) the typed answer is not sent, the first option instead;
 //! (6) a prompt beginning with "/" is sent without it; (7) Interrupt sends nothing but a prompt;
-//! (8) a refusal is said as taken.
+//! (8) a refusal is said as taken; (9) Ended lists no Session.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -302,17 +305,6 @@ pub fn a_person_steers_a_session_from_the_phone(
         let first = shows(app, &format!("reply 1 of {REPLIES}"));
         if reached == "session-beginning" && prompt && first {
             eprintln!("(2) Earlier entries reached the Session's opening, its prompt and first reply shown");
-            // (10) Details: the Bash call's step, the first folded step from the opening, shows
-            // its whole output when its Details is opened. Its folded line says the output's first
-            // line only ("Bash: ls → a.txt"), so the second, b.txt, is the Details' alone.
-            app.tap("Details", "(10) the Bash step's Details");
-            let output =
-                app.ask(serde_json::json!({ "do": "labeled", "text": "b.txt", "within": 0 }));
-            assert!(
-                output["ok"] == true,
-                "PRODUCT (10): the Bash step's Details, opened, does not show its output's b.txt"
-            );
-            eprintln!("(10) the Bash step's Details shows {}", output["label"]);
             break;
         }
         // The phone showed the prompt before the replies were written (the staging), so its node
