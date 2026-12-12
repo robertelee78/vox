@@ -18,10 +18,21 @@ use vox_core::node::actor::NodeHandle;
 use vox_core::node::ipc::{IpcClient, Request};
 
 use crate::client::{
-    pull_on, pull_states_on, pulled_in, share_draft, share_on, share_rows, FileShare, OfferPull,
-    PulledFile,
+    pull_on, pull_states_on, pulled_entries, pulled_in, share_draft, share_on, share_rows,
+    FileShare, OfferPull, PulledFile,
 };
 use crate::{digest, failed, VoxError, VoxNode};
+
+/// At most 64 offer entries, each a message id; `too_many` says why more are refused.
+fn offer_entries(
+    entries: &[String],
+    too_many: &str,
+) -> Result<Vec<vox_core::hash::Digest32>, VoxError> {
+    if entries.len() > 64 {
+        return Err(failed(too_many));
+    }
+    entries.iter().map(|s| digest(s, "offer entry")).collect()
+}
 
 /// A connection to `node`'s control requests, answered in this process.
 fn asking(node: &NodeHandle) -> Result<IpcClient, VoxError> {
@@ -128,6 +139,42 @@ impl VoxNode {
             pull_states_on(&mut asking(&node)?, &Request::PullStates { channel_id }).await
         })
         .await
+    }
+
+    /// Where the pulls of the displayed offers `entries` of `room` stand, as
+    /// [`crate::VoxClient::pull_states_for`] reads them: at most 64 a call, each whole.
+    ///
+    /// # Errors
+    /// Malformed ids, more than 64 entries, or the node's refusal.
+    pub async fn pull_states_for(
+        &self,
+        room: String,
+        entries: Vec<String>,
+    ) -> Result<Vec<OfferPull>, VoxError> {
+        let req = Request::PullStatesFor {
+            channel_id: digest(&room, "room id")?,
+            entries: offer_entries(&entries, "read at most 64 pull states at a time")?,
+        };
+        let node = self.node()?;
+        self.on_node(async move { pull_states_on(&mut asking(&node)?, &req).await })
+            .await
+    }
+
+    /// The verified copies this node holds of the displayed offers `entries` of `room`, as
+    /// [`crate::VoxClient::pulled_for`] reads them: at most 64 a call.
+    ///
+    /// # Errors
+    /// Malformed ids, or more than 64 entries.
+    pub async fn pulled_for(
+        &self,
+        room: String,
+        entries: Vec<String>,
+    ) -> Result<Vec<PulledFile>, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let entries = offer_entries(&entries, "read at most 64 saved copies at a time")?;
+        let node = self.node()?;
+        self.on_node(async move { Ok(pulled_entries(node.paths(), channel_id, &entries)) })
+            .await
     }
 
     /// What this node pulled in `room` and verified, oldest first, each where it landed in the

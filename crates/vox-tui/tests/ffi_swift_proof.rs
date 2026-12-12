@@ -222,6 +222,8 @@ mod chat;
 mod computers;
 #[path = "phone_app/delivery.rs"]
 mod delivery;
+#[path = "phone_app/files.rs"]
+mod files;
 #[path = "phone_app/qr.rs"]
 mod qr;
 // The port forwards the iOS journey moves its node between, and what they are built on.
@@ -6417,6 +6419,15 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     let chat = delivery::a_post_waits_for_a_member_and_the_app_says_how(&mut app, chat, &again);
     // ADR-057 H-8: read an ask and answer it (`phone_app/asks.rs`).
     asks::a_person_answers_an_ask(&mut app, &chat, &again);
+
+    // ADR-057 H-29: share a file from the phone, and pull and open a file and an image a member
+    // shared (`phone_app/files.rs`).
+    files::a_person_shares_and_opens_files(&mut app, &chat, &again, &sim, tmp.path());
+    // H-29's leg ends on the room's screen; H-33's starts on Rooms.
+    app.on(
+        serde_json::json!({ "do": "back" }),
+        "H-29 to H-33: back to Rooms",
+    );
 
     // ADR-057 H-33: the fingerprint's QR code, and a room link and a fingerprint scanned
     // (`phone_app/qr.rs`), against this journey's first daemon.
