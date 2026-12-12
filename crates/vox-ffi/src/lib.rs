@@ -325,7 +325,7 @@ impl VoxNode {
     /// held open when it last stopped opens again with no passphrase asked (ADR-010 AR-25); a
     /// room closed on purpose stays closed until [`Self::open_room`] (AR-26).
     ///
-    /// The node started is the one `data_dir` holds ([`phone::node_on_disk`]), or `default` in a
+    /// The node started is the one `data_dir` holds (`phone::node_on_disk`), or `default` in a
     /// directory that holds none; the iPhone's node is made by name with [`Self::make`].
     ///
     /// The iOS app starts it through `VoxNodeProfile.start` (`swift/VoxNodeProfile.swift`), which

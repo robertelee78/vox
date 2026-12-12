@@ -167,7 +167,7 @@ fn mark_incomplete<A>(entry: &mut Entry<A>) {
 
 /// `rows` (author, body), one Session's entries in order, as entries: the parts of a split entry
 /// joined by (author, kind, ref, occurrence). A body that is not a JSON object is skipped. A split
-/// entry whose parts are not all there, in order, is marked incomplete ([`mark_incomplete`]),
+/// entry whose parts are not all there, in order, is marked incomplete (`mark_incomplete`),
 /// whichever harness wrote it: never shown as if whole, starting mid-way or stopping short.
 #[must_use]
 pub fn join<'a, A: Ord + Clone + 'a>(

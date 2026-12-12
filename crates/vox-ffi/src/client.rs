@@ -6477,7 +6477,7 @@ impl VoxClient {
         self.session_page_read(room, node, session_id, None).await
     }
 
-    /// The page of the Session's entries before `before` (an [`FfiSessionRead::before`]), read as
+    /// The page of the Session's entries before `before` (an `FfiSessionRead::before`), read as
     /// [`VoxClient::session_read`] reads the newest (ADR-034 FR-4): for the app to load when the
     /// person scrolls up to it.
     ///

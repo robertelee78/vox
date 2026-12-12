@@ -1047,7 +1047,7 @@ pub struct RoomNotice {
     pub created_millis: u64,
     /// What they did, without who: `renamed the room to family`.
     pub what: String,
-    /// The newest timeline row before it in the room's order ([`Dag::order_key`]), where a
+    /// The newest timeline row before it in the room's order ([`Dag::order_keys`]), where a
     /// client draws it: `None` before every row. Its time claims seconds only, so a client that
     /// placed it by time put it above a message sent earlier in the same second.
     pub after: Option<Digest32>,
@@ -5304,8 +5304,7 @@ impl ChannelState {
     /// Derived from the consent set on the log and the delivery ledger, never stored:
     /// a revoked member drops out because the log says so, not because a cached list
     /// was updated. A consenter with no ledger row counts as owed; re-delivering a
-    /// generation it already holds is ignored by
-    /// [`ChannelState::accept_skdm`], so the safe direction is to send.
+    /// generation it already holds is ignored, so the safe direction is to send.
     pub fn owed_rekeys(&self, store: &Store, after: Option<Digest32>) -> Result<GovernanceTargets> {
         if self.poisoned.get() {
             return Err(self.save_failure());
@@ -6217,7 +6216,7 @@ impl ChannelState {
     }
 
     /// The message retention this node applies to the room now (`0` is forever): the one its
-    /// saved projection record names ([`Self::lifetimes_in_force`]).
+    /// saved projection record names (`Self::lifetimes_in_force`).
     #[must_use]
     pub fn effective_retention(&self) -> u64 {
         self.lifetimes_in_force()[0]
@@ -6229,7 +6228,7 @@ impl ChannelState {
     }
 
     /// The Session-step retention this node applies to the room now (see
-    /// [`Self::lifetimes_in_force`]).
+    /// `Self::lifetimes_in_force`).
     pub fn effective_step_retention(&self) -> u64 {
         self.lifetimes_in_force()[1]
     }
@@ -7284,7 +7283,7 @@ impl ChannelState {
         Ok(out)
     }
 
-    /// [`Self::read_by`] for this identity's own newest [`READ_BY_SHOWN`] messages here, those
+    /// `Self::read_by` for this identity's own newest [`READ_BY_SHOWN`] messages here, those
     /// anyone is known to have read, oldest first: what a client shows under each message it sent
     /// (ADR-028 R-6).
     pub fn read_by_own(&self, store: &Store) -> Result<Vec<(Digest32, Vec<Digest32>)>> {
