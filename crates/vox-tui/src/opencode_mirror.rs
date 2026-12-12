@@ -350,15 +350,18 @@ impl Follow {
                         self.fail("OpenCode did not answer a control within 30 seconds; its outcome is unknown, do not assume it is safe to repeat").await;
                         break;
                     }
-                    // At most 64 exact waiters examined and one answer sent per turn.
-                    if let Some((id, given)) = self.take_answer() {
-                        let Some(call) = self.answer_call(&id, given) else {
-                            self.fail("an accepted answer could not enter the bounded control queue; it was not sent to OpenCode").await;
-                            break;
-                        };
-                        if !Self::write(&mut write, &call).await {
-                            self.fail("an answer write failed; its outcome is unknown").await;
-                            break;
+                    // At most 64 exact waiters examined and one answer sent per turn. While every
+                    // control slot is held, an answer stays in its waiter until a result frees one.
+                    if self.calls.len() < MAX_COMMANDS {
+                        if let Some((id, given)) = self.take_answer() {
+                            let Some(call) = self.answer_call(&id, given) else {
+                                self.fail("an accepted answer could not enter the bounded control queue; it was not sent to OpenCode").await;
+                                break;
+                            };
+                            if !Self::write(&mut write, &call).await {
+                                self.fail("an answer write failed; its outcome is unknown").await;
+                                break;
+                            }
                         }
                     }
                 },

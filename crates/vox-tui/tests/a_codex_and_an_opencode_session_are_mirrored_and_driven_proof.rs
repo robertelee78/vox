@@ -40,6 +40,8 @@
 //! also bounded before handoff. OpenCode exercises oversized rejection reasons and recovery.
 //! Both native harnesses keep 64 small approvals waiting together; the 64th and the first
 //! still reach their own native requests when approved from the Session.
+//! While a busy OpenCode holds all 32 of Vox's controls unanswered (#1742), an approval handed
+//! to the session waits for a free control and then reaches OpenCode; it is not lost.
 //!
 //! Between 4 and 5, Codex renames S1's thread (`thread/name/updated`): Session S1 reads the new
 //! name with no message posted (ADR-029 MD-1). The OpenCode session is titled before Vox follows
@@ -1267,6 +1269,101 @@ fn an_opencode_session_is_mirrored_and_driven() {
         host.event(json!({"type": "permission.replied", "data": {
             "sessionID": OC, "requestID": request, "reply": "once"}}));
     }
+
+    // #1742: OpenCode holds every control unanswered, and 33 typed controls fill the plugin's 32
+    // control slots, so the one left over is refused. They are typed at the session's own node,
+    // as its operator can: a remote driver's app streams to one peer are bounded below 32. An
+    // approval handed over then must wait for a free slot and reach OpenCode, not be lost.
+    host.ask("hold", within);
+    let queued = "queue-1742";
+    host.event(json!({"type": "permission.asked", "data": {
+        "sessionID": OC, "id": queued, "action": "bash", "resources": ["1742-output"]}}));
+    w.read_until(OC, queued, within);
+    let (typed_tx, typed) = std::sync::mpsc::channel();
+    for i in 1..=33 {
+        let text = format!("queued control {i}");
+        let mut c = w.command(OPENCODE, &["room", "session", &w.room, OC, "--say", &text]);
+        let tx = typed_tx.clone();
+        std::thread::spawn(move || {
+            let said = c.output().map(|o| {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                (o.status.success(), text)
+            });
+            let _ = tx.send(said);
+        });
+    }
+    drop(typed_tx);
+    let said_typed = |what: &str| match typed.recv_timeout(within) {
+        Ok(Ok(said)) => said,
+        Ok(Err(e)) => panic!("APPARATUS: a typed control's `vox` could not run: {e}"),
+        Err(e) => panic!(
+            "CANNOT MEASURE: no typed control's `vox` finished {what} within {within:?}: {e}"
+        ),
+    };
+    let (ok, said) = said_typed("while OpenCode held its controls");
+    println!("[proof] #1742 the 33rd typed control: {}", said.trim());
+    assert!(
+        !ok && said.contains("32 unanswered controls"),
+        "APPARATUS (staging): the first typed control to finish while OpenCode held every \
+         control must be the 33rd, refused for the 32 unanswered; it said: {said}"
+    );
+    let (ok, said) = w.drive(PERSON, OC, &["--approve", queued]);
+    println!(
+        "[proof] #1742 person --approve {queued} with every control held: {}",
+        said.trim()
+    );
+    assert!(
+        ok && said.contains("handed to the session"),
+        "PRODUCT: approving {queued} while OpenCode's controls are full must be handed to the \
+         session; `vox room session --approve` said: {said}"
+    );
+    // The mirror looks for answers four times a second; let it look while every slot is held.
+    std::thread::sleep(Duration::from_secs(1));
+    host.ask("release", within);
+    let deadline = Instant::now() + within;
+    let reply = loop {
+        let calls = host.ask("calls 0 0", within)["calls"].clone();
+        if let Some(reply) = calls
+            .as_array()
+            .expect("APPARATUS: host calls array")
+            .iter()
+            .find(|c| c["method"] == "permission.reply" && c["input"]["requestID"] == queued)
+        {
+            break reply.clone();
+        }
+        let (_, plain, err) = w.vox(PERSON, &["room", "session", &w.room, OC], None);
+        assert!(
+            !plain.contains("observation stopped"),
+            "PRODUCT: the approval of {queued}, handed to the session while OpenCode held 32 \
+             controls, must wait for a free control and reach OpenCode; instead observation \
+             stopped and it never did; `vox room session` said:\n{plain}{err}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "CANNOT MEASURE: within {within:?} of the release, the approval of {queued} did not \
+             reach OpenCode and observation did not stop; `vox room session` said:\n{plain}{err}"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    println!("[proof] #1742 the approval reached OpenCode after the held controls: {reply}");
+    assert!(
+        reply["input"]["sessionID"] == OC && reply["input"]["decision"] == "once",
+        "PRODUCT: {queued} must receive the approval on its own session; OpenCode got {reply}"
+    );
+    for _ in 0..32 {
+        let (ok, said) = said_typed("after OpenCode answered its held controls");
+        assert!(
+            ok && said.contains("typed"),
+            "PRODUCT: each of the 32 held typed controls must be typed once OpenCode answers; \
+             one said: {said}"
+        );
+    }
+    host.event(json!({"type": "permission.replied", "data": {
+        "sessionID": OC, "requestID": queued, "reply": "once"}}));
 
     // ---- (5) `opencode run`: headless, so no Session (ADR-029 SE-1) ----
     // The same shipped plugin, hosted as `opencode run` loads it: OpenCode 1.18.35's own argv

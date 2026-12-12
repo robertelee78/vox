@@ -26,6 +26,10 @@
 //   calls <secs> <n>
 //                 wait until the plugin has made at least <n> calls on OpenCode's session
 //                 domain, and answer all of them: `{"kind":"calls","calls":[{method,input}…]}`
+//   hold          from now on, OpenCode takes each call but does not answer it yet, as a busy
+//                 OpenCode can do: `{"kind":"hold"}`
+//   release       answer the held calls, and every later call at once again:
+//                 `{"kind":"release","released":n}`
 //
 // Anything the host itself cannot do is `{"kind":"apparatus","error":…}`.
 
@@ -92,9 +96,13 @@ const register = (domain) => async (name, callback) => {
   hooks[domain + "." + name] = callback
   return { dispose: () => { delete hooks[domain + "." + name] } }
 }
+// Calls taken while held (`hold`): each resolves when `release` answers it.
+let holding = false
+const held = []
 const note = (method, input) => {
   calls.push({ method, input: JSON.parse(JSON.stringify(input ?? {})) })
   if (callWaiting) callWaiting()
+  if (holding) return new Promise((resolve) => held.push(() => resolve({})))
   return Promise.resolve({})
 }
 const ctx = {
@@ -228,6 +236,14 @@ for await (const line of lines) {
         callWaiting = null
       }
       say({ kind: "calls", calls })
+    } else if (cmd === "hold") {
+      holding = true
+      say({ kind: "hold" })
+    } else if (cmd === "release") {
+      holding = false
+      const released = held.splice(0)
+      for (const answer of released) answer()
+      say({ kind: "release", released: released.length })
     } else {
       say({ kind: "apparatus", error: "unknown command " + JSON.stringify(cmd) })
     }
