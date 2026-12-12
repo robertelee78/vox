@@ -31,6 +31,15 @@ struct ThreadScreen: View {
     let room: String
     /// The thread's start, in General.
     let root: String
+    /// The id of the ask being answered here (S7, H-8), from its card's Answer in General: the
+    /// answer composer, not the reply composer.
+    var answering = ""
+    /// The ask in this thread the person chose to answer here, in place (H-8).
+    @State private var picked: String?
+    /// The answers sent from here, as the node holds them, in the order sent: each shown after the
+    /// replies read until a window read holds it (H-8), no reading on through the thread to find it.
+    @State private var sent: [RoomMessage] = []
+    @Environment(\.dismiss) private var dismiss
     @State private var start: RoomMessage?
     /// The windows read, oldest first.
     @State private var replies: [RoomMessage] = []
@@ -42,7 +51,14 @@ struct ThreadScreen: View {
     /// A Later replies read is under way: another waits for it.
     @State private var loadingLater = false
 
-    private var rows: [RoomMessage] { (start.map { [$0] } ?? []) + replies }
+    private var rows: [RoomMessage] { (start.map { [$0] } ?? []) + shownReplies }
+    /// The replies read, and the answers sent from here that no window read holds yet (H-8).
+    private var shownReplies: [RoomMessage] {
+        let read = Set(replies.map(\.id))
+        return replies + sent.filter { !read.contains($0.id) }
+    }
+    /// The ask being answered on this screen, if any (H-8).
+    private var asking: String? { picked ?? (answering.isEmpty ? nil : answering) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -52,7 +68,7 @@ struct ThreadScreen: View {
                         row(start)
                         Hairline()
                     }
-                    ForEach(replies, id: \.id) { row($0) }
+                    ForEach(shownReplies, id: \.id) { row($0) }
                     if later != nil {
                         Button("Later replies") { Task { await readLater() } }
                             .disabled(loadingLater)
@@ -62,12 +78,27 @@ struct ThreadScreen: View {
                         StateMark(kind: .danger, words: failure).accessibilityIdentifier("thread-failure")
                     }
                 }
+                .environment(\.heldRoom, HeldRoom(id: room, messages: rows, answering: asking ?? "",
+                                                  answer: { picked = $0 }))
                 .padding(Space.s16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.bottom)
             .marksSeen(phone: phone, room: room, rows: rows)
-            Composer(phone: phone, room: room, name: "thread", re: root)
+            if let asking {
+                AnswerComposer(phone: phone, room: room, ask: asking,
+                               asker: rows.first { $0.id == asking }?.writer(me: phone.fingerprint),
+                               sent: { posted in
+                                   if let posted, !sent.contains(where: { $0.id == posted.id }) {
+                                       sent.append(posted)
+                                   }
+                               },
+                               // In place, cancelling gives the thread its reply composer back; the
+                               // thread opened from General to answer is left.
+                               cancel: { if picked != nil { picked = nil } else { dismiss() } })
+            } else {
+                Composer(phone: phone, room: room, name: "thread", re: root)
+            }
         }
         .contentSurface()
         .navigationTitle("Thread")
@@ -88,6 +119,7 @@ struct ThreadScreen: View {
             instance = Data()
             footers = [:]
             failure = nil
+            sent = []
         }
     }
 

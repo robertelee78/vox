@@ -20,6 +20,7 @@ struct MessageRow: View {
 
     var body: some View {
         switch message.kind {
+        case "ask": AskCard(message: message, me: phone.fingerprint)
         // A share's announcement: its card (S26).
         case _ where message.file != nil && !message.owed:
             FileCard(phone: phone, room: room, message: message, file: message.file!, pulled: pulled,

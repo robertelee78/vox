@@ -2,7 +2,8 @@
 //! image a member shared** (IO-20; ADR-028 §5, F-1–F-11; screen S26 of
 //! `docs/design/ios-app-screens.md`): one leg of the iPhone app's journey, driven through the app's
 //! screen, against the real scratch `vox daemon` of the chat leg ([`super::chat`]), whose room the
-//! phone has joined and whose node each trusts. The journey calls it after the chat leg.
+//! phone has joined and whose node each trusts. The journey calls it after the asks leg
+//! ([`super::asks`]), with the app on Rooms.
 //!
 //! What must hold, each a claim with its own assertion:
 //!
@@ -69,8 +70,8 @@ pub fn a_person_shares_and_opens_files(
     let d = &joined.daemon;
     let room = &joined.room;
     let full = full_id(d, room);
-    // The room opened afresh: its newest messages at the bottom, where the cards arrive.
-    app.act("back");
+    // From Rooms, where the asks leg ends: the room opened afresh, its newest messages at the
+    // bottom, where the cards arrive.
     app.tap(&format!("room-{full}"), "files: the room");
     app.see("composer-field", "files: the room");
 
