@@ -7,7 +7,7 @@
 # fmt, clippy -D warnings, the debug suite, rustdoc -D warnings, and the release `--ignored`
 # suite, with no gap accepted. And it checks **the CI run on this commit** passed, with every job
 # inside two-thirds of its `timeout-minutes` (V210-14, #187). release.yml publishes only a commit
-# whose CI passed on main (#186), or hotfix/v0.4.44 for v0.4.44 only (ADR-058 HF-2); this
+# whose CI passed on main (#186), or the explicit v0.4.44/v0.4.45 hotfix branch (ADR-058 HF-2/HF-4); this
 # refuses earlier, and says which job is near its limit.
 #
 # **The optional proofs do not run here** (decider, 2026-10-01: "Fully optional"): the live-model
@@ -74,7 +74,7 @@ import json, re, subprocess, sys
 from datetime import datetime
 head, tag = sys.argv[1:3]
 repo = "robertelee78/vox"
-branch = "hotfix/v0.4.44" if tag == "v0.4.44" else "main"
+branch = {"v0.4.44": "hotfix/v0.4.44", "v0.4.45": "hotfix/v0.4.45"}.get(tag, "main")
 def gh(*a):
     return json.loads(subprocess.check_output(["gh", *a], text=True))
 runs = gh("api", f"repos/{repo}/actions/workflows/ci.yml/runs", "--method", "GET",
