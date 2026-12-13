@@ -226,6 +226,8 @@ mod delivery;
 mod files;
 #[path = "phone_app/qr.rs"]
 mod qr;
+#[path = "phone_app/room_menu.rs"]
+mod room_menu;
 #[path = "phone_app/sessions.rs"]
 mod sessions;
 // The port forwards the iOS journey moves its node between, and what they are built on.
@@ -6668,8 +6670,19 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     asks::a_person_answers_an_ask(&mut app, &chat, &again);
     // ADR-057 H-19: the Sessions waiting on the person, a transcript, and the five controls, in
     // the chat leg's room (`phone_app/sessions.rs`). It starts and ends on Rooms, where H-8's leg
-    // leaves the app and H-29's starts.
+    // leaves the app.
     sessions::a_person_steers_a_session_from_the_phone(&mut app, &chat, &again, tmp.path());
+    // ADR-057 H-31: create a room and use the Room menu (`phone_app/room_menu.rs`). It starts and
+    // ends on Rooms, where H-19's leg leaves the app and H-29's starts.
+    let mut chat = chat;
+    room_menu::a_person_creates_a_room_and_uses_its_menu(
+        &mut app,
+        &sim,
+        &again,
+        "new identity",
+        &mut chat,
+        tmp.path(),
+    );
 
     // ADR-057 H-29: share a file from the phone, and pull and open a file and an image a member
     // shared (`phone_app/files.rs`).
@@ -6691,6 +6704,59 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         &watch,
         &again,
         &sim.udid,
+        tmp.path(),
+    );
+}
+
+/// ADR-057 H-31 (#1656) — **the Room menu leg alone** (`phone_app/room_menu.rs`): the iPhone app
+/// built from this commit makes its node at first run, as the journey above does, and goes
+/// straight to the Room menu leg against a real scratch `vox daemon` that trusts the phone, as H-7
+/// leaves it. It holds no claim of its own: its verdicts are the leg's. It exists so the leg (and
+/// each of its mutants) runs without the erase, lock and history steps of the journey before it.
+#[test]
+#[ignore = "builds the simulator xcframework and the iPhone app, makes and boots a simulator of its own, runs a real daemon and anchor, drives the app with XCUITest; run on macOS by hand"]
+fn the_iphone_app_creates_a_room_and_uses_its_menu() {
+    assert!(
+        !mac_locked(),
+        "CANNOT MEASURE (precondition unmet): the simulator takes Complete protection from the \
+         Mac's keybag and the Mac is locked"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let xctestrun = phone_app(&tmp.path().join("build"));
+    let sim = Simulator::new();
+    watchdog::arm();
+    let d = Daemon {
+        data: tmp.path().join("menu-daemon/data"),
+        cfg: tmp.path().join("menu-daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let daemon_fp = d.id();
+    let (process, _said) = d.start("daemon identity\n");
+    let mut app = PhoneApp::drive(&xctestrun, &sim, &tmp.path().join("xcodebuild-test.log"));
+    app.act("launch");
+    app.type_in("new-node-passphrase", "phone identity", "first run");
+    app.type_in("new-node-passphrase-again", "phone identity", "first run");
+    app.tap("new-node-make", "first run");
+    let fp: String = app
+        .see("fingerprint", "the node made")
+        .split_whitespace()
+        .collect();
+    app.tap("node-ready-continue", "the node made");
+    app.see("rooms-empty", "the node made");
+    // The phone and the daemon trust each other, as H-7's leg leaves them.
+    room_menu::trusting_each_other(&mut app, &d, &fp, &daemon_fp, "phone identity");
+    let mut joined = chat::Joined {
+        daemon: d,
+        process,
+        room: String::new(),
+        daemon_fp,
+    };
+    room_menu::a_person_creates_a_room_and_uses_its_menu(
+        &mut app,
+        &sim,
+        &fp,
+        "phone identity",
+        &mut joined,
         tmp.path(),
     );
 }
