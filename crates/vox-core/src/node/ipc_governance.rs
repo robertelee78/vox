@@ -150,12 +150,14 @@ pub(super) fn put_page(e: &mut Encoder, p: &Page) {
             target,
             admin,
             revision,
+            scope,
         } => {
-            e.array(4)
+            e.array(5)
                 .uint(6)
                 .bytes(target)
                 .uint(u64::from(*admin))
-                .uint(*revision);
+                .uint(*revision)
+                .uint(*scope);
         }
         Page::Service { share, revision } => {
             e.array(3).uint(4).array(usize::from(share.is_some()));
@@ -245,7 +247,7 @@ pub(super) fn put_page(e: &mut Encoder, p: &Page) {
 pub(super) fn page(d: &mut Decoder<'_>) -> Result<Page> {
     let arity = d.array()?;
     Ok(match (d.uint()?, arity) {
-        (6, 4) => {
+        (6, 5) => {
             let target = digest(d)?;
             let admin = match d.uint()? {
                 0 => false,
@@ -256,6 +258,7 @@ pub(super) fn page(d: &mut Decoder<'_>) -> Result<Page> {
                 target,
                 admin,
                 revision: d.uint()?,
+                scope: d.uint()?,
             }
         }
         (4, 3) => {

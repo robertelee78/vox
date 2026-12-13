@@ -459,15 +459,53 @@ impl ChannelState {
         if std::env::var("VOX_TEST_FX62_MUTANT").as_deref() == Ok("nonadmin-remove") {
             return Ok(());
         }
+        self.member_removal_authority(&view, issuer, &root, now)
+    }
+
+    /// Whether `issuer` may remove members under `view`, as an issued removal is judged:
+    /// a current member (or the creator) with policy authority and a certificate without expiry.
+    fn member_removal_authority(
+        &self,
+        view: &View<'_>,
+        issuer: &Digest32,
+        root: &Digest32,
+        now: crate::time::Ms,
+    ) -> Result<()> {
         if view.is_member_removed(issuer)?
-            || (*issuer != root && !self.is_member(issuer))
-            || !self.with_semantic_facts(now.get(), |facts| facts.grants_policy(issuer, &root))?
+            || (issuer != root && !self.is_member(issuer))
+            || !self.with_semantic_facts(now.get(), |facts| facts.grants_policy(issuer, root))?
         {
             return Err(crate::error::Error::Profile(
                 "room policy authority required",
             ));
         }
         view.require_member_removal_certificate(issuer)
+    }
+
+    /// What a computer removal reviews of this room (ADR-043 CJ-10), from one checked fold: its
+    /// current members, the authority generation (every admin certificate, revocation, member
+    /// removal and readmission, and expiry advances it), and whether `issuer` may evict.
+    /// Consents, shares and presence leave it as it is.
+    fn removal_scope(&self, store: &Store, issuer: &Digest32, now: crate::time::Ms) -> Result<u64> {
+        let root = self.genesis.creator_pubkey().fingerprint();
+        let view = self.checked_governance(store, now.get())?;
+        let mut members = Vec::new();
+        for member in self.members() {
+            if !view.is_member_removed(&member)? {
+                members.extend_from_slice(&member);
+            }
+        }
+        let evicts = self
+            .member_removal_authority(&view, issuer, &root, now)
+            .is_ok();
+        let stamp = crate::hash::sha256_concat(&[
+            &members,
+            &view.authority_generation().to_be_bytes(),
+            &[u8::from(evicts)],
+        ]);
+        let mut head = [0u8; 8];
+        head.copy_from_slice(&stamp[..8]);
+        Ok(u64::from_be_bytes(head))
     }
 
     /// Return every validated removal of this identity, sorted by log entry hash.
@@ -680,6 +718,7 @@ impl ChannelState {
                 target,
                 admin: self.is_admin(store, &target, crate::time::Ms(self.now_hint))?,
                 revision,
+                scope: self.removal_scope(store, &target, crate::time::Ms(self.now_hint))?,
             },
             Query::Service { host, selector } => Page::Service {
                 share: self.shared_service(store, &host, &selector)?,

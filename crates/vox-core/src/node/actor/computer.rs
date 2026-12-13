@@ -507,19 +507,18 @@ impl NodeHandle {
                     ),
                 )
                 .await?;
+            // CJ-10's reviewed roster and authority, from the same checked fold as `admin`: not
+            // the governance display revision, which consents and shares advance too (#1767).
             let crate::node::channel::history::Reply::Governance(
-                crate::node::api::GovernancePage::Admin { admin, .. },
+                crate::node::api::GovernancePage::Admin {
+                    admin,
+                    scope: revision,
+                    ..
+                },
             ) = answer
             else {
                 return Err("room authority query did not answer".into());
             };
-            // CJ-10's reviewed roster head: the room's members. Not the governance display
-            // revision, which consents and shares advance too (#1767); the authority to evict
-            // is reviewed as the acting node below.
-            let roster = crate::hash::sha256(&room.members.concat());
-            let mut head = [0u8; 8];
-            head.copy_from_slice(&roster[..8]);
-            let revision = u64::from_be_bytes(head);
             for member in members {
                 rows.push(crate::node::computer::RemovalRoom {
                     room: room.channel_id,
