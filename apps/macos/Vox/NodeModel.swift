@@ -1453,6 +1453,12 @@ final class NodeModel: ObservableObject {
                 } else {
                     await self.readFacts()
                 }
+                // Held again from this loop only, never from the observer's callback: holding
+                // the node again stops that observer. A few tries, then Try Again (#1761).
+                if self.holdAgainWanted, self.holdAgainTries < 3 {
+                    self.holdAgainTries += 1
+                    await AppModel.shared.holdAgain(self)
+                }
                 guard self.daemonReachable else { continue }
                 await self.readWaiting()
                 if self.showingSession {
@@ -1858,7 +1864,22 @@ final class NodeModel: ObservableObject {
 
     func refreshMachineState() async { await readFacts() }
 
+    /// Try Again in the node-stopped notice: read again, then hold the node again when the
+    /// daemon lists it as this window's identity, attached and Ready (#1761).
+    func tryAgain() async {
+        await readFacts()
+        if holdAgainWanted { await AppModel.shared.holdAgain(self) }
+    }
+
+    /// Holding the node again failed: said in the node-stopped notice (ADR-034 WT-3).
+    func holdAgainFailed(_ said: String) { ended = said }
+
     private var observationNeedsRestart = false
+    /// The daemon lists this window's node attached and Ready as the same identity, yet this
+    /// client's hold on it failed: the daemon was restarted under the window (#1761).
+    private(set) var holdAgainWanted = false
+    /// The follow loop's tries to hold it again since it last read the node; bounded.
+    private var holdAgainTries = 0
 
     /// Account-wide pairing readback must not hold up room history or event consumption.
     /// Its own daemon connection is single-flight; an obsolete observation cannot publish.
@@ -1942,6 +1963,7 @@ final class NodeModel: ObservableObject {
                 individualTrustReads = [:]
                 observationNeedsRestart = true
                 ended = sentence(error)
+                holdAgainWanted = listedNode?.status == "Ready" && listedNode?.fingerprint == me
                 nodeObservationEpoch = UUID()
                 threadDisplayRevision = nil
                 invalidateRoomAnchorState(preservingSnapshot: true)
@@ -1957,6 +1979,8 @@ final class NodeModel: ObservableObject {
                 return
             }
             guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
+            holdAgainWanted = false
+            holdAgainTries = 0
             finishControlRead(request)
             daemonReachable = true
             // Both public daemon and held-node reads succeeded for this observation epoch.

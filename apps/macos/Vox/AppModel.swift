@@ -615,6 +615,35 @@ final class AppModel: ObservableObject {
         phase = .welcome(said: nil)
     }
 
+    /// Hold this window's node again after the daemon let go of the app's attachment: the daemon
+    /// was restarted under the window (#1761, ADR-034 WT-5). Asking nothing, and only while the
+    /// window acts as it, only as the same identity, only when the daemon lists it attached and
+    /// Ready: a Locked or detached node, a node the person detached or is acting on, and another
+    /// identity under its name are never held here. Yields to any request the person starts.
+    func holdAgain(_ shown: NodeModel) async {
+        guard let client, self.node === shown, !nodeActionInProgress, attachNodeAsk == nil,
+              case let .attached(name, fingerprint) = phase,
+              name == shown.node, fingerprint == shown.me else { return }
+        let generation = nodeRequestGeneration
+        nodeActionInProgress = true
+        defer { nodeActionInProgress = false }
+        do {
+            let current = try await client.nodes()
+            guard ownsNodeRequest(client, generation), self.node === shown else { return }
+            guard let listed = current.first(where: { $0.name == name }), listed.state == "attached",
+                  listed.status == "Ready", listed.fingerprint == fingerprint else { return }
+            try await client.holdAgain(node: name, fingerprint: fingerprint)
+            guard ownsNodeRequest(client, generation), self.node === shown else { return }
+            _ = try await shown.resumeAfterUnlock { [weak self, weak shown] in
+                guard let self, let shown else { return false }
+                return self.ownsNodeRequest(client, generation) && self.node === shown
+            }
+        } catch {
+            guard ownsNodeRequest(client, generation), self.node === shown else { return }
+            shown.holdAgainFailed(sentence(error))
+        }
+    }
+
     /// Attach again the node this window was opened with, after Detach (E-4): at once if it needs
     /// no passphrase, else its passphrase is asked for.
     func attachAgain() async {

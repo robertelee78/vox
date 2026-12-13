@@ -2507,7 +2507,7 @@ private struct NodeStopped: View {
                         .accessibilityIdentifier("node-stopped-attach")
                 }
             } else {
-                Button("Try Again") { Task { await model.refreshMachineState() } }
+                Button("Try Again") { Task { await model.tryAgain() } }
                     .accessibilityIdentifier("node-stopped-start-over")
             }
         }

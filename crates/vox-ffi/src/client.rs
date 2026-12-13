@@ -3820,6 +3820,42 @@ impl VoxClient {
         }
     }
 
+    /// Hold the node `at` names on a new connection, as this client's one held node; its
+    /// fingerprint. `let_go_first`: the node held before is let go before the new connection
+    /// opens, so a switch never holds two; otherwise only once the new connection holds.
+    async fn hold(&self, at: NodeSocket, let_go_first: bool) -> Result<String, VoxError> {
+        let name = at.using.node.clone();
+        let held = Arc::clone(&self.held);
+        let following = Arc::clone(&self.following);
+        let socket = self.socket.clone();
+        self.on_rt(async move {
+            let mut slot = held.lock().await;
+            stop_follow(&following);
+            if let_go_first {
+                *slot = None;
+            }
+            let client = IpcClient::open_at(&at)
+                .await
+                .map_err(|e| attach_said(&socket, &name, e))?
+                .with_answer_bound(REQUEST_WITHIN);
+            let attachment = client
+                .attachment()
+                .ok_or_else(|| failed("the daemon did not identify the app's node attachment"))?;
+            let at = at.for_attachment(attachment, false);
+            let me = client.me().map(|f| b32_encode(&f)).unwrap_or_default();
+            *slot = Some(Held {
+                attachment: Arc::new(()),
+                node: name,
+                client,
+                at,
+                forwards: HashMap::new(),
+                lans: HashMap::new(),
+            });
+            Ok(me)
+        })
+        .await
+    }
+
     async fn daemon(&self, req: DaemonRequest) -> Result<DaemonFrame, VoxError> {
         // Only Nodes is classified here as an authoritative read; other requests may mutate.
         let read_only = matches!(&req, DaemonRequest::Nodes);
@@ -4636,7 +4672,7 @@ impl VoxClient {
         let at = NodeSocket {
             path: self.socket.clone(),
             using: UseNode {
-                node: name.clone(),
+                node: name,
                 attach: AttachMode::Hold,
                 passphrase: passphrase.as_ref().map(|p| p.copy()),
                 anchors: Vec::new(),
@@ -4645,34 +4681,36 @@ impl VoxClient {
             expected_identity: None,
             connector: None,
         };
-        let held = Arc::clone(&self.held);
-        let following = Arc::clone(&self.following);
-        let socket = self.socket.clone();
-        self.on_rt(async move {
-            let mut slot = held.lock().await;
-            stop_follow(&following);
-            // The node held before is let go first, so a switch never holds two.
-            *slot = None;
-            let client = IpcClient::open_at(&at)
-                .await
-                .map_err(|e| attach_said(&socket, &name, e))?
-                .with_answer_bound(REQUEST_WITHIN);
-            let attachment = client
-                .attachment()
-                .ok_or_else(|| failed("the daemon did not identify the app's node attachment"))?;
-            let at = at.for_attachment(attachment, false);
-            let me = client.me().map(|f| b32_encode(&f)).unwrap_or_default();
-            *slot = Some(Held {
-                attachment: Arc::new(()),
+        self.hold(at, true).await
+    }
+
+    /// Hold `node` again as the same identity, `fingerprint`, after the daemon let go of this
+    /// client's attachment to it: the daemon was restarted under the app (#1761, ADR-034 WT-5).
+    /// No passphrase is sent, so a Locked node stays Locked, and the daemon must answer as
+    /// `fingerprint` before any node request, so another identity under the same name is never
+    /// held as this one. The new connection holds the node before the old one is let go, so a
+    /// node this client still held stays attached between them. The caller holds again only a
+    /// node the daemon lists attached and Ready.
+    ///
+    /// # Errors
+    /// The daemon's refusal, or another identity answering under the name.
+    pub async fn hold_again(&self, node: String, fingerprint: String) -> Result<(), VoxError> {
+        let name = NodeName::parse(&node).map_err(|e| failed(e.to_string()))?;
+        let identity = vox_core::node::link::b32_decode(&fingerprint, "fingerprint")
+            .map_err(|e| failed(e.to_string()))?;
+        let at = NodeSocket {
+            path: self.socket.clone(),
+            using: UseNode {
                 node: name,
-                client,
-                at,
-                forwards: HashMap::new(),
-                lans: HashMap::new(),
-            });
-            Ok(me)
-        })
-        .await
+                attach: AttachMode::Hold,
+                passphrase: None,
+                anchors: Vec::new(),
+            },
+            waiting: None,
+            expected_identity: Some(identity),
+            connector: None,
+        };
+        self.hold(at, false).await.map(drop)
     }
 
     /// Attach `node` so that it stays attached when the app quits, and again whenever the daemon
