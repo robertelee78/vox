@@ -1408,6 +1408,8 @@ pub const SESSIONS_CHANGED: &str = "the room's Sessions changed; refresh the lis
 /// newest page, which pins nothing, may be asked again while [`newest_session_page_patience`]
 /// holds (#1763): by [`IpcClient::session_page_patient`] for a one-shot reader, or by a client
 /// that shares its connection, attempt by attempt, so no wait holds what others need.
+/// A page the node ends partway while it still runs, its first row already out, is this refusal
+/// too ([`IpcClient::session_page_limited`]).
 pub const SESSION_ACTIVITY_CHANGED: &str = "the room's Session activity changed; refresh the page";
 /// How long a Session list page is asked again while the room's Sessions move or its saved
 /// history refreshes ([`IpcClient::session_selection`]), and how often.
@@ -11469,7 +11471,24 @@ impl IpcClient {
                     limit,
                 }
             };
-            let reply = self.request(&request).await;
+            // A page the node ended partway while it still runs was torn as it was written: once
+            // its first row is out, a fold's refusal can only end the connection. After the one
+            // re-ask on a new connection (`Self::request`) it is the same refusal, under the same
+            // policy, never a failure of the connection (#1763).
+            let reply = match self.request(&request).await {
+                Err(Error::Ipc(
+                    IpcHandshake::Cut
+                    | IpcHandshake::HungUp {
+                        still_running: true,
+                    },
+                )) => {
+                    self.reopen_reader().await?;
+                    Ok(Frame::Error {
+                        reason: Error::StreamRefused(SESSION_ACTIVITY_CHANGED).to_string(),
+                    })
+                }
+                reply => reply,
+            };
             match reply {
                 Ok(Frame::Error { reason })
                     if supported && reason == Error::UnknownIpcRequest.to_string() =>
