@@ -3731,19 +3731,32 @@ impl VoxClient {
         let node = input_fingerprint(&node)?;
         // A newest page torn by moving activity is asked again by the core's one policy, each
         // ask its own attempt: the held connection is let go between them, so the observer and
-        // every other read go on while the Session moves (#1763).
+        // every other read go on while the Session moves (#1763). Every attempt after the first
+        // is fenced to the first's node attachment and identity, as the unlocked reads are: a
+        // reattachment meanwhile, even of the same node, is refused, never read through.
         let held = Arc::clone(&self.held);
         let (mut page, actor) = self
             .on_rt(async move {
                 let began = std::time::Instant::now();
+                let mut first: Option<(Arc<()>, Digest32)> = None;
                 loop {
                     let read = {
                         let mut slot = held.lock().await;
                         let h = slot.as_mut().ok_or_else(not_attached)?;
                         h.mend().await?;
-                        let c = &mut h.client;
-                        let actor = c.me().ok_or_else(not_attached)?;
-                        session_read_page(c, channel_id, node, &session_id, before)
+                        let actor = h.client.me().ok_or_else(not_attached)?;
+                        match &first {
+                            Some((attachment, was))
+                                if !Arc::ptr_eq(attachment, &h.attachment) || *was != actor =>
+                            {
+                                return Err(failed(
+                                    "The acting node attachment changed while reading the Session.",
+                                ));
+                            }
+                            Some(_) => {}
+                            None => first = Some((Arc::clone(&h.attachment), actor)),
+                        }
+                        session_read_page(&mut h.client, channel_id, node, &session_id, before)
                             .await
                             .map(|page| (page, actor))
                     };
