@@ -670,7 +670,11 @@ fn what_was_said(
     let ok = |r: &Result<serde_json::Value, String>| r.as_ref().is_ok_and(|a| a["ok"] == true);
     let text = |r: &Result<serde_json::Value, String>| match r {
         Ok(a) if a["alerts"].as_array().is_some_and(|all| !all.is_empty()) => {
-            format!("{} (an alert on the screen: {})", a["ok"] == true, a["alerts"])
+            format!(
+                "{} (an alert on the screen: {})",
+                a["ok"] == true,
+                a["alerts"]
+            )
         }
         Ok(a) => format!("{}", a["ok"] == true),
         Err(e) => format!("no answer: {e}"),
@@ -737,8 +741,10 @@ fn what_was_said(
         Err(e) => format!("not posted: {e}"),
     };
     let back = app.probe(serde_json::json!({ "do": "back", "within": 5 }));
-    let reopened = app.probe(serde_json::json!({ "do": "tap", "id": format!("room-{full}"),
-        "within": 30 }));
+    let reopened = app.probe(
+        serde_json::json!({ "do": "tap", "id": format!("room-{full}"),
+        "within": 30 }),
+    );
     let fresh = if ok(&reopened) {
         let found = app.probe(serde_json::json!({ "do": "find", "id": tab_a, "within": 30 }));
         format!("shows the tab within 30 s: {}", text(&found))
@@ -794,8 +800,18 @@ fn bounded(
         });
         rx
     };
-    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
     let until = Instant::now() + GIVE_UP_CALL;
     let status = loop {
         match child.try_wait() {
