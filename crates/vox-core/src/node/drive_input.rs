@@ -9,7 +9,7 @@
 //! the daemon hands it to the same drive handler a member's stream reaches.
 
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
-use vox_agentcomms::drive::{Answer, Request, LABEL, PATIENCE};
+use vox_agentcomms::drive::{Action, Answer, Request, LABEL, PATIENCE};
 
 use crate::cbor::{Decoder, Encoder};
 use crate::hash::Digest32;
@@ -252,6 +252,23 @@ async fn send_own(
     }
     .to_bytes()
     .ok_or_else(|| Unsent::Unreachable("the request could not be written".into()))?;
+    // A frame over the bound is refused before any byte is written: nothing was sent.
+    let limit = crate::node::ipc::frame_limit();
+    if body.len() > limit {
+        let answered = matches!(
+            request.action,
+            Action::Approve { .. } | Action::Reject { .. } | Action::Answer { .. }
+        );
+        return Err(Unsent::Unreachable(format!(
+            "it is larger than this node's {} KiB drive frame; nothing was sent{}",
+            limit >> 10,
+            if answered {
+                ", and the request it answers was left as it was"
+            } else {
+                ""
+            }
+        )));
+    }
     write_frame(&mut stream, &body).await.map_err(|e| {
         Unsent::NoAnswer(format!(
             "the request write to this node failed ({e}); whether it was delivered is unknown"

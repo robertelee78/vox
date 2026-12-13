@@ -20,8 +20,9 @@
 //!   the turn's end, so replies and calls keep their order;
 //! - each turn's end (`turn-end`): `session.idle` (or `session.status` at rest);
 //! - each approval (`permission.asked`), held for the first answer
-//!   ([`Sink::request`]) and retired by OpenCode's own `permission.replied` (DR-4). OpenCode
-//!   2.x asks no questions: its forms reach only the client, and a reply is a client action.
+//!   ([`Sink::request_observed`]) and retired by OpenCode's own `permission.replied` (DR-4).
+//!   OpenCode 2.x asks no questions: its forms reach only the client, and a reply is a client
+//!   action.
 //!
 //! A sub-agent's entries carry `agent_id` and its authoritative name when available;
 //! otherwise its exact session id is also the displayed label.
@@ -42,7 +43,7 @@ use vox_core::node::content::MAX_TEXT_LEN;
 fn split(m: Map<String, Value>, big: &str) -> Vec<String> {
     vox_agentcomms::activity::split(m, big, MAX_TEXT_LEN)
 }
-use crate::session_sink::{Given, Sink};
+use crate::session_sink::{Given, RequestTicket, Sink};
 
 /// A larger event stops observation explicitly; accepted activity is never quietly truncated.
 const MAX_LINE: usize = 4 << 20;
@@ -211,6 +212,8 @@ impl OpenCodeMirror {
 struct Ask {
     /// Exactly this request's first-answer waiter; no detached forwarding task survives it.
     receiver: Option<oneshot::Receiver<Given>>,
+    /// This exact request in the Session: an answer is sent only while the Session still holds it.
+    ticket: RequestTicket,
 }
 
 struct Follow {
@@ -350,15 +353,27 @@ impl Follow {
                         self.fail("OpenCode did not answer a control within 30 seconds; its outcome is unknown, do not assume it is safe to repeat").await;
                         break;
                     }
-                    // At most 64 exact waiters examined and one answer sent per turn.
-                    if let Some((id, given)) = self.take_answer() {
-                        let Some(call) = self.answer_call(&id, given) else {
-                            self.fail("an accepted answer could not enter the bounded control queue; it was not sent to OpenCode").await;
-                            break;
-                        };
-                        if !Self::write(&mut write, &call).await {
-                            self.fail("an answer write failed; its outcome is unknown").await;
-                            break;
+                    // At most 64 exact waiters examined and one answer sent per turn. While every
+                    // control slot is held, an answer stays in its waiter until a result frees one.
+                    if self.calls.len() < MAX_COMMANDS {
+                        if let Some((id, given)) = self.take_answer() {
+                            // A request retired while its answer waited (expired at a turn's end,
+                            // its Session ended) is not answered: the Session already says so.
+                            let current = self.asks.get(&id).is_some_and(|ask| {
+                                self.sink.holds(&self.node, &self.session, &id, &ask.ticket)
+                            });
+                            if !current {
+                                self.asks.remove(&id);
+                                continue;
+                            }
+                            let Some(call) = self.answer_call(&id, given) else {
+                                self.fail("an accepted answer could not enter the bounded control queue; it was not sent to OpenCode").await;
+                                break;
+                            };
+                            if !Self::write(&mut write, &call).await {
+                                self.fail("an answer write failed; its outcome is unknown").await;
+                                break;
+                            }
                         }
                     }
                 },
@@ -1017,9 +1032,9 @@ impl Follow {
             return;
         }
         let check_id = id.clone();
-        let Some(rx) = self
+        let Some((rx, ticket)) = self
             .sink
-            .request(&self.node, &self.session, entry, move |given| {
+            .request_observed(&self.node, &self.session, entry, move |given| {
                 if given_bytes(given) > MAX_COMMAND_BYTES {
                     return Err(ANSWER_TOO_LARGE.into());
                 }
@@ -1045,7 +1060,13 @@ impl Follow {
                 .await;
             return;
         };
-        self.asks.insert(id, Ask { receiver: Some(rx) });
+        self.asks.insert(
+            id,
+            Ask {
+                receiver: Some(rx),
+                ticket,
+            },
+        );
     }
 }
 

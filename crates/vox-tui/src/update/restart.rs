@@ -2153,6 +2153,23 @@ fn launchd_unknown(why: impl std::fmt::Display) -> crate::app::AppError {
     crate::app::AppError::Usage(format!("cannot establish daemon startup authority: {why}"))
 }
 
+/// The name of the section a launchctl print line opens at `depth`. A section is `name = {`.
+/// Inside one, and only there, launchd prints a nested dictionary as `"key" => {` (the
+/// launch-constraint block `LWCR` of a signed app's login item holds `"reqs" => {`); at a print's
+/// root that form stays unsupported, so it cannot wrap root fields out of sight. Both close with
+/// a line that is `}` alone.
+#[cfg(target_os = "macos")]
+fn launchd_opens(line: &str, depth: usize) -> Option<&str> {
+    line.strip_suffix(" = {")
+        .or_else(|| line.strip_suffix(" => {").filter(|_| depth != 0))
+}
+
+/// The one line launchd prints among a job's root fields that is not `name = value`: a login
+/// item submitted through ServiceManagement carries it. Named exactly, so a bare field name
+/// (`state`, `pid`) is never taken for a note.
+#[cfg(target_os = "macos")]
+const LAUNCHD_SUBMITTED_NOTE: &str = "submitted job. ignore execute allowed";
+
 /// Accept only a complete launchctl print root. Braces delimit whole lines in this format;
 /// an unsupported shape is uncertainty, never evidence that a job or domain is absent.
 #[cfg(target_os = "macos")]
@@ -2176,7 +2193,7 @@ fn launchd_text<'a>(bytes: &'a [u8], target: &str) -> Result<&'a str, crate::app
             depth = depth
                 .checked_sub(1)
                 .ok_or_else(|| launchd_unknown("launchd returned an extra closing brace"))?;
-        } else if let Some(name) = line.strip_suffix(" = {") {
+        } else if let Some(name) = launchd_opens(line, depth) {
             if name.is_empty() || name.contains(['{', '}']) {
                 return Err(launchd_unknown("launchd returned a malformed section"));
             }
@@ -2184,7 +2201,8 @@ fn launchd_text<'a>(bytes: &'a [u8], target: &str) -> Result<&'a str, crate::app
         } else if !(depth != 0
             || line.contains(" = ")
             || line.ends_with(" =")
-            || (target == "disabled services" && line.contains("\" => ")))
+            || (target == "disabled services" && line.contains("\" => "))
+            || line == LAUNCHD_SUBMITTED_NOTE)
         {
             return Err(launchd_unknown(
                 "launchd returned an unsupported print shape",
@@ -2207,7 +2225,7 @@ fn launchd_lines(body: &str) -> impl Iterator<Item = (usize, &str)> {
             let at = *depth;
             if line == "}" {
                 *depth -= 1;
-            } else if line.ends_with(" = {") {
+            } else if launchd_opens(line, at).is_some() {
                 *depth += 1;
             }
             Some((at, line))
@@ -2743,7 +2761,7 @@ pub(crate) async fn pending_login_item(
                 ));
             }
             section = "";
-        } else if !section.is_empty() && (depth != 1 || line.ends_with(" = {")) {
+        } else if !section.is_empty() && (depth != 1 || launchd_opens(line, depth).is_some()) {
             return Err(launchd_unknown(
                 "launchd returned malformed job startup metadata",
             ));
