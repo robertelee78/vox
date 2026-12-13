@@ -2153,6 +2153,15 @@ fn launchd_unknown(why: impl std::fmt::Display) -> crate::app::AppError {
     crate::app::AppError::Usage(format!("cannot establish daemon startup authority: {why}"))
 }
 
+/// The name of the section a launchctl print line opens. A section is `name = {`; inside one,
+/// launchd prints a nested dictionary as `"key" => {` (the launch-constraint block `LWCR` of a
+/// signed app's login item holds `"reqs" => {`). Both close with a line that is `}` alone.
+#[cfg(target_os = "macos")]
+fn launchd_opens(line: &str) -> Option<&str> {
+    line.strip_suffix(" = {")
+        .or_else(|| line.strip_suffix(" => {"))
+}
+
 /// Accept only a complete launchctl print root. Braces delimit whole lines in this format;
 /// an unsupported shape is uncertainty, never evidence that a job or domain is absent.
 #[cfg(target_os = "macos")]
@@ -2176,7 +2185,7 @@ fn launchd_text<'a>(bytes: &'a [u8], target: &str) -> Result<&'a str, crate::app
             depth = depth
                 .checked_sub(1)
                 .ok_or_else(|| launchd_unknown("launchd returned an extra closing brace"))?;
-        } else if let Some(name) = line.strip_suffix(" = {") {
+        } else if let Some(name) = launchd_opens(line) {
             if name.is_empty() || name.contains(['{', '}']) {
                 return Err(launchd_unknown("launchd returned a malformed section"));
             }
@@ -2184,7 +2193,11 @@ fn launchd_text<'a>(bytes: &'a [u8], target: &str) -> Result<&'a str, crate::app
         } else if !(depth != 0
             || line.contains(" = ")
             || line.ends_with(" =")
-            || (target == "disabled services" && line.contains("\" => ")))
+            || (target == "disabled services" && line.contains("\" => "))
+            // A note launchd prints among a job's root fields, such as a login item's
+            // `submitted job. ignore execute allowed`: no `=` and no brace, so it is neither
+            // a field nor structure.
+            || !line.contains(['=', '{', '}']))
         {
             return Err(launchd_unknown(
                 "launchd returned an unsupported print shape",
@@ -2207,7 +2220,7 @@ fn launchd_lines(body: &str) -> impl Iterator<Item = (usize, &str)> {
             let at = *depth;
             if line == "}" {
                 *depth -= 1;
-            } else if line.ends_with(" = {") {
+            } else if launchd_opens(line).is_some() {
                 *depth += 1;
             }
             Some((at, line))
