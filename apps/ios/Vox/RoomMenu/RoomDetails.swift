@@ -97,8 +97,11 @@ struct RoomDetails: View {
     /// After a keyring change saved on a member's card: the room read again. Nil once its rows
     /// show what the node holds now; else why not, and no member's trust is shown as current.
     private func changed() async -> String? {
+        let generation = phone.generation
         guard let failed = await read() else { return nil }
-        (members, inbound) = ([], [])
+        // A read the node stopping or opening again overtook clears nothing: the rows are read
+        // again under the node now open.
+        if phone.generation == generation { (members, inbound) = ([], []) }
         return failed
     }
 

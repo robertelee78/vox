@@ -182,11 +182,13 @@ struct MemberCard: View {
     /// again. Nil once both show what the node holds now; else what the card says instead of
     /// done, which is returned for the Trust sheet to say too.
     private func shown() async -> String? {
+        let generation = phone.generation
         let card = await reread()
         let details = await changed()
         let unrefreshed = card.map { "The change was saved; this card could not be refreshed: \($0)" }
             ?? details.map { "The change was saved; Room details could not be refreshed: \($0)" }
-        failed = unrefreshed
+        // A read the node stopping or opening again overtook says nothing on the card.
+        if phone.generation == generation { failed = unrefreshed }
         return unrefreshed
     }
 
