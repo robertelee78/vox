@@ -610,18 +610,6 @@ final class FirstRunProof: XCTestCase {
             return got
         }
 
-        // The control socket serves while remembered nodes are still restoring. Read the
-        // public result until it settles, within the same bound as the app's Ready recovery.
-        func restoredNodes(_ want: (String) -> Bool) throws -> String {
-            let until = Date().addingTimeInterval(90)
-            var listed = try staged(vox, ["node", "list"], env: voxEnv)
-            while !want(listed) && Date() < until {
-                Thread.sleep(forTimeInterval: 0.25)
-                listed = try staged(vox, ["node", "list"], env: voxEnv)
-            }
-            return listed
-        }
-
         let ui = voxApp(appPath)
         ui.launchEnvironment = voxEnv.merging(["HOME": home]) { $1 }
         try launchVox(ui, appPath, env: ui.launchEnvironment, scratch: scratchPath)
@@ -693,7 +681,7 @@ final class FirstRunProof: XCTestCase {
         daemon?.terminate()
         daemon = try start(knobs, ["daemon", "--listen", "127.0.0.1:0"], env: voxEnv,
                            until: "vox daemon: control socket")
-        let restarted = try restoredNodes {
+        let restarted = try restoredNodes(vox, env: voxEnv) {
             nodeLine($0, "alice")?.contains("Ready") == true
                 && nodeLine($0, "plain")?.contains("Ready") == true
         }
@@ -727,7 +715,7 @@ final class FirstRunProof: XCTestCase {
         daemon?.terminate()
         daemon = try start(knobs, ["daemon", "--listen", "127.0.0.1:0"], env: voxEnv,
                            until: "vox daemon: control socket")
-        let forgotten = try restoredNodes { nodeLine($0, "alice")?.contains("Locked") == true }
+        let forgotten = try restoredNodes(vox, env: voxEnv) { nodeLine($0, "alice")?.contains("Locked") == true }
         XCTAssertTrue(nodeLine(forgotten, "alice")?.contains("Locked") == true,
                       "PRODUCT: Forget must remain Locked across restart; \(forgotten)")
         tap(ui, Key.id("attach-again"), "Unlock the same node")
@@ -770,7 +758,7 @@ final class FirstRunProof: XCTestCase {
         }
         type(ui, Key.id("node-stopped-passphrase"), "alice identity", "correct inline Unlock during storage refusal")
         tap(ui, Key.id("node-stopped-attach"), "Unlock while remembering is refused")
-        let refusedRemember = try restoredNodes { nodeLine($0, "alice")?.contains("Ready") == true }
+        let refusedRemember = try restoredNodes(vox, env: voxEnv) { nodeLine($0, "alice")?.contains("Ready") == true }
         XCTAssertTrue(nodeLine(refusedRemember, "alice")?.contains("Ready") == true
                       && nodeLine(refusedRemember, "alice")?.contains("(remembered)") == false,
                       "PRODUCT: failed remembering must leave alice Ready without claiming remembered credentials; \(refusedRemember)")
@@ -799,7 +787,7 @@ final class FirstRunProof: XCTestCase {
         daemon?.terminate()
         daemon = try start(knobs, ["daemon", "--listen", "127.0.0.1:0"], env: voxEnv,
                            until: "vox daemon: control socket")
-        let plainAfterForget = try restoredNodes {
+        let plainAfterForget = try restoredNodes(vox, env: voxEnv) {
             nodeLine($0, "plain")?.contains("Ready") == true
                 && nodeLine($0, "alice")?.contains("Ready") == true
         }
@@ -3478,7 +3466,14 @@ final class FirstRunProof: XCTestCase {
         daemon?.terminate()
         daemon = try start(knobs, ["daemon", "--listen", "127.0.0.1:0"], env: voxEnv,
                            until: "vox daemon: control socket")
-        let setupRestarted = try staged(vox, ["node", "list"], env: voxEnv)
+        // Read once restoring settles: right after the control socket, a remembered node is
+        // still Attaching, as the daemon says by design.
+        let setupRestarted = try restoredNodes(vox, env: voxEnv) {
+            nodeLine($0, "claude-app")?.contains("Attaching") != true
+        }
+        guard nodeLine(setupRestarted, "claude-app")?.contains("Attaching") != true else {
+            throw Apparatus("CANNOT MEASURE: claude-app is still Attaching 90 s after the daemon restart: \(setupRestarted)")
+        }
         XCTAssertTrue(nodeLine(setupRestarted, "claude-app")?.contains("Ready") == true,
                       "PRODUCT: the app-created agent node must return Ready after daemon restart; \(setupRestarted)")
         guard words(ui, Key.id("machine-claude-app"), timeout: 90,
@@ -10066,6 +10061,19 @@ final class FirstRunProof: XCTestCase {
     private func type(_ ui: XCUIApplication, _ key: Key, _ text: String, _ what: String,
                       file: StaticString = #filePath, line: UInt = #line) {
         if tap(ui, key, what, file: file, line: line) { el(ui, key).typeText(text) }
+    }
+
+    /// `vox node list` once remembered nodes have restored: the control socket serves while they
+    /// are still restoring, so the public result is read until `want` holds, within the same
+    /// bound as the app's Ready recovery. The last list, whether or not it holds.
+    private func restoredNodes(_ vox: String, env: [String: String], _ want: (String) -> Bool) throws -> String {
+        let until = Date().addingTimeInterval(90)
+        var listed = try staged(vox, ["node", "list"], env: env)
+        while !want(listed) && Date() < until {
+            Thread.sleep(forTimeInterval: 0.25)
+            listed = try staged(vox, ["node", "list"], env: env)
+        }
+        return listed
     }
 
     /// A staging step: `vox` must succeed, else the staging was not achieved. Its output, trimmed.
