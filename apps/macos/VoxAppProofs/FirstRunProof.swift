@@ -452,6 +452,28 @@ final class FirstRunProof: XCTestCase {
         return nil
     }
 
+    /// macOS's own question "Allow “Vox” to find devices on local networks?" (R35/SP-3): asked
+    /// once, when Vox first reaches the local network, by a dialog of macOS's
+    /// (com.apple.UserNotificationCenter) that disables every control of Vox's while it shows.
+    /// A person answers it, Allow, and goes on; so does the proof. Nil when the question does not
+    /// show or was answered; else what it says and why it stays (no Allow, or 20 s after Allow).
+    private func localNetworkQuestionStayed() -> String? {
+        let centre = XCUIApplication(bundleIdentifier: "com.apple.UserNotificationCenter")
+        guard centre.state != .notRunning else { return nil }
+        let asks = NSPredicate(format: "(label CONTAINS %@ OR value CONTAINS %@) AND (label CONTAINS %@ OR value CONTAINS %@)",
+                               "find devices on local networks", "find devices on local networks", "Vox", "Vox")
+        let question = centre.descendants(matching: .any).matching(asks).firstMatch
+        guard question.exists else { return nil }
+        let words = question.label.isEmpty ? (question.value as? String ?? "") : question.label
+        let allow = centre.buttons["Allow"].firstMatch
+        guard allow.exists else { return "\"\(words)\" offered no Allow" }
+        print("[proof] macOS asked \"\(words)\"; answered Allow, as a person does")
+        allow.click()
+        let goneBy = Date().addingTimeInterval(20)
+        while question.exists, Date() < goneBy { Thread.sleep(forTimeInterval: 0.25) }
+        return question.exists ? "\"\(words)\" stayed 20 s after Allow was clicked" : nil
+    }
+
     private func coveredBy() -> String? {
         guard let vox = NSRunningApplication.runningApplications(withBundleIdentifier: proofAppID)
             .first(where: { !$0.isTerminated && ($0.bundleURL?.path.contains("/target/xcode/") ?? false) })
@@ -9426,6 +9448,14 @@ final class FirstRunProof: XCTestCase {
                 // A menu item is in its open menu, not in a scroll view: hittable is enough.
                 let reached: () -> Bool
                 if case .menuItem = key { reached = { e.isHittable } } else { reached = { self.inView(ui, e) } }
+                // macOS asking whether Vox may find devices on local networks disables all of
+                // Vox's controls until it is answered: answered Allow, as a person does.
+                if !reached(), let stayed = localNetworkQuestionStayed() {
+                    keepTree(ui, "macOS's local network question stayed")
+                    XCTFail("APPARATUS: macOS's question \(stayed), so \(what) (\(key)) could not be clicked",
+                            file: file, line: line)
+                    return false
+                }
                 if !reached() { scrollTo(ui, e) }
                 if !reached() {
                     // Notification Center's container while a banner shows can take XCTest's hit
