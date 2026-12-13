@@ -104,11 +104,18 @@ private final class ComputerTrustModel: ObservableObject {
             problem = nil
         } catch {
             // Keep last-known facts visible, but never offer approval or claim current success
-            // after losing the daemon. A new connection is tried on the next refresh.
-            reachable = false
+            // after losing the daemon; a new connection is tried on the next refresh. A refusal
+            // the daemon answered loses nothing: the controls stay offered, so the person can do
+            // what it asks ("review again").
+            switch error {
+            case VoxError.Unreachable(_), VoxError.ReadInterrupted(_):
+                reachable = false
+                client = nil
+            default:
+                break
+            }
             if refreshing { problem = sentence(error) }
             else { actionProblem = sentence(error) }
-            client = nil
         }
     }
 
