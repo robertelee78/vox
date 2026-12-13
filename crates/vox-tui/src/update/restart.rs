@@ -2323,6 +2323,21 @@ fn absent_gui(out: &std::process::Output, uid: u32) -> Result<bool, crate::app::
     let mut gui = false;
     let mut section = "";
     for (depth, line) in launchd_lines(body) {
+        // A marker hidden in an unsupported wrapper is uncertainty, not GUI absence.
+        // Recognize its name conservatively even when the malformed field uses quoting or =>.
+        let key = line
+            .split_once('=')
+            .map_or(line, |(key, _)| key)
+            .trim()
+            .trim_matches('"');
+        if (key == "gui asid" && (depth != 0 || !line.starts_with("gui asid = ")))
+            || (key == "subdomains" && (depth != 0 || line != "subdomains = {"))
+            || (key.starts_with("gui/") && (depth != 1 || section != "subdomains"))
+        {
+            return Err(launchd_unknown(
+                "launchd returned GUI markers in an unsupported section",
+            ));
+        }
         if depth == 0 {
             section = match line {
                 "security context = {" if !security => {
