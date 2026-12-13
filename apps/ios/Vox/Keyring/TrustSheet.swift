@@ -131,11 +131,11 @@ struct TrustSheet: View {
         Task {
             do {
                 try await phone.trust(offer.fingerprint, as: name, passphrase: typed)
-                // Done once what shows the node trusted shows it; else that it could not. A read
-                // the node stopping or opening again overtook says nothing here.
+                // Done once what shows the node trusted shows it; else that it could not. A
+                // completion the node stopping or opening again overtook says nothing here.
                 let generation = phone.generation
                 let unrefreshed = await trusted()
-                if unrefreshed == nil || phone.generation == generation {
+                if phone.generation == generation {
                     done = unrefreshed ?? "You now trust \(name)."
                 }
             } catch VoxError.PassphraseNeeded {
