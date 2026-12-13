@@ -6082,6 +6082,18 @@ struct PhoneApp {
     log: PathBuf,
 }
 
+/// Where one request to the driver failed ([`PhoneApp::exchange`]).
+enum Exchange {
+    /// No driver connected.
+    NotConnected,
+    /// Its read bound could not be set.
+    Bound(std::io::Error),
+    /// The request could not be written: the driver is gone.
+    Write(std::io::Error),
+    /// No answer was read within the bound.
+    Read(std::io::Error),
+}
+
 impl PhoneApp {
     fn drive(xctestrun: &Path, sim: &Simulator, log: &Path) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -6162,27 +6174,22 @@ impl PhoneApp {
         }
     }
 
-    /// Send `request` to the driver and read its one-line answer; `None` when no driver is
-    /// connected, `Ok(0)` when the driver closed its end.
+    /// Send `request` to the driver and read its one-line answer into `line`: how many bytes were
+    /// read (0: the driver closed its end), or where it failed.
     fn exchange(
         &mut self,
         request: &serde_json::Value,
         line: &mut String,
-    ) -> Option<std::io::Result<usize>> {
+    ) -> Result<usize, Exchange> {
         let within = request["within"].as_f64().unwrap_or(0.0);
         let (Some(to), Some(from)) = (self.to.as_mut(), self.from.as_mut()) else {
-            return None;
+            return Err(Exchange::NotConnected);
         };
-        if let Err(e) = from
-            .get_ref()
+        from.get_ref()
             .set_read_timeout(Some(Duration::from_secs_f64(within) + TIMEOUT))
-        {
-            return Some(Err(e));
-        }
-        if let Err(e) = writeln!(to, "{request}") {
-            return Some(Err(e));
-        }
-        Some(from.read_line(line))
+            .map_err(Exchange::Bound)?;
+        writeln!(to, "{request}").map_err(Exchange::Write)?;
+        from.read_line(line).map_err(Exchange::Read)
     }
 
     /// One request to the driver, and its answer. An answer with an alert on the screen is
@@ -6190,9 +6197,13 @@ impl PhoneApp {
     fn ask(&mut self, request: serde_json::Value) -> serde_json::Value {
         let mut line = String::new();
         match self.exchange(&request, &mut line) {
-            None => panic!("APPARATUS: the driver is not connected"),
-            Some(Ok(n)) if n > 0 => {}
-            Some(Ok(_)) => {
+            Err(Exchange::NotConnected) => panic!("APPARATUS: the driver is not connected"),
+            Err(Exchange::Bound(e)) => {
+                panic!("APPARATUS: the driver's read bound could not be set: {e}")
+            }
+            Err(Exchange::Write(e)) => panic!("APPARATUS: the driver is gone: {e}"),
+            Ok(n) if n > 0 => {}
+            Ok(_) => {
                 // The driver closed its end: xcodebuild says how it went, once it has.
                 let until = Instant::now() + TIMEOUT;
                 while Instant::now() < until {
@@ -6205,7 +6216,7 @@ impl PhoneApp {
                     self.said
                 );
             }
-            Some(Err(e)) => {
+            Err(Exchange::Read(e)) => {
                 self.runner_ended(&format!("answering {request}"));
                 panic!(
                     "CANNOT MEASURE: the XCUITest driver, xcodebuild still running, did not \
@@ -6232,11 +6243,13 @@ impl PhoneApp {
     fn probe(&mut self, request: serde_json::Value) -> Result<serde_json::Value, String> {
         let mut line = String::new();
         match self.exchange(&request, &mut line) {
-            None => Err("the driver is not connected".to_owned()),
-            Some(Ok(0)) => Err("the driver closed its end".to_owned()),
-            Some(Ok(_)) => serde_json::from_str(&line)
+            Err(Exchange::NotConnected) => Err("the driver is not connected".to_owned()),
+            Err(Exchange::Bound(e)) => Err(format!("the driver's read bound not set ({e})")),
+            Err(Exchange::Write(e)) => Err(format!("the driver is gone ({e})")),
+            Err(Exchange::Read(e)) => Err(format!("the driver did not answer ({e})")),
+            Ok(0) => Err("the driver closed its end".to_owned()),
+            Ok(_) => serde_json::from_str(&line)
                 .map_err(|e| format!("the driver answered no JSON ({e}): {line:?}")),
-            Some(Err(e)) => Err(format!("the driver did not answer ({e})")),
         }
     }
 
