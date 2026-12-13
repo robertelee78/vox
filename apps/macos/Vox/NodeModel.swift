@@ -1454,12 +1454,13 @@ final class NodeModel: ObservableObject {
                     await self.readFacts()
                 }
                 // Held again from this loop only, never from the observer's callback: holding
-                // the node again stops that observer. Three tries until the node's observation
-                // is wholly restored, then said on screen and left to Try Again (#1761).
+                // the node again stops that observer. A try succeeds only once the node's
+                // observation is wholly restored; three that do not, and it is said on screen and
+                // left to Try Again (#1761).
                 if self.holdAgainWanted, self.holdAgainTries < Self.holdAgainLimit,
-                   let held = await AppModel.shared.holdAgain(self) {
+                   let held = await AppModel.shared.holdAgain(self), !held {
                     self.holdAgainTries += 1
-                    if !held, self.holdAgainTries >= Self.holdAgainLimit { self.holdAgainSpent = true }
+                    if self.holdAgainTries >= Self.holdAgainLimit { self.holdAgainSpent = true }
                 }
                 guard self.daemonReachable else { continue }
                 await self.readWaiting()
@@ -1879,6 +1880,15 @@ final class NodeModel: ObservableObject {
 
     /// Holding the node again failed: said in the node-stopped notice (ADR-034 WT-3).
     func holdAgainFailed(_ said: String) { ended = said }
+
+    /// Held again, but not wholly restored: said in the node-stopped notice, unless a read has
+    /// already said why.
+    func holdAgainIncomplete() {
+        if ended == nil { ended = "Vox held node \(node) again, but could not read its rooms again yet." }
+    }
+
+    /// The node's observation was last wholly restored: no recovery is owed.
+    var observationRestored: Bool { !observationNeedsRestart }
 
     private var observationNeedsRestart = false
     /// The daemon lists this window's node attached and Ready as the same identity, yet this

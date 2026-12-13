@@ -3514,7 +3514,12 @@ final class FirstRunProof: XCTestCase {
         let sentUntil = Date().addingTimeInterval(90)
         var postOutcome: (kind: String, said: String)?
         while Date() < sentUntil && postOutcome == nil {
-            for kind in ["done", "refused", "unknown"] {
+            // Only the send's own acknowledgement establishes a completed send: done is shared
+            // by every successful operation.
+            if let said = locate(ui, Key.id("status-outcome-done")).map(shown), said.contains("Sent the message.") {
+                postOutcome = ("done", said)
+            }
+            for kind in ["refused", "unknown"] {
                 if let said = locate(ui, Key.id("status-outcome-\(kind)")).map(shown) { postOutcome = (kind, said) }
             }
             if postOutcome == nil { Thread.sleep(forTimeInterval: 0.25) }

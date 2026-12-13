@@ -620,7 +620,8 @@ final class AppModel: ObservableObject {
     /// window acts as it, only as the same identity, only when the daemon lists it attached and
     /// Ready: a Locked or detached node and another identity under its name are never held here.
     /// It blocks no action of the person's: any request they start supersedes it, and it stops at
-    /// its next step. Whether it held the node again and resumed it; nil when it did not try.
+    /// its next step. Whether the node is held again and its observation wholly restored (rooms
+    /// read again, the room on screen shown again); nil when it did not try.
     func holdAgain(_ shown: NodeModel) async -> Bool? {
         guard let client, self.node === shown, !nodeActionInProgress, attachNodeAsk == nil,
               case let .attached(name, fingerprint) = phase,
@@ -639,7 +640,12 @@ final class AppModel: ObservableObject {
                 return self.ownsNodeRequest(client, generation) && self.node === shown
             }
             guard current() else { return nil }
-            return resumed
+            // Held again and observed again is not yet restored: the follow loop's full read must
+            // land too, else this try did not succeed, and the notice says so.
+            if resumed { await shown.refreshMachineState() }
+            guard current() else { return nil }
+            if !resumed || !shown.observationRestored { shown.holdAgainIncomplete() }
+            return resumed && shown.observationRestored
         } catch {
             guard current() else { return nil }
             shown.holdAgainFailed(sentence(error))
