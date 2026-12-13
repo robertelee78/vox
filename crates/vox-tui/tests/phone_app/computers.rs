@@ -1,26 +1,43 @@
-//! ADR-057 H-15 (#1632) — **My Computers on the phone** (IO-17; screens S12, S13 and S19 of
-//! `docs/design/ios-app-screens.md`): one leg of the iPhone app's journey, driven through the app's
-//! screen against two real scratch `vox daemon`s built from the same commit: the journey's daemon,
-//! computer A, with its node `default` selected as personal and an agent node `agent`, and a second
-//! computer B, which this leg starts. The journey calls it last, after H-7's leg, with a node made
-//! after the erase; the leg joins that node to A's new room `computers`, which B joins too.
+//! ADR-057 H-15 (#1632) and H-24 (#1641) — **My Computers on the phone: it pairs, drives and
+//! removes** (IO-8, IO-17; screens S12, S13 and S19 of `docs/design/ios-app-screens.md`): one leg
+//! of the iPhone app's journey, driven through the app's screen against two real scratch `vox
+//! daemon`s built from the same commit: the journey's daemon, computer A, with its node `default`
+//! selected as personal and an agent node `agent`, and a second computer B, which this leg starts.
+//! The journey calls it last, after H-7's leg, with a node made after the erase; the leg joins that
+//! node to A's new room `computers`, which B joins too.
 //!
 //! What must hold, each a claim with its own assertion:
 //!
 //! 3. **This phone's code, cancelled** (S13): Create Pairing Code shows this phone's pairing code;
-//!    once Cancel Pairing has finished, A pasting that code (`vox computer pair <code> --preview`)
+//!    once Cancel Pairing has finished, B's `vox computer pair <code>`, its person answering yes,
 //!    is refused in the product's words.
 //! 1. **Add Computer by pasting a code** (S12, S13): the person pastes A's pairing code and
 //!    Review Computer shows A's computer by its name and the policy in the core's words; after
 //!    Trust This Computer and A's `vox computer approve`, My Computers says this phone is in a
 //!    group with A and shows A's application confirmed, and A's `vox computer status` lists the
 //!    phone's computer under the name My Computers shows for it (the device's name).
-//! 2. **The policy applies** (ADR-035 CT-3, ADR-038 FX-3): A's agent node's keyring (`vox trust
-//!    list --node agent`) lets the phone's node read and drive.
-//! 4. **Remove Computer with the room choice** (S13): paired with B as with A, the person removes
-//!    B, whose review names B's node in the room `computers` and offers to evict it or keep it; with
-//!    Keep chosen, once the removal has finished My Computers lists B among the removed
-//!    computers, and B's `vox computer status` says "This computer was removed from its group."
+//! 2. **The policy lets the phone drive A's agent** (ADR-035 CT-3, ADR-038 FX-3): A's agent
+//!    node's keyring (`vox trust list --node agent`) lets the phone's node read and drive, and the
+//!    phone approves a step of the agent node's Session: the agent node joins `computers` and opens
+//!    a Session through its own `vox agent hook` (Claude Code's hook JSON), a step of it asks
+//!    permission and waits, and the person opens the room, the Session's tab and Approve; the app
+//!    says the agent's node took it, and the waiting hook gives Claude Code `allow`, on which it
+//!    goes on. Nothing but the computer policy lets the phone's node drive the agent node: the
+//!    agent node, made in this leg, is given no individual grant.
+//! 4. **Remove Computer, evicting** (S13): the person makes a room on the phone, `phoneroom`, with
+//!    New Room (H-31), which B's node and A's node `default` join; paired with B as with A (B's
+//!    fresh code, scanned: (6)), and once the rooms the removal acts on are settled (A's and B's
+//!    applications confirmed; the phone's Room details of `computers` and `phoneroom` showing
+//!    every member's room consent for the phone's node observed: the consents pairing makes
+//!    owed), the person reviews B's removal once, whose review names B's node in `phoneroom` and,
+//!    with Evict from these rooms chosen, says it is to be evicted from it, and confirms it once:
+//!    a refusal is PRODUCT, its red quoting the rooms the review showed and the rooms a review
+//!    shows after it. Once the removal has finished My Computers lists B among the removed
+//!    computers (a phone that does not is PRODUCT, its red quoting B's `vox computer status` read
+//!    then), and B's status says "This computer was removed from its group."; once My Computers
+//!    says nothing of the removal is pending in `phoneroom` (the room's committed membership
+//!    reconciled with it), the room's members, as the phone's Remove or Readmit Member… reads
+//!    them (naming A's node, so a roster), do not name B's node.
 //! 5. **Removed, then Retire** (S19): once A removes the phone's computer (`vox computer remove
 //!    --keep-rooms`), My Computers says "This computer was removed from its group." and offers the
 //!    local retirement; once Retire Group Locally has finished, it says this computer is in no
@@ -35,22 +52,31 @@
 //! Attribution: a refusal on the screen, or a screen read once an action has finished (its
 //! "Working…" gone) that does not say what the action did, is PRODUCT; so is a daemon's own `vox`
 //! read after the app finished. What travels between the computers (A's approval reaching the
-//! phone, a removal reaching B or the phone) has no clock-free end: a give-up with every program
-//! running is CANNOT MEASURE (ADR-018 §6).
+//! phone, a removal reaching B or the phone, the agent's drive key reaching the phone) has no
+//! clock-free end: a give-up with every program running is CANNOT MEASURE (ADR-018 §6), except
+//! that the phone offering no way to approve the agent's waiting step (no tab of its Session, or
+//! no Approve), with A's agent node's keyring, read then, not letting the phone's node drive, is
+//! PRODUCT.
 //!
-//! Not claims here: the camera reading a Mac's QR code from its screen (the simulator has none; the
-//! physical iPhone spike, H-22, `docs/release/ios-physical-iphone-spike.md`); evicting a member
-//! (the evict choice is shown, Keep is taken: the phone's node is no admin of `computers`, so an
-//! eviction would be named for the room's creator, as `vox computer remove` names it); that a lock
-//! clears what My Computers shows (it is covered on the screen while it is, so nothing on the
-//! screen can tell).
+//! NOT OBSERVED: a live Claude Code or OMP taking the approval and going on (an optional proof,
+//! ADR-018 §10 item 2). Not claims here: the camera reading a Mac's QR code from its screen (the
+//! simulator has none; the physical iPhone spike, H-22, `docs/release/ios-physical-iphone-spike.md`);
+//! evicting B's node from `computers` (the phone's node is no admin there, so the review names
+//! that eviction for the room's creator, as `vox computer remove` names it); that a lock clears
+//! what My Computers shows (it is covered on the screen while it is, so nothing on the screen can
+//! tell).
 //!
-//! Mutants, each run once, each red PRODUCT on its claim's assertion: (3) Cancel Pairing reads the
-//! status instead of cancelling; (1) the review shows this computer instead of the one to add;
-//! (2) the phone's node is not selected as its computer's personal node (`vox-ffi` `phone.rs`);
-//! (4) Remove Computer confirms with a review instead of the removal; (5) Retire Group Locally
-//! reads the status instead of retiring; (6) Add Computer reviews the scanned code less its last
-//! character; (7) the scanner takes any text as a pairing code.
+//! Mutants, each run once, each red PRODUCT on its claim's assertion: (3) Cancel Pairing does
+//! nothing (`cancel_computer_pairing` answers the status, `vox-ffi` `node_computer.rs`): B pairs
+//! with the cancelled code; (1) the review shows this computer instead of the one to add; (2) the
+//! phone's personal selection cleared (`ready` selects no personal node, `vox-ffi` `phone.rs`):
+//! the drive step is refused; (4) Remove Computer does nothing (`remove_computer` answers its
+//! review): B's status still says it is in the group; (4) the evict choice ignored (Remove
+//! Computer sends Keep, `RemoveComputer.swift`): B's node stays in `phoneroom`'s members; (5)
+//! Retire Group Locally does nothing
+//! (`change_computer_binding` answers the status): the phone still says removed; (6) Add Computer
+//! reviews the scanned code less its last character; (7) the scanner takes any text as a pairing
+//! code.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -61,9 +87,13 @@ use std::time::Instant;
 use vox_core::node::computer::POLICY;
 
 use super::qr::{refused, scan};
-use super::{said, simctl, until_shown, Daemon, PhoneApp, Watch, Watched, TIMEOUT};
+use super::sessions::{answer, what_was_said};
+use super::{
+    agent_session, decision, hook_done, hook_of, said, simctl, until_shown, Daemon, PhoneApp, Proc,
+    Watch, Watched, AGENT_SESSION, TIMEOUT,
+};
 
-/// The refusal `vox computer pair --preview` gives for a code its maker cancelled.
+/// The refusal `vox computer pair` gives for a code its maker cancelled.
 const CANCELLED: &str =
     "computer pairing code expired, cancelled, or unknown; no new trust was established";
 /// What the scanner says of a code that is not a pairing code (H-37).
@@ -128,7 +158,7 @@ pub fn the_phone_is_one_of_my_computers(
         cfg: tmp.join("b/cfg"),
         identity: "b identity",
     };
-    b.id();
+    let b_node = b.id();
     let (b_daemon, b_out) = b.start("b identity\n");
     watch.borrow_mut().push(Watched {
         name: "computer B's daemon (`vox daemon`)",
@@ -197,7 +227,7 @@ pub fn the_phone_is_one_of_my_computers(
         .expect("APPARATUS: simctl does not list the journey's simulator");
     eprintln!("My Computers: this computer is {this_name:?} ({this_fp}); the device is {device:?}");
 
-    // (3) This phone's code, cancelled: A pasting it is refused.
+    // (3) This phone's code, cancelled: B pasting it is refused.
     finish(app, "computer-pairing-begin", "(3) Create Pairing Code");
     let code = app.see("computer-pairing-code", "(3) the phone's pairing code");
     assert!(
@@ -206,13 +236,14 @@ pub fn the_phone_is_one_of_my_computers(
          {code:?}"
     );
     finish(app, "computer-pairing-cancel", "(3) Cancel Pairing");
-    let (pasted, _, refused) = said(a, &["computer", "pair", &code, "--preview", "--json"]);
+    let (paired, out, refused) = pair(&b, &code);
     assert!(
-        !pasted && refused.contains(CANCELLED),
-        "PRODUCT: a pairing code the person cancelled on the phone must be refused to computer A \
-         in the product's words ({CANCELLED:?}); `vox computer pair --preview` {}: {refused}",
-        if pasted { "succeeded" } else { "failed" }
+        !paired && refused.contains(CANCELLED),
+        "PRODUCT: a pairing code the person cancelled on the phone must be refused to computer B's \
+         `vox computer pair` in the product's words ({CANCELLED:?}); it {}: {out}{refused}",
+        if paired { "succeeded" } else { "failed" }
     );
+    eprintln!("(3) B's `vox computer pair` of the cancelled code: {refused}");
 
     // (1) Add Computer: A's code pasted, reviewed and trusted; A approves.
     let review = add(app, a, watch, "(1)", None);
@@ -256,7 +287,8 @@ pub fn the_phone_is_one_of_my_computers(
     );
     eprintln!("(1) My Computers: {grouped} A: {applied}\nA's status: {a_said}");
 
-    // (2) A's agent node lets the phone's node read and drive.
+    // (2) The policy lets the phone drive A's agent node: once A's agent node's keyring names the
+    // phone's node, a step of the agent's Session waits, and the person approves it on the phone.
     let by_agent = until_shown(
         watch,
         "the phone's node in A's agent keyring",
@@ -268,15 +300,45 @@ pub fn the_phone_is_one_of_my_computers(
     .find(|l| l.contains(phone_fp))
     .unwrap_or_default()
     .to_owned();
-    assert!(
-        by_agent.ends_with("read + drive"),
-        "PRODUCT: paired, A's agent node must let the phone's node ({phone_fp}), its computer's \
-         personal node, read and drive; its keyring says {by_agent:?}"
+    drive(
+        app,
+        a,
+        watch,
+        (phone_fp, &by_agent),
+        (&short, &full, &link),
+        tmp,
     );
-    eprintln!("(2) A's agent keyring: {by_agent}");
+    // Staging for (4): a room the person makes on the phone with New Room (H-31), which B's node
+    // and A's node `default` join.
+    app.act("terminate");
+    app.act("launch");
+    app.see(&format!("room-{full}"), "(4) staging: Rooms");
+    let (own_link, own) = new_room(app);
+    // A's data root holds two nodes, so its `vox` names the node.
+    for d in [a, &b] {
+        d.run(
+            &[
+                "room",
+                "join",
+                "--node",
+                "default",
+                "--passphrase-file",
+                "-",
+                &own_link,
+            ],
+            &format!("{OWN_PASSPHRASE}\n"),
+        );
+    }
+    let a_node = a.run(&["id", "--node", "default"], "").trim().to_owned();
+    // Back to My Computers.
+    app.act("terminate");
+    app.act("launch");
+    app.see(&format!("room-{own}"), "back to My Computers");
+    app.tap("you-button", "My Computers");
+    app.tap("computers-open", "My Computers");
 
-    // (4) B paired as A was, its code scanned (6), A's room link refused first (7); then B is
-    // removed with its room membership kept.
+    // (4) B paired as A was, its fresh code scanned (6), A's room link refused first (7); then B
+    // is removed, its node evicted from the room the phone made.
     let review = add(app, &b, watch, "(4)", Some(&link));
     assert_eq!(
         review.0, b_name,
@@ -288,24 +350,43 @@ pub fn the_phone_is_one_of_my_computers(
         "Application confirmed",
         "(4) B's application",
     );
-    let room_row = reviewed_room(app, &b_fp);
-    app.tap("computer-removal-keep", "(4) Keep their memberships");
-    let kept = app.see("computer-removal-room", "(4) Keep their memberships");
-    assert!(
-        room_row.starts_with("default in room computers: ")
-            && kept == "default in room computers: keep membership.",
-        "PRODUCT: Remove Computer's review must name B's node `default` in the room `computers`, with \
-         its removal there kept once Keep their memberships is chosen; it read {room_row:?}, then \
-         {kept:?}"
+    // Staging settled before the review: A has applied the policy that now names B, and the
+    // consents that pairing makes owed have reached the phone's node in both rooms the removal
+    // acts on.
+    until_label(
+        app,
+        &format!("computer-application-{a_fp}"),
+        "Application confirmed",
+        "(4) staging: A's application",
     );
-    finish(app, "computer-removal-confirm", "(4) Remove Computer");
+    let a_agent = a.run(&["id", "--node", "agent"], "").trim().to_owned();
+    app.act("terminate");
+    app.act("launch");
+    consented(
+        app,
+        &full,
+        &[&a_node, &a_agent, &b_node],
+        "(4) staging: computers' members",
+    );
+    consented(
+        app,
+        &own,
+        &[&a_node, &b_node],
+        "(4) staging: phoneroom's members",
+    );
+    app.tap("you-button", "My Computers");
+    app.tap("computers-open", "My Computers");
+    remove_evicting(app, &b_fp);
     let listed = now(app, &format!("computer-removed-{b_fp}"));
-    assert!(
-        listed["ok"] == true,
-        "PRODUCT: once Remove Computer finished, My Computers must list B ({b_fp}) among the \
-         removed computers; its screen: {}",
-        listed["screen"]
-    );
+    if listed["ok"] != true {
+        let (_, b_now, _) = said(&b, &["computer", "status"]);
+        panic!(
+            "PRODUCT: once Remove Computer finished, B ({b_fp}) must be removed from the group: My \
+             Computers does not list it among the removed computers, and B's `vox computer \
+             status` says {b_now:?}; the screen: {}",
+            listed["screen"]
+        );
+    }
     let b_said = until_shown(
         watch,
         "B's status saying it was removed",
@@ -313,6 +394,13 @@ pub fn the_phone_is_one_of_my_computers(
         |(_, out, _)| out.contains("This computer was removed from its group."),
     );
     eprintln!("(4) B's status after the removal: {}", b_said.1);
+    evicted(app, (&own, &b_fp), (&a_node, &b_node));
+    // Back to My Computers.
+    app.act("terminate");
+    app.act("launch");
+    app.see(&format!("room-{own}"), "back to My Computers");
+    app.tap("you-button", "My Computers");
+    app.tap("computers-open", "My Computers");
 
     // (5) A removes the phone; the phone says so, and retires the old group.
     let mut remove = a
@@ -421,31 +509,348 @@ fn add(
     (name, policy)
 }
 
-/// Open B's removal review until it names the room the phone's node shares with B (the phone's
-/// node learns B's membership as the room syncs), and return that row as it reads before a choice.
-fn reviewed_room(app: &mut PhoneApp, b_fp: &str) -> String {
+/// The step of A's agent node's Session that asks permission, as Claude Code names the call.
+const STEP: &str = "toolu_H24D";
+
+/// (2) A's agent node joins `computers` and opens a Session there through its own `vox agent
+/// hook`, as Claude Code at a person's terminal does, and a step of it asks permission and
+/// waits; the person opens the room on the phone, then the Session's tab, and approves the step.
+/// `by_agent` is the agent node's keyring line for the phone's node, `phone_fp`.
+fn drive(
+    app: &mut PhoneApp,
+    a: &Daemon,
+    watch: &Watch,
+    (phone_fp, by_agent): (&str, &str),
+    (short, full, link): (&str, &str, &str),
+    tmp: &Path,
+) {
+    a.run(
+        &[
+            "room",
+            "join",
+            "--node",
+            "agent",
+            "--passphrase-file",
+            "-",
+            link,
+        ],
+        "room passphrase\n",
+    );
+    let work = tmp.join("agent-work");
+    std::fs::create_dir_all(&work).expect("APPARATUS: the session's working directory");
+    std::fs::write(work.join(format!("{AGENT_SESSION}.jsonl")), "")
+        .expect("APPARATUS: its transcript");
+    let hook = |event: &str, extra: serde_json::Value| {
+        hook_done(a, "agent", short, &work, AGENT_SESSION, event, extra);
+    };
+    hook("SessionStart", serde_json::json!({ "source": "startup" }));
+    hook(
+        "UserPromptSubmit",
+        serde_json::json!({ "prompt": "Deploy the beta." }),
+    );
+    let deploy = serde_json::json!({ "command": "./deploy.sh", "description": "Deploy" });
+    hook(
+        "PreToolUse",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": deploy, "tool_use_id": STEP }),
+    );
+    let asking = Proc::new(hook_of(
+        a,
+        "agent",
+        short,
+        &work,
+        AGENT_SESSION,
+        "PermissionRequest",
+        serde_json::json!({ "tool_name": "Bash", "tool_input": deploy, "permission_suggestions": [] }),
+    ));
+    until_shown(
+        watch,
+        "the agent's step waiting, in its own `vox room session`",
+        || agent_session(a, short),
+        |lines| {
+            lines
+                .iter()
+                .any(|l| l["ref"] == STEP && l["waiting"] == true)
+        },
+    );
+    // The person opens A's room on the phone, then the agent's Session.
+    app.act("terminate");
+    app.act("launch");
+    app.tap(&format!("room-{full}"), "(2) A's room");
+    app.see("composer-field", "(2) A's room");
+    // The open Sessions' tab row lists only Sessions the phone may drive; the waiting step's
+    // Approve is on the Session's newest page.
+    let tab = format!("session-tab-{}", &AGENT_SESSION[..8]);
+    let shown = app.ask(serde_json::json!({ "do": "find", "id": tab,
+        "within": TIMEOUT.as_secs_f64() }));
+    let offered = if shown["ok"] == true {
+        app.tap(&tab, "(2) the agent's Session");
+        app.ask(
+            serde_json::json!({ "do": "find", "id": format!("request-approve-{STEP}"),
+            "within": TIMEOUT.as_secs_f64() }),
+        )
+    } else {
+        shown.clone()
+    };
+    if offered["ok"] != true {
+        assert!(
+            offered["state"] != 1,
+            "PRODUCT (2): the app ended while the proof waited for the agent's Session"
+        );
+        // Not offered: the verdict is the product's when A's agent node, read now, does not let
+        // the phone's node drive; else its drive key may still be on its way.
+        let said_there = what_was_said(app, a, "agent", short, full, phone_fp, &tab);
+        let (_, ring, _) = said(a, &["trust", "list", "--node", "agent"]);
+        let ring = ring
+            .lines()
+            .find(|l| l.contains(phone_fp))
+            .unwrap_or_default()
+            .to_owned();
+        let missing = if shown["ok"] == true {
+            "the Session's tab shows no Approve for its waiting step"
+        } else {
+            "the phone shows no tab of the Session"
+        };
+        assert!(
+            ring.ends_with("read + drive"),
+            "PRODUCT (2): paired, the phone must be let drive A's agent node's Session, yet A's \
+             agent node's keyring says {ring:?}, and {missing} within {}s. {said_there}",
+            TIMEOUT.as_secs()
+        );
+        panic!(
+            "CANNOT MEASURE (2): A's agent node's keyring lets the phone drive ({ring:?}), yet \
+             {missing} within {}s, the app running. {said_there}",
+            TIMEOUT.as_secs()
+        );
+    }
+    let approved = answer(app, STEP, "approve", None);
+    let given = decision(asking);
+    eprintln!(
+        "(2) A's agent keyring: {by_agent}; Approve: the app said {approved:?}; the hook gave \
+         {given}"
+    );
+    assert!(
+        approved.0 == "taken" && given["behavior"] == "allow" && by_agent.ends_with("read + drive"),
+        "PRODUCT (2): paired, A's agent node must let the phone's node, its computer's personal \
+         node, read and drive, and the phone's Approve of the agent's waiting step must reach \
+         Claude Code through the waiting hook as allow, the app saying it was taken: the keyring \
+         says {by_agent:?}; the app said {approved:?}; the hook gave {given}"
+    );
+}
+
+/// `d`'s `vox computer pair <code>`, its person answering yes to trusting the computer it shows:
+/// whether it succeeded, its stdout and its stderr.
+fn pair(d: &Daemon, code: &str) -> (bool, String, String) {
+    let mut pairing = d
+        .command(&["computer", "pair", code, "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("APPARATUS: could not run vox computer pair");
+    // Read only if it shows a computer to trust; it may have ended before.
+    let _ = pairing.stdin.take().unwrap().write_all(b"y\n");
+    let out = pairing
+        .wait_with_output()
+        .expect("APPARATUS: vox computer pair's output");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// (4) Review B's (`b_fp`) removal once, choose Evict from these rooms, check the review names
+/// B's node in [`OWN`] to be evicted, and Remove Computer once. The staging is settled before
+/// (the members' consents observed; the phone's Room details lists B's node in [`OWN`]), so a
+/// review that does not name B's node there is PRODUCT, and so is any refusal: its red quotes
+/// the rooms the review showed and the rooms the review shows when opened again after it. The
+/// review shows each room, the removed node and what is done there; were both the same, what
+/// differed is what it does not show: the room's governance revision.
+fn remove_evicting(app: &mut PhoneApp, b_fp: &str) {
+    let remove = format!("computer-remove-{b_fp}");
+    let reviewed = review(app, &remove, "(4) Remove Computer");
+    let evicting = format!("default in room {OWN}: evict from this room.");
+    assert!(
+        reviewed.contains(&evicting),
+        "PRODUCT: Remove Computer's review must name B's node `default` in the room the phone \
+         made, {OWN}, whose members the phone's Room details shows it among, to be evicted from \
+         it once Evict from these rooms is chosen ({evicting:?}); its rooms read {reviewed:?}"
+    );
+    app.tap("computer-removal-confirm", "(4) Remove Computer");
+    app.on(
+        serde_json::json!({ "do": "gone", "id": "computer-busy" }),
+        "(4) Remove Computer",
+    );
+    let refused = now(app, "computer-action-problem");
+    if refused["ok"] != true {
+        eprintln!("(4) Remove Computer, reviewed and confirmed once, with the rooms {reviewed:?}");
+        return;
+    }
+    let words = text(&refused["label"]);
+    let current = review(
+        app,
+        &remove,
+        "(4) Remove Computer reviewed after the refusal",
+    );
+    panic!(
+        "PRODUCT ((4) Remove Computer): reviewed once with the rooms settled and confirmed once, \
+         My Computers refused: {words:?}. The review showed the rooms {reviewed:?}; reviewed \
+         again after the refusal, they are {current:?}{}",
+        if reviewed == current {
+            ": the same, so what differed is what the review does not show, a room's governance \
+             revision"
+        } else {
+            ""
+        }
+    );
+}
+
+/// Open the removal review with `remove`, choose Evict from these rooms, and return its room rows
+/// as the app shows them.
+fn review(app: &mut PhoneApp, remove: &str, step: &str) -> Vec<String> {
+    finish(app, remove, step);
+    app.tap("computer-removal-evict", step);
+    let shown = app.ask(serde_json::json!({ "do": "labels" }));
+    shown["shown"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["id"] == "computer-removal-room")
+        .map(|e| text(&e["label"]))
+        .collect()
+}
+
+/// What the phone's Room details says of a member whose room consent for the phone's node it has
+/// observed (`Trust.words`, `Theme.swift`: "local trust and room consent observed", or "not in
+/// keyring, room consent observed").
+const CONSENTED: &str = "room consent observed";
+
+/// (4) staging: open the phone's room `room` from Rooms and its Room details until each of
+/// `members` is listed and its row says [`CONSENTED`]; then back to Rooms. The app running without
+/// that at the bound is CANNOT MEASURE.
+fn consented(app: &mut PhoneApp, room: &str, members: &[&str], step: &str) {
+    app.tap(&format!("room-{room}"), step);
     let until = Instant::now() + TIMEOUT;
     loop {
-        finish(
-            app,
-            &format!("computer-remove-{b_fp}"),
-            "(4) Remove Computer",
-        );
-        app.see("computer-removal-confirm", "(4) the removal's review");
-        let row = now(app, "computer-removal-room");
-        if row["ok"] == true {
-            return text(&row["label"]);
+        app.tap("room-title", step);
+        // Room details shows the retention with the members it read.
+        app.see("details-retention", step);
+        let rows: Vec<_> = members
+            .iter()
+            .map(|m| now(app, &format!("details-member-{m}")))
+            .collect();
+        app.act("back");
+        if rows
+            .iter()
+            .all(|r| r["ok"] == true && text(&r["label"]).contains(CONSENTED))
+        {
+            app.act("back");
+            let rows: Vec<_> = rows.iter().map(|r| text(&r["label"])).collect();
+            eprintln!("{step}: {rows:?}");
+            return;
         }
         assert!(
             Instant::now() < until,
-            "CANNOT MEASURE: B's removal review named no room within {}s, the app running; the \
-             phone's node may not have learnt B's membership of `computers`; its screen: {}",
+            "CANNOT MEASURE ({step}): Room details did not list each of {members:?} with its room \
+             consent observed within {}s, the app running; it read {:?}",
             TIMEOUT.as_secs(),
-            row["screen"]
+            rows.iter()
+                .map(|r| if r["ok"] == true {
+                    text(&r["label"])
+                } else {
+                    "not listed".to_owned()
+                })
+                .collect::<Vec<_>>()
         );
-        app.tap("computer-removal-cancel", "(4) the removal's review");
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
+}
+
+/// The element whose label holds `words`, as the app shows it now, without waiting.
+fn labeled(app: &mut PhoneApp, words: &str) -> serde_json::Value {
+    app.ask(serde_json::json!({ "do": "labeled", "text": words, "within": 0 }))
+}
+
+/// The room the person makes on the phone for (4), with New Room (H-31), and its passphrase.
+const OWN: &str = "phoneroom";
+const OWN_PASSPHRASE: &str = "phone room passphrase";
+
+/// Make [`OWN`] with New Room, from Rooms, as a person does: its link, as the new room's card
+/// shows it, and its id.
+fn new_room(app: &mut PhoneApp) -> (String, String) {
+    app.tap("rooms-add", "(4) staging: + menu");
+    app.tap("rooms-new", "(4) staging: New Room…");
+    app.type_in("new-room-name", OWN, "(4) staging: the name");
+    app.type_in(
+        "new-room-passphrase",
+        OWN_PASSPHRASE,
+        "(4) staging: the passphrase",
+    );
+    app.tap("new-room-create", "(4) staging: Create");
+    let (step, link) = app.first(
+        &["room-link-url", "new-room-refusal"],
+        "(4) staging: New Room",
+    );
+    assert!(
+        step == "room-link-url",
+        "PRODUCT (staging): New Room was refused: {link}"
+    );
+    let parsed = vox_core::node::link::InviteLink::parse(&link).unwrap_or_else(|e| {
+        panic!("PRODUCT (staging): the new room's card shows {link:?}, not a room link: {e}")
+    });
+    let id = vox_core::node::link::b32_encode(&parsed.channel_id);
+    (link, id)
+}
+
+/// (4) Once My Computers says nothing of B's (`b_fp`) removal is pending in [`OWN`] (the room's
+/// committed membership reconciled with it), the room's members, as the phone's Remove or
+/// Readmit Member… reads them, must not name B's node, `b_node`, and must name A's node
+/// `default`, `a_node`, which stays: the read is a roster. Still pending at the bound is CANNOT
+/// MEASURE.
+fn evicted(app: &mut PhoneApp, (own, b_fp): (&str, &str), (a_node, b_node): (&str, &str)) {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let pending = labeled(app, &format!("Room {OWN}, node "));
+        if pending["ok"] != true {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE (4): B's removal was still pending in {OWN} after {}s, the app \
+             running: {}",
+            TIMEOUT.as_secs(),
+            pending["label"]
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let kept = now(app, &format!("computer-removal-kept-{b_fp}"));
+    app.act("terminate");
+    app.act("launch");
+    app.tap(&format!("room-{own}"), "(4) the room the phone made");
+    app.tap("room-menu", "(4) the Room menu");
+    app.tap("menu-membership", "(4) Remove or Readmit Member…");
+    let stays = format!("membership-remove-{a_node}");
+    let (shown, said) = app.first(
+        &[stays.as_str(), "membership-failure"],
+        "(4) the room's members",
+    );
+    assert!(
+        shown != "membership-failure",
+        "PRODUCT (staging): the phone's read of {OWN}'s members failed: {said}"
+    );
+    let b_listed = now(app, &format!("membership-remove-{b_node}"));
+    assert!(
+        b_listed["ok"] != true,
+        "PRODUCT (4): the person removed B choosing to evict its node, and My Computers says \
+         nothing of that is pending in {OWN}{}, yet {OWN}'s members, as the phone reads them, still \
+         name B's node {b_node}",
+        if kept["ok"] == true {
+            format!(" (it says {})", kept["label"])
+        } else {
+            String::new()
+        }
+    );
+    eprintln!("(4) {OWN}'s members, read on the phone, no longer name B's node {b_node}");
 }
 
 /// Tap `id`, then wait until the action it started has finished (My Computers' "Working…" gone);

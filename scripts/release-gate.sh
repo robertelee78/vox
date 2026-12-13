@@ -20,7 +20,9 @@
 # decider 2026-10-12). Current-version product, data-integrity and security proofs remain.
 #
 # Needs: macOS; `pyte` importable, or VOX_PYTE_PATH set (the TUI proof); `gh`; GH_TOKEN for the
-# repository's account. Builds are polite (nice, 4 jobs) because other work shares the machine.
+# repository's account; the Tart guest `vox-ios-proofs` (the iPhone app's journey,
+# docs/release/app-proof-vm.md). Builds are polite (nice, 4 jobs) because other work shares the
+# machine.
 set -u
 
 fail=0
@@ -63,8 +65,16 @@ if VOX_MUTANT_SENDER=$(polite scripts/build-mutant-sender.sh); then
 else
   bad "building the mutant sender"
 fi
+# The iPhone app's journey (ADR-057 IO-8) is skipped here and run once below, in the Tart guest:
+# the simulator takes its keys from its Mac's keybag, so it cannot measure on a locked Mac.
 step "release suite (every blocking proof; each optional one says NOT RUN)" \
-  polite cargo test --release --workspace --no-fail-fast --features vox-tui/test-knobs -- --ignored
+  polite cargo test --release --workspace --no-fail-fast --features vox-tui/test-knobs -- --ignored \
+  --skip the_iphone_app_makes_reopens_and_erases_the_phones_node
+# ADR-057 IO-8, H-24: final v0.5.0's blocking journey drives the iPhone app's own screens against
+# real scratch daemons built from this commit, in the guest `vox-ios-proofs`
+# (docs/release/app-proof-vm.md). Never in CI.
+step "the iPhone app's journey (the Tart guest)" \
+  python3 scripts/ios-proofs-vm.py the_iphone_app_makes_reopens_and_erases_the_phones_node
 
 # ---- the CI run on this commit: passed, and every job well inside its limit ----
 note "CI on $head ..."

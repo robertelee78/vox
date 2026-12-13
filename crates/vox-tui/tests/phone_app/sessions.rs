@@ -166,7 +166,7 @@ pub fn a_person_steers_a_session_from_the_phone(
             "CANNOT MEASURE (staging: Session A's tab): the app, running, did not show Session \
              A's tab within {}s. {}",
             TIMEOUT.as_secs(),
-            what_was_said(app, d, room, &full, phone_fp, &tab_a)
+            what_was_said(app, d, "default", room, &full, phone_fp, &tab_a)
         );
     }
     app.tap(&tab_a, "staging: Session A's tab");
@@ -650,16 +650,17 @@ pub fn a_person_steers_a_session_from_the_phone(
     settled(app, "composer-field", "back in Rooms");
 }
 
-/// What a person could read when Session A's tab did not show: the tab row's sentence (the node's
+/// What a person could read when a Session's tab did not show: the tab row's sentence (the node's
 /// refusal or catching-up words), the room screen's notes and every label on the screen; and the
-/// daemon's own `vox room sessions --json` for the room. Then what tells the node's side from the
-/// screen's: the daemon's `vox status --json` row for the phone (connected; `key_waits`, what the
-/// daemon's key to it waits on; `key_delivery_pending`), whether the phone shows a post the
-/// daemon makes then (the room still syncing), and whether the room screen, opened afresh from
-/// Rooms, shows the tab (its reads begun anew). Read and done after the wait ended.
-fn what_was_said(
+/// daemon's node `node`'s own `vox room sessions --json` for the room. Then what tells the node's
+/// side from the screen's: that node's `vox status --json` row for the phone (connected;
+/// `key_waits`, what its key to it waits on; `key_delivery_pending`), whether the phone shows a
+/// post that node makes then (the room still syncing), and whether the room screen, opened afresh
+/// from Rooms, shows the tab `tab_a` (its reads begun anew). Read and done after the wait ended.
+pub(super) fn what_was_said(
     app: &mut PhoneApp,
     d: &super::Daemon,
+    node: &str,
     room: &str,
     full: &str,
     phone_fp: &str,
@@ -708,11 +709,11 @@ fn what_was_said(
         ),
         Err(e) => format!("no answer: {e}"),
     };
-    let listed = match bounded(d, &["room", "sessions", room, "--json"]) {
+    let listed = match bounded(d, &["room", "sessions", room, "--json", "--node", node]) {
         Ok((status, out, err)) => format!("({status}): {} {}", out.trim(), err.trim()),
         Err(e) => e,
     };
-    let phone_row = match bounded(d, &["status", "--json"]) {
+    let phone_row = match bounded(d, &["status", "--json", "--node", node]) {
         Ok((status, out, err)) => serde_json::from_str::<serde_json::Value>(&out)
             .ok()
             .and_then(|s| {
@@ -731,7 +732,7 @@ fn what_was_said(
         Err(e) => e,
     };
     const MARK: &str = "MARK after the give-up";
-    let heard = match bounded(d, &["room", "post", room, MARK]) {
+    let heard = match bounded(d, &["room", "post", room, MARK, "--node", node]) {
         Ok((status, _, _)) if status.success() => {
             let found =
                 app.probe(serde_json::json!({ "do": "labeled", "text": MARK, "within": 30 }));
@@ -942,7 +943,12 @@ fn outcome(app: &mut PhoneApp, id: &str, step: &str) -> (String, String) {
 /// typed as the reason; or `words` typed as the answer and sent. A refusal saying the session's
 /// node has not yet read the request ("retry when observation catches up") is tapped again; still
 /// so at the bound, or an outcome not known, is CANNOT MEASURE. What the app said.
-fn answer(app: &mut PhoneApp, reference: &str, act: &str, words: Option<&str>) -> (String, String) {
+pub(super) fn answer(
+    app: &mut PhoneApp,
+    reference: &str,
+    act: &str,
+    words: Option<&str>,
+) -> (String, String) {
     let step = format!("({act}) {reference}");
     match (act, words) {
         ("reject", Some(why)) => app.type_in(&format!("request-why-{reference}"), why, &step),
