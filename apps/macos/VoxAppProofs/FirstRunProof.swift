@@ -141,6 +141,7 @@
 // found only outside them (the Touch Bar), it is APPARATUS. A case stops at its first red. A SwiftUI Text's words are its accessibility value, not its
 // label: the read-by line, the keyring's effect sentences and a message's text are read there.
 
+import CoreImage
 import XCTest
 
 /// The app under proof's bundle identifier: app-proofs.sh builds it as "Vox Proof", never as
@@ -1959,7 +1960,11 @@ final class FirstRunProof: XCTestCase {
     /// twice, the no-backup notice), as `vox node create` makes it, and attaches it; the empty
     /// window offers New Room; the room takes a post. Every screen on the way is read for Terminal
     /// or a `vox` command. Mutant: the welcome sending the person to `vox node create` in Terminal
-    /// → red at "must not send a person to Terminal".
+    /// → red at "must not send a person to Terminal". My Computers' Create Pairing Code shows the
+    /// code as a QR code that, read from the sheet's pixels as a phone's camera reads it, holds
+    /// exactly the text the sheet shows (ADR-057 H-37). Mutant: the QR code made from the code less
+    /// its last eight characters → red at "the sheet's QR code must hold exactly the pairing code
+    /// it shows", quoting what it held.
     func testANewPersonMakesTheirNodeAndARoomInTheApp() throws {
         let env = ProcessInfo.processInfo.environment
         guard let appPath = env["VOX_PROOF_APP"], let scratchPath = env["VOX_PROOF_SCRATCH"] else {
@@ -2149,6 +2154,52 @@ final class FirstRunProof: XCTestCase {
         tap(pairingUI, Key.id("computer-pairing-begin"), "Create Pairing Code with zero nodes")
         guard let code = words(pairingUI, Key.id("computer-pairing-code"), timeout: 20,
                                "a node-free computer must create a pairing code", until: { $0.hasPrefix("vox") }) else { return }
+        // The same code as a QR code (ADR-057 H-37), read from the sheet's own pixels with
+        // CoreImage's QR detector, as a phone's camera reads it from the screen.
+        guard present(pairingUI, Key.id("computer-pairing-qr"), timeout: 5,
+                      "Create Pairing Code must show the pairing code as a QR code") else { return }
+        let qr = el(pairingUI, Key.id("computer-pairing-qr"))
+        if !inView(pairingUI, qr) { scrollTo(pairingUI, qr) }
+        guard inView(pairingUI, qr) else {
+            keepTree(pairingUI, "the pairing code's QR code could not be scrolled into view")
+            XCTFail("APPARATUS: the sheet's QR code (\(qr.frame)) could not be scrolled wholly into view to read")
+            throw Apparatus("the sheet's QR code could not be scrolled wholly into view to read")
+        }
+        let qrShot = qr.screenshot()
+        let qrKept = XCTAttachment(screenshot: qrShot)
+        qrKept.name = "The pairing code's QR code as the sheet draws it"
+        qrKept.lifetime = .keepAlways
+        add(qrKept)
+        guard let qrPixels = qrShot.image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
+                                        options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]) else {
+            throw Apparatus("XCTest's screenshot of the QR code has no bitmap, or CoreImage gives no QR detector")
+        }
+        func held(_ image: CIImage) -> [String] {
+            detector.features(in: image).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+        }
+        // Premise: the detector reads a QR code of this same code made here, as dense (M, else
+        // L) and drawn as large, on a quiet zone; if not, the reader, not the sheet, failed.
+        guard let ownCode = ["M", "L"].lazy.compactMap({
+            CIFilter(name: "CIQRCodeGenerator",
+                     parameters: ["inputMessage": Data(code.utf8), "inputCorrectionLevel": $0])?.outputImage
+        }).first else { throw Apparatus("CoreImage made no QR code of the sheet's pairing code") }
+        let side = CGFloat(min(qrPixels.width, qrPixels.height))
+        let ownScale = side * 0.8 / ownCode.extent.width
+        let ownDrawn = ownCode.samplingNearest()
+            .transformed(by: CGAffineTransform(scaleX: ownScale, y: ownScale)
+                .concatenating(CGAffineTransform(translationX: side * 0.1, y: side * 0.1)))
+            .composited(over: CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: side, height: side)))
+        guard held(ownDrawn) == [code] else {
+            XCTFail("APPARATUS: CoreImage's detector cannot read a QR code of this \(code.utf8.count)-byte code drawn \(Int(side)) pixels wide; it read \(held(ownDrawn))")
+            throw Apparatus("CoreImage's detector cannot read a QR code of this code at the sheet's size")
+        }
+        let drawnHolds = held(CIImage(cgImage: qrPixels))
+        guard drawnHolds == [code] else {
+            keepTree(pairingUI, "the sheet's QR code does not hold the pairing code it shows")
+            XCTFail("PRODUCT: the sheet's QR code must hold exactly the pairing code it shows (\(code.utf8.count) bytes: \(code)); read from its pixels it holds \(drawnHolds.isEmpty ? "nothing a QR reader can read" : drawnHolds.map { "\($0.utf8.count) bytes: \($0)" }.joined(separator: "; "))")
+            throw Product("the sheet's QR code does not hold the pairing code it shows")
+        }
         let copiedCode = copiedBy(pairingUI) {
             tap(pairingUI, Key.id("computer-copy-code"), "Copy Pairing Code")
         }

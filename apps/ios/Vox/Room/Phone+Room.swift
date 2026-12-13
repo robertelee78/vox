@@ -17,6 +17,7 @@ extension Phone {
             // subscription rereads its arrivals.
             while let phone = self, phone.node === node {
                 phone.refresh()
+                await phone.readWaiting()
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -50,7 +51,8 @@ extension Phone {
         }
     }
 
-    private var open: VoxNode {
+    /// The node, open; else why it cannot be asked.
+    var open: VoxNode {
         get throws {
             guard let node else { throw VoxError.Failed(reason: "your node is not open") }
             return node

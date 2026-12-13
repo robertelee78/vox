@@ -25,7 +25,7 @@ struct FingerprintView: View {
             }
             .padding(Space.s12)
             .cardOutline()
-            HStack(spacing: Space.s12) {
+            SideBySide {
                 Button("Copy Fingerprint") { UIPasteboard.general.string = fingerprint }
                     .accessibilityIdentifier("fingerprint-copy")
                 ShareLink("Share…", item: fingerprint)

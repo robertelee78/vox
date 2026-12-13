@@ -938,7 +938,7 @@ async fn connect_through_nat64(
 }
 
 /// The candidates `endpoint`'s socket can send to, an IPv4-mapped address written as IPv4 on an
-/// IPv4 socket and a link-local one given a link-local socket's scope: what
+/// IPv4 socket and an unscoped link-local one given its local link scopes: what
 /// [`connect_direct_within`] dials, and what a reach counts as a direct rung (V210-122). A reach
 /// whose candidates are all outside this has no direct path, so it asks for its circuit at once
 /// rather than after a dial that could only fail.
@@ -985,23 +985,44 @@ pub fn dialable_candidates(endpoint: &VoxEndpoint, candidates: &[SocketAddr]) ->
     // traced, every answer of the host was dropped so, and the join said `board (unreached)`.
     // Such a socket sends on its own link only, so that is the scope, whatever the peer's own
     // number for that link is. A candidate that names its scope keeps it.
-    candidates
-        .iter()
-        .map(|c| match (local, c.ip().to_canonical()) {
-            (Some(SocketAddr::V4(_)), ip @ std::net::IpAddr::V4(_)) => {
-                SocketAddr::new(ip, c.port())
-            }
+    // A wildcard socket has no one link: try each up interface with a link-local address, using
+    // this machine's scope both to select the route and to recognize the QUIC reply (#1665).
+    // Enumerate only if an unscoped link-local candidate actually needs it, once per call.
+    let mut scopes = None;
+    let mut dialable = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let candidate = match (local, c.ip().to_canonical()) {
+            (Some(SocketAddr::V4(_)), ip @ IpAddr::V4(_)) => SocketAddr::new(ip, c.port()),
             (Some(SocketAddr::V6(l)), IpAddr::V6(ip))
-                if l.ip().is_unicast_link_local()
-                    && ip.is_unicast_link_local()
+                if ip.is_unicast_link_local()
                     && matches!(c, SocketAddr::V6(v) if v.scope_id() == 0) =>
             {
-                SocketAddr::V6(SocketAddrV6::new(ip, c.port(), 0, l.scope_id()))
+                if l.ip().is_unicast_link_local() {
+                    SocketAddr::V6(SocketAddrV6::new(ip, c.port(), 0, l.scope_id()))
+                } else if l.ip().is_unspecified() {
+                    for &scope in scopes.get_or_insert_with(|| {
+                        vox_sockdrops::ipv6_link_local_scopes().unwrap_or_else(|error| {
+                            tracing::warn!(%error, "could not enumerate IPv6 link-local interfaces");
+                            Vec::new()
+                        })
+                    }).iter() {
+                        let scoped = SocketAddr::V6(SocketAddrV6::new(ip, c.port(), 0, scope));
+                        if reachable(&scoped) {
+                            dialable.push(scoped);
+                        }
+                    }
+                    continue;
+                } else {
+                    *c
+                }
             }
             _ => *c,
-        })
-        .filter(reachable)
-        .collect()
+        };
+        if reachable(&candidate) {
+            dialable.push(candidate);
+        }
+    }
+    dialable
 }
 
 /// [`connect_direct_within`]'s staggered dial of candidates already known dialable.

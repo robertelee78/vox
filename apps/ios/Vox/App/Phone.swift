@@ -65,6 +65,9 @@ final class Phone: ObservableObject {
     @Published var arrivals: [String: Int] = [:]
     /// Each room's unread state, as the node says it (ADR-028 R-8): its row's mark and count (H-7).
     @Published var unread: [String: RoomUnread] = [:]
+    /// What waits on the person in each room's open Sessions, as the node counts it (ADR-029 CL-2):
+    /// its row's mark, count and words (`Sessions/Phone+Sessions.swift`, H-19).
+    @Published var waiting: [String: FfiSessionsWaiting] = [:]
     /// Moves each time the node opens or stops: a screen's read begun under one generation is
     /// not shown under another, and a screen clears what it shows when it moves (IO-13; H-7).
     @Published private(set) var generation = 0
@@ -130,6 +133,9 @@ final class Phone: ObservableObject {
         }
         guard name != nil, node == nil else { return }
         phase = .opening
+        // Copies shared from this phone whose shares ended since are deleted before the node
+        // serves again (`Room/Phone+Files.swift`).
+        await Self.reclaim(dataDir)
         do {
             adopt(try await VoxNodeProfile.start(dataDir: dataDir, computerName: computerName,
                                                  listen: Self.listen))
@@ -147,6 +153,7 @@ final class Phone: ObservableObject {
         latest = [:]
         asks = [:]
         unread = [:]
+        waiting = [:]
         generation += 1
         guard let node else { return }
         self.node = nil
@@ -167,9 +174,6 @@ final class Phone: ObservableObject {
         refresh()
         hear(node)
         phase = .open
-        #if VOX_PROOF
-        stageProofJoin()
-        #endif
     }
 
     /// Read the node's rooms and offers again.
@@ -224,6 +228,7 @@ final class Phone: ObservableObject {
             let bytes = Data(passphrase.utf8)
             do {
                 try VoxNodeProfile.prepare(self.dataDir)
+                await Self.reclaim(self.dataDir)
                 let handle = try Passphrase(bytes: bytes)
                 defer { handle.wipe() }
                 let node = try await VoxNode.start(dataDir: self.dataDir.path,

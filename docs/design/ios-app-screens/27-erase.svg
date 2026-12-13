@@ -17,7 +17,7 @@
 <text x="34" y="81" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#f0ece4" text-anchor="start">Rooms</text>
 <text x="195.0" y="81" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="middle">You</text>
 <rect x="0" y="0" width="390" height="844" rx="0" fill="#0c0d0f" fill-opacity="0.72"/>
-<rect x="30.0" y="116" width="330" height="350" rx="14" fill="#1c1d21" stroke="#303137" stroke-width="1"/>
+<rect x="30.0" y="116" width="330" height="422" rx="14" fill="#1c1d21" stroke="#303137" stroke-width="1"/>
 <text x="195.0" y="146" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="middle">Erase node iphone from this iPhone?</text>
 <text x="195.0" y="170" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">Vox first tells every room it can reach that</text>
 <text x="195.0" y="188" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">this phone is leaving, then deletes the</text>
@@ -26,21 +26,25 @@
 <text x="195.0" y="242" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">iPhone, whether or not every room could be</text>
 <text x="195.0" y="260" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">told. There is no backup, and once it starts</text>
 <text x="195.0" y="278" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">it cannot be stopped or undone. Members keep</text>
-<text x="195.0" y="296" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">what you posted. People who trust this node</text>
-<text x="195.0" y="314" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">should remove it from their keyrings.</text>
-<line x1="30.0" y1="372" x2="360.0" y2="372" stroke="#303137" stroke-width="1"/>
-<text x="195.0" y="400" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#ff5f3a" text-anchor="middle">Erase This Phone's Node</text>
-<line x1="30.0" y1="416" x2="360.0" y2="416" stroke="#303137" stroke-width="1"/>
-<text x="195.0" y="444" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="middle">Cancel</text>
-<text x="20" y="490" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#a8a299" text-anchor="start" letter-spacing="1.3">THEN, UNTIL IT IS ERASED</text>
-<rect x="16" y="500" width="358" height="236" rx="10" fill="#16171a"/>
-<text x="32" y="530" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="start">Erasing node iphone</text>
-<text x="32" y="554" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">Telling your rooms this phone is leaving…</text>
-<text x="32" y="584" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">✓ family: told</text>
-<text x="32" y="608" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">✓ release: told</text>
-<text x="32" y="632" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#5ec8ff" text-anchor="start">vox-dev: telling…</text>
-<text x="32" y="656" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#ff5f3a" text-anchor="start">✕ garden: could not be told; no member</text>
-<text x="48" y="680" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#ff5f3a" text-anchor="start">was reached</text>
-<text x="32" y="710" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">Erasing node iphone…</text>
+<text x="195.0" y="296" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">what you posted. Your computers keep listing</text>
+<text x="195.0" y="314" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">this phone in My Computers, its reachability</text>
+<text x="195.0" y="332" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">unknown, and keep its access until you remove</text>
+<text x="195.0" y="350" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">it there with Remove Computer. People who</text>
+<text x="195.0" y="368" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">trust this node should remove it from their</text>
+<text x="195.0" y="386" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">keyrings.</text>
+<line x1="30.0" y1="444" x2="360.0" y2="444" stroke="#303137" stroke-width="1"/>
+<text x="195.0" y="472" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#ff5f3a" text-anchor="middle">Erase This Phone's Node</text>
+<line x1="30.0" y1="488" x2="360.0" y2="488" stroke="#303137" stroke-width="1"/>
+<text x="195.0" y="516" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="middle">Cancel</text>
+<text x="20" y="562" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#a8a299" text-anchor="start" letter-spacing="1.3">THEN, UNTIL IT IS ERASED</text>
+<rect x="16" y="572" width="358" height="236" rx="10" fill="#16171a"/>
+<text x="32" y="602" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="start">Erasing node iphone</text>
+<text x="32" y="626" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">Telling your rooms this phone is leaving…</text>
+<text x="32" y="656" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">✓ family: told</text>
+<text x="32" y="680" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#f0ece4" text-anchor="start">✓ release: told</text>
+<text x="32" y="704" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#5ec8ff" text-anchor="start">vox-dev: telling…</text>
+<text x="32" y="728" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#ff5f3a" text-anchor="start">✕ garden: could not be told; no member</text>
+<text x="48" y="752" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#ff5f3a" text-anchor="start">was reached</text>
+<text x="32" y="782" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="start">Erasing node iphone…</text>
 <rect x="128" y="831" width="134" height="5" rx="2.5" fill="#f0ece4"/>
 </svg>

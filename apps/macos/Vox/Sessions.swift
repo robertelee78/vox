@@ -351,45 +351,6 @@ struct SessionEntryRow: View {
     }
 }
 
-/// Bounded, Unicode-safe pages preserve all native text without rendering code. Markdown is
-/// inline only, its line breaks kept; a link opens only if it is http or https.
-private struct PagedSemanticText: View {
-    let text: String
-    let markdown: Bool
-    @State private var page = 0
-    private let pageCharacters = 4096
-    private var pages: Int { max(1, (text.count + pageCharacters - 1) / pageCharacters) }
-    private var segment: String {
-        let start = text.index(text.startIndex, offsetBy: min(page * pageCharacters, text.count))
-        let end = text.index(start, offsetBy: pageCharacters, limitedBy: text.endIndex) ?? text.endIndex
-        return String(text[start..<end])
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if markdown, let rendered = try? AttributedString(
-                markdown: segment,
-                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-            ) {
-                Text(rendered).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    .environment(\.openURL, OpenURLAction { url in
-                        ["http", "https"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
-                    })
-            } else {
-                Text(segment).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            }
-            if pages > 1 {
-                HStack {
-                    Button("Previous") { page = max(0, page - 1) }.disabled(page == 0)
-                    Text("Page \(page + 1) of \(pages)").secondaryText()
-                    Button("Next") { page = min(pages - 1, page + 1) }.disabled(page + 1 >= pages)
-                }
-            }
-        }
-        .onChange(of: text) { _ in page = min(page, pages - 1) }
-    }
-}
-
 /// Images are fetched only on demand through the Session-authorized media service.
 private struct SessionMediaView: View {
     @ObservedObject var model: NodeModel
@@ -438,18 +399,9 @@ private struct SessionMediaView: View {
             do {
                 let bytes = try await model.sessionMedia(room: room, session: session, entry: media.entry)
                 guard scope == model.sessionMediaScope else { return }
-                guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
-                      let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                      let width = properties[kCGImagePropertyPixelWidth] as? Int,
-                      let height = properties[kCGImagePropertyPixelHeight] as? Int,
-                      width > 0, height > 0, width <= 4096, height <= 4096,
-                      width * height <= 16_000_000,
-                      let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceThumbnailMaxPixelSize: 2048,
-                        kCGImageSourceShouldCacheImmediately: true
-                      ] as CFDictionary), scope == model.sessionMediaScope else {
-                    error = "Image is unsupported or exceeds display bounds."
+                guard let decoded = BoundedImage.decode(data: bytes),
+                      scope == model.sessionMediaScope else {
+                    error = BoundedImage.refused
                     return
                 }
                 image = NSImage(cgImage: decoded, size: .zero)

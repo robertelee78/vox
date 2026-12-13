@@ -4,6 +4,7 @@
 // person can remove (ADR-028 K-4), read by the Mac's rules (`ComposerInput`, apps/shared). A
 // refusal is vox-core's sentence under it, and the text stays in the field (E-7).
 
+import PhotosUI
 import SwiftUI
 
 struct Composer: View {
@@ -21,6 +22,13 @@ struct Composer: View {
     @State private var urgent = false
     /// Whom it can address: the room's other members, by the person's names for them.
     @State private var members: [Addressee] = []
+    /// The paperclip's pickers (S26): the system photo picker, which needs no library permission,
+    /// and the file importer.
+    @State private var choosingPhoto = false
+    @State private var photo: PhotosPickerItem?
+    @State private var importing = false
+    /// What the person picked, waiting for its To: and note.
+    @State private var attaching: Attaching?
 
     private var empty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -59,7 +67,15 @@ struct Composer: View {
                 .scrollIndicators(.hidden)
             }
             HStack(alignment: .bottom, spacing: Space.s8) {
-                // The paperclip (Photos…, Files…: S26, H-29) goes here, before the field.
+                // The paperclip (S26): a file or an image, shared as this node (F-1).
+                Menu {
+                    Button("Photos…") { choosingPhoto = true }.accessibilityIdentifier("attach-photos")
+                    Button("Files…") { importing = true }.accessibilityIdentifier("attach-files")
+                } label: {
+                    Image(systemName: "paperclip")
+                }
+                .accessibilityLabel("Attach")
+                .accessibilityIdentifier("composer-attach")
                 TextField("Message \(name)", text: $text, axis: .vertical)
                     .lineLimit(1...6)
                     .voxField()
@@ -102,13 +118,47 @@ struct Composer: View {
         .task(id: "\(phone.rooms.first { $0.id == room }?.open == true) \(phone.arrivals[room, default: 0]) \(phone.offers.count) \(phone.generation)") {
             await readMembers()
         }
-        // Stopped: the draft and its addresses are cleared, not only covered (IO-13).
+        .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item, .folder]) { picked in
+            switch picked {
+            case let .success(url): attaching = Attaching(source: .file(url))
+            case let .failure(error): refusal = sentence(error)
+            }
+        }
+        .onChange(of: photo) {
+            guard let item = photo else { return }
+            photo = nil
+            let generation = phone.generation
+            Task {
+                do {
+                    guard let data = try await item.loadTransferable(type: Data.self) else {
+                        refusal = "The photo could not be read."
+                        return
+                    }
+                    if generation == phone.generation {
+                        attaching = Attaching(source: .photo(data, item.sharedName))
+                    }
+                } catch {
+                    if generation == phone.generation { refusal = sentence(error) }
+                }
+            }
+        }
+        .sheet(item: $attaching) {
+            AttachSheet(phone: phone, room: room, re: re, attaching: $0, members: members, to: to,
+                        urgent: urgent)
+        }
+        // Stopped: the draft, its addresses and a file waiting to be shared are cleared, not only
+        // covered (IO-13).
         .onChange(of: phone.generation) {
             text = ""
             to = []
             urgent = false
             refusal = nil
             members = []
+            choosingPhoto = false
+            importing = false
+            photo = nil
+            attaching = nil
         }
     }
 

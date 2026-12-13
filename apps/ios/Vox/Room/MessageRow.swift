@@ -5,18 +5,30 @@
 import SwiftUI
 
 struct MessageRow: View {
+    @ObservedObject var phone: Phone
+    /// The room it is in.
+    let room: String
     let message: RoomMessage
-    /// This node's fingerprint.
-    let me: String
     /// Under this node's own message: who read it, by the person's names for them (R-6).
     var readBy: [String] = []
     /// Under this node's own message nobody has read: where it is (R-6, D9).
     var whereabouts: String? = nil
+    /// Under this node's own share: who pulled it (F-7; H-29).
+    var pulledBy: [String] = []
+    /// A file offer's verified copy on this node, as the node last said (H-29).
+    var pulled: String? = nil
+    /// A file offer's pull not done, as the node last said (H-29).
+    var pulling: PullState? = nil
 
     var body: some View {
         switch message.kind {
-        case "ask": AskCard(message: message, me: me)
-        default: SayRow(message: message, me: me, readBy: readBy, whereabouts: whereabouts)
+        case "ask": AskCard(message: message, me: phone.fingerprint)
+        // A share's announcement: its card (S26).
+        case _ where message.file != nil && !message.owed:
+            FileCard(phone: phone, room: room, message: message, file: message.file!, pulled: pulled,
+                     pulling: pulling, pulledBy: pulledBy, readBy: readBy, whereabouts: whereabouts)
+        default:
+            SayRow(message: message, me: phone.fingerprint, readBy: readBy, whereabouts: whereabouts)
         }
     }
 }
