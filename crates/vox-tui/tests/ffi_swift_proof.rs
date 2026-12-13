@@ -6162,22 +6162,37 @@ impl PhoneApp {
         }
     }
 
+    /// Send `request` to the driver and read its one-line answer; `None` when no driver is
+    /// connected, `Ok(0)` when the driver closed its end.
+    fn exchange(
+        &mut self,
+        request: &serde_json::Value,
+        line: &mut String,
+    ) -> Option<std::io::Result<usize>> {
+        let within = request["within"].as_f64().unwrap_or(0.0);
+        let (Some(to), Some(from)) = (self.to.as_mut(), self.from.as_mut()) else {
+            return None;
+        };
+        if let Err(e) = from
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs_f64(within) + TIMEOUT))
+        {
+            return Some(Err(e));
+        }
+        if let Err(e) = writeln!(to, "{request}") {
+            return Some(Err(e));
+        }
+        Some(from.read_line(line))
+    }
+
     /// One request to the driver, and its answer. An answer with an alert on the screen is
     /// PRODUCT: the app shows none in v0.5.0, and asks for no permission (ADR-057 IO-10).
     fn ask(&mut self, request: serde_json::Value) -> serde_json::Value {
-        let within = request["within"].as_f64().unwrap_or(0.0);
-        let (Some(to), Some(from)) = (self.to.as_mut(), self.from.as_mut()) else {
-            panic!("APPARATUS: the driver is not connected");
-        };
-        from.get_ref()
-            .set_read_timeout(Some(Duration::from_secs_f64(within) + TIMEOUT))
-            .unwrap();
-        writeln!(to, "{request}").expect("APPARATUS: the driver is gone");
         let mut line = String::new();
-        let read = from.read_line(&mut line);
-        match read {
-            Ok(n) if n > 0 => {}
-            Ok(_) => {
+        match self.exchange(&request, &mut line) {
+            None => panic!("APPARATUS: the driver is not connected"),
+            Some(Ok(n)) if n > 0 => {}
+            Some(Ok(_)) => {
                 // The driver closed its end: xcodebuild says how it went, once it has.
                 let until = Instant::now() + TIMEOUT;
                 while Instant::now() < until {
@@ -6190,7 +6205,7 @@ impl PhoneApp {
                     self.said
                 );
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 self.runner_ended(&format!("answering {request}"));
                 panic!(
                     "CANNOT MEASURE: the XCUITest driver, xcodebuild still running, did not \
@@ -6209,6 +6224,20 @@ impl PhoneApp {
             answer["alerts"]
         );
         answer
+    }
+
+    /// [`Self::ask`] for a give-up's evidence, read after its verdict is chosen: what the driver
+    /// answered (an alert in it is kept, not judged), or what went wrong, as text. It never
+    /// panics, so the give-up's own verdict stands.
+    fn probe(&mut self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        let mut line = String::new();
+        match self.exchange(&request, &mut line) {
+            None => Err("the driver is not connected".to_owned()),
+            Some(Ok(0)) => Err("the driver closed its end".to_owned()),
+            Some(Ok(_)) => serde_json::from_str(&line)
+                .map_err(|e| format!("the driver answered no JSON ({e}): {line:?}")),
+            Some(Err(e)) => Err(format!("the driver did not answer ({e})")),
+        }
     }
 
     /// Do `what` (launch, terminate, activate, home, lock, unlock).
