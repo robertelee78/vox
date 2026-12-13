@@ -24,11 +24,16 @@
 //!    says the agent's node took it, and the waiting hook gives Claude Code `allow`, on which it
 //!    goes on. Nothing but the computer policy lets the phone's node drive the agent node: the
 //!    agent node, made in this leg, is given no individual grant.
-//! 4. **Remove Computer with the room choice** (S13): paired with B as with A (B's fresh code,
-//!    scanned: (6)), the person removes B, whose review names B's node in the room `computers` and
-//!    offers to evict it or keep it; with Keep chosen, once the removal has finished My Computers
-//!    lists B among the removed computers, and B's `vox computer status` says "This computer was
-//!    removed from its group."
+//! 4. **Remove Computer, evicting** (S13): the person makes a room on the phone, `phoneroom`, with
+//!    New Room (H-31), which B's node and A's node `default` join; paired with B as with A (B's
+//!    fresh code, scanned: (6)), the person removes B, whose review names B's node in
+//!    `phoneroom` and, with Evict from these rooms chosen, says it is to be evicted from it; once
+//!    the removal has finished My Computers lists B among the removed computers (a phone that
+//!    does not is PRODUCT, its red quoting B's `vox computer status` read then), and B's status
+//!    says "This computer was removed from its group."; once My Computers says nothing of the
+//!    removal is pending in `phoneroom` (the room's committed membership reconciled with it), the
+//!    room's members, as the phone's Remove or Readmit Member… reads them (naming A's node, so a
+//!    roster), do not name B's node.
 //! 5. **Removed, then Retire** (S19): once A removes the phone's computer (`vox computer remove
 //!    --keep-rooms`), My Computers says "This computer was removed from its group." and offers the
 //!    local retirement; once Retire Group Locally has finished, it says this computer is in no
@@ -47,23 +52,24 @@
 //! clock-free end: a give-up with every program running is CANNOT MEASURE (ADR-018 §6), except
 //! that the phone offering no way to approve the agent's waiting step (no tab of its Session, or
 //! no Approve), with A's agent node's keyring, read then, not letting the phone's node drive, is
-//! PRODUCT; and a phone that, once Remove Computer finished, does not list B removed is PRODUCT,
-//! its red quoting B's status read then.
+//! PRODUCT.
 //!
 //! NOT OBSERVED: a live Claude Code or OMP taking the approval and going on (an optional proof,
 //! ADR-018 §10 item 2). Not claims here: the camera reading a Mac's QR code from its screen (the
 //! simulator has none; the physical iPhone spike, H-22, `docs/release/ios-physical-iphone-spike.md`);
-//! evicting a member (the evict choice is shown, Keep is taken: the phone's node is no admin of
-//! `computers`, so an eviction would be named for the room's creator, as `vox computer remove`
-//! names it); that a lock clears what My Computers shows (it is covered on the screen while it
-//! is, so nothing on the screen can tell).
+//! evicting B's node from `computers` (the phone's node is no admin there, so the review names
+//! that eviction for the room's creator, as `vox computer remove` names it); that a lock clears
+//! what My Computers shows (it is covered on the screen while it is, so nothing on the screen can
+//! tell).
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (3) Cancel Pairing does
 //! nothing (`cancel_computer_pairing` answers the status, `vox-ffi` `node_computer.rs`): B pairs
 //! with the cancelled code; (1) the review shows this computer instead of the one to add; (2) the
 //! phone's personal selection cleared (`ready` selects no personal node, `vox-ffi` `phone.rs`):
-//! the drive step is refused; (4) Remove Computer does nothing (`remove_computer` answers the
-//! status): B's status still says it is in the group; (5) Retire Group Locally does nothing
+//! the drive step is refused; (4) Remove Computer does nothing (`remove_computer` answers its
+//! review): B's status still says it is in the group; (4) the evict choice ignored (Remove
+//! Computer sends Keep, `RemoveComputer.swift`): B's node stays in `phoneroom`'s members; (5)
+//! Retire Group Locally does nothing
 //! (`change_computer_binding` answers the status): the phone still says removed; (6) Add Computer
 //! reviews the scanned code less its last character; (7) the scanner takes any text as a pairing
 //! code.
@@ -148,7 +154,7 @@ pub fn the_phone_is_one_of_my_computers(
         cfg: tmp.join("b/cfg"),
         identity: "b identity",
     };
-    b.id();
+    let b_node = b.id();
     let (b_daemon, b_out) = b.start("b identity\n");
     watch.borrow_mut().push(Watched {
         name: "computer B's daemon (`vox daemon`)",
@@ -298,15 +304,37 @@ pub fn the_phone_is_one_of_my_computers(
         (&short, &full, &link),
         tmp,
     );
+    // Staging for (4): a room the person makes on the phone with New Room (H-31), which B's node
+    // and A's node `default` join.
+    app.act("terminate");
+    app.act("launch");
+    app.see(&format!("room-{full}"), "(4) staging: Rooms");
+    let (own_link, own) = new_room(app);
+    // A's data root holds two nodes, so its `vox` names the node.
+    for d in [a, &b] {
+        d.run(
+            &[
+                "room",
+                "join",
+                "--node",
+                "default",
+                "--passphrase-file",
+                "-",
+                &own_link,
+            ],
+            &format!("{OWN_PASSPHRASE}\n"),
+        );
+    }
+    let a_node = a.run(&["id", "--node", "default"], "").trim().to_owned();
     // Back to My Computers.
     app.act("terminate");
     app.act("launch");
-    app.see(&format!("room-{full}"), "back to My Computers");
+    app.see(&format!("room-{own}"), "back to My Computers");
     app.tap("you-button", "My Computers");
     app.tap("computers-open", "My Computers");
 
-    // (4) B paired as A was, its code scanned (6), A's room link refused first (7); then B is
-    // removed with its room membership kept.
+    // (4) B paired as A was, its fresh code scanned (6), A's room link refused first (7); then B
+    // is removed, its node evicted from the room the phone made.
     let review = add(app, &b, watch, "(4)", Some(&link));
     assert_eq!(
         review.0, b_name,
@@ -319,14 +347,13 @@ pub fn the_phone_is_one_of_my_computers(
         "(4) B's application",
     );
     let room_row = reviewed_room(app, &b_fp);
-    app.tap("computer-removal-keep", "(4) Keep their memberships");
-    let kept = app.see("computer-removal-room", "(4) Keep their memberships");
+    app.tap("computer-removal-evict", "(4) Evict from these rooms");
+    let evicting = text(&labeled(app, &format!("default in room {OWN}: "))["label"]);
     assert!(
-        room_row.starts_with("default in room computers: ")
-            && kept == "default in room computers: keep membership.",
-        "PRODUCT: Remove Computer's review must name B's node `default` in the room `computers`, with \
-         its removal there kept once Keep their memberships is chosen; it read {room_row:?}, then \
-         {kept:?}"
+        evicting == format!("default in room {OWN}: evict from this room."),
+        "PRODUCT: Remove Computer's review must name B's node `default` in the room the phone \
+         made, {OWN}, to be evicted from it once Evict from these rooms is chosen; it read \
+         {room_row:?}, then {evicting:?}"
     );
     finish(app, "computer-removal-confirm", "(4) Remove Computer");
     let listed = now(app, &format!("computer-removed-{b_fp}"));
@@ -346,6 +373,13 @@ pub fn the_phone_is_one_of_my_computers(
         |(_, out, _)| out.contains("This computer was removed from its group."),
     );
     eprintln!("(4) B's status after the removal: {}", b_said.1);
+    evicted(app, (&own, &b_fp), (&a_node, &b_node));
+    // Back to My Computers.
+    app.act("terminate");
+    app.act("launch");
+    app.see(&format!("room-{own}"), "back to My Computers");
+    app.tap("you-button", "My Computers");
+    app.tap("computers-open", "My Computers");
 
     // (5) A removes the phone; the phone says so, and retires the old group.
     let mut remove = a
@@ -604,8 +638,9 @@ fn pair(d: &Daemon, code: &str) -> (bool, String, String) {
     )
 }
 
-/// Open B's removal review until it names the room the phone's node shares with B (the phone's
-/// node learns B's membership as the room syncs), and return that row as it reads before a choice.
+/// Open B's removal review until it names B's node in the room the phone made, [`OWN`] (the
+/// phone's node learns B's membership as the room syncs), and return that row as it reads before
+/// a choice.
 fn reviewed_room(app: &mut PhoneApp, b_fp: &str) -> String {
     let until = Instant::now() + TIMEOUT;
     loop {
@@ -615,20 +650,107 @@ fn reviewed_room(app: &mut PhoneApp, b_fp: &str) -> String {
             "(4) Remove Computer",
         );
         app.see("computer-removal-confirm", "(4) the removal's review");
-        let row = now(app, "computer-removal-room");
+        let row = labeled(app, &format!("default in room {OWN}: "));
         if row["ok"] == true {
             return text(&row["label"]);
         }
         assert!(
             Instant::now() < until,
-            "CANNOT MEASURE: B's removal review named no room within {}s, the app running; the \
-             phone's node may not have learnt B's membership of `computers`; its screen: {}",
+            "CANNOT MEASURE: B's removal review did not name B's node in {OWN} within {}s, the \
+             app running; the phone's node may not have learnt B's membership; its screen: {}",
             TIMEOUT.as_secs(),
             row["screen"]
         );
         app.tap("computer-removal-cancel", "(4) the removal's review");
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
+}
+
+/// The element whose label holds `words`, as the app shows it now, without waiting.
+fn labeled(app: &mut PhoneApp, words: &str) -> serde_json::Value {
+    app.ask(serde_json::json!({ "do": "labeled", "text": words, "within": 0 }))
+}
+
+/// The room the person makes on the phone for (4), with New Room (H-31), and its passphrase.
+const OWN: &str = "phoneroom";
+const OWN_PASSPHRASE: &str = "phone room passphrase";
+
+/// Make [`OWN`] with New Room, from Rooms, as a person does: its link, as the new room's card
+/// shows it, and its id.
+fn new_room(app: &mut PhoneApp) -> (String, String) {
+    app.tap("rooms-add", "(4) staging: + menu");
+    app.tap("rooms-new", "(4) staging: New Room…");
+    app.type_in("new-room-name", OWN, "(4) staging: the name");
+    app.type_in(
+        "new-room-passphrase",
+        OWN_PASSPHRASE,
+        "(4) staging: the passphrase",
+    );
+    app.tap("new-room-create", "(4) staging: Create");
+    let (step, link) = app.first(
+        &["room-link-url", "new-room-refusal"],
+        "(4) staging: New Room",
+    );
+    assert!(
+        step == "room-link-url",
+        "PRODUCT (staging): New Room was refused: {link}"
+    );
+    let parsed = vox_core::node::link::InviteLink::parse(&link).unwrap_or_else(|e| {
+        panic!("PRODUCT (staging): the new room's card shows {link:?}, not a room link: {e}")
+    });
+    let id = vox_core::node::link::b32_encode(&parsed.channel_id);
+    (link, id)
+}
+
+/// (4) Once My Computers says nothing of B's (`b_fp`) removal is pending in [`OWN`] (the room's
+/// committed membership reconciled with it), the room's members, as the phone's Remove or
+/// Readmit Member… reads them, must not name B's node, `b_node`, and must name A's node
+/// `default`, `a_node`, which stays: the read is a roster. Still pending at the bound is CANNOT
+/// MEASURE.
+fn evicted(app: &mut PhoneApp, (own, b_fp): (&str, &str), (a_node, b_node): (&str, &str)) {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let pending = labeled(app, &format!("Room {OWN}, node "));
+        if pending["ok"] != true {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE (4): B's removal was still pending in {OWN} after {}s, the app \
+             running: {}",
+            TIMEOUT.as_secs(),
+            pending["label"]
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let kept = now(app, &format!("computer-removal-kept-{b_fp}"));
+    app.act("terminate");
+    app.act("launch");
+    app.tap(&format!("room-{own}"), "(4) the room the phone made");
+    app.tap("room-menu", "(4) the Room menu");
+    app.tap("menu-membership", "(4) Remove or Readmit Member…");
+    let stays = format!("membership-remove-{a_node}");
+    let (shown, said) = app.first(
+        &[stays.as_str(), "membership-failure"],
+        "(4) the room's members",
+    );
+    assert!(
+        shown != "membership-failure",
+        "PRODUCT (staging): the phone's read of {OWN}'s members failed: {said}"
+    );
+    let b_listed = now(app, &format!("membership-remove-{b_node}"));
+    assert!(
+        b_listed["ok"] != true,
+        "PRODUCT (4): the person removed B choosing to evict its node, and My Computers says \
+         nothing of that is pending in {OWN}{}, yet {OWN}'s members, as the phone reads them, still \
+         name B's node {b_node}",
+        if kept["ok"] == true {
+            format!(" (it says {})", kept["label"])
+        } else {
+            String::new()
+        }
+    );
+    eprintln!("(4) {OWN}'s members, read on the phone, no longer name B's node {b_node}");
 }
 
 /// Tap `id`, then wait until the action it started has finished (My Computers' "Working…" gone);
