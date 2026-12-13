@@ -45,7 +45,10 @@ guest log, source identity, and `AppProofs.xcresult` with XCTest's screenshots a
 attachments. A red still copies its results. The guest remains running for a UI
 evaluation; stop it with `tart stop vox-app-proofs` when finished. A concurrent run
 is refused by the cache's `run.lock`; inspect a stopped runner before removing a
-stale lock.
+stale lock. In the guest, a run removes a guest `run.lock` whose supervisor is gone (a guest
+stopped right after a run can keep one) and earlier runs' `source-*` checkouts; under twice
+14 GB plus the product's pull reserve free it removes the rebuildable `build-cache/debug`, and
+under 14 GB plus the reserve it refuses with `APPARATUS`.
 
 ```sh
 scripts/app-proofs.sh                         # suite, with its stated optional omissions

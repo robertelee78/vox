@@ -598,7 +598,7 @@ fn drive(
         );
         // Not offered: the verdict is the product's when A's agent node, read now, does not let
         // the phone's node drive; else its drive key may still be on its way.
-        let said_there = what_was_said(app, a, "agent", short);
+        let said_there = what_was_said(app, a, "agent", short, full, phone_fp, &tab);
         let (_, ring, _) = said(a, &["trust", "list", "--node", "agent"]);
         let ring = ring
             .lines()
