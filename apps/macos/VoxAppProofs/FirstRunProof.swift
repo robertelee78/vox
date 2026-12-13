@@ -2171,6 +2171,16 @@ final class FirstRunProof: XCTestCase {
             }
             throw Product("the removal review omits the staged shared room \(room); its readable rows while scrolling were: \(observedRows)")
         }
+        // The removal review's footnote: the rejoin and readmit lines ADR-043 CJ-10 requires.
+        func removalFootnote() throws -> String {
+            let snapshot = try computerReviewSnapshot()
+            guard let footnote = computerReviewElement("computer-confirm-footnote", in: snapshot).map(snapshotShown),
+                  !footnote.isEmpty else {
+                keepTree(pairingUI, "the removal review's footnote could not be read")
+                throw Apparatus("CANNOT MEASURE: the removal review's footnote could not be read")
+            }
+            return footnote
+        }
         func openComputers(_ environment: [String: String]) throws {
             pairingUI.launchEnvironment = environment
             let account = try computerStatus(environment)
@@ -2976,11 +2986,24 @@ final class FirstRunProof: XCTestCase {
               let reference = (try? JSONSerialization.jsonObject(with: Data(oracle.out.utf8))) as? [String: Any],
               let cliStatus = reference["status"] as? Int,
               let cliOutput = reference["out"] as? String,
-              reference["review"] is String else {
+              let cliReview = reference["review"] as? String else {
             throw Apparatus("CANNOT MEASURE: the same-run CLI stale-removal oracle failed or returned an unreadable record: \(oracle.out)")
         }
         guard cliStatus != 0 else {
             throw Product("CLI removed computer A using stale review: \(cliOutput)")
+        }
+        // CJ-10: evicting says who can readmit, in the CLI review's own sentence; Keep evicts
+        // nothing, so its review must not.
+        let readmitWords = cliReview.components(separatedBy: .newlines)
+            .flatMap { $0.trimmingCharacters(in: .whitespaces).components(separatedBy: ". ") }
+            .first { $0.contains("readmit") }
+            .map { $0.hasSuffix(".") ? $0 : $0 + "." }
+        guard let readmitWords else {
+            throw Product("the CLI's removal review does not say who can readmit an evicted member: \(cliReview)")
+        }
+        let evictFootnote = try removalFootnote()
+        guard evictFootnote.contains(readmitWords) else {
+            throw Product("the evicting removal review omits the CLI's \"\(readmitWords)\"; it says: \(evictFootnote)")
         }
         var displayedCLIRefusal = String(try line(cliOutput) { $0.hasPrefix("vox computer: ") }.dropFirst("vox computer: ".count))
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3013,6 +3036,10 @@ final class FirstRunProof: XCTestCase {
         guard tap(pairingUI, Key.id("computer-removal-keep-rooms"), "Keep membership in all listed rooms") else { return }
         try reviewedRoom(fullKeptRoom, consequence: "keep membership")
         try reviewedRoom(fullScopeRoom, consequence: "keep membership")
+        let keepFootnote = try removalFootnote()
+        guard !keepFootnote.contains(readmitWords) else {
+            throw Product("the Keep removal review evicts no one yet says \"\(readmitWords)\": \(keepFootnote)")
+        }
         guard tap(pairingUI, Key.id("computer-confirm"), "Remove computer A and keep its memberships") else { return }
         try removalFinished(managementFp)
         let keptOriginal = try staged(vox, ["room", "roster", "--node", "protected", keptRoom], env: computerB)
@@ -3039,7 +3066,7 @@ final class FirstRunProof: XCTestCase {
             XCTAssertFalse(evictedC.contains(cNode), "PRODUCT: choosing eviction must remove computer C's listed membership: \(evictedC)")
         }
         try quitComputerAccount()
-        print("[proof] Remove Computer: rooms and consequences reviewed; changed scope refused; Keep preserves all listed memberships; eviction removes the listed member")
+        print("[proof] Remove Computer: rooms and consequences reviewed; readmit line shown only when evicting; changed scope refused; Keep preserves all listed memberships; eviction removes the listed member")
 
         // The ordinary app must explain a real storage refusal, not retain its old confirmation.
         try staged(vox, ["node", "create", "storage-failure"],

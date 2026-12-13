@@ -2389,7 +2389,7 @@ private struct MessageRow: View {
                     .textSelection(.enabled)
             }
             if let card = message.card {
-                LinkCardView(card: card)
+                LinkCardView(message: message.id, card: card)
             }
             if !message.work.isEmpty {
                 Text(message.work).caption().secondaryText().textSelection(.enabled)
@@ -2668,6 +2668,9 @@ private struct FileCard: View {
     @State private var details = false
     /// Why a copy was not saved, said on the card.
     @State private var saveFailed: String?
+    /// The announced thumbnail, decoded once, off the main thread, within bounds (`BoundedImage`);
+    /// nil while decoding and when it is none or too large, when the card's glyph is drawn.
+    @State private var thumb: CGImage?
 
     private var sharer: String {
         message.authorName.isEmpty ? String(message.author.prefix(12)) : message.authorName
@@ -2687,7 +2690,7 @@ private struct FileCard: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: Space.s12 * scale) {
-            if let image, let thumb = BoundedImage.decode(data: image.thumb) {
+            if let image, let thumb {
                 Image(nsImage: NSImage(cgImage: thumb, size: .zero))
                     .resizable()
                     .aspectRatio(CGFloat(image.width) / CGFloat(max(image.height, 1)), contentMode: .fit)
@@ -2726,6 +2729,10 @@ private struct FileCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("file-\(file.name)")
         .accessibilityLabel("\(file.folder ? "folder" : "file") \(file.name), \(file.size) bytes")
+        .task(id: message.id) {
+            guard let data = image?.thumb else { return }
+            thumb = await Task.detached { BoundedImage.decode(data: data) }.value
+        }
     }
 
     /// Where this node's copy stands, in one line, with at most one way on.
@@ -2808,12 +2815,18 @@ private struct FileCard: View {
 /// in the message, so drawing it fetches nothing. Opening the link is the person's own choice.
 private struct LinkCardView: View {
     @Environment(\.voxTextScale) private var scale
+    /// The message that carries it: its image is decoded once per message.
+    let message: String
     let card: LinkCard
+    /// The card's image, decoded once, off the main thread, within bounds (`BoundedImage`): the
+    /// peer chose its bytes, and a small file can declare a huge image. Nil draws no image.
+    @State private var picture: CGImage?
 
     var body: some View {
         HStack(alignment: .top, spacing: Space.s12 * scale) {
-            if let data = card.image, let picture = NSImage(data: data) {
-                Image(nsImage: picture).resizable().aspectRatio(contentMode: .fit)
+            if let picture {
+                Image(nsImage: NSImage(cgImage: picture, size: .zero))
+                    .resizable().aspectRatio(contentMode: .fit)
                     .frame(maxWidth: 72, maxHeight: 72)
                     .clipShape(RoundedRectangle(cornerRadius: Radius.control * scale))
                     .accessibilityHidden(true)
@@ -2840,6 +2853,10 @@ private struct LinkCardView: View {
         .cardOutline()
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("card-\(card.url)")
+        .task(id: message) {
+            guard let data = card.image else { return }
+            picture = await Task.detached { BoundedImage.decode(data: data) }.value
+        }
     }
 }
 

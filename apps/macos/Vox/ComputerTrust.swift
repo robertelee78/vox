@@ -837,6 +837,7 @@ private struct ComputerTrustConfirmation: View {
             .accessibilityIdentifier("computer-confirm-affected")
             if let footnote {
                 Text(footnote).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("computer-confirm-footnote")
             }
             if let keepRooms {
                 Toggle("Keep membership in all listed rooms", isOn: keepRooms)
