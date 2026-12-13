@@ -2031,6 +2031,17 @@ pub(crate) async fn session_requests_read(
     })
 }
 
+/// Whether a Session page read is asked again (#1763): only a newest page torn by moving
+/// activity, while the core's one policy (`newest_session_page_patience`) holds.
+pub(crate) fn torn_and_patient<T>(
+    read: &Result<T, VoxError>,
+    before: Option<Digest32>,
+    began: std::time::Instant,
+) -> bool {
+    matches!(read, Err(VoxError::ActivityChanged { .. }))
+        && vox_core::node::ipc::newest_session_page_patience(before, began)
+}
+
 /// One page of the Session `session_id` of `node`, the newest before `before`, as
 /// [`VoxClient::session_read`] and [`crate::VoxNode::session_read`] give it. Saved copies of
 /// its files are not looked up here.
@@ -2135,7 +2146,7 @@ async fn session_page(
 > {
     let which = vox_core::node::drive::SessionFilter::Session(session_id.to_owned());
     match c
-        .session_page_limited(channel_id, which, before, SESSION_WINDOW_ROWS as u64)
+        .session_page_limited(channel_id, which, before, SESSION_WINDOW_ROWS as u64, false)
         .await
     {
         Ok(Frame::SessionPageWithGap {
@@ -3718,11 +3729,31 @@ impl VoxClient {
     ) -> Result<FfiSessionRead, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let node = input_fingerprint(&node)?;
-        let (mut page, actor) = on_held!(self, |c| {
-            let actor = c.me().ok_or_else(not_attached)?;
-            let page = session_read_page(c, channel_id, node, &session_id, before).await?;
-            Ok((page, actor))
-        })?;
+        // A newest page torn by moving activity is asked again by the core's one policy, each
+        // ask its own attempt: the held connection is let go between them, so the observer and
+        // every other read go on while the Session moves (#1763).
+        let held = Arc::clone(&self.held);
+        let (mut page, actor) = self
+            .on_rt(async move {
+                let began = std::time::Instant::now();
+                loop {
+                    let read = {
+                        let mut slot = held.lock().await;
+                        let h = slot.as_mut().ok_or_else(not_attached)?;
+                        h.mend().await?;
+                        let c = &mut h.client;
+                        let actor = c.me().ok_or_else(not_attached)?;
+                        session_read_page(c, channel_id, node, &session_id, before)
+                            .await
+                            .map(|page| (page, actor))
+                    };
+                    if !torn_and_patient(&read, before, began) {
+                        return read;
+                    }
+                    tokio::time::sleep(vox_core::node::ipc::SESSION_PAGE_POLL).await;
+                }
+            })
+            .await?;
         self.enrich_session_files(room, actor, &mut page).await?;
         Ok(page)
     }

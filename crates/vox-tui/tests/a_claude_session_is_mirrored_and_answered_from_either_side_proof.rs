@@ -33,10 +33,10 @@
 //! **Mutations that must turn it red:** the turn's end not mirrored (`Stop` gives no `turn-end`)
 //! → no "— turn ended —" line (#540); a request retired by its waiting hook's release rather than
 //! by the transcript → no "answered in the terminal" (#545); the newest page asked again only
-//! once when torn (`IpcClient::session_page_limited`) → a read in (4) refused (#1763). That last
-//! is a rate, not certain: the refusal needs two folds to land inside one read. Run once each
-//! before this proof was settled, the change stayed green over 30 such reads and went red at the
-//! third of 90; a green run of it says only that the race was missed.
+//! once when torn (the one policy, `newest_session_page_patience`, never holding) → a read in (4)
+//! refused (#1763). That last is a rate, not certain: the refusal needs two folds to land inside
+//! one read. Run once each before this proof was settled, the change stayed green over 30 such
+//! reads and went red at the third of 90; a green run of it says only that the race was missed.
 //!
 //! **ADR-056 Proof 1 — an agent keeps working, and is seen working, while its room's history
 //! expires** (`an_agent_keeps_working_and_is_seen_working_while_its_rooms_history_expires`, a
