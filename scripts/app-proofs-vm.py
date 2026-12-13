@@ -1420,7 +1420,6 @@ expect {
     remote = f'''set -eu
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 cd {shlex.quote(guest)}
-if [ -d run.lock ]; then echo 'app-proofs: APPARATUS: another guest proof still owns the desktop' >&2; exit 2; fi
 git clone source.bundle source-{stamp}
 cd source-{stamp}
 git checkout --detach {shlex.quote(sha)}
@@ -1468,7 +1467,7 @@ VOX_PROOF_VM_GUEST=1 VOX_PROOF_RESULTS={shlex.quote(guest + '/results/' + stamp)
                 sys.stdout.buffer.flush()
             result = proc.wait()
     except KeyboardInterrupt:
-        stop = "kill -TERM \"$(cat " + shlex.quote(guest + "/run.lock/supervisor.pid") + ")\""
+        stop = "kill -TERM \"$(head -1 " + shlex.quote(guest + "/run.lock/supervisor.pid") + ")\""
         cancelled = subprocess.run([*ssh, stop])
         try:
             remaining, _ = proc.communicate(timeout=45)
@@ -1497,6 +1496,56 @@ VOX_PROOF_VM_GUEST=1 VOX_PROOF_RESULTS={shlex.quote(guest + '/results/' + stamp)
     raise SystemExit(result)
 
 
+def started(pid):
+    """The process's start time as `ps` says it, or None when no such process exists."""
+    out = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True)
+    return out.stdout.strip() or None
+
+
+def stale(lock):
+    """A guest run.lock whose supervisor is gone (same PID, same start time) and that does not
+    record an unacknowledged cleanup. A guest stopped right after a run can come back with the
+    lock of a run that had ended: its removal had not reached the disk."""
+    if (lock / "cleanup-unconfirmed").exists():
+        return False
+    try:
+        pid, when = ((lock / "supervisor.pid").read_text().split("\n") + [""])[:2]
+    except OSError:
+        return True
+    return not pid.strip() or started(pid.strip()) is None or bool(when) and started(pid.strip()) != when
+
+
+# One run builds the macOS slice, the release `vox` and the app into build-cache (about 8 GB cold:
+# release, aarch64-apple-darwin, proof-knobs, xcode) and the debug FFI, with room to spare. The
+# guest refuses a run that would not leave the product's pull reserve (`RESERVE`) after it.
+RUN_ROOM = 14_000_000_000
+
+
+def reclaim(guest):
+    """Remove what earlier runs left in the guest; refuse when the disk is still short."""
+    def gb(n):
+        return f"{n / 1e9:.1f} GB"
+    current = Path.cwd()
+    for old in guest.glob("source-*"):
+        if old.is_dir() and old.resolve() != current.resolve():
+            shutil.rmtree(old, ignore_errors=True)
+    found = re.search(r"pub const RESERVE: u64 = ([\d_]+);",
+                      Path("crates/vox-core/src/node/pulls.rs").read_text())
+    if not found:
+        raise RuntimeError("cannot read the product's pull reserve (RESERVE in crates/vox-core/src/node/pulls.rs)")
+    floor = int(found.group(1).replace("_", "")) + RUN_ROOM
+    free = shutil.disk_usage(guest).free
+    if free < floor + RUN_ROOM:
+        # Debug artefacts gain new hashes run after run (25 GB seen); all rebuildable.
+        shutil.rmtree(guest / "build-cache/debug", ignore_errors=True)
+        pruned, free = free, shutil.disk_usage(guest).free
+        print(f"app-proofs: {gb(pruned)} free: removed build-cache/debug; now {gb(free)} free", flush=True)
+    if free < floor:
+        raise RuntimeError(f"guest has {gb(free)} free; needs at least {gb(floor)} (the product's pull "
+                           f"reserve plus {gb(RUN_ROOM)} for one run)")
+    print(f"app-proofs: guest disk: {gb(free)} free (floor {gb(floor)})", flush=True)
+
+
 def guest_run():
     """Own the guest desktop until the proof process group acknowledges termination."""
     guest = Path(sys.argv[2])
@@ -1504,8 +1553,12 @@ def guest_run():
     try:
         lock.mkdir()
     except FileExistsError:
-        raise RuntimeError("another guest proof owns the desktop; inspect its run.lock")
-    (lock / "supervisor.pid").write_text(str(os.getpid()))
+        if not stale(lock):
+            raise RuntimeError("another guest proof owns the desktop; inspect its run.lock")
+        print("app-proofs: removing a stale guest run.lock: its supervisor is gone", flush=True)
+        shutil.rmtree(lock)
+        lock.mkdir()
+    (lock / "supervisor.pid").write_text(f"{os.getpid()}\n{started(os.getpid())}\n")
     proc = None
     confirmed = False
 
@@ -1515,6 +1568,7 @@ def guest_run():
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, cancel)
     try:
+        reclaim(guest)
         proc = subprocess.Popen(["bash", "scripts/app-proofs.sh", *sys.argv[3:]], start_new_session=True)
         result = proc.wait()
         confirmed = True
@@ -1526,11 +1580,14 @@ def guest_run():
                 confirmed = True
             except subprocess.TimeoutExpired:
                 print("app-proofs: APPARATUS: guest cleanup not acknowledged; lock retained", file=sys.stderr)
+                (lock / "cleanup-unconfirmed").touch()
         result = 130
     finally:
-        if confirmed:
+        if confirmed or proc is None:
             (lock / "supervisor.pid").unlink()
             lock.rmdir()
+            # The next run may come after a hard stop of this guest: put the removal on disk.
+            os.sync()
     raise SystemExit(result)
 
 
