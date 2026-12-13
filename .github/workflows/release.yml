@@ -26,8 +26,8 @@ jobs:
   # proved", 2026-09-26). This job re-ran the whole suite that CI had just run on the same commit:
   # ~60 minutes per release spent proving a tree twice, and in v0.2.9 it was the second copy that hit
   # its time budget. Now it waits for CI's `push` run on the selected source branch for exactly
-  # `github.sha` and passes only if that run succeeded. The source is `main`, except tag v0.4.44
-  # uses only `hotfix/v0.4.44` (ADR-058 HF-2). The tree proved is still the tree published: the same SHA.
+  # `github.sha` and passes only if that run succeeded. The source is `main`, except the explicit
+  # v0.4.44 and v0.4.45 hotfix branches (ADR-058 HF-2/HF-4). The tree proved is the tree published.
   ci-passed:
     name: CI passed on this exact commit
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.candidate_only }}
@@ -53,6 +53,8 @@ jobs:
           branch=main
           if [ "$REF" = refs/tags/v0.4.44 ]; then
             branch=hotfix/v0.4.44
+          elif [ "$REF" = refs/tags/v0.4.45 ]; then
+            branch=hotfix/v0.4.45
           fi
           url="repos/$REPO/actions/workflows/ci.yml/runs"
           seen=""
@@ -302,11 +304,6 @@ jobs:
         with:
           name: vox-candidate-normal-aarch64-apple-darwin
           path: ${{ runner.temp }}/vox-candidates/output/normal/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vox-nonshipping-lower-version-test-knobs-aarch64-apple-darwin
-          path: ${{ runner.temp }}/vox-candidates/output/lower-version-test-knobs/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
