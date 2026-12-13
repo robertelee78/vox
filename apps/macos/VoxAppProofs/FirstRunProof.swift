@@ -9566,18 +9566,35 @@ final class FirstRunProof: XCTestCase {
         return view.minY <= f.minY && f.maxY <= view.maxY
     }
 
-    /// The window's scroll view that holds `e` on `e`'s own surface. XCTest lists Settings' Add
-    /// Computer sheet among the descendants of the Settings scroll view it was presented from
-    /// (no Sheet element between them), and the sheet covers that scroll view wholly: XCTest
-    /// finds no hit point in it. One with no hit point is not where `e` is seen or scrolled.
+    /// The window's scroll view that holds `e` on `e`'s own surface: the innermost scroll view
+    /// around it in the window's accessibility tree. A query of each scroll view's descendants
+    /// for `e`'s identifier answered yes for the Session's attention list, under which General
+    /// is not (it is in the Session tab row), so General was scrolled for there and never
+    /// reached. XCTest lists Settings' Add Computer sheet among the descendants of the Settings
+    /// scroll view it was presented from (no Sheet element between them), and the sheet covers
+    /// that scroll view wholly: XCTest finds no hit point in it. One with no hit point is not
+    /// where `e` is seen or scrolled; the next one out is.
     private func holder(_ ui: XCUIApplication, of e: XCUIElement) -> XCUIElement? {
         let f = e.frame
         let id = e.identifier
-        return ui.windows.firstMatch.scrollViews.allElementsBoundByIndex.first(where: {
-            $0.frame.minX <= f.midX && f.midX <= $0.frame.maxX
-                && (id.isEmpty || $0.descendants(matching: .any).matching(identifier: id).firstMatch.exists)
-                && $0.isHittable
-        })
+        let window = ui.windows.firstMatch
+        guard let root = try? window.snapshot() else { return nil }
+        // The scroll views around `e`, innermost first.
+        func around(_ s: XCUIElementSnapshot, _ path: [XCUIElementSnapshot]) -> [XCUIElementSnapshot]? {
+            if (id.isEmpty || s.identifier == id) && s.frame == f {
+                return path.filter { $0.elementType == .scrollView }.reversed()
+            }
+            for child in s.children {
+                if let found = around(child, path + [s]) { return found }
+            }
+            return nil
+        }
+        guard let views = around(root, []), !views.isEmpty else { return nil }
+        let live = window.scrollViews.allElementsBoundByIndex
+        for view in views {
+            if let held = live.first(where: { $0.frame == view.frame }), held.isHittable { return held }
+        }
+        return nil
     }
 
     private func scrollTo(_ ui: XCUIApplication, _ e: XCUIElement) {
