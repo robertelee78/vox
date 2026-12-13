@@ -727,12 +727,16 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
     let root = post(d, &short, "for the phone to mark read");
     app.see(&format!("message-{root}"), "(16) the daemon's post");
     app.on(serde_json::json!({ "do": "back" }), "(16) back to Rooms");
-    post_reply(d, &short, &root, "a reply the room's timeline does not show");
+    post_reply(
+        d,
+        &short,
+        &root,
+        "a reply the room's timeline does not show",
+    );
     let row = format!("room-{ordinary}");
     let badge = format!("room-badge-{ordinary}");
-    let counted = app.ask(
-        serde_json::json!({ "do": "find", "id": badge, "within": TIMEOUT.as_secs_f64() }),
-    );
+    let counted =
+        app.ask(serde_json::json!({ "do": "find", "id": badge, "within": TIMEOUT.as_secs_f64() }));
     assert!(
         counted["ok"] == true,
         "CANNOT MEASURE (16): the room's row did not count the daemon's reply unread within {}s",
