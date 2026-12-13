@@ -1264,21 +1264,8 @@ impl Sink {
     /// An adapter holds a request from its harness (Codex, OpenCode): `entry` is its `approval`
     /// or `question` entry, with its `ref` (the harness's request id). It is posted, and the
     /// first answer a member with drive gives arrives on the receiver; once the harness settles
-    /// it, the adapter calls [`Sink::resolved`].
-    pub async fn request(
-        &self,
-        node: &NodeName,
-        session: &str,
-        entry: String,
-        check: impl Fn(&Given) -> Result<(), String> + Send + Sync + 'static,
-    ) -> Option<oneshot::Receiver<Given>> {
-        self.request_observed(node, session, entry, check)
-            .await
-            .map(|(receiver, _)| receiver)
-    }
-
-    /// Admit an adapter request and return the identity its observer must use when observation
-    /// is lost. The receiver alone conveys an answer; the ticket conveys no answering authority.
+    /// it, the adapter calls [`Sink::resolved`]. The ticket names this exact request for
+    /// [`Sink::holds`] and [`Sink::retire_observation`]; it conveys no answering authority.
     pub async fn request_observed(
         &self,
         node: &NodeName,
@@ -1368,6 +1355,17 @@ impl Sink {
         if let Some(entry) = self.unobserved_entry(node, session, id, &ticket.0, why) {
             self.post_numbered(node, session, vec![entry]).await;
         }
+    }
+
+    /// Whether `id` is still this exact request, not retired since the adapter admitted it:
+    /// expired at a turn's end, settled by its harness, or ended with its Session. An answer the
+    /// adapter could not send at once is sent only while it is.
+    pub fn holds(&self, node: &NodeName, session: &str, id: &str, ticket: &RequestTicket) -> bool {
+        self.with(|all| {
+            all.get(&(node.clone(), session.to_owned()))
+                .and_then(|s| s.asks.get(id))
+                .is_some_and(|ask| Arc::ptr_eq(&ask.ticket, &ticket.0))
+        })
     }
 
     /// Every request still waiting in `session` expires: the harness moved on without settling it
