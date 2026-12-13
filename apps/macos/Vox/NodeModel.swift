@@ -1899,7 +1899,7 @@ final class NodeModel: ObservableObject {
         do {
             let fresh = try await client.nodes()
             guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
-            var recovering = !daemonReachable || observationNeedsRestart
+            let recovering = !daemonReachable || observationNeedsRestart
             machineStateKnown = true
             daemonFailure = nil
             if fresh != nodes { nodes = fresh }
@@ -1932,28 +1932,10 @@ final class NodeModel: ObservableObject {
                 }
                 return
             }
-            // The daemon answered: from here a failure is the held node's own connection, never
-            // the daemon's reachability (#1760). After the daemon restarted under the window its
-            // old attachment is gone while a remembered node is listed attached again: it is held
-            // again, as at launch, asking nothing (ADR-034 WT-5). Only a remembered node, which
-            // the daemon keeps whoever holds it, so letting go of the old connection detaches
-            // nothing; never from the observer's callback, whose Rust task holding it again aborts.
-            func heldView() async throws -> NodeView {
-                do {
-                    return try await client.view()
-                } catch {
-                    guard restartObservation, listedNode?.keep == true,
-                          epoch == nodeObservationEpoch, !Task.isCancelled else { throw error }
-                    _ = try await client.attach(node: node, passphrase: nil)
-                    recovering = true
-                    return try await client.view()
-                }
-            }
-            let view: NodeView
-            do {
-                view = try await heldView()
-            } catch {
-                guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
+            // The daemon answered: from here a failure is the held node's own connection or
+            // observer, never the daemon's reachability (#1760, ADR-034 WT-4). The machine rows
+            // keep the fresh list; the node's notice says what failed, with Try Again.
+            func heldNodeFailed(_ error: Error) {
                 daemonReachable = true
                 daemonFailure = nil
                 individualTrustFacts = [:]
@@ -1965,6 +1947,13 @@ final class NodeModel: ObservableObject {
                 invalidateRoomAnchorState(preservingSnapshot: true)
                 invalidateMemberRoles()
                 reportBackground(error)
+            }
+            let view: NodeView
+            do {
+                view = try await client.view()
+            } catch {
+                guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
+                heldNodeFailed(error)
                 return
             }
             guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
@@ -1992,7 +1981,13 @@ final class NodeModel: ObservableObject {
                     stepRetentionLoading = false
                 }
 
-                try await client.subscribe(listener: Listener(model: self))
+                do {
+                    try await client.subscribe(listener: Listener(model: self))
+                } catch {
+                    guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
+                    heldNodeFailed(error)
+                    return
+                }
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
                 let refreshed = await refresh(restartObservation: false)
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
