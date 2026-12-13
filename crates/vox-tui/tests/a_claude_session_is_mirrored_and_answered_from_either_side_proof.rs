@@ -1456,7 +1456,8 @@ fn waiting_ref(plain: &str, line: &str, flag: &str) -> Option<String> {
 ///    with `vox room session` as its operator (ADR-029 SC-2), trusting nobody but `person`. The
 ///    hook gives the approval; once the harness records it, `claude-a` (what the app reads) reads
 ///    "approved here" and `person` "answered in Vox by claude-a: approved", with no request waiting
-///    on either.
+///    on either. Before that, an own-node rejection larger than the node's 256 KiB frame is said
+///    as not sent, with that bound, and the request still waits (#1747).
 /// 6. a file sent in from the Session's own node: it lands whole on that node, where the Session
 ///    says (no tunnel runs from a node to itself, so it is copied from the share).
 /// 7. another node on the same daemon, through the own-node path: the test, as an attacker
@@ -1474,7 +1475,8 @@ fn waiting_ref(plain: &str, line: &str, flag: &str) -> Option<String> {
 /// request still waits. The own-node request served as whichever attached node
 /// holds the Session (not the one the connection is attached as) → arm 7's request is delivered.
 /// A renamed session's Session not renamed until its next message (the rename record dropped) →
-/// arm 8 reads the old name.
+/// arm 8 reads the old name. An own-node frame over the bound said as "may or may not have been
+/// delivered" → arm 5's oversized rejection is not told as not sent.
 #[test]
 #[ignore = "real binary; run in release"]
 fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
@@ -1659,6 +1661,35 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
     let e5 = serde_json::json!({ "command": "touch e5" });
     let hook = ask("toolu_5", "Bash", &e5);
     session_says("Bash: touch e5 — approve or reject?");
+    // #1747: an answer larger than the node's own frame is refused before a byte is written. It
+    // is said as not sent, with the bound, and the request stays waiting for the approval below.
+    let huge = "\"".repeat(140 << 10);
+    let (ok, out, err) = w.vox(
+        AGENT,
+        &[
+            "room", "session", &room, SESSION, "--reject", "toolu_5", &huge,
+        ],
+        None,
+    );
+    let said = format!("{out}{err}").trim().to_owned();
+    println!("[proof] 5. a 140 KiB --reject of toolu_5 from {AGENT}: {said}");
+    assert!(
+        !ok && said.contains("not sent to")
+            && said.contains(
+                "it is larger than this node's 256 KiB drive frame; nothing was sent, and the \
+                 request it answers was left as it was"
+            ),
+        "PRODUCT: arm 5: an own-node answer larger than the node's frame must be told as not \
+         sent, with the bound, leaving the request as it was; vox said {said:?}"
+    );
+    let (_, out, _) = w.vox(AGENT, &["room", "session", &room, SESSION, "--json"], None);
+    assert!(
+        out.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|l| l["ref"] == "toolu_5" && l["kind"] == "approval" && l["waiting"] == true),
+        "PRODUCT: arm 5: after the oversized answer was not sent, toolu_5 must still be waiting; \
+         {AGENT} read:\n{out}"
+    );
     let (ok, out, err) = w.vox(
         AGENT,
         &["room", "session", &room, SESSION, "--approve", "toolu_5"],
