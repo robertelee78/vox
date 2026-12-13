@@ -142,6 +142,7 @@
 // label: the read-by line, the keyring's effect sentences and a message's text are read there.
 
 import CoreImage
+import Vision
 import XCTest
 
 /// The app under proof's bundle identifier: app-proofs.sh builds it as "Vox Proof", never as
@@ -2255,7 +2256,8 @@ final class FirstRunProof: XCTestCase {
         guard let code = words(pairingUI, Key.id("computer-pairing-code"), timeout: 20,
                                "a node-free computer must create a pairing code", until: { $0.hasPrefix("vox") }) else { return }
         // The same code as a QR code (ADR-057 H-37), read from the sheet's own pixels with
-        // CoreImage's QR detector, as a phone's camera reads it from the screen.
+        // Vision's barcode reader, as a camera reads a screen. CoreImage's QR detector read
+        // nothing from a sheet's whole, sharp code that Vision read at every scale (#1755).
         guard present(pairingUI, Key.id("computer-pairing-qr"), timeout: 5,
                       "Create Pairing Code must show the pairing code as a QR code") else { return }
         let qr = el(pairingUI, Key.id("computer-pairing-qr"))
@@ -2270,13 +2272,16 @@ final class FirstRunProof: XCTestCase {
         qrKept.name = "The pairing code's QR code as the sheet draws it"
         qrKept.lifetime = .keepAlways
         add(qrKept)
-        guard let qrPixels = qrShot.image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
-                                        options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]) else {
-            throw Apparatus("XCTest's screenshot of the QR code has no bitmap, or CoreImage gives no QR detector")
+        guard let qrPixels = qrShot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            throw Apparatus("XCTest's screenshot of the QR code has no bitmap")
         }
-        func held(_ image: CIImage) -> [String] {
-            detector.features(in: image).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+        func held(_ image: CIImage) throws -> [String] {
+            let request = VNDetectBarcodesRequest()
+            request.symbologies = [.qr]
+            do { try VNImageRequestHandler(ciImage: image).perform([request]) } catch {
+                throw Apparatus("Vision could not run its barcode reader over the QR code's pixels: \(error)")
+            }
+            return (request.results ?? []).compactMap(\.payloadStringValue)
         }
         // Premise: the detector reads a QR code of this same code made here, as dense (M, else
         // L) and drawn as large, on a quiet zone; if not, the reader, not the sheet, failed.
@@ -2290,11 +2295,12 @@ final class FirstRunProof: XCTestCase {
             .transformed(by: CGAffineTransform(scaleX: ownScale, y: ownScale)
                 .concatenating(CGAffineTransform(translationX: side * 0.1, y: side * 0.1)))
             .composited(over: CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: side, height: side)))
-        guard held(ownDrawn) == [code] else {
-            XCTFail("APPARATUS: CoreImage's detector cannot read a QR code of this \(code.utf8.count)-byte code drawn \(Int(side)) pixels wide; it read \(held(ownDrawn))")
-            throw Apparatus("CoreImage's detector cannot read a QR code of this code at the sheet's size")
+        let ownHolds = try held(ownDrawn)
+        guard ownHolds == [code] else {
+            XCTFail("APPARATUS: Vision's barcode reader cannot read a QR code of this \(code.utf8.count)-byte code drawn \(Int(side)) pixels wide; it read \(ownHolds)")
+            throw Apparatus("Vision's barcode reader cannot read a QR code of this code at the sheet's size")
         }
-        let drawnHolds = held(CIImage(cgImage: qrPixels))
+        let drawnHolds = try held(CIImage(cgImage: qrPixels))
         guard drawnHolds == [code] else {
             keepTree(pairingUI, "the sheet's QR code does not hold the pairing code it shows")
             XCTFail("PRODUCT: the sheet's QR code must hold exactly the pairing code it shows (\(code.utf8.count) bytes: \(code)); read from its pixels it holds \(drawnHolds.isEmpty ? "nothing a QR reader can read" : drawnHolds.map { "\($0.utf8.count) bytes: \($0)" }.joined(separator: "; "))")
