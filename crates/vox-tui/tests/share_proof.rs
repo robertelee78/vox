@@ -35,7 +35,9 @@
 //! bob's node and `vox room get` try a 2^60-byte share); count a fetch cut short as pulled (red:
 //! alice's card says carol pulled report.bin); refetch every file of a folder (red: the re-pull
 //! says 10 fetched); announce an image without its thumbnail (red: bob reads no
-//! thumbnail for photo.png).
+//! thumbnail for photo.png); the node's pull returns its raw transfer error, not the refusal
+//! (red: the daemon's pull of stopped-file.txt says the socket's error); the node's folder
+//! failure carries the CLI's resume advice (red: stopped-folder's reason says "a get of it").
 
 #![cfg(unix)]
 
@@ -1251,6 +1253,13 @@ fn a_share_refusal_does_not_mistake_withdrawn_trust_for_a_gone_offer() {
             "PRODUCT: Request::Pull of stopped {name} must name Alice's refusal to this node \
              and the uncertain cause, not a socket error, withdrawn trust, a categorical gone \
              offer or reshare advice; daemon said: {why}"
+        );
+        // The reason is the app's card too (Mac and phone): it carries no `vox room get` verb
+        // and no count of files fetched, which the CLI adds where it prints a folder's failure.
+        assert!(
+            !lower.contains("a get of it") && !lower.contains("fetched before it stopped"),
+            "PRODUCT: Request::Pull of stopped {name} must give the app's card the one shared \
+             sentence, not the CLI's resume advice; daemon said: {why}"
         );
     }
 

@@ -1904,13 +1904,9 @@ impl Pulls {
                 if self.paths.verify_profile().is_ok() {
                     let _ = std::fs::remove_dir(&dir);
                 }
-                let why = self
+                return Err(self
                     .why_not_collected(offer, &mut events, e, !done.fetched.is_empty())
-                    .await;
-                return Err(format!(
-                    "{why}; {} fetched before it stopped, and a get of it again keeps them",
-                    done.fetched.len()
-                ));
+                    .await);
             }
         };
         pull.files = done.placed;
