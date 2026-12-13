@@ -14,6 +14,7 @@ func sentence(_ error: Error) -> String {
     case let VoxError.Unknown(reason): return asSentence(reason)
     case let VoxError.WrongPassphrase(reason): return asSentence(reason)
     case let VoxError.Busy(reason): return asSentence(reason)
+    case let VoxError.ActivityChanged(reason): return asSentence(reason)
     default: return asSentence(error.localizedDescription)
     }
 }

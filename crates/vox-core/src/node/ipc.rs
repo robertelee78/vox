@@ -1403,6 +1403,11 @@ pub const ROOM_VIEW_CHUNK_TOO_LARGE: &str =
 /// revision), or since the revision a continuing cursor names. A selection that carries no
 /// revision is read again ([`IpcClient::session_selection`]); a stale cursor starts over.
 pub const SESSIONS_CHANGED: &str = "the room's Sessions changed; refresh the listing";
+/// A Session page was torn by a fold of the room's Session activity while it was read. A page
+/// with a cursor is asked again once (the cursor's interval is what the refusal protects); the
+/// newest page, which pins nothing, within [`SESSION_PAGE_PATIENCE`]
+/// ([`IpcClient::session_page_limited`], #1763).
+pub const SESSION_ACTIVITY_CHANGED: &str = "the room's Session activity changed; refresh the page";
 /// How long a Session list page is asked again while the room's Sessions move or its saved
 /// history refreshes ([`IpcClient::session_selection`]), and how often.
 pub const SESSION_PAGE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -11420,6 +11425,7 @@ impl IpcClient {
         limit: u64,
     ) -> Result<Frame> {
         let mut retry = false;
+        let began = std::time::Instant::now();
         loop {
             let supported = self.session_gap_supported != Some(false);
             let request = if supported {
@@ -11462,13 +11468,13 @@ impl IpcClient {
                     });
                 }
                 Ok(Frame::Error { reason })
-                    if !retry
-                        && reason
-                            == Error::StreamRefused(
-                                "the room's Session activity changed; refresh the page",
-                            )
-                            .to_string() =>
+                    if (!retry
+                        || (before.is_none() && began.elapsed() < SESSION_PAGE_PATIENCE))
+                        && reason == Error::StreamRefused(SESSION_ACTIVITY_CHANGED).to_string() =>
                 {
+                    if retry {
+                        tokio::time::sleep(SESSION_PAGE_POLL).await;
+                    }
                     retry = true;
                 }
                 // An interrupted page was asked again once already (`Self::request`).

@@ -2924,6 +2924,15 @@ fn answered(frame: Frame) -> Result<Frame, VoxError> {
         {
             Err(VoxError::PassphraseNeeded { reason })
         }
+        // A page torn by a fold of the room's Session activity, as the core names it: typed, so
+        // a reader keeps what it shows and reads the newest again (#1763).
+        Frame::Error { reason }
+            if reason
+                == Error::StreamRefused(vox_core::node::ipc::SESSION_ACTIVITY_CHANGED)
+                    .to_string() =>
+        {
+            Err(VoxError::ActivityChanged { reason })
+        }
         Frame::Error { reason } => {
             // Join replies retain a named fault for terminal clients. Explain that same fault
             // in the app, preserving the daemon's step and responder diagnostics after it.

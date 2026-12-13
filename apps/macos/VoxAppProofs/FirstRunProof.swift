@@ -6399,17 +6399,25 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "the Session did not open at its newest line")
             XCTFail("PRODUCT: a Session opened must show its newest line, P7-LINE-060, in view; it is not on screen 20 s after bob's Session was chosen")
         }
-        try toolCall(61)
-        guard sessionHolds("P7-LINE-061", within: 30) else {
-            throw Apparatus("bob's 61st tool call never reached alice's node (`vox room session --node alice`), so following it cannot be checked")
+        // A burst of steps while the Session is watched (#1763): a read the app makes as a step
+        // lands is often torn by the next one's fold, so the app must keep following through it.
+        // The core's refusal is a rate (about one immediate read in four), so this burst makes a
+        // window lost to one near-certain without the fix, not certain.
+        for n in 61...90 { try toolCall(n) }
+        guard sessionHolds("P7-LINE-090", within: 30) else {
+            throw Apparatus("bob's 90th tool call never reached alice's node (`vox room session --node alice`), so following it cannot be checked")
         }
         let followUntil = Date().addingTimeInterval(30)
-        while Date() < followUntil && !inTimeline(Key.showing("P7-LINE-061")) {
+        while Date() < followUntil && !inTimeline(Key.showing("P7-LINE-090"))
+                && locate(ui, Key.id("session-reload-newest")) == nil {
             Thread.sleep(forTimeInterval: 0.25)
         }
-        if !inTimeline(Key.showing("P7-LINE-061")) {
-            keepTree(ui, "the Session did not follow its new line")
-            XCTFail("PRODUCT: a Session watched at its newest line must follow what it prints next; P7-LINE-061 is not on screen 30 s after bob's session made it")
+        if let reload = locate(ui, Key.id("session-reload-newest")) {
+            keepTree(ui, "the Session stopped following during a burst of steps")
+            XCTFail("PRODUCT: a Session watched at its newest line must follow a burst of steps; the app stopped following and offers \"\(shown(reload))\" instead of P7-LINE-090")
+        } else if !inTimeline(Key.showing("P7-LINE-090")) {
+            keepTree(ui, "the Session did not follow its new lines")
+            XCTFail("PRODUCT: a Session watched at its newest line must follow what it prints next; P7-LINE-090 is not on screen 30 s after bob's session made it")
         }
         // D18: a message to the room while the Session is shown is not seen, so it counts.
         guard let before = newCount() else {
@@ -6437,7 +6445,7 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "a message seen in General was still counted")
             XCTFail("PRODUCT: General shown with D18-UNSEEN in view must read it, so mission's row counts one fewer new; it still says \"\(shown(el(ui, Key.id("room-mission"))))\"")
         }
-        print("[proof] Session opened at P7-LINE-060 and followed P7-LINE-061; D18-UNSEEN counted while a Session was shown (\(before) → \(counted) new), read once General showed it (\(after))")
+        print("[proof] Session opened at P7-LINE-060 and followed a burst to P7-LINE-090; D18-UNSEEN counted while a Session was shown (\(before) → \(counted) new), read once General showed it (\(after))")
 
         // (3c) The family LAN asks for its helper only when turned on (the app review's proposal 4): a sheet
         // that names where to allow it, waits, and, once macOS says it is allowed and the person is

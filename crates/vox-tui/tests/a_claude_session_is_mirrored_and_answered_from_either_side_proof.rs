@@ -19,6 +19,11 @@
 //!    output whole in one Details view; the second call "answered in the terminal: approved";
 //!    the reply; "— turn ended —". The permission hook, which waited for an answer from the
 //!    Session, exits printing nothing once the terminal answered: it gave Claude Code no decision.
+//! 4. A second turn of 90 small Bash calls, each followed at once by `person` reading the
+//!    Session's newest page, as a watcher does when a step lands (#1763): every read is answered,
+//!    none refused because a fold moved the Session's activity while it was read,
+//!    and the last call is read. A read refused only after the client's whole patience
+//!    (`SESSION_PAGE_PATIENCE`) of moving activity is CANNOT MEASURE.
 //!
 //! **Which side a red is on.** What `vox room session` printed, or what the hook printed or did
 //! not do, is `PRODUCT:`. Setup that the product refused (`vox node create`, the room, trust) is
@@ -26,7 +31,11 @@
 //!
 //! **Mutations that must turn it red:** the turn's end not mirrored (`Stop` gives no `turn-end`)
 //! → no "— turn ended —" line (#540); a request retired by its waiting hook's release rather than
-//! by the transcript → no "answered in the terminal" (#545).
+//! by the transcript → no "answered in the terminal" (#545); the newest page asked again only
+//! once when torn (`IpcClient::session_page_limited`) → a read in (4) refused (#1763). That last
+//! is a rate, not certain: the refusal needs two folds to land inside one read. Run once each
+//! before this proof was settled, the change stayed green over 30 such reads and went red at the
+//! third of 90; a green run of it says only that the race was missed.
 //!
 //! **ADR-056 Proof 1 — an agent keeps working, and is seen working, while its room's history
 //! expires** (`an_agent_keeps_working_and_is_seen_working_while_its_rooms_history_expires`, a
@@ -537,6 +546,70 @@ fn a_claude_sessions_activity_reaches_its_session_and_the_terminal_answer_is_sai
         big.len(),
         whole.len()
     );
+
+    // ---- (4) the newest page, read at once after each step of a second turn (#1763) ----
+    w.hook_done(
+        &room,
+        &with(
+            base("UserPromptSubmit", &work, &transcript.0),
+            serde_json::json!({ "prompt": "Follow along.", "prompt_id": "p-2" }),
+        ),
+    );
+    let patience = vox_core::node::ipc::SESSION_PAGE_PATIENCE;
+    for n in 1..=90 {
+        let id = format!("toolu_F{n:02}");
+        let echo = serde_json::json!({ "command": format!("echo follow-{n:02}"), "description": "Follow" });
+        w.hook_done(
+            &room,
+            &with(
+                base("PreToolUse", &work, &transcript.0),
+                serde_json::json!({ "tool_name": "Bash", "tool_input": echo, "tool_use_id": id }),
+            ),
+        );
+        let out = format!("follow-{n:02}\n");
+        transcript.tool_result(&id, &out, false);
+        w.hook_done(
+            &room,
+            &with(
+                base("PostToolUse", &work, &transcript.0),
+                serde_json::json!({
+                    "tool_name": "Bash", "tool_input": echo, "tool_use_id": id,
+                    "tool_response": { "stdout": out, "stderr": "", "interrupted": false },
+                    "duration_ms": 1,
+                }),
+            ),
+        );
+        // Whether this page shows the step yet is not the claim (its fold may still run); that
+        // the read is answered is.
+        let began = Instant::now();
+        let (ok, plain, err) = w.vox(PERSON, &["room", "session", &room, SESSION], None);
+        if !ok && began.elapsed() >= patience {
+            panic!(
+                "CANNOT MEASURE: the read after step {n} was refused only after {:?} of moving \
+                 activity, past the client's patience: {plain}{err}",
+                began.elapsed()
+            );
+        }
+        assert!(
+            ok,
+            "PRODUCT: `vox room session`, read right after step {n} landed, must be answered, \
+             not refused; it said:\n{plain}{err}"
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (ok, plain, err) = w.vox(PERSON, &["room", "session", &room, SESSION], None);
+        if ok && plain.contains("echo follow-90") {
+            println!("[proof] (4) 90 reads right after 90 steps all answered; the last step read");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "PRODUCT: within 60 s, {PERSON} never read the second turn's last call; `vox room \
+             session` said:\n{plain}{err}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 // ---- driving through tmux (ADR-029 DR-1, DR-5; #544's Claude Code adapter) ---------------------
