@@ -2993,10 +2993,13 @@ final class FirstRunProof: XCTestCase {
             throw Product("CLI removed computer A using stale review: \(cliOutput)")
         }
         // CJ-10: evicting says who can readmit, in the CLI review's own sentence; Keep evicts
-        // nothing, so its review must not.
+        // nothing, so its review must not. The CLI prints its heading (which names the computer,
+        // a host name of any words), then indented node and room rows, then its warnings: the
+        // sentence is read from the first unindented line after the heading, never from a name.
         let readmitWords = cliReview.components(separatedBy: .newlines)
-            .flatMap { $0.trimmingCharacters(in: .whitespaces).components(separatedBy: ". ") }
-            .first { $0.contains("readmit") }
+            .drop { !$0.hasPrefix("Remove computer ") }.dropFirst()
+            .first { !$0.isEmpty && !$0.hasPrefix(" ") }
+            .flatMap { $0.components(separatedBy: ". ").first { $0.contains("readmit") } }
             .map { $0.hasSuffix(".") ? $0 : $0 + "." }
         guard let readmitWords else {
             throw Product("the CLI's removal review does not say who can readmit an evicted member: \(cliReview)")
