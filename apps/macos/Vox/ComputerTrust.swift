@@ -104,18 +104,30 @@ private final class ComputerTrustModel: ObservableObject {
             problem = nil
         } catch {
             // Keep last-known facts visible, but never offer approval or claim current success
-            // after losing the daemon; a new connection is tried on the next refresh. A refusal
-            // the daemon answered loses nothing: the controls stay offered, so the person can do
-            // what it asks ("review again").
-            switch error {
-            case VoxError.Unreachable(_), VoxError.ReadInterrupted(_):
+            // after losing the daemon. Which an action's failure was, a refusal the daemon
+            // answered or a daemon gone mid-request, is not guessed from the error: the
+            // connection is dropped and the status read again at once, on a new one, and
+            // `reachable` is what that read finds. A refusal so leaves the controls offered, so
+            // the person can do what it asks ("review again"); a daemon gone greys them.
+            client = nil
+            if refreshing {
                 reachable = false
-                client = nil
-            default:
-                break
+                problem = sentence(error)
+                return
             }
-            if refreshing { problem = sentence(error) }
-            else { actionProblem = sentence(error) }
+            do {
+                let connection = try await VoxClient.open(dataRoot: "")
+                client = connection
+                status = try await connection.computerStatus()
+                reachable = true
+                problem = nil
+            } catch let read {
+                client = nil
+                reachable = false
+                problem = sentence(read)
+            }
+            // Last, with no wait after it: the refusal is shown as the action ends.
+            actionProblem = sentence(error)
         }
     }
 
