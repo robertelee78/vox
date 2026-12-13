@@ -14,7 +14,8 @@ pub struct RemovalRoom {
     pub local_node: Digest32,
     /// Local admin when available, otherwise the room creator for the operator's command.
     pub command_node: Digest32,
-    /// Exact reviewed governance projection; changed rooms require another review.
+    /// The reviewed roster head: a digest of the room's members (CJ-10), zero for a closed room.
+    /// A roster that changed requires another review.
     pub revision: u64,
 }
 

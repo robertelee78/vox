@@ -5541,20 +5541,75 @@ fn computer_removal_resumes_its_saved_room_choices_after_restart() {
 }
 
 /// RG-8: the interactive question is asked once, and keeping rooms never restores offers.
+/// CJ-10's scope check (#1767): a member admitted to the reviewed room between the question and
+/// its answer is refused in CJ-10's words with nothing removed; a service shared there instead
+/// changes no membership and no authority, so the removal goes through on the first answer.
 #[cfg(feature = "optional-proofs")]
 #[test]
 #[ignore = "two paired computers; release with test-knobs,optional-proofs"]
 fn computer_removal_keeps_rooms_without_offering_removed_nodes() {
     let mut journey = RoomTrustJourney::new(false);
-    let (ok, out, question) = journey.a.run(
-        &["computer", "remove", &journey.beta_computer, "--keep-rooms"],
-        "y\n",
+    let remove = ["computer", "remove", &journey.beta_computer, "--keep-rooms"];
+    let roster = || {
+        let (ok, out, err) = journey
+            .a
+            .run(&["room", "roster", &journey.room, "--node", "alpha"], "");
+        assert!(
+            ok,
+            "APPARATUS: alpha's roster of the removal room: {out}{err}"
+        );
+        out
+    };
+    let (ok, out, said) = remove_answered_after(&journey.a, &remove, || {
+        let before = roster();
+        removal_join(&journey.c, "gamma", &journey.link);
+        assert!(
+            wait_until(RETURN_WITHIN, || roster() != before),
+            "APPARATUS: alpha did not read gamma's admission to the reviewed room"
+        );
+    });
+    println!("[proof] #1767 a member admitted between question and answer: {out}{said}");
+    assert!(
+        !ok && said.contains("the rooms changed since you reviewed them; review again"),
+        "PRODUCT: a member admitted to the reviewed room between the question and its answer \
+         must be refused as a changed scope: {out}{said}"
     );
+    let status = computer(&journey.a, &["status"]);
+    assert!(
+        status["removals"].as_array().is_none_or(Vec::is_empty),
+        "PRODUCT: a removal refused for a changed scope saved a removal: {status}"
+    );
+    let (ok, out, question) = remove_answered_after(&journey.a, &remove, || {
+        let (ok, o, e) = journey.a.run(
+            &[
+                "service",
+                "add",
+                &journey.room,
+                "rg1767",
+                "127.0.0.1:9",
+                "--node",
+                "alpha",
+            ],
+            "",
+        );
+        assert!(ok, "APPARATUS: share a service in the removal room: {o}{e}");
+        assert!(
+            wait_until(RETURN_WITHIN, || journey
+                .a
+                .run(&["service", "list", &journey.room, "--node", "alpha"], "")
+                .1
+                .contains("rg1767")),
+            "APPARATUS: alpha did not list the service it shared in the removal room"
+        );
+    });
+    println!("[proof] #1767 a service shared between question and answer: {out}{question}");
     assert!(
         ok && question.matches("[y/N]").count() == 1
             && question.contains(&journey.beta)
             && question.contains("keep membership"),
-        "PRODUCT: removal did not ask once with the reviewed node and room choice: {out}{question}"
+        "PRODUCT: removal did not ask once with the reviewed node and room choice, or a service \
+         shared between the question and its answer (no membership or authority changed) \
+         refused it: {out}{question}"
     );
     assert!(
         wait_until(CHANGE_SHOWN_WITHIN, || grant_words(
@@ -5587,6 +5642,81 @@ fn computer_removal_keeps_rooms_without_offering_removed_nodes() {
         ok && !offers.contains(&journey.beta),
         "PRODUCT: removed computer's node offered despite --keep-rooms: {offers}{err}"
     );
+}
+
+/// `vox args` answered as a person answers its question: `between` runs once the `[y/N]`
+/// question is on the terminal, then `y` is typed. Whether it succeeded, its output, and all
+/// it printed to the terminal, the question included.
+#[cfg(feature = "optional-proofs")]
+fn remove_answered_after(
+    account: &Account,
+    args: &[&str],
+    between: impl FnOnce(),
+) -> (bool, String, String) {
+    let mut child = account
+        .cmd(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("APPARATUS: spawn vox {args:?}: {e}"));
+    let mut stderr = child
+        .stderr
+        .take()
+        .expect("APPARATUS: the command's terminal");
+    let (tx, said) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut question = Vec::new();
+    let deadline = Instant::now() + ACTOR_WITHIN;
+    while !String::from_utf8_lossy(&question).contains("[y/N]") {
+        match said.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => question.extend(chunk),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let out = child
+                    .wait_with_output()
+                    .expect("APPARATUS: the command's end");
+                panic!(
+                    "PRODUCT: `vox {}` ended without asking its question: {}{}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&question)
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                panic!(
+                    "CANNOT MEASURE: `vox {}` asked no question within {ACTOR_WITHIN:?}; it \
+                     printed: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&question)
+                );
+            }
+        }
+    }
+    between();
+    child
+        .stdin
+        .take()
+        .expect("APPARATUS: the command's input")
+        .write_all(b"y\n")
+        .expect("APPARATUS: answer the question");
+    let out = child
+        .wait_with_output()
+        .expect("APPARATUS: the command's end");
+    reader.join().expect("APPARATUS: the terminal reader");
+    question.extend(said.try_iter().flatten());
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&question).into_owned(),
+    )
 }
 
 #[cfg(feature = "optional-proofs")]

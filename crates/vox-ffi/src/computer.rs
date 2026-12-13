@@ -271,7 +271,8 @@ pub struct ComputerRemovalRoom {
     pub local_node: String,
     /// This computer's node that may evict the member, base32; none until one can.
     pub command_node: Option<String>,
-    /// The room's reviewed governance revision; a room that changed needs another review.
+    /// The room's reviewed roster head (a digest of its members); a roster that changed needs
+    /// another review.
     pub revision: u64,
 }
 impl From<core::RemovalRoom> for ComputerRemovalRoom {
