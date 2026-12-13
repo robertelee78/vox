@@ -351,13 +351,16 @@ final class FirstRunProof: XCTestCase {
             }
             let at = Date()
             let to = app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)"
-            // Taken from a Vox that is still running a second later: not Vox quitting.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            // Taken from a Vox that is still running 4 s later and not in front again: not Vox
+            // quitting, and not a moment's loss a person clicks back from, as the proof does at
+            // its next click or read (`bringBack`).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
                 let voxRunning = NSRunningApplication.runningApplications(withBundleIdentifier: proofAppID)
                     .contains { !$0.isTerminated }
-                if voxRunning, self?.handedOff == false {
+                let voxInFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == proofAppID
+                if voxRunning, !voxInFront, self?.handedOff == false {
                     self?.lostForeground.append((at, to))
-                    print("[foreground] Vox lost the foreground to \(to) (\(app.bundleIdentifier ?? "?"))")
+                    print("[foreground] Vox lost the foreground to \(to) (\(app.bundleIdentifier ?? "?")) and is not in front 4 s later")
                 }
             }
         }
@@ -427,12 +430,13 @@ final class FirstRunProof: XCTestCase {
     /// Another app's window in front of Vox's main window and over a quarter of it (a person's
     /// window, a system overlay such as the screenshot tool's), by the window list's owner, layer
     /// and bounds only: never an image. Nil when nothing covers it, or Vox has no window.
-    /// A window of the system's over the screen point `at` that takes clicks there and is no part
-    /// of Vox: a Notification Center banner or panel, or the screenshot overlay (screencaptureui,
-    /// "Screenshot"), which may be the person's own. Uses window ownership, layer and bounds,
-    /// plus target hittability for Notification Center's transparent container. Never an image.
+    /// A window of the system's over the screen point `at` (nil: anywhere on screen) that takes
+    /// clicks there and is no part of Vox: a Notification Center banner or panel, or the
+    /// screenshot overlay (screencaptureui, "Screenshot"), which may be the person's own. Uses
+    /// window ownership, layer and bounds, plus target hittability for Notification Center's
+    /// transparent container. Never an image.
     /// Its owner, layer and bounds, else nil. Never stopped: waited out.
-    private func systemOverlayOver(_ at: CGPoint, targetHittable: Bool) -> String? {
+    private func systemOverlayOver(_ at: CGPoint?, targetHittable: Bool) -> String? {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                  kCGNullWindowID) as? [[String: Any]] ?? []
         for w in windows {
@@ -441,7 +445,8 @@ final class FirstRunProof: XCTestCase {
                   (w[kCGWindowLayer as String] as? Int ?? -1) >= 0,
                   (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
                   let b = w[kCGWindowBounds as String] as? NSDictionary,
-                  let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.contains(at) else { continue }
+                  let r = CGRect(dictionaryRepresentation: b as CFDictionary),
+                  at.map { r.contains($0) } ?? true else { continue }
             // Notification Center can own a transparent full-screen container while its
             // banner occupies only a corner. Its bounds alone do not show interception.
             // XCTest's hit eligibility permits the click; the journey still proves its result.
@@ -450,6 +455,16 @@ final class FirstRunProof: XCTestCase {
             return "\(owner), layer \(w[kCGWindowLayer as String] ?? "?"), \(Int(r.width))×\(Int(r.height)) at \(Int(r.minX)),\(Int(r.minY))"
         }
         return nil
+    }
+
+    /// Vox back in front, as a person clicks back into it: activated, and once more after 2 s if
+    /// it did not come. Whether it is in front.
+    private func bringBack(_ ui: XCUIApplication) -> Bool {
+        for _ in 0..<2 where ui.state != .runningForeground {
+            ui.activate()
+            _ = ui.wait(for: .runningForeground, timeout: 2)
+        }
+        return ui.state == .runningForeground
     }
 
     /// macOS's own question "Allow “Vox” to find devices on local networks?" (R35/SP-3): asked
@@ -9037,10 +9052,7 @@ final class FirstRunProof: XCTestCase {
     /// The premise: Vox in front, with words XCTest reads in what it shows. APPARATUS otherwise.
     private func windowReadable(_ ui: XCUIApplication, file: StaticString = #filePath,
                                 line: UInt = #line) -> Bool {
-        if ui.state != .runningForeground {
-            ui.activate()
-            _ = ui.wait(for: .runningForeground, timeout: 5)
-        }
+        if ui.state != .runningForeground { _ = bringBack(ui) }
         guard ui.state == .runningForeground else {
             XCTFail("APPARATUS: Vox is not in front (state \(ui.state.rawValue)), so what it shows cannot be checked",
                     file: file, line: line)
@@ -9454,7 +9466,7 @@ final class FirstRunProof: XCTestCase {
     @discardableResult
     private func tap(_ ui: XCUIApplication, _ key: Key, _ what: String, premise: Premise? = nil,
                      file: StaticString = #filePath, line: UInt = #line) -> Bool {
-        let end = Date().addingTimeInterval(10)
+        var end = Date().addingTimeInterval(10)
         repeat {
             if let e = locate(ui, key) {
                 // Shown but out of view (off screen, or clipped by its scroll view): scrolled to,
@@ -9470,21 +9482,38 @@ final class FirstRunProof: XCTestCase {
                             file: file, line: line)
                     return false
                 }
+                // Vox put behind another app, not by the proof (a handoff of its own, the HTTP
+                // control's browser, or Vox's own file panel or preview in front): clicked back
+                // into, as a person does.
+                if !reached(), ui.state == .runningBackground, !handedOff, expectedHTTPActivation == nil,
+                   !["com.apple.appkit.xpc.", "com.apple.quicklook."].contains(where: {
+                       NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix($0) == true
+                   }) {
+                    _ = bringBack(ui)
+                }
                 if !reached() { scrollTo(ui, e) }
                 if !reached() {
                     // Notification Center's container while a banner shows can take XCTest's hit
-                    // point from a target already in view: waited out as below, never clicked through.
+                    // point from a target already in view; and a banner shown anywhere (macOS's
+                    // "Software Update Available" at the screen's corner) can leave Vox's whole
+                    // tree disabled while it shows. Waited out, as a person waits, never clicked
+                    // through; the attempt's own bound waits with it.
                     let at = CGPoint(x: e.frame.midX, y: e.frame.midY)
-                    let clearBy = Date().addingTimeInterval(20)
-                    while !reached(), systemOverlayOver(at, targetHittable: e.isHittable) != nil, Date() < clearBy {
+                    let overlay = {
+                        self.systemOverlayOver(at, targetHittable: e.isHittable)
+                            ?? (ui.isEnabled ? nil : self.systemOverlayOver(nil, targetHittable: false))
+                    }
+                    let waited = Date(), clearBy = waited.addingTimeInterval(20)
+                    while !reached(), overlay() != nil, Date() < clearBy {
                         Thread.sleep(forTimeInterval: 0.5)
                     }
-                    if !reached(), let held = systemOverlayOver(at, targetHittable: e.isHittable) {
+                    if !reached(), let held = overlay() {
                         keepTree(ui, "a system window covered \(what)")
                         XCTFail("APPARATUS: \(held) covered \(what) (\(key)) for 20 s; not Vox's, and left alone",
                                 file: file, line: line)
                         return false
                     }
+                    end = end.addingTimeInterval(Date().timeIntervalSince(waited))
                 }
                 if reached() {
                     // A notification banner, or the screenshot overlay (the person may be taking
