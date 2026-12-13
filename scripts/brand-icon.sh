@@ -12,8 +12,12 @@
 #                              symbolic link, so it lives there and nowhere else): vox-mark.svg on
 #                              its plate, and at 16 and 32 px vox-mark-small.svg, which holds there;
 #   apps/macos/Vox/Assets.xcassets/MenuBarIcon.imageset/
-#                              the menu bar item's template image, vox-menubar.svg as a vector PDF.
-# Both are committed, so building the app needs no SVG renderer; run this again after changing
+#                              the menu bar item's template image, vox-menubar.svg as a vector PDF;
+#   apps/ios/Vox/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+#                              the iPhone app icon: vox-mark.svg on bg.base to every edge, 1024 px,
+#                              opaque (iOS draws its own rounded mask; App Store Connect refuses an
+#                              icon with an alpha channel).
+# All are committed, so building the apps needs no SVG renderer; run this again after changing
 # the mark. Needs `rsvg-convert` (librsvg: `brew install librsvg`).
 set -euo pipefail
 
@@ -59,6 +63,30 @@ trap 'rm -rf "$WORK"' EXIT
 SMALL_ICON="$WORK/vox-icon-small.svg"
 plate "$SMALL" 1.5 128 "$SMALL_ICON"
 
+# The iPhone icon has no plate: bg.base fills the whole square and iOS masks it. The mark starts
+# from the Mac icon's proportions to its plate, carried from the 824 px plate to the 1024 px
+# square (its scale and its offset from the plate's top both times 1024/824, so it sits a little
+# low as the Mac's does), and is then drawn 15% larger about its own centre (y 274 of its 512
+# square): the decider's choice of 2026-12-12. It spans x 170-854 and y 240-900 of 1024, inside
+# the middle 80% of the square, where iOS's mask never reaches.
+PHONE_ICON="$ROOT/apps/ios/Vox/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+phone_scale="$(awk 'BEGIN { printf "%g", 1.36 * 1024 / 824 * 1.15 }')"
+phone_ty="$(awk -v s="$phone_scale" 'BEGIN { printf "%g", (186 - 100) * 1024 / 824 + 274 * (s / 1.15 - s) }')"
+PHONE_SVG="$WORK/vox-icon-phone.svg"
+cat >"$PHONE_SVG" <<EOF
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <rect width="1024" height="1024" fill="#0c0d0f"/>
+  <g transform="translate($(awk -v s="$phone_scale" 'BEGIN { printf "%g", 512 - 256 * s }'),$phone_ty) scale($phone_scale)">
+$(awk '/<\/svg>/ { inside = 0 } inside && !/<title>/ { print } /<svg[ >]/ { inside = 1 }' "$MARK")
+  </g>
+</svg>
+EOF
+rsvg-convert -w 1024 -h 1024 "$PHONE_SVG" -o "$PHONE_ICON"
+if [[ $(sips -g hasAlpha "$PHONE_ICON" | awk 'NR > 1 { print $2 }') != no ]]; then
+    echo "brand-icon: $PHONE_ICON has an alpha channel; App Store Connect refuses it" >&2
+    exit 1
+fi
+
 mkdir -p "$SET"
 images=""
 for spec in 16:1 16:2 32:1 32:2 128:1 128:2 256:1 256:2 512:1 512:2; do
@@ -101,4 +129,4 @@ cat >"$BAR/Contents.json" <<EOF
   }
 }
 EOF
-echo "brand-icon: wrote $ICON, $SET and $BAR from $MARK, $SMALL and $MENUBAR"
+echo "brand-icon: wrote $ICON, $SET, $BAR and $PHONE_ICON from $MARK, $SMALL and $MENUBAR"

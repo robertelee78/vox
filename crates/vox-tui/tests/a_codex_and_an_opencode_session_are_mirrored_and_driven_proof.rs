@@ -34,6 +34,13 @@
 //!    told no Session of the room has that name, and nothing of S1, not even its name, is shown.
 //! 6. The app-server goes away: `--say` to S1 is refused and says why (DR-5, DR-6).
 //!
+//! Oversized answers (#1721) are refused before the waiting request is consumed: ASCII,
+//! multibyte and JSON-escaped text, and Codex's exact encoded boundary. A fitting answer then
+//! reaches the same native request. A permissions reply copied from Codex's own request is
+//! also bounded before handoff. OpenCode exercises oversized rejection reasons and recovery.
+//! Both native harnesses keep 64 small approvals waiting together; the 64th and the first
+//! still reach their own native requests when approved from the Session.
+//!
 //! Between 4 and 5, Codex renames S1's thread (`thread/name/updated`): Session S1 reads the new
 //! name with no message posted (ADR-029 MD-1). The OpenCode session is titled before Vox follows
 //! it, and its Session reads that title with no `session.updated` after the follow; then it is
@@ -228,11 +235,51 @@ impl World {
                 return plain;
             }
             assert!(
+                !plain.contains("observation stopped"),
+                "PRODUCT: while waiting to read {want:?} in Session {session}, observation \
+                 stopped; `vox room session` said:\n{plain}{err}"
+            );
+            assert!(
                 Instant::now() < deadline,
-                "PRODUCT: within {within:?}, {PERSON} (with drive) never read {want:?} in Session \
-                 {session}; `vox room session` said:\n{plain}{err}"
+                "CANNOT MEASURE: within {within:?}, {PERSON} (with drive) did not read {want:?} \
+                 in Session {session}; `vox room session` last said:\n{plain}{err}"
             );
             std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    /// Observe every staged request still answerable together, not just a growing history.
+    fn read_waiting(&self, session: &str, requests: &[String], within: Duration) -> String {
+        let deadline = Instant::now() + within;
+        let waiting_commands: Vec<String> = requests
+            .iter()
+            .map(|request| format!("--approve {request},"))
+            .collect();
+        loop {
+            let (ok, plain, err) =
+                self.vox(PERSON, &["room", "session", &self.room, session], None);
+            assert!(
+                !plain.contains("observation stopped")
+                    && !plain.contains("not answerable from Vox"),
+                "PRODUCT: 64 small requests must coexist without stopping observation or \
+                 losing their answerability; `vox room session` said:\n{plain}{err}"
+            );
+            if ok
+                && waiting_commands.iter().all(|command| {
+                    plain.lines().any(|line| {
+                        line.trim_start().starts_with("waiting: ")
+                            && line.contains(command.as_str())
+                    })
+                })
+            {
+                return plain;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "CANNOT MEASURE: did not observe all 64 staged requests waiting together in \
+                 Session {session} within {within:?}; last public Session output:\n{plain}{err}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -644,17 +691,19 @@ fn a_codex_session_is_mirrored_and_driven() {
         "PRODUCT: {PERSON}, with drive, approving the request waiting in S1 must be handed to \
          the session; `vox room session --approve` said: {said}"
     );
-    let accepted = app.received(within, |v| {
-        v.get("id") == Some(&json!(7)) && v.get("result").is_some()
-    });
-    println!("[proof] (3) the app-server received: {accepted:?}");
+    let accepted = app
+        .received(within, |v| {
+            v.get("id") == Some(&json!(7)) && v.get("method").is_none()
+        })
+        .unwrap_or_else(|| {
+            panic!("CANNOT MEASURE: no native frame for approval id 7 reached the app-server within {within:?}")
+        });
+    println!("[proof] (3) the app-server received: {accepted}");
     assert_eq!(
-        accepted
-            .as_ref()
-            .and_then(|v| v.pointer("/result/decision")),
+        accepted.pointer("/result/decision"),
         Some(&json!("accept")),
         "PRODUCT: the approval must reach Codex as `accept` on that request's id (7); the \
-         app-server received {accepted:?}"
+         app-server received {accepted}"
     );
     // Codex settles the request, runs the command, replies and ends the turn.
     app.tell_subscribers(
@@ -690,6 +739,142 @@ fn a_codex_session_is_mirrored_and_driven() {
         "PRODUCT: Session S1 must show the approval as approved here (Codex settled it with \
          Vox's answer) and the turn's end; it showed:\n{turn1}"
     );
+
+    // #1721: refuse before consuming; the same question can still receive a fitting answer.
+    let question = "question-1721";
+    app.tell_subscribers(
+        S1,
+        "item/tool/requestUserInput",
+        json!({"threadId": S1, "turnId": turn, "itemId": question,
+            "questions": [{"id": "q", "header": "Plan", "question": "What next for 1721?",
+                "options": [], "isOther": true}]}),
+        Some(1721),
+    );
+    w.read_until(S1, "What next for 1721?", within);
+    let overhead = json!({"jsonrpc": "2.0", "id": 1721,
+        "result": {"answers": {"q": {"answers": [""]}}}})
+    .to_string()
+    .len();
+    let fitting = "x".repeat((64 << 10) - overhead);
+    for (case, text) in [
+        ("70 KiB ASCII", "x".repeat(70 << 10)),
+        ("JSON escaping", "\"".repeat(33 << 10)),
+        ("multibyte UTF-8", "界".repeat(23 << 10)),
+        ("encoded limit plus one", format!("{fitting}x")),
+    ] {
+        let pair = format!("q={text}");
+        let (ok, said) = w.drive(PERSON, S1, &["--answer", question, &pair]);
+        println!("[proof] #1721 {case}: {said}");
+        assert!(
+            !ok && said.contains("too large for Codex") && said.contains("still waiting"),
+            "PRODUCT: {case} must be refused before taking the waiting Codex question; vox said: {said}"
+        );
+    }
+    let pair = format!("q={fitting}");
+    let (ok, said) = w.drive(PERSON, S1, &["--answer", question, &pair]);
+    assert!(ok, "PRODUCT: the same question must still accept an answer at the encoded 64 KiB limit; vox said: {said}");
+    let received = app
+        .received(within, |v| v["id"] == 1721)
+        .unwrap_or_else(|| {
+            panic!("CANNOT MEASURE: no native frame for the fitting answer to Codex question 1721 reached the app-server within {within:?}")
+        });
+    assert_eq!(
+        received.pointer("/result/answers/q/answers/0"),
+        Some(&json!(fitting)),
+        "PRODUCT: the full fitting answer must be the first answer reaching the original \
+         Codex question; the app-server received {received}"
+    );
+    app.tell_subscribers(
+        S1,
+        "serverRequest/resolved",
+        json!({"threadId": S1, "requestId": 1721}),
+        None,
+    );
+    // A short approval can copy a large permissions object from Codex's own request.
+    app.tell_subscribers(
+        S1,
+        "item/permissions/requestApproval",
+        json!({"threadId": S1, "turnId": turn, "itemId": "permissions-1721",
+            "permissions": {"description": "p".repeat(70 << 10)}}),
+        Some(1722),
+    );
+    w.read_until(S1, "permissions-1721", within);
+    let (ok, said) = w.drive(PERSON, S1, &["--approve", "permissions-1721"]);
+    assert!(!ok && said.contains("too large for Codex"), "PRODUCT: a large encoded permissions reply must be refused before taking its waiter; vox said: {said}");
+    let (ok, said) = w.drive(PERSON, S1, &["--reject", "permissions-1721"]);
+    assert!(ok, "PRODUCT: the same permissions request must still accept a fitting rejection; vox said: {said}");
+    let rejected = app
+        .received(within, |v| v["id"] == 1722)
+        .unwrap_or_else(|| {
+            panic!("CANNOT MEASURE: no native frame for the fitting rejection of Codex permissions request 1722 reached the app-server within {within:?}")
+        });
+    assert_eq!(
+        rejected.pointer("/result/permissions"),
+        Some(&json!({})),
+        "PRODUCT: the fitting rejection must be the first answer reaching the original \
+         Codex permissions request; the app-server received {rejected}"
+    );
+    app.tell_subscribers(
+        S1,
+        "serverRequest/resolved",
+        json!({"threadId": S1, "requestId": 1722}),
+        None,
+    );
+    println!("[proof] #1721 all oversized Codex answers refused; exact-limit answer and permissions rejection reached their original requests");
+
+    // All 64 small native requests must remain waiting at once, including the last admitted.
+    let capacity_requests: Vec<String> =
+        (1..=64).map(|n| format!("capacity-codex-{n:02}")).collect();
+    for (i, request) in capacity_requests.iter().enumerate() {
+        let heard = app.tell_subscribers(
+            S1,
+            "item/commandExecution/requestApproval",
+            json!({"threadId": S1, "turnId": turn, "itemId": request,
+                "command": "printf capacity", "reason": format!("Capacity approval {}", i + 1),
+                "availableDecisions": ["accept", "cancel"]}),
+            Some(172100 + i as u64),
+        );
+        assert!(
+            heard > 0,
+            "APPARATUS: no app-server subscriber could receive staged capacity request {request}"
+        );
+    }
+    let waiting = w.read_waiting(S1, &capacity_requests, within);
+    println!("[proof] #1721 Codex has all 64 approvals waiting together:\n{waiting}");
+    for i in [63, 0] {
+        let request = &capacity_requests[i];
+        let rpc = 172100 + i as u64;
+        let (ok, said) = w.drive(PERSON, S1, &["--approve", request]);
+        assert!(
+            ok,
+            "PRODUCT: Codex capacity request {} must still be answerable with all 64 staged; \
+             `vox room session --approve` said: {said}",
+            i + 1
+        );
+        let received = app.received(within, |v| v["id"] == rpc).unwrap_or_else(|| {
+            panic!(
+                "CANNOT MEASURE: no native frame for Codex capacity request {} \
+                        (id {rpc}) reached the app-server within {within:?}",
+                i + 1
+            )
+        });
+        assert_eq!(
+            received.pointer("/result/decision"),
+            Some(&json!("accept")),
+            "PRODUCT: Codex capacity request {} must receive accept on its own id {rpc}; \
+             the app-server received {received}",
+            i + 1
+        );
+    }
+    // Native resolution retires the two answered requests and the rest answered at the terminal.
+    for i in 0..capacity_requests.len() {
+        app.tell_subscribers(
+            S1,
+            "serverRequest/resolved",
+            json!({"threadId": S1, "requestId": 172100 + i as u64}),
+            None,
+        );
+    }
 
     // ---- (4) S1 closes and is resumed under its id: its next turn reaches the Session ----
     app.close(S1);
@@ -745,7 +930,7 @@ fn a_codex_session_is_mirrored_and_driven() {
     let started = app.received(within, |v| v["method"] == "turn/start");
     println!("[proof] (5) the app-server received: {started:?}");
     let started = started.unwrap_or_else(|| {
-        panic!("PRODUCT: no turn/start reached the app-server for {PERSON}'s typed text")
+        panic!("CANNOT MEASURE: no turn/start reached the app-server for {PERSON}'s typed text within {within:?}")
     });
     assert_eq!(
         started.pointer("/params/threadId"),
@@ -916,8 +1101,8 @@ fn an_opencode_session_is_mirrored_and_driven() {
         }
         assert!(
             Instant::now() < deadline,
-            "PRODUCT: within {within:?}, the OpenCode session's prompt never reached its \
-             Session; `vox room session` said:\n{plain}--stderr--\n{err}--end--"
+            "CANNOT MEASURE: within {within:?}, the OpenCode session's prompt did not reach its \
+             Session; `vox room session` last said:\n{plain}--stderr--\n{err}--end--"
         );
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -981,6 +1166,107 @@ fn an_opencode_session_is_mirrored_and_driven() {
         "PRODUCT: an interrupt must reach OpenCode as the interrupt of session {OC}; the plugin \
          made {calls}"
     );
+
+    // #1721: OpenCode has the same consumption order for rejection reasons.
+    let permission = "permission-1721";
+    host.event(json!({"type": "permission.asked", "data": {
+        "sessionID": OC, "id": permission, "action": "bash", "resources": ["1721-output"]}}));
+    w.read_until(OC, permission, within);
+    for (case, reason) in [
+        ("70 KiB ASCII", "x".repeat(70 << 10)),
+        ("JSON escaping", "\"".repeat(33 << 10)),
+        ("multibyte UTF-8", "界".repeat(23 << 10)),
+    ] {
+        let (ok, said) = w.drive(PERSON, OC, &["--reject", permission, &reason]);
+        println!("[proof] #1721 OpenCode {case}: {said}");
+        assert!(
+            !ok && said.contains("too large for OpenCode") && said.contains("still waiting"),
+            "PRODUCT: {case} must be refused before taking the waiting OpenCode permission; vox said: {said}"
+        );
+    }
+    let (ok, said) = w.drive(PERSON, OC, &["--reject", permission, "not yet"]);
+    assert!(ok, "PRODUCT: the same OpenCode permission must still accept a fitting rejection; vox said: {said}");
+    let calls = host.ask("calls 30 2", within)["calls"].clone();
+    let replies: Vec<_> = calls
+        .as_array()
+        .expect("APPARATUS: host calls array")
+        .iter()
+        .filter(|c| c["method"] == "permission.reply" && c["input"]["requestID"] == permission)
+        .collect();
+    let first_reply = calls
+        .as_array()
+        .expect("APPARATUS: host calls array")
+        .get(1)
+        .unwrap_or_else(|| {
+            panic!("CANNOT MEASURE: no native call after the interrupt was observed for the \
+                    fitting OpenCode rejection before the host's call wait ended; plugin calls: {calls}")
+        });
+    assert!(
+        first_reply["method"] == "permission.reply"
+            && first_reply["input"]["requestID"] == permission
+            && first_reply["input"]["sessionID"] == OC
+            && replies.len() == 1
+            && replies[0]["input"]["decision"] == "reject"
+            && replies[0]["input"]["message"] == "not yet",
+        "PRODUCT: only the fitting rejection must reach the original OpenCode permission; plugin calls: {calls}"
+    );
+    host.event(json!({"type": "permission.replied", "data": {
+        "sessionID": OC, "requestID": permission, "reply": "reject"}}));
+
+    let capacity_requests: Vec<String> = (1..=64)
+        .map(|n| format!("capacity-opencode-{n:02}"))
+        .collect();
+    for request in &capacity_requests {
+        host.event(json!({"type": "permission.asked", "data": {
+            "sessionID": OC, "id": request, "action": "bash", "resources": ["capacity"]}}));
+    }
+    let waiting = w.read_waiting(OC, &capacity_requests, within);
+    println!("[proof] #1721 OpenCode has all 64 permissions waiting together:\n{waiting}");
+    // The host already recorded the interrupt and the fitting rejection above.
+    for (answered, i) in [63, 0].into_iter().enumerate() {
+        let request = &capacity_requests[i];
+        let (ok, said) = w.drive(PERSON, OC, &["--approve", request]);
+        assert!(
+            ok,
+            "PRODUCT: OpenCode capacity request {} must still be answerable with all 64 staged; \
+             `vox room session --approve` said: {said}",
+            i + 1
+        );
+        let calls = host.ask(&format!("calls 30 {}", 3 + answered), within)["calls"].clone();
+        let replies: Vec<_> = calls
+            .as_array()
+            .expect("APPARATUS: host calls array")
+            .iter()
+            .filter(|c| {
+                c["method"] == "permission.reply" && c["input"]["requestID"] == request.as_str()
+            })
+            .collect();
+        let first_reply = calls
+            .as_array()
+            .expect("APPARATUS: host calls array")
+            .get(2 + answered)
+            .unwrap_or_else(|| {
+                panic!(
+                    "CANNOT MEASURE: no next native call for OpenCode capacity request {} \
+                        was observed before the host's call wait ended; plugin calls: {calls}",
+                    i + 1
+                )
+            });
+        assert!(
+            first_reply["method"] == "permission.reply"
+                && first_reply["input"]["requestID"] == request.as_str()
+                && replies.len() == 1
+                && replies[0]["input"]["sessionID"] == OC
+                && replies[0]["input"]["decision"] == "once",
+            "PRODUCT: OpenCode capacity request {} must receive exactly one approval on its \
+             own native request and session; plugin calls: {calls}",
+            i + 1
+        );
+    }
+    for request in &capacity_requests {
+        host.event(json!({"type": "permission.replied", "data": {
+            "sessionID": OC, "requestID": request, "reply": "once"}}));
+    }
 
     // ---- (5) `opencode run`: headless, so no Session (ADR-029 SE-1) ----
     // The same shipped plugin, hosted as `opencode run` loads it: OpenCode 1.18.35's own argv
@@ -1060,8 +1346,8 @@ fn an_opencode_session_is_mirrored_and_driven() {
     };
     assert!(
         told.contains("FOR-THE-RUN"),
-        "PRODUCT: the `opencode run` session's hook must reach its room and give the model what \
-         is new there; within {within:?} its turn was given {told:?}"
+        "CANNOT MEASURE: the `opencode run` session's hook did not give the model the new room \
+         post within {within:?}; its last turn was given {told:?}"
     );
     let (_, listed, _) = w.vox(OPENCODE, &["room", "sessions", &w.room, "--json"], None);
     println!("[proof] (5) after an `opencode run` turn, the room's Sessions: {listed}");
