@@ -150,9 +150,8 @@ import XCTest
 let proofAppID = "us.vox.app.proof"
 
 /// XCTest returns at most this many characters of an accessibility string: #1755's first guest
-/// run read the hook notice cut at exactly 512 while its screen showed it whole. A read this long
-/// (less a margin, for a cap counted in other units) that lacks what it is looked for in cannot
-/// say the app lacks it.
+/// run read the hook notice cut at exactly 512 while its screen showed it whole. `words` reads a
+/// read of exactly this length again, whole, through the system's accessibility.
 let xctestStringCap = 512
 
 /// A red that is the product's, thrown where an assertion cannot be: what `vox` did, quoted.
@@ -3200,23 +3199,14 @@ final class FirstRunProof: XCTestCase {
 
         // HK-1: first run wires every missing hook and tells the person which files changed.
         // Mutant: skip Codex in install_light_hooks -> PRODUCT at its missing config below.
-        // The notice names each file by its full path in this run's scratch HOME and runs past
-        // `xctestStringCap`, so its words are read whole as the system's accessibility gives them.
+        // The notice runs past `xctestStringCap`: `words` judges it read whole.
         let hookPaths = [("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"),
                          ("opencode", ".config/opencode/plugin/vox.js")]
-        var hookSaid = ""
-        if present(ui, Key.id("agent-hooks-installed"), timeout: 30,
-                   "first run must say which harness hook files it changed") {
-            hookSaid = try systemAccessibilityText("agent-hooks-installed")
-            let unnamed = hookPaths.map { skillHome.appendingPathComponent($0.1).path }.filter { !hookSaid.contains($0) }
-            if !unnamed.isEmpty {
-                keepTree(ui, "agent-hooks-installed did not name every hook file")
-                if hookSaid.count >= xctestStringCap - 32 {
-                    throw Apparatus("CANNOT MEASURE: the system accessibility read of the hook notice may be cut at \(hookSaid.count) characters: \"\(hookSaid)\"")
-                }
-                XCTFail("PRODUCT: first run must name every harness hook file it changed; it does not name \(unnamed.joined(separator: ", ")); it shows \"\(hookSaid)\"")
-            }
-        }
+        let hookSaid = words(ui, Key.id("agent-hooks-installed"), timeout: 30,
+                             "first run must name every harness hook file it changed",
+                             until: { text in hookPaths.allSatisfy {
+                                 text.contains(skillHome.appendingPathComponent($0.1).path)
+                             } }) ?? ""
         for (harness, relative) in hookPaths {
             let path = skillHome.appendingPathComponent(relative).path
             let content = stager.run(["/bin/cat", path], env: [:])
@@ -9618,6 +9608,10 @@ final class FirstRunProof: XCTestCase {
         repeat {
             if let e = locate(ui, key), let snapshot = try? e.snapshot() {
                 last = read(snapshot)
+                if last.count == xctestStringCap, case let .id(identifier) = key,
+                   let whole = try? systemAccessibilityText(identifier) {
+                    last = whole
+                }
                 if (field || !last.isEmpty) && holds(last) { return last }
             }
             Thread.sleep(forTimeInterval: 0.25)
@@ -9634,7 +9628,16 @@ final class FirstRunProof: XCTestCase {
                     file: file, line: line)
             return nil
         }
-        if (field || !last.isEmpty) && holds(last) { return last }
+        // Cut at XCTest's cap: judged only once read whole.
+        var cut: String?
+        if last.count == xctestStringCap {
+            if case let .id(identifier) = key {
+                do { last = try systemAccessibilityText(identifier) } catch { cut = "\(error)" }
+            } else {
+                cut = "\(key) has no identifier to read it whole by"
+            }
+        }
+        if cut == nil, (field || !last.isEmpty) && holds(last) { return last }
         var held = ""
         if let premise {
             let (holds, said) = premise.read()
@@ -9650,9 +9653,9 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "\(key) could not be read")
             XCTFail("APPARATUS: \(key) is shown and XCTest reads neither its label nor its value",
                     file: file, line: line)
-        } else if last.count >= xctestStringCap - 32 {
+        } else if let cut {
             keepTree(ui, "\(key)'s words were cut at XCTest's cap")
-            XCTFail("APPARATUS: CANNOT MEASURE: \(product)\(held); the read was cut at XCTest's \(xctestStringCap)-character cap: \"\(last)\"",
+            XCTFail("APPARATUS: CANNOT MEASURE: \(product)\(held); XCTest's read was cut at its \(xctestStringCap)-character cap and could not be read whole: \(cut); it read \"\(last)\"",
                     file: file, line: line)
         } else {
             keepTree(ui, "\(key) showed the wrong words")
