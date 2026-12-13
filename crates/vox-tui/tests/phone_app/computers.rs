@@ -346,16 +346,7 @@ pub fn the_phone_is_one_of_my_computers(
         "Application confirmed",
         "(4) B's application",
     );
-    let room_row = reviewed_room(app, &b_fp);
-    app.tap("computer-removal-evict", "(4) Evict from these rooms");
-    let evicting = text(&labeled(app, &format!("default in room {OWN}: "))["label"]);
-    assert!(
-        evicting == format!("default in room {OWN}: evict from this room."),
-        "PRODUCT: Remove Computer's review must name B's node `default` in the room the phone \
-         made, {OWN}, to be evicted from it once Evict from these rooms is chosen; it read \
-         {room_row:?}, then {evicting:?}"
-    );
-    finish(app, "computer-removal-confirm", "(4) Remove Computer");
+    remove_evicting(app, &b_fp);
     let listed = now(app, &format!("computer-removed-{b_fp}"));
     if listed["ok"] != true {
         let (_, b_now, _) = said(&b, &["computer", "status"]);
@@ -636,6 +627,47 @@ fn pair(d: &Daemon, code: &str) -> (bool, String, String) {
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// (4) Review B's (`b_fp`) removal, choose Evict from these rooms, check the review names B's
+/// node in [`OWN`] to be evicted, and Remove Computer. The node refuses a removal whose rooms
+/// changed since they were reviewed and asks for a review again (`RemoveComputer.swift`): the
+/// person reviews again, as asked; still so at the bound is CANNOT MEASURE. Any other refusal is
+/// PRODUCT.
+fn remove_evicting(app: &mut PhoneApp, b_fp: &str) {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let room_row = reviewed_room(app, b_fp);
+        app.tap("computer-removal-evict", "(4) Evict from these rooms");
+        let evicting = text(&labeled(app, &format!("default in room {OWN}: "))["label"]);
+        assert!(
+            evicting == format!("default in room {OWN}: evict from this room."),
+            "PRODUCT: Remove Computer's review must name B's node `default` in the room the \
+             phone made, {OWN}, to be evicted from it once Evict from these rooms is chosen; it \
+             read {room_row:?}, then {evicting:?}"
+        );
+        app.tap("computer-removal-confirm", "(4) Remove Computer");
+        app.on(
+            serde_json::json!({ "do": "gone", "id": "computer-busy" }),
+            "(4) Remove Computer",
+        );
+        let refused = now(app, "computer-action-problem");
+        if refused["ok"] != true {
+            return;
+        }
+        let words = text(&refused["label"]);
+        assert!(
+            words.contains("rooms changed since you reviewed them"),
+            "PRODUCT ((4) Remove Computer): My Computers refused: {words:?}"
+        );
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE (4): Remove Computer was still refused after {}s, the rooms changing \
+             under each review: {words:?}",
+            TIMEOUT.as_secs()
+        );
+        eprintln!("(4) reviewed again, as My Computers asked: {words:?}");
+    }
 }
 
 /// Open B's removal review until it names B's node in the room the phone made, [`OWN`] (the
