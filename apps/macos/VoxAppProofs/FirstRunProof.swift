@@ -287,6 +287,14 @@ struct Apparatus: Error, CustomStringConvertible {
     var description: String { "APPARATUS: \(why)" }
 }
 
+/// Neither verdict: the step was staged, yet what it judges could not be read within its bound,
+/// so it is said once, as CANNOT MEASURE, and is never a pass.
+struct CannotMeasure: Error, CustomStringConvertible {
+    let why: String
+    init(_ why: String) { self.why = why }
+    var description: String { "CANNOT MEASURE: \(why)" }
+}
+
 /// What the daemon holds that an element is drawn from (a member, a keyring entry, a room), read
 /// when the element is not shown: held, the app failed to show it (PRODUCT); not held, the staging
 /// was not achieved (APPARATUS). Either way the red quotes what the daemon said.
@@ -2102,18 +2110,23 @@ final class FirstRunProof: XCTestCase {
             }
         }
         // Capture the old problem before every opening tap. A new readable refusal is the
-        // product's; silence while an asynchronous preview loads is not.
+        // product's; silence while an asynchronous preview loads is not. The app takes its last
+        // refusal away when an action begins, so a refusal shown after that, even in the same
+        // words as the one before, is this action's.
         func reviewedComputerControl(_ identifier: String, opening action: Key, _ what: String) throws -> String {
             let before = try computerReviewSnapshot()
-            let previousProblem = computerReviewElement("computer-action-problem", in: before).map(snapshotShown)
+            let previousProblem = computerReviewElement("computer-action-problem", in: before).map(snapshotShown) ?? ""
             guard tap(pairingUI, action, what) else {
                 throw Apparatus("the computer review's opening action could not be delivered: \(what)")
             }
+            var begun = previousProblem.isEmpty
             let until = Date().addingTimeInterval(30)
             repeat {
                 let snapshot = try computerReviewSnapshot()
-                if let problem = computerReviewElement("computer-action-problem", in: snapshot).map(snapshotShown),
-                   !problem.isEmpty, problem != previousProblem {
+                let problem = computerReviewElement("computer-action-problem", in: snapshot).map(snapshotShown) ?? ""
+                if problem.isEmpty {
+                    begun = true
+                } else if begun || problem != previousProblem {
                     throw Product("Vox refused to open the computer review: \(problem)")
                 }
                 if let control = computerReviewElement(identifier, in: snapshot) {
@@ -2123,7 +2136,8 @@ final class FirstRunProof: XCTestCase {
             } while Date() < until
             keepTree(pairingUI, "the computer review was not shown")
             let focus = pairingUI.state == .runningForeground ? "" : "; Vox is not foreground"
-            throw Apparatus("CANNOT MEASURE: the computer review never showed \(identifier)\(focus)")
+            let earlier = begun ? "" : "; its earlier refusal \"\(previousProblem)\" stayed shown throughout"
+            throw CannotMeasure("the computer review never showed \(identifier)\(focus)\(earlier)")
         }
         func computerReviewTexts(in snapshot: XCUIElementSnapshot, into texts: inout [String]) {
             if snapshot.elementType == .staticText {
@@ -2160,7 +2174,7 @@ final class FirstRunProof: XCTestCase {
             }
             keepTree(pairingUI, "the affected room could not be read")
             guard !observedRows.isEmpty else {
-                throw Apparatus("CANNOT MEASURE: no affected-room rows could be read while scrolling for \(room)")
+                throw CannotMeasure("no affected-room rows could be read while scrolling for \(room)")
             }
             throw Product("the removal review omits the staged shared room \(room); its readable rows while scrolling were: \(observedRows)")
         }
@@ -2170,7 +2184,7 @@ final class FirstRunProof: XCTestCase {
             guard let footnote = computerReviewElement("computer-confirm-footnote", in: snapshot).map(snapshotShown),
                   !footnote.isEmpty else {
                 keepTree(pairingUI, "the removal review's footnote could not be read")
-                throw Apparatus("CANNOT MEASURE: the removal review's footnote could not be read")
+                throw CannotMeasure("the removal review's footnote could not be read")
             }
             return footnote
         }
@@ -2922,7 +2936,7 @@ final class FirstRunProof: XCTestCase {
                 }
                 Thread.sleep(forTimeInterval: 0.25)
             } while Date() < until
-            throw Apparatus("CANNOT MEASURE: computer removal still has unfinished room checks")
+            throw CannotMeasure("computer removal still has unfinished room checks")
         }
         try openComputers(computerB)
         _ = try reviewedComputerControl("computer-removal-keep-rooms",
@@ -2980,7 +2994,7 @@ final class FirstRunProof: XCTestCase {
               let cliStatus = reference["status"] as? Int,
               let cliOutput = reference["out"] as? String,
               let cliReview = reference["review"] as? String else {
-            throw Apparatus("CANNOT MEASURE: the same-run CLI stale-removal oracle failed or returned an unreadable record: \(oracle.out)")
+            throw CannotMeasure("the same-run CLI stale-removal oracle failed or returned an unreadable record: \(oracle.out)")
         }
         guard cliStatus != 0 else {
             throw Product("CLI removed computer A using stale review: \(cliOutput)")
@@ -3008,24 +3022,40 @@ final class FirstRunProof: XCTestCase {
         }
         if let last = displayedCLIRefusal.last, !".!?".contains(last) { displayedCLIRefusal += "." }
         guard tap(pairingUI, Key.id("computer-confirm"), "Confirm the stale room review") else { return }
+        // The screen alone is read, every 0.1 s, and the refusal and computer A's Remove Computer
+        // in the same read: Vox says to review again, so the button that does it must be offered
+        // the moment it says so. A greyed button the app's 2 s status refresh offers again can
+        // be read after that refresh, so the red of an app that greys it is a rate.
         let staleRemovalUntil = Date().addingTimeInterval(30)
         var staleRefusal = ""
+        var removeA: XCUIElementSnapshot?
         repeat {
-            if let problem = locate(pairingUI, Key.id("computer-action-problem")), let snapshot = try? problem.snapshot() {
-                staleRefusal = snapshotShown(snapshot)
+            let snapshot = try computerReviewSnapshot()
+            if let problem = computerReviewElement("computer-action-problem", in: snapshot).map(snapshotShown),
+               !problem.isEmpty {
+                staleRefusal = problem
+                removeA = computerReviewElement("computer-remove-" + managementFp, in: snapshot)
                 break
             }
-            let status = try computerStatus(computerB)
-            if (status["removed"] as? [[String: Any]])?.contains(where: { $0["fingerprint"] as? String == managementFp }) == true {
-                throw Product("the app removed computer A using a room scope the person had not reviewed")
-            }
-            Thread.sleep(forTimeInterval: 0.25)
+            Thread.sleep(forTimeInterval: 0.1)
         } while Date() < staleRemovalUntil
+        let staleStatus = try computerStatus(computerB)
+        if (staleStatus["removed"] as? [[String: Any]])?.contains(where: { $0["fingerprint"] as? String == managementFp }) == true {
+            throw Product("the app removed computer A using a room scope the person had not reviewed")
+        }
         guard !staleRefusal.isEmpty else {
-            throw Apparatus("CANNOT MEASURE: the stale removal produced no observed refusal or removal")
+            throw CannotMeasure("the stale removal produced no observed refusal or removal")
         }
         guard staleRefusal == displayedCLIRefusal else {
             throw Product("the stale room review must show the CLI's refusal under the app's sentence rule; CLI \(displayedCLIRefusal); app \(staleRefusal)")
+        }
+        guard let removeA else {
+            keepTree(pairingUI, "computer A's Remove Computer was not read with the stale refusal")
+            throw CannotMeasure("computer A's Remove Computer (computer-remove-\(managementFp)) was not in the screen read that showed \"\(staleRefusal)\"")
+        }
+        guard removeA.isEnabled else {
+            keepTree(pairingUI, "Remove Computer greyed under the stale refusal")
+            throw Product("Vox said \"\(staleRefusal)\", yet greyed Remove Computer")
         }
         _ = try reviewedComputerControl("computer-removal-keep-rooms",
             opening: Key.id("computer-remove-" + managementFp), "Review the changed room scope again")
@@ -3472,7 +3502,7 @@ final class FirstRunProof: XCTestCase {
             nodeLine($0, "claude-app")?.contains("Attaching") != true
         }
         guard nodeLine(setupRestarted, "claude-app")?.contains("Attaching") != true else {
-            throw Apparatus("CANNOT MEASURE: claude-app is still Attaching 90 s after the daemon restart: \(setupRestarted)")
+            throw CannotMeasure("claude-app is still Attaching 90 s after the daemon restart: \(setupRestarted)")
         }
         XCTAssertTrue(nodeLine(setupRestarted, "claude-app")?.contains("Ready") == true,
                       "PRODUCT: the app-created agent node must return Ready after daemon restart; \(setupRestarted)")
@@ -9706,7 +9736,7 @@ final class FirstRunProof: XCTestCase {
                     file: file, line: line)
         } else if let cut {
             keepTree(ui, "\(key)'s words were cut at XCTest's cap")
-            XCTFail("APPARATUS: CANNOT MEASURE: \(product)\(held); XCTest's read was cut at its \(xctestStringCap)-character cap and could not be read whole: \(cut); it read \"\(last)\"",
+            XCTFail("CANNOT MEASURE: \(product)\(held); XCTest's read was cut at its \(xctestStringCap)-character cap and could not be read whole: \(cut); it read \"\(last)\"",
                     file: file, line: line)
         } else {
             keepTree(ui, "\(key) showed the wrong words")
@@ -9794,7 +9824,7 @@ final class FirstRunProof: XCTestCase {
         guard result.status == 0,
               let said = (try? JSONSerialization.jsonObject(with: Data(last.utf8), options: .fragmentsAllowed)) as? String,
               !said.isEmpty else {
-            throw Apparatus("CANNOT MEASURE: the system accessibility read of \(identifier) failed: \(result.out.debugDescription)")
+            throw CannotMeasure("the system accessibility read of \(identifier) failed: \(result.out.debugDescription)")
         }
         return said
     }
