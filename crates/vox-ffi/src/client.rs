@@ -2497,8 +2497,9 @@ pub trait ClientListener: Send + Sync {
     /// The daemon explicitly reported this observation's node detached. This is not a
     /// transport failure; check the same actor/observation fences before applying it.
     async fn on_detached(&self);
-    /// A Session's metadata, activity or drive authority in `room` changed. Await the bounded
-    /// refresh, preserving room/node/selection fences; false retires an obsolete listener.
+    /// A Session's metadata, activity or drive authority in `room` changed. Schedule the bounded
+    /// refresh, preserving room/node/selection fences, and return: every other event waits on
+    /// this call (#1763). False retires an obsolete listener.
     async fn on_sessions(&self, room: String) -> bool;
 }
 

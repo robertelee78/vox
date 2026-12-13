@@ -1859,6 +1859,11 @@ final class NodeModel: ObservableObject {
     func refreshMachineState() async { await readFacts() }
 
     private var observationNeedsRestart = false
+    /// Rooms whose Sessions the node said changed and that are still to be read again, and the
+    /// one pass that reads them (#1763): the observer is never held up by a busy Session, so a
+    /// message the node delivers meanwhile reaches its room's row at once.
+    private var sessionsDirty: Set<String> = []
+    private var sessionsPass: Task<Void, Never>?
 
     /// Account-wide pairing readback must not hold up room history or event consumption.
     /// Its own daemon connection is single-flight; an obsolete observation cannot publish.
@@ -4537,7 +4542,7 @@ private final class Listener: ClientListener {
 
     func onSessions(room: String) async -> Bool {
         guard let model = current() else { return false }
-        await model.sessionsChanged(in: room)
+        model.sessionsSignalled(in: room)
         return current() != nil
     }
 }
@@ -5003,6 +5008,20 @@ extension NodeModel {
             report(VoxError.Unknown(reason: asSentence(words)), operation: operation)
         }
         await readSession()
+    }
+
+    /// The node said `room`'s Sessions changed: read again by one pass at a time, once more after
+    /// it for a room signalled meanwhile, however often the node says so (#1763).
+    fileprivate func sessionsSignalled(in room: String) {
+        sessionsDirty.insert(room)
+        guard sessionsPass == nil else { return }
+        sessionsPass = Task { [weak self] in
+            while let model = self, let next = model.sessionsDirty.first {
+                model.sessionsDirty.remove(next)
+                await model.sessionsChanged(in: next)
+            }
+            self?.sessionsPass = nil
+        }
     }
 
     /// A Session in `room` opened, ended or was renamed, or what waits on this node changed.
