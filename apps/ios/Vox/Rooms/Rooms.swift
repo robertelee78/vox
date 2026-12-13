@@ -11,6 +11,8 @@ struct Rooms: View {
     @State private var joining = false
     /// Why a Mark as Read was refused, in the node's words.
     @State private var refusal: String?
+    /// New room (S20), open over the list.
+    @State private var creating = false
 
     /// Newest activity first; a room with nothing read yet after those that have.
     private var ordered: [Room] {
@@ -29,8 +31,11 @@ struct Rooms: View {
                         Text("Make a room and share its link, or join one with the link and "
                             + "passphrase someone sent you.")
                             .secondaryText()
-                        HStack(spacing: Space.s8) {
-                            // New Room… is H-31's (S20): it goes here and in the + menu.
+                        // Stacked: side by side, the two buttons break at the accessibility sizes.
+                        VStack(alignment: .leading, spacing: Space.s8) {
+                            Button("New Room…") { creating = true }
+                                .buttonStyle(VoxButtonStyle())
+                                .accessibilityIdentifier("rooms-empty-new")
                             Button("Join Room…") { joining = true }
                                 .buttonStyle(.voxPrimary)
                                 .accessibilityIdentifier("rooms-empty-join")
@@ -80,9 +85,10 @@ struct Rooms: View {
                 .accessibilityIdentifier("you-button")
             }
             ToolbarItem(placement: .topBarTrailing) {
-                // The Mac's Room menu's first two items (R5): New Room… (S20, H-31) is to be added
-                // here, above Join Room….
+                // The Mac's Room menu's first two items (R5).
                 Menu {
+                    Button("New Room…") { creating = true }
+                        .accessibilityIdentifier("rooms-new")
                     Button("Join Room…") { joining = true }
                         .accessibilityIdentifier("rooms-join")
                 } label: {
@@ -96,6 +102,13 @@ struct Rooms: View {
         .sheet(isPresented: $joining) {
             Join(phone: phone) { room in
                 joining = false
+                path.append(.room(room))
+            }
+        }
+        .sheet(isPresented: $creating) {
+            NewRoom(phone: phone) { room in
+                creating = false
+                createdRooms.insert(room)
                 path.append(.room(room))
             }
         }

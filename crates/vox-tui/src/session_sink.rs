@@ -316,9 +316,14 @@ enum Waiter {
     /// Claude Code's `PermissionRequest` hook: given the answer in no harness's shape
     /// ([`decision`]), or nothing once the harness settled the request itself.
     Hook(oneshot::Sender<Option<String>>),
-    /// An adapter that holds the request itself (Codex, OpenCode): given the answer.
-    Adapter(oneshot::Sender<Given>),
+    /// An adapter validates its native encoding before the first answer is consumed.
+    Adapter {
+        send: oneshot::Sender<Given>,
+        check: AnswerCheck,
+    },
 }
+
+type AnswerCheck = Box<dyn Fn(&Given) -> Result<(), String> + Send + Sync>;
 
 /// How many settled requests a session remembers, to tell a late answer why it was refused.
 const SETTLED_KEPT: usize = 256;
@@ -1265,8 +1270,9 @@ impl Sink {
         node: &NodeName,
         session: &str,
         entry: String,
+        check: impl Fn(&Given) -> Result<(), String> + Send + Sync + 'static,
     ) -> Option<oneshot::Receiver<Given>> {
-        self.request_observed(node, session, entry)
+        self.request_observed(node, session, entry, check)
             .await
             .map(|(receiver, _)| receiver)
     }
@@ -1278,6 +1284,7 @@ impl Sink {
         node: &NodeName,
         session: &str,
         entry: String,
+        check: impl Fn(&Given) -> Result<(), String> + Send + Sync + 'static,
     ) -> Option<(oneshot::Receiver<Given>, RequestTicket)> {
         let lifecycle = (self.lifecycle_of)(node, session).lock_owned().await;
         (self.room_of)(node, session)?;
@@ -1305,7 +1312,10 @@ impl Sink {
                     ticket: Arc::clone(&ticket),
                     of,
                     occurrence,
-                    waiter: Some(Waiter::Adapter(tx)),
+                    waiter: Some(Waiter::Adapter {
+                        send: tx,
+                        check: Box::new(check),
+                    }),
                     given: None,
                     transcript: None,
                 },
@@ -1479,12 +1489,17 @@ impl Sink {
                     "Vox has not finished checking this request's transcript; answer at the terminal or retry when observation catches up".into(),
                 );
             }
+            if let Some(Waiter::Adapter { check, .. }) = ask.waiter.as_ref() {
+                if let Err(why) = check(&given) {
+                    return Handed::Refused(why);
+                }
+            }
             let Some(waiter) = ask.waiter.take() else {
                 return Handed::Refused("another answer was already given".into());
             };
             let sent = match waiter {
                 Waiter::Hook(h) => h.send(Some(decision(&given, alias))).is_ok(),
-                Waiter::Adapter(a) => a.send(given.clone()).is_ok(),
+                Waiter::Adapter { send, .. } => send.send(given.clone()).is_ok(),
             };
             if sent {
                 ask.given = Some((by.to_owned(), given.clone()));

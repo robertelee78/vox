@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 use crate::{digest, failed, input_fingerprint, VoxError};
 
+pub(crate) mod retention;
 pub(crate) mod room_menu;
 
 /// A read under the room's fence: `$body` runs with `$fence` bound and yields the read's value;
@@ -294,6 +295,17 @@ pub struct FfiStepRetention {
     pub effective_seconds: u64,
     /// This node's explicit shorter step choice, if any.
     pub local_seconds: Option<u64>,
+}
+
+/// What a retention change came to when the node set only its own shorter rule, because the
+/// member is not the room's creator or an admin (`Frame::OwnRetention`, V030-32): nothing
+/// changed for anyone else. Zero seconds means forever.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiOwnRetention {
+    /// What this node keeps now; equal to `room` when its own rule was cleared.
+    pub own: u64,
+    /// The room's rule, which only its creator or an admin changes.
+    pub room: u64,
 }
 
 /// The message domain of one native room window. All adds Session lifecycle notices
@@ -4819,58 +4831,7 @@ impl VoxClient {
         room: String,
     ) -> Result<RoomMemberObservation, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| {
-            let names = names(c).await?;
-            let presented: HashMap<_, _> = c
-                .presented_names()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let software = c.peer_software().await.ok().flatten();
-            let (instance, members, inbound, waits, failure) =
-                match ask(c, &Request::MemberObservation { channel_id }).await? {
-                    Frame::MemberObservation {
-                        instance,
-                        members,
-                        inbound,
-                        waits,
-                        failure,
-                    } => (instance, members, inbound, waits, failure),
-                    other => return Err(unexpected(&other)),
-                };
-            let waits: HashMap<_, _> = waits.into_iter().collect();
-            Ok(RoomMemberObservation {
-                instance: instance.to_vec(),
-                members: members
-                    .into_iter()
-                    .map(|m| {
-                        let metadata = software
-                            .as_ref()
-                            .and_then(|observation| observation.peer(&m));
-                        Member {
-                            presented_name: presented.get(&m).cloned().unwrap_or_default(),
-                            fingerprint: b32_encode(&m),
-                            name: names.get(&m).cloned().unwrap_or_default(),
-                            key_waits: waits.get(&m).cloned(),
-                            software_release: metadata.and_then(|s| s.application.release.clone()),
-                            software_history_protocol: metadata.map(|s| s.history_protocol),
-                            software_claim_rules: metadata
-                                .and_then(|s| s.application.claim_rules.clone()),
-                            software_observation_supported: software.is_some(),
-                            software_warning: vox_core::node::api::version_warning(
-                                software.as_ref().and_then(|observation| {
-                                    observation.application_release.as_deref()
-                                }),
-                                metadata.and_then(|s| s.application.release.as_deref()),
-                            ),
-                        }
-                    })
-                    .collect(),
-                inbound: inbound.iter().map(b32_encode).collect(),
-                failure,
-            })
-        })
+        on_held!(self, |c| member_observation_of(c, channel_id).await)
     }
 
     /// Read one current-member metadata page independently of the message window. A changed
@@ -5705,7 +5666,8 @@ impl VoxClient {
     pub async fn set_retention(&self, room: String, ttl_secs: u64) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
         on_held!(self, |c| room_menu::set_retention(c, channel_id, ttl_secs)
-            .await)
+            .await
+            .map(drop))
     }
 
     /// Set the room's Session-step lifetime, or this member's shorter local lifetime.
@@ -5718,7 +5680,8 @@ impl VoxClient {
         on_held!(self, |c| room_menu::set_step_retention(
             c, channel_id, seconds
         )
-        .await)
+        .await
+        .map(drop))
     }
 
     /// `room`'s admins, its creator first, as fingerprints.
@@ -8117,10 +8080,7 @@ impl VoxClient {
     /// # Errors
     /// A malformed id, the room not open, or the daemon's refusal.
     pub async fn retention_secs(&self, room: String) -> Result<u64, VoxError> {
-        match self.open_snap(&room).await?.0 {
-            Some(open) => Ok(open.retention),
-            None => Err(failed("the room is not open on this node")),
-        }
+        retention::retention_secs(self.open_snap(&room).await?.0)
     }
 
     /// The configured, capped and effective Session-step lifetime of this open room.
@@ -8128,18 +8088,7 @@ impl VoxClient {
     /// # Errors
     /// A malformed room, a room that is not open, or the daemon's refusal.
     pub async fn step_retention(&self, room: String) -> Result<FfiStepRetention, VoxError> {
-        match self.open_snap(&room).await?.0 {
-            Some(open) => Ok(FfiStepRetention {
-                room_seconds: open.room_step_retention,
-                room_cap_seconds: vox_core::node::retention::shortest(
-                    open.room_step_retention,
-                    open.room_retention,
-                ),
-                effective_seconds: open.step_retention,
-                local_seconds: open.local_step_retention,
-            }),
-            None => Err(failed("the room is not open on this node")),
-        }
+        retention::step_retention(self.open_snap(&room).await?.0)
     }
 
     /// Who has pulled this node's own shares in `room` whole and verified them (ADR-028 F-7), from
@@ -8337,6 +8286,64 @@ impl VoxClient {
         })
         .await
     }
+}
+
+/// The roster of `channel_id`, with this node's names, reciprocal room consent and key status,
+/// from one room publication, as `c`'s node answers: what the daemon client and the embedded node
+/// ([`crate::VoxNode::room_member_observation`]) read alike.
+pub(crate) async fn member_observation_of(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+) -> Result<RoomMemberObservation, VoxError> {
+    let names = names(c).await?;
+    let presented: HashMap<_, _> = c
+        .presented_names()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let software = c.peer_software().await.ok().flatten();
+    let (instance, members, inbound, waits, failure) =
+        match ask(c, &Request::MemberObservation { channel_id }).await? {
+            Frame::MemberObservation {
+                instance,
+                members,
+                inbound,
+                waits,
+                failure,
+            } => (instance, members, inbound, waits, failure),
+            other => return Err(unexpected(&other)),
+        };
+    let waits: HashMap<_, _> = waits.into_iter().collect();
+    Ok(RoomMemberObservation {
+        instance: instance.to_vec(),
+        members: members
+            .into_iter()
+            .map(|m| {
+                let metadata = software
+                    .as_ref()
+                    .and_then(|observation| observation.peer(&m));
+                Member {
+                    presented_name: presented.get(&m).cloned().unwrap_or_default(),
+                    fingerprint: b32_encode(&m),
+                    name: names.get(&m).cloned().unwrap_or_default(),
+                    key_waits: waits.get(&m).cloned(),
+                    software_release: metadata.and_then(|s| s.application.release.clone()),
+                    software_history_protocol: metadata.map(|s| s.history_protocol),
+                    software_claim_rules: metadata.and_then(|s| s.application.claim_rules.clone()),
+                    software_observation_supported: software.is_some(),
+                    software_warning: vox_core::node::api::version_warning(
+                        software
+                            .as_ref()
+                            .and_then(|observation| observation.application_release.as_deref()),
+                        metadata.and_then(|s| s.application.release.as_deref()),
+                    ),
+                }
+            })
+            .collect(),
+        inbound: inbound.iter().map(b32_encode).collect(),
+        failure,
+    })
 }
 
 /// The members of `channel_id`, with this node's names for them, as the node `c` reaches says

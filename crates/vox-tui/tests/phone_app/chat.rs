@@ -312,7 +312,7 @@ fn until_label(app: &mut PhoneApp, id: &str, text: &str, step: &str) -> String {
 }
 
 /// `text` posted by the daemon's node: its entry hash.
-fn post(d: &Daemon, room: &str, text: &str) -> String {
+pub(super) fn post(d: &Daemon, room: &str, text: &str) -> String {
     let posted = d.run(&["room", "post", room, "--json", text], "");
     let row: serde_json::Value = serde_json::from_str(&posted).unwrap_or_else(|e| {
         panic!("PRODUCT (staging): `vox room post --json` said {posted:?}: {e}")
@@ -326,7 +326,7 @@ fn post(d: &Daemon, room: &str, text: &str) -> String {
 }
 
 /// `text` posted by the daemon's node in reply to `re`, in its thread: its entry hash.
-fn post_reply(d: &Daemon, room: &str, re: &str, text: &str) -> String {
+pub(super) fn post_reply(d: &Daemon, room: &str, re: &str, text: &str) -> String {
     let posted = d.run(&["room", "post", room, "--re", re, "--json", text], "");
     let row: serde_json::Value = serde_json::from_str(&posted).unwrap_or_else(|e| {
         panic!("PRODUCT (staging): `vox room post --re --json` said {posted:?}: {e}")

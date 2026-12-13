@@ -25,9 +25,9 @@ jobs:
   # **The gates run once, in CI, on the tagged commit itself** (ADR-018, "Publish only what CI
   # proved", 2026-09-26). This job re-ran the whole suite that CI had just run on the same commit:
   # ~60 minutes per release spent proving a tree twice, and in v0.2.9 it was the second copy that hit
-  # its time budget. Now it waits for CI's `push` run on `main` for exactly `github.sha` and passes
-  # only if that run succeeded. A tag on a commit CI never ran on `main` cannot publish; tag a commit
-  # that is on `main`. The tree proved is still the tree published: the same SHA.
+  # its time budget. Now it waits for CI's `push` run on the selected source branch for exactly
+  # `github.sha` and passes only if that run succeeded. The source is `main`, except tag v0.4.44
+  # uses only `hotfix/v0.4.44` (ADR-058 HF-2). The tree proved is still the tree published: the same SHA.
   ci-passed:
     name: CI passed on this exact commit
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.candidate_only }}
@@ -38,22 +38,38 @@ jobs:
       actions: read
       contents: read
     steps:
-      - name: Wait for CI's run on main for this commit, and require success
+      - name: Wait for CI's push run on the selected source for this commit, and require success
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
         run: |
           set -eu
-          url="repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=main&per_page=1"
+          if [ "$REPO" != robertelee78/vox ]; then
+            echo "::error::publication requires robertelee78/vox"
+            exit 1
+          fi
+          branch=main
+          if [ "$REF" = refs/tags/v0.4.44 ]; then
+            branch=hotfix/v0.4.44
+          fi
+          url="repos/$REPO/actions/workflows/ci.yml/runs"
           seen=""
           for i in $(seq 1 280); do
-            line=$(gh api "$url" --jq '.workflow_runs[0] | select(. != null) | "\(.id) \(.status) \(.conclusion) \(.html_url)"' || true)
+            response=$(gh api "$url" --method GET -f head_sha="$SHA" -f event=push \
+              -f branch="$branch" -f per_page=1 || true)
+            line=$(printf '%s' "$response" | jq -r --arg repo "$REPO" --arg branch "$branch" --arg sha "$SHA" '
+              .workflow_runs[0]
+              | select(. != null and .repository.full_name == $repo
+                  and .head_repository.full_name == $repo and .head_branch == $branch
+                  and .head_sha == $sha and .event == "push")
+              | "\(.id) \(.status) \(.conclusion) \(.html_url)"')
             if [ -z "$line" ]; then
-              # CI starts within seconds of a push to main; five minutes without one means this
-              # commit was never pushed to main, which is a refusal, not a wait.
+              # CI starts within seconds of a source push; five minutes without a qualifying run
+              # is a refusal, not permission to use another branch, commit or event.
               if [ "$i" -ge 10 ]; then
-                echo "::error::no CI run on main for $SHA — tag a commit that is on main and has been through CI"
+                echo "::error::no qualifying CI push run on $branch in $REPO for $SHA"
                 exit 1
               fi
             else

@@ -17,8 +17,10 @@ use vox_core::node::ipc::{IpcClient, NodeSocket};
 use vox_core::node::link::b32_encode;
 
 use crate::client::{
-    room_menu, Passphrase, RoomAdmins, RoomAnchorConfiguration, RoomAnchorEndpoint, RoomLink,
-    RoomLinkPreview, RoomPauseContinuation, RoomPausePage, RoomPauseSelection, RoomPauseState,
+    member_observation_of, retention, room_menu, snap_on, AnchorSummary, FfiOwnRetention,
+    FfiStepRetention, Passphrase, RoomAdmins, RoomAnchorConfiguration, RoomAnchorEndpoint,
+    RoomLink, RoomLinkPreview, RoomMemberObservation, RoomPauseContinuation, RoomPausePage,
+    RoomPauseSelection, RoomPauseState,
 };
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
@@ -125,12 +127,17 @@ impl VoxNode {
             .await
     }
 
-    /// Keep the room's message bodies for `ttl_secs` seconds (0: forever); its creator or an
-    /// admin only.
+    /// Keep the room's message bodies for `ttl_secs` seconds (0: forever). `None` when the room's
+    /// rule was set (its creator or an admin); else the node set only this member's own shorter
+    /// rule, and what it came to.
     ///
     /// # Errors
     /// A malformed id, or the node's refusal.
-    pub async fn set_retention(&self, room: String, ttl_secs: u64) -> Result<(), VoxError> {
+    pub async fn set_retention(
+        &self,
+        room: String,
+        ttl_secs: u64,
+    ) -> Result<Option<FfiOwnRetention>, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let node = self.node()?;
         self.on_node(async move {
@@ -139,17 +146,67 @@ impl VoxNode {
         .await
     }
 
-    /// Set the room's Session-step lifetime, or this member's shorter one.
+    /// Set the room's Session-step lifetime, or this member's shorter one: what it came to, as
+    /// [`Self::set_retention`].
     ///
     /// # Errors
     /// A malformed id, a choice above the room cap by a member, or the node's refusal.
-    pub async fn set_step_retention(&self, room: String, seconds: u64) -> Result<(), VoxError> {
+    pub async fn set_step_retention(
+        &self,
+        room: String,
+        seconds: u64,
+    ) -> Result<Option<FfiOwnRetention>, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let node = self.node()?;
         self.on_node(async move {
             room_menu::set_step_retention(&mut asking(&node)?, channel_id, seconds).await
         })
         .await
+    }
+
+    /// How long the room keeps messages here, in seconds; 0 for forever (ADR-028 R-7, F-5): what
+    /// the Retention sheet opens at, as the daemon client reads it (ADR-057 H-31).
+    ///
+    /// # Errors
+    /// A malformed id, the room preparing or not open.
+    pub async fn retention_secs(&self, room: String) -> Result<u64, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let node = self.node()?;
+        self.on_node(async move {
+            retention::retention_secs(snap_on(&mut asking(&node)?, channel_id).await?.0)
+        })
+        .await
+    }
+
+    /// The room's configured, capped and effective Session-step lifetime, as the daemon client
+    /// reads it (ADR-031 SA-9; ADR-057 H-31).
+    ///
+    /// # Errors
+    /// A malformed id, the room preparing or not open.
+    pub async fn step_retention(&self, room: String) -> Result<FfiStepRetention, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let node = self.node()?;
+        self.on_node(async move {
+            retention::step_retention(snap_on(&mut asking(&node)?, channel_id).await?.0)
+        })
+        .await
+    }
+
+    /// The room's roster with this node's names for its members, whose room consent for this
+    /// node is observed, and their key status, from one room publication, as
+    /// [`crate::VoxClient::room_member_observation`] reads it: what Room details shows of each
+    /// member, by the person's alias, with its trust both ways (ADR-028 K-3, L-4; ADR-057 H-31).
+    ///
+    /// # Errors
+    /// A malformed id, or the node's refusal.
+    pub async fn room_member_observation(
+        &self,
+        room: String,
+    ) -> Result<RoomMemberObservation, VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let node = self.node()?;
+        self.on_node(async move { member_observation_of(&mut asking(&node)?, channel_id).await })
+            .await
     }
 
     /// Make `member` an admin of `room`, or (`admin` false) take it back; its creator only.
@@ -204,6 +261,28 @@ impl VoxNode {
             room_menu::anchor_configuration(&mut asking(&node)?, channel_id, me).await
         })
         .await
+    }
+
+    /// This node's own observation of each anchor it has dialled, as the daemon's anchor list
+    /// gives it for a machine ([`crate::VoxClient::anchors`]), with the same reach words: a phone
+    /// is one machine with one node, so its sources are this node's. Room Anchors (S31) shows each
+    /// room anchor's "Identity reach across this machine's sources".
+    ///
+    /// # Errors
+    /// The node is not running.
+    pub fn anchor_reach(&self) -> Result<Vec<AnchorSummary>, VoxError> {
+        let reach = self.node()?.view().anchor_reach;
+        Ok(reach
+            .into_iter()
+            .map(|(fingerprint, reach)| {
+                AnchorSummary::from(vox_core::node::daemonipc::AnchorInfo {
+                    fingerprint,
+                    addresses: Vec::new(),
+                    sources: Vec::new(),
+                    reach: Some(reach),
+                })
+            })
+            .collect())
     }
 
     /// Add a pinned `fingerprint@address` (one [`VoxNode::resolve_anchor_endpoints`] gave, or

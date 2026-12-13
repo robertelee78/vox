@@ -98,10 +98,10 @@ func roomsJourney(dataDir: String, roomPassphrase: String) async {
             case "rename":
                 value = try await node.renameRoom(room: w[2], name: w[3])
             case "retention":
-                try await node.setRetention(room: w[2], ttlSecs: UInt64(w[3])!)
+                _ = try await node.setRetention(room: w[2], ttlSecs: UInt64(w[3])!)
                 value = true
             case "steps":
-                try await node.setStepRetention(room: w[2], seconds: UInt64(w[3])!)
+                _ = try await node.setStepRetention(room: w[2], seconds: UInt64(w[3])!)
                 value = true
             case "admin":
                 try await node.setAdmin(room: w[2], member: w[3], admin: w[4] == "true")
