@@ -3532,7 +3532,7 @@ final class FirstRunProof: XCTestCase {
         }
         if let stopped = locate(ui, Key.id("node-stopped")) {
             keepTree(ui, "the app was still holding alice again after the daemon restart")
-            throw Apparatus("CANNOT MEASURE: 240 s after the daemon restart the app neither held alice again nor said it stopped trying; it says \"\(shown(stopped))\"")
+            throw CannotMeasure("240 s after the daemon restart the app neither held alice again nor said it stopped trying; it says \"\(shown(stopped))\"")
         }
         // The post is judged once the app says what it came to: sent, then read back; refused.
         tap(ui, Key.id("room-first"), "alice's first room after the daemon restart")
@@ -3556,7 +3556,7 @@ final class FirstRunProof: XCTestCase {
         }
         guard let postOutcome, postOutcome.kind != "unknown" else {
             keepTree(ui, "the post after the daemon restart came to no known outcome")
-            throw Apparatus("CANNOT MEASURE: the app's post after the daemon restart came to no known outcome in 90 s: \(postOutcome?.said ?? "none shown")")
+            throw CannotMeasure("the app's post after the daemon restart came to no known outcome in 90 s: \(postOutcome?.said ?? "none shown")")
         }
         guard postOutcome.kind == "done" else {
             keepTree(ui, "the app refused alice's post after the daemon restart")
