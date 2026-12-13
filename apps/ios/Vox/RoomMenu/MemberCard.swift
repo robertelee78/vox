@@ -4,18 +4,24 @@
 // group, and Remove… from the keyring when it is in it. Removing it from the keyring leaves its
 // room membership alone (removing a member from the room is Remove or Readmit Member, S30). Each
 // keyring change passes the passphrase gate as the Trust sheet's does (K-11 to K-13); after one,
-// the card reads the member again and shows its trust and name as they are now.
+// the card reads the member again and shows its trust and name as they are now. A read that
+// fails says the change was saved and the card could not be refreshed, in the node's words, and
+// no trust is shown as current until a read shows it.
 
 import SwiftUI
 
 struct MemberCard: View {
     @ObservedObject var phone: Phone
     let room: String
-    /// Room details reads the room again: its rows show a keyring change made here.
-    let changed: @MainActor () async -> Void
+    /// Room details reads the room again: its rows show a keyring change made here. Nil once it
+    /// shows them, else why not, in the node's words.
+    let changed: @MainActor () async -> String?
     /// The member and its trust as last read: from Room details, then again after a change here.
     @State private var member: Member
     @State private var trust: Trust
+    /// Whether `trust` is the node's as last read: not while the member is read again after a
+    /// change here, nor after such a read failed.
+    @State private var current = true
     @State private var trusting = false
     @State private var comparing = false
     /// Remove… chosen: what it does is said, and done only when confirmed (E-5).
@@ -29,7 +35,7 @@ struct MemberCard: View {
     @Environment(\.dismiss) private var dismiss
 
     init(phone: Phone, room: String, member: Member, trust: Trust,
-         changed: @escaping @MainActor () async -> Void) {
+         changed: @escaping @MainActor () async -> String?) {
         self.phone = phone
         self.room = room
         self.changed = changed
@@ -50,12 +56,14 @@ struct MemberCard: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Space.s16) {
-                    TrustMark(name: name, trust: trust)
-                        .accessibilityIdentifier("member-trust-mark")
-                    Text(trust.sentence(name)).secondaryText()
-                        .fixedSize(horizontal: false, vertical: true)
+                    if current {
+                        TrustMark(name: name, trust: trust)
+                            .accessibilityIdentifier("member-trust-mark")
+                        Text(trust.sentence(name)).secondaryText()
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     FingerprintView(fingerprint: member.fingerprint)
-                    if !trust.inKeyring {
+                    if current && !trust.inKeyring {
                         Button("Trust…") { trusting = true }
                             .buttonStyle(.voxPrimary)
                             .accessibilityIdentifier("member-trust")
@@ -66,7 +74,7 @@ struct MemberCard: View {
                     if comparing {
                         CompareField(fingerprint: member.fingerprint, name: name, id: "member")
                     }
-                    if trust.inKeyring {
+                    if current && trust.inKeyring {
                         Button("Remove…", role: .destructive) { removing = true }
                             .buttonStyle(VoxButtonStyle())
                             .accessibilityIdentifier("member-remove")
@@ -94,7 +102,8 @@ struct MemberCard: View {
         .presentationDetents([.large])
         .interactiveDismissDisabled(working)
         // Trusted from here, the card and Room details read the member again before the Trust
-        // sheet says it is done, so what it says and what they show agree.
+        // sheet says it is done, so what it says and what they show agree; or it says they could
+        // not be.
         .sheet(isPresented: $trusting) {
             TrustSheet(phone: phone, offer: offer, trusted: { await shown() })
         }
@@ -150,11 +159,14 @@ struct MemberCard: View {
                 try await phone.untrust(member.fingerprint, passphrase: typed)
                 guard phone.generation == generation else { return }
                 (removing, needed) = (false, false)
-                // Said done once the card and Room details show what the node holds now.
-                await shown()
+                // Said done once the card and Room details show what the node holds now; the
+                // card says itself when they could not be.
+                let unrefreshed = await shown()
                 guard phone.generation == generation else { return }
-                did = "Removed \(removed) from your keyring. Your sender key is rotated, and "
-                    + "everyone you still trust is re-keyed."
+                if unrefreshed == nil {
+                    did = "Removed \(removed) from your keyring. Your sender key is rotated, and "
+                        + "everyone you still trust is re-keyed."
+                }
             } catch VoxError.PassphraseNeeded {
                 guard phone.generation == generation else { return }
                 needed = true
@@ -166,27 +178,37 @@ struct MemberCard: View {
         }
     }
 
-    /// The card and Room details read the member again after a keyring change made here.
-    private func shown() async {
-        await reread()
-        await changed()
+    /// After a keyring change made here was saved, the card and Room details read the member
+    /// again. Nil once both show what the node holds now; else what the card says instead of
+    /// done, which is returned for the Trust sheet to say too.
+    private func shown() async -> String? {
+        let card = await reread()
+        let details = await changed()
+        let unrefreshed = card.map { "The change was saved; this card could not be refreshed: \($0)" }
+            ?? details.map { "The change was saved; Room details could not be refreshed: \($0)" }
+        failed = unrefreshed
+        return unrefreshed
     }
 
-    /// Read the member again, as Room details reads it: its alias and its trust both ways now. A
-    /// read the node stopping or opening again overtook shows nothing; one that fails says so.
-    private func reread() async {
+    /// Read the member again, as Room details reads it: its alias and its trust both ways now.
+    /// Nil once the card shows them; else why not, in the node's words.
+    private func reread() async -> String? {
         let generation = phone.generation
+        current = false
         do {
             let observed = try await phone.acting.roomMemberObservation(room: room)
-            guard phone.generation == generation else { return }
+            guard phone.generation == generation else {
+                return "Your node stopped or opened again before the member was read."
+            }
             guard let now = observed.members.first(where: { $0.fingerprint == member.fingerprint })
-            else { return }
+            else { return "The room's members, read now, do not include \(name)." }
             member = now
             trust = Trust.of(inKeyring: !now.name.isEmpty,
                              trustsYou: observed.inbound.contains(now.fingerprint))
+            current = true
+            return nil
         } catch {
-            guard phone.generation == generation else { return }
-            failed = sentence(error)
+            return sentence(error)
         }
     }
 }

@@ -59,13 +59,13 @@ struct RoomDetails: View {
             await read()
         }
         // A member trusted or removed from the keyring on its card: the card has the rows read
-        // again before it says so.
+        // again before it says so, or says they could not be.
         .sheet(item: $card) { card in
             let member = card.member
             MemberCard(phone: phone, room: id, member: member,
                        trust: Trust.of(inKeyring: !member.name.isEmpty,
                                        trustsYou: inbound.contains(member.fingerprint)),
-                       changed: { await read() })
+                       changed: { await changed() })
         }
         .refreshable { await read() }
     }
@@ -94,7 +94,17 @@ struct RoomDetails: View {
         return admins.contains(member) ? "admin" : nil
     }
 
-    private func read() async {
+    /// After a keyring change saved on a member's card: the room read again. Nil once its rows
+    /// show what the node holds now; else why not, and no member's trust is shown as current.
+    private func changed() async -> String? {
+        guard let failed = await read() else { return nil }
+        (members, inbound) = ([], [])
+        return failed
+    }
+
+    /// Read the room: nil once what is shown is what the node holds now (a membership the node
+    /// says is its last observed view shown with its words); else why not.
+    @discardableResult private func read() async -> String? {
         failure = nil
         let generation = phone.generation
         do {
@@ -112,13 +122,19 @@ struct RoomDetails: View {
                 (after, revision) = (page.next, page.revision)
             } while after != nil
             // A read the node stopping or opening again overtook shows nothing.
-            guard phone.generation == generation else { return }
+            guard phone.generation == generation else {
+                return "Your node stopped or opened again before the room was read."
+            }
             (retention, members, inbound) = (kept, observed.members, Set(observed.inbound))
             (creator, admins) = (first, found)
             if !observed.failure.isEmpty { failure = asSentence(observed.failure) }
+            return nil
         } catch {
-            guard phone.generation == generation else { return }
+            guard phone.generation == generation else {
+                return "Your node stopped or opened again before the room was read."
+            }
             failure = sentence(error)
+            return failure
         }
     }
 }

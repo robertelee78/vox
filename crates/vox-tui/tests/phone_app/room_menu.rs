@@ -46,14 +46,18 @@
 //!
 //! 11. **Rename…** is refused in the node's words (`Fault::NotAdmin`), and **End for Everyone…**
 //!     says "Only this room's creator or an admin can end it for everyone." and is not offered.
-//! 16. **Mark Room as Read**, once the phone shows the daemon's post: "Room marked as read."
+//! 16. **Mark Room as Read**: a reply of the daemon's in a thread, posted while the phone is on
+//!     Rooms, is counted unread on the room's row, and still is once the room was opened (the
+//!     room's timeline shows the thread's start, not its replies); Mark Room as Read says "Room
+//!     marked as read." and the row then counts nothing unread.
 //! 17. **Leave…** of a room where the phone shares a file (Files…, as H-29's leg shares one): once
 //!     the confirmation is offered, it says "Your services offered here go with it: 1 shared
 //!     file.", as `vox room leave` says it.
 //! 12. **Leave…**, confirmed: the room is gone from the phone's Rooms at once; the daemon's roster
 //!     then no longer names the phone (a wait).
 //! 19. **A lock clears what was typed**: New Room… with a name and a passphrase typed, the phone
-//!     locked (the daemon sees its node go) and unlocked (and come back): both fields are empty.
+//!     locked (the daemon sees its node go) and unlocked (and come back): both fields are empty
+//!     (XCTest gives an empty field's prompt as its value).
 //! 18. **New Room with no anchor** is created, not refused (ADR-012): the sheet says what having
 //!     none costs in the design's words (S20), and the link names no anchor but the phone.
 //!
@@ -68,7 +72,9 @@
 //! action runs, with no clock-free observable of a second request: on review); a lock while
 //! Retention… reads back its change, and a member losing or gaining the admin role while
 //! Retention… is open (no clock-free way to order either with the phone's own fold: on review);
-//! Leave… while the offered files are still being read.
+//! Leave… while the offered files are still being read; a node card whose read again after a
+//! saved keyring change fails (it says "The change was saved; this card could not be refreshed:
+//! …" and shows no trust as current: no clock-free way to fail that read: on review).
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's own assertion: (1) New Room creates with
 //! no anchor; (1) Copy Room Link copies nothing; (1) the QR code holds the room's id; (1a) the
@@ -79,9 +85,9 @@
 //! the card's Remove… removes the member from the room; (15) the card is not read again after a
 //! trust; (15) Room details is not read again after a trust; (8) Remove sends nothing; (9) Readmit
 //! sends nothing; (10) End for Everyone sends nothing; (11) the refusal is said as done; (11) End
-//! for Everyone is offered to anyone; (16) Mark Room as Read marks nothing; (17) the confirmation
-//! is given no shares; (12) Leave sends nothing; (19) a lock keeps what was typed; (18) New Room
-//! refuses a room with no anchor.
+//! for Everyone is offered to anyone; (16) Mark Room as Read marks nothing and says it did; (17)
+//! the confirmation is given no shares; (12) Leave sends nothing; (19) a lock keeps what was
+//! typed; (18) New Room refuses a room with no anchor.
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -89,7 +95,7 @@ use std::time::{Duration, Instant};
 
 use vox_core::node::api::Fault;
 
-use super::chat::{Joined, ALIAS};
+use super::chat::{post, post_reply, Joined, ALIAS};
 use super::{
     hook_done, read_watched, said, start_anchor, Daemon, PhoneApp, Proc, Simulator, Watch, TIMEOUT,
 };
@@ -104,6 +110,10 @@ const RENAMED: &str = "renamedroom";
 const YEAR: u64 = 365 * 86_400;
 /// One day, as the choice "1 day" keeps Session steps (the same `Retention.choices`).
 const DAY: u64 = 86_400;
+/// The prompts of New Room…'s name and passphrase fields (`NewRoom.swift`), which XCTest gives as
+/// the value of each while it is empty.
+const NAME_PROMPT: &str = "Its name, as every member sees it";
+const PASSPHRASE_PROMPT: &str = "Passphrase";
 /// The daemon's Session, opened through its real hook.
 const SESSION: &str = "a31a31a3-0000-4aaa-8bbb-5e55fe550531";
 
@@ -468,7 +478,8 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
     );
     assert!(
         step == "member-did",
-        "PRODUCT (14): removing the daemon's node from the keyring was refused: {said_}"
+        "PRODUCT (14): the card's Remove… did not say the daemon's node is out of the keyring, \
+         once the card and Room details read it again; it said {said_:?}"
     );
     // The card says it is done once it and Room details have read the member again.
     let card = app.see("member-trust-mark", "(14) the card");
@@ -502,8 +513,9 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         "(15)",
     );
     assert!(
-        step == "trust-done",
-        "PRODUCT (15): trusting the daemon's node from its card was refused: {said_}"
+        step == "trust-done" && said_ == format!("You now trust {ALIAS}."),
+        "PRODUCT (15): trusting the daemon's node from its card did not say it was done, once \
+         the card and Room details read it again; the sheet says {said_:?}"
     );
     app.tap("trust-close", "(15) Done");
     let card = app.see("member-trust-mark", "(15) the card");
@@ -706,29 +718,57 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
         "(11) an ordinary member: Rename refused in the node's words; End not offered: {reason}"
     );
 
-    // (16) Mark Room as Read, once the phone shows the daemon's post: said in the Mac's words.
-    let posted = d.run(
-        &[
-            "room",
-            "post",
-            &short,
-            "--json",
-            "for the phone to mark read",
-        ],
-        "",
+    // (16) Mark Room as Read. The daemon posts here, and the phone shows it (read as it is
+    // seen); with the phone on Rooms, the daemon replies to it in its thread, and the room's row
+    // counts the reply unread. Opening the room shows the post, not the reply (replies are in
+    // the thread), so the reply stays unread, as the row says once the phone is back on Rooms.
+    // Mark Room as Read, from the room, then says so in the Mac's words, and the row counts
+    // nothing unread.
+    let root = post(d, &short, "for the phone to mark read");
+    app.see(&format!("message-{root}"), "(16) the daemon's post");
+    app.on(serde_json::json!({ "do": "back" }), "(16) back to Rooms");
+    post_reply(d, &short, &root, "a reply the room's timeline does not show");
+    let row = format!("room-{ordinary}");
+    let badge = format!("room-badge-{ordinary}");
+    let counted = app.ask(
+        serde_json::json!({ "do": "find", "id": badge, "within": TIMEOUT.as_secs_f64() }),
     );
-    let posted: serde_json::Value = serde_json::from_str(&posted).unwrap_or_else(|e| {
-        panic!("PRODUCT (staging): `vox room post --json` said {posted:?}: {e}")
-    });
-    let entry = posted["entry_hash"].as_str().unwrap_or_default();
-    app.see(&format!("message-{entry}"), "(16) the daemon's post");
+    assert!(
+        counted["ok"] == true,
+        "CANNOT MEASURE (16): the room's row did not count the daemon's reply unread within {}s",
+        TIMEOUT.as_secs()
+    );
+    app.tap(&row, "(16) opening the room");
+    app.see(&format!("message-{root}"), "(16) the room open");
+    app.on(serde_json::json!({ "do": "back" }), "(16) back to Rooms");
+    app.see(&row, "(16) the room's row");
+    let unread = app.ask(serde_json::json!({ "do": "find", "id": badge, "within": 0 }));
+    let unread = unread["label"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        unread.ends_with(" unread"),
+        "APPARATUS (16): staging not achieved: once the room was opened, its row no longer counts \
+         the daemon's reply unread (it says {unread:?}), so Mark Room as Read has nothing to mark"
+    );
+    app.tap(&row, "(16) opening the room again");
+    app.see(&format!("message-{root}"), "(16) the room open again");
     menu(app, "menu-mark-read", "(16) Mark Room as Read");
     let marked = app.see("room-menu-said", "(16) said");
     assert!(
         marked == "Room marked as read.",
-        "PRODUCT (16): the phone shows the daemon's post, and Mark Room as Read said {marked:?}"
+        "PRODUCT (16): the room's row counted {unread:?}, and Mark Room as Read said {marked:?}"
     );
-    eprintln!("(16) Mark Room as Read: {marked}");
+    app.on(serde_json::json!({ "do": "back" }), "(16) back to Rooms");
+    app.see(&row, "(16) the room's row once marked");
+    let left = app.ask(serde_json::json!({ "do": "find", "id": badge, "within": 0 }));
+    assert!(
+        left["ok"] != true,
+        "PRODUCT (16): the room's row counted {unread:?}, Mark Room as Read said {marked:?}, and \
+         the row still counts {}",
+        left["label"]
+    );
+    eprintln!("(16) Mark Room as Read: {marked:?}; the row counted {unread:?}, now nothing");
+    app.tap(&row, "(17) opening the room");
+    app.see("composer-field", "(17) the room");
 
     // (17) The phone shares a file here, as H-29's leg shares one with Files…; Leave… then says
     // the share goes with it, once it offers to leave.
@@ -802,12 +842,15 @@ pub fn a_person_creates_a_room_and_uses_its_menu(
     d.until_connected(phone_fp, true, "(19) unlocked");
     let name = app.value("new-room-name", "(19) unlocked");
     let pass = app.value("new-room-passphrase", "(19) unlocked");
+    // XCTest gives an empty field's prompt as its value.
+    let empty = |value: &str, prompt: &str| value.is_empty() || value == prompt;
     assert!(
-        !name.contains("lockedroom") && !pass.contains('•'),
+        empty(&name, NAME_PROMPT) && empty(&pass, PASSPHRASE_PROMPT),
         "PRODUCT (19): New Room… was open while the phone locked and its node stopped, and once \
-         unlocked its fields still hold what was typed: the name {name:?}, the passphrase {pass:?}"
+         unlocked its fields are not empty: the name {name:?} (empty, it gives {NAME_PROMPT:?}), \
+         the passphrase {pass:?} (empty, it gives {PASSPHRASE_PROMPT:?})"
     );
-    eprintln!("(19) after a lock, New Room… holds {name:?} and {pass:?}: nothing typed");
+    eprintln!("(19) after a lock, New Room…'s name and passphrase are empty: {name:?}, {pass:?}");
 
     // (18) A room with no anchor, and no passphrase: created, with what having no anchor costs
     // said in the design's words (S20), and a link naming no anchor but the phone.
