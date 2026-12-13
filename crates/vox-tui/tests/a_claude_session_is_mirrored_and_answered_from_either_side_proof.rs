@@ -22,8 +22,9 @@
 //! 4. A second turn of 90 small Bash calls, each followed at once by `person` reading the
 //!    Session's newest page, as a watcher does when a step lands (#1763): every read is answered,
 //!    none refused because a fold moved the Session's activity while it was read,
-//!    and the last call is read. A read refused only after the client's whole patience
-//!    (`SESSION_PAGE_PATIENCE`) of moving activity is CANNOT MEASURE.
+//!    and the last call is read. Any refusal is PRODUCT, quoted, except the exact torn-page
+//!    refusal given only after the client's whole patience (`SESSION_PAGE_PATIENCE`) of moving
+//!    activity, which is CANNOT MEASURE, as is the last call not read within 60 s.
 //!
 //! **Which side a red is on.** What `vox room session` printed, or what the hook printed or did
 //! not do, is `PRODUCT:`. Setup that the product refused (`vox node create`, the room, trust) is
@@ -555,7 +556,6 @@ fn a_claude_sessions_activity_reaches_its_session_and_the_terminal_answer_is_sai
             serde_json::json!({ "prompt": "Follow along.", "prompt_id": "p-2" }),
         ),
     );
-    let patience = vox_core::node::ipc::SESSION_PAGE_PATIENCE;
     for n in 1..=90 {
         let id = format!("toolu_F{n:02}");
         let echo = serde_json::json!({ "command": format!("echo follow-{n:02}"), "description": "Follow" });
@@ -583,33 +583,64 @@ fn a_claude_sessions_activity_reaches_its_session_and_the_terminal_answer_is_sai
         // the read is answered is.
         let began = Instant::now();
         let (ok, plain, err) = w.vox(PERSON, &["room", "session", &room, SESSION], None);
-        if !ok && began.elapsed() >= patience {
-            panic!(
-                "CANNOT MEASURE: the read after step {n} was refused only after {:?} of moving \
-                 activity, past the client's patience: {plain}{err}",
-                began.elapsed()
-            );
-        }
-        assert!(
+        refused(
+            &format!("read right after step {n} landed"),
+            began,
             ok,
-            "PRODUCT: `vox room session`, read right after step {n} landed, must be answered, \
-             not refused; it said:\n{plain}{err}"
+            &plain,
+            &err,
         );
     }
+    // Nothing is appended now: the last call is read, or a refusal is judged; noncompletion
+    // within 60 s is not a wrong answer.
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
+        let began = Instant::now();
         let (ok, plain, err) = w.vox(PERSON, &["room", "session", &room, SESSION], None);
         if ok && plain.contains("echo follow-90") {
             println!("[proof] (4) 90 reads right after 90 steps all answered; the last step read");
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "PRODUCT: within 60 s, {PERSON} never read the second turn's last call; `vox room \
-             session` said:\n{plain}{err}"
+        refused(
+            "read after the second turn's last call",
+            began,
+            ok,
+            &plain,
+            &err,
         );
+        if Instant::now() >= deadline {
+            panic!(
+                "CANNOT MEASURE: within 60 s, {PERSON}'s answered reads never showed the second \
+                 turn's last call; the last said:\n{plain}"
+            );
+        }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// A `vox room session` read that was not answered, judged (#1763): the exact refusal of a page
+/// torn by moving activity, only after the client's whole patience, cannot measure; any other
+/// refusal, or that one sooner, is the product's, quoted.
+fn refused(what: &str, began: Instant, ok: bool, plain: &str, err: &str) {
+    if ok {
+        return;
+    }
+    let moving = format!(
+        "vox: {}",
+        vox_core::error::Error::StreamRefused(vox_core::node::ipc::SESSION_ACTIVITY_CHANGED)
+    );
+    let waited = began.elapsed();
+    if err.lines().any(|line| line.trim() == moving)
+        && waited >= vox_core::node::ipc::SESSION_PAGE_PATIENCE
+    {
+        panic!(
+            "CANNOT MEASURE: `vox room session`, {what}, was refused as torn only after {waited:?} \
+             of moving activity, past the client's patience:\n{plain}{err}"
+        );
+    }
+    panic!(
+        "PRODUCT: `vox room session`, {what}, must be answered, not refused; it said:\n{plain}{err}"
+    );
 }
 
 // ---- driving through tmux (ADR-029 DR-1, DR-5; #544's Claude Code adapter) ---------------------

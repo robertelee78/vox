@@ -4755,9 +4755,13 @@ extension NodeModel {
         } catch {
             guard current() else { return }
             // A page torn by the Session's own activity moving says nothing of access: while the
-            // newest page is followed, the window stays and the next tick reads it again (#1763).
-            // Any other failure still takes the window down.
-            if follows, case VoxError.ActivityChanged = error { return }
+            // newest page is followed, the window stays, says it may be behind, and the next tick
+            // reads it again; the next page read replaces the note (#1763). Any other failure
+            // still takes the window down.
+            if follows, case VoxError.ActivityChanged = error {
+                sessionNote = "The newest activity is still being read: it kept changing while it was read, so what is shown may be behind."
+                return
+            }
             discardSessionWindow(after: error, requiresReload: reloadNewest)
         }
     }
