@@ -455,20 +455,34 @@ final class FirstRunProof: XCTestCase {
     /// macOS's own question "Allow “Vox” to find devices on local networks?" (R35/SP-3): asked
     /// once, when Vox first reaches the local network, by a dialog of macOS's
     /// (com.apple.UserNotificationCenter) that disables every control of Vox's while it shows.
-    /// A person answers it, Allow, and goes on; so does the proof. Nil when the question does not
-    /// show or was answered; else what it says and why it stays (no Allow, or 20 s after Allow).
+    /// A person answers it, Allow, and goes on; so does the proof. Only a question whose subject
+    /// is this app, by the name macOS gives it ("Vox", or the bundle's own name), is answered, and
+    /// only by the one Allow in that question's own dialog: another app's question is never
+    /// answered. Nil when no such question shows or it was answered; else what it says and why it
+    /// stays (no single Allow in its dialog, or still shown 20 s after Allow).
     private func localNetworkQuestionStayed() -> String? {
         let centre = XCUIApplication(bundleIdentifier: "com.apple.UserNotificationCenter")
         guard centre.state != .notRunning else { return nil }
-        let asks = NSPredicate(format: "(label CONTAINS %@ OR value CONTAINS %@) AND (label CONTAINS %@ OR value CONTAINS %@)",
-                               "find devices on local networks", "find devices on local networks", "Vox", "Vox")
-        let question = centre.descendants(matching: .any).matching(asks).firstMatch
+        let names = Set(["Vox"] + NSRunningApplication.runningApplications(withBundleIdentifier: proofAppID)
+            .compactMap(\.localizedName))
+        let subjects = names.flatMap { ["“\($0)”", "\"\($0)\""] }
+        let says = { (words: String) in
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", words, words)
+        }
+        let asks = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            says("find devices on local networks"),
+            NSCompoundPredicate(orPredicateWithSubpredicates: subjects.map(says)),
+        ])
+        // The question's own dialog: a dialog, else a window, of macOS's that holds it.
+        guard let dialog = [centre.dialogs, centre.windows].lazy
+            .map({ $0.containing(asks).firstMatch }).first(where: { $0.exists }) else { return nil }
+        let question = dialog.descendants(matching: .any).matching(asks).firstMatch
         guard question.exists else { return nil }
         let words = question.label.isEmpty ? (question.value as? String ?? "") : question.label
-        let allow = centre.buttons["Allow"].firstMatch
-        guard allow.exists else { return "\"\(words)\" offered no Allow" }
+        let allows = dialog.buttons.matching(NSPredicate(format: "label == %@ OR title == %@", "Allow", "Allow"))
+        guard allows.count == 1 else { return "\"\(words)\" offered \(allows.count) Allow buttons in its dialog, not one" }
         print("[proof] macOS asked \"\(words)\"; answered Allow, as a person does")
-        allow.click()
+        allows.firstMatch.click()
         let goneBy = Date().addingTimeInterval(20)
         while question.exists, Date() < goneBy { Thread.sleep(forTimeInterval: 0.25) }
         return question.exists ? "\"\(words)\" stayed 20 s after Allow was clicked" : nil
