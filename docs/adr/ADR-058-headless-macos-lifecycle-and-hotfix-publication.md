@@ -49,7 +49,7 @@ This decision does not change computer trust, protocol compatibility, data-root 
 
 ## Amendment 2: Signed-login-item correction for v0.4.45
 
-**Amendment proposal:** The operator authorized the v0.4.45 correction on 2026-12-13; this technical amendment requires independent cross-family design review before Ready. Historical v0.4.44 requirements and delivery evidence remain historical, not fresh v0.4.45 proof.
+**Amendment approval:** Accepted for the operator-authorized v0.4.45 correction on 2026-12-13 after independent cross-family technical design review. Historical v0.4.44 requirements and delivery evidence remain historical, not fresh v0.4.45 proof.
 
 ### 3. Correct signed-login-item observation (HF-3)
 
