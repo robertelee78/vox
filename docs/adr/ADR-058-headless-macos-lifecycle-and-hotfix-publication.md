@@ -63,3 +63,11 @@ This decision does not change computer trust, protocol compatibility, data-root 
 
 **Proof safety.** The operator explicitly permits GUI login, signed app/login-item setup and disposable credentials only inside the dedicated disposable `vox-hf445` guest. The guest owner schedules and performs clone/start/stop/delete; the release worker MUST NOT operate other guests, the original app-proof guest, iOS caches/runner state, or operator profiles, login items or Keychains. Every CLI proof MUST use scratch data and config roots. Production machine installation, daemon restart and credential changes remain unauthorized. Guest-owned resources MUST be cleaned and its slot returned when proofs finish.
 
+## Amendment 3: Operator-directed release before additional native validation
+
+**Amendment approval:** On 2026-12-13 the operator chose release first and testing later rather than making a test Mac VM a publication blocker. This explicitly overrides the prepublication native/signed-login-item proof and postpublication public-upgrade delivery gates in HF-3a and HF-4a for v0.4.45 only.
+
+HF-3/HF-4 MUST still reach Acceptance, receive different-model-family code review, integrate only mission-aligned feedback and reach Release ready before landing and publication. Exact-source successful CI, normal signing/notarization, digest/provenance checks and complete release assets MUST remain required. Retained real-binary evidence, the real launchd print, current source counterexamples and observed build/signing results MUST be distinguished from unrun native verification.
+
+The additional signed-login-item guest restart/update/reinstall, normal guest install/launch and real-public-CLI upgrade checks MUST be recorded as **NOT RUN / operator-deferred validation**, never as passing or verified. They MUST NOT block v0.4.45 publication or delivery closure under this decision. Publication delivers the reviewed correction; it MUST NOT claim that those user journeys were verified. The unrun cases MUST remain visible in the work records and release notes for later validation. No operator installation, daemon, login item or Keychain change is authorized.
+
