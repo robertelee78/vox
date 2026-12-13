@@ -2507,6 +2507,11 @@ private struct NodeStopped: View {
                         .accessibilityIdentifier("node-stopped-attach")
                 }
             } else {
+                if model.holdAgainSpent {
+                    Text("Vox tried three times to hold node \(model.node) again and has stopped. Try Again tries once more.")
+                        .secondaryText()
+                        .accessibilityIdentifier("node-hold-again-spent")
+                }
                 Button("Try Again") { Task { await model.tryAgain() } }
                     .accessibilityIdentifier("node-stopped-start-over")
             }

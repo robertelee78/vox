@@ -1454,10 +1454,12 @@ final class NodeModel: ObservableObject {
                     await self.readFacts()
                 }
                 // Held again from this loop only, never from the observer's callback: holding
-                // the node again stops that observer. A few tries, then Try Again (#1761).
-                if self.holdAgainWanted, self.holdAgainTries < 3 {
+                // the node again stops that observer. Three tries until the node's observation
+                // is wholly restored, then said on screen and left to Try Again (#1761).
+                if self.holdAgainWanted, self.holdAgainTries < Self.holdAgainLimit,
+                   let held = await AppModel.shared.holdAgain(self) {
                     self.holdAgainTries += 1
-                    await AppModel.shared.holdAgain(self)
+                    if !held, self.holdAgainTries >= Self.holdAgainLimit { self.holdAgainSpent = true }
                 }
                 guard self.daemonReachable else { continue }
                 await self.readWaiting()
@@ -1864,11 +1866,15 @@ final class NodeModel: ObservableObject {
 
     func refreshMachineState() async { await readFacts() }
 
-    /// Try Again in the node-stopped notice: read again, then hold the node again when the
+    /// Try Again in the node-stopped notice: read again, then hold the node again, once, when the
     /// daemon lists it as this window's identity, attached and Ready (#1761).
     func tryAgain() async {
+        holdAgainSpent = false
         await readFacts()
-        if holdAgainWanted { await AppModel.shared.holdAgain(self) }
+        if holdAgainWanted, let held = await AppModel.shared.holdAgain(self), !held,
+           holdAgainTries >= Self.holdAgainLimit {
+            holdAgainSpent = true
+        }
     }
 
     /// Holding the node again failed: said in the node-stopped notice (ADR-034 WT-3).
@@ -1878,8 +1884,12 @@ final class NodeModel: ObservableObject {
     /// The daemon lists this window's node attached and Ready as the same identity, yet this
     /// client's hold on it failed: the daemon was restarted under the window (#1761).
     private(set) var holdAgainWanted = false
-    /// The follow loop's tries to hold it again since it last read the node; bounded.
+    /// The follow loop's tries to hold it again since its observation was last wholly restored.
     private var holdAgainTries = 0
+    private static let holdAgainLimit = 3
+    /// The follow loop has spent its tries and holds the node again no more: said on screen,
+    /// with Try Again.
+    @Published private(set) var holdAgainSpent = false
 
     /// Account-wide pairing readback must not hold up room history or event consumption.
     /// Its own daemon connection is single-flight; an obsolete observation cannot publish.
@@ -1964,6 +1974,7 @@ final class NodeModel: ObservableObject {
                 observationNeedsRestart = true
                 ended = sentence(error)
                 holdAgainWanted = listedNode?.status == "Ready" && listedNode?.fingerprint == me
+                if holdAgainWanted, holdAgainTries >= Self.holdAgainLimit { holdAgainSpent = true }
                 nodeObservationEpoch = UUID()
                 threadDisplayRevision = nil
                 invalidateRoomAnchorState(preservingSnapshot: true)
@@ -1979,8 +1990,6 @@ final class NodeModel: ObservableObject {
                 return
             }
             guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
-            holdAgainWanted = false
-            holdAgainTries = 0
             finishControlRead(request)
             daemonReachable = true
             // Both public daemon and held-node reads succeeded for this observation epoch.
@@ -1991,6 +2000,11 @@ final class NodeModel: ObservableObject {
             if view.keyring != keyring { keyring = view.keyring }
             if fresh.first(where: { $0.name == node })?.state == "attached", !recovering {
                 ended = nil
+            }
+            if !recovering {
+                holdAgainWanted = false
+                holdAgainTries = 0
+                holdAgainSpent = false
             }
             if recovering && restartObservation {
                 // A live connection does not establish that the selected room's snapshot
@@ -2027,6 +2041,9 @@ final class NodeModel: ObservableObject {
                     ended = nil
                 }
                 observationNeedsRestart = false
+                holdAgainWanted = false
+                holdAgainTries = 0
+                holdAgainSpent = false
                 await reconcileUnread()
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
             }

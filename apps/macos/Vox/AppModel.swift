@@ -618,29 +618,32 @@ final class AppModel: ObservableObject {
     /// Hold this window's node again after the daemon let go of the app's attachment: the daemon
     /// was restarted under the window (#1761, ADR-034 WT-5). Asking nothing, and only while the
     /// window acts as it, only as the same identity, only when the daemon lists it attached and
-    /// Ready: a Locked or detached node, a node the person detached or is acting on, and another
-    /// identity under its name are never held here. Yields to any request the person starts.
-    func holdAgain(_ shown: NodeModel) async {
+    /// Ready: a Locked or detached node and another identity under its name are never held here.
+    /// It blocks no action of the person's: any request they start supersedes it, and it stops at
+    /// its next step. Whether it held the node again and resumed it; nil when it did not try.
+    func holdAgain(_ shown: NodeModel) async -> Bool? {
         guard let client, self.node === shown, !nodeActionInProgress, attachNodeAsk == nil,
               case let .attached(name, fingerprint) = phase,
-              name == shown.node, fingerprint == shown.me else { return }
+              name == shown.node, fingerprint == shown.me else { return nil }
         let generation = nodeRequestGeneration
-        nodeActionInProgress = true
-        defer { nodeActionInProgress = false }
+        func current() -> Bool { ownsNodeRequest(client, generation) && self.node === shown }
         do {
-            let current = try await client.nodes()
-            guard ownsNodeRequest(client, generation), self.node === shown else { return }
-            guard let listed = current.first(where: { $0.name == name }), listed.state == "attached",
-                  listed.status == "Ready", listed.fingerprint == fingerprint else { return }
+            let nodes = try await client.nodes()
+            guard current() else { return nil }
+            guard let listed = nodes.first(where: { $0.name == name }), listed.state == "attached",
+                  listed.status == "Ready", listed.fingerprint == fingerprint else { return nil }
             try await client.holdAgain(node: name, fingerprint: fingerprint)
-            guard ownsNodeRequest(client, generation), self.node === shown else { return }
-            _ = try await shown.resumeAfterUnlock { [weak self, weak shown] in
+            guard current() else { return nil }
+            let resumed = try await shown.resumeAfterUnlock { [weak self, weak shown] in
                 guard let self, let shown else { return false }
                 return self.ownsNodeRequest(client, generation) && self.node === shown
             }
+            guard current() else { return nil }
+            return resumed
         } catch {
-            guard ownsNodeRequest(client, generation), self.node === shown else { return }
+            guard current() else { return nil }
             shown.holdAgainFailed(sentence(error))
+            return false
         }
     }
 
