@@ -7,6 +7,7 @@ No desktop API, clipboard API or host Vox process is used here.
 """
 import atexit
 import datetime
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -1503,16 +1504,21 @@ def started(pid):
 
 
 def stale(lock):
-    """A guest run.lock whose supervisor is gone (same PID, same start time) and that does not
-    record an unacknowledged cleanup. A guest stopped right after a run can come back with the
-    lock of a run that had ended: its removal had not reached the disk."""
+    """A guest run.lock left by a run that has wholly ended: its recorded supervisor is gone (same
+    PID, same start time), it records no unacknowledged cleanup, and no proof process runs. A guest
+    stopped right after a run can come back with such a lock: its removal had not reached the disk.
+    A lock with no readable owner is being taken, or is not understood: it is never stale."""
     if (lock / "cleanup-unconfirmed").exists():
         return False
     try:
         pid, when = ((lock / "supervisor.pid").read_text().split("\n") + [""])[:2]
     except OSError:
-        return True
-    return not pid.strip() or started(pid.strip()) is None or bool(when) and started(pid.strip()) != when
+        return False
+    pid = pid.strip()
+    if not pid or started(pid) is not None and (not when or started(pid) == when):
+        return False
+    # A killed supervisor's proof group (its own session) may still be running.
+    return subprocess.run(["pgrep", "-f", "scripts/app-proofs.sh"], capture_output=True).returncode != 0
 
 
 # One run builds the macOS slice, the release `vox` and the app into build-cache (about 8 GB cold:
@@ -1549,6 +1555,14 @@ def reclaim(guest):
 def guest_run():
     """Own the guest desktop until the proof process group acknowledges termination."""
     guest = Path(sys.argv[2])
+    # The kernel lock is this supervisor's and is inherited by its proof group, so it is held
+    # until the last proof process exits, even if the supervisor is killed; no owner file can lag.
+    held = os.open(guest / "run.flock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise RuntimeError("another guest proof owns the desktop (its run.flock is held)")
+    # run.lock is what earlier runners and the host's cancellation look for.
     lock = guest / "run.lock"
     try:
         lock.mkdir()
@@ -1569,7 +1583,8 @@ def guest_run():
         signal.signal(sig, cancel)
     try:
         reclaim(guest)
-        proc = subprocess.Popen(["bash", "scripts/app-proofs.sh", *sys.argv[3:]], start_new_session=True)
+        proc = subprocess.Popen(["bash", "scripts/app-proofs.sh", *sys.argv[3:]], start_new_session=True,
+                                pass_fds=(held,))
         result = proc.wait()
         confirmed = True
     except KeyboardInterrupt:
