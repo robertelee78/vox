@@ -493,6 +493,22 @@ impl NodeHandle {
             .await
             .map_err(|error| format!("the node could not be read: {error}"))?;
         let view = self.view();
+        // A room this publication could not read under its lock keeps its last observed
+        // membership; a review must not rest on it (#1767).
+        if let Some((room, why)) = view.open_channels.iter().find_map(|room| {
+            room.projection_failure.as_ref().map(|why| {
+                (
+                    room.name
+                        .clone()
+                        .unwrap_or_else(|| crate::node::link::b32_encode(&room.channel_id)),
+                    why,
+                )
+            })
+        }) {
+            return Err(format!(
+                "the rooms could not be reviewed: {room}: {why}; nothing was removed, review again"
+            ));
+        }
         let me = view.identity.as_ref().ok_or("node is locked")?.fingerprint;
         let mut rows = Vec::new();
         for room in &view.open_channels {

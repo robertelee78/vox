@@ -647,11 +647,12 @@ fn pair(d: &Daemon, code: &str) -> (bool, String, String) {
 
 /// (4) Review B's (`b_fp`) removal once, choose Evict from these rooms, check the review names
 /// B's node in [`OWN`] to be evicted, and Remove Computer once. The staging is settled before
-/// (the members' consents observed; the phone's Room details lists B's node in [`OWN`]), so a
-/// review that does not name B's node there is PRODUCT, and so is any refusal: its red quotes
-/// the rooms the review showed and the rooms the review shows when opened again after it. The
-/// review shows each room, the removed node and what is done there; were both the same, what
-/// differed is what it does not show: the room's governance revision.
+/// (A's and B's applications confirmed; the phone's Room details lists B's node in [`OWN`]), and
+/// the room consents pairing makes owed are not waited for, so a review that does not name B's
+/// node there is PRODUCT, and so is any refusal: its red quotes the rooms the review showed and
+/// the rooms the review shows when opened again after it. The review shows each room, the
+/// removed node and what is done there; were both the same, what differed is what it does not
+/// show: the room's reviewed scope (#1767).
 fn remove_evicting(app: &mut PhoneApp, b_fp: &str) {
     let remove = format!("computer-remove-{b_fp}");
     let reviewed = review(app, &remove, "(4) Remove Computer");

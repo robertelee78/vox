@@ -5542,7 +5542,8 @@ fn computer_removal_resumes_its_saved_room_choices_after_restart() {
 
 /// RG-8: the interactive question is asked once, and keeping rooms never restores offers.
 /// CJ-10's scope check (#1767), each staged between the question and its `y`: beta removed from
-/// the reviewed room and readmitted (the same node, a new membership), alpha's admin authority in
+/// the reviewed room and readmitted (the same node, a new membership), beta leaving the room and
+/// joining it again, alpha's admin authority in
 /// another reviewed room taken back, a second node of the removed computer admitted to a room the
 /// review did not list, and gamma admitted to the reviewed room are each refused in
 /// CJ-10's words with nothing removed; a service shared there instead changes no membership and
@@ -5659,6 +5660,17 @@ fn computer_removal_keeps_rooms_without_offering_removed_nodes() {
         );
         removal_join(&journey.b, "beta", &journey.link);
         settled("alpha did not read beta's readmission", &|| {
+            roster(room).contains(&journey.beta)
+        });
+    });
+    refused("beta left the room and joined it again", &|| {
+        let room = journey.room.as_str();
+        staged(&journey.b, &["room", "leave", room, "--node", "beta"]);
+        settled("alpha did not read beta's leave", &|| {
+            !roster(room).contains(&journey.beta)
+        });
+        removal_join(&journey.b, "beta", &journey.link);
+        settled("alpha did not read beta's return", &|| {
             roster(room).contains(&journey.beta)
         });
     });

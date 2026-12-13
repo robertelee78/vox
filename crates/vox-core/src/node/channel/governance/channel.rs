@@ -483,10 +483,12 @@ impl ChannelState {
     }
 
     /// What a computer removal reviews of this room (ADR-043 CJ-10), from one checked fold: its
-    /// current members, the authority generation (every admin certificate, revocation, member
-    /// removal and readmission, and expiry advances it), and whether `issuer` may evict.
-    /// Consents and shares leave it as it is. A presence row leaves it too, unless it arrived
-    /// before its causal parents: completing it later advances the authority generation.
+    /// current members, each with where its current membership starts (a return after a stated
+    /// leave moves it; a routine presence statement does not), the authority generation (every
+    /// admin certificate, revocation, member removal and readmission, and expiry advances it),
+    /// and whether `issuer` may evict. Consents and shares leave it as it is. A presence row
+    /// leaves it too, unless it arrived before its causal parents: completing it later advances
+    /// the authority generation.
     fn removal_scope(&self, store: &Store, issuer: &Digest32, now: crate::time::Ms) -> Result<u64> {
         let root = self.genesis.creator_pubkey().fingerprint();
         let view = self.checked_governance(store, now.get())?;
@@ -494,6 +496,7 @@ impl ChannelState {
         for member in self.members() {
             if !view.is_member_removed(&member)? {
                 members.extend_from_slice(&member);
+                members.extend_from_slice(&self.admission(&member).0.to_be_bytes());
             }
         }
         // Only the authority refusals mean "may not evict"; anything else is not an answer.
