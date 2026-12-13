@@ -43,6 +43,9 @@ note "gating $head"
 # Nothing excused, and no live session leaks into the proofs (the harness strips these too).
 unset VOX_PROOF_ALLOW_UNPROVEN VOX_PERF_ONLY VOX_PERF_MIN_RATIO
 unset CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN OPENCODE_SERVER_URL VOX_HARNESS
+# A harness's own session mark makes a command answer the trust-widening refusal instead of the
+# attach hint, which reds proofs that run the shipped CLI as a person (ADR-031 LT-8).
+unset PI_SESSION_ID CODEX_THREAD_ID VOX_SESSION
 
 polite() { nice -n 10 env CARGO_BUILD_JOBS=4 "$@"; }
 
