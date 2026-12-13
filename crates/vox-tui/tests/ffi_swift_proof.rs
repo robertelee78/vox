@@ -6402,8 +6402,9 @@ fn says_the_design(app: &mut PhoneApp, screen: &str, elements: &[&str], step: &s
 ///    daemon then posts a message; once its read holds it with the room folded, its roster no
 ///    longer names the phone. Nothing of the node is left in the app's container (no hidden
 ///    copy), and Make Node then makes a node with another fingerprint, in no room.
-/// 6. **My Computers** (H-15, IO-17; S12, S13, S19): the leg in `phone_app/computers.rs`, which
-///    says its claims and their mutants, run last with the node made after the erase.
+/// 6. **My Computers** (H-15, H-24, IO-17; S12, S13, S19): the leg in `phone_app/computers.rs`,
+///    which says its claims and their mutants, run last with the node made after the erase: it
+///    pairs with A, drives A's agent node's Session, cancels a code, removes B and retires.
 ///
 /// The daemon's departure evidence is its roster, not `vox room read`: `room read` prints messages
 /// and, with `--notices`, only renames and retention changes (`notice_value`,
@@ -6422,9 +6423,9 @@ fn says_the_design(app: &mut PhoneApp, screen: &str, elements: &[&str], step: &s
 ///   members overlap, must finish for the journey to pass, and has no PRODUCT verdict;
 /// - `phone_app/asks.rs` (H-8): (1), (2), (3), (4), (5), (6).
 ///
-/// H-24's, not the chat beta's: (6) here, `phone_app/computers.rs`'s (1)–(5), and approving a
-/// Session's step, which IO-8 names and this journey does not yet drive. Light and dark
-/// appearance carry no claim here.
+/// Final v0.5.0's (H-24, IO-8), beyond the chat beta's: (6) here, with `phone_app/computers.rs`'s
+/// (1)–(7), and `phone_app/sessions.rs`'s (H-19). Light and dark appearance carry no claim here.
+/// This journey is a step of the release gate (`scripts/release-gate.sh`), run in the Tart guest.
 ///
 /// **Precondition:** the Mac is unlocked (the simulator takes Complete protection from the Mac's
 /// keybag; see [`mac_locked`]). A give-up with the app running is CANNOT MEASURE; the app ending,
