@@ -635,7 +635,9 @@ final class AppModel: ObservableObject {
                   listed.status == "Ready", listed.fingerprint == fingerprint else { return nil }
             try await client.holdAgain(node: name, fingerprint: fingerprint)
             guard current() else { return nil }
-            let resumed = try await shown.resumeAfterUnlock { [weak self, weak shown] in
+            // The follow loop keeps running, and may be the caller: it is not restarted here, so
+            // this task is never cancelled under the full read below.
+            let resumed = try await shown.resumeAfterUnlock(restartFollow: false) { [weak self, weak shown] in
                 guard let self, let shown else { return false }
                 return self.ownsNodeRequest(client, generation) && self.node === shown
             }

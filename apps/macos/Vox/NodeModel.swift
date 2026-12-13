@@ -4536,8 +4536,11 @@ final class NodeModel: ObservableObject {
     }
 
     /// Resume the same window after its owner has unlocked the node. Credentials and
-    /// the unlock mutation belong to AppModel; this only restores observation.
-    func resumeAfterUnlock(currentOwner: @MainActor () -> Bool) async throws -> Bool {
+    /// the unlock mutation belong to AppModel; this only restores observation. `restartFollow`:
+    /// the follow loop is started again; never from a path that runs inside that loop, whose
+    /// own task the restart would cancel (#1761).
+    func resumeAfterUnlock(restartFollow: Bool = true,
+                           currentOwner: @MainActor () -> Bool) async throws -> Bool {
         let epoch = nodeObservationEpoch
         guard currentOwner(), nodeObservationEpoch == epoch, !Task.isCancelled else { return false }
         let fresh = try await client.nodes()
@@ -4563,7 +4566,7 @@ final class NodeModel: ObservableObject {
             stepRetentionLoading = false
             watchReads(room)
         }
-        follow()
+        if restartFollow { follow() }
         return true
     }
 
