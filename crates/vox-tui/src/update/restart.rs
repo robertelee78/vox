@@ -2330,7 +2330,8 @@ fn absent_gui(out: &std::process::Output, uid: u32) -> Result<bool, crate::app::
             .map_or(line, |(key, _)| key)
             .trim()
             .trim_matches('"');
-        if (matches!(key, "gui asid" | "subdomains") && depth != 0)
+        if (key == "gui asid" && (depth != 0 || !line.starts_with("gui asid = ")))
+            || (key == "subdomains" && (depth != 0 || line != "subdomains = {"))
             || (key.starts_with("gui/") && (depth != 1 || section != "subdomains"))
         {
             return Err(launchd_unknown(

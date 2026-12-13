@@ -17,7 +17,7 @@ if [[ $1 == build ]]; then
   [[ ! -e $root ]] || { echo "candidate: $root already exists" >&2; exit 1; }
   [[ $(git rev-parse 'refs/tags/v0.4.44^{commit}') == "$prior" ]] || {
     echo 'candidate: v0.4.44 does not resolve to its pinned commit' >&2; exit 1; }
-  mkdir -p "$root/source" "$root/output" "$root/scratch/data" "$root/scratch/config"
+  mkdir -p "$root/source" "$root/output" "$root/scratch/data" "$root/scratch/config" "$root/target"
   export VOX_DATA_DIR="$root/scratch/data" VOX_CONFIG_DIR="$root/scratch/config"
   # The old side is the actual public v0.4.44, not a version-only source mutation.
   for variant in normal current-test-knobs; do
@@ -27,6 +27,8 @@ if [[ $1 == build ]]; then
     out="$root/output/$variant"
     mkdir -p "$src" "$out"
     git archive "$EXPECTED_SHA" | tar -x -C "$src"
+    # Cargo fingerprints features; reuse dependency builds, not the mutable final helper.
+    ln -s "$root/target" "$src/target"
     (
       cd "$src"
       actual=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
@@ -43,6 +45,7 @@ if [[ $1 == build ]]; then
       target/release/vox --version > "$out/compiled-version.txt"
       [[ $(cat "$out/compiled-version.txt") == "vox $source_version" ]] || {
         echo "candidate: compiled $variant version does not match $source_version" >&2; exit 1; }
+      cp target/release/vox "$out/unsigned-vox"
       echo '+ scripts/build-macos-app.sh <isolated-derived-data>'
       scripts/build-macos-app.sh "$root/build/$variant" > "$out/app-build-path.txt"
     )
@@ -61,8 +64,8 @@ for variant in normal current-test-knobs; do
   out="$root/output/$variant"
   (
     cd "$src"
-    echo "+ scripts/sign_notarize_release.sh target/release/vox <cli-output> $source_version $triple <identifier> $MACOSX_DEPLOYMENT_TARGET"
-    scripts/sign_notarize_release.sh target/release/vox "$out/cli" "$source_version" "$triple" \
+    echo "+ scripts/sign_notarize_release.sh <captured-variant-vox> <cli-output> $source_version $triple <identifier> $MACOSX_DEPLOYMENT_TARGET"
+    scripts/sign_notarize_release.sh "$out/unsigned-vox" "$out/cli" "$source_version" "$triple" \
       "$APPLE_CODESIGN_IDENTIFIER" "$MACOSX_DEPLOYMENT_TARGET"
     app=$(cat "$out/app-build-path.txt")
     echo "+ scripts/assemble-macos-app.sh <built-app> <signed-vox> <assembled-app> $source_version $MACOSX_DEPLOYMENT_TARGET"
@@ -72,6 +75,6 @@ for variant in normal current-test-knobs; do
     scripts/sign_notarize_app.sh "$root/assembled/$variant/Vox.app" "$out/app" "$source_version" "$triple" \
       us.vox.app "$APPLE_CODESIGN_IDENTIFIER" "$MACOSX_DEPLOYMENT_TARGET"
   )
-  rm "$out/app-build-path.txt"
+  rm "$out/app-build-path.txt" "$out/unsigned-vox"
   (cd "$out" && shasum -a 256 "cli/vox-$triple" "app/Vox-$source_version-$triple.zip" > SHA256SUMS)
 done
