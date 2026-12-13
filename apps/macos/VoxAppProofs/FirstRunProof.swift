@@ -149,6 +149,12 @@ import XCTest
 /// proof launches, watches or drives (#571).
 let proofAppID = "us.vox.app.proof"
 
+/// XCTest returns at most this many characters of an accessibility string: #1755's first guest
+/// run read the hook notice cut at exactly 512 while its screen showed it whole. A read this long
+/// (less a margin, for a cap counted in other units) that lacks what it is looked for in cannot
+/// say the app lacks it.
+let xctestStringCap = 512
+
 /// A red that is the product's, thrown where an assertion cannot be: what `vox` did, quoted.
 struct Product: Error, CustomStringConvertible {
     let why: String
@@ -3194,13 +3200,23 @@ final class FirstRunProof: XCTestCase {
 
         // HK-1: first run wires every missing hook and tells the person which files changed.
         // Mutant: skip Codex in install_light_hooks -> PRODUCT at its missing config below.
+        // The notice names each file by its full path in this run's scratch HOME and runs past
+        // `xctestStringCap`, so its words are read whole as the system's accessibility gives them.
         let hookPaths = [("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"),
                          ("opencode", ".config/opencode/plugin/vox.js")]
-        let hookSaid = words(ui, Key.id("agent-hooks-installed"), timeout: 30,
-                             "first run must name every harness hook file it changed",
-                             until: { text in hookPaths.allSatisfy {
-                                 text.contains(skillHome.appendingPathComponent($0.1).path)
-                             } }) ?? ""
+        var hookSaid = ""
+        if present(ui, Key.id("agent-hooks-installed"), timeout: 30,
+                   "first run must say which harness hook files it changed") {
+            hookSaid = try systemAccessibilityText("agent-hooks-installed")
+            let unnamed = hookPaths.map { skillHome.appendingPathComponent($0.1).path }.filter { !hookSaid.contains($0) }
+            if !unnamed.isEmpty {
+                keepTree(ui, "agent-hooks-installed did not name every hook file")
+                if hookSaid.count >= xctestStringCap - 32 {
+                    throw Apparatus("CANNOT MEASURE: the system accessibility read of the hook notice may be cut at \(hookSaid.count) characters: \"\(hookSaid)\"")
+                }
+                XCTFail("PRODUCT: first run must name every harness hook file it changed; it does not name \(unnamed.joined(separator: ", ")); it shows \"\(hookSaid)\"")
+            }
+        }
         for (harness, relative) in hookPaths {
             let path = skillHome.appendingPathComponent(relative).path
             let content = stager.run(["/bin/cat", path], env: [:])
@@ -9634,6 +9650,10 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "\(key) could not be read")
             XCTFail("APPARATUS: \(key) is shown and XCTest reads neither its label nor its value",
                     file: file, line: line)
+        } else if last.count >= xctestStringCap - 32 {
+            keepTree(ui, "\(key)'s words were cut at XCTest's cap")
+            XCTFail("APPARATUS: CANNOT MEASURE: \(product)\(held); the read was cut at XCTest's \(xctestStringCap)-character cap: \"\(last)\"",
+                    file: file, line: line)
         } else {
             keepTree(ui, "\(key) showed the wrong words")
             XCTFail("PRODUCT: \(product)\(held); it shows \"\(last)\"", file: file, line: line)
@@ -9661,6 +9681,68 @@ final class FirstRunProof: XCTestCase {
             if got.isEmpty { Thread.sleep(forTimeInterval: 0.1) }
         }
         return got
+    }
+
+    /// The whole of what the system's accessibility gives for the app's element `identifier` (its
+    /// value, else title or description: what VoiceOver reads), read by the stager outside the
+    /// test runner's sandbox and without XCTest's `xctestStringCap`. Unreadable: APPARATUS.
+    private func systemAccessibilityText(_ identifier: String) throws -> String {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: proofAppID)
+            .first(where: { !$0.isTerminated }) else {
+            throw Product("Vox exited before \(identifier) could be read")
+        }
+        let result = stager.run(["/usr/bin/python3", "-c", """
+            import ctypes, json, sys
+            ax = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+            cf.CFArrayGetCount.restype = ctypes.c_long
+            cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+            cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+            cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+            cf.CFGetTypeID.restype = ctypes.c_ulong
+            cf.CFStringGetTypeID.restype = ctypes.c_ulong
+            cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+            cf.CFStringGetLength.restype = ctypes.c_long
+            cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+            cf.CFStringGetCString.restype = ctypes.c_bool
+            ax.AXUIElementCreateApplication.argtypes = [ctypes.c_int]
+            ax.AXUIElementCreateApplication.restype = ctypes.c_void_p
+            ax.AXUIElementSetMessagingTimeout.argtypes = [ctypes.c_void_p, ctypes.c_float]
+            ax.AXUIElementCopyAttributeValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            def get(element, attr):
+                ax.AXUIElementSetMessagingTimeout(element, 2.0)
+                value = ctypes.c_void_p()
+                error = ax.AXUIElementCopyAttributeValue(element, cf.CFStringCreateWithCString(None, attr.encode(), 0x08000100), ctypes.byref(value))
+                if error in (-25202, -25205, -25212): return None
+                if error: sys.exit("AX error " + str(error) + " reading " + attr)
+                return value.value
+            def text(value):
+                if not value or cf.CFGetTypeID(value) != cf.CFStringGetTypeID(): return ""
+                buf = ctypes.create_string_buffer(cf.CFStringGetLength(value) * 4 + 1)
+                return buf.value.decode() if cf.CFStringGetCString(value, buf, len(buf), 0x08000100) else ""
+            pending, seen = [ax.AXUIElementCreateApplication(\(app.processIdentifier))], 0
+            while pending:
+                item = pending.pop()
+                seen += 1
+                if seen > 4000: sys.exit("AX traversal bound")
+                if text(get(item, "AXIdentifier")) == sys.argv[1]:
+                    print(json.dumps(next((s for s in (text(get(item, a)) for a in ("AXValue", "AXTitle", "AXDescription")) if s), "")))
+                    sys.exit(0)
+                children = get(item, "AXChildren")
+                if children:
+                    pending.extend(cf.CFArrayGetValueAtIndex(children, i) for i in range(cf.CFArrayGetCount(children)))
+            sys.exit("no element " + sys.argv[1])
+            """, identifier], env: [:])
+        let last = result.out.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
+        guard result.status == 0,
+              let said = (try? JSONSerialization.jsonObject(with: Data(last.utf8), options: .fragmentsAllowed)) as? String,
+              !said.isEmpty else {
+            throw Apparatus("CANNOT MEASURE: the system accessibility read of \(identifier) failed: \(result.out.debugDescription)")
+        }
+        return said
     }
 
     /// Click `key`, once it is shown and hittable, never an exception that names no side. Shown
