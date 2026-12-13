@@ -5543,7 +5543,8 @@ fn computer_removal_resumes_its_saved_room_choices_after_restart() {
 /// RG-8: the interactive question is asked once, and keeping rooms never restores offers.
 /// CJ-10's scope check (#1767), each staged between the question and its `y`: beta removed from
 /// the reviewed room and readmitted (the same node, a new membership), alpha's admin authority in
-/// another reviewed room taken back, and gamma admitted to the reviewed room are each refused in
+/// another reviewed room taken back, a second node of the removed computer admitted to a room the
+/// review did not list, and gamma admitted to the reviewed room are each refused in
 /// CJ-10's words with nothing removed; a service shared there instead changes no membership and
 /// no authority, so the removal goes through on the first answer.
 #[cfg(feature = "optional-proofs")]
@@ -5659,6 +5660,32 @@ fn computer_removal_keeps_rooms_without_offering_removed_nodes() {
         removal_join(&journey.b, "beta", &journey.link);
         settled("alpha did not read beta's readmission", &|| {
             roster(room).contains(&journey.beta)
+        });
+    });
+    // A second node of the computer under removal, in no reviewed room yet.
+    let beta2 = journey.b.make_node("beta2");
+    staged(
+        &journey.b,
+        &["node", "unlock", "beta2", "--passphrase-file", "-"],
+    );
+    settled(
+        "alpha did not list beta2 among the removed computer's nodes",
+        &|| {
+            computer(&journey.a, &["status"])["nodes"]
+                .as_array()
+                .is_some_and(|nodes| {
+                    nodes.iter().any(|n| {
+                        n["fingerprint"] == beta2.as_str()
+                            && n["computer"] == journey.beta_computer.as_str()
+                    })
+                })
+        },
+    );
+    let healthy_link = removal_link(&journey.a, "alpha", &journey.healthy);
+    refused("beta2 admitted to a room the review did not list", &|| {
+        removal_join(&journey.b, "beta2", &healthy_link);
+        settled("alpha did not read beta2's admission", &|| {
+            roster(&journey.healthy).contains(&beta2)
         });
     });
     refused("gamma admitted to the room", &|| {

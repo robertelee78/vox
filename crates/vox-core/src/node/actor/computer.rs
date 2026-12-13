@@ -486,6 +486,12 @@ impl NodeHandle {
         &self,
         targets: &std::collections::BTreeSet<Digest32>,
     ) -> std::result::Result<(Digest32, Vec<crate::node::computer::RemovalRoom>), String> {
+        // The published view lags work served from the network (a peer's join) by up to
+        // VIEW_COALESCE; a command publishes what is owed before it runs. Ask one first, so the
+        // rooms the target is in are read from no older a view than this review (#1767).
+        self.status()
+            .await
+            .map_err(|error| format!("the node could not be read: {error}"))?;
         let view = self.view();
         let me = view.identity.as_ref().ok_or("node is locked")?.fingerprint;
         let mut rows = Vec::new();

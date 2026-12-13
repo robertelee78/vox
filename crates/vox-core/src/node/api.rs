@@ -613,8 +613,8 @@ pub enum GovernancePage {
         revision: u64,
         /// What a computer removal reviews of the room (ADR-043 CJ-10): a stamp of its current
         /// members, its authority generation (admin certificates, revocations, member removals
-        /// and readmissions, expiries) and whether `target` may evict. Consents, shares and
-        /// presence do not move it.
+        /// and readmissions, expiries) and whether `target` may evict. Consents and shares do not
+        /// move it; a presence row does only when it completes after arriving before its parents.
         scope: u64,
     },
     /// One exact service lookup.

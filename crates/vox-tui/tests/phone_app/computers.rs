@@ -26,11 +26,10 @@
 //!    agent node, made in this leg, is given no individual grant.
 //! 4. **Remove Computer, evicting** (S13): the person makes a room on the phone, `phoneroom`, with
 //!    New Room (H-31), which B's node and A's node `default` join; paired with B as with A (B's
-//!    fresh code, scanned: (6)), and once the rooms the removal acts on are settled (A's and B's
-//!    applications confirmed; the phone's Room details of `computers` and `phoneroom` showing
-//!    every member's room consent for the phone's node observed: the consents pairing makes
-//!    owed), the person reviews B's removal once, whose review names B's node in `phoneroom` and,
-//!    with Evict from these rooms chosen, says it is to be evicted from it, and confirms it once:
+//!    fresh code, scanned: (6)), and once A's and B's applications are confirmed, without
+//!    waiting for the room consents pairing makes owed (#1767), the person reviews B's removal
+//!    once, whose review names B's node in `phoneroom` and, with Evict from these rooms chosen,
+//!    says it is to be evicted from it, and confirms it once:
 //!    a refusal is PRODUCT, its red quoting the rooms the review showed and the rooms a review
 //!    shows after it. Once the removal has finished My Computers lists B among the removed
 //!    computers (a phone that does not is PRODUCT, its red quoting B's `vox computer status` read
@@ -350,30 +349,17 @@ pub fn the_phone_is_one_of_my_computers(
         "Application confirmed",
         "(4) B's application",
     );
-    // Staging settled before the review: A has applied the policy that now names B, and the
-    // consents that pairing makes owed have reached the phone's node in both rooms the removal
-    // acts on.
+    // Staging settled before the review: A has applied the policy that now names B. The consents
+    // that pairing makes owed are not waited for: a removal confirmed while they arrive is the
+    // person's ordinary sequence, and its first confirmation must go through (#1767).
     until_label(
         app,
         &format!("computer-application-{a_fp}"),
         "Application confirmed",
         "(4) staging: A's application",
     );
-    let a_agent = a.run(&["id", "--node", "agent"], "").trim().to_owned();
     app.act("terminate");
     app.act("launch");
-    consented(
-        app,
-        &full,
-        &[&a_node, &a_agent, &b_node],
-        "(4) staging: computers' members",
-    );
-    consented(
-        app,
-        &own,
-        &[&a_node, &b_node],
-        "(4) staging: phoneroom's members",
-    );
     app.tap("you-button", "My Computers");
     app.tap("computers-open", "My Computers");
     remove_evicting(app, &b_fp);
@@ -693,12 +679,12 @@ fn remove_evicting(app: &mut PhoneApp, b_fp: &str) {
         "(4) Remove Computer reviewed after the refusal",
     );
     panic!(
-        "PRODUCT ((4) Remove Computer): reviewed once with the rooms settled and confirmed once, \
+        "PRODUCT ((4) Remove Computer): reviewed once and confirmed once, \
          My Computers refused: {words:?}. The review showed the rooms {reviewed:?}; reviewed \
          again after the refusal, they are {current:?}{}",
         if reviewed == current {
-            ": the same, so what differed is what the review does not show, a room's governance \
-             revision"
+            ": the same, so what differed is what the review does not show: a room's scope \
+             (#1767)"
         } else {
             ""
         }
@@ -718,52 +704,6 @@ fn review(app: &mut PhoneApp, remove: &str, step: &str) -> Vec<String> {
         .filter(|e| e["id"] == "computer-removal-room")
         .map(|e| text(&e["label"]))
         .collect()
-}
-
-/// What the phone's Room details says of a member whose room consent for the phone's node it has
-/// observed (`Trust.words`, `Theme.swift`: "local trust and room consent observed", or "not in
-/// keyring, room consent observed").
-const CONSENTED: &str = "room consent observed";
-
-/// (4) staging: open the phone's room `room` from Rooms and its Room details until each of
-/// `members` is listed and its row says [`CONSENTED`]; then back to Rooms. The app running without
-/// that at the bound is CANNOT MEASURE.
-fn consented(app: &mut PhoneApp, room: &str, members: &[&str], step: &str) {
-    app.tap(&format!("room-{room}"), step);
-    let until = Instant::now() + TIMEOUT;
-    loop {
-        app.tap("room-title", step);
-        // Room details shows the retention with the members it read.
-        app.see("details-retention", step);
-        let rows: Vec<_> = members
-            .iter()
-            .map(|m| now(app, &format!("details-member-{m}")))
-            .collect();
-        app.act("back");
-        if rows
-            .iter()
-            .all(|r| r["ok"] == true && text(&r["label"]).contains(CONSENTED))
-        {
-            app.act("back");
-            let rows: Vec<_> = rows.iter().map(|r| text(&r["label"])).collect();
-            eprintln!("{step}: {rows:?}");
-            return;
-        }
-        assert!(
-            Instant::now() < until,
-            "CANNOT MEASURE ({step}): Room details did not list each of {members:?} with its room \
-             consent observed within {}s, the app running; it read {:?}",
-            TIMEOUT.as_secs(),
-            rows.iter()
-                .map(|r| if r["ok"] == true {
-                    text(&r["label"])
-                } else {
-                    "not listed".to_owned()
-                })
-                .collect::<Vec<_>>()
-        );
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
 }
 
 /// The element whose label holds `words`, as the app shows it now, without waiting.

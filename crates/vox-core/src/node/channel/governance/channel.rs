@@ -485,7 +485,8 @@ impl ChannelState {
     /// What a computer removal reviews of this room (ADR-043 CJ-10), from one checked fold: its
     /// current members, the authority generation (every admin certificate, revocation, member
     /// removal and readmission, and expiry advances it), and whether `issuer` may evict.
-    /// Consents, shares and presence leave it as it is.
+    /// Consents and shares leave it as it is. A presence row leaves it too, unless it arrived
+    /// before its causal parents: completing it later advances the authority generation.
     fn removal_scope(&self, store: &Store, issuer: &Digest32, now: crate::time::Ms) -> Result<u64> {
         let root = self.genesis.creator_pubkey().fingerprint();
         let view = self.checked_governance(store, now.get())?;
@@ -495,9 +496,15 @@ impl ChannelState {
                 members.extend_from_slice(&member);
             }
         }
-        let evicts = self
-            .member_removal_authority(&view, issuer, &root, now)
-            .is_ok();
+        // Only the authority refusals mean "may not evict"; anything else is not an answer.
+        let evicts = match self.member_removal_authority(&view, issuer, &root, now) {
+            Ok(()) => true,
+            Err(crate::error::Error::Profile(
+                "room policy authority required"
+                | "this admin delegation has an expiry and cannot remove members; ask the room creator",
+            )) => false,
+            Err(error) => return Err(error),
+        };
         let stamp = crate::hash::sha256_concat(&[
             &members,
             &view.authority_generation().to_be_bytes(),
