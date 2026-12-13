@@ -45,9 +45,10 @@
 //! read after the app finished. What travels between the computers (A's approval reaching the
 //! phone, a removal reaching B or the phone, the agent's drive key reaching the phone) has no
 //! clock-free end: a give-up with every program running is CANNOT MEASURE (ADR-018 §6), except
-//! that the app saying it may not drive the agent's Session, with A's agent node's keyring then
-//! not letting the phone's node drive, is PRODUCT; and a phone that, once Remove Computer
-//! finished, does not list B removed is PRODUCT, its red quoting B's status read then.
+//! that the phone offering no way to approve the agent's waiting step (no tab of its Session, or
+//! no Approve), with A's agent node's keyring, read then, not letting the phone's node drive, is
+//! PRODUCT; and a phone that, once Remove Computer finished, does not list B removed is PRODUCT,
+//! its red quoting B's status read then.
 //!
 //! NOT OBSERVED: a live Claude Code or OMP taking the approval and going on (an optional proof,
 //! ADR-018 §10 item 2). Not claims here: the camera reading a Mac's QR code from its screen (the
@@ -521,51 +522,49 @@ fn drive(
     app.act("launch");
     app.tap(&format!("room-{full}"), "(2) A's room");
     app.see("composer-field", "(2) A's room");
+    // The open Sessions' tab row lists only Sessions the phone may drive; the waiting step's
+    // Approve is on the Session's newest page.
     let tab = format!("session-tab-{}", &AGENT_SESSION[..8]);
     let shown = app.ask(serde_json::json!({ "do": "find", "id": tab,
         "within": TIMEOUT.as_secs_f64() }));
-    if shown["ok"] != true {
-        assert!(
-            shown["state"] != 1,
-            "PRODUCT (2): the app ended while the proof waited for the agent's Session's tab"
-        );
-        panic!(
-            "CANNOT MEASURE (staging: the agent's Session's tab): the app, running, did not show \
-             the tab of A's agent node's Session within {}s. {}",
-            TIMEOUT.as_secs(),
-            what_was_said(app, a, short)
-        );
-    }
-    app.tap(&tab, "(2) the agent's Session");
-    let approve = format!("request-approve-{STEP}");
-    let offered = app.ask(serde_json::json!({ "do": "find", "id": approve,
-        "within": TIMEOUT.as_secs_f64() }));
+    let offered = if shown["ok"] == true {
+        app.tap(&tab, "(2) the agent's Session");
+        app.ask(
+            serde_json::json!({ "do": "find", "id": format!("request-approve-{STEP}"),
+            "within": TIMEOUT.as_secs_f64() }),
+        )
+    } else {
+        shown.clone()
+    };
     if offered["ok"] != true {
         assert!(
             offered["state"] != 1,
-            "PRODUCT (2): the app ended while the proof waited for the waiting step's Approve"
+            "PRODUCT (2): the app ended while the proof waited for the agent's Session"
         );
-        // The app says it may not drive the Session: the verdict is the product's when A's agent
-        // node, read now, does not let the phone's node drive; else the key is still on its way.
-        let refused = now(app, "session-no-drive");
+        // Not offered: the verdict is the product's when A's agent node, read now, does not let
+        // the phone's node drive; else its drive key may still be on its way.
+        let said_there = what_was_said(app, a, "agent", short);
         let (_, ring, _) = said(a, &["trust", "list", "--node", "agent"]);
         let ring = ring
             .lines()
             .find(|l| l.contains(phone_fp))
             .unwrap_or_default()
             .to_owned();
+        let missing = if shown["ok"] == true {
+            "the Session's tab shows no Approve for its waiting step"
+        } else {
+            "the phone shows no tab of the Session"
+        };
         assert!(
-            refused["ok"] != true || ring.ends_with("read + drive"),
-            "PRODUCT (2): paired, the phone must be let drive A's agent node's Session: the app \
-             offers no Approve for its waiting step and says {}; A's agent node's keyring says \
-             {ring:?}",
-            refused["label"]
+            ring.ends_with("read + drive"),
+            "PRODUCT (2): paired, the phone must be let drive A's agent node's Session, yet A's \
+             agent node's keyring says {ring:?}, and {missing} within {}s. {said_there}",
+            TIMEOUT.as_secs()
         );
         panic!(
-            "CANNOT MEASURE (2): the app, running, offered no Approve for the agent's waiting \
-             step within {}s; A's agent node's keyring says {ring:?}; the screen: {}",
-            TIMEOUT.as_secs(),
-            offered["screen"]
+            "CANNOT MEASURE (2): A's agent node's keyring lets the phone drive ({ring:?}), yet \
+             {missing} within {}s, the app running. {said_there}",
+            TIMEOUT.as_secs()
         );
     }
     let approved = answer(app, STEP, "approve", None);

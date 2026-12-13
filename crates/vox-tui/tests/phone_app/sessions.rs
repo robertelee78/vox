@@ -163,7 +163,7 @@ pub fn a_person_steers_a_session_from_the_phone(
             "CANNOT MEASURE (staging: Session A's tab): the app, running, did not show Session \
              A's tab within {}s. {}",
             TIMEOUT.as_secs(),
-            what_was_said(app, d, room)
+            what_was_said(app, d, "default", room)
         );
     }
     app.tap(&tab_a, "staging: Session A's tab");
@@ -647,10 +647,15 @@ pub fn a_person_steers_a_session_from_the_phone(
     settled(app, "composer-field", "back in Rooms");
 }
 
-/// What a person could read when Session A's tab did not show: the tab row's sentence (the node's
+/// What a person could read when a Session's tab did not show: the tab row's sentence (the node's
 /// refusal or catching-up words), the room screen's notes and every label on the screen; and the
-/// daemon's own `vox room sessions --json` for the room. Read after the wait ended.
-pub(super) fn what_was_said(app: &mut PhoneApp, d: &super::Daemon, room: &str) -> String {
+/// daemon's node `node`'s own `vox room sessions --json` for the room. Read after the wait ended.
+pub(super) fn what_was_said(
+    app: &mut PhoneApp,
+    d: &super::Daemon,
+    node: &str,
+    room: &str,
+) -> String {
     let mut said = Vec::new();
     for id in ["session-tabs-said", "room-failure", "room-preparing"] {
         let found = app.ask(serde_json::json!({ "do": "find", "id": id, "within": 0 }));
@@ -673,7 +678,7 @@ pub(super) fn what_was_said(app: &mut PhoneApp, d: &super::Daemon, room: &str) -
         })
         .unwrap_or_default();
     let out = d
-        .command(&["room", "sessions", room, "--json"])
+        .command(&["room", "sessions", room, "--json", "--node", node])
         .stdin(Stdio::null())
         .output()
         .expect("APPARATUS: could not run vox room sessions");
