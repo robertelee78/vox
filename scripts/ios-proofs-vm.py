@@ -293,9 +293,14 @@ def gigabytes(n):
 
 
 def leftovers(guest, stamp, env, say):
-    """Remove what earlier runs left behind; every run makes its own anew."""
+    """Remove what earlier runs left behind; every run makes its own anew.
+
+    A run whose host runner died can still be here when the next run arrives; the next run's
+    transfer lands before it stops this one. Only transfers older than this run's own (stamps are
+    UTC times) are ever removed. The rest is safe to remove: a newer run waits for this process to
+    have exited before it builds, uses the temporary root or makes a simulator."""
     for old in (guest / "incoming").iterdir():
-        if old.name != stamp:
+        if old.name < stamp:
             shutil.rmtree(old, ignore_errors=True)
     # A run's xcodebuild logs (`Vox-<hash>`, a new hash every run, 0.2 to 0.5 GB each).
     for old in (Path(env["HOME"]) / "Library/Developer/Xcode/DerivedData").glob("Vox-*"):
@@ -335,14 +340,17 @@ def guest_run(guest, stamp, bundled, sha, test, journey, features, mutant):
     if pidfile.exists():
         old, when = (pidfile.read_text().split("\n", 1) + [""])[:2]
         if when.strip() and started(old) == when.strip():
-            say(f"stopping the abandoned run {old} and its journey")
+            say(f"stopping the abandoned run {old} and its journey; waiting for it to exit")
             os.kill(int(old), signal.SIGTERM)
-            for _ in range(60):
+            # It ends its journey (up to 30 s), then cleans up after itself, as any run does.
+            for _ in range(180):
                 if started(old) != when.strip():
                     break
                 time.sleep(1)
             else:
-                raise RuntimeError(f"abandoned guest run {old} did not stop")
+                raise RuntimeError(f"APPARATUS: the abandoned guest run {old} did not exit within "
+                                   "180 s of being stopped; not starting over it")
+            say(f"the abandoned run {old} has exited")
     pidfile.write_text(f"{os.getpid()}\n{started(os.getpid())}\n")
     home = os.environ["HOME"]
     env = {"HOME": home, "USER": os.environ.get("USER", ""), "LOGNAME": os.environ.get("LOGNAME", ""),
