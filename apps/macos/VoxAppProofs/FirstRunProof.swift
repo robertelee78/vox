@@ -6771,7 +6771,26 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "the retained tagged middle reply was not realized in its actual thread viewport")
             throw Apparatus("the tagged middle body and click point could not be staged inside the thread panel")
         }
-        guard tap(ui, middleKey, "bob's thread reply to select it") else { return }
+        // A row's centre can be inside its selectable text, a quote or a tag. Select its
+        // exposed padding, as for the waiting-request row, without invoking a child control.
+        let children = middle.descendants(matching: .any).allElementsBoundByIndex.filter {
+            [.button, .staticText, .textField, .secureTextField, .textView, .link].contains($0.elementType)
+                && $0.identifier != middle.identifier
+        }.map(\.frame)
+        let middleFrame = middle.frame
+        let points = [CGPoint(x: middleFrame.maxX - 2, y: middleFrame.minY + 2),
+                      CGPoint(x: middleFrame.minX + 2, y: middleFrame.minY + 2),
+                      CGPoint(x: middleFrame.maxX - 2, y: middleFrame.maxY - 2)]
+        guard inView(ui, middle), let point = points.first(where: { point in
+            point.x.isFinite && point.y.isFinite && middleFrame.contains(point)
+                && panel.frame.contains(point) && ui.windows.firstMatch.frame.contains(point)
+                && !children.contains(where: { $0.contains(point) })
+        }), systemOverlayOver(point, targetHittable: middle.isHittable) == nil else {
+            keepTree(ui, "no exposed thread-reply padding for selection")
+            throw Apparatus("the tagged middle reply has no visible click point outside its text and controls")
+        }
+        middle.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: point.x - middleFrame.minX, dy: point.y - middleFrame.minY)).click()
         let selectedUntil = Date().addingTimeInterval(5)
         while Date() < selectedUntil && !middle.isSelected { Thread.sleep(forTimeInterval: 0.2) }
         guard middle.isSelected else {
