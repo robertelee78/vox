@@ -6628,10 +6628,10 @@ final class FirstRunProof: XCTestCase {
             tap(ui, Key.id("attach"), "Attach")
             present(ui, Key.id("attached"), timeout: 60, "the app, its first run answered, must open attached as alice")
             listed = run(vox, ["node", "list"], env: voxEnv).out
+            try openBobSession()
             if selectedStep == "stopped-download" {
                 print("SELECTED PROOF STEP: stopped-download; other journey claims NOT RUN")
                 guard tap(ui, Key.showing("mission"), "open the staged mission room") else { return }
-                try openBobSession()
                 guard try stoppedDownload() else { return }
                 return
             }
@@ -8053,9 +8053,13 @@ final class FirstRunProof: XCTestCase {
               until: { $0.hasSuffix(" unread") })
         XCTAssertLessThanOrEqual(el(ui, unreadLine).frame.maxY, el(ui, needsTime).frame.minY,
                                  "PRODUCT: the unread line must sit above UNREAD-579, which alice had not read; the line is at \(el(ui, unreadLine).frame), UNREAD-579's time at \(el(ui, needsTime).frame)")
+        // General lays out rows lazily. Realize the day's start before reading its divider.
+        ui.typeKey("t", modifierFlags: [.command, .control])
+        ui.typeKey(.home, modifierFlags: [])
         let today = Key.id("day-\(Self.dayKey(Date()))")
         words(ui, today, timeout: 10, "today's messages must sit under a \"Today\" divider",
               until: { $0 == "Today" })
+        ui.typeKey(.end, modifierFlags: [])
         print("[proof] times: UNREAD-579 at \(needsAt.formatted(.dateTime.hour().minute())), under the unread line and \"Today\"")
 
         // (5c) A message from another day sits under that day's divider. Dora is a node of a
