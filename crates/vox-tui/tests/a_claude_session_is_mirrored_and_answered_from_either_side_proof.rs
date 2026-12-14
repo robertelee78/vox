@@ -25,6 +25,11 @@
 //!    and the last call is read. Any refusal is PRODUCT, quoted, except the exact torn-page
 //!    refusal given only after the client's whole patience (`SESSION_PAGE_PATIENCE`) of moving
 //!    activity, which is CANNOT MEASURE, as is the last call not read within 60 s.
+//! 5. A relay on this run's own control socket interrupts exactly two newest-page replies after
+//!    their multipart prefixes were consumed, then forwards normally. The same shipped command
+//!    must still print the marked last call. Missing fault staging is APPARATUS; a completed
+//!    connection-error refusal after both interruptions is PRODUCT. Restoring the old cut-error
+//!    path turns this case red without relying on a fold racing the read.
 //!
 //! **Which side a red is on.** What `vox room session` printed, or what the hook printed or did
 //! not do, is `PRODUCT:`. Setup that the product refused (`vox node create`, the room, trust) is
@@ -616,6 +621,184 @@ fn a_claude_sessions_activity_reaches_its_session_and_the_terminal_answer_is_sai
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+    newest_page_after_two_cuts(&w, &room);
+}
+
+/// Interrupt two complete multipart prefixes, not greetings, probes or attachment handshakes.
+/// The real daemon stays running; only this run's single CLI reader crosses the relay.
+fn newest_page_after_two_cuts(w: &World, room: &str) {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use vox_core::cbor::Decoder;
+    use vox_core::node::drive::SessionFilter;
+    use vox_core::node::ipc::Request;
+
+    fn packet(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
+        let mut length = [0; 4];
+        stream.read_exact(&mut length)?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length > vox_core::node::ipc::MAX_FRAME {
+            return Err(std::io::Error::other("relay frame exceeds the IPC bound"));
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body)?;
+        Ok(body)
+    }
+    fn forward(stream: &mut UnixStream, body: &[u8]) -> std::io::Result<()> {
+        stream.write_all(&(body.len() as u32).to_be_bytes())?;
+        stream.write_all(body)
+    }
+    fn envelope(body: &[u8], fields: usize, tag: u64) -> bool {
+        let mut d = Decoder::new(body);
+        matches!((d.array(), d.uint()), (Ok(n), Ok(t)) if n == fields && t == tag)
+    }
+
+    struct Relay {
+        stop: Arc<AtomicBool>,
+        streams: Arc<Mutex<Vec<UnixStream>>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+        socket: PathBuf,
+        upstream: PathBuf,
+    }
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            for stream in self
+                .streams
+                .lock()
+                .expect("APPARATUS: relay streams")
+                .iter()
+            {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            if let Some(worker) = self.worker.take() {
+                worker.join().expect("APPARATUS: relay worker");
+            }
+            std::fs::remove_file(&self.socket).expect("APPARATUS: remove scratch relay socket");
+            std::fs::rename(&self.upstream, &self.socket)
+                .expect("APPARATUS: restore scratch daemon socket");
+        }
+    }
+    let socket = w.data.join(".daemon/vox.sock");
+    let upstream = socket.with_extension("upstream");
+    std::fs::rename(&socket, &upstream).expect("APPARATUS: move scratch daemon socket");
+    let listener = UnixListener::bind(&socket).expect("APPARATUS: bind Session relay");
+    listener
+        .set_nonblocking(true)
+        .expect("APPARATUS: relay accept mode");
+    let stop = Arc::new(AtomicBool::new(false));
+    let streams = Arc::new(Mutex::new(Vec::new()));
+    let cuts = Arc::new(AtomicUsize::new(0));
+    let (stopped, sockets, interrupted, target) = (
+        Arc::clone(&stop),
+        Arc::clone(&streams),
+        Arc::clone(&cuts),
+        upstream.clone(),
+    );
+    let worker = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stopped.load(Ordering::SeqCst) {
+            let (mut down, _) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(e) => panic!("APPARATUS: relay accept: {e}"),
+            };
+            // Darwin inherits the listener's nonblocking mode on accepted sockets.
+            down.set_nonblocking(false)
+                .expect("APPARATUS: relay connection blocking mode");
+            let mut up = UnixStream::connect(&target).expect("APPARATUS: relay upstream");
+            let mut down_read = down.try_clone().expect("APPARATUS: relay reader");
+            let mut up_write = up.try_clone().expect("APPARATUS: relay writer");
+            {
+                let mut all = sockets.lock().expect("APPARATUS: relay streams");
+                all.push(down.try_clone().expect("APPARATUS: relay cleanup stream"));
+                all.push(up.try_clone().expect("APPARATUS: relay cleanup stream"));
+                if stopped.load(Ordering::SeqCst) {
+                    let _ = down.shutdown(std::net::Shutdown::Both);
+                    let _ = up.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+            let armed = Arc::new(AtomicBool::new(false));
+            let prefix = Arc::new(AtomicBool::new(false));
+            let (reading, received, count) = (
+                Arc::clone(&armed),
+                Arc::clone(&prefix),
+                Arc::clone(&interrupted),
+            );
+            workers.push(std::thread::spawn(move || {
+                while let Ok(body) = packet(&mut down_read) {
+                    let newest = matches!(Request::from_bytes(&body),
+                        Ok(Request::SessionPage { which: SessionFilter::Session(id), before: None, .. }
+                            | Request::SessionPageWithGap { which: SessionFilter::Session(id), before: None, .. })
+                        if id == SESSION);
+                    if newest && count.load(Ordering::SeqCst) < 2 {
+                        reading.store(true, Ordering::SeqCst);
+                    }
+                    // ReplyNext is sent only after the reader consumed the forwarded prefix.
+                    if received.load(Ordering::SeqCst) && envelope(&body, 2, 5491) {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    if forward(&mut up_write, &body).is_err() { break; }
+                }
+                let _ = down_read.shutdown(std::net::Shutdown::Both);
+                let _ = up_write.shutdown(std::net::Shutdown::Both);
+            }));
+            workers.push(std::thread::spawn(move || {
+                while let Ok(body) = packet(&mut up) {
+                    // The relay owns this socket: its greeting must name the actual peer PID,
+                    // not the upstream daemon, or the CLI correctly refuses the apparatus.
+                    let body = match vox_core::node::daemonipc::DaemonFrame::from_bytes(&body) {
+                        Ok(vox_core::node::daemonipc::DaemonFrame::Hello {
+                            protocol,
+                            version,
+                            attached,
+                            ..
+                        }) => vox_core::node::daemonipc::DaemonFrame::Hello {
+                            protocol,
+                            version,
+                            pid: std::process::id(),
+                            attached,
+                        }
+                        .to_bytes(),
+                        _ => body,
+                    };
+                    if armed.load(Ordering::SeqCst) && envelope(&body, 4, 5490) {
+                        // Publish before writing: the reader may immediately acknowledge it.
+                        prefix.store(true, Ordering::SeqCst);
+                    }
+                    if forward(&mut down, &body).is_err() {
+                        break;
+                    }
+                }
+                let _ = up.shutdown(std::net::Shutdown::Both);
+                let _ = down.shutdown(std::net::Shutdown::Both);
+            }));
+        }
+        for worker in workers {
+            worker.join().expect("APPARATUS: relay forwarding worker");
+        }
+    });
+    let relay = Relay {
+        stop,
+        streams,
+        worker: Some(worker),
+        socket,
+        upstream,
+    };
+    let (ok, shown, said) = w.vox(PERSON, &["room", "session", room, SESSION], None);
+    let interrupted = cuts.load(Ordering::SeqCst);
+    drop(relay);
+    assert_eq!(interrupted, 2, "APPARATUS: the relay did not interrupt exactly two consumed Session prefixes; command said: {shown}{said}");
+    assert!(ok && shown.contains("echo follow-90"),
+        "PRODUCT: reading the Session after two interrupted live replies must show its last call, not a connection failure; command said: {shown}{said}");
+    println!("[proof] (5) after two interrupted live Session replies, the CLI read the last call");
 }
 
 /// A `vox room session` read that was not answered, judged (#1763): the exact refusal of a page
