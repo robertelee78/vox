@@ -7348,19 +7348,19 @@ final class FirstRunProof: XCTestCase {
         guard listed.0 else {
             throw Apparatus("alice's public Session JSON did not list bob's exact open Session \(d7Session) in 30 s: \(listed.1)")
         }
-        // ADR-029 CL-2: Session openings belong in Sessions/All, never General. The real
-        // Session panel must identify the exact open Session before its To: recipient is used.
-        let sessionsPanel = ui.windows.firstMatch.descendants(matching: .any)
-            .matching(identifier: "sessions").firstMatch
-        let d7PanelRow = sessionsPanel.descendants(matching: .button)
+        // ADR-029 CL-2: Session openings belong in the principal tab row, never General.
+        // Identify the exact open Session there before its To: recipient is used.
+        let sessionTabs = ui.windows.firstMatch.scrollViews
+            .matching(identifier: "room-session-tabs").firstMatch
+        let d7PanelRow = sessionTabs.descendants(matching: .button)
             .matching(identifier: "session-\(d7Session.prefix(8))").firstMatch
         let panelUntil = Date().addingTimeInterval(30)
         while Date() < panelUntil && !(d7PanelRow.exists && d7PanelRow.label.contains("bob · \(d7Session.prefix(8))")) {
             Thread.sleep(forTimeInterval: 0.25)
         }
         guard d7PanelRow.exists && d7PanelRow.label.contains("bob · \(d7Session.prefix(8))") else {
-            keepTree(ui, "bob's exact open Session missing from its Sessions panel")
-            throw Product("the Sessions panel must show bob · \(d7Session.prefix(8)) for the exact open Session alice's public JSON lists; \(listed.1)")
+            keepTree(ui, "bob's exact open Session missing from its tab row")
+            throw Product("the Session tab row must show bob · \(d7Session.prefix(8)) for the exact open Session alice's public JSON lists; \(listed.1)")
         }
         let toBox = Key.id("compose-to")
         tap(ui, toBox, "To:")
@@ -7460,22 +7460,12 @@ final class FirstRunProof: XCTestCase {
         XCTAssertEqual(twoLines, "LINE ONE\nLINE TWO",
                        "PRODUCT: \"LINE ONE\", ⇧↩, \"LINE TWO\", Return in the composer must post one message of two lines; bob's node holds \(twoLines.debugDescription)")
 
-        // (4f0) Fewer trips to a terminal (#666). bob takes alice's drive back: his Session, shown
-        // to her, says only members bob trusts with drive see inside, and gives the command that
-        // grants it, run as bob on this Mac, with Copy (the app never grants drive, #614).
+        // (4f0) Bob takes alice's drive back before the Unlock/Forget checks. LY-1 exposes
+        // only drive-authorized Session tabs, so the former no-drive command card is gone.
+        // Drive is restored in (4f) before opening his Session again.
         try staged(vox, ["trust", "read", "--node", "bob", aliceFp,
                          "--identity-passphrase-file", bobPass], env: voxEnv)
-        // From General, so the tap shows the Session whatever was shown before.
         tap(ui, Key.id("session-general"), "General in mission's Sessions")
-        tap(ui, Key.id("session-\(d7Session.prefix(8))"), "bob's Session in mission's Sessions")
-        let grant = "vox trust drive \(aliceFp) --node bob"
-        words(ui, Key.id("no-drive-\(d7Session)-command"), timeout: 30,
-              "bob's Session, shown to alice without drive, must give the command that grants it: \"\(grant)\"",
-              until: { $0 == grant })
-        tap(ui, Key.id("no-drive-\(d7Session)-copy"), "Copy beside the drive command")
-        let copied = NSPasteboard.general.string(forType: .string) ?? ""
-        XCTAssertEqual(copied, grant,
-                       "PRODUCT: Copy beside the drive command must put it on the pasteboard; it holds \(copied.debugDescription)")
         // A node on this Mac waiting for its passphrase is offered Attach… where `vox` would have
         // said "run in a terminal": with Vox in front, vox://attach-node opens its Attach sheet.
         // Opened in the app under proof, by its path, never whichever Vox LaunchServices picks.
@@ -7519,7 +7509,7 @@ final class FirstRunProof: XCTestCase {
         ui.typeKey(.delete, modifierFlags: [])
         // Back to General, as 4f expects to find bob's Session not yet shown.
         tap(ui, Key.id("session-general"), "General in mission's Sessions")
-        print("[proof] #666: drive command \(grant) copied; bob's Unlock sheet; alice Forget/Locked/Unlock/Ready preserved fingerprint and draft")
+        print("[proof] #666: bob's Unlock sheet; alice Forget/Locked/Unlock/Ready preserved fingerprint and draft")
 
         // (4f) ↑/↓ reach a Session's entries (P14): bob grants alice drive, so she reads inside his
         // Session; with it shown, View > Focus Timeline selects its newest entry and ↑ the one
