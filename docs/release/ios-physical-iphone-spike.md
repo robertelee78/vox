@@ -192,13 +192,13 @@ You; scan its fingerprint QR code with the second device. Set the phone to dark 
   appearance draws the code as #0c0d0f on #f0ece4, which no run has read before.
 - Write down: light ☐ read · dark ☐ read
 
-**4.9 The Room menu (H-31).** H-31 has not merged; this step is to be done once it has. Create a
-room with no anchor; use Share…; show the room's QR code and read it with the second device. Then
+**4.9 The Room menu (H-31).** Create a room with no anchor; use Share…; show the room's QR code and
+read it with the second device. Then
 open New Room again, type a name and a passphrase, and lock the phone; unlock.
 - Look for: the room is made with no anchor. Share… offers the link. The second device reads the
   room's link from the QR code. After the unlock, the typed name and passphrase are gone from New
   Room.
-- Write down: ☐ not merged yet · no-anchor room ☐ made · Share ☐ worked · QR read as the link ☐
+- Write down: no-anchor room ☐ made · Share ☐ worked · QR read as the link ☐
   · name and passphrase cleared on lock ☐ yes ☐ no
 
 ## 5. Lock, the app switcher, and privacy
@@ -375,8 +375,8 @@ This removes the phone from the Mac's group, so it comes last.
 **9.1 A Session the phone may no longer read.** On the phone, open agent's Session in home and
 leave it open. On the Mac, in Terminal, find the phone's computer in `vox computer status
 --details`, then run `vox computer remove <its fingerprint> --keep-rooms`, read the review and
-answer y. (Use the command: the Mac app's removal offers no keep choice and would also evict the
-phone's node from home.)
+answer y. Keep the room memberships so this checks loss of Session access without also leaving
+home.
 - Look for: on the phone, the open Session either goes away (the phone no longer has its tab) or
   says in words that it cannot be read; it never shows a raw error. You › My Computers says the
   phone was removed from its group and offers Retire Group Locally.
