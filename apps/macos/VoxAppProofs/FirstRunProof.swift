@@ -6994,19 +6994,19 @@ final class FirstRunProof: XCTestCase {
         guard listed.0 else {
             throw Apparatus("alice's public Session JSON did not list bob's exact open Session \(d7Session) in 30 s: \(listed.1)")
         }
-        // ADR-029 CL-2: Session openings belong in Sessions/All, never General. The real
-        // Session panel must identify the exact open Session before its To: recipient is used.
-        let sessionsPanel = ui.windows.firstMatch.descendants(matching: .any)
-            .matching(identifier: "sessions").firstMatch
-        let d7PanelRow = sessionsPanel.descendants(matching: .button)
+        // ADR-029 CL-2: Session openings belong in the principal tab row, never General.
+        // Identify the exact open Session there before its To: recipient is used.
+        let sessionTabs = ui.windows.firstMatch.scrollViews
+            .matching(identifier: "room-session-tabs").firstMatch
+        let d7PanelRow = sessionTabs.descendants(matching: .button)
             .matching(identifier: "session-\(d7Session.prefix(8))").firstMatch
         let panelUntil = Date().addingTimeInterval(30)
         while Date() < panelUntil && !(d7PanelRow.exists && d7PanelRow.label.contains("bob · \(d7Session.prefix(8))")) {
             Thread.sleep(forTimeInterval: 0.25)
         }
         guard d7PanelRow.exists && d7PanelRow.label.contains("bob · \(d7Session.prefix(8))") else {
-            keepTree(ui, "bob's exact open Session missing from its Sessions panel")
-            throw Product("the Sessions panel must show bob · \(d7Session.prefix(8)) for the exact open Session alice's public JSON lists; \(listed.1)")
+            keepTree(ui, "bob's exact open Session missing from its tab row")
+            throw Product("the Session tab row must show bob · \(d7Session.prefix(8)) for the exact open Session alice's public JSON lists; \(listed.1)")
         }
         let toBox = Key.id("compose-to")
         tap(ui, toBox, "To:")
