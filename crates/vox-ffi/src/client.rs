@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 use crate::{digest, failed, input_fingerprint, VoxError};
 
+pub(crate) mod retention;
 pub(crate) mod room_menu;
 
 /// A read under the room's fence: `$body` runs with `$fence` bound and yields the read's value;
@@ -294,6 +295,17 @@ pub struct FfiStepRetention {
     pub effective_seconds: u64,
     /// This node's explicit shorter step choice, if any.
     pub local_seconds: Option<u64>,
+}
+
+/// What a retention change came to when the node set only its own shorter rule, because the
+/// member is not the room's creator or an admin (`Frame::OwnRetention`, V030-32): nothing
+/// changed for anyone else. Zero seconds means forever.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiOwnRetention {
+    /// What this node keeps now; equal to `room` when its own rule was cleared.
+    pub own: u64,
+    /// The room's rule, which only its creator or an admin changes.
+    pub room: u64,
 }
 
 /// The message domain of one native room window. All adds Session lifecycle notices
@@ -2019,6 +2031,17 @@ pub(crate) async fn session_requests_read(
     })
 }
 
+/// Whether a Session page read is asked again (#1763): only a newest page torn by moving
+/// activity, while the core's one policy (`newest_session_page_patience`) holds.
+pub(crate) fn torn_and_patient<T>(
+    read: &Result<T, VoxError>,
+    before: Option<Digest32>,
+    began: std::time::Instant,
+) -> bool {
+    matches!(read, Err(VoxError::ActivityChanged { .. }))
+        && vox_core::node::ipc::newest_session_page_patience(before, began)
+}
+
 /// One page of the Session `session_id` of `node`, the newest before `before`, as
 /// [`VoxClient::session_read`] and [`crate::VoxNode::session_read`] give it. Saved copies of
 /// its files are not looked up here.
@@ -2123,7 +2146,7 @@ async fn session_page(
 > {
     let which = vox_core::node::drive::SessionFilter::Session(session_id.to_owned());
     match c
-        .session_page_limited(channel_id, which, before, SESSION_WINDOW_ROWS as u64)
+        .session_page_limited(channel_id, which, before, SESSION_WINDOW_ROWS as u64, false)
         .await
     {
         Ok(Frame::SessionPageWithGap {
@@ -2474,8 +2497,9 @@ pub trait ClientListener: Send + Sync {
     /// The daemon explicitly reported this observation's node detached. This is not a
     /// transport failure; check the same actor/observation fences before applying it.
     async fn on_detached(&self);
-    /// A Session's metadata, activity or drive authority in `room` changed. Await the bounded
-    /// refresh, preserving room/node/selection fences; false retires an obsolete listener.
+    /// A Session's metadata, activity or drive authority in `room` changed. Schedule the bounded
+    /// refresh, preserving room/node/selection fences, and return: every other event waits on
+    /// this call (#1763). False retires an obsolete listener.
     async fn on_sessions(&self, room: String) -> bool;
 }
 
@@ -2911,6 +2935,15 @@ fn answered(frame: Frame) -> Result<Frame, VoxError> {
             if reason == vox_core::node::api::Fault::PassphraseNeeded.explain() =>
         {
             Err(VoxError::PassphraseNeeded { reason })
+        }
+        // A page torn by a fold of the room's Session activity, as the core names it: typed, so
+        // a reader keeps what it shows and reads the newest again (#1763).
+        Frame::Error { reason }
+            if reason
+                == Error::StreamRefused(vox_core::node::ipc::SESSION_ACTIVITY_CHANGED)
+                    .to_string() =>
+        {
+            Err(VoxError::ActivityChanged { reason })
         }
         Frame::Error { reason } => {
             // Join replies retain a named fault for terminal clients. Explain that same fault
@@ -3697,11 +3730,44 @@ impl VoxClient {
     ) -> Result<FfiSessionRead, VoxError> {
         let channel_id = digest(&room, "room id")?;
         let node = input_fingerprint(&node)?;
-        let (mut page, actor) = on_held!(self, |c| {
-            let actor = c.me().ok_or_else(not_attached)?;
-            let page = session_read_page(c, channel_id, node, &session_id, before).await?;
-            Ok((page, actor))
-        })?;
+        // A newest page torn by moving activity is asked again by the core's one policy, each
+        // ask its own attempt: the held connection is let go between them, so the observer and
+        // every other read go on while the Session moves (#1763). Every attempt after the first
+        // is fenced to the first's node attachment and identity, as the unlocked reads are: a
+        // reattachment meanwhile, even of the same node, is refused, never read through.
+        let held = Arc::clone(&self.held);
+        let (mut page, actor) = self
+            .on_rt(async move {
+                let began = std::time::Instant::now();
+                let mut first: Option<(Arc<()>, Digest32)> = None;
+                loop {
+                    let read = {
+                        let mut slot = held.lock().await;
+                        let h = slot.as_mut().ok_or_else(not_attached)?;
+                        h.mend().await?;
+                        let actor = h.client.me().ok_or_else(not_attached)?;
+                        match &first {
+                            Some((attachment, was))
+                                if !Arc::ptr_eq(attachment, &h.attachment) || *was != actor =>
+                            {
+                                return Err(failed(
+                                    "The acting node attachment changed while reading the Session.",
+                                ));
+                            }
+                            Some(_) => {}
+                            None => first = Some((Arc::clone(&h.attachment), actor)),
+                        }
+                        session_read_page(&mut h.client, channel_id, node, &session_id, before)
+                            .await
+                            .map(|page| (page, actor))
+                    };
+                    if !torn_and_patient(&read, before, began) {
+                        return read;
+                    }
+                    tokio::time::sleep(vox_core::node::ipc::SESSION_PAGE_POLL).await;
+                }
+            })
+            .await?;
         self.enrich_session_files(room, actor, &mut page).await?;
         Ok(page)
     }
@@ -4882,58 +4948,7 @@ impl VoxClient {
         room: String,
     ) -> Result<RoomMemberObservation, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        on_held!(self, |c| {
-            let names = names(c).await?;
-            let presented: HashMap<_, _> = c
-                .presented_names()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let software = c.peer_software().await.ok().flatten();
-            let (instance, members, inbound, waits, failure) =
-                match ask(c, &Request::MemberObservation { channel_id }).await? {
-                    Frame::MemberObservation {
-                        instance,
-                        members,
-                        inbound,
-                        waits,
-                        failure,
-                    } => (instance, members, inbound, waits, failure),
-                    other => return Err(unexpected(&other)),
-                };
-            let waits: HashMap<_, _> = waits.into_iter().collect();
-            Ok(RoomMemberObservation {
-                instance: instance.to_vec(),
-                members: members
-                    .into_iter()
-                    .map(|m| {
-                        let metadata = software
-                            .as_ref()
-                            .and_then(|observation| observation.peer(&m));
-                        Member {
-                            presented_name: presented.get(&m).cloned().unwrap_or_default(),
-                            fingerprint: b32_encode(&m),
-                            name: names.get(&m).cloned().unwrap_or_default(),
-                            key_waits: waits.get(&m).cloned(),
-                            software_release: metadata.and_then(|s| s.application.release.clone()),
-                            software_history_protocol: metadata.map(|s| s.history_protocol),
-                            software_claim_rules: metadata
-                                .and_then(|s| s.application.claim_rules.clone()),
-                            software_observation_supported: software.is_some(),
-                            software_warning: vox_core::node::api::version_warning(
-                                software.as_ref().and_then(|observation| {
-                                    observation.application_release.as_deref()
-                                }),
-                                metadata.and_then(|s| s.application.release.as_deref()),
-                            ),
-                        }
-                    })
-                    .collect(),
-                inbound: inbound.iter().map(b32_encode).collect(),
-                failure,
-            })
-        })
+        on_held!(self, |c| member_observation_of(c, channel_id).await)
     }
 
     /// Read one current-member metadata page independently of the message window. A changed
@@ -5768,7 +5783,8 @@ impl VoxClient {
     pub async fn set_retention(&self, room: String, ttl_secs: u64) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
         on_held!(self, |c| room_menu::set_retention(c, channel_id, ttl_secs)
-            .await)
+            .await
+            .map(drop))
     }
 
     /// Set the room's Session-step lifetime, or this member's shorter local lifetime.
@@ -5781,7 +5797,8 @@ impl VoxClient {
         on_held!(self, |c| room_menu::set_step_retention(
             c, channel_id, seconds
         )
-        .await)
+        .await
+        .map(drop))
     }
 
     /// `room`'s admins, its creator first, as fingerprints.
@@ -8180,10 +8197,7 @@ impl VoxClient {
     /// # Errors
     /// A malformed id, the room not open, or the daemon's refusal.
     pub async fn retention_secs(&self, room: String) -> Result<u64, VoxError> {
-        match self.open_snap(&room).await?.0 {
-            Some(open) => Ok(open.retention),
-            None => Err(failed("the room is not open on this node")),
-        }
+        retention::retention_secs(self.open_snap(&room).await?.0)
     }
 
     /// The configured, capped and effective Session-step lifetime of this open room.
@@ -8191,18 +8205,7 @@ impl VoxClient {
     /// # Errors
     /// A malformed room, a room that is not open, or the daemon's refusal.
     pub async fn step_retention(&self, room: String) -> Result<FfiStepRetention, VoxError> {
-        match self.open_snap(&room).await?.0 {
-            Some(open) => Ok(FfiStepRetention {
-                room_seconds: open.room_step_retention,
-                room_cap_seconds: vox_core::node::retention::shortest(
-                    open.room_step_retention,
-                    open.room_retention,
-                ),
-                effective_seconds: open.step_retention,
-                local_seconds: open.local_step_retention,
-            }),
-            None => Err(failed("the room is not open on this node")),
-        }
+        retention::step_retention(self.open_snap(&room).await?.0)
     }
 
     /// Who has pulled this node's own shares in `room` whole and verified them (ADR-028 F-7), from
@@ -8400,6 +8403,64 @@ impl VoxClient {
         })
         .await
     }
+}
+
+/// The roster of `channel_id`, with this node's names, reciprocal room consent and key status,
+/// from one room publication, as `c`'s node answers: what the daemon client and the embedded node
+/// ([`crate::VoxNode::room_member_observation`]) read alike.
+pub(crate) async fn member_observation_of(
+    c: &mut IpcClient,
+    channel_id: Digest32,
+) -> Result<RoomMemberObservation, VoxError> {
+    let names = names(c).await?;
+    let presented: HashMap<_, _> = c
+        .presented_names()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let software = c.peer_software().await.ok().flatten();
+    let (instance, members, inbound, waits, failure) =
+        match ask(c, &Request::MemberObservation { channel_id }).await? {
+            Frame::MemberObservation {
+                instance,
+                members,
+                inbound,
+                waits,
+                failure,
+            } => (instance, members, inbound, waits, failure),
+            other => return Err(unexpected(&other)),
+        };
+    let waits: HashMap<_, _> = waits.into_iter().collect();
+    Ok(RoomMemberObservation {
+        instance: instance.to_vec(),
+        members: members
+            .into_iter()
+            .map(|m| {
+                let metadata = software
+                    .as_ref()
+                    .and_then(|observation| observation.peer(&m));
+                Member {
+                    presented_name: presented.get(&m).cloned().unwrap_or_default(),
+                    fingerprint: b32_encode(&m),
+                    name: names.get(&m).cloned().unwrap_or_default(),
+                    key_waits: waits.get(&m).cloned(),
+                    software_release: metadata.and_then(|s| s.application.release.clone()),
+                    software_history_protocol: metadata.map(|s| s.history_protocol),
+                    software_claim_rules: metadata.and_then(|s| s.application.claim_rules.clone()),
+                    software_observation_supported: software.is_some(),
+                    software_warning: vox_core::node::api::version_warning(
+                        software
+                            .as_ref()
+                            .and_then(|observation| observation.application_release.as_deref()),
+                        metadata.and_then(|s| s.application.release.as_deref()),
+                    ),
+                }
+            })
+            .collect(),
+        inbound: inbound.iter().map(b32_encode).collect(),
+        failure,
+    })
 }
 
 /// The members of `channel_id`, with this node's names for them, as the node `c` reaches says

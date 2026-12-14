@@ -104,20 +104,22 @@ pub async fn show(
     } else {
         vox_core::node::drive::SessionFilter::Session(named.clone())
     };
-    let (mut rows, mut older, instance, gap_revision, gap_status, mut behind) =
-        match client.session_page(channel_id, which.clone(), before).await {
-            Ok(Frame::SessionPageWithGap {
-                rows,
-                older,
-                instance,
-                gap_revision,
-                gap_status,
-                catching_up,
-            }) => (rows, older, instance, gap_revision, gap_status, catching_up),
-            Ok(Frame::Error { reason }) => return Err(AppError::Usage(reason)),
-            Ok(other) => return Err(crate::client::unexpected(&other)),
-            Err(e) => return Err(AppError::Usage(e.to_string())),
-        };
+    let (mut rows, mut older, instance, gap_revision, gap_status, mut behind) = match client
+        .session_page_patient(channel_id, which.clone(), before)
+        .await
+    {
+        Ok(Frame::SessionPageWithGap {
+            rows,
+            older,
+            instance,
+            gap_revision,
+            gap_status,
+            catching_up,
+        }) => (rows, older, instance, gap_revision, gap_status, catching_up),
+        Ok(Frame::Error { reason }) => return Err(AppError::Usage(reason)),
+        Ok(other) => return Err(crate::client::unexpected(&other)),
+        Err(e) => return Err(AppError::Usage(e.to_string())),
+    };
     // One read shows the whole current turn (ADR-029 CL-2). A page is bounded by the IPC
     // frame, so a turn with one large tool output ran past it and the prompt and the call that
     // made the output fell off the page a person reads first ("2 older entries not shown").

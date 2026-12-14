@@ -226,6 +226,8 @@ mod delivery;
 mod files;
 #[path = "phone_app/qr.rs"]
 mod qr;
+#[path = "phone_app/room_menu.rs"]
+mod room_menu;
 #[path = "phone_app/sessions.rs"]
 mod sessions;
 // The port forwards the iOS journey moves its node between, and what they are built on.
@@ -6080,6 +6082,18 @@ struct PhoneApp {
     log: PathBuf,
 }
 
+/// Where one request to the driver failed ([`PhoneApp::exchange`]).
+enum Exchange {
+    /// No driver connected.
+    NotConnected,
+    /// Its read bound could not be set.
+    Bound(std::io::Error),
+    /// The request could not be written: the driver is gone.
+    Write(std::io::Error),
+    /// No answer was read within the bound.
+    Read(std::io::Error),
+}
+
 impl PhoneApp {
     fn drive(xctestrun: &Path, sim: &Simulator, log: &Path) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -6160,20 +6174,34 @@ impl PhoneApp {
         }
     }
 
-    /// One request to the driver, and its answer. An answer with an alert on the screen is
-    /// PRODUCT: the app shows none in v0.5.0, and asks for no permission (ADR-057 IO-10).
-    fn ask(&mut self, request: serde_json::Value) -> serde_json::Value {
+    /// Send `request` to the driver and read its one-line answer into `line`: how many bytes were
+    /// read (0: the driver closed its end), or where it failed.
+    fn exchange(
+        &mut self,
+        request: &serde_json::Value,
+        line: &mut String,
+    ) -> Result<usize, Exchange> {
         let within = request["within"].as_f64().unwrap_or(0.0);
         let (Some(to), Some(from)) = (self.to.as_mut(), self.from.as_mut()) else {
-            panic!("APPARATUS: the driver is not connected");
+            return Err(Exchange::NotConnected);
         };
         from.get_ref()
             .set_read_timeout(Some(Duration::from_secs_f64(within) + TIMEOUT))
-            .unwrap();
-        writeln!(to, "{request}").expect("APPARATUS: the driver is gone");
+            .map_err(Exchange::Bound)?;
+        writeln!(to, "{request}").map_err(Exchange::Write)?;
+        from.read_line(line).map_err(Exchange::Read)
+    }
+
+    /// One request to the driver, and its answer. An answer with an alert on the screen is
+    /// PRODUCT: the app shows none in v0.5.0, and asks for no permission (ADR-057 IO-10).
+    fn ask(&mut self, request: serde_json::Value) -> serde_json::Value {
         let mut line = String::new();
-        let read = from.read_line(&mut line);
-        match read {
+        match self.exchange(&request, &mut line) {
+            Err(Exchange::NotConnected) => panic!("APPARATUS: the driver is not connected"),
+            Err(Exchange::Bound(e)) => {
+                panic!("APPARATUS: the driver's read bound could not be set: {e}")
+            }
+            Err(Exchange::Write(e)) => panic!("APPARATUS: the driver is gone: {e}"),
             Ok(n) if n > 0 => {}
             Ok(_) => {
                 // The driver closed its end: xcodebuild says how it went, once it has.
@@ -6188,7 +6216,7 @@ impl PhoneApp {
                     self.said
                 );
             }
-            Err(e) => {
+            Err(Exchange::Read(e)) => {
                 self.runner_ended(&format!("answering {request}"));
                 panic!(
                     "CANNOT MEASURE: the XCUITest driver, xcodebuild still running, did not \
@@ -6207,6 +6235,22 @@ impl PhoneApp {
             answer["alerts"]
         );
         answer
+    }
+
+    /// [`Self::ask`] for a give-up's evidence, read after its verdict is chosen: what the driver
+    /// answered (an alert in it is kept, not judged), or what went wrong, as text. It never
+    /// panics, so the give-up's own verdict stands.
+    fn probe(&mut self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        let mut line = String::new();
+        match self.exchange(&request, &mut line) {
+            Err(Exchange::NotConnected) => Err("the driver is not connected".to_owned()),
+            Err(Exchange::Bound(e)) => Err(format!("the driver's read bound not set ({e})")),
+            Err(Exchange::Write(e)) => Err(format!("the driver is gone ({e})")),
+            Err(Exchange::Read(e)) => Err(format!("the driver did not answer ({e})")),
+            Ok(0) => Err("the driver closed its end".to_owned()),
+            Ok(_) => serde_json::from_str(&line)
+                .map_err(|e| format!("the driver answered no JSON ({e}): {line:?}")),
+        }
     }
 
     /// Do `what` (launch, terminate, activate, home, lock, unlock).
@@ -6358,8 +6402,9 @@ fn says_the_design(app: &mut PhoneApp, screen: &str, elements: &[&str], step: &s
 ///    daemon then posts a message; once its read holds it with the room folded, its roster no
 ///    longer names the phone. Nothing of the node is left in the app's container (no hidden
 ///    copy), and Make Node then makes a node with another fingerprint, in no room.
-/// 6. **My Computers** (H-15, IO-17; S12, S13, S19): the leg in `phone_app/computers.rs`, which
-///    says its claims and their mutants, run last with the node made after the erase.
+/// 6. **My Computers** (H-15, H-24, IO-17; S12, S13, S19): the leg in `phone_app/computers.rs`,
+///    which says its claims and their mutants, run last with the node made after the erase: it
+///    pairs with A, drives A's agent node's Session, cancels a code, removes B and retires.
 ///
 /// The daemon's departure evidence is its roster, not `vox room read`: `room read` prints messages
 /// and, with `--notices`, only renames and retention changes (`notice_value`,
@@ -6378,9 +6423,9 @@ fn says_the_design(app: &mut PhoneApp, screen: &str, elements: &[&str], step: &s
 ///   members overlap, must finish for the journey to pass, and has no PRODUCT verdict;
 /// - `phone_app/asks.rs` (H-8): (1), (2), (3), (4), (5), (6).
 ///
-/// H-24's, not the chat beta's: (6) here, `phone_app/computers.rs`'s (1)–(5), and approving a
-/// Session's step, which IO-8 names and this journey does not yet drive. Light and dark
-/// appearance carry no claim here.
+/// Final v0.5.0's (H-24, IO-8), beyond the chat beta's: (6) here, with `phone_app/computers.rs`'s
+/// (1)–(7), and `phone_app/sessions.rs`'s (H-19). Light and dark appearance carry no claim here.
+/// This journey is a step of the release gate (`scripts/release-gate.sh`), run in the Tart guest.
 ///
 /// **Precondition:** the Mac is unlocked (the simulator takes Complete protection from the Mac's
 /// keybag; see [`mac_locked`]). A give-up with the app running is CANNOT MEASURE; the app ending,
@@ -6668,8 +6713,19 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
     asks::a_person_answers_an_ask(&mut app, &chat, &again);
     // ADR-057 H-19: the Sessions waiting on the person, a transcript, and the five controls, in
     // the chat leg's room (`phone_app/sessions.rs`). It starts and ends on Rooms, where H-8's leg
-    // leaves the app and H-29's starts.
+    // leaves the app.
     sessions::a_person_steers_a_session_from_the_phone(&mut app, &chat, &again, tmp.path());
+    // ADR-057 H-31: create a room and use the Room menu (`phone_app/room_menu.rs`). It starts and
+    // ends on Rooms, where H-19's leg leaves the app and H-29's starts.
+    let mut chat = chat;
+    room_menu::a_person_creates_a_room_and_uses_its_menu(
+        &mut app,
+        &sim,
+        &again,
+        "new identity",
+        &mut chat,
+        tmp.path(),
+    );
 
     // ADR-057 H-29: share a file from the phone, and pull and open a file and an image a member
     // shared (`phone_app/files.rs`).
@@ -6691,6 +6747,59 @@ fn the_iphone_app_makes_reopens_and_erases_the_phones_node() {
         &watch,
         &again,
         &sim.udid,
+        tmp.path(),
+    );
+}
+
+/// ADR-057 H-31 (#1656) — **the Room menu leg alone** (`phone_app/room_menu.rs`): the iPhone app
+/// built from this commit makes its node at first run, as the journey above does, and goes
+/// straight to the Room menu leg against a real scratch `vox daemon` that trusts the phone, as H-7
+/// leaves it. It holds no claim of its own: its verdicts are the leg's. It exists so the leg (and
+/// each of its mutants) runs without the erase, lock and history steps of the journey before it.
+#[test]
+#[ignore = "builds the simulator xcframework and the iPhone app, makes and boots a simulator of its own, runs a real daemon and anchor, drives the app with XCUITest; run on macOS by hand"]
+fn the_iphone_app_creates_a_room_and_uses_its_menu() {
+    assert!(
+        !mac_locked(),
+        "CANNOT MEASURE (precondition unmet): the simulator takes Complete protection from the \
+         Mac's keybag and the Mac is locked"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let xctestrun = phone_app(&tmp.path().join("build"));
+    let sim = Simulator::new();
+    watchdog::arm();
+    let d = Daemon {
+        data: tmp.path().join("menu-daemon/data"),
+        cfg: tmp.path().join("menu-daemon/cfg"),
+        identity: "daemon identity",
+    };
+    let daemon_fp = d.id();
+    let (process, _said) = d.start("daemon identity\n");
+    let mut app = PhoneApp::drive(&xctestrun, &sim, &tmp.path().join("xcodebuild-test.log"));
+    app.act("launch");
+    app.type_in("new-node-passphrase", "phone identity", "first run");
+    app.type_in("new-node-passphrase-again", "phone identity", "first run");
+    app.tap("new-node-make", "first run");
+    let fp: String = app
+        .see("fingerprint", "the node made")
+        .split_whitespace()
+        .collect();
+    app.tap("node-ready-continue", "the node made");
+    app.see("rooms-empty", "the node made");
+    // The phone and the daemon trust each other, as H-7's leg leaves them.
+    room_menu::trusting_each_other(&mut app, &d, &fp, &daemon_fp, "phone identity");
+    let mut joined = chat::Joined {
+        daemon: d,
+        process,
+        room: String::new(),
+        daemon_fp,
+    };
+    room_menu::a_person_creates_a_room_and_uses_its_menu(
+        &mut app,
+        &sim,
+        &fp,
+        "phone identity",
+        &mut joined,
         tmp.path(),
     );
 }

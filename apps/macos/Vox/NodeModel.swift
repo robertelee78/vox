@@ -1900,6 +1900,11 @@ final class NodeModel: ObservableObject {
     /// The follow loop has spent its tries and holds the node again no more: said on screen,
     /// with Try Again.
     @Published private(set) var holdAgainSpent = false
+    /// Rooms whose Sessions the node said changed and that are still to be read again, and the
+    /// one pass that reads them (#1763): the observer is never held up by a busy Session, so a
+    /// message the node delivers meanwhile reaches its room's row at once.
+    private var sessionsDirty: Set<String> = []
+    private var sessionsPass: Task<Void, Never>?
 
     /// Account-wide pairing readback must not hold up room history or event consumption.
     /// Its own daemon connection is single-flight; an obsolete observation cannot publish.
@@ -3320,7 +3325,7 @@ final class NodeModel: ObservableObject {
                   rooms.contains(where: { $0.id == id }) else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(link.url, forType: .string)
-            report(operation: operation, done: link.note.isEmpty ? "Room link copied." : "Room link copied. \(link.note)")
+            report(operation: operation, done: link.note.isEmpty ? RoomMenuWords.linkCopied : "\(RoomMenuWords.linkCopied) \(link.note)")
         } catch {
             guard nodeObservationEpoch == epoch, me == actor else { return }
             report(error, operation: operation)
@@ -3340,9 +3345,7 @@ final class NodeModel: ObservableObject {
             guard !Task.isCancelled, me == actor, nodeObservationEpoch == epoch,
                   rooms.contains(where: { $0.id == room }) else { return }
             scheduleUnread(room)
-            report(operation: operation, done: count == 0
-                   ? "No received messages from other members to mark read in this room."
-                   : "Room marked as read.")
+            report(operation: operation, done: RoomMenuWords.markedRead(count))
             await refresh()
         } catch {
             guard me == actor, nodeObservationEpoch == epoch else { return }
@@ -3359,7 +3362,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return "No room is on screen to leave." }
         do {
             if endingIt { try await client.end(room: id) } else { try await client.leave(room: id) }
-            report(operation: operation, done: endingIt ? "The room is ended for everyone." : "You left the room.")
+            report(operation: operation, done: endingIt ? RoomMenuWords.ended : RoomMenuWords.left)
             selection = nil
             await refresh()
             return nil
@@ -3377,8 +3380,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return false }
         do {
             try await client.setRetention(room: id, ttlSecs: seconds)
-            report(operation: operation, done: seconds == 0 ? "Messages here are kept for good."
-                : "Messages here are kept for \(Retention.words(seconds)), then deleted everywhere.")
+            report(operation: operation, done: Retention.set(seconds))
             return true
         } catch {
             report(error, operation: operation)
@@ -3556,8 +3558,7 @@ final class NodeModel: ObservableObject {
             stepRetentionRead = UUID()
             stepRetentionLoading = false
             await loadStepRetention()
-            let scope = stepRetentionAdmin ? "The room's Session step rule is" : "This node's Session step rule is"
-            report(operation: operation, done: "\(scope) \(Retention.words(seconds)). Message retention still applies.")
+            report(operation: operation, done: Retention.stepSet(seconds, admin: stepRetentionAdmin))
             return true
         } catch {
             report(error, operation: operation)
@@ -3576,7 +3577,7 @@ final class NodeModel: ObservableObject {
             let entry = try await client.renameRoom(room: id, name: name)
             report(
                 operation: operation,
-                done: "The room is now \(name) for every member. Entry \(entry).")
+                done: RoomMenuWords.renamed(name, entry: entry))
             await refresh()
             return true
         } catch {
@@ -3625,12 +3626,12 @@ final class NodeModel: ObservableObject {
         guard current() else { return nil }
         do {
             guard try await canEndRoom(room) else {
-                return "Only this room's creator or an admin can end it for everyone."
+                return RoomMenuWords.endRefused
             }
             guard current() else { return nil }
             try await client.end(room: room)
             guard current() else { return nil }
-            report(operation: operation, done: "The room is ended for everyone.")
+            report(operation: operation, done: RoomMenuWords.ended)
             sheet = nil
             select(nil)
             await refresh()
@@ -3657,7 +3658,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return }
         do {
             try await client.setAdmin(room: id, member: member, admin: admin)
-            report(operation: operation, done: admin ? "Made the member an admin." : "Removed the member's admin role.")
+            report(operation: operation, done: RoomMenuWords.admin(admin))
         } catch {
             report(error, operation: operation)
         }
@@ -4624,7 +4625,7 @@ private final class Listener: ClientListener {
 
     func onSessions(room: String) async -> Bool {
         guard let model = current() else { return false }
-        await model.sessionsChanged(in: room)
+        model.sessionsSignalled(in: room)
         return current() != nil
     }
 }
@@ -4841,6 +4842,14 @@ extension NodeModel {
             }
         } catch {
             guard current() else { return }
+            // A page torn by the Session's own activity moving says nothing of access: while the
+            // newest page is followed, the window stays, says it may be behind, and the next tick
+            // reads it again; the next page read replaces the note (#1763). Any other failure
+            // still takes the window down.
+            if follows, case VoxError.ActivityChanged = error {
+                sessionNote = "The newest activity is still being read: it kept changing while it was read, so what is shown may be behind."
+                return
+            }
             discardSessionWindow(after: error, requiresReload: reloadNewest)
         }
     }
@@ -5082,6 +5091,20 @@ extension NodeModel {
             report(VoxError.Unknown(reason: asSentence(words)), operation: operation)
         }
         await readSession()
+    }
+
+    /// The node said `room`'s Sessions changed: read again by one pass at a time, once more after
+    /// it for a room signalled meanwhile, however often the node says so (#1763).
+    fileprivate func sessionsSignalled(in room: String) {
+        sessionsDirty.insert(room)
+        guard sessionsPass == nil else { return }
+        sessionsPass = Task { [weak self] in
+            while let model = self, let next = model.sessionsDirty.first {
+                model.sessionsDirty.remove(next)
+                await model.sessionsChanged(in: next)
+            }
+            self?.sessionsPass = nil
+        }
     }
 
     /// A Session in `room` opened, ended or was renamed, or what waits on this node changed.

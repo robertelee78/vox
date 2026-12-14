@@ -13,7 +13,7 @@ use vox_core::node::ipc::IpcClient;
 
 use crate::client::{
     open_sessions_page, session_read_page, session_requests_read, sessions_page_of,
-    sessions_waiting_of, FfiSessionRead, FfiSessionsPage, FfiSessionsWaiting,
+    sessions_waiting_of, torn_and_patient, FfiSessionRead, FfiSessionsPage, FfiSessionsWaiting,
 };
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
@@ -161,8 +161,18 @@ impl VoxNode {
         let channel_id = digest(&room, "room id")?;
         let author = input_fingerprint(&node)?;
         let node = self.node()?;
+        // The same one policy as the app's client (#1763), each ask on its own connection.
         self.on_node(async move {
-            session_read_page(&mut asking(&node)?, channel_id, author, &session_id, before).await
+            let began = std::time::Instant::now();
+            loop {
+                let read =
+                    session_read_page(&mut asking(&node)?, channel_id, author, &session_id, before)
+                        .await;
+                if !torn_and_patient(&read, before, began) {
+                    return read;
+                }
+                tokio::time::sleep(vox_core::node::ipc::SESSION_PAGE_POLL).await;
+            }
         })
         .await
     }

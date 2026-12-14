@@ -20,7 +20,7 @@
 //! ([`crate::session_mirror`]): each tool call (`commandExecution`, `fileChange`,
 //! `mcpToolCall`, and any other tool item) as `tool` and `tool-done`, `ref` the item's id; each
 //! reply (`agentMessage`) as `reply`; each turn's end as `turn-end`; each approval request and
-//! question as `approval` or `question`, held for the first answer ([`Sink::request`]) and
+//! question as `approval` or `question`, held for the first answer ([`Sink::request_observed`]) and
 //! retired by Codex's own `serverRequest/resolved` (DR-4). The operator's prompt is not taken from
 //! here: Vox's `UserPromptSubmit` hook posts it for every Codex session, subscribed or not, so it
 //! appears once.

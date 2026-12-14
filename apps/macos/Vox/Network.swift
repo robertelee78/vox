@@ -156,10 +156,8 @@ struct RoomAnchorsView: View {
                         Text("from room " + model.roomName(room)
                              + (model.roomAnchorSnapshotCurrent ? "" : " (last known configuration)"))
                             .secondaryText()
-                        Text("Identity reach across this machine's sources: "
-                             + (model.roomAnchorSnapshotCurrent && model.roomAnchorReachError == nil
-                                ? (model.roomAnchorReach[anchor.fingerprint] ?? "No current observation.")
-                                : "unavailable; last known: " + (model.roomAnchorReach[anchor.fingerprint] ?? "none")))
+                        Text(RoomMenuWords.identityReach(model.roomAnchorReach[anchor.fingerprint],
+                             available: model.roomAnchorSnapshotCurrent && model.roomAnchorReachError == nil))
                             .secondaryText().accessibilityIdentifier("anchor-reach-" + anchor.fingerprint)
                     }
                     .textSelection(.enabled)
@@ -205,12 +203,12 @@ struct RoomAnchorEditor: View {
             // the existing sheet size, including larger text. Title and Done stay pinned.
             ScrollView {
                 VStack(alignment: .leading, spacing: Space.s16) {
-                    Text("Anchors bridge peers that cannot connect directly. Changes apply to this room's members only; direct connections do not need one.")
+                    Text(RoomMenuWords.anchorsLead)
                         .secondaryText().fixedSize(horizontal: false, vertical: true)
                     RoomAnchorSearch(model: model, choices: choices, applyingToRoom: true)
                     VStack(alignment: .leading, spacing: Space.s16) {
                         if model.roomAnchorEntries.isEmpty && model.roomAnchorError == nil && !model.roomAnchorLoading {
-                            Text("This room has no anchors.").secondaryText()
+                            Text(RoomMenuWords.noAnchors).secondaryText()
                         }
                         ForEach(model.roomAnchorEntries, id: \.fingerprint) { anchor in
                             HStack(alignment: .top) {
@@ -219,13 +217,11 @@ struct RoomAnchorEditor: View {
                                     Text(anchor.addresses.joined(separator: ", ")).font(Theme.mono)
                                         .fixedSize(horizontal: false, vertical: true)
                                     Text(model.roomAnchorError == nil
-                                         ? "From this room's configuration."
-                                         : "Room configuration unavailable; showing last known configuration.")
+                                         ? RoomMenuWords.fromRoom
+                                         : RoomMenuWords.anchorsStale)
                                         .secondaryText()
-                                    Text("Identity reach across this machine's sources: "
-                                         + (model.roomAnchorReachError == nil
-                                            ? (model.roomAnchorReach[anchor.fingerprint] ?? "No current observation.")
-                                            : "unavailable; last known: " + (model.roomAnchorReach[anchor.fingerprint] ?? "none")))
+                                    Text(RoomMenuWords.identityReach(model.roomAnchorReach[anchor.fingerprint],
+                                         available: model.roomAnchorReachError == nil))
                                         .secondaryText()
                                         .accessibilityIdentifier("room-anchor-reach-" + anchor.fingerprint)
                                 }
@@ -405,10 +401,7 @@ struct RoomAnchorSearch: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.s4) {
                 if let preview = choices.linkPreview {
-                    Text(preview.anchors.isEmpty ? "The room link will carry no room anchors."
-                         : "Room anchors in this link: " + preview.anchors.map {
-                             $0.fingerprint + "@" + $0.addresses.joined(separator: ", ")
-                         }.joined(separator: "; "))
+                    Text(RoomMenuWords.linkAnchors(preview.anchors))
                         .accessibilityIdentifier("room-link-anchor-preview")
                     if let direct = preview.direct {
                         Text("Direct route to this node: " + direct.fingerprint + "@" + direct.addresses.joined(separator: ", "))
