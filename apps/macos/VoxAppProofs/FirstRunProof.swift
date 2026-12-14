@@ -3566,6 +3566,62 @@ final class FirstRunProof: XCTestCase {
         guard words(ui, Key.id("machine-claude-app"), timeout: 90,
                     "the actual app must show its remembered agent node Ready after restart",
                     until: { $0 == "claude-app Ready" }) != nil else { return }
+        // #1761 (ADR-034 WT-5): the window's own node, alice, is again attached and Ready as the
+        // same identity on the restarted daemon, so the app holds it again asking nothing: its
+        // node-stopped notice goes, and a post sent from its composer reaches alice's room.
+        let aliceRestarted = try restoredNodes(vox, env: voxEnv) {
+            nodeLine($0, "alice")?.contains("Attaching") != true
+        }
+        guard nodeLine(aliceRestarted, "alice")?.contains("Ready") == true,
+              normalized(nodeLine(aliceRestarted, "alice") ?? "").contains(normalized(aliceFp)) else {
+            throw Apparatus("staging not achieved: alice is not Ready as the same identity after the restart: \(aliceRestarted)")
+        }
+        // Judged on a visible outcome, never on elapsed time alone: the notice going, or the app
+        // saying it has stopped trying (each try may take a request's 60 s).
+        let reheldUntil = Date().addingTimeInterval(240)
+        while Date() < reheldUntil && locate(ui, Key.id("node-stopped")) != nil
+                && locate(ui, Key.id("node-hold-again-spent")) == nil {
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        if let spent = locate(ui, Key.id("node-hold-again-spent")) {
+            keepTree(ui, "the app gave up holding alice again after the daemon restart")
+            throw Product("the daemon lists alice Ready as the same identity after its restart, yet the app says \"\(locate(ui, Key.id("node-stopped")).map(shown) ?? "")\" and \"\(shown(spent))\"")
+        }
+        if let stopped = locate(ui, Key.id("node-stopped")) {
+            keepTree(ui, "the app was still holding alice again after the daemon restart")
+            throw CannotMeasure("240 s after the daemon restart the app neither held alice again nor said it stopped trying; it says \"\(shown(stopped))\"")
+        }
+        // The post is judged once the app says what it came to: sent, then read back; refused.
+        tap(ui, Key.id("room-first"), "alice's first room after the daemon restart")
+        if locate(ui, Key.id("status-dismiss")) != nil {
+            tap(ui, Key.id("status-dismiss"), "Dismiss the status bar's earlier outcome")
+        }
+        let afterRestart = "AFTER-RESTART-\(UUID().uuidString.prefix(8))"
+        type(ui, compose, afterRestart + "\r", "the composer after the daemon restart")
+        let sentUntil = Date().addingTimeInterval(90)
+        var postOutcome: (kind: String, said: String)?
+        while Date() < sentUntil && postOutcome == nil {
+            // Only the send's own acknowledgement establishes a completed send: done is shared
+            // by every successful operation.
+            if let said = locate(ui, Key.id("status-outcome-done")).map(shown), said.contains("Sent the message.") {
+                postOutcome = ("done", said)
+            }
+            for kind in ["refused", "unknown"] {
+                if let said = locate(ui, Key.id("status-outcome-\(kind)")).map(shown) { postOutcome = (kind, said) }
+            }
+            if postOutcome == nil { Thread.sleep(forTimeInterval: 0.25) }
+        }
+        guard let postOutcome, postOutcome.kind != "unknown" else {
+            keepTree(ui, "the post after the daemon restart came to no known outcome")
+            throw CannotMeasure("the app's post after the daemon restart came to no known outcome in 90 s: \(postOutcome?.said ?? "none shown")")
+        }
+        guard postOutcome.kind == "done" else {
+            keepTree(ui, "the app refused alice's post after the daemon restart")
+            throw Product("the app refused alice's post after the daemon restart: \"\(postOutcome.said)\"")
+        }
+        let readAfterRestart = run(vox, ["room", "read", "--node", "alice", room], env: voxEnv).out
+        XCTAssertTrue(readAfterRestart.contains(afterRestart),
+                      "PRODUCT: the app said \"\(postOutcome.said)\" for alice's post after the daemon restart, yet `vox room read` reads \(readAfterRestart)")
         _ = run(vox, ["node", "detach", "opencode-app"], env: voxEnv)
         _ = run(vox, ["node", "detach", "claude-app"], env: voxEnv)
         print("[proof] agent setup: returned before answer; pending/declined/Ready hook outcomes; persistent Not Now; app-only passphrase; node kept; personal node unchanged")
