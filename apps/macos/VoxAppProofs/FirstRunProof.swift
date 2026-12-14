@@ -6413,7 +6413,8 @@ final class FirstRunProof: XCTestCase {
     func testFirstRunUnlocksTheNodeAndQuitLeavesItReady() throws {
         let env = ProcessInfo.processInfo.environment
         let selectedStep = env["VOX_PROOF_STEP"] ?? ""
-        guard selectedStep.isEmpty || selectedStep == "stopped-download" || selectedStep == "composer-paste" else {
+        guard selectedStep.isEmpty || selectedStep == "stopped-download" || selectedStep == "composer-paste"
+                || selectedStep == "operation-outcomes" else {
             throw Apparatus("unsupported first-run journey step: \(selectedStep)")
         }
         guard let appPath = env["VOX_PROOF_APP"], let scratchPath = env["VOX_PROOF_SCRATCH"] else {
@@ -6677,8 +6678,10 @@ final class FirstRunProof: XCTestCase {
                 guard tap(ui, Key.showing("mission"), "open the staged mission room") else { return }
                 if selectedStep == "stopped-download" {
                     guard try stoppedDownload() else { return }
-                } else {
+                } else if selectedStep == "composer-paste" {
                     guard try composerPastes() else { return }
+                } else {
+                    try outcomes(ui, vox: vox, voxEnv: voxEnv, roomPass: roomPass)
                 }
                 return
             }
@@ -9366,17 +9369,12 @@ final class FirstRunProof: XCTestCase {
     }
 
     /// (16) What an operation comes to, as a person meets it.
-    /// - #608 (D16): New Room with its passphrase field left empty says "No passphrase: anyone
-    ///   with the link can join." and makes the room, as `vox room list` lists it.
-    /// - #611 (D19): End for Everyone in a room alice did not create is refused by her node; the
-    ///   sheet stays open and says why, under its button.
-    /// - #615 (P6): that refusal is the status bar's, as a refusal, and is not shown in the
-    ///   Retention sheet opened next, which is another operation's; dismissed, it is gone.
-    ///
-    /// Mutants: New Room taking an empty field as nothing typed (D16): no room, red. The End sheet
-    /// closing whatever leaving did (D19): no reason shown, red. A sheet showing any operation's
-    /// failure (`failure(of:)` ignoring the operation, P6): the Retention sheet shows End's
-    /// refusal, red.
+    /// - #608 (D16): New Room with an empty passphrase makes a room with none.
+    /// - ADR-033 LY-9: End has its own sheet, explains why alice may not end bob's room,
+    ///   and does not offer the destructive action.
+    /// - #611 (D19): a rename the node refuses keeps its sheet open and says why.
+    /// - #615 (P6): that refusal is the status bar's, not the next Retention sheet's;
+    ///   dismissed, it is gone.
     private func outcomes(_ ui: XCUIApplication, vox: String, voxEnv: [String: String],
                           roomPass: String) throws {
         // #608: a room with no passphrase, made by the app.
@@ -9398,9 +9396,12 @@ final class FirstRunProof: XCTestCase {
             throw Product("New Room with an empty passphrase field must make a room with none; "
                 + "alice's `vox room list` lists no room \"open\": \(rooms)")
         }
+        guard words(ui, Key.id("room-tab-name"), timeout: 30,
+                    "the app must finish creating and show the new open room",
+                    until: { $0 == "open" }) != nil else { return }
         print("[proof] New Room with no passphrase made \"open\"")
 
-        // #611: a room bob made, which alice joins: her End for Everyone there is refused.
+        // LY-9: alice may read bob's room, but the End sheet must not offer her its destruction.
         try staged(vox, ["room", "create", "--node", "bob", "--passphrase-file", roomPass,
                          "--name", "bobs"], env: voxEnv)
         let bobsRoom = try line(staged(vox, ["room", "list", "--node", "bob"], env: voxEnv)) {
@@ -9411,29 +9412,43 @@ final class FirstRunProof: XCTestCase {
         }
         try staged(vox, ["room", "join", "--node", "alice", "--passphrase-file", roomPass, bobsLink],
                    env: voxEnv)
-        tap(ui, Key.id("room-bobs"), "bobs in the sidebar", premise: inRoom(vox, voxEnv, "bobs"))
+        guard tap(ui, Key.id("room-bobs"), "bobs in the sidebar", premise: inRoom(vox, voxEnv, "bobs")),
+              words(ui, Key.id("room-tab-name"), timeout: 10,
+                    "selecting bobs must show that room before opening its End sheet",
+                    until: { $0 == "bobs" }) != nil else { return }
         ui.menuBars.menuBarItems["Room"].click()
-        tap(ui, Key.menuItem("End for Everyone…"), "Room > End for Everyone…")
-        tap(ui, Key.id("leave-confirm"), "End for Everyone, in its sheet")
-        let refusal = words(ui, Key.id("leave-failed"), timeout: 30,
-                            "End for Everyone, refused by alice's node (she did not make bobs), must keep its sheet open and say why",
-                            until: { $0.contains("creator") }) ?? ""
-        if locate(ui, Key.id("leave-confirm")) == nil {
-            XCTFail("PRODUCT: a refused End for Everyone must keep its sheet open; it closed")
-        }
-        print("[proof] End for Everyone refused, said in its sheet: \(refusal)")
+        guard tap(ui, Key.menuItem("End for Everyone…"), "Room > End for Everyone…"),
+              present(ui, Key.id("end-room-confirm"), timeout: 10, "End must have its own confirmation sheet"),
+              let endReason = words(ui, Key.id("end-room-reason"), timeout: 30,
+                                    "End must explain why alice cannot end bob's room",
+                                    until: { $0.contains("creator") && $0.contains("admin") }) else { return }
+        XCTAssertFalse(el(ui, Key.id("end-room-confirm")).isEnabled,
+                       "PRODUCT: End must not be offered to alice in bob's room")
+        print("[proof] End not offered in bobs, explained in its own sheet: \(endReason)")
         ui.typeKey(.escape, modifierFlags: [])
 
-        // #615: the refusal is the status bar's, as a refusal; not the Retention sheet's.
+        // D19/P6: use a real refused operation, not an End action the permission sheet withholds.
+        ui.menuBars.menuBarItems["Room"].click()
+        guard tap(ui, Key.menuItem("Rename…"), "Room > Rename…") else { return }
+        type(ui, Key.id("rename-name"), "not-alices-room", "the refused new room name")
+        guard tap(ui, Key.id("rename-submit"), "Rename bob's room"),
+              let refusal = words(ui, Key.id("rename-said"), timeout: 30,
+                                  "a rename refused by alice's node must keep its sheet open and say why",
+                                  until: { $0.contains("creator") || $0.contains("admin") }) else { return }
+        XCTAssertNotNil(locate(ui, Key.id("rename-submit")),
+                        "PRODUCT: a refused Rename must keep its sheet open")
+        print("[proof] Rename refused, said in its sheet: \(refusal)")
+        ui.typeKey(.escape, modifierFlags: [])
+
         let barSays = words(ui, Key.id("status-outcome-refused"), timeout: 10,
-                            "the status bar must say End for Everyone was refused, as a refusal",
-                            until: { $0.contains("creator") }) ?? ""
+                            "the status bar must say Rename was refused, as a refusal",
+                            until: { $0.contains("creator") || $0.contains("admin") }) ?? ""
         ui.menuBars.menuBarItems["Room"].click()
         tap(ui, Key.menuItem("Retention…"), "Room > Retention…")
         present(ui, Key.id("retention-effect"), timeout: 10, "Room > Retention… must open its sheet")
         if let shownThere = locateEverywhere(ui, Key.id("retention-said")) {
             keepTree(ui, "the Retention sheet showed another operation's result")
-            XCTFail("PRODUCT: the Retention sheet must show only its own result; it shows End for Everyone's: \"\(shown(shownThere))\"")
+            XCTFail("PRODUCT: the Retention sheet must show only its own result; it shows Rename's: \"\(shown(shownThere))\"")
         }
         ui.typeKey(.escape, modifierFlags: [])
         tap(ui, Key.id("status-dismiss"), "the status bar's dismiss")
