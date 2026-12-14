@@ -365,13 +365,16 @@ final class FirstRunProof: XCTestCase {
             }
             let at = Date()
             let to = app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)"
-            // Taken from a Vox that is still running a second later: not Vox quitting.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            // Taken from a Vox that is still running 4 s later and not in front again: not Vox
+            // quitting, and not a moment's loss a person clicks back from, as the proof does at
+            // its next click or read (`bringBack`).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
                 let voxRunning = NSRunningApplication.runningApplications(withBundleIdentifier: proofAppID)
                     .contains { !$0.isTerminated }
-                if voxRunning, self?.handedOff == false {
+                let voxInFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == proofAppID
+                if voxRunning, !voxInFront, self?.handedOff == false {
                     self?.lostForeground.append((at, to))
-                    print("[foreground] Vox lost the foreground to \(to) (\(app.bundleIdentifier ?? "?"))")
+                    print("[foreground] Vox lost the foreground to \(to) (\(app.bundleIdentifier ?? "?")) and is not in front 4 s later")
                 }
             }
         }
@@ -441,12 +444,13 @@ final class FirstRunProof: XCTestCase {
     /// Another app's window in front of Vox's main window and over a quarter of it (a person's
     /// window, a system overlay such as the screenshot tool's), by the window list's owner, layer
     /// and bounds only: never an image. Nil when nothing covers it, or Vox has no window.
-    /// A window of the system's over the screen point `at` that takes clicks there and is no part
-    /// of Vox: a Notification Center banner or panel, or the screenshot overlay (screencaptureui,
-    /// "Screenshot"), which may be the person's own. Uses window ownership, layer and bounds,
-    /// plus target hittability for Notification Center's transparent container. Never an image.
+    /// A window of the system's over the screen point `at` (nil: anywhere on screen) that takes
+    /// clicks there and is no part of Vox: a Notification Center banner or panel, or the
+    /// screenshot overlay (screencaptureui, "Screenshot"), which may be the person's own. Uses
+    /// window ownership, layer and bounds, plus target hittability for Notification Center's
+    /// transparent container. Never an image.
     /// Its owner, layer and bounds, else nil. Never stopped: waited out.
-    private func systemOverlayOver(_ at: CGPoint, targetHittable: Bool) -> String? {
+    private func systemOverlayOver(_ at: CGPoint?, targetHittable: Bool) -> String? {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                  kCGNullWindowID) as? [[String: Any]] ?? []
         for w in windows {
@@ -455,7 +459,8 @@ final class FirstRunProof: XCTestCase {
                   (w[kCGWindowLayer as String] as? Int ?? -1) >= 0,
                   (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
                   let b = w[kCGWindowBounds as String] as? NSDictionary,
-                  let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.contains(at) else { continue }
+                  let r = CGRect(dictionaryRepresentation: b as CFDictionary),
+                  at.map { r.contains($0) } ?? true else { continue }
             // Notification Center can own a transparent full-screen container while its
             // banner occupies only a corner. Its bounds alone do not show interception.
             // XCTest's hit eligibility permits the click; the journey still proves its result.
@@ -464,6 +469,52 @@ final class FirstRunProof: XCTestCase {
             return "\(owner), layer \(w[kCGWindowLayer as String] ?? "?"), \(Int(r.width))×\(Int(r.height)) at \(Int(r.minX)),\(Int(r.minY))"
         }
         return nil
+    }
+
+    /// Vox back in front, as a person clicks back into it: activated, and once more after 2 s if
+    /// it did not come. Whether it is in front.
+    private func bringBack(_ ui: XCUIApplication) -> Bool {
+        for _ in 0..<2 where ui.state != .runningForeground {
+            ui.activate()
+            _ = ui.wait(for: .runningForeground, timeout: 2)
+        }
+        return ui.state == .runningForeground
+    }
+
+    /// macOS's own question "Allow “Vox” to find devices on local networks?" (R35/SP-3): asked
+    /// once, when Vox first reaches the local network, by a dialog of macOS's
+    /// (com.apple.UserNotificationCenter) that disables every control of Vox's while it shows.
+    /// A person answers it, Allow, and goes on; so does the proof. Only a question whose subject
+    /// is this app, by the name macOS gives it ("Vox", or the bundle's own name), is answered, and
+    /// only by the one Allow in that question's own dialog: another app's question is never
+    /// answered. Nil when no such question shows or it was answered; else what it says and why it
+    /// stays (no single Allow in its dialog, or still shown 20 s after Allow).
+    private func localNetworkQuestionStayed() -> String? {
+        let centre = XCUIApplication(bundleIdentifier: "com.apple.UserNotificationCenter")
+        guard centre.state != .notRunning else { return nil }
+        let names = Set(["Vox"] + NSRunningApplication.runningApplications(withBundleIdentifier: proofAppID)
+            .compactMap(\.localizedName))
+        let subjects = names.flatMap { ["“\($0)”", "\"\($0)\""] }
+        let says = { (words: String) in
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", words, words)
+        }
+        let asks = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            says("find devices on local networks"),
+            NSCompoundPredicate(orPredicateWithSubpredicates: subjects.map(says)),
+        ])
+        // The question's own dialog: a dialog, else a window, of macOS's that holds it.
+        guard let dialog = [centre.dialogs, centre.windows].lazy
+            .map({ $0.containing(asks).firstMatch }).first(where: { $0.exists }) else { return nil }
+        let question = dialog.descendants(matching: .any).matching(asks).firstMatch
+        guard question.exists else { return nil }
+        let words = question.label.isEmpty ? (question.value as? String ?? "") : question.label
+        let allows = dialog.buttons.matching(NSPredicate(format: "label == %@ OR title == %@", "Allow", "Allow"))
+        guard allows.count == 1 else { return "\"\(words)\" offered \(allows.count) Allow buttons in its dialog, not one" }
+        print("[proof] macOS asked \"\(words)\"; answered Allow, as a person does")
+        allows.firstMatch.click()
+        let goneBy = Date().addingTimeInterval(20)
+        while question.exists, Date() < goneBy { Thread.sleep(forTimeInterval: 0.25) }
+        return question.exists ? "\"\(words)\" stayed 20 s after Allow was clicked" : nil
     }
 
     private func coveredBy() -> String? {
@@ -6697,17 +6748,25 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "the Session did not open at its newest line")
             XCTFail("PRODUCT: a Session opened must show its newest line, P7-LINE-060, in view; it is not on screen 20 s after bob's Session was chosen")
         }
-        try toolCall(61)
-        guard sessionHolds("P7-LINE-061", within: 30) else {
-            throw Apparatus("bob's 61st tool call never reached alice's node (`vox room session --node alice`), so following it cannot be checked")
+        // A burst of steps while the Session is watched (#1763): a read the app makes as a step
+        // lands is often torn by the next one's fold, so the app must keep following through it.
+        // The core's refusal is a rate (about one immediate read in four), so this burst makes a
+        // window lost to one near-certain without the fix, not certain.
+        for n in 61...90 { try toolCall(n) }
+        guard sessionHolds("P7-LINE-090", within: 30) else {
+            throw Apparatus("bob's 90th tool call never reached alice's node (`vox room session --node alice`), so following it cannot be checked")
         }
         let followUntil = Date().addingTimeInterval(30)
-        while Date() < followUntil && !inTimeline(Key.showing("P7-LINE-061")) {
+        while Date() < followUntil && !inTimeline(Key.showing("P7-LINE-090"))
+                && locate(ui, Key.id("session-reload-newest")) == nil {
             Thread.sleep(forTimeInterval: 0.25)
         }
-        if !inTimeline(Key.showing("P7-LINE-061")) {
-            keepTree(ui, "the Session did not follow its new line")
-            XCTFail("PRODUCT: a Session watched at its newest line must follow what it prints next; P7-LINE-061 is not on screen 30 s after bob's session made it")
+        if let reload = locate(ui, Key.id("session-reload-newest")) {
+            keepTree(ui, "the Session stopped following during a burst of steps")
+            XCTFail("PRODUCT: a Session watched at its newest line must follow a burst of steps; the app stopped following and offers \"\(shown(reload))\" instead of P7-LINE-090")
+        } else if !inTimeline(Key.showing("P7-LINE-090")) {
+            keepTree(ui, "the Session did not follow its new lines")
+            XCTFail("PRODUCT: a Session watched at its newest line must follow what it prints next; P7-LINE-090 is not on screen 30 s after bob's session made it")
         }
         // D18: a message to the room while the Session is shown is not seen, so it counts.
         guard let before = newCount() else {
@@ -6735,7 +6794,7 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "a message seen in General was still counted")
             XCTFail("PRODUCT: General shown with D18-UNSEEN in view must read it, so mission's row counts one fewer new; it still says \"\(shown(el(ui, Key.id("room-mission"))))\"")
         }
-        print("[proof] Session opened at P7-LINE-060 and followed P7-LINE-061; D18-UNSEEN counted while a Session was shown (\(before) → \(counted) new), read once General showed it (\(after))")
+        print("[proof] Session opened at P7-LINE-060 and followed a burst to P7-LINE-090; D18-UNSEEN counted while a Session was shown (\(before) → \(counted) new), read once General showed it (\(after))")
 
         // (3c) The family LAN asks for its helper only when turned on (the app review's proposal 4): a sheet
         // that names where to allow it, waits, and, once macOS says it is allowed and the person is
@@ -6993,7 +7052,11 @@ final class FirstRunProof: XCTestCase {
             return frame.origin.x.isFinite && frame.origin.y.isFinite && frame.width.isFinite && frame.height.isFinite && frame.width > 0 && frame.height > 0
                 && bodyFrame.origin.x.isFinite && bodyFrame.origin.y.isFinite
                 && bodyFrame.width.isFinite && bodyFrame.height.isFinite && bodyFrame.width > 0 && bodyFrame.height > 0
-                && panel.frame.contains(bodyFrame)
+                // Scrolled into the panel: wholly within it top to bottom, its middle within it.
+                // XCTest gives the body's text a frame 1 pt left of the row and the panel it is
+                // drawn in (999 against 1000, on main too), so its left edge is not the measure.
+                && panel.frame.minY <= bodyFrame.minY && bodyFrame.maxY <= panel.frame.maxY
+                && panel.frame.contains(CGPoint(x: bodyFrame.midX, y: bodyFrame.midY))
                 && panel.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) && inView(ui, row)
         }
         let taggedMiddleRealizationUntil = Date().addingTimeInterval(20)
@@ -7006,7 +7069,26 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "the retained tagged middle reply was not realized in its actual thread viewport")
             throw Apparatus("the tagged middle body and click point could not be staged inside the thread panel")
         }
-        guard tap(ui, middleKey, "bob's thread reply to select it") else { return }
+        // A row's centre can be inside its selectable text, a quote or a tag. Select its
+        // exposed padding, as for the waiting-request row, without invoking a child control.
+        let children = middle.descendants(matching: .any).allElementsBoundByIndex.filter {
+            [.button, .staticText, .textField, .secureTextField, .textView, .link].contains($0.elementType)
+                && $0.identifier != middle.identifier
+        }.map(\.frame)
+        let middleFrame = middle.frame
+        let points = [CGPoint(x: middleFrame.maxX - 2, y: middleFrame.minY + 2),
+                      CGPoint(x: middleFrame.minX + 2, y: middleFrame.minY + 2),
+                      CGPoint(x: middleFrame.maxX - 2, y: middleFrame.maxY - 2)]
+        guard inView(ui, middle), let point = points.first(where: { point in
+            point.x.isFinite && point.y.isFinite && middleFrame.contains(point)
+                && panel.frame.contains(point) && ui.windows.firstMatch.frame.contains(point)
+                && !children.contains(where: { $0.contains(point) })
+        }), systemOverlayOver(point, targetHittable: middle.isHittable) == nil else {
+            keepTree(ui, "no exposed thread-reply padding for selection")
+            throw Apparatus("the tagged middle reply has no visible click point outside its text and controls")
+        }
+        middle.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: point.x - middleFrame.minX, dy: point.y - middleFrame.minY)).click()
         let selectedUntil = Date().addingTimeInterval(5)
         while Date() < selectedUntil && !middle.isSelected { Thread.sleep(forTimeInterval: 0.2) }
         guard middle.isSelected else {
@@ -7108,7 +7190,11 @@ final class FirstRunProof: XCTestCase {
         // The preceding copy deliberately leaves an older reading position selected.
         // Use the public window control and scroll before attempting a three-body drag.
         ui.menuBars.menuBarItems["Window"].click()
-        self.tap(ui, Key.menuItem("Fill"), "Window › Fill")
+        let zoom = ui.menuBars.menuItems["Zoom"]
+        guard zoom.waitForExistence(timeout: 5), zoom.isEnabled else {
+            throw Apparatus("macOS Window › Zoom is unavailable; three-message copying could not be staged")
+        }
+        zoom.click()
         let multiCopyTimeline = ui.scrollViews.matching(identifier: "timeline").firstMatch
         guard multiCopyTimeline.exists else {
             throw Apparatus("cannot stage three-message copying: no timeline scroll view")
@@ -9291,10 +9377,7 @@ final class FirstRunProof: XCTestCase {
     /// The premise: Vox in front, with words XCTest reads in what it shows. APPARATUS otherwise.
     private func windowReadable(_ ui: XCUIApplication, file: StaticString = #filePath,
                                 line: UInt = #line) -> Bool {
-        if ui.state != .runningForeground {
-            ui.activate()
-            _ = ui.wait(for: .runningForeground, timeout: 5)
-        }
+        if ui.state != .runningForeground { _ = bringBack(ui) }
         guard ui.state == .runningForeground else {
             XCTFail("APPARATUS: Vox is not in front (state \(ui.state.rawValue)), so what it shows cannot be checked",
                     file: file, line: line)
@@ -9787,7 +9870,7 @@ final class FirstRunProof: XCTestCase {
     @discardableResult
     private func tap(_ ui: XCUIApplication, _ key: Key, _ what: String, premise: Premise? = nil,
                      file: StaticString = #filePath, line: UInt = #line) -> Bool {
-        let end = Date().addingTimeInterval(10)
+        var end = Date().addingTimeInterval(10)
         repeat {
             if let e = locate(ui, key) {
                 // Shown but out of view (off screen, or clipped by its scroll view): scrolled to,
@@ -9795,21 +9878,46 @@ final class FirstRunProof: XCTestCase {
                 // A menu item is in its open menu, not in a scroll view: hittable is enough.
                 let reached: () -> Bool
                 if case .menuItem = key { reached = { e.isHittable } } else { reached = { self.inView(ui, e) } }
+                // macOS asking whether Vox may find devices on local networks disables all of
+                // Vox's controls until it is answered: answered Allow, as a person does.
+                if !reached(), let stayed = localNetworkQuestionStayed() {
+                    keepTree(ui, "macOS's local network question stayed")
+                    XCTFail("APPARATUS: macOS's question \(stayed), so \(what) (\(key)) could not be clicked",
+                            file: file, line: line)
+                    return false
+                }
+                // Vox put behind another app, not by the proof (a handoff of its own, the HTTP
+                // control's browser, or Vox's own file panel or preview in front): clicked back
+                // into, as a person does.
+                if !reached(), ui.state == .runningBackground, !handedOff, expectedHTTPActivation == nil,
+                   !["com.apple.appkit.xpc.", "com.apple.quicklook."].contains(where: {
+                       NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix($0) == true
+                   }) {
+                    _ = bringBack(ui)
+                }
                 if !reached() { scrollTo(ui, e) }
                 if !reached() {
                     // Notification Center's container while a banner shows can take XCTest's hit
-                    // point from a target already in view: waited out as below, never clicked through.
+                    // point from a target already in view; and a banner shown anywhere (macOS's
+                    // "Software Update Available" at the screen's corner) can leave Vox's whole
+                    // tree disabled while it shows. Waited out, as a person waits, never clicked
+                    // through; the attempt's own bound waits with it.
                     let at = CGPoint(x: e.frame.midX, y: e.frame.midY)
-                    let clearBy = Date().addingTimeInterval(20)
-                    while !reached(), systemOverlayOver(at, targetHittable: e.isHittable) != nil, Date() < clearBy {
+                    let overlay = {
+                        self.systemOverlayOver(at, targetHittable: e.isHittable)
+                            ?? (ui.isEnabled ? nil : self.systemOverlayOver(nil, targetHittable: false))
+                    }
+                    let waited = Date(), clearBy = waited.addingTimeInterval(20)
+                    while !reached(), overlay() != nil, Date() < clearBy {
                         Thread.sleep(forTimeInterval: 0.5)
                     }
-                    if !reached(), let held = systemOverlayOver(at, targetHittable: e.isHittable) {
+                    if !reached(), let held = overlay() {
                         keepTree(ui, "a system window covered \(what)")
                         XCTFail("APPARATUS: \(held) covered \(what) (\(key)) for 20 s; not Vox's, and left alone",
                                 file: file, line: line)
                         return false
                     }
+                    end = end.addingTimeInterval(Date().timeIntervalSince(waited))
                 }
                 if reached() {
                     // A notification banner, or the screenshot overlay (the person may be taking
@@ -9862,18 +9970,35 @@ final class FirstRunProof: XCTestCase {
         return view.minY <= f.minY && f.maxY <= view.maxY
     }
 
-    /// The window's scroll view that holds `e` on `e`'s own surface. XCTest lists Settings' Add
-    /// Computer sheet among the descendants of the Settings scroll view it was presented from
-    /// (no Sheet element between them), and the sheet covers that scroll view wholly: XCTest
-    /// finds no hit point in it. One with no hit point is not where `e` is seen or scrolled.
+    /// The window's scroll view that holds `e` on `e`'s own surface: the innermost scroll view
+    /// around it in the window's accessibility tree. A query of each scroll view's descendants
+    /// for `e`'s identifier answered yes for the Session's attention list, under which General
+    /// is not (it is in the Session tab row), so General was scrolled for there and never
+    /// reached. XCTest lists Settings' Add Computer sheet among the descendants of the Settings
+    /// scroll view it was presented from (no Sheet element between them), and the sheet covers
+    /// that scroll view wholly: XCTest finds no hit point in it. One with no hit point is not
+    /// where `e` is seen or scrolled; the next one out is.
     private func holder(_ ui: XCUIApplication, of e: XCUIElement) -> XCUIElement? {
         let f = e.frame
         let id = e.identifier
-        return ui.windows.firstMatch.scrollViews.allElementsBoundByIndex.first(where: {
-            $0.frame.minX <= f.midX && f.midX <= $0.frame.maxX
-                && (id.isEmpty || $0.descendants(matching: .any).matching(identifier: id).firstMatch.exists)
-                && $0.isHittable
-        })
+        let window = ui.windows.firstMatch
+        guard let root = try? window.snapshot() else { return nil }
+        // The scroll views around `e`, innermost first.
+        func around(_ s: XCUIElementSnapshot, _ path: [XCUIElementSnapshot]) -> [XCUIElementSnapshot]? {
+            if (id.isEmpty || s.identifier == id) && s.frame == f {
+                return path.filter { $0.elementType == .scrollView }.reversed()
+            }
+            for child in s.children {
+                if let found = around(child, path + [s]) { return found }
+            }
+            return nil
+        }
+        guard let views = around(root, []), !views.isEmpty else { return nil }
+        let live = window.scrollViews.allElementsBoundByIndex
+        for view in views {
+            if let held = live.first(where: { $0.frame == view.frame }), held.isHittable { return held }
+        }
+        return nil
     }
 
     private func scrollTo(_ ui: XCUIApplication, _ e: XCUIElement) {

@@ -486,7 +486,49 @@ impl NodeHandle {
         &self,
         targets: &std::collections::BTreeSet<Digest32>,
     ) -> std::result::Result<(Digest32, Vec<crate::node::computer::RemovalRoom>), String> {
+        // The published view lags work served from the network (a peer's join) by up to
+        // VIEW_COALESCE; a command publishes what is owed before it runs. Ask one first, so the
+        // rooms the target is in are read from no older a view than this review (#1767).
+        self.status()
+            .await
+            .map_err(|error| format!("the node could not be read: {error}"))?;
         let view = self.view();
+        // A room this publication could not read under its lock keeps its last observed
+        // membership, or has no detail at all; a review must not rest on either (#1767).
+        let named = |id: &Digest32, name: &Option<String>| {
+            name.clone()
+                .unwrap_or_else(|| crate::node::link::b32_encode(id))
+        };
+        let uncertain = view
+            .open_channels
+            .iter()
+            .find_map(|room| {
+                room.projection_failure
+                    .as_ref()
+                    .map(|why| (named(&room.channel_id, &room.name), why.clone()))
+            })
+            .or_else(|| {
+                view.channels
+                    .iter()
+                    .filter(|room| room.open)
+                    .find(|room| {
+                        !view
+                            .open_channels
+                            .iter()
+                            .any(|detail| detail.channel_id == room.channel_id)
+                    })
+                    .map(|room| {
+                        (
+                            named(&room.channel_id, &room.name),
+                            "its membership has not been read yet".to_owned(),
+                        )
+                    })
+            });
+        if let Some((room, why)) = uncertain {
+            return Err(format!(
+                "the rooms could not be reviewed: {room}: {why}; nothing was removed, review again"
+            ));
+        }
         let me = view.identity.as_ref().ok_or("node is locked")?.fingerprint;
         let mut rows = Vec::new();
         for room in &view.open_channels {
@@ -507,9 +549,13 @@ impl NodeHandle {
                     ),
                 )
                 .await?;
+            // CJ-10's reviewed roster and authority, from the same checked fold as `admin`: not
+            // the governance display revision, which consents and shares advance too (#1767).
             let crate::node::channel::history::Reply::Governance(
                 crate::node::api::GovernancePage::Admin {
-                    admin, revision, ..
+                    admin,
+                    scope: revision,
+                    ..
                 },
             ) = answer
             else {
