@@ -17,9 +17,9 @@ use vox_core::node::link::b32_encode;
 use vox_core::node::room_pause::{self, Failure, Selection};
 
 use super::{
-    ask, done, room_ids, unexpected, Passphrase, RoomAdmins, RoomAnchorConfiguration,
-    RoomAnchorEndpoint, RoomLink, RoomLinkPreview, RoomPauseContinuation, RoomPauseDelivery,
-    RoomPausePage, RoomPauseSelection, RoomPauseState,
+    ask, done, room_ids, unexpected, FfiOwnRetention, Passphrase, RoomAdmins,
+    RoomAnchorConfiguration, RoomAnchorEndpoint, RoomLink, RoomLinkPreview, RoomPauseContinuation,
+    RoomPauseDelivery, RoomPausePage, RoomPauseSelection, RoomPauseState,
 };
 use crate::{failed, input_fingerprint, VoxError};
 
@@ -147,34 +147,40 @@ pub(crate) async fn readmit_member(
     }
 }
 
-/// Keep the room's message bodies for `ttl` seconds (0: forever).
+/// Keep the room's message bodies for `ttl` seconds (0: forever): `None` when the room's rule was
+/// set, else what this member's node set for itself alone.
 pub(crate) async fn set_retention(
     c: &mut IpcClient,
     channel_id: Digest32,
     ttl: u64,
-) -> Result<(), VoxError> {
-    match ask(c, &Request::SetRetention { channel_id, ttl }).await? {
-        Frame::Ok | Frame::OwnRetention { .. } => Ok(()),
-        other => Err(unexpected(&other)),
-    }
+) -> Result<Option<FfiOwnRetention>, VoxError> {
+    retention_set(ask(c, &Request::SetRetention { channel_id, ttl }).await?)
 }
 
-/// Keep the room's Session steps for `seconds` (0: forever), or this member's shorter lifetime.
+/// Keep the room's Session steps for `seconds` (0: forever), or this member's shorter lifetime:
+/// as [`set_retention`].
 pub(crate) async fn set_step_retention(
     c: &mut IpcClient,
     channel_id: Digest32,
     seconds: u64,
-) -> Result<(), VoxError> {
-    match ask(
-        c,
-        &Request::SetStepRetention {
-            channel_id,
-            seconds,
-        },
+) -> Result<Option<FfiOwnRetention>, VoxError> {
+    retention_set(
+        ask(
+            c,
+            &Request::SetStepRetention {
+                channel_id,
+                seconds,
+            },
+        )
+        .await?,
     )
-    .await?
-    {
-        Frame::Ok | Frame::OwnRetention { .. } => Ok(()),
+}
+
+/// Which rule a retention change set: the room's, or this node's own (`Frame::OwnRetention`).
+fn retention_set(frame: Frame) -> Result<Option<FfiOwnRetention>, VoxError> {
+    match frame {
+        Frame::Ok => Ok(None),
+        Frame::OwnRetention { own, room } => Ok(Some(FfiOwnRetention { own, room })),
         other => Err(unexpected(&other)),
     }
 }

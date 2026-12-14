@@ -19,6 +19,17 @@
 //!    output whole in one Details view; the second call "answered in the terminal: approved";
 //!    the reply; "— turn ended —". The permission hook, which waited for an answer from the
 //!    Session, exits printing nothing once the terminal answered: it gave Claude Code no decision.
+//! 4. A second turn of 90 small Bash calls, each followed at once by `person` reading the
+//!    Session's newest page, as a watcher does when a step lands (#1763): every read is answered,
+//!    none refused because a fold moved the Session's activity while it was read,
+//!    and the last call is read. Any refusal is PRODUCT, quoted, except the exact torn-page
+//!    refusal given only after the client's whole patience (`SESSION_PAGE_PATIENCE`) of moving
+//!    activity, which is CANNOT MEASURE, as is the last call not read within 60 s.
+//! 5. A relay on this run's own control socket interrupts exactly two newest-page replies after
+//!    their multipart prefixes were consumed, then forwards normally. The same shipped command
+//!    must still print the marked last call. Missing fault staging is APPARATUS; a completed
+//!    connection-error refusal after both interruptions is PRODUCT. Restoring the old cut-error
+//!    path turns this case red without relying on a fold racing the read.
 //!
 //! **Which side a red is on.** What `vox room session` printed, or what the hook printed or did
 //! not do, is `PRODUCT:`. Setup that the product refused (`vox node create`, the room, trust) is
@@ -26,7 +37,11 @@
 //!
 //! **Mutations that must turn it red:** the turn's end not mirrored (`Stop` gives no `turn-end`)
 //! → no "— turn ended —" line (#540); a request retired by its waiting hook's release rather than
-//! by the transcript → no "answered in the terminal" (#545).
+//! by the transcript → no "answered in the terminal" (#545); the newest page asked again only
+//! once when torn (the one policy, `newest_session_page_patience`, never holding) → a read in (4)
+//! refused (#1763). That last is a rate, not certain: the refusal needs two folds to land inside
+//! one read. Run once each before this proof was settled, the change stayed green over 30 such
+//! reads and went red at the third of 90; a green run of it says only that the race was missed.
 //!
 //! **ADR-056 Proof 1 — an agent keeps working, and is seen working, while its room's history
 //! expires** (`an_agent_keeps_working_and_is_seen_working_while_its_rooms_history_expires`, a
@@ -536,6 +551,282 @@ fn a_claude_sessions_activity_reaches_its_session_and_the_terminal_answer_is_sai
          whole in one Details view; it showed {} bytes",
         big.len(),
         whole.len()
+    );
+
+    // ---- (4) the newest page, read at once after each step of a second turn (#1763) ----
+    w.hook_done(
+        &room,
+        &with(
+            base("UserPromptSubmit", &work, &transcript.0),
+            serde_json::json!({ "prompt": "Follow along.", "prompt_id": "p-2" }),
+        ),
+    );
+    for n in 1..=90 {
+        let id = format!("toolu_F{n:02}");
+        let echo = serde_json::json!({ "command": format!("echo follow-{n:02}"), "description": "Follow" });
+        w.hook_done(
+            &room,
+            &with(
+                base("PreToolUse", &work, &transcript.0),
+                serde_json::json!({ "tool_name": "Bash", "tool_input": echo, "tool_use_id": id }),
+            ),
+        );
+        let out = format!("follow-{n:02}\n");
+        transcript.tool_result(&id, &out, false);
+        w.hook_done(
+            &room,
+            &with(
+                base("PostToolUse", &work, &transcript.0),
+                serde_json::json!({
+                    "tool_name": "Bash", "tool_input": echo, "tool_use_id": id,
+                    "tool_response": { "stdout": out, "stderr": "", "interrupted": false },
+                    "duration_ms": 1,
+                }),
+            ),
+        );
+        // Whether this page shows the step yet is not the claim (its fold may still run); that
+        // the read is answered is.
+        let began = Instant::now();
+        let (ok, plain, err) = w.vox(PERSON, &["room", "session", &room, SESSION], None);
+        refused(
+            &format!("read right after step {n} landed"),
+            began,
+            ok,
+            &plain,
+            &err,
+        );
+    }
+    // Nothing is appended now: the last call is read, or a refusal is judged; noncompletion
+    // within 60 s is not a wrong answer.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let began = Instant::now();
+        let (ok, plain, err) = w.vox(PERSON, &["room", "session", &room, SESSION], None);
+        if ok && plain.contains("echo follow-90") {
+            println!("[proof] (4) 90 reads right after 90 steps all answered; the last step read");
+            break;
+        }
+        refused(
+            "read after the second turn's last call",
+            began,
+            ok,
+            &plain,
+            &err,
+        );
+        if Instant::now() >= deadline {
+            panic!(
+                "CANNOT MEASURE: within 60 s, {PERSON}'s answered reads never showed the second \
+                 turn's last call; the last said:\n{plain}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    newest_page_after_two_cuts(&w, &room);
+}
+
+/// Interrupt two complete multipart prefixes, not greetings, probes or attachment handshakes.
+/// The real daemon stays running; only this run's single CLI reader crosses the relay.
+fn newest_page_after_two_cuts(w: &World, room: &str) {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use vox_core::cbor::Decoder;
+    use vox_core::node::drive::SessionFilter;
+    use vox_core::node::ipc::Request;
+
+    fn packet(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
+        let mut length = [0; 4];
+        stream.read_exact(&mut length)?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length > vox_core::node::ipc::MAX_FRAME {
+            return Err(std::io::Error::other("relay frame exceeds the IPC bound"));
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body)?;
+        Ok(body)
+    }
+    fn forward(stream: &mut UnixStream, body: &[u8]) -> std::io::Result<()> {
+        stream.write_all(&(body.len() as u32).to_be_bytes())?;
+        stream.write_all(body)
+    }
+    fn envelope(body: &[u8], fields: usize, tag: u64) -> bool {
+        let mut d = Decoder::new(body);
+        matches!((d.array(), d.uint()), (Ok(n), Ok(t)) if n == fields && t == tag)
+    }
+
+    struct Relay {
+        stop: Arc<AtomicBool>,
+        streams: Arc<Mutex<Vec<UnixStream>>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+        socket: PathBuf,
+        upstream: PathBuf,
+    }
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            for stream in self
+                .streams
+                .lock()
+                .expect("APPARATUS: relay streams")
+                .iter()
+            {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            if let Some(worker) = self.worker.take() {
+                worker.join().expect("APPARATUS: relay worker");
+            }
+            std::fs::remove_file(&self.socket).expect("APPARATUS: remove scratch relay socket");
+            std::fs::rename(&self.upstream, &self.socket)
+                .expect("APPARATUS: restore scratch daemon socket");
+        }
+    }
+    let socket = w.data.join(".daemon/vox.sock");
+    let upstream = socket.with_extension("upstream");
+    std::fs::rename(&socket, &upstream).expect("APPARATUS: move scratch daemon socket");
+    let listener = UnixListener::bind(&socket).expect("APPARATUS: bind Session relay");
+    listener
+        .set_nonblocking(true)
+        .expect("APPARATUS: relay accept mode");
+    let stop = Arc::new(AtomicBool::new(false));
+    let streams = Arc::new(Mutex::new(Vec::new()));
+    let cuts = Arc::new(AtomicUsize::new(0));
+    let (stopped, sockets, interrupted, target) = (
+        Arc::clone(&stop),
+        Arc::clone(&streams),
+        Arc::clone(&cuts),
+        upstream.clone(),
+    );
+    let worker = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stopped.load(Ordering::SeqCst) {
+            let (mut down, _) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(e) => panic!("APPARATUS: relay accept: {e}"),
+            };
+            // Darwin inherits the listener's nonblocking mode on accepted sockets.
+            down.set_nonblocking(false)
+                .expect("APPARATUS: relay connection blocking mode");
+            let mut up = UnixStream::connect(&target).expect("APPARATUS: relay upstream");
+            let mut down_read = down.try_clone().expect("APPARATUS: relay reader");
+            let mut up_write = up.try_clone().expect("APPARATUS: relay writer");
+            {
+                let mut all = sockets.lock().expect("APPARATUS: relay streams");
+                all.push(down.try_clone().expect("APPARATUS: relay cleanup stream"));
+                all.push(up.try_clone().expect("APPARATUS: relay cleanup stream"));
+                if stopped.load(Ordering::SeqCst) {
+                    let _ = down.shutdown(std::net::Shutdown::Both);
+                    let _ = up.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+            let armed = Arc::new(AtomicBool::new(false));
+            let prefix = Arc::new(AtomicBool::new(false));
+            let (reading, received, count) = (
+                Arc::clone(&armed),
+                Arc::clone(&prefix),
+                Arc::clone(&interrupted),
+            );
+            workers.push(std::thread::spawn(move || {
+                while let Ok(body) = packet(&mut down_read) {
+                    let newest = matches!(Request::from_bytes(&body),
+                        Ok(Request::SessionPage { which: SessionFilter::Session(id), before: None, .. }
+                            | Request::SessionPageWithGap { which: SessionFilter::Session(id), before: None, .. })
+                        if id == SESSION);
+                    if newest && count.load(Ordering::SeqCst) < 2 {
+                        reading.store(true, Ordering::SeqCst);
+                    }
+                    // ReplyNext is sent only after the reader consumed the forwarded prefix.
+                    if received.load(Ordering::SeqCst) && envelope(&body, 2, 5491) {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    if forward(&mut up_write, &body).is_err() { break; }
+                }
+                let _ = down_read.shutdown(std::net::Shutdown::Both);
+                let _ = up_write.shutdown(std::net::Shutdown::Both);
+            }));
+            workers.push(std::thread::spawn(move || {
+                while let Ok(body) = packet(&mut up) {
+                    // The relay owns this socket: its greeting must name the actual peer PID,
+                    // not the upstream daemon, or the CLI correctly refuses the apparatus.
+                    let body = match vox_core::node::daemonipc::DaemonFrame::from_bytes(&body) {
+                        Ok(vox_core::node::daemonipc::DaemonFrame::Hello {
+                            protocol,
+                            version,
+                            attached,
+                            ..
+                        }) => vox_core::node::daemonipc::DaemonFrame::Hello {
+                            protocol,
+                            version,
+                            pid: std::process::id(),
+                            attached,
+                        }
+                        .to_bytes(),
+                        _ => body,
+                    };
+                    if armed.load(Ordering::SeqCst) && envelope(&body, 4, 5490) {
+                        // Publish before writing: the reader may immediately acknowledge it.
+                        prefix.store(true, Ordering::SeqCst);
+                    }
+                    if forward(&mut down, &body).is_err() {
+                        break;
+                    }
+                }
+                let _ = up.shutdown(std::net::Shutdown::Both);
+                let _ = down.shutdown(std::net::Shutdown::Both);
+            }));
+        }
+        for worker in workers {
+            worker.join().expect("APPARATUS: relay forwarding worker");
+        }
+    });
+    let relay = Relay {
+        stop,
+        streams,
+        worker: Some(worker),
+        socket,
+        upstream,
+    };
+    let (ok, shown, said) = w.vox(PERSON, &["room", "session", room, SESSION], None);
+    let interrupted = cuts.load(Ordering::SeqCst);
+    drop(relay);
+    assert!(
+        ok || interrupted == 0,
+        "PRODUCT: reading the Session failed after {interrupted} interrupted live replies; command said: {shown}{said}"
+    );
+    assert_eq!(interrupted, 2, "APPARATUS: the relay did not interrupt exactly two consumed Session prefixes; command said: {shown}{said}");
+    assert!(ok && shown.contains("echo follow-90"),
+        "PRODUCT: reading the Session after two interrupted live replies must show its last call, not a connection failure; command said: {shown}{said}");
+    println!("[proof] (5) after two interrupted live Session replies, the CLI read the last call");
+}
+
+/// A `vox room session` read that was not answered, judged (#1763): the exact refusal of a page
+/// torn by moving activity, only after the client's whole patience, cannot measure; any other
+/// refusal, or that one sooner, is the product's, quoted.
+fn refused(what: &str, began: Instant, ok: bool, plain: &str, err: &str) {
+    if ok {
+        return;
+    }
+    let moving = format!(
+        "vox: {}",
+        vox_core::error::Error::StreamRefused(vox_core::node::ipc::SESSION_ACTIVITY_CHANGED)
+    );
+    let waited = began.elapsed();
+    if err.lines().any(|line| line.trim() == moving)
+        && waited >= vox_core::node::ipc::SESSION_PAGE_PATIENCE
+    {
+        panic!(
+            "CANNOT MEASURE: `vox room session`, {what}, was refused as torn only after {waited:?} \
+             of moving activity, past the client's patience:\n{plain}{err}"
+        );
+    }
+    panic!(
+        "PRODUCT: `vox room session`, {what}, must be answered, not refused; it said:\n{plain}{err}"
     );
 }
 
@@ -1456,7 +1747,8 @@ fn waiting_ref(plain: &str, line: &str, flag: &str) -> Option<String> {
 ///    with `vox room session` as its operator (ADR-029 SC-2), trusting nobody but `person`. The
 ///    hook gives the approval; once the harness records it, `claude-a` (what the app reads) reads
 ///    "approved here" and `person` "answered in Vox by claude-a: approved", with no request waiting
-///    on either.
+///    on either. Before that, an own-node rejection larger than the node's 256 KiB frame is said
+///    as not sent, with that bound, and the request still waits (#1747).
 /// 6. a file sent in from the Session's own node: it lands whole on that node, where the Session
 ///    says (no tunnel runs from a node to itself, so it is copied from the share).
 /// 7. another node on the same daemon, through the own-node path: the test, as an attacker
@@ -1474,7 +1766,8 @@ fn waiting_ref(plain: &str, line: &str, flag: &str) -> Option<String> {
 /// request still waits. The own-node request served as whichever attached node
 /// holds the Session (not the one the connection is attached as) → arm 7's request is delivered.
 /// A renamed session's Session not renamed until its next message (the rename record dropped) →
-/// arm 8 reads the old name.
+/// arm 8 reads the old name. An own-node frame over the bound said as "may or may not have been
+/// delivered" → arm 5's oversized rejection is not told as not sent.
 #[test]
 #[ignore = "real binary; run in release"]
 fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
@@ -1659,6 +1952,35 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
     let e5 = serde_json::json!({ "command": "touch e5" });
     let hook = ask("toolu_5", "Bash", &e5);
     session_says("Bash: touch e5 — approve or reject?");
+    // #1747: an answer larger than the node's own frame is refused before a byte is written. It
+    // is said as not sent, with the bound, and the request stays waiting for the approval below.
+    let huge = "\"".repeat(140 << 10);
+    let (ok, out, err) = w.vox(
+        AGENT,
+        &[
+            "room", "session", &room, SESSION, "--reject", "toolu_5", &huge,
+        ],
+        None,
+    );
+    let said = format!("{out}{err}").trim().to_owned();
+    println!("[proof] 5. a 140 KiB --reject of toolu_5 from {AGENT}: {said}");
+    assert!(
+        !ok && said.contains("not sent to")
+            && said.contains(
+                "it is larger than this node's 256 KiB drive frame; nothing was sent, and the \
+                 request it answers was left as it was"
+            ),
+        "PRODUCT: arm 5: an own-node answer larger than the node's frame must be told as not \
+         sent, with the bound, leaving the request as it was; vox said {said:?}"
+    );
+    let (_, out, _) = w.vox(AGENT, &["room", "session", &room, SESSION, "--json"], None);
+    assert!(
+        out.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|l| l["ref"] == "toolu_5" && l["kind"] == "approval" && l["waiting"] == true),
+        "PRODUCT: arm 5: after the oversized answer was not sent, toolu_5 must still be waiting; \
+         {AGENT} read:\n{out}"
+    );
     let (ok, out, err) = w.vox(
         AGENT,
         &["room", "session", &room, SESSION, "--approve", "toolu_5"],

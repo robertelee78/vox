@@ -419,7 +419,7 @@ fn profile(sim: &Simulator) -> PathBuf {
 
 /// Put `bytes` as `name` in the simulator's On My iPhone storage, where the document picker finds
 /// it (apparatus): the Files app's local storage group.
-fn stage_in_files(sim: &Simulator, name: &str, bytes: &[u8]) {
+pub(super) fn stage_in_files(sim: &Simulator, name: &str, bytes: &[u8]) {
     let groups = simctl(&[
         "get_app_container",
         &sim.udid,
@@ -445,7 +445,7 @@ fn stage_in_files(sim: &Simulator, name: &str, bytes: &[u8]) {
 /// In the system's document picker, go to On My iPhone and pick the file whose name holds
 /// `stem`, as a person does. The picker is the system's: not reaching the file is CANNOT MEASURE,
 /// with the screen.
-fn pick(app: &mut PhoneApp, stem: &str, step: &str) {
+pub(super) fn pick(app: &mut PhoneApp, stem: &str, step: &str) {
     // The picker opens where it was last; Browse and On My iPhone lead to the local storage.
     for place in ["Browse", "On My iPhone"] {
         let answer = app.ask(
