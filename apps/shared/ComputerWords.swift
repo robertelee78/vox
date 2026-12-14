@@ -3,6 +3,20 @@
 // same `ComputerStatus` records (ADR-035 CT-9, CT-15, CT-18; ADR-057 IO-17).
 
 enum ComputerWords {
+    static let removalReadmitWarning = "Only the room creator can readmit an evicted member."
+    static let removalRejoinWarning = "This computer cannot be added back to this group. To put it in a group with any remaining computer again, both must leave and retire this group, then pair into a new group; computers that stay here will no longer share computer trust with them."
+
+    /// The consequence for one reviewed room, without trailing punctuation.
+    static func removalConsequence(_ row: ComputerRemovalRoom, keepRooms: Bool) -> String {
+        if keepRooms { return "keep membership" }
+        guard let command = row.commandNode else {
+            return "check membership and authority when this room opens"
+        }
+        return command == row.localNode
+            ? "evict from this room"
+            : "ask the creator or an admin to remove this member"
+    }
+
     /// Whether `application`'s member has applied the group's current policy, as last known when
     /// the status could not be read again (`reachable` false).
     static func application(_ application: ComputerApplication, state: String,
