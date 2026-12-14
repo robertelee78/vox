@@ -6892,7 +6892,11 @@ final class FirstRunProof: XCTestCase {
         // The preceding copy deliberately leaves an older reading position selected.
         // Use the public window control and scroll before attempting a three-body drag.
         ui.menuBars.menuBarItems["Window"].click()
-        self.tap(ui, Key.menuItem("Fill"), "Window › Fill")
+        let zoom = ui.menuBars.menuItems["Zoom"]
+        guard zoom.waitForExistence(timeout: 5), zoom.isEnabled else {
+            throw Apparatus("macOS Window › Zoom is unavailable; three-message copying could not be staged")
+        }
+        zoom.click()
         let multiCopyTimeline = ui.scrollViews.matching(identifier: "timeline").firstMatch
         guard multiCopyTimeline.exists else {
             throw Apparatus("cannot stage three-message copying: no timeline scroll view")
