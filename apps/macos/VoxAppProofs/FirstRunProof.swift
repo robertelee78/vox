@@ -6412,6 +6412,10 @@ final class FirstRunProof: XCTestCase {
 
     func testFirstRunUnlocksTheNodeAndQuitLeavesItReady() throws {
         let env = ProcessInfo.processInfo.environment
+        let selectedStep = env["VOX_PROOF_STEP"] ?? ""
+        guard selectedStep.isEmpty || selectedStep == "stopped-download" else {
+            throw Apparatus("unsupported first-run journey step: \(selectedStep)")
+        }
         guard let appPath = env["VOX_PROOF_APP"], let scratchPath = env["VOX_PROOF_SCRATCH"] else {
             throw Apparatus("VOX_PROOF_APP and VOX_PROOF_SCRATCH are set by scripts/app-proofs.sh")
         }
@@ -6465,7 +6469,7 @@ final class FirstRunProof: XCTestCase {
         // steps 1 to 5): what they leave is staged by `vox` instead (alice attached, the room
         // mission with bob in it, each trusting the other, carol made), and the app opens as
         // alice, its first run answered.
-        let from = Int(env["VOX_PROOF_FROM"] ?? "") ?? 1
+        let from = selectedStep == "stopped-download" ? 6 : Int(env["VOX_PROOF_FROM"] ?? "") ?? 1
         if from > 5 {
             try staged(vox, ["node", "create", "bob"], env: bobEnv)
             try staged(vox, ["node", "attach", "bob", "--passphrase-file", bobPass], env: voxEnv)
@@ -6539,6 +6543,83 @@ final class FirstRunProof: XCTestCase {
         ui.launchEnvironment["VOX_PROOF_ROSTER_GATE"] = rosterGate
         try launchVox(ui, appPath, env: ui.launchEnvironment, scratch: scratchPath)
 
+        // One on-demand leg, using the same staging, UI actions and assertions as the full journey.
+        func stoppedDownload() throws -> Bool {
+            let stoppedName = "stopped-download-1720.bin"
+            let stoppedFile = scratch.appendingPathComponent(stoppedName)
+            try stager.write(Data("a stopped Download offer".utf8), to: stoppedFile.path)
+            try staged(vox, ["share", "--node", "bob", room, stoppedFile.path, "--to", bobFp], env: bobSession)
+            guard words(ui, Key.id("file-addressed-" + stoppedName), timeout: 60,
+                        "the stopped-offer card must be shown before stopping it",
+                        until: { $0 == "Addressed to bob" }) != nil else { return false }
+            let offeredRows = try staged(vox, ["room", "read", "--node", "alice", room, "--json"], env: voxEnv)
+            var stoppedEntry: String?, stoppedTag: String?
+            for line in offeredRows.split(separator: "\n") {
+                guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      row["author"] as? String == bobFp,
+                      let text = row["text"] as? String,
+                      let offer = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                      offer["type"] as? String == "file", let fields = offer["data"] as? [String: Any],
+                      fields["name"] as? String == stoppedName else { continue }
+                stoppedEntry = row["entry_hash"] as? String
+                stoppedTag = fields["tag"] as? String
+                break
+            }
+            guard let stoppedEntry, let stoppedTag else {
+                throw Apparatus("the exact stopped Download announcement was not staged in the room")
+            }
+            try staged(vox, ["share", "stop", "--node", "bob", room, stoppedTag], env: bobSession)
+            guard tap(ui, Key.id("file-download-" + stoppedName), "Download the stopped offer") else { return false }
+            let failureUntil = Date().addingTimeInterval(90)
+            let statePath = URL(fileURLWithPath: data)
+                .appendingPathComponent("nodes/alice/pulls/states/\(stoppedEntry).json").path
+            var recordedReason: String?, displayedReason: String?
+            repeat {
+                if ui.state == .notRunning { throw Product("Vox ended while Download was pending") }
+                if locate(ui, Key.id("quick-look-" + stoppedName)) != nil {
+                    throw Product("Download kept a file after its sharer stopped the offer")
+                }
+                let saved = stager.run(["/bin/cat", statePath], env: [:])
+                if saved.status == 0,
+                   let record = try? JSONSerialization.jsonObject(with: Data(saved.out.utf8)) as? [String: Any],
+                   let state = record["state"] as? [String: Any],
+                   let failure = state["Failed"] as? [String: Any] {
+                    recordedReason = failure["why"] as? String
+                }
+                if let failed = locate(ui, Key.showing("Not pulled: ")), let snapshot = try? failed.snapshot() {
+                    displayedReason = snapshotShown(snapshot)
+                }
+                if recordedReason != nil && displayedReason != nil { break }
+                Thread.sleep(forTimeInterval: 0.25)
+            } while Date() < failureUntil
+            guard let recordedReason, let displayedReason else {
+                keepTree(ui, "the stopped Download's final error was not observed")
+                throw Apparatus("CANNOT MEASURE: Download has no observed final failure card and saved reason")
+            }
+            let lower = recordedReason.lowercased()
+            XCTAssertTrue(recordedReason.contains(stoppedName) && recordedReason.contains("bob")
+                          && recordedReason.contains("refused to serve it to this node")
+                          && recordedReason.contains("may be gone") && !lower.contains("reset by peer")
+                          && !lower.contains("os error") && !lower.contains("is gone"),
+                          "PRODUCT: stopped Download must name Bob's refusal and its uncertainty, not the socket: \(recordedReason)")
+            // The card's existing sentence presentation changes only its leading case/final mark.
+            let cardWords = displayedReason.trimmingCharacters(in: .punctuationCharacters).lowercased()
+            let savedWords = ("Not pulled: " + recordedReason).trimmingCharacters(in: .punctuationCharacters).lowercased()
+            XCTAssertEqual(cardWords, savedWords,
+                           "PRODUCT: the Download failure card must carry the node's saved reason word for word: \(displayedReason)")
+            print("[proof] stopped Download: \(displayedReason); saved reason: \(recordedReason)")
+            return true
+        }
+
+        func openBobSession() throws {
+            let opened = run(vox, ["agent", "hook", "--node", "bob", "--room", room, "--format", "text"],
+                             env: voxEnv.merging(["CLAUDE_CODE_ENTRYPOINT": "cli"]) { $1 },
+                             input: "{\"session_id\":\"bob-proof\",\"hook_event_name\":\"UserPromptSubmit\",\"cwd\":\"/tmp\",\"transcript_path\":\"/tmp/t.jsonl\",\"prompt\":\"notify alice\"}")
+            guard opened.status == 0 else {
+                throw Apparatus("bob's Claude Code hook, to open the sender Session, exited \(opened.status): \(opened.out)")
+            }
+        }
+
         if from > 5 {
             // The app attaches alice itself, her passphrase typed, as in step 2.
             let field = Key.id("passphrase")
@@ -6547,6 +6628,13 @@ final class FirstRunProof: XCTestCase {
             tap(ui, Key.id("attach"), "Attach")
             present(ui, Key.id("attached"), timeout: 60, "the app, its first run answered, must open attached as alice")
             listed = run(vox, ["node", "list"], env: voxEnv).out
+            try openBobSession()
+            if selectedStep == "stopped-download" {
+                print("SELECTED PROOF STEP: stopped-download; other journey claims NOT RUN")
+                guard tap(ui, Key.showing("mission"), "open the staged mission room") else { return }
+                guard try stoppedDownload() else { return }
+                return
+            }
         } else {
         // (1) First run: the login item is asked about once, and declined here (approving it is
         // the manual check manual.login_item); then the one node is asked for, and a wrong
@@ -6670,12 +6758,7 @@ final class FirstRunProof: XCTestCase {
         tap(ui, Key.menuItem("Keyring"), "View > Keyring")
         // Bob's addressed post comes from an agent Session. Open it through the same first-turn
         // hook a real Claude Code session runs; a VOX_SESSION marker alone is not registration.
-        let bobOpened = run(vox, ["agent", "hook", "--node", "bob", "--room", room, "--format", "text"],
-                            env: voxEnv.merging(["CLAUDE_CODE_ENTRYPOINT": "cli"]) { $1 },
-                            input: "{\"session_id\":\"bob-proof\",\"hook_event_name\":\"UserPromptSubmit\",\"cwd\":\"/tmp\",\"transcript_path\":\"/tmp/t.jsonl\",\"prompt\":\"notify alice\"}")
-        guard bobOpened.status == 0 else {
-            throw Apparatus("bob's Claude Code hook, to open the notification sender Session, exited \(bobOpened.status): \(bobOpened.out)")
-        }
+        try openBobSession()
         try staged(vox, ["room", "post", "--node", "bob", "--to", aliceFp, room, "NEEDS-YOU"],
                    env: bobSession)
         // One list of rooms, no headings (the decider, v0.4.3): mission's row says it needs
@@ -7576,6 +7659,7 @@ final class FirstRunProof: XCTestCase {
         // Her grouped fingerprint, selected and copied, as a person copies it to compare (v0.4.1).
         let copiedFp = selectAndCopy(ui, Key.id("keyring-fingerprint-carol"), "carol's grouped fingerprint")
         if copiedFp.filter({ !$0.isWhitespace }) != carolFp {
+            keepTree(ui, "carol's grouped fingerprint did not copy")
             XCTFail("PRODUCT: carol's grouped fingerprint, selected by dragging across it and copied with ⌘C, must put her fingerprint \(carolFp) on the pasteboard; it holds \(copiedFp.debugDescription)")
         }
         let trustList = run(vox, ["trust", "list", "--node", "alice"], env: voxEnv).out
@@ -7969,9 +8053,13 @@ final class FirstRunProof: XCTestCase {
               until: { $0.hasSuffix(" unread") })
         XCTAssertLessThanOrEqual(el(ui, unreadLine).frame.maxY, el(ui, needsTime).frame.minY,
                                  "PRODUCT: the unread line must sit above UNREAD-579, which alice had not read; the line is at \(el(ui, unreadLine).frame), UNREAD-579's time at \(el(ui, needsTime).frame)")
+        // General lays out rows lazily. Realize the day's start before reading its divider.
+        ui.typeKey("t", modifierFlags: [.command, .control])
+        ui.typeKey(.home, modifierFlags: [])
         let today = Key.id("day-\(Self.dayKey(Date()))")
         words(ui, today, timeout: 10, "today's messages must sit under a \"Today\" divider",
               until: { $0 == "Today" })
+        ui.typeKey(.end, modifierFlags: [])
         print("[proof] times: UNREAD-579 at \(needsAt.formatted(.dateTime.hour().minute())), under the unread line and \"Today\"")
 
         // (5c) A message from another day sits under that day's divider. Dora is a node of a
@@ -8261,6 +8349,9 @@ final class FirstRunProof: XCTestCase {
             .split(separator: " ").first.map(String.init) ?? ""
         XCTAssertTrue(!ownWant.isEmpty && ownGot == ownWant,
                       "PRODUCT: the file Download pulled must be bob's, byte for byte, in alice's files (D5): want \(ownWant), \(aliceCopy.path) has \(ownGot.isEmpty ? "nothing" : ownGot)")
+        // #1720: the same Download path must show the node's refusal, not its reset socket.
+        guard try stoppedDownload() else { return }
+
 
         // (7) The lanes view was removed (ADR-029 Sessions replace it; ADR-028 W-3 withdrawn).
 
@@ -10236,6 +10327,8 @@ final class FirstRunProof: XCTestCase {
     private func selectAndCopy(_ ui: XCUIApplication, _ e: XCUIElement, _ what: String,
                                file: StaticString = #filePath, line: UInt = #line) -> String {
         if !inView(ui, e) { scrollTo(ui, e) }
+        // A static Text needs keyboard focus before its first drag starts a selection.
+        e.click()
         return copiedBy(ui, {
             // From just inside its first character to just inside its last, on its first line and
             // its last if it wraps: the whole of it.

@@ -23,11 +23,12 @@
 //!    as one `file` message by the phone, and its `vox room get` pulls the same bytes. Apparatus:
 //!    the file is put in the simulator's On My iPhone storage (the Files app's local storage
 //!    group) before the picker opens, as a person would have saved it there.
-//! 4. **A refused pull says why, in the node's words** (E-7): the daemon shares a file addressed to
-//!    itself, then stops sharing it (`vox share stop`); the person taps Download and the card says
-//!    "Not pulled: " and, word for word as a sentence, the reason the phone's node gave, as the
-//!    node recorded the failed pull in its profile (apparatus: read through the app container).
-//!    What that reason says is the node's: it is the core's to make truthful, not this leg's.
+//! 4. **A refused pull says why, in the node's words** (E-7; ADR-020 11.8): the daemon shares a
+//!    file addressed to itself, then stops sharing it (`vox share stop`); the person taps Download
+//!    and the card says "Not pulled: " and, word for word as a sentence, the reason the phone's
+//!    node gave, as the node recorded the failed pull in its profile (apparatus: read through the
+//!    app container). That reason names the file and studio's refusal to serve it to this node,
+//!    and that the offer may be gone, never the transfer's socket error.
 //!
 //! 5. **A card for any announced size** (ADR-028 F-1): the daemon posts a file announcement whose
 //!    size is the largest a share can announce (`u64::MAX`), as `vox room post` posts any
@@ -57,14 +58,11 @@
 //!
 //! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) Download says the file
 //! pulled without asking the node, so the app's files hold no copy; (2) the viewer draws a 320
-//! pixel crop of the copy; (3) Share posts nothing; (4) the card drops the node's reason; (5) the
+//! pixel crop of the copy; (3) Share posts nothing; (4) the card drops the node's reason, and,
+//! apart, the node's pull returns its transfer's socket error, not the sharer's refusal; (5) the
 //! size is converted to `Int64` unchecked; (6) the thread passes its cards no pull state; (7) the
 //! card leaves out who pulled it; (8) the image bounds are raised to 8192 pixels a side and 64
 //! million in all.
-//!
-//! Known (reported for its owner, not this leg's): for a share its sharer stopped, the phone's
-//! node gives the transfer's socket error ("reading the reply: Connection reset by peer") where
-//! ADR-020 11.8 asks for the sharer's refusal.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -322,6 +320,26 @@ pub fn a_person_shares_and_opens_files(
     // What the phone's node said when it refused, as it recorded the failed pull in its profile
     // (apparatus: read through the app container): the card must say it, as a sentence.
     let why = node_said(sim, &entry);
+    // ADR-020 11.8: a late collector is told the offer may be gone, by the sharer's refusal; the
+    // phrases are the node's one sentence for a refusal, which `vox room get` prints too.
+    let lower = why.to_lowercase();
+    assert!(
+        why.contains("withdrawn.txt")
+            && why.contains("studio refused to serve it to this node")
+            && why.contains("may be gone")
+            && ![
+                "reset by peer",
+                "os error",
+                "reading the reply",
+                "is gone",
+                "share it again",
+            ]
+            .iter()
+            .any(|w| lower.contains(w)),
+        "PRODUCT (4): the phone's node must say studio refused to serve withdrawn.txt to it and \
+         that the offer may be gone, not the transfer's socket error or a categorical gone offer: \
+         it said {why:?}"
+    );
     let want = format!("Not pulled: {}", as_sentence(&why));
     assert!(
         seen == format!("file-retry-{entry}") && state == want,
