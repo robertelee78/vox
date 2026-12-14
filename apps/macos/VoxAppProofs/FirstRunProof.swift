@@ -7300,6 +7300,7 @@ final class FirstRunProof: XCTestCase {
         // Her grouped fingerprint, selected and copied, as a person copies it to compare (v0.4.1).
         let copiedFp = selectAndCopy(ui, Key.id("keyring-fingerprint-carol"), "carol's grouped fingerprint")
         if copiedFp.filter({ !$0.isWhitespace }) != carolFp {
+            keepTree(ui, "carol's grouped fingerprint did not copy")
             XCTFail("PRODUCT: carol's grouped fingerprint, selected by dragging across it and copied with ⌘C, must put her fingerprint \(carolFp) on the pasteboard; it holds \(copiedFp.debugDescription)")
         }
         let trustList = run(vox, ["trust", "list", "--node", "alice"], env: voxEnv).out
@@ -9884,6 +9885,8 @@ final class FirstRunProof: XCTestCase {
     private func selectAndCopy(_ ui: XCUIApplication, _ e: XCUIElement, _ what: String,
                                file: StaticString = #filePath, line: UInt = #line) -> String {
         if !inView(ui, e) { scrollTo(ui, e) }
+        // A static Text needs keyboard focus before its first drag starts a selection.
+        e.click()
         return copiedBy(ui, {
             // From just inside its first character to just inside its last, on its first line and
             // its last if it wraps: the whole of it.
