@@ -53,10 +53,10 @@
 //    to alice posts one local notification, titled with the room, saying who wrote to her, and
 //    never the message's text. Preconditions, not the proof's to arrange: Vox allowed to notify
 //    (the app says "notifications off" otherwise, an APPARATUS red) and no Focus on.
-// 9. Keys (ADR-014 M-20, #446): with quiet rooms aaa and bbb and mission needing alice, ⌘J from
-//    aaa goes to mission, not to bbb, the next room in the sidebar's order; To: bob ticked in
-//    mission is not carried into aaa; NEEDS-YOU-9, shown in mission and left at once, is recorded
-//    read in mission; ⌘⇧C on a selected service card copies its canonical address. The services
+// 9. Keys (ADR-014 M-20, #446): with quiet rooms aaa and bbb and mission listed first, ⌘1 opens
+//    mission; Focus Timeline and End show its newest message. To: bob ticked in mission is not
+//    carried into aaa; NEEDS-YOU-9, shown in mission and left at once, is recorded read there;
+//    ⌘⇧C on a selected service card copies its canonical address. The services
 //    view (⌘⇧S, M-17, #444) lists bob's share; its forward command, copied (canonical) and run,
 //    reaches bob's service; a service listening here, shared from the view in one step after it
 //    says bob can reach it, is reached by bob through his own `vox service list`.
@@ -120,8 +120,8 @@
 // services view's Copy: (9) goes red. Remove untrusts at once, saying nothing
 // first: (5) goes red. The note is posted as a message
 // of its own: (6) goes red.
-// A notification that carries the message's text: (8) goes red. ⌘J bound to the next room in
-// the sidebar's order: (9) goes red. The decision record oldest first: (10) goes red.
+// A notification that carries the message's text: (8) goes red. A numbered-room shortcut opening
+// another sidebar row: (9) goes red. The decision record oldest first: (10) goes red.
 // Untrust that leaves a member's live sessions running: (11) goes red. An app that counts
 // nothing from before it opened (no seeding from VoxClient.unread): (13) goes red. ↑/↓ that do not
 // move the selection, or Space and Return that open nothing: (14) goes red.
@@ -8417,7 +8417,7 @@ final class FirstRunProof: XCTestCase {
         // Mission taller than its timeline, so it can be scrolled up from its newest line below:
         // lines of alice's own, which are never unread.
         for n in 1...16 {
-            try staged(vox, ["room", "post", "--node", "alice", room, "FILL-\(n)"], env: voxEnv)
+            try staged(vox, ["room", "post", "--node", "alice", room, "FILL-\(n)-KEYS"], env: voxEnv)
         }
         tap(ui, aaa, "aaa in the sidebar", premise: inRoom(vox, voxEnv, "aaa"))
         try staged(vox, ["room", "post", "--node", "bob", "--to", aliceFp, room, "NEEDS-YOU-9"],
@@ -8434,11 +8434,15 @@ final class FirstRunProof: XCTestCase {
             .allElementsBoundByIndex.filter { $0.frame.width > 0 }.sorted { $0.frame.minY < $1.frame.minY }
         XCTAssertEqual(roomRows.first?.identifier, "room-mission",
                        "PRODUCT: the room with the newest message, mission, must be listed first (v0.4.3); the rows are \(roomRows.map(\.identifier))")
-        ui.typeKey("j", modifierFlags: .command)
-        // A message's text is a Text: its words are its accessibility value.
-        let landed = Key.showing("NEEDS-YOU-9")
+        ui.typeKey("1", modifierFlags: .command)
+        guard words(ui, Key.id("room-tab-name"), timeout: 15,
+                    "⌘1 from aaa must open mission, the first room in the sidebar",
+                    until: { $0 == "mission" }) != nil else { return }
+        ui.typeKey("t", modifierFlags: [.command, .control])
+        ui.typeKey(.end, modifierFlags: [])
+        let landed = Key.timelineRow("bob: NEEDS-YOU-9")
         present(ui, landed, timeout: 15,
-                "⌘J from room aaa must open mission, the room that needs alice, with its message NEEDS-YOU-9")
+                "Focus Timeline and End in mission must show bob's newest message NEEDS-YOU-9")
         // Shown means in the timeline's visible part by the app's own rule (half the row or more
         // inside the timeline), not hittable: a lazy timeline builds rows past its visible edge,
         // and one there is hittable while the app has not seen it (93b123e6f: L3288 green, L3313
@@ -8447,16 +8451,16 @@ final class FirstRunProof: XCTestCase {
         while Date() < inViewUntil && !halfInTimeline(ui, landed) { Thread.sleep(forTimeInterval: 0.2) }
         if !halfInTimeline(ui, landed) {
             keepTree(ui, "NEEDS-YOU-9 was not in view")
-            XCTFail("PRODUCT: ⌘J must open mission with its newest message, NEEDS-YOU-9, in view; it is in the timeline but not on screen")
+            XCTFail("PRODUCT: Focus Timeline and End in mission must show its newest message, NEEDS-YOU-9, in view; its timeline row is not on screen")
         }
         // Scrolled up by the person with a mouse wheel, the timeline stays where they put it: the
         // newest line is not pulled back into view. Premise: mission is taller than its timeline
         // (its first filler line is out of view at its newest line).
         let timelineView = el(ui, Key.id("timeline"))
         var newestAfterExplicit = landed
-        if halfInTimeline(ui, Key.showing("FILL-1")) {
+        if halfInTimeline(ui, Key.timelineRow("you: FILL-1-KEYS")) {
             keepTree(ui, "mission fit its timeline")
-            XCTFail("APPARATUS: mission's lines all fit in its timeline (FILL-1 in view with NEEDS-YOU-9), so scrolling up cannot be told from not scrolling")
+            XCTFail("APPARATUS: mission's lines all fit in its timeline (FILL-1-KEYS in view with NEEDS-YOU-9), so scrolling up cannot be told from not scrolling")
         } else {
             // Premise: the scroll moved the timeline: within 0.5 s NEEDS-YOU-9 has gone down by
             // more than 20 pt, or out of the lazy timeline altogether.
@@ -8498,7 +8502,7 @@ final class FirstRunProof: XCTestCase {
                 while Date() < badgeUntil && locate(ui, badge) == nil {
                     Thread.sleep(forTimeInterval: 0.2)
                 }
-                let explicitRow = locateEverywhere(ui, Key.showing(explicit))
+                let explicitRow = locateEverywhere(ui, Key.timelineRow("bob: \(explicit)"))
                 let visiblePart = explicitRow?.frame.intersection(timelineView.frame)
                 guard locate(ui, badge) != nil,
                       visiblePart == nil || visiblePart!.isNull || visiblePart!.height <= 0 else {
@@ -8540,20 +8544,20 @@ final class FirstRunProof: XCTestCase {
                 tap(ui, aaa, "aaa after explicit marking", premise: inRoom(vox, voxEnv, "aaa"))
                 tap(ui, Key.id("room-mission"), "mission after explicit marking",
                     premise: inRoom(vox, voxEnv, "mission"))
-                present(ui, Key.showing(explicit), timeout: 15,
+                present(ui, Key.timelineRow("bob: \(explicit)"), timeout: 15,
                         "returning to mission must retain its explicitly acknowledged message")
                 XCTAssertNil(locate(ui, badge),
                              "PRODUCT: explicit Mark as Read must remain cleared after leaving and returning to mission")
                 timelineView.scroll(byDeltaX: 0, deltaY: 600)
                 let awayUntil = Date().addingTimeInterval(10)
-                while Date() < awayUntil && halfInTimeline(ui, Key.showing(explicit)) {
+                while Date() < awayUntil && halfInTimeline(ui, Key.timelineRow("bob: \(explicit)")) {
                     Thread.sleep(forTimeInterval: 0.2)
                 }
-                guard !halfInTimeline(ui, Key.showing(explicit)) else {
+                guard !halfInTimeline(ui, Key.timelineRow("bob: \(explicit)")) else {
                     throw Apparatus("timeline did not scroll away before staging later unread activity")
                 }
                 let laterUnread = "UNREAD-AFTER-EXPLICIT-\(UUID().uuidString)"
-                newestAfterExplicit = Key.showing(laterUnread)
+                newestAfterExplicit = Key.timelineRow("bob: \(laterUnread)")
                 try staged(vox, ["room", "post", "--node", "bob", "--to", aliceFp, room,
                                  laterUnread], env: bobSession)
                 present(ui, badge, timeout: 60,
@@ -8663,7 +8667,7 @@ final class FirstRunProof: XCTestCase {
         forward.waitUntilExit()
         XCTAssertEqual(through, "THROUGH-THE-COPY\n",
                        "PRODUCT: a forward to the copied address \(copied), bound at \(bound), must carry bytes to bob's service and back")
-        print("[proof] ⌘J opened mission; ⌘⇧C copied \(copied)")
+        print("[proof] ⌘1 opened mission; Focus Timeline and End showed its newest message; ⌘⇧C copied \(copied)")
 
         // The services view (⌘⇧S, ADR-014 M-17, #444): bob's web share with its commands, the
         // readable address shown and the canonical one copied; the forward command, copied and
