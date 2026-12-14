@@ -5541,20 +5541,201 @@ fn computer_removal_resumes_its_saved_room_choices_after_restart() {
 }
 
 /// RG-8: the interactive question is asked once, and keeping rooms never restores offers.
+/// CJ-10's scope check (#1767), each staged between the question and its `y`: beta removed from
+/// the reviewed room and readmitted (the same node, a new membership), beta leaving the room and
+/// joining it again, alpha's admin authority in
+/// another reviewed room taken back, a second node of the removed computer admitted to a room the
+/// review did not list, and gamma admitted to the reviewed room are each refused in
+/// CJ-10's words with nothing removed; a service shared there instead changes no membership and
+/// no authority, so the removal goes through on the first answer.
 #[cfg(feature = "optional-proofs")]
 #[test]
 #[ignore = "two paired computers; release with test-knobs,optional-proofs"]
 fn computer_removal_keeps_rooms_without_offering_removed_nodes() {
     let mut journey = RoomTrustJourney::new(false);
-    let (ok, out, question) = journey.a.run(
-        &["computer", "remove", &journey.beta_computer, "--keep-rooms"],
-        "y\n",
+    let remove = ["computer", "remove", &journey.beta_computer, "--keep-rooms"];
+    // Staging the product must carry out: its refusal is the product's (staging).
+    let staged = |account: &Account, args: &[&str]| {
+        let (ok, out, err) = account.run(args, "");
+        assert!(
+            ok,
+            "PRODUCT (staging): `vox {}` failed: {out}{err}",
+            args.join(" ")
+        );
+        out
+    };
+    let roster = |room: &str| staged(&journey.a, &["room", "roster", room, "--node", "alpha"]);
+    let settled = |what: &str, done: &dyn Fn() -> bool| {
+        assert!(
+            wait_until(RETURN_WITHIN, done),
+            "CANNOT MEASURE: within {RETURN_WITHIN:?} {what}"
+        );
+    };
+    let refused = |case: &str, between: &dyn Fn()| {
+        let (ok, out, said) = remove_answered_after(&journey.a, &remove, between);
+        println!("[proof] #1767 {case} between question and answer: {out}{said}");
+        assert!(
+            !ok && said.contains("the rooms changed since you reviewed them; review again"),
+            "PRODUCT: {case} between the question and its answer must be refused as a changed \
+             scope: {out}{said}"
+        );
+        let status = computer(&journey.a, &["status"]);
+        assert!(
+            status["removals"].as_array().is_none_or(Vec::is_empty),
+            "PRODUCT: a removal refused for a changed scope ({case}) saved a removal: {status}"
+        );
+    };
+    let alpha = staged(&journey.a, &["id", "--node", "alpha"])
+        .trim()
+        .to_owned();
+    let gamma_room = make_room(&journey.c, "gamma");
+    let gamma_link = removal_link(&journey.c, "gamma", &gamma_room);
+    removal_join(&journey.a, "alpha", &gamma_link);
+    removal_join(&journey.b, "beta", &gamma_link);
+    let admins = |room: &str| {
+        staged(
+            &journey.a,
+            &["room", "admin", "list", room, "--node", "alpha"],
+        )
+    };
+    staged(
+        &journey.c,
+        &[
+            "room",
+            "admin",
+            "add",
+            &gamma_room,
+            &alpha,
+            "--node",
+            "gamma",
+        ],
     );
+    settled(
+        "alpha did not read its admin authority in gamma's room",
+        &|| admins(&gamma_room).contains(&alpha),
+    );
+    refused("alpha's admin authority taken back", &|| {
+        staged(
+            &journey.c,
+            &[
+                "room",
+                "admin",
+                "remove",
+                &gamma_room,
+                &alpha,
+                "--node",
+                "gamma",
+            ],
+        );
+        settled("alpha did not read its admin authority taken back", &|| {
+            !admins(&gamma_room).contains(&alpha)
+        });
+    });
+    refused("beta removed from the room and readmitted", &|| {
+        let room = journey.room.as_str();
+        staged(
+            &journey.a,
+            &[
+                "room",
+                "remove-member",
+                room,
+                &journey.beta,
+                "--node",
+                "alpha",
+            ],
+        );
+        settled("alpha did not read beta's removal", &|| {
+            !roster(room).contains(&journey.beta)
+        });
+        staged(
+            &journey.a,
+            &[
+                "room",
+                "readmit-member",
+                room,
+                &journey.beta,
+                "--node",
+                "alpha",
+            ],
+        );
+        removal_join(&journey.b, "beta", &journey.link);
+        settled("alpha did not read beta's readmission", &|| {
+            roster(room).contains(&journey.beta)
+        });
+    });
+    refused("beta left the room and joined it again", &|| {
+        let room = journey.room.as_str();
+        staged(&journey.b, &["room", "leave", room, "--node", "beta"]);
+        settled("alpha did not read beta's leave", &|| {
+            !roster(room).contains(&journey.beta)
+        });
+        removal_join(&journey.b, "beta", &journey.link);
+        settled("alpha did not read beta's return", &|| {
+            roster(room).contains(&journey.beta)
+        });
+    });
+    // A second node of the computer under removal, in no reviewed room yet.
+    let beta2 = journey.b.make_node("beta2");
+    staged(
+        &journey.b,
+        &["node", "unlock", "beta2", "--passphrase-file", "-"],
+    );
+    settled(
+        "alpha did not list beta2 among the removed computer's nodes",
+        &|| {
+            computer(&journey.a, &["status"])["nodes"]
+                .as_array()
+                .is_some_and(|nodes| {
+                    nodes.iter().any(|n| {
+                        n["fingerprint"] == beta2.as_str()
+                            && n["computer"] == journey.beta_computer.as_str()
+                    })
+                })
+        },
+    );
+    let healthy_link = removal_link(&journey.a, "alpha", &journey.healthy);
+    refused("beta2 admitted to a room the review did not list", &|| {
+        removal_join(&journey.b, "beta2", &healthy_link);
+        settled("alpha did not read beta2's admission", &|| {
+            roster(&journey.healthy).contains(&beta2)
+        });
+    });
+    refused("gamma admitted to the room", &|| {
+        let before = roster(&journey.room);
+        removal_join(&journey.c, "gamma", &journey.link);
+        settled("alpha did not read gamma's admission", &|| {
+            roster(&journey.room) != before
+        });
+    });
+    let (ok, out, question) = remove_answered_after(&journey.a, &remove, || {
+        let room = journey.room.as_str();
+        staged(
+            &journey.a,
+            &[
+                "service",
+                "add",
+                room,
+                "rg1767",
+                "127.0.0.1:9",
+                "--node",
+                "alpha",
+            ],
+        );
+        settled(
+            "alpha did not list the service it shared in the removal room",
+            &|| {
+                staged(&journey.a, &["service", "list", room, "--node", "alpha"]).contains("rg1767")
+            },
+        );
+    });
+    println!("[proof] #1767 a service shared between question and answer: {out}{question}");
     assert!(
         ok && question.matches("[y/N]").count() == 1
             && question.contains(&journey.beta)
             && question.contains("keep membership"),
-        "PRODUCT: removal did not ask once with the reviewed node and room choice: {out}{question}"
+        "PRODUCT: removal did not ask once with the reviewed node and room choice, or a service \
+         shared between the question and its answer (no membership or authority changed) \
+         refused it: {out}{question}"
     );
     assert!(
         wait_until(CHANGE_SHOWN_WITHIN, || grant_words(
@@ -5587,6 +5768,81 @@ fn computer_removal_keeps_rooms_without_offering_removed_nodes() {
         ok && !offers.contains(&journey.beta),
         "PRODUCT: removed computer's node offered despite --keep-rooms: {offers}{err}"
     );
+}
+
+/// `vox args` answered as a person answers its question: `between` runs once the `[y/N]`
+/// question is on the terminal, then `y` is typed. Whether it succeeded, its output, and all
+/// it printed to the terminal, the question included.
+#[cfg(feature = "optional-proofs")]
+fn remove_answered_after(
+    account: &Account,
+    args: &[&str],
+    between: impl FnOnce(),
+) -> (bool, String, String) {
+    let mut child = account
+        .cmd(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("APPARATUS: spawn vox {args:?}: {e}"));
+    let mut stderr = child
+        .stderr
+        .take()
+        .expect("APPARATUS: the command's terminal");
+    let (tx, said) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut question = Vec::new();
+    let deadline = Instant::now() + ACTOR_WITHIN;
+    while !String::from_utf8_lossy(&question).contains("[y/N]") {
+        match said.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => question.extend(chunk),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let out = child
+                    .wait_with_output()
+                    .expect("APPARATUS: the command's end");
+                panic!(
+                    "PRODUCT: `vox {}` ended without asking its question: {}{}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&question)
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                panic!(
+                    "CANNOT MEASURE: `vox {}` asked no question within {ACTOR_WITHIN:?}; it \
+                     printed: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&question)
+                );
+            }
+        }
+    }
+    between();
+    child
+        .stdin
+        .take()
+        .expect("APPARATUS: the command's input")
+        .write_all(b"y\n")
+        .expect("APPARATUS: answer the question");
+    let out = child
+        .wait_with_output()
+        .expect("APPARATUS: the command's end");
+    reader.join().expect("APPARATUS: the terminal reader");
+    question.extend(said.try_iter().flatten());
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&question).into_owned(),
+    )
 }
 
 #[cfg(feature = "optional-proofs")]

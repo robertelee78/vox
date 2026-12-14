@@ -54,8 +54,11 @@
 //! Attribution: the app ending, a refusal or a wrong value on its screen is PRODUCT. Session A's tab
 //! not shown in staging is CANNOT MEASURE, and its message quotes what a person could read then:
 //! the tab row's sentence (the node's refusal or catching-up words), the room screen's notes and
-//! every label on the screen, and the daemon's own `vox room sessions --json`, all read after the
-//! wait ended, so nothing is read during it that the app's own reads do not. A wait the app
+//! every label on the screen, and the daemon's own `vox room sessions --json`; then the daemon's
+//! `vox status --json` row for the phone (connected, and what the daemon's key to it waits on), and
+//! whether the phone still hears the room (a daemon post made then is shown) and a room screen
+//! opened afresh shows the tab. All of it is read or done after the wait ended, so nothing is read
+//! during it that the app's own reads do not. A wait the app
 //! does not end within [`TIMEOUT`] with the app running is CANNOT MEASURE (ADR-018 §6), except
 //! where the app's own screen shows the node held what was waited for (claim 1's tab, when the
 //! request's own card is on the screen). A drive answered "retry when observation catches up" is
@@ -163,7 +166,7 @@ pub fn a_person_steers_a_session_from_the_phone(
             "CANNOT MEASURE (staging: Session A's tab): the app, running, did not show Session \
              A's tab within {}s. {}",
             TIMEOUT.as_secs(),
-            what_was_said(app, d, room)
+            what_was_said(app, d, "default", room, &full, phone_fp, &tab_a)
         );
     }
     app.tap(&tab_a, "staging: Session A's tab");
@@ -647,53 +650,194 @@ pub fn a_person_steers_a_session_from_the_phone(
     settled(app, "composer-field", "back in Rooms");
 }
 
-/// What a person could read when Session A's tab did not show: the tab row's sentence (the node's
+/// What a person could read when a Session's tab did not show: the tab row's sentence (the node's
 /// refusal or catching-up words), the room screen's notes and every label on the screen; and the
-/// daemon's own `vox room sessions --json` for the room. Read after the wait ended.
-fn what_was_said(app: &mut PhoneApp, d: &super::Daemon, room: &str) -> String {
+/// daemon's node `node`'s own `vox room sessions --json` for the room. Then what tells the node's
+/// side from the screen's: that node's `vox status --json` row for the phone (connected;
+/// `key_waits`, what its key to it waits on; `key_delivery_pending`), whether the phone shows a
+/// post that node makes then (the room still syncing), and whether the room screen, opened afresh
+/// from Rooms, shows the tab `tab_a` (its reads begun anew). Read and done after the wait ended.
+pub(super) fn what_was_said(
+    app: &mut PhoneApp,
+    d: &super::Daemon,
+    node: &str,
+    room: &str,
+    full: &str,
+    phone_fp: &str,
+    tab_a: &str,
+) -> String {
+    // Every reply here is evidence for the give-up's own verdict: a driver failure or an alert
+    // is recorded as text (`PhoneApp::probe`), never a verdict of its own.
+    let ok = |r: &Result<serde_json::Value, String>| r.as_ref().is_ok_and(|a| a["ok"] == true);
+    let text = |r: &Result<serde_json::Value, String>| match r {
+        Ok(a) if a["alerts"].as_array().is_some_and(|all| !all.is_empty()) => {
+            format!(
+                "{} (an alert on the screen: {})",
+                a["ok"] == true,
+                a["alerts"]
+            )
+        }
+        Ok(a) => format!("{}", a["ok"] == true),
+        Err(e) => format!("no answer: {e}"),
+    };
     let mut said = Vec::new();
     for id in ["session-tabs-said", "room-failure", "room-preparing"] {
-        let found = app.ask(serde_json::json!({ "do": "find", "id": id, "within": 0 }));
-        if found["ok"] == true {
-            said.push(format!("{id}: {}", found["label"]));
+        match app.probe(serde_json::json!({ "do": "find", "id": id, "within": 0 })) {
+            Ok(found) if found["ok"] == true => said.push(format!("{id}: {}", found["label"])),
+            Ok(_) => {}
+            Err(e) => said.push(format!("{id}: no answer: {e}")),
         }
     }
-    let folding = app.ask(serde_json::json!({ "do": "labeled",
+    let folding = app.probe(serde_json::json!({ "do": "labeled",
         "text": "Still folding the room's control entries", "within": 0 }));
-    if folding["ok"] == true {
-        said.push(format!("the room's note: {}", folding["label"]));
+    match &folding {
+        Ok(found) if found["ok"] == true => {
+            said.push(format!("the room's note: {}", found["label"]));
+        }
+        Ok(_) => {}
+        Err(e) => said.push(format!("the room's note: no answer: {e}")),
     }
-    let labels = app.ask(serde_json::json!({ "do": "labels" }));
-    let shown: Vec<String> = labels["shown"]
-        .as_array()
-        .map(|all| {
-            all.iter()
-                .map(|e| format!("{}={}", e["id"].as_str().unwrap_or(""), e["label"]))
-                .collect()
-        })
-        .unwrap_or_default();
-    let out = d
-        .command(&["room", "sessions", room, "--json"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("APPARATUS: could not run vox room sessions");
+    let shown = match app.probe(serde_json::json!({ "do": "labels" })) {
+        Ok(labels) => labels["shown"].as_array().map_or_else(
+            || labels.to_string(),
+            |all| {
+                all.iter()
+                    .map(|e| format!("{}={}", e["id"].as_str().unwrap_or(""), e["label"]))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            },
+        ),
+        Err(e) => format!("no answer: {e}"),
+    };
+    let listed = match bounded(d, &["room", "sessions", room, "--json", "--node", node]) {
+        Ok((status, out, err)) => format!("({status}): {} {}", out.trim(), err.trim()),
+        Err(e) => e,
+    };
+    let phone_row = match bounded(d, &["status", "--json", "--node", node]) {
+        Ok((status, out, err)) => serde_json::from_str::<serde_json::Value>(&out)
+            .ok()
+            .and_then(|s| {
+                s["rooms"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|r| r["members"].as_array())
+                    .flatten()
+                    .find(|m| m["id"].as_str() == Some(phone_fp))
+                    .cloned()
+            })
+            .map_or_else(
+                || format!("no row for the phone ({status}): {}", err.trim()),
+                |m| m.to_string(),
+            ),
+        Err(e) => e,
+    };
+    const MARK: &str = "MARK after the give-up";
+    let heard = match bounded(d, &["room", "post", room, MARK, "--node", node]) {
+        Ok((status, _, _)) if status.success() => {
+            let found =
+                app.probe(serde_json::json!({ "do": "labeled", "text": MARK, "within": 30 }));
+            format!("shown within 30 s: {}", text(&found))
+        }
+        Ok((status, _, err)) => format!("not posted ({status}): {}", err.trim()),
+        Err(e) => format!("not posted: {e}"),
+    };
+    let back = app.probe(serde_json::json!({ "do": "back", "within": 5 }));
+    let reopened = app.probe(
+        serde_json::json!({ "do": "tap", "id": format!("room-{full}"),
+        "within": 30 }),
+    );
+    let fresh = if ok(&reopened) {
+        let found = app.probe(serde_json::json!({ "do": "find", "id": tab_a, "within": 30 }));
+        format!("shows the tab within 30 s: {}", text(&found))
+    } else {
+        format!(
+            "not reached (back: {}; the room's row in Rooms tapped: {})",
+            text(&back),
+            text(&reopened)
+        )
+    };
     format!(
-        "The app said: {}. The daemon's `vox room sessions --json` ({}): {} {}. Every label on \
-         the screen: {}",
+        "The app said: {}. The daemon's `vox room sessions --json` {listed}. The daemon's \
+         `vox status --json` row for the phone: {phone_row}. A daemon post made after the wait \
+         ({MARK:?}), on the phone: {heard}. The room screen, opened afresh from Rooms, {fresh}. \
+         Every label on the screen at the give-up: {shown}",
         if said.is_empty() {
             "no tab-row sentence, no room note".to_owned()
         } else {
             said.join("; ")
-        },
-        out.status,
-        String::from_utf8_lossy(&out.stdout).trim(),
-        String::from_utf8_lossy(&out.stderr).trim(),
-        if shown.is_empty() {
-            labels.to_string()
-        } else {
-            shown.join(" | ")
         }
     )
+}
+
+/// How long one of the give-up's own `vox` calls may take.
+const GIVE_UP_CALL: Duration = Duration::from_secs(30);
+
+/// `vox args` on the daemon's profile, for a give-up's evidence: its exit status, stdout and
+/// stderr; or, not finished within [`GIVE_UP_CALL`] or not started, that as text (the call
+/// killed and reaped), never a panic of its own.
+fn bounded(
+    d: &super::Daemon,
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, String, String), String> {
+    use std::io::Read as _;
+    let shown = format!("`vox {}`", args.join(" "));
+    let mut child = d
+        .command(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{shown} not started: {e}"))?;
+    // Each pipe read on its own thread, collected with the same deadline: a process the call
+    // left holding a pipe open cannot hold the give-up.
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_string(&mut text);
+            }
+            let _ = tx.send(text);
+        });
+        rx
+    };
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let until = Instant::now() + GIVE_UP_CALL;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{shown} timed out after {} s",
+                    GIVE_UP_CALL.as_secs()
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{shown} could not be waited for: {e}"));
+            }
+        }
+    };
+    let rest = |rx: std::sync::mpsc::Receiver<String>| {
+        rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| "(its output not closed within the bound)".to_owned())
+    };
+    Ok((status, rest(out), rest(err)))
 }
 
 /// (10) The Bash step's Details, on the page that holds the Session's opening. Its button saying
@@ -799,7 +943,12 @@ fn outcome(app: &mut PhoneApp, id: &str, step: &str) -> (String, String) {
 /// typed as the reason; or `words` typed as the answer and sent. A refusal saying the session's
 /// node has not yet read the request ("retry when observation catches up") is tapped again; still
 /// so at the bound, or an outcome not known, is CANNOT MEASURE. What the app said.
-fn answer(app: &mut PhoneApp, reference: &str, act: &str, words: Option<&str>) -> (String, String) {
+pub(super) fn answer(
+    app: &mut PhoneApp,
+    reference: &str,
+    act: &str,
+    words: Option<&str>,
+) -> (String, String) {
     let step = format!("({act}) {reference}");
     match (act, words) {
         ("reject", Some(why)) => app.type_in(&format!("request-why-{reference}"), why, &step),

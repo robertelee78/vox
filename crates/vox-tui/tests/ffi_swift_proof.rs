@@ -6082,6 +6082,18 @@ struct PhoneApp {
     log: PathBuf,
 }
 
+/// Where one request to the driver failed ([`PhoneApp::exchange`]).
+enum Exchange {
+    /// No driver connected.
+    NotConnected,
+    /// Its read bound could not be set.
+    Bound(std::io::Error),
+    /// The request could not be written: the driver is gone.
+    Write(std::io::Error),
+    /// No answer was read within the bound.
+    Read(std::io::Error),
+}
+
 impl PhoneApp {
     fn drive(xctestrun: &Path, sim: &Simulator, log: &Path) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -6162,20 +6174,34 @@ impl PhoneApp {
         }
     }
 
-    /// One request to the driver, and its answer. An answer with an alert on the screen is
-    /// PRODUCT: the app shows none in v0.5.0, and asks for no permission (ADR-057 IO-10).
-    fn ask(&mut self, request: serde_json::Value) -> serde_json::Value {
+    /// Send `request` to the driver and read its one-line answer into `line`: how many bytes were
+    /// read (0: the driver closed its end), or where it failed.
+    fn exchange(
+        &mut self,
+        request: &serde_json::Value,
+        line: &mut String,
+    ) -> Result<usize, Exchange> {
         let within = request["within"].as_f64().unwrap_or(0.0);
         let (Some(to), Some(from)) = (self.to.as_mut(), self.from.as_mut()) else {
-            panic!("APPARATUS: the driver is not connected");
+            return Err(Exchange::NotConnected);
         };
         from.get_ref()
             .set_read_timeout(Some(Duration::from_secs_f64(within) + TIMEOUT))
-            .unwrap();
-        writeln!(to, "{request}").expect("APPARATUS: the driver is gone");
+            .map_err(Exchange::Bound)?;
+        writeln!(to, "{request}").map_err(Exchange::Write)?;
+        from.read_line(line).map_err(Exchange::Read)
+    }
+
+    /// One request to the driver, and its answer. An answer with an alert on the screen is
+    /// PRODUCT: the app shows none in v0.5.0, and asks for no permission (ADR-057 IO-10).
+    fn ask(&mut self, request: serde_json::Value) -> serde_json::Value {
         let mut line = String::new();
-        let read = from.read_line(&mut line);
-        match read {
+        match self.exchange(&request, &mut line) {
+            Err(Exchange::NotConnected) => panic!("APPARATUS: the driver is not connected"),
+            Err(Exchange::Bound(e)) => {
+                panic!("APPARATUS: the driver's read bound could not be set: {e}")
+            }
+            Err(Exchange::Write(e)) => panic!("APPARATUS: the driver is gone: {e}"),
             Ok(n) if n > 0 => {}
             Ok(_) => {
                 // The driver closed its end: xcodebuild says how it went, once it has.
@@ -6190,7 +6216,7 @@ impl PhoneApp {
                     self.said
                 );
             }
-            Err(e) => {
+            Err(Exchange::Read(e)) => {
                 self.runner_ended(&format!("answering {request}"));
                 panic!(
                     "CANNOT MEASURE: the XCUITest driver, xcodebuild still running, did not \
@@ -6209,6 +6235,22 @@ impl PhoneApp {
             answer["alerts"]
         );
         answer
+    }
+
+    /// [`Self::ask`] for a give-up's evidence, read after its verdict is chosen: what the driver
+    /// answered (an alert in it is kept, not judged), or what went wrong, as text. It never
+    /// panics, so the give-up's own verdict stands.
+    fn probe(&mut self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        let mut line = String::new();
+        match self.exchange(&request, &mut line) {
+            Err(Exchange::NotConnected) => Err("the driver is not connected".to_owned()),
+            Err(Exchange::Bound(e)) => Err(format!("the driver's read bound not set ({e})")),
+            Err(Exchange::Write(e)) => Err(format!("the driver is gone ({e})")),
+            Err(Exchange::Read(e)) => Err(format!("the driver did not answer ({e})")),
+            Ok(0) => Err("the driver closed its end".to_owned()),
+            Ok(_) => serde_json::from_str(&line)
+                .map_err(|e| format!("the driver answered no JSON ({e}): {line:?}")),
+        }
     }
 
     /// Do `what` (launch, terminate, activate, home, lock, unlock).
@@ -6360,8 +6402,9 @@ fn says_the_design(app: &mut PhoneApp, screen: &str, elements: &[&str], step: &s
 ///    daemon then posts a message; once its read holds it with the room folded, its roster no
 ///    longer names the phone. Nothing of the node is left in the app's container (no hidden
 ///    copy), and Make Node then makes a node with another fingerprint, in no room.
-/// 6. **My Computers** (H-15, IO-17; S12, S13, S19): the leg in `phone_app/computers.rs`, which
-///    says its claims and their mutants, run last with the node made after the erase.
+/// 6. **My Computers** (H-15, H-24, IO-17; S12, S13, S19): the leg in `phone_app/computers.rs`,
+///    which says its claims and their mutants, run last with the node made after the erase: it
+///    pairs with A, drives A's agent node's Session, cancels a code, removes B and retires.
 ///
 /// The daemon's departure evidence is its roster, not `vox room read`: `room read` prints messages
 /// and, with `--notices`, only renames and retention changes (`notice_value`,
@@ -6380,9 +6423,9 @@ fn says_the_design(app: &mut PhoneApp, screen: &str, elements: &[&str], step: &s
 ///   members overlap, must finish for the journey to pass, and has no PRODUCT verdict;
 /// - `phone_app/asks.rs` (H-8): (1), (2), (3), (4), (5), (6).
 ///
-/// H-24's, not the chat beta's: (6) here, `phone_app/computers.rs`'s (1)–(5), and approving a
-/// Session's step, which IO-8 names and this journey does not yet drive. Light and dark
-/// appearance carry no claim here.
+/// Final v0.5.0's (H-24, IO-8), beyond the chat beta's: (6) here, with `phone_app/computers.rs`'s
+/// (1)–(7), and `phone_app/sessions.rs`'s (H-19). Light and dark appearance carry no claim here.
+/// This journey is a step of the release gate (`scripts/release-gate.sh`), run in the Tart guest.
 ///
 /// **Precondition:** the Mac is unlocked (the simulator takes Complete protection from the Mac's
 /// keybag; see [`mac_locked`]). A give-up with the app running is CANNOT MEASURE; the app ending,
