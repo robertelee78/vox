@@ -7106,22 +7106,12 @@ final class FirstRunProof: XCTestCase {
         XCTAssertEqual(twoLines, "LINE ONE\nLINE TWO",
                        "PRODUCT: \"LINE ONE\", ⇧↩, \"LINE TWO\", Return in the composer must post one message of two lines; bob's node holds \(twoLines.debugDescription)")
 
-        // (4f0) Fewer trips to a terminal (#666). bob takes alice's drive back: his Session, shown
-        // to her, says only members bob trusts with drive see inside, and gives the command that
-        // grants it, run as bob on this Mac, with Copy (the app never grants drive, #614).
+        // (4f0) Bob takes alice's drive back before the Unlock/Forget checks. LY-1 exposes
+        // only drive-authorized Session tabs, so the former no-drive command card is gone.
+        // Drive is restored in (4f) before opening his Session again.
         try staged(vox, ["trust", "read", "--node", "bob", aliceFp,
                          "--identity-passphrase-file", bobPass], env: voxEnv)
-        // From General, so the tap shows the Session whatever was shown before.
         tap(ui, Key.id("session-general"), "General in mission's Sessions")
-        tap(ui, Key.id("session-\(d7Session.prefix(8))"), "bob's Session in mission's Sessions")
-        let grant = "vox trust drive \(aliceFp) --node bob"
-        words(ui, Key.id("no-drive-\(d7Session)-command"), timeout: 30,
-              "bob's Session, shown to alice without drive, must give the command that grants it: \"\(grant)\"",
-              until: { $0 == grant })
-        tap(ui, Key.id("no-drive-\(d7Session)-copy"), "Copy beside the drive command")
-        let copied = NSPasteboard.general.string(forType: .string) ?? ""
-        XCTAssertEqual(copied, grant,
-                       "PRODUCT: Copy beside the drive command must put it on the pasteboard; it holds \(copied.debugDescription)")
         // A node on this Mac waiting for its passphrase is offered Attach… where `vox` would have
         // said "run in a terminal": with Vox in front, vox://attach-node opens its Attach sheet.
         // Opened in the app under proof, by its path, never whichever Vox LaunchServices picks.
@@ -7165,7 +7155,7 @@ final class FirstRunProof: XCTestCase {
         ui.typeKey(.delete, modifierFlags: [])
         // Back to General, as 4f expects to find bob's Session not yet shown.
         tap(ui, Key.id("session-general"), "General in mission's Sessions")
-        print("[proof] #666: drive command \(grant) copied; bob's Unlock sheet; alice Forget/Locked/Unlock/Ready preserved fingerprint and draft")
+        print("[proof] #666: bob's Unlock sheet; alice Forget/Locked/Unlock/Ready preserved fingerprint and draft")
 
         // (4f) ↑/↓ reach a Session's entries (P14): bob grants alice drive, so she reads inside his
         // Session; with it shown, View > Focus Timeline selects its newest entry and ↑ the one
