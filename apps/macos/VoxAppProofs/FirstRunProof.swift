@@ -6754,7 +6754,11 @@ final class FirstRunProof: XCTestCase {
             return frame.origin.x.isFinite && frame.origin.y.isFinite && frame.width.isFinite && frame.height.isFinite && frame.width > 0 && frame.height > 0
                 && bodyFrame.origin.x.isFinite && bodyFrame.origin.y.isFinite
                 && bodyFrame.width.isFinite && bodyFrame.height.isFinite && bodyFrame.width > 0 && bodyFrame.height > 0
-                && panel.frame.contains(bodyFrame)
+                // Scrolled into the panel: wholly within it top to bottom, its middle within it.
+                // XCTest gives the body's text a frame 1 pt left of the row and the panel it is
+                // drawn in (999 against 1000, on main too), so its left edge is not the measure.
+                && panel.frame.minY <= bodyFrame.minY && bodyFrame.maxY <= panel.frame.maxY
+                && panel.frame.contains(CGPoint(x: bodyFrame.midX, y: bodyFrame.midY))
                 && panel.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) && inView(ui, row)
         }
         let taggedMiddleRealizationUntil = Date().addingTimeInterval(20)
