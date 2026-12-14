@@ -6555,6 +6555,15 @@ final class FirstRunProof: XCTestCase {
             return true
         }
 
+        func openBobSession() throws {
+            let opened = run(vox, ["agent", "hook", "--node", "bob", "--room", room, "--format", "text"],
+                             env: voxEnv.merging(["CLAUDE_CODE_ENTRYPOINT": "cli"]) { $1 },
+                             input: "{\"session_id\":\"bob-proof\",\"hook_event_name\":\"UserPromptSubmit\",\"cwd\":\"/tmp\",\"transcript_path\":\"/tmp/t.jsonl\",\"prompt\":\"notify alice\"}")
+            guard opened.status == 0 else {
+                throw Apparatus("bob's Claude Code hook, to open the sender Session, exited \(opened.status): \(opened.out)")
+            }
+        }
+
         if from > 5 {
             // The app attaches alice itself, her passphrase typed, as in step 2.
             let field = Key.id("passphrase")
@@ -6566,6 +6575,7 @@ final class FirstRunProof: XCTestCase {
             if selectedStep == "stopped-download" {
                 print("SELECTED PROOF STEP: stopped-download; other journey claims NOT RUN")
                 guard tap(ui, Key.showing("mission"), "open the staged mission room") else { return }
+                try openBobSession()
                 guard try stoppedDownload() else { return }
                 return
             }
@@ -6692,12 +6702,7 @@ final class FirstRunProof: XCTestCase {
         tap(ui, Key.menuItem("Keyring"), "View > Keyring")
         // Bob's addressed post comes from an agent Session. Open it through the same first-turn
         // hook a real Claude Code session runs; a VOX_SESSION marker alone is not registration.
-        let bobOpened = run(vox, ["agent", "hook", "--node", "bob", "--room", room, "--format", "text"],
-                            env: voxEnv.merging(["CLAUDE_CODE_ENTRYPOINT": "cli"]) { $1 },
-                            input: "{\"session_id\":\"bob-proof\",\"hook_event_name\":\"UserPromptSubmit\",\"cwd\":\"/tmp\",\"transcript_path\":\"/tmp/t.jsonl\",\"prompt\":\"notify alice\"}")
-        guard bobOpened.status == 0 else {
-            throw Apparatus("bob's Claude Code hook, to open the notification sender Session, exited \(bobOpened.status): \(bobOpened.out)")
-        }
+        try openBobSession()
         try staged(vox, ["room", "post", "--node", "bob", "--to", aliceFp, room, "NEEDS-YOU"],
                    env: bobSession)
         // One list of rooms, no headings (the decider, v0.4.3): mission's row says it needs
