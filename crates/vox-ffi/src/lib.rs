@@ -125,6 +125,13 @@ pub enum VoxError {
         /// What happened, for a person.
         reason: String,
     },
+    /// The room's Session activity moved while a page was read, so the page was not answered:
+    /// nothing about access or the node, and the newest page read again shows what moved (#1763).
+    #[error("{reason}")]
+    ActivityChanged {
+        /// The node's sentence, for a person.
+        reason: String,
+    },
 }
 
 fn failed(reason: impl Into<String>) -> VoxError {

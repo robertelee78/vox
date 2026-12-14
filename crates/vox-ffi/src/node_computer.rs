@@ -7,7 +7,6 @@
 use std::future::Future;
 
 use vox_core::node::computer::{operator_only, ComputerHost, RemovalRoom};
-use vox_core::node::link::b32_decode;
 
 use crate::computer::ComputerRemovalRoom;
 use crate::{failed, ComputerStatus, VoxError, VoxNode};
@@ -114,7 +113,7 @@ impl VoxNode {
         operator_only().map_err(|e| failed(e.to_string()))?;
         let rooms = rooms
             .iter()
-            .map(removal_room)
+            .map(RemovalRoom::try_from)
             .collect::<Result<Vec<_>, _>>()?;
         let host = self.computer()?;
         self.on_node(async move {
@@ -170,20 +169,4 @@ impl VoxNode {
         })
         .await
     }
-}
-
-/// A reviewed room back from the app, as the review gave it.
-fn removal_room(room: &ComputerRemovalRoom) -> Result<RemovalRoom, VoxError> {
-    let id =
-        |text: &str, what: &'static str| b32_decode(text, what).map_err(|e| failed(e.to_string()));
-    Ok(RemovalRoom {
-        room: id(&room.room, "room id")?,
-        member: id(&room.member, "node fingerprint")?,
-        local_node: id(&room.local_node, "node fingerprint")?,
-        command_node: match &room.command_node {
-            Some(node) => id(node, "node fingerprint")?,
-            None => [0; 32],
-        },
-        revision: room.revision,
-    })
 }

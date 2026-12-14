@@ -15,7 +15,7 @@ use crate::node::drive::{SessionFilter, SessionRow};
 use crate::node::store::Store;
 use std::sync::Arc;
 
-const CHANGED: &str = "the room's Session activity changed; refresh the page";
+const CHANGED: &str = crate::node::ipc::SESSION_ACTIVITY_CHANGED;
 const REFRESHING: &str = "the room is refreshing saved Sessions; retry";
 const STEPS: usize = 256;
 

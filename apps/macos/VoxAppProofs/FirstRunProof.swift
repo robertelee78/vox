@@ -142,12 +142,18 @@
 // label: the read-by line, the keyring's effect sentences and a message's text are read there.
 
 import CoreImage
+import Vision
 import XCTest
 
 /// The app under proof's bundle identifier: app-proofs.sh builds it as "Vox Proof", never as
 /// us.vox.app, so the person's own Vox, which may be installed and running, is never the one the
 /// proof launches, watches or drives (#571).
 let proofAppID = "us.vox.app.proof"
+
+/// XCTest returns at most this many characters of an accessibility string: #1755's first guest
+/// run read the hook notice cut at exactly 512 while its screen showed it whole. `words` reads a
+/// read of exactly this length again, whole, through the system's accessibility.
+let xctestStringCap = 512
 
 /// A red that is the product's, thrown where an assertion cannot be: what `vox` did, quoted.
 struct Product: Error, CustomStringConvertible {
@@ -282,6 +288,14 @@ struct Apparatus: Error, CustomStringConvertible {
     var description: String { "APPARATUS: \(why)" }
 }
 
+/// Neither verdict: the step was staged, yet what it judges could not be read within its bound,
+/// so it is said once, as CANNOT MEASURE, and is never a pass.
+struct CannotMeasure: Error, CustomStringConvertible {
+    let why: String
+    init(_ why: String) { self.why = why }
+    var description: String { "CANNOT MEASURE: \(why)" }
+}
+
 /// What the daemon holds that an element is drawn from (a member, a keyring entry, a room), read
 /// when the element is not shown: held, the app failed to show it (PRODUCT); not held, the staging
 /// was not achieved (APPARATUS). Either way the red quotes what the daemon said.
@@ -351,13 +365,16 @@ final class FirstRunProof: XCTestCase {
             }
             let at = Date()
             let to = app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)"
-            // Taken from a Vox that is still running a second later: not Vox quitting.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            // Taken from a Vox that is still running 4 s later and not in front again: not Vox
+            // quitting, and not a moment's loss a person clicks back from, as the proof does at
+            // its next click or read (`bringBack`).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
                 let voxRunning = NSRunningApplication.runningApplications(withBundleIdentifier: proofAppID)
                     .contains { !$0.isTerminated }
-                if voxRunning, self?.handedOff == false {
+                let voxInFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == proofAppID
+                if voxRunning, !voxInFront, self?.handedOff == false {
                     self?.lostForeground.append((at, to))
-                    print("[foreground] Vox lost the foreground to \(to) (\(app.bundleIdentifier ?? "?"))")
+                    print("[foreground] Vox lost the foreground to \(to) (\(app.bundleIdentifier ?? "?")) and is not in front 4 s later")
                 }
             }
         }
@@ -427,12 +444,13 @@ final class FirstRunProof: XCTestCase {
     /// Another app's window in front of Vox's main window and over a quarter of it (a person's
     /// window, a system overlay such as the screenshot tool's), by the window list's owner, layer
     /// and bounds only: never an image. Nil when nothing covers it, or Vox has no window.
-    /// A window of the system's over the screen point `at` that takes clicks there and is no part
-    /// of Vox: a Notification Center banner or panel, or the screenshot overlay (screencaptureui,
-    /// "Screenshot"), which may be the person's own. Uses window ownership, layer and bounds,
-    /// plus target hittability for Notification Center's transparent container. Never an image.
+    /// A window of the system's over the screen point `at` (nil: anywhere on screen) that takes
+    /// clicks there and is no part of Vox: a Notification Center banner or panel, or the
+    /// screenshot overlay (screencaptureui, "Screenshot"), which may be the person's own. Uses
+    /// window ownership, layer and bounds, plus target hittability for Notification Center's
+    /// transparent container. Never an image.
     /// Its owner, layer and bounds, else nil. Never stopped: waited out.
-    private func systemOverlayOver(_ at: CGPoint, targetHittable: Bool) -> String? {
+    private func systemOverlayOver(_ at: CGPoint?, targetHittable: Bool) -> String? {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                  kCGNullWindowID) as? [[String: Any]] ?? []
         for w in windows {
@@ -441,7 +459,8 @@ final class FirstRunProof: XCTestCase {
                   (w[kCGWindowLayer as String] as? Int ?? -1) >= 0,
                   (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
                   let b = w[kCGWindowBounds as String] as? NSDictionary,
-                  let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.contains(at) else { continue }
+                  let r = CGRect(dictionaryRepresentation: b as CFDictionary),
+                  at.map { r.contains($0) } ?? true else { continue }
             // Notification Center can own a transparent full-screen container while its
             // banner occupies only a corner. Its bounds alone do not show interception.
             // XCTest's hit eligibility permits the click; the journey still proves its result.
@@ -450,6 +469,52 @@ final class FirstRunProof: XCTestCase {
             return "\(owner), layer \(w[kCGWindowLayer as String] ?? "?"), \(Int(r.width))×\(Int(r.height)) at \(Int(r.minX)),\(Int(r.minY))"
         }
         return nil
+    }
+
+    /// Vox back in front, as a person clicks back into it: activated, and once more after 2 s if
+    /// it did not come. Whether it is in front.
+    private func bringBack(_ ui: XCUIApplication) -> Bool {
+        for _ in 0..<2 where ui.state != .runningForeground {
+            ui.activate()
+            _ = ui.wait(for: .runningForeground, timeout: 2)
+        }
+        return ui.state == .runningForeground
+    }
+
+    /// macOS's own question "Allow “Vox” to find devices on local networks?" (R35/SP-3): asked
+    /// once, when Vox first reaches the local network, by a dialog of macOS's
+    /// (com.apple.UserNotificationCenter) that disables every control of Vox's while it shows.
+    /// A person answers it, Allow, and goes on; so does the proof. Only a question whose subject
+    /// is this app, by the name macOS gives it ("Vox", or the bundle's own name), is answered, and
+    /// only by the one Allow in that question's own dialog: another app's question is never
+    /// answered. Nil when no such question shows or it was answered; else what it says and why it
+    /// stays (no single Allow in its dialog, or still shown 20 s after Allow).
+    private func localNetworkQuestionStayed() -> String? {
+        let centre = XCUIApplication(bundleIdentifier: "com.apple.UserNotificationCenter")
+        guard centre.state != .notRunning else { return nil }
+        let names = Set(["Vox"] + NSRunningApplication.runningApplications(withBundleIdentifier: proofAppID)
+            .compactMap(\.localizedName))
+        let subjects = names.flatMap { ["“\($0)”", "\"\($0)\""] }
+        let says = { (words: String) in
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", words, words)
+        }
+        let asks = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            says("find devices on local networks"),
+            NSCompoundPredicate(orPredicateWithSubpredicates: subjects.map(says)),
+        ])
+        // The question's own dialog: a dialog, else a window, of macOS's that holds it.
+        guard let dialog = [centre.dialogs, centre.windows].lazy
+            .map({ $0.containing(asks).firstMatch }).first(where: { $0.exists }) else { return nil }
+        let question = dialog.descendants(matching: .any).matching(asks).firstMatch
+        guard question.exists else { return nil }
+        let words = question.label.isEmpty ? (question.value as? String ?? "") : question.label
+        let allows = dialog.buttons.matching(NSPredicate(format: "label == %@ OR title == %@", "Allow", "Allow"))
+        guard allows.count == 1 else { return "\"\(words)\" offered \(allows.count) Allow buttons in its dialog, not one" }
+        print("[proof] macOS asked \"\(words)\"; answered Allow, as a person does")
+        allows.firstMatch.click()
+        let goneBy = Date().addingTimeInterval(20)
+        while question.exists, Date() < goneBy { Thread.sleep(forTimeInterval: 0.25) }
+        return question.exists ? "\"\(words)\" stayed 20 s after Allow was clicked" : nil
     }
 
     private func coveredBy() -> String? {
@@ -605,18 +670,6 @@ final class FirstRunProof: XCTestCase {
             return got
         }
 
-        // The control socket serves while remembered nodes are still restoring. Read the
-        // public result until it settles, within the same bound as the app's Ready recovery.
-        func restoredNodes(_ want: (String) -> Bool) throws -> String {
-            let until = Date().addingTimeInterval(90)
-            var listed = try staged(vox, ["node", "list"], env: voxEnv)
-            while !want(listed) && Date() < until {
-                Thread.sleep(forTimeInterval: 0.25)
-                listed = try staged(vox, ["node", "list"], env: voxEnv)
-            }
-            return listed
-        }
-
         let ui = voxApp(appPath)
         ui.launchEnvironment = voxEnv.merging(["HOME": home]) { $1 }
         try launchVox(ui, appPath, env: ui.launchEnvironment, scratch: scratchPath)
@@ -688,7 +741,7 @@ final class FirstRunProof: XCTestCase {
         daemon?.terminate()
         daemon = try start(knobs, ["daemon", "--listen", "127.0.0.1:0"], env: voxEnv,
                            until: "vox daemon: control socket")
-        let restarted = try restoredNodes {
+        let restarted = try restoredNodes(vox, env: voxEnv) {
             nodeLine($0, "alice")?.contains("Ready") == true
                 && nodeLine($0, "plain")?.contains("Ready") == true
         }
@@ -722,7 +775,7 @@ final class FirstRunProof: XCTestCase {
         daemon?.terminate()
         daemon = try start(knobs, ["daemon", "--listen", "127.0.0.1:0"], env: voxEnv,
                            until: "vox daemon: control socket")
-        let forgotten = try restoredNodes { nodeLine($0, "alice")?.contains("Locked") == true }
+        let forgotten = try restoredNodes(vox, env: voxEnv) { nodeLine($0, "alice")?.contains("Locked") == true }
         XCTAssertTrue(nodeLine(forgotten, "alice")?.contains("Locked") == true,
                       "PRODUCT: Forget must remain Locked across restart; \(forgotten)")
         tap(ui, Key.id("attach-again"), "Unlock the same node")
@@ -765,7 +818,7 @@ final class FirstRunProof: XCTestCase {
         }
         type(ui, Key.id("node-stopped-passphrase"), "alice identity", "correct inline Unlock during storage refusal")
         tap(ui, Key.id("node-stopped-attach"), "Unlock while remembering is refused")
-        let refusedRemember = try restoredNodes { nodeLine($0, "alice")?.contains("Ready") == true }
+        let refusedRemember = try restoredNodes(vox, env: voxEnv) { nodeLine($0, "alice")?.contains("Ready") == true }
         XCTAssertTrue(nodeLine(refusedRemember, "alice")?.contains("Ready") == true
                       && nodeLine(refusedRemember, "alice")?.contains("(remembered)") == false,
                       "PRODUCT: failed remembering must leave alice Ready without claiming remembered credentials; \(refusedRemember)")
@@ -794,7 +847,7 @@ final class FirstRunProof: XCTestCase {
         daemon?.terminate()
         daemon = try start(knobs, ["daemon", "--listen", "127.0.0.1:0"], env: voxEnv,
                            until: "vox daemon: control socket")
-        let plainAfterForget = try restoredNodes {
+        let plainAfterForget = try restoredNodes(vox, env: voxEnv) {
             nodeLine($0, "plain")?.contains("Ready") == true
                 && nodeLine($0, "alice")?.contains("Ready") == true
         }
@@ -2088,6 +2141,105 @@ final class FirstRunProof: XCTestCase {
         }
         let pairingUI = voxApp(appPath)
         defer { pairingUI.terminate() }
+        func computerReviewElement(_ identifier: String, in snapshot: XCUIElementSnapshot) -> XCUIElementSnapshot? {
+            if snapshot.identifier == identifier { return snapshot }
+            for child in snapshot.children {
+                if let found = computerReviewElement(identifier, in: child) { return found }
+            }
+            return nil
+        }
+        func computerReviewSnapshot() throws -> XCUIElementSnapshot {
+            if pairingUI.state == .notRunning {
+                throw Product("Vox ended while its computer review was being opened")
+            }
+            do {
+                return try pairingUI.snapshot()
+            } catch {
+                if pairingUI.state == .notRunning {
+                    throw Product("Vox ended while its computer review was being opened")
+                }
+                throw Apparatus("cannot read the computer review's accessibility snapshot: \(error)")
+            }
+        }
+        // Capture the old problem before every opening tap. A new readable refusal is the
+        // product's; silence while an asynchronous preview loads is not. The app takes its last
+        // refusal away when an action begins, so a refusal shown after that, even in the same
+        // words as the one before, is this action's.
+        func reviewedComputerControl(_ identifier: String, opening action: Key, _ what: String) throws -> String {
+            let before = try computerReviewSnapshot()
+            let previousProblem = computerReviewElement("computer-action-problem", in: before).map(snapshotShown) ?? ""
+            guard tap(pairingUI, action, what) else {
+                throw Apparatus("the computer review's opening action could not be delivered: \(what)")
+            }
+            var begun = previousProblem.isEmpty
+            let until = Date().addingTimeInterval(30)
+            repeat {
+                let snapshot = try computerReviewSnapshot()
+                let problem = computerReviewElement("computer-action-problem", in: snapshot).map(snapshotShown) ?? ""
+                if problem.isEmpty {
+                    begun = true
+                } else if begun || problem != previousProblem {
+                    throw Product("Vox refused to open the computer review: \(problem)")
+                }
+                if let control = computerReviewElement(identifier, in: snapshot) {
+                    return snapshotShown(control)
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            } while Date() < until
+            keepTree(pairingUI, "the computer review was not shown")
+            let focus = pairingUI.state == .runningForeground ? "" : "; Vox is not foreground"
+            let earlier = begun ? "" : "; its earlier refusal \"\(previousProblem)\" stayed shown throughout"
+            throw CannotMeasure("the computer review never showed \(identifier)\(focus)\(earlier)")
+        }
+        func computerReviewTexts(in snapshot: XCUIElementSnapshot, into texts: inout [String]) {
+            if snapshot.elementType == .staticText {
+                let text = snapshotShown(snapshot)
+                if !text.isEmpty { texts.append(text) }
+            }
+            for child in snapshot.children { computerReviewTexts(in: child, into: &texts) }
+        }
+        func reviewedRoom(_ room: String, consequence: String) throws {
+            var observedRows = [String]()
+            for attempt in 0..<8 {
+                let snapshot = try computerReviewSnapshot()
+                guard let list = computerReviewElement("computer-confirm-affected", in: snapshot) else {
+                    throw Apparatus("the removal review's room list is unavailable")
+                }
+                var rows = [String]()
+                computerReviewTexts(in: list, into: &rows)
+                for text in rows where !observedRows.contains(text) { observedRows.append(text) }
+                if let text = rows.first(where: { $0.contains(room) }) {
+                    guard text.contains(consequence) else {
+                        throw Product("the reviewed room \(room) shows the wrong consequence: \(text)")
+                    }
+                    return
+                }
+                if let text = rows.first(where: { $0.contains("No room memberships are currently listed.") }) {
+                    throw Product("the removal review says \(text) despite the staged shared room \(room)")
+                }
+                if attempt < 7 {
+                    guard let control = locate(pairingUI, Key.id("computer-confirm-affected")) else {
+                        throw Apparatus("the removal review's room list could not be queried for scrolling")
+                    }
+                    control.scroll(byDeltaX: 0, deltaY: -160)
+                }
+            }
+            keepTree(pairingUI, "the affected room could not be read")
+            guard !observedRows.isEmpty else {
+                throw CannotMeasure("no affected-room rows could be read while scrolling for \(room)")
+            }
+            throw Product("the removal review omits the staged shared room \(room); its readable rows while scrolling were: \(observedRows)")
+        }
+        // The removal review's footnote: the rejoin and readmit lines ADR-043 CJ-10 requires.
+        func removalFootnote() throws -> String {
+            let snapshot = try computerReviewSnapshot()
+            guard let footnote = computerReviewElement("computer-confirm-footnote", in: snapshot).map(snapshotShown),
+                  !footnote.isEmpty else {
+                keepTree(pairingUI, "the removal review's footnote could not be read")
+                throw CannotMeasure("the removal review's footnote could not be read")
+            }
+            return footnote
+        }
         func openComputers(_ environment: [String: String]) throws {
             pairingUI.launchEnvironment = environment
             let account = try computerStatus(environment)
@@ -2155,7 +2307,8 @@ final class FirstRunProof: XCTestCase {
         guard let code = words(pairingUI, Key.id("computer-pairing-code"), timeout: 20,
                                "a node-free computer must create a pairing code", until: { $0.hasPrefix("vox") }) else { return }
         // The same code as a QR code (ADR-057 H-37), read from the sheet's own pixels with
-        // CoreImage's QR detector, as a phone's camera reads it from the screen.
+        // Vision's barcode reader, as a camera reads a screen. CoreImage's QR detector read
+        // nothing from a sheet's whole, sharp code that Vision read at every scale (#1755).
         guard present(pairingUI, Key.id("computer-pairing-qr"), timeout: 5,
                       "Create Pairing Code must show the pairing code as a QR code") else { return }
         let qr = el(pairingUI, Key.id("computer-pairing-qr"))
@@ -2170,13 +2323,16 @@ final class FirstRunProof: XCTestCase {
         qrKept.name = "The pairing code's QR code as the sheet draws it"
         qrKept.lifetime = .keepAlways
         add(qrKept)
-        guard let qrPixels = qrShot.image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
-                                        options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]) else {
-            throw Apparatus("XCTest's screenshot of the QR code has no bitmap, or CoreImage gives no QR detector")
+        guard let qrPixels = qrShot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            throw Apparatus("XCTest's screenshot of the QR code has no bitmap")
         }
-        func held(_ image: CIImage) -> [String] {
-            detector.features(in: image).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+        func held(_ image: CIImage) throws -> [String] {
+            let request = VNDetectBarcodesRequest()
+            request.symbologies = [.qr]
+            do { try VNImageRequestHandler(ciImage: image).perform([request]) } catch {
+                throw Apparatus("Vision could not run its barcode reader over the QR code's pixels: \(error)")
+            }
+            return (request.results ?? []).compactMap(\.payloadStringValue)
         }
         // Premise: the detector reads a QR code of this same code made here, as dense (M, else
         // L) and drawn as large, on a quiet zone; if not, the reader, not the sheet, failed.
@@ -2190,11 +2346,12 @@ final class FirstRunProof: XCTestCase {
             .transformed(by: CGAffineTransform(scaleX: ownScale, y: ownScale)
                 .concatenating(CGAffineTransform(translationX: side * 0.1, y: side * 0.1)))
             .composited(over: CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: side, height: side)))
-        guard held(ownDrawn) == [code] else {
-            XCTFail("APPARATUS: CoreImage's detector cannot read a QR code of this \(code.utf8.count)-byte code drawn \(Int(side)) pixels wide; it read \(held(ownDrawn))")
-            throw Apparatus("CoreImage's detector cannot read a QR code of this code at the sheet's size")
+        let ownHolds = try held(ownDrawn)
+        guard ownHolds == [code] else {
+            XCTFail("APPARATUS: Vision's barcode reader cannot read a QR code of this \(code.utf8.count)-byte code drawn \(Int(side)) pixels wide; it read \(ownHolds)")
+            throw Apparatus("Vision's barcode reader cannot read a QR code of this code at the sheet's size")
         }
-        let drawnHolds = held(CIImage(cgImage: qrPixels))
+        let drawnHolds = try held(CIImage(cgImage: qrPixels))
         guard drawnHolds == [code] else {
             keepTree(pairingUI, "the sheet's QR code does not hold the pairing code it shows")
             XCTFail("PRODUCT: the sheet's QR code must hold exactly the pairing code it shows (\(code.utf8.count) bytes: \(code)); read from its pixels it holds \(drawnHolds.isEmpty ? "nothing a QR reader can read" : drawnHolds.map { "\($0.utf8.count) bytes: \($0)" }.joined(separator: "; "))")
@@ -2737,12 +2894,16 @@ final class FirstRunProof: XCTestCase {
         }
         try openComputers(computerC)
         type(pairingUI, Key.id("computer-pairing-input"), freshCode, "the fresh destination invitation")
-        tap(pairingUI, Key.id("computer-pairing-preview"), "Review the fresh proposal")
+        // The policy text is unconditional: read the authenticated operation, not elapsed time.
+        let shownFreshReview = try reviewedComputerControl("computer-pairing-operation",
+            opening: Key.id("computer-pairing-preview"), "Review the fresh proposal")
         let freshReview = try computerStatus(computerC)
         guard let freshPair = freshReview["pairing"] as? [String: Any],
               let freshOperation = freshPair["operation_id"] as? String else {
             throw Product("the fresh invitation did not offer an authenticated approval")
         }
+        XCTAssertTrue(shownFreshReview.contains(freshOperation),
+                      "PRODUCT: the shown authenticated review and daemon operation differ: \(shownFreshReview)")
         XCTAssertNotEqual(freshOperation, rejectedOperation, "PRODUCT: replacement must not reuse the old operation")
         tap(pairingUI, Key.id("computer-pairing-approve"), "Approve the fresh proposal on this computer")
         let destinationApproval = run(vox, ["computer", "approve", freshOperation], env: computerA)
@@ -2809,6 +2970,186 @@ final class FirstRunProof: XCTestCase {
         try quitComputerAccount()
         _ = try computerCommand(computerB, ["personal", "--clear"])
         }
+        // #1708: review the actual shared rooms, refuse a changed scope, then keep all listed
+        // memberships. The CLI observes completion before judging membership, not a timer.
+        try staged(vox, ["room", "create", "--node", "protected", "--name", "removal-scope",
+                         "--passphrase-file", computerPass], env: computerB)
+        let scopeRooms = try staged(vox, ["room", "list", "--node", "protected"], env: computerB)
+        let scopeRoom = try line(scopeRooms) { $0.contains(" removal-scope") }
+            .split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+        guard !scopeRoom.isEmpty else { throw Apparatus("the changed-scope room was not staged") }
+        let scopeLink = try line(staged(vox, ["room", "link", "--node", "protected", scopeRoom], env: computerB)) {
+            $0.hasPrefix("vox://")
+        }
+        let fullScopeRoom = String(scopeLink.dropFirst("vox://".count).prefix { $0 != "?" && $0 != "/" })
+        func removalFinished(_ computer: String) throws {
+            let until = Date().addingTimeInterval(45)
+            repeat {
+                let status = try computerStatus(computerB)
+                if let removal = (status["removals"] as? [[String: Any]])?.first(where: { $0["computer"] as? String == computer }),
+                   let pending = removal["pending"] as? [Any], pending.isEmpty,
+                   let unchecked = removal["unchecked_nodes"] as? [Any], unchecked.isEmpty {
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            } while Date() < until
+            throw CannotMeasure("computer removal still has unfinished room checks")
+        }
+        try openComputers(computerB)
+        _ = try reviewedComputerControl("computer-removal-keep-rooms",
+            opening: Key.id("computer-remove-" + managementFp), "Review removing computer A")
+        try reviewedRoom(fullKeptRoom, consequence: "evict from this room")
+        // Hold the CLI's real review too, then change membership before either confirmation.
+        // Its refusal is the oracle; the UI may change sentence case/punctuation, not words.
+        let staleRemovalOracle = #"""
+        import json, os, select, subprocess, sys, time
+        r = json.load(sys.stdin)
+        p = subprocess.Popen([r["vox"], "computer", "remove", r["computer"]],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            preview = bytearray()
+            deadline = time.monotonic() + 30
+            while b"[y/N] " not in preview:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([p.stdout], [], [], remaining)[0]:
+                    raise RuntimeError("CANNOT MEASURE: CLI removal review did not reach confirmation")
+                part = os.read(p.stdout.fileno(), 4096)
+                if not part:
+                    raise RuntimeError("CANNOT MEASURE: CLI ended before confirmation: " + preview.decode())
+                preview.extend(part)
+            subprocess.run([r["vox"], "room", "join", "--node", "paired-personal",
+                            "--passphrase-file", r["pass"], r["link"]],
+                           env=r["joinEnv"], capture_output=True, check=True, timeout=60)
+            deadline = time.monotonic() + 45
+            while True:
+                roster = subprocess.run([r["vox"], "room", "roster", "--node", "protected", r["room"]],
+                                        capture_output=True, text=True, check=True, timeout=30)
+                if r["member"] in roster.stdout:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("CANNOT MEASURE: changed room membership was not observed")
+                time.sleep(0.25)
+            out, _ = p.communicate(b"y\n", timeout=30)
+            print(json.dumps({"status": p.returncode, "out": out.decode(), "review": preview.decode()}))
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+        """#
+        let oracleInput = try JSONSerialization.data(withJSONObject: [
+            "vox": vox, "computer": managementFp, "joinEnv": computerA, "pass": computerPass,
+            "link": scopeLink, "member": personalFp, "room": scopeRoom
+        ] as [String: Any])
+        let oracle = stager.run(["/usr/bin/python3", "-c", staleRemovalOracle], env: computerB,
+                                input: String(decoding: oracleInput, as: UTF8.self))
+        guard oracle.status == 0,
+              let reference = (try? JSONSerialization.jsonObject(with: Data(oracle.out.utf8))) as? [String: Any],
+              let cliStatus = reference["status"] as? Int,
+              let cliOutput = reference["out"] as? String,
+              let cliReview = reference["review"] as? String else {
+            throw CannotMeasure("the same-run CLI stale-removal oracle failed or returned an unreadable record: \(oracle.out)")
+        }
+        guard cliStatus != 0 else {
+            throw Product("CLI removed computer A using stale review: \(cliOutput)")
+        }
+        // CJ-10: evicting says who can readmit, in the CLI review's own sentence; Keep evicts
+        // nothing, so its review must not. The CLI prints its heading (which names the computer,
+        // a host name of any words), then indented node and room rows, then its warnings: the
+        // sentence is read from the first unindented line after the heading, never from a name.
+        let readmitWords = cliReview.components(separatedBy: .newlines)
+            .drop { !$0.hasPrefix("Remove computer ") }.dropFirst()
+            .first { !$0.isEmpty && !$0.hasPrefix(" ") }
+            .flatMap { $0.components(separatedBy: ". ").first { $0.contains("readmit") } }
+            .map { $0.hasSuffix(".") ? $0 : $0 + "." }
+        guard let readmitWords else {
+            throw Product("the CLI's removal review does not say who can readmit an evicted member: \(cliReview)")
+        }
+        let evictFootnote = try removalFootnote()
+        guard evictFootnote.contains(readmitWords) else {
+            throw Product("the evicting removal review omits the CLI's \"\(readmitWords)\"; it says: \(evictFootnote)")
+        }
+        var displayedCLIRefusal = String(try line(cliOutput) { $0.hasPrefix("vox computer: ") }.dropFirst("vox computer: ".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = displayedCLIRefusal.first {
+            displayedCLIRefusal = first.uppercased() + displayedCLIRefusal.dropFirst()
+        }
+        if let last = displayedCLIRefusal.last, !".!?".contains(last) { displayedCLIRefusal += "." }
+        guard tap(pairingUI, Key.id("computer-confirm"), "Confirm the stale room review") else { return }
+        // The screen alone is read, every 0.1 s, and the refusal and computer A's Remove Computer
+        // in the same read: Vox says to review again, so the button that does it must be offered
+        // the moment it says so. A greyed button the app's 2 s status refresh offers again can
+        // be read after that refresh, so the red of an app that greys it is a rate.
+        let staleRemovalUntil = Date().addingTimeInterval(30)
+        var staleRefusal = ""
+        var removeA: XCUIElementSnapshot?
+        repeat {
+            let snapshot = try computerReviewSnapshot()
+            if let problem = computerReviewElement("computer-action-problem", in: snapshot).map(snapshotShown),
+               !problem.isEmpty {
+                staleRefusal = problem
+                removeA = computerReviewElement("computer-remove-" + managementFp, in: snapshot)
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        } while Date() < staleRemovalUntil
+        let staleStatus = try computerStatus(computerB)
+        if (staleStatus["removed"] as? [[String: Any]])?.contains(where: { $0["fingerprint"] as? String == managementFp }) == true {
+            throw Product("the app removed computer A using a room scope the person had not reviewed")
+        }
+        guard !staleRefusal.isEmpty else {
+            throw CannotMeasure("the stale removal produced no observed refusal or removal")
+        }
+        guard staleRefusal == displayedCLIRefusal else {
+            throw Product("the stale room review must show the CLI's refusal under the app's sentence rule; CLI \(displayedCLIRefusal); app \(staleRefusal)")
+        }
+        guard let removeA else {
+            keepTree(pairingUI, "computer A's Remove Computer was not read with the stale refusal")
+            throw CannotMeasure("computer A's Remove Computer (computer-remove-\(managementFp)) was not in the screen read that showed \"\(staleRefusal)\"")
+        }
+        guard removeA.isEnabled else {
+            keepTree(pairingUI, "Remove Computer greyed under the stale refusal")
+            throw Product("Vox said \"\(staleRefusal)\", yet greyed Remove Computer")
+        }
+        _ = try reviewedComputerControl("computer-removal-keep-rooms",
+            opening: Key.id("computer-remove-" + managementFp), "Review the changed room scope again")
+        guard tap(pairingUI, Key.id("computer-removal-keep-rooms"), "Keep membership in all listed rooms") else { return }
+        try reviewedRoom(fullKeptRoom, consequence: "keep membership")
+        try reviewedRoom(fullScopeRoom, consequence: "keep membership")
+        let keepFootnote = try removalFootnote()
+        guard !keepFootnote.contains(readmitWords) else {
+            throw Product("the Keep removal review evicts no one yet says \"\(readmitWords)\": \(keepFootnote)")
+        }
+        guard tap(pairingUI, Key.id("computer-confirm"), "Remove computer A and keep its memberships") else { return }
+        try removalFinished(managementFp)
+        let keptOriginal = try staged(vox, ["room", "roster", "--node", "protected", keptRoom], env: computerB)
+        let keptNew = try staged(vox, ["room", "roster", "--node", "protected", scopeRoom], env: computerB)
+        checkNonUI {
+            XCTAssertTrue(keptOriginal.contains(personalFp) && keptOriginal.contains(ordinaryFp) && keptNew.contains(personalFp),
+                          "PRODUCT: choosing Keep for all reviewed rooms must preserve both nodes' memberships: \(keptOriginal); \(keptNew)")
+        }
+        let remainingC = computerEnv("r1")
+        let cStatus = try computerStatus(remainingC)
+        guard let cIdentity = cStatus["this_computer"] as? [String: Any],
+              let cFingerprint = cIdentity["fingerprint"] as? String else {
+            throw Apparatus("the remaining computer C identity is unavailable")
+        }
+        let cNode = try line(staged(vox, ["id", "--node", "move-native"], env: remainingC)) { $0.count == 52 }
+        guard keptOriginal.contains(cNode) else { throw Apparatus("computer C is not a member of the reviewed room") }
+        _ = try reviewedComputerControl("computer-removal-keep-rooms",
+            opening: Key.id("computer-remove-" + cFingerprint), "Review computer C with eviction")
+        try reviewedRoom(fullKeptRoom, consequence: "evict from this room")
+        guard tap(pairingUI, Key.id("computer-confirm"), "Remove computer C and evict its listed membership") else { return }
+        try removalFinished(cFingerprint)
+        let evictedC = try staged(vox, ["room", "roster", "--node", "protected", keptRoom], env: computerB)
+        checkNonUI {
+            XCTAssertFalse(evictedC.contains(cNode), "PRODUCT: choosing eviction must remove computer C's listed membership: \(evictedC)")
+        }
+        try quitComputerAccount()
+        print("[proof] Remove Computer: rooms and consequences reviewed; readmit line shown only when evicting; changed scope refused; Keep preserves all listed memberships; eviction removes the listed member")
 
         // The ordinary app must explain a real storage refusal, not retain its old confirmation.
         try staged(vox, ["node", "create", "storage-failure"],
@@ -2933,6 +3274,7 @@ final class FirstRunProof: XCTestCase {
 
         // HK-1: first run wires every missing hook and tells the person which files changed.
         // Mutant: skip Codex in install_light_hooks -> PRODUCT at its missing config below.
+        // The notice runs past `xctestStringCap`: `words` judges it read whole.
         let hookPaths = [("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"),
                          ("opencode", ".config/opencode/plugin/vox.js")]
         let hookSaid = words(ui, Key.id("agent-hooks-installed"), timeout: 30,
@@ -3211,7 +3553,14 @@ final class FirstRunProof: XCTestCase {
         daemon?.terminate()
         daemon = try start(knobs, ["daemon", "--listen", "127.0.0.1:0"], env: voxEnv,
                            until: "vox daemon: control socket")
-        let setupRestarted = try staged(vox, ["node", "list"], env: voxEnv)
+        // Read once restoring settles: right after the control socket, a remembered node is
+        // still Attaching, as the daemon says by design.
+        let setupRestarted = try restoredNodes(vox, env: voxEnv) {
+            nodeLine($0, "claude-app")?.contains("Attaching") != true
+        }
+        guard nodeLine(setupRestarted, "claude-app")?.contains("Attaching") != true else {
+            throw CannotMeasure("claude-app is still Attaching 90 s after the daemon restart: \(setupRestarted)")
+        }
         XCTAssertTrue(nodeLine(setupRestarted, "claude-app")?.contains("Ready") == true,
                       "PRODUCT: the app-created agent node must return Ready after daemon restart; \(setupRestarted)")
         guard words(ui, Key.id("machine-claude-app"), timeout: 90,
@@ -6399,17 +6748,25 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "the Session did not open at its newest line")
             XCTFail("PRODUCT: a Session opened must show its newest line, P7-LINE-060, in view; it is not on screen 20 s after bob's Session was chosen")
         }
-        try toolCall(61)
-        guard sessionHolds("P7-LINE-061", within: 30) else {
-            throw Apparatus("bob's 61st tool call never reached alice's node (`vox room session --node alice`), so following it cannot be checked")
+        // A burst of steps while the Session is watched (#1763): a read the app makes as a step
+        // lands is often torn by the next one's fold, so the app must keep following through it.
+        // The core's refusal is a rate (about one immediate read in four), so this burst makes a
+        // window lost to one near-certain without the fix, not certain.
+        for n in 61...90 { try toolCall(n) }
+        guard sessionHolds("P7-LINE-090", within: 30) else {
+            throw Apparatus("bob's 90th tool call never reached alice's node (`vox room session --node alice`), so following it cannot be checked")
         }
         let followUntil = Date().addingTimeInterval(30)
-        while Date() < followUntil && !inTimeline(Key.showing("P7-LINE-061")) {
+        while Date() < followUntil && !inTimeline(Key.showing("P7-LINE-090"))
+                && locate(ui, Key.id("session-reload-newest")) == nil {
             Thread.sleep(forTimeInterval: 0.25)
         }
-        if !inTimeline(Key.showing("P7-LINE-061")) {
-            keepTree(ui, "the Session did not follow its new line")
-            XCTFail("PRODUCT: a Session watched at its newest line must follow what it prints next; P7-LINE-061 is not on screen 30 s after bob's session made it")
+        if let reload = locate(ui, Key.id("session-reload-newest")) {
+            keepTree(ui, "the Session stopped following during a burst of steps")
+            XCTFail("PRODUCT: a Session watched at its newest line must follow a burst of steps; the app stopped following and offers \"\(shown(reload))\" instead of P7-LINE-090")
+        } else if !inTimeline(Key.showing("P7-LINE-090")) {
+            keepTree(ui, "the Session did not follow its new lines")
+            XCTFail("PRODUCT: a Session watched at its newest line must follow what it prints next; P7-LINE-090 is not on screen 30 s after bob's session made it")
         }
         // D18: a message to the room while the Session is shown is not seen, so it counts.
         guard let before = newCount() else {
@@ -6437,7 +6794,7 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "a message seen in General was still counted")
             XCTFail("PRODUCT: General shown with D18-UNSEEN in view must read it, so mission's row counts one fewer new; it still says \"\(shown(el(ui, Key.id("room-mission"))))\"")
         }
-        print("[proof] Session opened at P7-LINE-060 and followed P7-LINE-061; D18-UNSEEN counted while a Session was shown (\(before) → \(counted) new), read once General showed it (\(after))")
+        print("[proof] Session opened at P7-LINE-060 and followed a burst to P7-LINE-090; D18-UNSEEN counted while a Session was shown (\(before) → \(counted) new), read once General showed it (\(after))")
 
         // (3c) The family LAN asks for its helper only when turned on (the app review's proposal 4): a sheet
         // that names where to allow it, waits, and, once macOS says it is allowed and the person is
@@ -6695,7 +7052,11 @@ final class FirstRunProof: XCTestCase {
             return frame.origin.x.isFinite && frame.origin.y.isFinite && frame.width.isFinite && frame.height.isFinite && frame.width > 0 && frame.height > 0
                 && bodyFrame.origin.x.isFinite && bodyFrame.origin.y.isFinite
                 && bodyFrame.width.isFinite && bodyFrame.height.isFinite && bodyFrame.width > 0 && bodyFrame.height > 0
-                && panel.frame.contains(bodyFrame)
+                // Scrolled into the panel: wholly within it top to bottom, its middle within it.
+                // XCTest gives the body's text a frame 1 pt left of the row and the panel it is
+                // drawn in (999 against 1000, on main too), so its left edge is not the measure.
+                && panel.frame.minY <= bodyFrame.minY && bodyFrame.maxY <= panel.frame.maxY
+                && panel.frame.contains(CGPoint(x: bodyFrame.midX, y: bodyFrame.midY))
                 && panel.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) && inView(ui, row)
         }
         let taggedMiddleRealizationUntil = Date().addingTimeInterval(20)
@@ -6708,7 +7069,26 @@ final class FirstRunProof: XCTestCase {
             keepTree(ui, "the retained tagged middle reply was not realized in its actual thread viewport")
             throw Apparatus("the tagged middle body and click point could not be staged inside the thread panel")
         }
-        guard tap(ui, middleKey, "bob's thread reply to select it") else { return }
+        // A row's centre can be inside its selectable text, a quote or a tag. Select its
+        // exposed padding, as for the waiting-request row, without invoking a child control.
+        let children = middle.descendants(matching: .any).allElementsBoundByIndex.filter {
+            [.button, .staticText, .textField, .secureTextField, .textView, .link].contains($0.elementType)
+                && $0.identifier != middle.identifier
+        }.map(\.frame)
+        let middleFrame = middle.frame
+        let points = [CGPoint(x: middleFrame.maxX - 2, y: middleFrame.minY + 2),
+                      CGPoint(x: middleFrame.minX + 2, y: middleFrame.minY + 2),
+                      CGPoint(x: middleFrame.maxX - 2, y: middleFrame.maxY - 2)]
+        guard inView(ui, middle), let point = points.first(where: { point in
+            point.x.isFinite && point.y.isFinite && middleFrame.contains(point)
+                && panel.frame.contains(point) && ui.windows.firstMatch.frame.contains(point)
+                && !children.contains(where: { $0.contains(point) })
+        }), systemOverlayOver(point, targetHittable: middle.isHittable) == nil else {
+            keepTree(ui, "no exposed thread-reply padding for selection")
+            throw Apparatus("the tagged middle reply has no visible click point outside its text and controls")
+        }
+        middle.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: point.x - middleFrame.minX, dy: point.y - middleFrame.minY)).click()
         let selectedUntil = Date().addingTimeInterval(5)
         while Date() < selectedUntil && !middle.isSelected { Thread.sleep(forTimeInterval: 0.2) }
         guard middle.isSelected else {
@@ -6810,7 +7190,11 @@ final class FirstRunProof: XCTestCase {
         // The preceding copy deliberately leaves an older reading position selected.
         // Use the public window control and scroll before attempting a three-body drag.
         ui.menuBars.menuBarItems["Window"].click()
-        self.tap(ui, Key.menuItem("Fill"), "Window › Fill")
+        let zoom = ui.menuBars.menuItems["Zoom"]
+        guard zoom.waitForExistence(timeout: 5), zoom.isEnabled else {
+            throw Apparatus("macOS Window › Zoom is unavailable; three-message copying could not be staged")
+        }
+        zoom.click()
         let multiCopyTimeline = ui.scrollViews.matching(identifier: "timeline").firstMatch
         guard multiCopyTimeline.exists else {
             throw Apparatus("cannot stage three-message copying: no timeline scroll view")
@@ -8993,10 +9377,7 @@ final class FirstRunProof: XCTestCase {
     /// The premise: Vox in front, with words XCTest reads in what it shows. APPARATUS otherwise.
     private func windowReadable(_ ui: XCUIApplication, file: StaticString = #filePath,
                                 line: UInt = #line) -> Bool {
-        if ui.state != .runningForeground {
-            ui.activate()
-            _ = ui.wait(for: .runningForeground, timeout: 5)
-        }
+        if ui.state != .runningForeground { _ = bringBack(ui) }
         guard ui.state == .runningForeground else {
             XCTFail("APPARATUS: Vox is not in front (state \(ui.state.rawValue)), so what it shows cannot be checked",
                     file: file, line: line)
@@ -9341,6 +9722,10 @@ final class FirstRunProof: XCTestCase {
         repeat {
             if let e = locate(ui, key), let snapshot = try? e.snapshot() {
                 last = read(snapshot)
+                if last.count == xctestStringCap, case let .id(identifier) = key,
+                   let whole = try? systemAccessibilityText(identifier) {
+                    last = whole
+                }
                 if (field || !last.isEmpty) && holds(last) { return last }
             }
             Thread.sleep(forTimeInterval: 0.25)
@@ -9357,7 +9742,16 @@ final class FirstRunProof: XCTestCase {
                     file: file, line: line)
             return nil
         }
-        if (field || !last.isEmpty) && holds(last) { return last }
+        // Cut at XCTest's cap: judged only once read whole.
+        var cut: String?
+        if last.count == xctestStringCap {
+            if case let .id(identifier) = key {
+                do { last = try systemAccessibilityText(identifier) } catch { cut = "\(error)" }
+            } else {
+                cut = "\(key) has no identifier to read it whole by"
+            }
+        }
+        if cut == nil, (field || !last.isEmpty) && holds(last) { return last }
         var held = ""
         if let premise {
             let (holds, said) = premise.read()
@@ -9372,6 +9766,10 @@ final class FirstRunProof: XCTestCase {
         if last.isEmpty && !field {
             keepTree(ui, "\(key) could not be read")
             XCTFail("APPARATUS: \(key) is shown and XCTest reads neither its label nor its value",
+                    file: file, line: line)
+        } else if let cut {
+            keepTree(ui, "\(key)'s words were cut at XCTest's cap")
+            XCTFail("CANNOT MEASURE: \(product)\(held); XCTest's read was cut at its \(xctestStringCap)-character cap and could not be read whole: \(cut); it read \"\(last)\"",
                     file: file, line: line)
         } else {
             keepTree(ui, "\(key) showed the wrong words")
@@ -9402,6 +9800,68 @@ final class FirstRunProof: XCTestCase {
         return got
     }
 
+    /// The whole of what the system's accessibility gives for the app's element `identifier` (its
+    /// value, else title or description: what VoiceOver reads), read by the stager outside the
+    /// test runner's sandbox and without XCTest's `xctestStringCap`. Unreadable: APPARATUS.
+    private func systemAccessibilityText(_ identifier: String) throws -> String {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: proofAppID)
+            .first(where: { !$0.isTerminated }) else {
+            throw Product("Vox exited before \(identifier) could be read")
+        }
+        let result = stager.run(["/usr/bin/python3", "-c", """
+            import ctypes, json, sys
+            ax = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+            cf.CFArrayGetCount.restype = ctypes.c_long
+            cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+            cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+            cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+            cf.CFGetTypeID.restype = ctypes.c_ulong
+            cf.CFStringGetTypeID.restype = ctypes.c_ulong
+            cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+            cf.CFStringGetLength.restype = ctypes.c_long
+            cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+            cf.CFStringGetCString.restype = ctypes.c_bool
+            ax.AXUIElementCreateApplication.argtypes = [ctypes.c_int]
+            ax.AXUIElementCreateApplication.restype = ctypes.c_void_p
+            ax.AXUIElementSetMessagingTimeout.argtypes = [ctypes.c_void_p, ctypes.c_float]
+            ax.AXUIElementCopyAttributeValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            def get(element, attr):
+                ax.AXUIElementSetMessagingTimeout(element, 2.0)
+                value = ctypes.c_void_p()
+                error = ax.AXUIElementCopyAttributeValue(element, cf.CFStringCreateWithCString(None, attr.encode(), 0x08000100), ctypes.byref(value))
+                if error in (-25202, -25205, -25212): return None
+                if error: sys.exit("AX error " + str(error) + " reading " + attr)
+                return value.value
+            def text(value):
+                if not value or cf.CFGetTypeID(value) != cf.CFStringGetTypeID(): return ""
+                buf = ctypes.create_string_buffer(cf.CFStringGetLength(value) * 4 + 1)
+                return buf.value.decode() if cf.CFStringGetCString(value, buf, len(buf), 0x08000100) else ""
+            pending, seen = [ax.AXUIElementCreateApplication(\(app.processIdentifier))], 0
+            while pending:
+                item = pending.pop()
+                seen += 1
+                if seen > 4000: sys.exit("AX traversal bound")
+                if text(get(item, "AXIdentifier")) == sys.argv[1]:
+                    print(json.dumps(next((s for s in (text(get(item, a)) for a in ("AXValue", "AXTitle", "AXDescription")) if s), "")))
+                    sys.exit(0)
+                children = get(item, "AXChildren")
+                if children:
+                    pending.extend(cf.CFArrayGetValueAtIndex(children, i) for i in range(cf.CFArrayGetCount(children)))
+            sys.exit("no element " + sys.argv[1])
+            """, identifier], env: [:])
+        let last = result.out.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
+        guard result.status == 0,
+              let said = (try? JSONSerialization.jsonObject(with: Data(last.utf8), options: .fragmentsAllowed)) as? String,
+              !said.isEmpty else {
+            throw CannotMeasure("the system accessibility read of \(identifier) failed: \(result.out.debugDescription)")
+        }
+        return said
+    }
+
     /// Click `key`, once it is shown and hittable, never an exception that names no side. Shown
     /// but never hittable: APPARATUS (XCTest cannot click it). Not shown: `missing`'s red, PRODUCT
     /// when the search works and `premise` holds. A target drawn from what the daemon holds names
@@ -9410,7 +9870,7 @@ final class FirstRunProof: XCTestCase {
     @discardableResult
     private func tap(_ ui: XCUIApplication, _ key: Key, _ what: String, premise: Premise? = nil,
                      file: StaticString = #filePath, line: UInt = #line) -> Bool {
-        let end = Date().addingTimeInterval(10)
+        var end = Date().addingTimeInterval(10)
         repeat {
             if let e = locate(ui, key) {
                 // Shown but out of view (off screen, or clipped by its scroll view): scrolled to,
@@ -9418,21 +9878,46 @@ final class FirstRunProof: XCTestCase {
                 // A menu item is in its open menu, not in a scroll view: hittable is enough.
                 let reached: () -> Bool
                 if case .menuItem = key { reached = { e.isHittable } } else { reached = { self.inView(ui, e) } }
+                // macOS asking whether Vox may find devices on local networks disables all of
+                // Vox's controls until it is answered: answered Allow, as a person does.
+                if !reached(), let stayed = localNetworkQuestionStayed() {
+                    keepTree(ui, "macOS's local network question stayed")
+                    XCTFail("APPARATUS: macOS's question \(stayed), so \(what) (\(key)) could not be clicked",
+                            file: file, line: line)
+                    return false
+                }
+                // Vox put behind another app, not by the proof (a handoff of its own, the HTTP
+                // control's browser, or Vox's own file panel or preview in front): clicked back
+                // into, as a person does.
+                if !reached(), ui.state == .runningBackground, !handedOff, expectedHTTPActivation == nil,
+                   !["com.apple.appkit.xpc.", "com.apple.quicklook."].contains(where: {
+                       NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix($0) == true
+                   }) {
+                    _ = bringBack(ui)
+                }
                 if !reached() { scrollTo(ui, e) }
                 if !reached() {
                     // Notification Center's container while a banner shows can take XCTest's hit
-                    // point from a target already in view: waited out as below, never clicked through.
+                    // point from a target already in view; and a banner shown anywhere (macOS's
+                    // "Software Update Available" at the screen's corner) can leave Vox's whole
+                    // tree disabled while it shows. Waited out, as a person waits, never clicked
+                    // through; the attempt's own bound waits with it.
                     let at = CGPoint(x: e.frame.midX, y: e.frame.midY)
-                    let clearBy = Date().addingTimeInterval(20)
-                    while !reached(), systemOverlayOver(at, targetHittable: e.isHittable) != nil, Date() < clearBy {
+                    let overlay = {
+                        self.systemOverlayOver(at, targetHittable: e.isHittable)
+                            ?? (ui.isEnabled ? nil : self.systemOverlayOver(nil, targetHittable: false))
+                    }
+                    let waited = Date(), clearBy = waited.addingTimeInterval(20)
+                    while !reached(), overlay() != nil, Date() < clearBy {
                         Thread.sleep(forTimeInterval: 0.5)
                     }
-                    if !reached(), let held = systemOverlayOver(at, targetHittable: e.isHittable) {
+                    if !reached(), let held = overlay() {
                         keepTree(ui, "a system window covered \(what)")
                         XCTFail("APPARATUS: \(held) covered \(what) (\(key)) for 20 s; not Vox's, and left alone",
                                 file: file, line: line)
                         return false
                     }
+                    end = end.addingTimeInterval(Date().timeIntervalSince(waited))
                 }
                 if reached() {
                     // A notification banner, or the screenshot overlay (the person may be taking
@@ -9485,18 +9970,35 @@ final class FirstRunProof: XCTestCase {
         return view.minY <= f.minY && f.maxY <= view.maxY
     }
 
-    /// The window's scroll view that holds `e` on `e`'s own surface. XCTest lists Settings' Add
-    /// Computer sheet among the descendants of the Settings scroll view it was presented from
-    /// (no Sheet element between them), and the sheet covers that scroll view wholly: XCTest
-    /// finds no hit point in it. One with no hit point is not where `e` is seen or scrolled.
+    /// The window's scroll view that holds `e` on `e`'s own surface: the innermost scroll view
+    /// around it in the window's accessibility tree. A query of each scroll view's descendants
+    /// for `e`'s identifier answered yes for the Session's attention list, under which General
+    /// is not (it is in the Session tab row), so General was scrolled for there and never
+    /// reached. XCTest lists Settings' Add Computer sheet among the descendants of the Settings
+    /// scroll view it was presented from (no Sheet element between them), and the sheet covers
+    /// that scroll view wholly: XCTest finds no hit point in it. One with no hit point is not
+    /// where `e` is seen or scrolled; the next one out is.
     private func holder(_ ui: XCUIApplication, of e: XCUIElement) -> XCUIElement? {
         let f = e.frame
         let id = e.identifier
-        return ui.windows.firstMatch.scrollViews.allElementsBoundByIndex.first(where: {
-            $0.frame.minX <= f.midX && f.midX <= $0.frame.maxX
-                && (id.isEmpty || $0.descendants(matching: .any).matching(identifier: id).firstMatch.exists)
-                && $0.isHittable
-        })
+        let window = ui.windows.firstMatch
+        guard let root = try? window.snapshot() else { return nil }
+        // The scroll views around `e`, innermost first.
+        func around(_ s: XCUIElementSnapshot, _ path: [XCUIElementSnapshot]) -> [XCUIElementSnapshot]? {
+            if (id.isEmpty || s.identifier == id) && s.frame == f {
+                return path.filter { $0.elementType == .scrollView }.reversed()
+            }
+            for child in s.children {
+                if let found = around(child, path + [s]) { return found }
+            }
+            return nil
+        }
+        guard let views = around(root, []), !views.isEmpty else { return nil }
+        let live = window.scrollViews.allElementsBoundByIndex
+        for view in views {
+            if let held = live.first(where: { $0.frame == view.frame }), held.isHittable { return held }
+        }
+        return nil
     }
 
     private func scrollTo(_ ui: XCUIApplication, _ e: XCUIElement) {
@@ -9720,6 +10222,19 @@ final class FirstRunProof: XCTestCase {
     private func type(_ ui: XCUIApplication, _ key: Key, _ text: String, _ what: String,
                       file: StaticString = #filePath, line: UInt = #line) {
         if tap(ui, key, what, file: file, line: line) { el(ui, key).typeText(text) }
+    }
+
+    /// `vox node list` once remembered nodes have restored: the control socket serves while they
+    /// are still restoring, so the public result is read until `want` holds, within the same
+    /// bound as the app's Ready recovery. The last list, whether or not it holds.
+    private func restoredNodes(_ vox: String, env: [String: String], _ want: (String) -> Bool) throws -> String {
+        let until = Date().addingTimeInterval(90)
+        var listed = try staged(vox, ["node", "list"], env: env)
+        while !want(listed) && Date() < until {
+            Thread.sleep(forTimeInterval: 0.25)
+            listed = try staged(vox, ["node", "list"], env: env)
+        }
+        return listed
     }
 
     /// A staging step: `vox` must succeed, else the staging was not achieved. Its output, trimmed.

@@ -1403,10 +1403,26 @@ pub const ROOM_VIEW_CHUNK_TOO_LARGE: &str =
 /// revision), or since the revision a continuing cursor names. A selection that carries no
 /// revision is read again ([`IpcClient::session_selection`]); a stale cursor starts over.
 pub const SESSIONS_CHANGED: &str = "the room's Sessions changed; refresh the listing";
+/// A Session page was torn by a fold of the room's Session activity while it was read. A page
+/// with a cursor is asked again once (the cursor's interval is what the refusal protects); the
+/// newest page, which pins nothing, may be asked again while [`newest_session_page_patience`]
+/// holds (#1763): by [`IpcClient::session_page_patient`] for a one-shot reader, or by a client
+/// that shares its connection, attempt by attempt, so no wait holds what others need.
+/// A page the node ends partway while it still runs, its first row already out, is this refusal
+/// too ([`IpcClient::session_page_limited`]).
+pub const SESSION_ACTIVITY_CHANGED: &str = "the room's Session activity changed; refresh the page";
 /// How long a Session list page is asked again while the room's Sessions move or its saved
 /// history refreshes ([`IpcClient::session_selection`]), and how often.
 pub const SESSION_PAGE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
-const SESSION_PAGE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// How often such a page is asked again.
+pub const SESSION_PAGE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether a newest Session page torn by moving activity, first asked at `began`, is asked again
+/// (#1763): the one policy, wherever the asking is done. Never a page with a cursor (`before`).
+#[must_use]
+pub fn newest_session_page_patience(before: Option<Digest32>, began: std::time::Instant) -> bool {
+    before.is_none() && began.elapsed() < SESSION_PAGE_PATIENCE
+}
 
 #[path = "ipc_governance.rs"]
 mod governance_page;
@@ -11401,7 +11417,23 @@ impl IpcClient {
         which: crate::node::drive::SessionFilter,
         before: Option<Digest32>,
     ) -> Result<Frame> {
-        self.session_page_limited(channel_id, which, before, 0)
+        self.session_page_limited(channel_id, which, before, 0, false)
+            .await
+    }
+
+    /// [`IpcClient::session_page`] for a one-shot reader that holds this connection for nothing
+    /// else (`vox room session`): a newest page torn by moving activity is asked again while
+    /// [`newest_session_page_patience`] holds.
+    ///
+    /// # Errors
+    /// As [`IpcClient::session_page`].
+    pub async fn session_page_patient(
+        &mut self,
+        channel_id: Digest32,
+        which: crate::node::drive::SessionFilter,
+        before: Option<Digest32>,
+    ) -> Result<Frame> {
+        self.session_page_limited(channel_id, which, before, 0, true)
             .await
     }
 
@@ -11418,8 +11450,10 @@ impl IpcClient {
         which: crate::node::drive::SessionFilter,
         before: Option<Digest32>,
         limit: u64,
+        patient: bool,
     ) -> Result<Frame> {
         let mut retry = false;
+        let began = std::time::Instant::now();
         loop {
             let supported = self.session_gap_supported != Some(false);
             let request = if supported {
@@ -11437,7 +11471,24 @@ impl IpcClient {
                     limit,
                 }
             };
-            let reply = self.request(&request).await;
+            // A page the node ended partway while it still runs was torn as it was written: once
+            // its first row is out, a fold's refusal can only end the connection. After the one
+            // re-ask on a new connection (`Self::request`) it is the same refusal, under the same
+            // policy, never a failure of the connection (#1763).
+            let reply = match self.request(&request).await {
+                Err(Error::Ipc(
+                    IpcHandshake::Cut
+                    | IpcHandshake::HungUp {
+                        still_running: true,
+                    },
+                )) => {
+                    self.reopen_reader().await?;
+                    Ok(Frame::Error {
+                        reason: Error::StreamRefused(SESSION_ACTIVITY_CHANGED).to_string(),
+                    })
+                }
+                reply => reply,
+            };
             match reply {
                 Ok(Frame::Error { reason })
                     if supported && reason == Error::UnknownIpcRequest.to_string() =>
@@ -11462,13 +11513,12 @@ impl IpcClient {
                     });
                 }
                 Ok(Frame::Error { reason })
-                    if !retry
-                        && reason
-                            == Error::StreamRefused(
-                                "the room's Session activity changed; refresh the page",
-                            )
-                            .to_string() =>
+                    if (!retry || (patient && newest_session_page_patience(before, began)))
+                        && reason == Error::StreamRefused(SESSION_ACTIVITY_CHANGED).to_string() =>
                 {
+                    if retry {
+                        tokio::time::sleep(SESSION_PAGE_POLL).await;
+                    }
                     retry = true;
                 }
                 // An interrupted page was asked again once already (`Self::request`).

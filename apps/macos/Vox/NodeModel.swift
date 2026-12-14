@@ -1859,6 +1859,11 @@ final class NodeModel: ObservableObject {
     func refreshMachineState() async { await readFacts() }
 
     private var observationNeedsRestart = false
+    /// Rooms whose Sessions the node said changed and that are still to be read again, and the
+    /// one pass that reads them (#1763): the observer is never held up by a busy Session, so a
+    /// message the node delivers meanwhile reaches its room's row at once.
+    private var sessionsDirty: Set<String> = []
+    private var sessionsPass: Task<Void, Never>?
 
     /// Account-wide pairing readback must not hold up room history or event consumption.
     /// Its own daemon connection is single-flight; an obsolete observation cannot publish.
@@ -1932,7 +1937,30 @@ final class NodeModel: ObservableObject {
                 }
                 return
             }
-            let view = try await client.view()
+            // The daemon answered: from here a failure is the held node's own connection or
+            // observer, never the daemon's reachability (#1760, ADR-034 WT-4). The machine rows
+            // keep the fresh list; the node's notice says what failed, with Try Again.
+            func heldNodeFailed(_ error: Error) {
+                daemonReachable = true
+                daemonFailure = nil
+                individualTrustFacts = [:]
+                individualTrustReads = [:]
+                observationNeedsRestart = true
+                ended = sentence(error)
+                nodeObservationEpoch = UUID()
+                threadDisplayRevision = nil
+                invalidateRoomAnchorState(preservingSnapshot: true)
+                invalidateMemberRoles()
+                reportBackground(error)
+            }
+            let view: NodeView
+            do {
+                view = try await client.view()
+            } catch {
+                guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
+                heldNodeFailed(error)
+                return
+            }
             guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
             finishControlRead(request)
             daemonReachable = true
@@ -1958,7 +1986,13 @@ final class NodeModel: ObservableObject {
                     stepRetentionLoading = false
                 }
 
-                try await client.subscribe(listener: Listener(model: self))
+                do {
+                    try await client.subscribe(listener: Listener(model: self))
+                } catch {
+                    guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
+                    heldNodeFailed(error)
+                    return
+                }
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
                 let refreshed = await refresh(restartObservation: false)
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
@@ -4537,7 +4571,7 @@ private final class Listener: ClientListener {
 
     func onSessions(room: String) async -> Bool {
         guard let model = current() else { return false }
-        await model.sessionsChanged(in: room)
+        model.sessionsSignalled(in: room)
         return current() != nil
     }
 }
@@ -4754,6 +4788,14 @@ extension NodeModel {
             }
         } catch {
             guard current() else { return }
+            // A page torn by the Session's own activity moving says nothing of access: while the
+            // newest page is followed, the window stays, says it may be behind, and the next tick
+            // reads it again; the next page read replaces the note (#1763). Any other failure
+            // still takes the window down.
+            if follows, case VoxError.ActivityChanged = error {
+                sessionNote = "The newest activity is still being read: it kept changing while it was read, so what is shown may be behind."
+                return
+            }
             discardSessionWindow(after: error, requiresReload: reloadNewest)
         }
     }
@@ -4995,6 +5037,20 @@ extension NodeModel {
             report(VoxError.Unknown(reason: asSentence(words)), operation: operation)
         }
         await readSession()
+    }
+
+    /// The node said `room`'s Sessions changed: read again by one pass at a time, once more after
+    /// it for a room signalled meanwhile, however often the node says so (#1763).
+    fileprivate func sessionsSignalled(in room: String) {
+        sessionsDirty.insert(room)
+        guard sessionsPass == nil else { return }
+        sessionsPass = Task { [weak self] in
+            while let model = self, let next = model.sessionsDirty.first {
+                model.sessionsDirty.remove(next)
+                await model.sessionsChanged(in: next)
+            }
+            self?.sessionsPass = nil
+        }
     }
 
     /// A Session in `room` opened, ended or was renamed, or what waits on this node changed.
