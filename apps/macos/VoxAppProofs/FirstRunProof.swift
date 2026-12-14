@@ -2998,7 +2998,7 @@ final class FirstRunProof: XCTestCase {
         try openComputers(computerB)
         _ = try reviewedComputerControl("computer-removal-keep-rooms",
             opening: Key.id("computer-remove-" + managementFp), "Review removing computer A")
-        try reviewedRoom(fullKeptRoom, consequence: "evict through vox room remove-member")
+        try reviewedRoom(fullKeptRoom, consequence: "evict from this room")
         // Hold the CLI's real review too, then change membership before either confirmation.
         // Its refusal is the oracle; the UI may change sentence case/punctuation, not words.
         let staleRemovalOracle = #"""
@@ -3141,7 +3141,7 @@ final class FirstRunProof: XCTestCase {
         guard keptOriginal.contains(cNode) else { throw Apparatus("computer C is not a member of the reviewed room") }
         _ = try reviewedComputerControl("computer-removal-keep-rooms",
             opening: Key.id("computer-remove-" + cFingerprint), "Review computer C with eviction")
-        try reviewedRoom(fullKeptRoom, consequence: "evict through vox room remove-member")
+        try reviewedRoom(fullKeptRoom, consequence: "evict from this room")
         guard tap(pairingUI, Key.id("computer-confirm"), "Remove computer C and evict its listed membership") else { return }
         try removalFinished(cFingerprint)
         let evictedC = try staged(vox, ["room", "roster", "--node", "protected", keptRoom], env: computerB)
