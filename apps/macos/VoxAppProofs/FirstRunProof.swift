@@ -6413,7 +6413,7 @@ final class FirstRunProof: XCTestCase {
     func testFirstRunUnlocksTheNodeAndQuitLeavesItReady() throws {
         let env = ProcessInfo.processInfo.environment
         let selectedStep = env["VOX_PROOF_STEP"] ?? ""
-        guard selectedStep.isEmpty || selectedStep == "stopped-download" else {
+        guard selectedStep.isEmpty || selectedStep == "stopped-download" || selectedStep == "composer-paste" else {
             throw Apparatus("unsupported first-run journey step: \(selectedStep)")
         }
         guard let appPath = env["VOX_PROOF_APP"], let scratchPath = env["VOX_PROOF_SCRATCH"] else {
@@ -6469,7 +6469,7 @@ final class FirstRunProof: XCTestCase {
         // steps 1 to 5): what they leave is staged by `vox` instead (alice attached, the room
         // mission with bob in it, each trusting the other, carol made), and the app opens as
         // alice, its first run answered.
-        let from = selectedStep == "stopped-download" ? 6 : Int(env["VOX_PROOF_FROM"] ?? "") ?? 1
+        let from = selectedStep.isEmpty ? Int(env["VOX_PROOF_FROM"] ?? "") ?? 1 : 6
         if from > 5 {
             try staged(vox, ["node", "create", "bob"], env: bobEnv)
             try staged(vox, ["node", "attach", "bob", "--passphrase-file", bobPass], env: voxEnv)
@@ -6620,6 +6620,49 @@ final class FirstRunProof: XCTestCase {
             }
         }
 
+        func composerPastes() throws -> Bool {
+            let valid = "LONG-PASTE-1772 " + String(repeating: "x", count: 2_000)
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.setString(valid, forType: .string) else {
+                throw Apparatus("cannot put the valid pasted message on the guest pasteboard")
+            }
+            guard tap(ui, Key.id("compose"), "the composer before a valid long paste") else { return false }
+            ui.typeKey("v", modifierFlags: .command)
+            ui.typeKey(.return, modifierFlags: [])
+            let receivedUntil = Date().addingTimeInterval(30)
+            var received = run(vox, ["room", "read", "--node", "bob", "--json", room], env: voxEnv)
+            while received.status == 0 && !received.out.contains(valid) && Date() < receivedUntil {
+                Thread.sleep(forTimeInterval: 0.25)
+                received = run(vox, ["room", "read", "--node", "bob", "--json", room], env: voxEnv)
+            }
+            guard received.status == 0 && received.out.contains(valid) else {
+                keepTree(ui, "Return after a valid long paste did not reach bob")
+                throw Product("Return after pasting a valid long message must send it without another focus click; bob's room read exited \(received.status): \(received.out.suffix(1200))")
+            }
+            XCTAssertEqual(el(ui, Key.id("compose")).value as? String, "",
+                           "PRODUCT: the acknowledged long pasted message must leave an empty composer")
+
+            // A send the node refuses keeps its text (D11): past what a post holds, pasted.
+            let long = String(repeating: "x", count: 70_000)
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.setString(long, forType: .string) else {
+                throw Apparatus("cannot put the oversized message on the guest pasteboard")
+            }
+            guard tap(ui, Key.id("compose"), "the composer before an oversized paste") else { return false }
+            ui.typeKey("v", modifierFlags: .command)
+            ui.typeKey(.return, modifierFlags: [])
+            guard words(ui, Key.id("status"), timeout: 30,
+                        "a post past what a post holds must be refused, said where the app says what failed",
+                        until: { $0.contains("a post holds at most") }) != nil else { return false }
+            let kept = (el(ui, Key.id("compose")).value as? String)?.count ?? 0
+            XCTAssertEqual(kept, 70_000,
+                           "PRODUCT: a send the node refused must leave its text in the composer (D11); it holds \(kept) characters")
+            el(ui, Key.id("compose")).typeKey("a", modifierFlags: .command)
+            el(ui, Key.id("compose")).typeKey(.delete, modifierFlags: [])
+            print("[proof] composer paste: Return reached bob with the valid long message; the oversized post was refused with all \(kept) characters kept")
+            return true
+        }
+
         if from > 5 {
             // The app attaches alice itself, her passphrase typed, as in step 2.
             let field = Key.id("passphrase")
@@ -6629,10 +6672,14 @@ final class FirstRunProof: XCTestCase {
             present(ui, Key.id("attached"), timeout: 60, "the app, its first run answered, must open attached as alice")
             listed = run(vox, ["node", "list"], env: voxEnv).out
             try openBobSession()
-            if selectedStep == "stopped-download" {
-                print("SELECTED PROOF STEP: stopped-download; other journey claims NOT RUN")
+            if !selectedStep.isEmpty {
+                print("SELECTED PROOF STEP: \(selectedStep); other journey claims NOT RUN")
                 guard tap(ui, Key.showing("mission"), "open the staged mission room") else { return }
-                guard try stoppedDownload() else { return }
+                if selectedStep == "stopped-download" {
+                    guard try stoppedDownload() else { return }
+                } else {
+                    guard try composerPastes() else { return }
+                }
                 return
             }
         } else {
@@ -8278,21 +8325,8 @@ final class FirstRunProof: XCTestCase {
         tap(ui, Key.id("to-bob"), "To: bob in the composer, off again")
         ui.typeKey(.escape, modifierFlags: [])
 
-        // (6b) A send the node refuses keeps its text (D11): past what a post holds, pasted.
-        let long = String(repeating: "x", count: 70_000)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(long, forType: .string)
-        tap(ui, Key.id("compose"), "the composer")
-        ui.typeKey("v", modifierFlags: .command)
-        ui.typeKey(.return, modifierFlags: [])
-        words(ui, Key.id("status"), timeout: 30,
-              "a post past what a post holds must be refused, said where the app says what failed",
-              until: { $0.contains("a post holds at most") })
-        let kept = (el(ui, Key.id("compose")).value as? String)?.count ?? 0
-        XCTAssertEqual(kept, 70_000,
-                       "PRODUCT: a send the node refused must leave its text in the composer (D11); it holds \(kept) characters")
-        el(ui, Key.id("compose")).typeKey("a", modifierFlags: .command)
-        el(ui, Key.id("compose")).typeKey(.delete, modifierFlags: [])
+        // (6b) Pasted input keeps keyboard focus; a refused send keeps its text (D11).
+        guard try composerPastes() else { return }
 
         // (6c) Retention opens at what the room keeps; Return never sets it (D14).
         try staged(vox, ["room", "retention", "--node", "alice", room, String(365 * 86_400)], env: voxEnv)

@@ -1944,16 +1944,30 @@ private struct RoomTimelineView: View {
     }
 
     private var composeInput: some View {
-        TextField("Message \(model.roomName(room))…", text: input, axis: .vertical)
+        // Measure one-to-four nonselectable lines, not the editable cell's full intrinsic height.
+        // The zero-width suffix keeps a trailing empty line measurable.
+        Text("\(Text(verbatim: draft))\(Text(verbatim: "\u{200B}"))")
             .lineLimit(1...4)
-            .focused($composing)
-            .shiftReturnAddsLine(composing)
-            .help("Return sends; ⇧Return starts a new line; @name addresses; ! marks urgent")
-            .accessibilityLabel("Message \(model.roomName(room)), as \(model.node)")
-            .textFieldStyle(.plain)
-            .frame(minWidth: 80 * scale, maxWidth: .infinity, minHeight: Space.s24 * scale)
-            .onSubmit { send(urgent: urgent) }
-            .accessibilityIdentifier("compose")
+            .textSelection(.disabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .hidden()
+            .accessibilityHidden(true)
+            .frame(minWidth: 80 * scale, idealWidth: 80 * scale,
+                   maxWidth: .infinity, minHeight: Space.s24 * scale)
+            .overlay {
+                GeometryReader { field in
+                    TextField("Message \(model.roomName(room))…", text: input, axis: .vertical)
+                        .lineLimit(1...4)
+                        .focused($composing)
+                        .shiftReturnAddsLine(composing)
+                        .help("Return sends; ⇧Return starts a new line; @name addresses; ! marks urgent")
+                        .accessibilityLabel("Message \(model.roomName(room)), as \(model.node)")
+                        .textFieldStyle(.plain)
+                        .frame(width: field.size.width, height: field.size.height)
+                        .onSubmit { send(urgent: urgent) }
+                        .accessibilityIdentifier("compose")
+                }
+            }
     }
 
     private var composeAttachment: some View {
