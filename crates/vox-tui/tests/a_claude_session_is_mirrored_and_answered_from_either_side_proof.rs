@@ -795,6 +795,10 @@ fn newest_page_after_two_cuts(w: &World, room: &str) {
     let (ok, shown, said) = w.vox(PERSON, &["room", "session", room, SESSION], None);
     let interrupted = cuts.load(Ordering::SeqCst);
     drop(relay);
+    assert!(
+        ok || interrupted == 0,
+        "PRODUCT: reading the Session failed after {interrupted} interrupted live replies; command said: {shown}{said}"
+    );
     assert_eq!(interrupted, 2, "APPARATUS: the relay did not interrupt exactly two consumed Session prefixes; command said: {shown}{said}");
     assert!(ok && shown.contains("echo follow-90"),
         "PRODUCT: reading the Session after two interrupted live replies must show its last call, not a connection failure; command said: {shown}{said}");
