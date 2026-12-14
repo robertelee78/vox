@@ -2480,13 +2480,20 @@ final class FirstRunProof: XCTestCase {
         }
         func waitProtectedWarning(_ timeout: TimeInterval) -> String? {
             let until = Date().addingTimeInterval(timeout)
+            var last: String? = ""
             while Date() < until {
-                let value = (locate(pairingUI, Key.id("trust-banner-member-" + protectedFp))
-                    ?? locate(pairingUI, Key.id("trust-banner"))).map(shown) ?? ""
-                if value.contains("room consent") && value.contains("not been observed") { return value }
+                if let element = locate(pairingUI, Key.id("trust-banner-member-" + protectedFp))
+                    ?? locate(pairingUI, Key.id("trust-banner")) {
+                    last = (try? element.snapshot()).map(snapshotShown)
+                } else { last = "" }
+                if let value = last, value.contains("room consent") && value.contains("not been observed") { return value }
                 Thread.sleep(forTimeInterval: 0.2)
             }
-            XCTFail("PRODUCT: paired member's missing room consent was not reported: \(onScreen(pairingUI))")
+            if last == nil {
+                XCTFail("APPARATUS: XCTest found the paired member's warning but could not read its final snapshot")
+            } else {
+                XCTFail("PRODUCT: paired member's missing room consent was not reported: \(onScreen(pairingUI))")
+            }
             return nil
         }
         guard let pendingConsent = waitProtectedWarning(90) else { return }
@@ -2517,11 +2524,16 @@ final class FirstRunProof: XCTestCase {
                     "the paired member must eventually show its observed reciprocal room consent",
                     until: { $0.contains("Reciprocal room consent is observed") && !$0.contains("stale") }) != nil else { return }
         let clearedUntil = Date().addingTimeInterval(90)
-        var remainingWarning = ""
+        var remainingWarningRead: String? = ""
         while Date() < clearedUntil {
-            remainingWarning = locate(pairingUI, Key.id("trust-banner")).map(shown) ?? ""
-            if !remainingWarning.contains("protected") { break }
+            if let element = locate(pairingUI, Key.id("trust-banner")) {
+                remainingWarningRead = (try? element.snapshot()).map(snapshotShown)
+            } else { remainingWarningRead = "" }
+            if let value = remainingWarningRead, !value.contains("protected") { break }
             Thread.sleep(forTimeInterval: 0.5)
+        }
+        guard let remainingWarning = remainingWarningRead else {
+            throw Apparatus("XCTest found the clearing trust warning but could not read its final snapshot")
         }
         XCTAssertFalse(remainingWarning.contains("protected"),
                        "PRODUCT: the protected member's warning must clear after reciprocal delivery: \(remainingWarning)")
@@ -7864,11 +7876,17 @@ final class FirstRunProof: XCTestCase {
         try staged(vox, ["trust", "add", "--node", "alice", fayFp, "--name", "fay",
                          "--identity-passphrase-file", alicePass], env: voxEnv)
         let oneWayUntil = Date().addingTimeInterval(90)
-        var oneWay = ""
+        var oneWayRead: String? = ""
         while Date() < oneWayUntil {
-            oneWay = (locate(ui, Key.id("trust-banner-member-" + fayFp)) ?? locate(ui, banner)).map(shown) ?? ""
-            if oneWay.contains("fay") && oneWay.contains("room consent") && oneWay.contains("not been observed") { break }
+            if let element = locate(ui, Key.id("trust-banner-member-" + fayFp)) ?? locate(ui, banner) {
+                oneWayRead = (try? element.snapshot()).map(snapshotShown)
+            } else { oneWayRead = "" }
+            if let value = oneWayRead,
+               value.contains("fay") && value.contains("room consent") && value.contains("not been observed") { break }
             Thread.sleep(forTimeInterval: 0.2)
+        }
+        guard let oneWay = oneWayRead else {
+            throw Apparatus("XCTest found Fay's trust guidance but could not read its final snapshot")
         }
         guard oneWay.contains("fay") && oneWay.contains("room consent") && oneWay.contains("not been observed") else {
             XCTFail("PRODUCT: Fay's local grant must name unobserved room consent: \(oneWay)")
