@@ -13,7 +13,7 @@ enum ComputerWords {
             return "check membership and authority when this room opens"
         }
         return command == row.localNode
-            ? "evict through vox room remove-member"
+            ? "evict from this room"
             : "ask the creator or an admin to remove this member"
     }
 
