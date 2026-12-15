@@ -8527,14 +8527,18 @@ final class FirstRunProof: XCTestCase {
                     throw Apparatus("explicit-read message must be wholly outside the selected room's viewport")
                 }
                 var beforeReadBy: [String]?
-                for line in run(vox, ["room", "read", "--node", "bob", "--json", room],
-                                env: voxEnv).out.split(separator: "\n") {
+                let beforeReceipts = try staged(vox, ["room", "read", "--node", "bob", "--json", room],
+                                                env: voxEnv)
+                for line in beforeReceipts.split(separator: "\n") {
                     guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                          row["text"] as? String == explicit else { continue }
+                          (row["envelope"] as? [String: Any])?["body"] as? String == explicit else { continue }
                     beforeReadBy = row["read_by"] == nil ? [] : row["read_by"] as? [String]
                 }
-                guard let beforeReadBy, !beforeReadBy.contains("alice") else {
-                    throw Apparatus("bob must observe that the exact offscreen message is not yet acknowledged by alice")
+                guard let beforeReadBy else {
+                    throw Apparatus("bob's receipt query did not contain the staged envelope body \(explicit): \(beforeReceipts.suffix(1200))")
+                }
+                guard !beforeReadBy.contains("alice") else {
+                    throw Apparatus("the staged offscreen message was already acknowledged before Mark as Read: \(beforeReadBy)")
                 }
                 tap(ui, Key.id("room-mark-read"), "Mark as Read beside the room-wide unread summary")
                 let clearUntil = Date().addingTimeInterval(15)
@@ -8552,7 +8556,7 @@ final class FirstRunProof: XCTestCase {
                     for line in run(vox, ["room", "read", "--node", "bob", "--json", room],
                                     env: voxEnv).out.split(separator: "\n") {
                         guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                              row["text"] as? String == explicit else { continue }
+                              (row["envelope"] as? [String: Any])?["body"] as? String == explicit else { continue }
                         readBy = row["read_by"] as? [String] ?? []
                     }
                     if !readBy.contains("alice") { Thread.sleep(forTimeInterval: 0.25) }
