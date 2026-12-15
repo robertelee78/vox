@@ -889,6 +889,11 @@ impl ChannelState {
             }
             let here = seq;
             seq = row.held_below(here - 1);
+            // Count the same held positions, but don't reopen a header already known
+            // to be a control. In a consent-heavy room that can be the whole page.
+            if row.control_positions().binary_search(&here).is_ok() {
+                continue;
+            }
             let Some(header) = row
                 .header_held(here)
                 .then(|| read.history_position_header(author, here))

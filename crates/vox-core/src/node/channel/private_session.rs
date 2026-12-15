@@ -1653,12 +1653,19 @@ impl ChannelState {
         {
             return None;
         }
-        Some(
-            self.drive_members()
-                .into_iter()
-                .filter(|peer| self.private_peer_current(store, peer).unwrap_or(false))
-                .collect(),
-        )
+        // This snapshot already enumerates drive members. Rebuilding that roster and
+        // reopening the same local removal decision for every peer made each publication
+        // quadratic while catching up on a room's history.
+        let me = self.me();
+        if self.has_left(&me) {
+            return Some(BTreeSet::new());
+        }
+        let mut peers = self.drive_members();
+        if !peers.is_empty() && self.is_member_removed(store, &me).unwrap_or(true) {
+            return Some(BTreeSet::new());
+        }
+        peers.retain(|peer| self.room_peer_current(store, peer).unwrap_or(false));
+        Some(peers)
     }
 
     fn private_peer_current(&self, store: &Store, peer: &Digest32) -> Result<bool> {
