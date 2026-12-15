@@ -1595,7 +1595,7 @@ final class NodeModel: ObservableObject {
         func current() -> Bool {
             selection == .room(id) && roomViewGeneration == viewGeneration && showing == displayed && ended == nil && generation == roomReadGeneration
                 && epoch == nodeObservationEpoch && revision == roomMessageRevision
-                && follows == timelineFollowingNewest
+                && follows == timelineFollowingNewest && !Task.isCancelled
         }
         // The older window's selection is what it asked for, not only what came back: a row left
         // out while it is not shown (a placeholder whose decision is open) is asked for again, in
@@ -1643,6 +1643,8 @@ final class NodeModel: ObservableObject {
                 rejectedRoomMark = nil
                 watchReads(id)
             }
+        } catch is CancellationError {
+            return
         } catch {
             guard current() else { return }
             // A room mutation can invalidate the fresh page between its two authority fences.
