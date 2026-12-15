@@ -45,7 +45,10 @@ guest log, source identity, and `AppProofs.xcresult` with XCTest's screenshots a
 attachments. A red still copies its results. The guest remains running for a UI
 evaluation; stop it with `tart stop vox-app-proofs` when finished. A concurrent run
 is refused by the cache's `run.lock`; inspect a stopped runner before removing a
-stale lock.
+stale lock. In the guest, a run removes a guest `run.lock` whose supervisor is gone (a guest
+stopped right after a run can keep one) and earlier runs' `source-*` checkouts; under twice
+14 GB plus the product's pull reserve free it removes the rebuildable `build-cache/debug`, and
+under 14 GB plus the reserve it refuses with `APPARATUS`.
 
 ```sh
 scripts/app-proofs.sh                         # suite, with its stated optional omissions
@@ -67,3 +70,35 @@ existing suite's scratch data and config directories.
 
 The suite builds its own isolated proof app. `VOX_PROOF_APP` naming an installed
 release is refused; it is not a way to prove an installed app.
+
+The iPhone-simulator journeys in `crates/vox-tui/tests/ffi_swift_proof.rs` cannot measure on a
+locked Mac: the simulator takes its data-protection keys from its Mac's keybag.
+`scripts/ios-proofs-vm.py` runs one of them in the guest `vox-ios-proofs`, a clone of
+`vox-app-proofs` with Xcode 27.2 and the iOS 27.2 simulator runtime, whose own screen lock, screen
+saver and sleep are off, and which has tmux (`brew install tmux`) for the Session stand-in the
+phone's Session leg types into (`support/claude_pane_standin.py`). It boots, reaches and feeds the
+guest as above, from the committed tree of the worktree it is given, and keeps the guest's build between runs. The journey's output and
+exit status come back unchanged to `target/ios-vm-results/<time>-<commit>-<guest>/` (`test.log`,
+`test.status`); the runner's own failures say `APPARATUS`. `--mutant` runs a script that makes
+one edit in the guest's checkout, runs the journey once and restores the checkout. One run holds
+the guest at a time, by a lock its process holds and that ends with it; `--who` names the holder.
+A journey name that selects no test, a build that runs none, and a mutant not undone are
+`APPARATUS`. A second guest, `vox-ios-proofs-2`, a clone of the first, runs another journey at
+the same time: `VOX_IOS_PROOF_VM=vox-ios-proofs-2` selects it, with its own lock, state
+directory, SSH key and address. Each has 8 CPUs and 32 GB (`tart set`; the runner keeps a
+guest's own size). macOS runs two macOS guests at a time, so `vox-app-proofs` stays stopped
+while both run. Before and after each run the runner removes what runs leave in a guest (their
+xcodebuild logs, simulators, scratch and old transfers); it removes the rebuildable debug build
+when space runs short, and refuses with `APPARATUS` a run that would leave less than the
+product's pull reserve (`RESERVE` in `crates/vox-core/src/node/pulls.rs`) plus 12 GB for the run.
+
+```sh
+scripts/ios-proofs-vm.py the_iphone_app_makes_reopens_and_erases_the_phones_node
+scripts/ios-proofs-vm.py --worktree ../other --mutant edit.sh the_iphone_app_makes_reopens_and_erases_the_phones_node
+scripts/ios-proofs-vm.py --who
+```
+
+The iPhone app's journey, `the_iphone_app_makes_reopens_and_erases_the_phones_node`, blocks the
+release (ADR-057 IO-8; final v0.5.0's claims, H-24): `scripts/release-gate.sh` skips it in its
+release suite and runs it once through this runner, in `vox-ios-proofs`, on the commit it gates.
+It runs in no CI workflow.

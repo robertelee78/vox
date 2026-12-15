@@ -16,6 +16,8 @@ const MAX_BYTES: usize = 1024 * 1024;
 const MAX_GAPS: usize = 32;
 const MAX_REASON: usize = 512;
 const CHANGED: &str = "the saved Session gap or its authority changed; refresh its status";
+/// Reserved ephemeral Session-news marker, not a harness Session or a saved activity row.
+pub(crate) const NEWS: &str = "vox:session-gap";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

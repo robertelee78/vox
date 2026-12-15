@@ -19,10 +19,10 @@
 //!
 //! **A repo with no room asks once, and a "no" is kept** (ADR-029 RB-5 – RB-7, v0.4.1): a session
 //! started in a directory the map does not name is told to ask the operator for the repo's room
-//! link, or a no. The operator binds a link with `vox room join <link> --node <agent node> --bind
-//! <dir>` at a terminal of their own, so the room's passphrase is typed there and never given in the
-//! session; a no is a block whose room is `none` (`vox agent room --none`), and silences the ask
-//! for that directory.
+//! link, or a no. The operator binds a link with `vox room join <link> --node <agent node>
+//! --bind <dir>` at a terminal of their own, so the room's passphrase is typed there and never
+//! given in the session; a no is a block whose room is `none` (`vox agent room --none`), and
+//! silences the ask for that directory.
 
 use std::path::{Path, PathBuf};
 

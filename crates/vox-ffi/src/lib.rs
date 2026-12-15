@@ -10,8 +10,9 @@
 //!
 //! What crosses the boundary, and what does not:
 //!
-//! - **In:** a data root or profile directory, passphrases (consumed by the core and never
-//!   returned), room links, text, labels, bytes for app streams.
+//! - **In:** a data root or profile directory, passphrases (as a [`Passphrase`] handle whose bytes
+//!   Rust holds and wipes, consumed by the core and never returned), room links, text, labels,
+//!   bytes for app streams.
 //! - **Out:** fingerprints and room ids as base32 text, rendered messages, event notices, and the
 //!   bytes of app streams and datagrams. **No key material**: signing, sealing and unsealing stay
 //!   inside the core (ADR-014's FFI contract).
@@ -28,15 +29,26 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::runtime::{Handle, Runtime};
 use vox_core::hash::Digest32;
-use vox_core::node::actor::{EventStreamItem, Node, NodeHandle};
+use vox_core::node::actor::{EventStreamItem, NodeHandle};
 use vox_core::node::api::{NodeCommand, NodeEvent, Outcome, Secret};
 use vox_core::node::link::{b32_decode, b32_encode};
-use vox_core::node::paths::Paths;
 
 uniffi::setup_scaffolding!();
 
+mod asks;
+mod chat;
 mod client;
 mod computer;
+mod network;
+mod node_computer;
+mod node_drive;
+mod node_files;
+mod node_read;
+mod node_rooms;
+mod node_sessions;
+mod phone;
+mod reply;
+pub use chat::{RoomPage, ThreadWindow};
 pub use client::{
     config_dir, room_group, room_group_words, AnchorReachSummary, AnchorSourceSummary,
     AnchorSummary, ClientListener, DecisionEvent, FfiMessageTag, FileOffer, FileShare,
@@ -50,8 +62,10 @@ pub use client::{
 pub use computer::{
     ComputerApplication, ComputerBindingAction, ComputerGroupConflict, ComputerGroupRetirement,
     ComputerIdentity, ComputerNode, ComputerNodeLifecycle, ComputerNodeObservation,
-    ComputerNodeStatus, ComputerStatus, ExchangeRecord, PairingPreview,
+    ComputerNodeStatus, ComputerRemoval, ComputerRemovalRoom, ComputerStatus, ExchangeRecord,
+    PairingPreview,
 };
+pub use reply::PostType;
 
 /// Anything that went wrong, with the core's reason.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -111,6 +125,13 @@ pub enum VoxError {
         /// What happened, for a person.
         reason: String,
     },
+    /// The room's Session activity moved while a page was read, so the page was not answered:
+    /// nothing about access or the node, and the newest page read again shows what moved (#1763).
+    #[error("{reason}")]
+    ActivityChanged {
+        /// The node's sentence, for a person.
+        reason: String,
+    },
 }
 
 fn failed(reason: impl Into<String>) -> VoxError {
@@ -130,7 +151,15 @@ fn outcome(_what: &str, out: Outcome) -> Result<(), VoxError> {
         // A saved trust whose key is still being delivered: the request succeeded.
         | Outcome::TrustedKeyPending => Ok(()),
         // The one sentence vox-core writes for the fault (ADR-028 E-7), never its variant's name
-        // and never prefixed with the call's.
+        // and never prefixed with the call's. The passphrase gate's is typed, as the daemon
+        // client's is, so the app asks for the passphrase and makes the same change again (D1).
+        Outcome::Failed(vox_core::node::api::Fault::PassphraseNeeded) => {
+            Err(VoxError::PassphraseNeeded {
+                reason: vox_core::node::api::Fault::PassphraseNeeded
+                    .explain()
+                    .to_owned(),
+            })
+        }
         Outcome::Failed(f) => Err(failed(f.explain())),
     }
 }
@@ -145,6 +174,11 @@ fn input_fingerprint(text: &str) -> Result<Digest32, VoxError> {
     vox_core::node::link::copied_identity(text)
         .map(|(fp, _)| fp)
         .map_err(|e| failed(e.to_string()))
+}
+
+/// A passphrase handle's bytes for one command, wiped when the core drops them (ADR-057 IO-13).
+fn secret(passphrase: &Passphrase) -> Secret {
+    Secret::new(passphrase.copy().as_bytes().to_vec())
 }
 
 /// A node's fingerprint as a person reads it (ADR-028 K-1, L-9): what the app draws wherever it
@@ -252,10 +286,69 @@ pub struct VoxNode {
     /// The node's own runtime. Held behind a lock so [`VoxNode::stop`] can shut it down.
     runtime: Mutex<Option<Runtime>>,
     rt: Handle,
-    node: NodeHandle,
+    /// The node, until [`VoxNode::stop`] takes it.
+    node: Mutex<Option<NodeHandle>>,
+    /// The node's name, which its computer knows it by.
+    name: vox_core::node::paths::NodeName,
+    /// This phone's computer (ADR-057 IO-17), until [`VoxNode::stop`] takes it.
+    computer: Mutex<Option<vox_core::node::computer::ComputerHost>>,
+    /// Admits a call to the node or its computer: each copy of either outside the node's runtime
+    /// is held with a read guard of it ([`Admitted`]), and [`VoxNode::stop`] takes it to write
+    /// once it has taken both, so that when it returns nobody holds either (ADR-057 IO-13).
+    gate: Arc<tokio::sync::RwLock<()>>,
+    /// Set first by [`VoxNode::stop`]: no call is admitted after it.
+    closing: std::sync::atomic::AtomicBool,
+    /// One stop at a time.
+    stopping: tokio::sync::Mutex<()>,
+    /// Set once the runtime a stop took has been dropped, with every task it ran: what every
+    /// stop waits for before it returns.
+    dropped: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+/// A copy of the node or of its computer, admitted by [`VoxNode`]'s gate for as long as it
+/// lives.
+pub(crate) struct Admitted<T> {
+    value: T,
+    _gate: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl<T> std::ops::Deref for Admitted<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
 }
 
 impl VoxNode {
+    /// `slot`'s value, admitted, while the node runs; "the node stopped" once it is stopping.
+    fn admit<T: Clone>(&self, slot: &Mutex<Option<T>>) -> Result<Admitted<T>, VoxError> {
+        let stopped = || failed("the node stopped");
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(stopped());
+        }
+        let gate = Arc::clone(&self.gate)
+            .try_read_owned()
+            .map_err(|_| stopped())?;
+        let value = slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(stopped)?;
+        Ok(Admitted { value, _gate: gate })
+    }
+
+    /// The node, while it runs.
+    fn node(&self) -> Result<Admitted<NodeHandle>, VoxError> {
+        self.admit(&self.node)
+    }
+
+    /// This phone's computer, while the node runs.
+    pub(crate) fn computer(
+        &self,
+    ) -> Result<Admitted<vox_core::node::computer::ComputerHost>, VoxError> {
+        self.admit(&self.computer)
+    }
+
     /// Run `fut` on the node's runtime and await it from wherever the caller is — the
     /// foreign executor, typically. The work never runs on the caller's thread.
     async fn on_node<T, F>(&self, fut: F) -> Result<T, VoxError>
@@ -270,7 +363,7 @@ impl VoxNode {
     }
 
     async fn apply(&self, what: &'static str, cmd: NodeCommand) -> Result<(), VoxError> {
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move { outcome(what, node.apply(cmd).await) })
             .await
     }
@@ -281,7 +374,7 @@ impl VoxNode {
         &self,
         what: &'static str,
         change: NodeCommand,
-        passphrase: Option<String>,
+        passphrase: Option<Arc<Passphrase>>,
     ) -> Result<(), VoxError> {
         let Some(passphrase) = passphrase else {
             return self.apply(what, change).await;
@@ -289,7 +382,7 @@ impl VoxNode {
         self.apply(
             "checking the identity passphrase",
             NodeCommand::VerifyPassphrase {
-                passphrase: Secret::new(passphrase.into_bytes()),
+                passphrase: secret(&passphrase),
             },
         )
         .await?;
@@ -306,89 +399,118 @@ impl VoxNode {
 #[uniffi::export]
 impl VoxNode {
     /// Start a node on `data_dir`, creating its identity under `passphrase` on first use
-    /// and unlocking it afterwards, listening on `listen` (e.g. `0.0.0.0:0`).
+    /// and unlocking it afterwards, listening on `listen` (e.g. `[::]:0`: both families, which
+    /// an iPhone on an IPv6-only network needs to reach anyone, ADR-057 IO-4). Every room it
+    /// held open when it last stopped opens again with no passphrase asked (ADR-010 AR-25); a
+    /// room closed on purpose stays closed until [`Self::open_room`] (AR-26).
+    ///
+    /// The node started is the one `data_dir` holds (`phone::node_on_disk`), or `default` in a
+    /// directory that holds none; the iPhone's node is made by name with [`Self::make`].
+    ///
+    /// The data root is a computer (ADR-057 IO-17): its computer starts first, then the node, as
+    /// that computer's selected personal node (`phone.rs`). `computer_name` names the computer
+    /// when this start creates it (the device's name as iOS gives it to the app); a computer made
+    /// before keeps its name.
+    ///
+    /// The iOS app starts it through `VoxNodeProfile.start` (`swift/VoxNodeProfile.swift`), which
+    /// first keeps the directory out of backups and readable only while the device is unlocked
+    /// (ADR-057 IO-13).
     ///
     /// # Errors
-    /// A wrong passphrase, an unusable directory, or an address that will not bind.
+    /// A wrong passphrase, an unusable directory, an address that will not bind, or a computer
+    /// state that cannot open.
     #[uniffi::constructor]
     pub async fn start(
         data_dir: String,
-        passphrase: String,
+        computer_name: String,
+        passphrase: Arc<Passphrase>,
         listen: String,
     ) -> Result<Arc<Self>, VoxError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("vox-node")
-            .thread_stack_size(vox_core::node::actor::NODE_THREAD_STACK)
-            .enable_all()
-            .build()
-            .map_err(|e| failed(format!("starting the node's runtime: {e}")))?;
-        let rt = runtime.handle().clone();
-        let dir = std::path::PathBuf::from(&data_dir);
-        let bind: std::net::SocketAddr = listen
-            .parse()
-            .map_err(|_| failed(format!("{listen:?} is not an address to listen on")))?;
-        let node = rt
-            .spawn(async move {
-                let paths = Paths::resolve("default", Some(&dir), Some(&dir.join("config")))
-                    .map_err(|e| failed(format!("node directory: {e}")))?;
-                let node = Node::spawn_networked(paths, bind)
-                    .map_err(|e| failed(format!("starting the node: {e}")))?;
-                let secret = Secret::new(passphrase.into_bytes());
-                let out = if node.view().identity.is_none() {
-                    node.apply(NodeCommand::CreateIdentity { passphrase: secret })
-                        .await
-                } else {
-                    node.apply(NodeCommand::Unlock { passphrase: secret }).await
-                };
-                outcome("unlocking the identity", out)?;
-                Ok::<_, VoxError>(node)
-            })
-            .await
-            .map_err(|_| failed("the node's runtime stopped"))??;
-        Ok(Arc::new(Self {
-            runtime: Mutex::new(Some(runtime)),
-            rt,
-            node,
-        }))
+        let name = phone::node_on_disk(data_dir.clone()).unwrap_or_else(|| "default".to_owned());
+        let name =
+            vox_core::node::paths::NodeName::parse(&name).map_err(|e| failed(e.to_string()))?;
+        Self::launch(data_dir, name, computer_name, passphrase, listen).await
     }
 
     /// This node's identity fingerprint, base32 — what others `trust`.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        self.node
-            .view()
-            .identity
+        self.node()
+            .ok()
+            .and_then(|node| node.view().identity)
             .map(|i| b32_encode(&i.fingerprint))
             .unwrap_or_default()
     }
 
-    /// Stop the node: every room is locked and the network torn down. The object is
-    /// unusable afterwards.
+    /// Stop the node: what the app calls when the phone locks or the app leaves the foreground
+    /// (ADR-057 IO-13). Secret-using work stops, every room is locked and its key wiped, the
+    /// identity's keys and derived material are wiped, and the network is torn down. This phone's
+    /// computer stops with it: its follower ends, and its management role, its signer and its
+    /// presence are dropped. No call is admitted once it begins (each says the node stopped), and
+    /// it returns once the store is closed, every task the node ran has been dropped and no call
+    /// still holds the node or its computer: nothing of either is held after it, whether or not
+    /// the app keeps this object. Every stop returns only once that teardown has finished,
+    /// whichever stop began it and even when that stop's caller stopped waiting for it. Rooms open
+    /// now stay remembered, and open again at the next [`Self::start`].
     pub async fn stop(&self) {
-        let node = self.node.clone();
-        let _ = self
-            .on_node(async move {
-                let _ = node.apply(NodeCommand::Shutdown).await;
-                Ok(())
-            })
-            .await;
-        if let Some(rt) = self
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _one = self.stopping.lock().await;
+        let computer = self
+            .computer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(computer) = &computer {
+            computer.detached(&self.name);
+            computer.stop();
+        }
+        let node = self
+            .node
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(node) = &node {
+            let node = node.clone();
+            let _ = self
+                .rt
+                .spawn(async move {
+                    let _ = node.apply(NodeCommand::Shutdown).await;
+                })
+                .await;
+        }
+        drop((node, computer));
+        let runtime = self
             .runtime
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            rt.shutdown_background();
+            .take();
+        if let Some(runtime) = runtime {
+            // Dropping the runtime returns once every task on it has been dropped: the actor,
+            // the management role's, the presence's, every listener's and every admitted call's
+            // running there, with the copies of the node and of its computer they held, however
+            // long they had to wait. On a thread of its own, so that the app's executor is not
+            // held while it waits, and so that it runs to its end whether or not this stop's
+            // caller keeps waiting: it is taken and handed over with no wait in between.
+            let dropped = Arc::clone(&self.dropped);
+            std::thread::spawn(move || {
+                drop(runtime);
+                dropped.send_replace(true);
+            });
         }
+        // Whichever stop handed the runtime over, every stop waits for it to be dropped.
+        let _ = self.dropped.subscribe().wait_for(|dropped| *dropped).await;
+        // What is left: a call admitted before the stop began that still holds its copy outside
+        // the runtime, between taking it and handing it to the runtime, which now refuses it.
+        drop(self.gate.write().await);
     }
 
     /// Every room this node holds.
     #[must_use]
     pub fn rooms(&self) -> Vec<Room> {
-        self.node
-            .view()
-            .channels
+        self.node()
+            .map(|node| node.view().channels)
+            .unwrap_or_default()
             .into_iter()
             .map(|c| Room {
                 id: b32_encode(&c.channel_id),
@@ -409,9 +531,13 @@ impl VoxNode {
     ///
     /// # Errors
     /// If the node refuses.
-    pub async fn create_room(&self, name: String, passphrase: String) -> Result<String, VoxError> {
+    pub async fn create_room(
+        &self,
+        name: String,
+        passphrase: Arc<Passphrase>,
+    ) -> Result<String, VoxError> {
         let before: Vec<Digest32> = self
-            .node
+            .node()?
             .view()
             .channels
             .iter()
@@ -422,11 +548,11 @@ impl VoxNode {
             NodeCommand::CreateChannel {
                 name,
                 anchors: vox_core::nat::bootstrap::BootstrapSet::new(),
-                passphrase: Secret::new(passphrase.into_bytes()),
+                passphrase: secret(&passphrase),
             },
         )
         .await?;
-        self.node
+        self.node()?
             .view()
             .channels
             .iter()
@@ -435,29 +561,49 @@ impl VoxNode {
             .ok_or_else(|| failed("the room was created but is not listed"))
     }
 
-    /// Open a room this node already holds, after a restart.
+    /// Open a room this node holds but has closed: one closed on purpose, or one that did not
+    /// open again at start.
     ///
     /// # Errors
     /// A wrong passphrase, or no such room.
-    pub async fn open_room(&self, room: String, passphrase: String) -> Result<(), VoxError> {
+    pub async fn open_room(
+        &self,
+        room: String,
+        passphrase: Arc<Passphrase>,
+    ) -> Result<(), VoxError> {
         let channel_id = digest(&room, "room id")?;
         self.apply(
             "opening the room",
             NodeCommand::OpenChannel {
                 channel_id,
-                passphrase: Secret::new(passphrase.into_bytes()),
+                passphrase: secret(&passphrase),
             },
         )
         .await
+    }
+
+    /// Close a room on purpose: its key is wiped and it is no longer opened at
+    /// [`Self::start`]; opening it again asks for its passphrase (ADR-010 AR-26).
+    ///
+    /// # Errors
+    /// No such open room.
+    pub async fn close_room(&self, room: String) -> Result<(), VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        self.apply("closing the room", NodeCommand::CloseChannel { channel_id })
+            .await
     }
 
     /// Join a room from a `vox://` link; returns its id.
     ///
     /// # Errors
     /// A wrong passphrase, or no member could be reached.
-    pub async fn join_room(&self, link: String, passphrase: String) -> Result<String, VoxError> {
+    pub async fn join_room(
+        &self,
+        link: String,
+        passphrase: Arc<Passphrase>,
+    ) -> Result<String, VoxError> {
         let before: Vec<Digest32> = self
-            .node
+            .node()?
             .view()
             .channels
             .iter()
@@ -467,11 +613,11 @@ impl VoxNode {
             "joining the room",
             NodeCommand::JoinChannel {
                 link,
-                passphrase: Secret::new(passphrase.into_bytes()),
+                passphrase: secret(&passphrase),
             },
         )
         .await?;
-        self.node
+        self.node()?
             .view()
             .channels
             .iter()
@@ -486,7 +632,7 @@ impl VoxNode {
     /// If the room is not open.
     pub async fn invite(&self, room: String) -> Result<String, VoxError> {
         let channel_id = digest(&room, "room id")?;
-        let node = self.node.clone();
+        let node = self.node()?;
         self.on_node(async move {
             let mut events = node.subscribe();
             outcome(
@@ -518,6 +664,50 @@ impl VoxNode {
             .await
     }
 
+    /// Post a `say`, an `ask` or an `answer` to a room, as a reply to message `re` (its id)
+    /// when that is not empty, addressed `to` members (whole fingerprints, or one Session of one
+    /// as `<fingerprint>/<session id>`; none: the room) and `urgent`, by the one set of rules
+    /// [`VoxClient::post`] follows: a reply spends a hop of its parent's, joins its parent's
+    /// thread and carries that thread's tags, so every member reads it as if a daemon client had
+    /// posted it (ADR-057 H-1; ADR-028 K-4; ADR-033 CO-2).
+    ///
+    /// # Errors
+    /// An empty message, a `re` that is not a message id, an addressee that is not a whole
+    /// fingerprint or a Session not open in the room, a parent this node cannot read (nothing is
+    /// posted), or the room not open.
+    pub async fn post_message(
+        &self,
+        room: String,
+        kind: PostType,
+        text: String,
+        re: String,
+        to: Vec<String>,
+        urgent: bool,
+    ) -> Result<(), VoxError> {
+        let channel_id = digest(&room, "room id")?;
+        let mut env = reply::draft(kind.kind(), &text, &re)?;
+        let sessions = client::address(&mut env, &to, urgent)?;
+        let mut saved = reply::Saved {
+            history: self.node()?.history_reader(),
+            channel_id,
+        };
+        let node = self.node()?;
+        self.on_node(async move {
+            if !sessions.is_empty() {
+                let mut c =
+                    vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
+                client::sessions_addressable(&mut c, channel_id, &sessions).await?;
+            }
+            reply::apply(&mut env, &mut saved, "posted").await?;
+            let text = env.to_text();
+            outcome(
+                "posting",
+                node.apply(NodeCommand::SendText { channel_id, text }).await,
+            )
+        })
+        .await
+    }
+
     /// Read one bounded display page, newest when `before` is absent. Continue before
     /// the first returned message while `older` is nonzero; no retained history is truncated.
     ///
@@ -533,7 +723,7 @@ impl VoxNode {
             .as_deref()
             .map(|h| digest(h, "message id"))
             .transpose()?;
-        let history = self.node.history_reader();
+        let history = self.node()?.history_reader();
         self.on_node(async move {
             let page = history
                 .older_page(channel_id, before, 64)
@@ -551,8 +741,10 @@ impl VoxNode {
     /// Deliver newly readable messages without retaining every delivered hash.
     /// Existing readable history is available through [`VoxNode::read_page`].
     pub fn subscribe(&self, listener: Arc<dyn EventListener>) {
-        let mut events = self.node.subscribe();
-        let node = self.node.clone();
+        let Ok(node) = self.node() else {
+            return;
+        };
+        let mut events = node.subscribe();
         let history = node.history_reader();
         let mut delivered: std::collections::HashMap<Digest32, vox_core::node::api::HistoryCursor> =
             node.view()
@@ -624,7 +816,7 @@ impl VoxNode {
         &self,
         fingerprint: String,
         name: String,
-        passphrase: Option<String>,
+        passphrase: Option<Arc<Passphrase>>,
     ) -> Result<(), VoxError> {
         let fingerprint = input_fingerprint(&fingerprint)?;
         self.keyring_change(
@@ -646,7 +838,7 @@ impl VoxNode {
     pub async fn untrust(
         &self,
         fingerprint: String,
-        passphrase: Option<String>,
+        passphrase: Option<Arc<Passphrase>>,
     ) -> Result<(), VoxError> {
         let fingerprint = input_fingerprint(&fingerprint)?;
         self.keyring_change(
@@ -667,14 +859,14 @@ impl VoxNode {
         } else {
             Some(digest(&room, "room id")?)
         };
-        let inner = self
-            .node
+        let node = self.node()?;
+        let inner = node
             .app()
             .listen(room, &label)
             .map_err(|e| failed(e.to_string()))?;
         Ok(Arc::new(AppListener {
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
-            hub: Arc::clone(self.node.app()),
+            hub: Arc::clone(node.app()),
             rt: self.rt.clone(),
         }))
     }
@@ -692,7 +884,7 @@ impl VoxNode {
         datagrams: bool,
     ) -> Result<Arc<AppStream>, VoxError> {
         let (room, peer) = (digest(&room, "room id")?, input_fingerprint(&peer)?);
-        let hub = Arc::clone(self.node.app());
+        let hub = Arc::clone(self.node()?.app());
         let stream = self
             .on_node(async move {
                 hub.open(room, peer, labels, datagrams)
@@ -848,6 +1040,15 @@ impl AppStream {
     }
 }
 
+/// Whether `text` reads as a computer pairing code, by the parser that previewing a pasted code
+/// reads it with: what a scanned QR code is checked with before Add Computer reviews it (ADR-057
+/// IO-23, H-37).
+#[uniffi::export]
+#[must_use]
+pub fn is_computer_pairing_code(text: String) -> bool {
+    vox_core::node::computer::is_pairing_code(text.trim())
+}
+
 /// Parsed supported copied identity; its name is only a user-editable hint.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct CopiedIdentity {
@@ -865,4 +1066,12 @@ pub fn parse_copied_identity(text: String) -> Result<CopiedIdentity, VoxError> {
         fingerprint: b32_encode(&fp),
         name,
     })
+}
+
+/// Whether `text` reads as a room link, by the parser `join_room` reads it with: what a scanned QR
+/// code is checked with before it fills the join screen's link field (ADR-057 IO-23, H-33).
+#[uniffi::export]
+#[must_use]
+pub fn is_room_link(text: String) -> bool {
+    vox_core::node::link::InviteLink::parse(text.trim()).is_ok()
 }

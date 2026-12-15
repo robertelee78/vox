@@ -443,14 +443,18 @@ hash mismatch means the bytes received are not the ones announced.
 
 **Check:**
 
-- `the offer of report.txt is gone: robertGPT no longer serves it`: the sharer stopped. Their
-  `vox share list family` does not list it.
+- `withdrew trust in this node`: your node has received the sharer's signed trust withdrawal.
+  Reading the old announcement does not grant access.
+- `refused to serve it to this node`: the refusal does not establish whether the share ended,
+  your node lost access, or the service did not answer.
 - `the offer of report.txt cannot be collected now`, with a reason: the sharer cannot be reached.
 - `already exists; vox room get never overwrites a file`: pick another `--out` path.
 - A share your node did not pull by itself is addressed to someone else, or comes from a node not
   in your keyring ([where a shared file lands](files.md#where-a-shared-file-lands)).
 
-**Fix:** ask the sharer to share the file again, then pull again. Never open a `.part` file.
+**Fix:** ask the sharer whether the file is still available to you. If they stopped sharing it,
+they can share it again; if they withdrew trust, resharing alone does not restore access.
+Never open a `.part` file.
 
 **Confirm:** Vox names the saved file and says it `matches its announced SHA-256`.
 

@@ -109,15 +109,7 @@ final class NodeModel: ObservableObject {
         @MainActor init(_ m: RoomMessage, me: String) {
             id = m.id
             millis = m.createdMillis
-            let said = m.owed ? "" : NodeModel.body(m)
-                .split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-            words = said.isEmpty ? "new message" : "\(NodeModel.author(m, me: me)): \(said)"
-        }
-
-        /// Conversation can be previewed and drawn in General. Reserved Session announcements
-        /// and node plumbing remain available to their own readers, never matched by body text.
-        static func shows(_ m: RoomMessage) -> Bool {
-            !["hello", "bye", "session", "session-end", "ping", "pong"].contains(m.kind)
+            words = m.preview(me: me)
         }
     }
 
@@ -1399,7 +1391,7 @@ final class NodeModel: ObservableObject {
                     throw VoxError.Failed(reason: "The saved room changed while reading its preview.")
                 }
                 let current = previewArrivals[room, default: 0] == arrivals
-                if let shown = page.messages.last(where: Preview.shows) {
+                if let shown = page.messages.last(where: \.isConversation) {
                     guard let i = rooms.firstIndex(where: { $0.id == room }),
                           current || shown.createdMillis >= rooms[i].last?.millis ?? 0 else { return }
                     let preview = Preview(shown, me: me)
@@ -1460,6 +1452,15 @@ final class NodeModel: ObservableObject {
                     _ = await self.refresh()
                 } else {
                     await self.readFacts()
+                }
+                // Held again from this loop only, never from the observer's callback: holding
+                // the node again stops that observer. A try succeeds only once the node's
+                // observation is wholly restored; three that do not, and it is said on screen and
+                // left to Try Again (#1761).
+                if self.holdAgainWanted, self.holdAgainTries < Self.holdAgainLimit,
+                   let held = await AppModel.shared.holdAgain(self), !held {
+                    self.holdAgainTries += 1
+                    if self.holdAgainTries >= Self.holdAgainLimit { self.holdAgainSpent = true }
                 }
                 guard self.daemonReachable else { continue }
                 await self.readWaiting()
@@ -1594,7 +1595,7 @@ final class NodeModel: ObservableObject {
         func current() -> Bool {
             selection == .room(id) && roomViewGeneration == viewGeneration && showing == displayed && ended == nil && generation == roomReadGeneration
                 && epoch == nodeObservationEpoch && revision == roomMessageRevision
-                && follows == timelineFollowingNewest
+                && follows == timelineFollowingNewest && !Task.isCancelled
         }
         // The older window's selection is what it asked for, not only what came back: a row left
         // out while it is not shown (a placeholder whose decision is open) is asked for again, in
@@ -1629,21 +1630,21 @@ final class NodeModel: ObservableObject {
                 // Exact selection's zero metadata is not a new history cursor/count.
             } else {
                 roomWindowSelection = ("", [], [])
+                // A refresh can publish the first page while show is still reading the roster.
+                // Capture its unread boundary before drawing any of those messages marks them read.
+                var openingUnread: RoomUnread?
+                if instance == nil {
+                    openingUnread = try await readUnreadSummary(id)
+                    guard current() else { return }
+                }
                 let page = try await client.roomViewRead(room: id, view: view)
                 guard current() else { return }
-                roomInstance = page.instance
-                roomOlder = page.older
-            roomProvisional = page.provisional
-                roomProvisional = page.provisional
-                roomBefore = page.before
-                let bounded = Self.boundedRoomRows(page.messages, newest: true)
-                roomOlder += UInt64(page.messages.count - bounded.count)
-                if roomOlder > 0 { roomBefore = bounded.first?.id }
-                messages = bounded
-                roomHasNewer = false
+                publishRoomPage(page, unread: openingUnread)
                 rejectedRoomMark = nil
                 watchReads(id)
             }
+        } catch is CancellationError {
+            return
         } catch {
             guard current() else { return }
             // A room mutation can invalidate the fresh page between its two authority fences.
@@ -1866,7 +1867,44 @@ final class NodeModel: ObservableObject {
 
     func refreshMachineState() async { await readFacts() }
 
+    /// Try Again in the node-stopped notice: read again, then hold the node again, once, when the
+    /// daemon lists it as this window's identity, attached and Ready (#1761).
+    func tryAgain() async {
+        holdAgainSpent = false
+        await readFacts()
+        if holdAgainWanted, let held = await AppModel.shared.holdAgain(self), !held,
+           holdAgainTries >= Self.holdAgainLimit {
+            holdAgainSpent = true
+        }
+    }
+
+    /// Holding the node again failed: said in the node-stopped notice (ADR-034 WT-3).
+    func holdAgainFailed(_ said: String) { ended = said }
+
+    /// Held again, but not wholly restored: said in the node-stopped notice, unless a read has
+    /// already said why.
+    func holdAgainIncomplete() {
+        if ended == nil { ended = "Vox held node \(node) again, but could not read its rooms again yet." }
+    }
+
+    /// The node's observation was last wholly restored: no recovery is owed.
+    var observationRestored: Bool { !observationNeedsRestart }
+
     private var observationNeedsRestart = false
+    /// The daemon lists this window's node attached and Ready as the same identity, yet this
+    /// client's hold on it failed: the daemon was restarted under the window (#1761).
+    private(set) var holdAgainWanted = false
+    /// The follow loop's tries to hold it again since its observation was last wholly restored.
+    private var holdAgainTries = 0
+    private static let holdAgainLimit = 3
+    /// The follow loop has spent its tries and holds the node again no more: said on screen,
+    /// with Try Again.
+    @Published private(set) var holdAgainSpent = false
+    /// Rooms whose Sessions the node said changed and that are still to be read again, and the
+    /// one pass that reads them (#1763): the observer is never held up by a busy Session, so a
+    /// message the node delivers meanwhile reaches its room's row at once.
+    private var sessionsDirty: Set<String> = []
+    private var sessionsPass: Task<Void, Never>?
 
     /// Account-wide pairing readback must not hold up room history or event consumption.
     /// Its own daemon connection is single-flight; an obsolete observation cannot publish.
@@ -1940,7 +1978,32 @@ final class NodeModel: ObservableObject {
                 }
                 return
             }
-            let view = try await client.view()
+            // The daemon answered: from here a failure is the held node's own connection or
+            // observer, never the daemon's reachability (#1760, ADR-034 WT-4). The machine rows
+            // keep the fresh list; the node's notice says what failed, with Try Again.
+            func heldNodeFailed(_ error: Error) {
+                daemonReachable = true
+                daemonFailure = nil
+                individualTrustFacts = [:]
+                individualTrustReads = [:]
+                observationNeedsRestart = true
+                ended = sentence(error)
+                holdAgainWanted = listedNode?.status == "Ready" && listedNode?.fingerprint == me
+                if holdAgainWanted, holdAgainTries >= Self.holdAgainLimit { holdAgainSpent = true }
+                nodeObservationEpoch = UUID()
+                threadDisplayRevision = nil
+                invalidateRoomAnchorState(preservingSnapshot: true)
+                invalidateMemberRoles()
+                reportBackground(error)
+            }
+            let view: NodeView
+            do {
+                view = try await client.view()
+            } catch {
+                guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
+                heldNodeFailed(error)
+                return
+            }
             guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
             finishControlRead(request)
             daemonReachable = true
@@ -1952,6 +2015,11 @@ final class NodeModel: ObservableObject {
             if view.keyring != keyring { keyring = view.keyring }
             if fresh.first(where: { $0.name == node })?.state == "attached", !recovering {
                 ended = nil
+            }
+            if !recovering {
+                holdAgainWanted = false
+                holdAgainTries = 0
+                holdAgainSpent = false
             }
             if recovering && restartObservation {
                 // A live connection does not establish that the selected room's snapshot
@@ -1966,7 +2034,13 @@ final class NodeModel: ObservableObject {
                     stepRetentionLoading = false
                 }
 
-                try await client.subscribe(listener: Listener(model: self))
+                do {
+                    try await client.subscribe(listener: Listener(model: self))
+                } catch {
+                    guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
+                    heldNodeFailed(error)
+                    return
+                }
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
                 let refreshed = await refresh(restartObservation: false)
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
@@ -1982,6 +2056,9 @@ final class NodeModel: ObservableObject {
                     ended = nil
                 }
                 observationNeedsRestart = false
+                holdAgainWanted = false
+                holdAgainTries = 0
+                holdAgainSpent = false
                 await reconcileUnread()
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return }
             }
@@ -2030,7 +2107,7 @@ final class NodeModel: ObservableObject {
         for i in rooms.indices {
             let here = offers.filter { $0.rooms.contains { $0.id == rooms[i].id } }
             if rooms[i].offered != here.count { rooms[i].offered = here.count }
-            let said = here.first.map { "\($0.short)… \($0.whyWords) — trust?" } ?? ""
+            let said = here.first?.waiting ?? ""
             if rooms[i].offerSaid != said { rooms[i].offerSaid = said }
         }
         await readHealth()
@@ -2353,14 +2430,16 @@ final class NodeModel: ObservableObject {
         _ = await show(selection, whileRecovering: false)
     }
 
-    private func publishRoomPage(_ page: FfiRoomRead, unread: RoomUnread) {
+    private func publishRoomPage(_ page: FfiRoomRead, unread: RoomUnread?) {
         roomInstance = page.instance
         roomHasNewer = false
         roomOlder = page.older
         roomProvisional = page.provisional
         roomBefore = page.before
-        unreadFrom = unread.first
-        unreadCount = Int(clamping: unread.addressed + unread.new + unread.coordination)
+        if let unread {
+            unreadFrom = unread.first
+            unreadCount = Int(clamping: unread.addressed + unread.new + unread.coordination)
+        }
         let bounded = Self.boundedRoomRows(page.messages, newest: true)
         roomOlder += UInt64(page.messages.count - bounded.count)
         if roomOlder > 0 { roomBefore = bounded.first?.id }
@@ -3248,7 +3327,7 @@ final class NodeModel: ObservableObject {
                   rooms.contains(where: { $0.id == id }) else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(link.url, forType: .string)
-            report(operation: operation, done: link.note.isEmpty ? "Room link copied." : "Room link copied. \(link.note)")
+            report(operation: operation, done: link.note.isEmpty ? RoomMenuWords.linkCopied : "\(RoomMenuWords.linkCopied) \(link.note)")
         } catch {
             guard nodeObservationEpoch == epoch, me == actor else { return }
             report(error, operation: operation)
@@ -3268,9 +3347,7 @@ final class NodeModel: ObservableObject {
             guard !Task.isCancelled, me == actor, nodeObservationEpoch == epoch,
                   rooms.contains(where: { $0.id == room }) else { return }
             scheduleUnread(room)
-            report(operation: operation, done: count == 0
-                   ? "No received messages from other members to mark read in this room."
-                   : "Room marked as read.")
+            report(operation: operation, done: RoomMenuWords.markedRead(count))
             await refresh()
         } catch {
             guard me == actor, nodeObservationEpoch == epoch else { return }
@@ -3287,7 +3364,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return "No room is on screen to leave." }
         do {
             if endingIt { try await client.end(room: id) } else { try await client.leave(room: id) }
-            report(operation: operation, done: endingIt ? "The room is ended for everyone." : "You left the room.")
+            report(operation: operation, done: endingIt ? RoomMenuWords.ended : RoomMenuWords.left)
             selection = nil
             await refresh()
             return nil
@@ -3305,8 +3382,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return false }
         do {
             try await client.setRetention(room: id, ttlSecs: seconds)
-            report(operation: operation, done: seconds == 0 ? "Messages here are kept for good."
-                : "Messages here are kept for \(Retention.words(seconds)), then deleted everywhere.")
+            report(operation: operation, done: Retention.set(seconds))
             return true
         } catch {
             report(error, operation: operation)
@@ -3484,8 +3560,7 @@ final class NodeModel: ObservableObject {
             stepRetentionRead = UUID()
             stepRetentionLoading = false
             await loadStepRetention()
-            let scope = stepRetentionAdmin ? "The room's Session step rule is" : "This node's Session step rule is"
-            report(operation: operation, done: "\(scope) \(Retention.words(seconds)). Message retention still applies.")
+            report(operation: operation, done: Retention.stepSet(seconds, admin: stepRetentionAdmin))
             return true
         } catch {
             report(error, operation: operation)
@@ -3504,7 +3579,7 @@ final class NodeModel: ObservableObject {
             let entry = try await client.renameRoom(room: id, name: name)
             report(
                 operation: operation,
-                done: "The room is now \(name) for every member. Entry \(entry).")
+                done: RoomMenuWords.renamed(name, entry: entry))
             await refresh()
             return true
         } catch {
@@ -3553,12 +3628,12 @@ final class NodeModel: ObservableObject {
         guard current() else { return nil }
         do {
             guard try await canEndRoom(room) else {
-                return "Only this room's creator or an admin can end it for everyone."
+                return RoomMenuWords.endRefused
             }
             guard current() else { return nil }
             try await client.end(room: room)
             guard current() else { return nil }
-            report(operation: operation, done: "The room is ended for everyone.")
+            report(operation: operation, done: RoomMenuWords.ended)
             sheet = nil
             select(nil)
             await refresh()
@@ -3585,7 +3660,7 @@ final class NodeModel: ObservableObject {
         guard let id = roomOnScreen else { return }
         do {
             try await client.setAdmin(room: id, member: member, admin: admin)
-            report(operation: operation, done: admin ? "Made the member an admin." : "Removed the member's admin role.")
+            report(operation: operation, done: RoomMenuWords.admin(admin))
         } catch {
             report(error, operation: operation)
         }
@@ -3835,8 +3910,8 @@ final class NodeModel: ObservableObject {
             pendingReadIDs.removeAll()
             readMarkEpoch = nodeObservationEpoch
         }
-        guard case .room(room) = selection, byID[message.id] != nil, message.author != me,
-              !message.owed, let instance = roomInstance else { return }
+        guard case .room(room) = selection, byID[message.id] != nil,
+              ReadRule.marks(message, me: me), let instance = roomInstance else { return }
         let context = ReadContext(room: room, actor: me, instance: instance)
         let mark = ReadMark(context: context, id: message.id)
         guard !marked.contains(mark), !pendingReadIDs.contains(mark) else { return }
@@ -4335,7 +4410,7 @@ final class NodeModel: ObservableObject {
             notifier.post(message, room: room, roomName: name, me: me)
         }
         // The room's row previews it.
-        if Preview.shows(message) {
+        if message.isConversation {
             previewArrivals[room, default: 0] += 1
             if let i = rooms.firstIndex(where: { $0.id == room }),
                message.createdMillis >= rooms[i].last?.millis ?? 0 {
@@ -4464,8 +4539,11 @@ final class NodeModel: ObservableObject {
     }
 
     /// Resume the same window after its owner has unlocked the node. Credentials and
-    /// the unlock mutation belong to AppModel; this only restores observation.
-    func resumeAfterUnlock(currentOwner: @MainActor () -> Bool) async throws -> Bool {
+    /// the unlock mutation belong to AppModel; this only restores observation. `restartFollow`:
+    /// the follow loop is started again; never from a path that runs inside that loop, whose
+    /// own task the restart would cancel (#1761).
+    func resumeAfterUnlock(restartFollow: Bool = true,
+                           currentOwner: @MainActor () -> Bool) async throws -> Bool {
         let epoch = nodeObservationEpoch
         guard currentOwner(), nodeObservationEpoch == epoch, !Task.isCancelled else { return false }
         let fresh = try await client.nodes()
@@ -4491,7 +4569,7 @@ final class NodeModel: ObservableObject {
             stepRetentionLoading = false
             watchReads(room)
         }
-        follow()
+        if restartFollow { follow() }
         return true
     }
 
@@ -4549,7 +4627,7 @@ private final class Listener: ClientListener {
 
     func onSessions(room: String) async -> Bool {
         guard let model = current() else { return false }
-        await model.sessionsChanged(in: room)
+        model.sessionsSignalled(in: room)
         return current() != nil
     }
 }
@@ -4766,6 +4844,14 @@ extension NodeModel {
             }
         } catch {
             guard current() else { return }
+            // A page torn by the Session's own activity moving says nothing of access: while the
+            // newest page is followed, the window stays, says it may be behind, and the next tick
+            // reads it again; the next page read replaces the note (#1763). Any other failure
+            // still takes the window down.
+            if follows, case VoxError.ActivityChanged = error {
+                sessionNote = "The newest activity is still being read: it kept changing while it was read, so what is shown may be behind."
+                return
+            }
             discardSessionWindow(after: error, requiresReload: reloadNewest)
         }
     }
@@ -5007,6 +5093,20 @@ extension NodeModel {
             report(VoxError.Unknown(reason: asSentence(words)), operation: operation)
         }
         await readSession()
+    }
+
+    /// The node said `room`'s Sessions changed: read again by one pass at a time, once more after
+    /// it for a room signalled meanwhile, however often the node says so (#1763).
+    fileprivate func sessionsSignalled(in room: String) {
+        sessionsDirty.insert(room)
+        guard sessionsPass == nil else { return }
+        sessionsPass = Task { [weak self] in
+            while let model = self, let next = model.sessionsDirty.first {
+                model.sessionsDirty.remove(next)
+                await model.sessionsChanged(in: next)
+            }
+            self?.sessionsPass = nil
+        }
     }
 
     /// A Session in `room` opened, ended or was renamed, or what waits on this node changed.

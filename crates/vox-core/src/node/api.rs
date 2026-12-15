@@ -611,6 +611,11 @@ pub enum GovernancePage {
         admin: bool,
         /// Governance revision used for this answer.
         revision: u64,
+        /// What a computer removal reviews of the room (ADR-043 CJ-10): a stamp of its current
+        /// members, its authority generation (admin certificates, revocations, member removals
+        /// and readmissions, expiries) and whether `target` may evict. Consents and shares do not
+        /// move it; a presence row does only when it completes after arriving before its parents.
+        scope: u64,
     },
     /// One exact service lookup.
     Service {
@@ -2537,13 +2542,12 @@ pub enum NodeEvent {
     /// to open an existing profile comes before the node exists, and is said through
     /// [`NodeConfig::on_profile_wait`](crate::node::actor::NodeConfig::on_profile_wait).
     WaitingForProfile,
-    /// A Session entry was written here, or reached this node and opened (ADR-029 CL-2): the
-    /// session `session_id` in the room `channel_id` has news. Its entries are not room messages,
-    /// so no other event says so.
+    /// A Session's activity, authority or history coverage changed (ADR-029 CL-2).
+    /// This invalidates Sessions only, never the room's conversation or unread.
     SessionEntry {
         /// The room.
         channel_id: Digest32,
-        /// The harness's session id.
+        /// The harness's session id, or a reserved `vox:` marker for room-wide Session news.
         session_id: String,
     },
     /// A new rendered entry in a channel.
@@ -2926,6 +2930,15 @@ impl NodeEvent {
         match self {
             NodeEvent::WaitingForProfile => {
                 "waiting for another vox that is using this identity's files".into()
+            }
+            NodeEvent::SessionEntry {
+                channel_id,
+                session_id,
+            } if session_id == crate::node::channel::session_gap::NEWS => {
+                format!(
+                    "Session history coverage changed in room {}",
+                    short(channel_id)
+                )
             }
             NodeEvent::SessionEntry { session_id, .. } => {
                 format!(

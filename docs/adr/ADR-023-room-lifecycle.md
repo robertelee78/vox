@@ -315,6 +315,11 @@ them readable.)*
   needed. (A room held alone needs no bound: it goes at once, RL-8.1.) `LeaveNotHeard` and the
   30 s wait that preceded this ruling are removed; the ruling does not touch End, which has no
   such wait (RL-8.2 answers at once and winds down for 60 s).
+  *(Amended 2026-12-09 by ADR-057 amendment 1, IO-24, for the iPhone's Erase This Phone's Node
+  only; an ordinary leave is unchanged.)* After a confirmation, Erase This Phone's Node first leaves
+  each room as an ordinary leave does, so the rooms it can reach are told this phone is leaving;
+  then it deletes the phone's node and its rooms from the phone at once, including rooms no member
+  could be reached for, without keeping this hidden copy or waiting for the bound.
 - **RL-8.1b.** A member whose feed ends in its statement that it left MUST be left out of every other
   member's roster, sync and key delivery. Joining again is an ordinary join: once synced, the node
   moves to a sender generation above any its feed shows and says it is back (`here` = true), which

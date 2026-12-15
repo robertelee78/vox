@@ -8,7 +8,7 @@
 //! **An argument holding a character a terminal acts on or a reader cannot see** (a control
 //! character, a line or paragraph separator, a bidi control, a hidden character: a question's text
 //! or a ref is the Session's own) is written as the output of POSIX `printf` over one single-quoted
-//! format, `"$(printf '…')"`, in which only [`literal`] characters stand as themselves and every
+//! format, `"$(printf '…')"`, in which only `literal` characters stand as themselves and every
 //! other byte is a three-digit octal escape (`\047` for `'`, `\134` for `\`, `\045` for `%`,
 //! `\342\200\213` for U+200B). Inside single quotes nothing is special to `sh`, dash, bash, zsh or
 //! fish, and the format holds no `'`, so no byte the member chose can be read as syntax; the line
@@ -57,8 +57,8 @@ pub const NO_PASTE: &str = "\u{27e8}no command to paste: a word of it ends in a 
                             a pasted command cannot carry\u{27e9}";
 
 /// `arg` as one shell word that reads back as `arg` exactly: as it is when every character is
-/// plain and it does not begin with `=`; when it holds an [`unprintable`] character,
-/// `"$(printf '…')"`, each byte not [`literal`] as a three-digit octal escape; else in single
+/// plain and it does not begin with `=`; when it holds an `unprintable` character,
+/// `"$(printf '…')"`, each byte not `literal` as a three-digit octal escape; else in single
 /// quotes, each `'` in it written `'\''`. An empty argument is `''`. A word beginning with `=` is
 /// zsh's `=command` expansion (a share named `=eq.txt` became "eq.txt not found"), so it is quoted
 /// though `=` is plain inside a word. `None` for an argument ending in a newline, which no pasted

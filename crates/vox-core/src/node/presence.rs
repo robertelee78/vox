@@ -831,6 +831,16 @@ fn spawn_mapper(presence: std::sync::Weak<NetPresence>) -> tokio::task::AbortHan
                 });
             }
             let started = unix_now_ms();
+            #[cfg(target_os = "ios")]
+            let (list, granted, asks) = {
+                let _ = &races;
+                (
+                    crate::nat::reachability::routable_endpoints(bound, &leased).await,
+                    Vec::<PortMapping>::new(),
+                    crate::nat::reachability::GatewayAsks::default(),
+                )
+            };
+            #[cfg(not(target_os = "ios"))]
             let (list, granted, asks) =
                 crate::nat::reachability::advertise_endpoints(bound, &leased, &races).await;
             let due = {

@@ -7,18 +7,41 @@
 //! [`NETWORK_SETTLE`] after the last one, and only then is the machine's [`NetShape`] read and
 //! compared with the one before: most events (a neighbour's route, a multicast address) change
 //! nothing a peer dials, and those start nothing ([`NetChange::between`]).
+//!
+//! **iOS** gives an app no such socket: the app hears its path change from the system
+//! (`NWPathMonitor`) and says so with [`path_changed`], as it does when it returns to the
+//! foreground, whose sockets may not have survived suspension (ADR-057 IO-4). That call is the
+//! event iOS's [`NetWatch`] waits on; the rest is the same.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::sync::LazyLock;
 use std::time::Duration;
 
+#[cfg(not(target_os = "ios"))]
 use rustix::fd::OwnedFd;
+#[cfg(not(target_os = "ios"))]
 use tokio::io::unix::AsyncFd;
+use tokio::sync::watch;
 
 use crate::nat::portmap::gateway::Hop;
 
 /// How long the events of one change are gathered after the last of them (N-50).
 pub const NETWORK_SETTLE: Duration = Duration::from_millis(500);
+
+/// How many times the embedding app has said this device's network path changed
+/// ([`path_changed`]); every [`NetWatch`] on iOS waits on it.
+static REPORTED: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+
+/// **The device's network path changed, as the system told the app** (ADR-057 IO-4): an iOS
+/// app's `NWPathMonitor` update, or its return to the foreground. Every node in this process
+/// acts on it as on the operating system's own event elsewhere (ADR-012 N-51): old path data is
+/// let go, the current addresses are published, and each connection that no longer answers is
+/// closed and dialled again. Calls within [`NETWORK_SETTLE`] of each other are one change. On
+/// macOS and Linux the node hears the operating system itself, and this changes nothing.
+pub fn path_changed() {
+    REPORTED.send_modify(|n| *n = n.wrapping_add(1));
+}
 
 /// What of the machine's network a peer depends on: the routable addresses the operating system
 /// would use ([`crate::nat::reachability::local_route_ips`]) and the default routes' next hops.
@@ -164,6 +187,9 @@ pub struct NetworkEvents {
     lost_routes: BTreeSet<(IpAddr, u32)>,
     lost_addrs: BTreeSet<IpAddr>,
     overflow: bool,
+    /// The system said the path changed ([`path_changed`]): what an iOS app reports in place of
+    /// the events it cannot read.
+    reported: bool,
 }
 
 impl NetworkEvents {
@@ -176,6 +202,18 @@ impl NetworkEvents {
         }
     }
 
+    /// The system said the device's path changed ([`path_changed`]). iOS lets an app read
+    /// neither the routes nor the events, and the numeric addresses may come back the same
+    /// (a return to the foreground, a move between two networks that hand out the same one), so
+    /// the report itself is the change: every family's old path is revalidated.
+    #[cfg(target_os = "ios")]
+    fn reported() -> Self {
+        Self {
+            reported: true,
+            ..Self::default()
+        }
+    }
+
     fn lost(&self, route: &Option<Hop>) -> bool {
         route.as_ref().is_some_and(|hop| {
             self.overflow
@@ -184,6 +222,7 @@ impl NetworkEvents {
         })
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn link_lost(&mut self, index: u32) {
         if self.lost_links.len() < 128 {
             self.lost_links.insert(index);
@@ -192,6 +231,7 @@ impl NetworkEvents {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn route_lost(&mut self, gateway: IpAddr, index: u32) {
         if self.lost_routes.len() < 128 {
             self.lost_routes.insert((gateway, index));
@@ -200,6 +240,7 @@ impl NetworkEvents {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn address_lost(&mut self, address: IpAddr) {
         if self.lost_addrs.len() < 128 {
             self.lost_addrs.insert(address);
@@ -211,7 +252,8 @@ impl NetworkEvents {
 
 impl NetChange {
     /// The change from `before` to `after`, or `None` when neither the routable addresses nor a
-    /// default route differ: a change that starts nothing (N-50).
+    /// default route differ and the system reported no change of path: a change that starts
+    /// nothing (N-50).
     #[must_use]
     pub fn between(
         before: &NetShape,
@@ -315,12 +357,15 @@ impl NetChange {
                 said(&before.route_v6)
             ));
         }
+        if events.reported {
+            routes.push("the system reported a change of network path".to_owned());
+        }
         if came.is_empty() && went.is_empty() && routes.is_empty() {
             return None;
         }
         let affected = (
-            moved_v4 || lost_v4 || came.iter().chain(&went).any(IpAddr::is_ipv4),
-            moved_v6 || lost_v6 || came.iter().chain(&went).any(IpAddr::is_ipv6),
+            moved_v4 || lost_v4 || events.reported || came.iter().chain(&went).any(IpAddr::is_ipv4),
+            moved_v6 || lost_v6 || events.reported || came.iter().chain(&went).any(IpAddr::is_ipv6),
         );
         Some(Self {
             at,
@@ -356,15 +401,21 @@ impl NetChange {
     }
 }
 
-/// The operating system's network events, read from the socket it says them on (N-49).
+/// The operating system's network events, read from the socket it says them on (N-49); on iOS,
+/// what the app says of its path ([`path_changed`]).
 pub struct NetWatch {
+    #[cfg(not(target_os = "ios"))]
     fd: AsyncFd<OwnedFd>,
+    #[cfg(not(target_os = "ios"))]
     buf: Vec<u8>,
+    #[cfg(target_os = "ios")]
+    reported: watch::Receiver<u64>,
 }
 
 impl NetWatch {
     /// Open the platform's event socket. `Err` says why this machine's changes are not heard: a
-    /// platform with no such socket, or one the operating system refused.
+    /// platform with no such socket, or one the operating system refused. On iOS nothing is
+    /// opened: what the app reports from now on is heard.
     ///
     /// # Errors
     /// Why no socket could be opened.
@@ -373,15 +424,22 @@ impl NetWatch {
         if test_watch_unavailable() {
             return Err("network observer unavailable (proof apparatus)".to_owned());
         }
-        let fd = open_socket()?;
-        rustix::io::ioctl_fionbio(&fd, true)
-            .map_err(|e| format!("cannot make the network event socket non-blocking: {e}"))?;
-        let fd =
-            AsyncFd::new(fd).map_err(|e| format!("cannot watch the network event socket: {e}"))?;
-        Ok(Self {
-            fd,
-            buf: vec![0; 64 * 1024],
-        })
+        #[cfg(target_os = "ios")]
+        return Ok(Self {
+            reported: REPORTED.subscribe(),
+        });
+        #[cfg(not(target_os = "ios"))]
+        {
+            let fd = open_socket()?;
+            rustix::io::ioctl_fionbio(&fd, true)
+                .map_err(|e| format!("cannot make the network event socket non-blocking: {e}"))?;
+            let fd = AsyncFd::new(fd)
+                .map_err(|e| format!("cannot watch the network event socket: {e}"))?;
+            Ok(Self {
+                fd,
+                buf: vec![0; 64 * 1024],
+            })
+        }
     }
 
     /// Wait for one event that may change the machine's network shape, then for
@@ -426,7 +484,21 @@ impl NetWatch {
         self.settled_os().await
     }
 
+    /// [`NetWatch::settled`] on what the app reports alone: one report, then [`NETWORK_SETTLE`]
+    /// with no further one (a move is often said twice, the old path going and the new coming).
+    #[cfg(target_os = "ios")]
+    async fn settled_os(&mut self) -> std::io::Result<NetworkEvents> {
+        self.reported
+            .changed()
+            .await
+            .map_err(std::io::Error::other)?;
+        while let Ok(Ok(())) = tokio::time::timeout(NETWORK_SETTLE, self.reported.changed()).await {
+        }
+        Ok(NetworkEvents::reported())
+    }
+
     /// [`NetWatch::settled`] on the operating system's events alone.
+    #[cfg(not(target_os = "ios"))]
     async fn settled_os(&mut self) -> std::io::Result<NetworkEvents> {
         let mut events = NetworkEvents::default();
         while !self.read_relevant(&mut events).await? {}
@@ -442,6 +514,7 @@ impl NetWatch {
     }
 
     /// Read what is waiting: whether any of it is an event of the kinds N-49 names.
+    #[cfg(not(target_os = "ios"))]
     async fn read_relevant(&mut self, events: &mut NetworkEvents) -> std::io::Result<bool> {
         loop {
             let mut ready = self.fd.readable().await?;
@@ -491,8 +564,9 @@ fn open_socket() -> Result<OwnedFd, String> {
     Ok(fd)
 }
 
-/// Elsewhere there is no socket this build reads (N-49: said once, by the daemon).
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Elsewhere there is no socket this build reads (N-49: said once, by the daemon). iOS has
+/// none either, and hears its app instead ([`path_changed`]).
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "ios")))]
 fn open_socket() -> Result<OwnedFd, String> {
     Err(format!(
         "network changes are not detected on {}",
@@ -670,7 +744,7 @@ fn relevant(bytes: &[u8], events: &mut NetworkEvents) -> bool {
     found
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "ios")))]
 fn relevant(_bytes: &[u8], _events: &mut NetworkEvents) -> bool {
     false
 }

@@ -606,46 +606,22 @@ fn take_account_unlocked(
     }
     // **The daemon's one presence** (ADR-026 D-3, ADR-012 N-41–N-45): one socket and endpoint
     // for every node it attaches, on the data root's kept port (`.daemon/port`), with the relay
-    // limits of `.daemon/config`.
-    let limits = vox_core::node::circuitstream::RelayLimits::read(&account.daemon_config_file())
-        .map_err(AppError::Usage)?;
-    let presence = rt
-        .block_on(async {
-            let (shared, moved) = vox_core::node::presence::NetPresence::bind_kept(
-                listen,
-                &account.port_file(),
-                None,
-            )?;
-            if let Some(moved) = moved {
-                eprintln!("vox daemon: {moved}");
-            }
-            Ok::<_, vox_core::error::Error>(vox_core::node::presence::NetPresence::start(shared))
-        })
-        .map_err(|e| AppError::Usage(format!("listen on {listen}: {e}")))?;
-    presence.ledger().set_limits(limits);
-    // Said once, at start, where this machine's network changes cannot be heard (ADR-012 N-49).
-    if let Some(why) = presence.unwatched() {
-        eprintln!(
-            "vox daemon: {why}; a move to another network is noticed only when a peer is lost"
-        );
-    }
-    let computer_identity =
-        vox_core::node::computer::Computer::open(account, &crate::setup::host_name())
-            .map_err(|e| AppError::Usage(format!("computer identity: {e}")))?;
-    let computer = rt
-        .block_on(async {
-            vox_core::node::computer::Management::start(
-                computer_identity,
-                Arc::clone(&presence),
-                anchors.clone(),
-            )
-        })
-        .map_err(|e| AppError::Usage(format!("computer management: {e}")))?;
+    // limits of `.daemon/config`; and the computer those nodes belong to.
+    let (computer_host, presence) = vox_core::node::computer::ComputerHost::start(
+        rt.handle(),
+        account,
+        &crate::setup::host_name(),
+        listen,
+        anchors.clone(),
+        |line| eprintln!("vox daemon: {line}"),
+    )
+    .map_err(AppError::Usage)?;
     let router = Router::new(
         account.clone(),
         rt.handle().clone(),
         Defaults {
-            computer,
+            computer: Arc::clone(computer_host.management()),
+            computer_host,
             bind: shared_presence(&presence),
             anchors,
             anchor_specs: anchor_specs.to_vec(),

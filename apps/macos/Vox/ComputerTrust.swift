@@ -104,11 +104,30 @@ private final class ComputerTrustModel: ObservableObject {
             problem = nil
         } catch {
             // Keep last-known facts visible, but never offer approval or claim current success
-            // after losing the daemon. A new connection is tried on the next refresh.
-            reachable = false
-            if refreshing { problem = sentence(error) }
-            else { actionProblem = sentence(error) }
+            // after losing the daemon. Which an action's failure was, a refusal the daemon
+            // answered or a daemon gone mid-request, is not guessed from the error: the
+            // connection is dropped and the status read again at once, on a new one, and
+            // `reachable` is what that read finds. A refusal so leaves the controls offered, so
+            // the person can do what it asks ("review again"); a daemon gone greys them.
             client = nil
+            if refreshing {
+                reachable = false
+                problem = sentence(error)
+                return
+            }
+            do {
+                let connection = try await VoxClient.open(dataRoot: "")
+                client = connection
+                status = try await connection.computerStatus()
+                reachable = true
+                problem = nil
+            } catch let read {
+                client = nil
+                reachable = false
+                problem = sentence(read)
+            }
+            // Last, with no wait after it: the refusal is shown as the action ends.
+            actionProblem = sentence(error)
         }
     }
 
@@ -131,6 +150,7 @@ struct ComputerTrustView: View {
     @State private var link = ""
     @State private var copied: String?
     @State private var removal: RemovalChoice?
+    @State private var keepRemovalRooms = false
     @State private var bindingChoice: BindingChoice?
     @State private var replacement: ComputerGroupConflict?
     @State private var handoff: ComputerGroupConflict?
@@ -149,6 +169,7 @@ struct ComputerTrustView: View {
         let computer: ComputerIdentity
         let frontier: String
         let nodes: [ComputerNode]
+        let rooms: [ComputerRemovalRoom]
     }
 
     var body: some View {
@@ -239,23 +260,25 @@ struct ComputerTrustView: View {
                                         .accessibilityIdentifier("computer-node-status-" + application.computer.fingerprint)
                                         Button(application.computer.fingerprint == status.thisComputer.fingerprint
                                                ? "Remove This Computer" : "Remove Computer") {
-                                            removal = RemovalChoice(computer: application.computer, frontier: status.frontier,
-                                                nodes: status.nodes.filter { $0.computer == application.computer.fingerprint })
+                                            Task { await model.perform { client in
+                                                let review = try await client.reviewComputerRemoval(computer: application.computer.fingerprint)
+                                                keepRemovalRooms = false
+                                                removal = RemovalChoice(computer: application.computer, frontier: review.frontier,
+                                                    nodes: review.nodes.filter { $0.computer == application.computer.fingerprint },
+                                                    rooms: review.removalRooms)
+                                                return review
+                                            } }
                                         }
                                         .disabled(model.busy || !model.reachable || status.state == "removed" || status.state == "quarantined")
                                         .accessibilityIdentifier("computer-remove-" + application.computer.fingerprint)
                                         .focused($focused, equals: .remove(application.computer.fingerprint))
                                         .id(ComputerTrustFocus.remove(application.computer.fingerprint))
-                                        Text(applicationState(application, status: status))
+                                        Text(ComputerWords.application(application, state: status.state,
+                                                                       reachable: model.reachable))
                                             .secondaryText()
                                             .accessibilityIdentifier("computer-application-" + application.computer.fingerprint)
-                                        Text(application.computer.fingerprint == status.thisComputer.fingerprint
-                                             ? "Connectivity: this computer"
-                                             : application.exchangeInFlight
-                                             ? "Connectivity: exchange in progress; current reachability unknown"
-                                             : application.exchangeFailures > 0
-                                             ? "Connectivity: last exchange failed; current reachability unknown"
-                                             : "Connectivity: current reachability unknown")
+                                        Text(ComputerWords.connectivity(application,
+                                                                        thisComputer: status.thisComputer.fingerprint))
                                             .secondaryText()
                                         DisclosureGroup("Exchange diagnostics") {
                                         Text("Exchanged \(application.exchanges) time(s) in \(application.exchangeAttempts) attempt(s) · \(application.exchangeFailures) failed in a row")
@@ -452,15 +475,25 @@ struct ComputerTrustView: View {
                 ComputerTrustConfirmation(
                     title: "Remove Computer?",
                     message: "Remove \(choice.computer.name) (\(choice.computer.fingerprint)) and all trust in its nodes, including individual grants made before pairing?",
-                    affected: choice.nodes.isEmpty ? ["No authenticated nodes are currently listed."] : choice.nodes.map { "\($0.name) · \($0.fingerprint)" },
-                    footnote: "Offline computers remain pending until they apply this removal. Data already received is not erased.",
+                    affected: (choice.rooms.isEmpty ? ["No room memberships are currently listed."] : choice.rooms.map {
+                        "\($0.member) in room \($0.room): \(ComputerWords.removalConsequence($0, keepRooms: keepRemovalRooms))."
+                    }) + (choice.nodes.isEmpty ? ["No authenticated nodes are currently listed."] : choice.nodes.map { "\($0.name) · \($0.fingerprint)" }),
+                    footnote: "The membership choice applies to every listed room. Offline computers remain pending until they apply this removal. Data already received is not erased.\n\n"
+                        + ComputerWords.removalRejoinWarning
+                        + (!keepRemovalRooms && !choice.rooms.isEmpty ? "\n\n" + ComputerWords.removalReadmitWarning : ""),
                     confirmLabel: "Remove Computer",
+                    keepRooms: $keepRemovalRooms,
                     cancel: { removal = nil },
                     confirm: {
                         let computer = choice.computer.fingerprint
                         let frontier = choice.frontier
+                        let rooms = choice.rooms
+                        let keepRooms = keepRemovalRooms
                         removal = nil
-                        Task { await model.perform { try await $0.removeComputer(computer: computer, frontier: frontier) } }
+                        Task { await model.perform {
+                            try await $0.removeComputer(computer: computer, frontier: frontier,
+                                                        keepRooms: keepRooms, rooms: rooms)
+                        } }
                     }
                 )
             }
@@ -620,28 +653,18 @@ struct ComputerTrustView: View {
             }
         } else if let invitation = status.inviteLink, status.state != "quarantined" {
             Divider()
-            Text("On your other Mac, open Add Computer and paste this pairing code.")
-            Text(invitation).font(Theme.mono).textSelection(.enabled)
-                .lineLimit(4).privacySensitive()
-                .accessibilityIdentifier("computer-pairing-code")
-            HStack {
-                Button("Copy Pairing Code") { copy(invitation, said: "Pairing code copied.") }
-                    .accessibilityIdentifier("computer-copy-code")
-                    .focused($focused, equals: .copyCode)
-                    .id(ComputerTrustFocus.copyCode)
-                Button("Copy Terminal Command") {
-                    copy(shellCommand(words: ["vox", "computer", "pair", invitation]), said: "Terminal command copied.")
+            // The code, its QR code and its copy actions are shown only until it expires by this
+            // Mac's clock, redrawn at that moment whether or not a refresh has arrived since: the
+            // last status is kept while the daemon is unreachable.
+            let expiry = status.inviteExpiresMs.map { Date(timeIntervalSince1970: Double($0) / 1_000) }
+            TimelineView(.explicit(expiry.map { [$0] } ?? [])) { _ in
+                VStack(alignment: .leading, spacing: Space.s16) {
+                    if let expiry, expiry.timeIntervalSinceNow <= 0 {
+                        Text("This pairing code has expired.").secondaryText()
+                    } else {
+                        invitationShown(invitation, expiry: expiry)
+                    }
                 }
-                .accessibilityIdentifier("computer-copy-command")
-                .focused($focused, equals: .copyCommand)
-                .id(ComputerTrustFocus.copyCommand)
-            }
-            Text("For a computer without the app, paste the terminal command into its own terminal.")
-                .secondaryText()
-            if let expiry = status.inviteExpiresMs {
-                Text(expired(expiry) ? "This pairing code has expired."
-                     : "Expires at \(Date(timeIntervalSince1970: Double(expiry) / 1_000).formatted(date: .omitted, time: .shortened)).")
-                    .secondaryText()
             }
             if let copied { Text(copied).secondaryText() }
         } else if status.state != "quarantined" {
@@ -712,21 +735,6 @@ struct ComputerTrustView: View {
         }
     }
 
-    private func applicationState(_ application: ComputerApplication, status: ComputerStatus) -> String {
-        var states: [String] = []
-        if status.state == "quarantined" { states.append("Trust suspended") }
-        let confirmation = application.confirmed ? "Application confirmed" : "Awaiting application confirmation"
-        states.append(model.reachable ? confirmation : "Last known: \(confirmation.lowercased())")
-        if application.convergenceState == "repaired-late" {
-            states.append("Repaired late")
-        } else if application.convergenceState == "expired" {
-            states.append("Expired before convergence")
-        } else if application.convergenceState == "replaced" {
-            states.append("Expired revision replaced")
-        }
-        return states.joined(separator: "; ")
-    }
-
     private func convergenceEvidence(_ application: ComputerApplication) -> String {
         guard let revision = application.missedRevision else {
             return "Convergence: \(application.convergenceState)"
@@ -748,6 +756,45 @@ struct ComputerTrustView: View {
         .accessibilityElement(children: .contain)
     }
 
+    /// An unexpired pairing code: how to use it, the same code as a QR code (H-37), its text and
+    /// copy actions, and when it expires.
+    @ViewBuilder private func invitationShown(_ invitation: String, expiry: Date?) -> some View {
+        Text("On your iPhone, open Add Computer and scan this QR code. On another Mac, open Add Computer and paste the pairing code.")
+            .fixedSize(horizontal: false, vertical: true)
+        // The same code, byte for byte, as a QR code. Only a code longer than any QR code holds
+        // is text alone.
+        if let qr = QRCode(text: invitation, label: "QR code of this pairing code", side: 280) {
+            qr.privacySensitive()
+                .accessibilityIdentifier("computer-pairing-qr")
+        } else {
+            Text("This pairing code is longer than any QR code holds, so it cannot be scanned: copy it and paste it on the other computer.")
+                .secondaryText()
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("computer-pairing-qr-too-long")
+        }
+        Text(invitation).font(Theme.mono).textSelection(.enabled)
+            .lineLimit(4).privacySensitive()
+            .accessibilityIdentifier("computer-pairing-code")
+        HStack {
+            Button("Copy Pairing Code") { copy(invitation, said: "Pairing code copied.") }
+                .accessibilityIdentifier("computer-copy-code")
+                .focused($focused, equals: .copyCode)
+                .id(ComputerTrustFocus.copyCode)
+            Button("Copy Terminal Command") {
+                copy(shellCommand(words: ["vox", "computer", "pair", invitation]), said: "Terminal command copied.")
+            }
+            .accessibilityIdentifier("computer-copy-command")
+            .focused($focused, equals: .copyCommand)
+            .id(ComputerTrustFocus.copyCommand)
+        }
+        Text("For a computer without the app, paste the terminal command into its own terminal.")
+            .secondaryText()
+        if let expiry {
+            Text("Expires at \(expiry.formatted(date: .omitted, time: .shortened)).")
+                .secondaryText()
+        }
+    }
+
     private func expired(_ millis: UInt64) -> Bool {
         Double(millis) / 1_000 <= Date().timeIntervalSince1970
     }
@@ -767,6 +814,7 @@ private struct ComputerTrustConfirmation: View {
     let confirmLabel: String
     var confirmIdentifier = "computer-confirm"
     var cancelIdentifier = "computer-confirm-cancel"
+    let keepRooms: Binding<Bool>?
     let cancel: () -> Void
     let confirm: () -> Void
     @State private var inspected: Int?
@@ -775,6 +823,7 @@ private struct ComputerTrustConfirmation: View {
     init(title: String, message: String, affected: [String], footnote: String? = nil,
          confirmLabel: String, confirmIdentifier: String = "computer-confirm",
          cancelIdentifier: String = "computer-confirm-cancel",
+         keepRooms: Binding<Bool>? = nil,
          cancel: @escaping () -> Void, confirm: @escaping () -> Void) {
         self.title = title
         self.message = message
@@ -784,6 +833,7 @@ private struct ComputerTrustConfirmation: View {
         self.confirmLabel = confirmLabel
         self.confirmIdentifier = confirmIdentifier
         self.cancelIdentifier = cancelIdentifier
+        self.keepRooms = keepRooms
         self.cancel = cancel
         self.confirm = confirm
     }
@@ -803,8 +853,14 @@ private struct ComputerTrustConfirmation: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .frame(height: Theme.scaled(200))
+            .accessibilityIdentifier("computer-confirm-affected")
             if let footnote {
                 Text(footnote).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("computer-confirm-footnote")
+            }
+            if let keepRooms {
+                Toggle("Keep membership in all listed rooms", isOn: keepRooms)
+                    .accessibilityIdentifier("computer-removal-keep-rooms")
             }
             Button("Copy Selected Identity") {
                 guard let inspected, affected.indices.contains(inspected) else { return }

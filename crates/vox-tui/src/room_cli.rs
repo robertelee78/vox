@@ -4894,13 +4894,12 @@ async fn board_page(
 //   - the **announcement is durable** — it is a log entry, so an agent asleep when
 //     the file was offered still sees it on waking;
 //   - the **bytes are live** — the sender must still be serving, so a late
-//     collector may find the offer gone. It is then told so, which is better than a
-//     reference that silently resolves to nothing.
+//     collector may find the offer gone. A refusal explains that the offer may be gone,
+//     access may have ended, or the service may not have answered; it invents no known cause.
 //
-// **Nobody is granted anything.** Reach is gated on the offering node's trust
-// keyring plus room authorship, and reading the announcement requires exactly the
-// same ring entry — so the audience of the announcement *is* the audience of the
-// transfer, by construction rather than by coincidence.
+// **Nobody is granted anything.** Reach is gated on the offering node's current trust
+// keyring plus room authorship. A readable announcement proves past access, not current
+// trust: it remains readable after the sharer withdraws trust (ADR-055).
 //
 // The hash earns its place for a reason unrelated to secrecy: `cat | nc` **truncates
 // silently**. The connection drops, the receiver gets a partial file, and `nc` exits
@@ -5315,11 +5314,13 @@ async fn collect_offer(
 
     let (bound, mut events) = open_forward(client, paths, channel_id, offer).await?;
     let mut started = false;
+    let mut diagnose = false;
     let result = collect(&bound, &dest, offer, managed.then_some(paths))
         .await
         .map_err(|(e, got)| {
             started = got > 0;
-            e
+            diagnose = e.can_diagnose();
+            AppError::Usage(e.into_reason())
         })
         .and_then(|placed| {
             // **A copy in the node's files directory ends with its message** (ADR-028 F-5): it is
@@ -5348,19 +5349,13 @@ async fn collect_offer(
         })
         .await;
     match result {
-        // **An offer its sharer no longer serves is gone, and is said to be** (ADR-020 11.8): the
-        // announcement stays on the log, the bytes were live only while it was shared. A transfer
-        // the sharer refused says that, not the socket's error ("Connection reset by peer"). One
-        // that sent the wrong bytes says that, whatever the node said.
-        Err(e)
-            if !e.to_string().contains("announced")
-                && !e.to_string().contains("profile directory") =>
-        {
-            match events.as_mut() {
-                Some(ev) => Err(why_not_collected(ev, offer, started).await.unwrap_or(e)),
-                None => Err(e),
-            }
-        }
+        // Only transport failures can be explained by the node's tunnel events.
+        Err(e) if diagnose => match events.as_mut() {
+            Some(ev) => Err(why_not_collected(client, ev, channel_id, offer, started)
+                .await
+                .unwrap_or(e)),
+            None => Err(e),
+        },
         other => other,
     }
 }
@@ -5484,10 +5479,10 @@ async fn collect_folder(
         folder: Some((offer.author, shown.clone())),
         files: Vec::new(),
     };
-    let pulled = match &listed {
+    let pulled = match listed {
         Ok(list) => {
             let prior = if managed {
-                vox_core::node::pulls::folder_prior(paths, &target, list)
+                vox_core::node::pulls::folder_prior(paths, &target, &list)
             } else {
                 std::collections::BTreeMap::new()
             };
@@ -5504,14 +5499,14 @@ async fn collect_folder(
             };
             match begun {
                 Ok(()) if managed => {
-                    vox_core::node::folder::pull_profile(at, &target, list, &prior, paths).await
+                    vox_core::node::folder::pull_profile(at, &target, &list, &prior, paths).await
                 }
-                Ok(()) => vox_core::node::folder::pull(at, &target, list, &prior).await,
-                Err(e) => Err((e, vox_core::node::folder::Pulled::default())),
+                Ok(()) => vox_core::node::folder::pull(at, &target, &list, &prior).await,
+                Err(e) => Err((e.into(), vox_core::node::folder::Pulled::default())),
             }
         }
         Err(e) => Err((
-            format!("refusing to pull {}/: {e}", offer.name),
+            e.at(&format!("refusing to pull {}/", offer.name)),
             vox_core::node::folder::Pulled::default(),
         )),
     };
@@ -5523,24 +5518,22 @@ async fn collect_folder(
     let done = match pulled {
         Ok(done) => done,
         Err((e, done)) => {
-            let e = AppError::Usage(format!(
-                "{e}; {} fetched before it stopped, and a get of it again keeps them",
-                done.fetched.len()
-            ));
-            return Err(
-                if e.to_string().contains("does not match")
-                    || e.to_string().contains("profile directory")
-                {
-                    e
-                } else {
-                    match events.as_mut() {
-                        Some(ev) => why_not_collected(ev, offer, !done.fetched.is_empty())
+            let reason = if e.can_diagnose() {
+                match events.as_mut() {
+                    Some(ev) => {
+                        why_not_collected(client, ev, channel_id, offer, !done.fetched.is_empty())
                             .await
-                            .unwrap_or(e),
-                        None => e,
+                            .map_or_else(|| e.into_reason(), |e| e.to_string())
                     }
-                },
-            );
+                    None => e.into_reason(),
+                }
+            } else {
+                e.into_reason()
+            };
+            return Err(AppError::Usage(format!(
+                "{reason}; {} fetched before it stopped, and a get of it again keeps them",
+                done.fetched.len()
+            )));
         }
     };
     for path in &done.kept {
@@ -5562,76 +5555,49 @@ async fn collect_folder(
     Ok(())
 }
 
-/// What the node said about a transfer of `offer` that failed, within a moment of it: the
-/// sharer withdrew it mid-transfer (the transfer's stream was reset; this says why), refused it
-/// (it no longer serves the offer: this node reads the announcement, so the sharer trusted it),
-/// or could not be reached. `None` if it said none of these.
-///
-/// **The words follow the cause, not the first refusal heard.** A transfer cut mid-way is
-/// retried, and the host refuses the retry once the offer is gone: that refusal can arrive before
-/// the one saying the host withdrew access, and the person was told the offer "is gone" rather
-/// than "withdrawn while it was being collected" (2 of 30 transfers). So every refusal for the
-/// offer within the moment is read, and the withdrawal, which explains the others, wins. And the
-/// host does not always say it withdrew access: a cut that lands early ends the transfer some
-/// other way, and the one refusal heard is the retry's. A refusal of a transfer that had `started`
-/// (some of the offer came) is said as what is known, never as a withdrawal: it stopped partway,
-/// served to this node no more, for the host's own reason, which may be the sharer stopping it, its count or time
-/// running out, its trust in this node ending, or a restart without it.
+/// Adapt the shared refusal reader to IPC and supply the current signed-withdrawal projection.
 async fn why_not_collected(
+    client: &mut IpcClient,
     events: &mut IpcClient,
+    channel_id: Digest32,
     offer: &Offer,
     started: bool,
 ) -> Option<AppError> {
-    use vox_core::node::api::NodeEvent;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    let (mut withdrew, mut refused, mut other) = (None, None, None);
-    while let Ok(Ok(Some(frame))) = tokio::time::timeout_at(deadline, events.next()).await {
-        let Frame::Event(NodeEvent::ProxyRefused { reason }) = frame else {
-            continue;
-        };
-        if !reason.contains(&offer.tag) {
-            continue;
+    let refusal =
+        vox_core::node::pulls::collection_refusal(&offer.tag, events, |events| async move {
+            loop {
+                match events.next().await {
+                    Ok(Some(Frame::Event(event))) => return Some((event, events)),
+                    Ok(Some(_)) => continue,
+                    _ => return None,
+                }
+            }
+        })
+        .await?;
+    let trust_withdrawn = if refusal.needs_signed_evidence() {
+        // Absence of consent is not a withdrawal: only the existing signed-withdrawal
+        // projection establishes it. Failure to obtain that evidence leaves the reason unknown.
+        match client
+            .exchange(&vox_core::node::snapshot::request_body())
+            .await
+        {
+            Ok(reply) => vox_core::node::snapshot::NodeSnapshot::from_bytes(&reply)
+                .ok()
+                .flatten()
+                .filter(|snap| snap.me == client.me())
+                .and_then(|snap| snap.open.into_iter().find(|r| r.channel_id == channel_id))
+                .is_some_and(|room| room.withdrawn.contains(&offer.author)),
+            Err(_) => false,
         }
-        if reason.contains("withdrew access") {
-            withdrew = Some(reason);
-            break;
-        } else if reason.contains("the host refused") {
-            refused.get_or_insert(reason);
-        } else {
-            other.get_or_insert(reason);
-        }
-    }
-    let who = crate::ident::name_of(&offer.author);
-    Some(AppError::Usage(if let Some(reason) = withdrew {
-        // Reached, and serving it a moment ago: the sharer stopped sharing mid-transfer.
-        format!(
-            "the offer of {} was withdrawn while it was being collected: {who} stopped sharing it \
-             ({reason}). The file is served only while {who} shares it; ask them to share it again",
-            offer.name
-        )
-    } else if let Some(reason) = refused.as_ref().filter(|_| started) {
-        // Served a moment ago, refused now: all that is known is that it stopped being served to
-        // this node partway. The sharer may have stopped sharing it, or its count or time may
-        // have run out, or it may no longer trust this node, or it restarted without it: the
-        // host's own reason says which.
-        format!(
-            "the offer of {} stopped partway: {who} stopped serving it to this node ({reason}). \
-             The file is served only while {who} shares it with you; ask them to share it again",
-            offer.name
-        )
-    } else if refused.is_some() {
-        format!(
-            "the offer of {} is gone: {who} no longer serves it. The announcement stays in the \
-             room, but the file is served only while {who} shares it; ask them to share it again",
-            offer.name
-        )
     } else {
-        format!(
-            "the offer of {} cannot be collected now: {who} could not be reached ({}). The file \
-             is served only while {who} is online and sharing it",
-            offer.name, other?
-        )
-    }))
+        false
+    };
+    Some(AppError::Usage(refusal.explain(
+        &offer.name,
+        &crate::ident::name_of(&offer.author),
+        started,
+        trust_withdrawn,
+    )))
 }
 
 /// Where a collected file is to land.
@@ -5667,8 +5633,8 @@ impl Destination {
     }
 }
 
-use vox_core::node::pulls::numbered;
 pub use vox_core::node::pulls::safe_file_name;
+use vox_core::node::pulls::{numbered, CollectionFailure};
 
 /// How long one read of the transfer may wait before the transfer is abandoned. A sender
 /// that has gone quiet must not hold the collector for ever.
@@ -5681,11 +5647,11 @@ async fn collect(
     dest: &Destination,
     offer: &Offer,
     paths: Option<&Paths>,
-) -> Result<std::path::PathBuf, (AppError, u64)> {
+) -> Result<std::path::PathBuf, (CollectionFailure, u64)> {
     if let Some(paths) = paths {
         paths
             .verify_profile()
-            .map_err(|e| (AppError::Usage(e.to_string()), 0))?;
+            .map_err(|e| (e.to_string().into(), 0))?;
     }
     let dir = dest.dir();
     // `create_new`, so the temporary file is never somebody else's either.
@@ -5701,7 +5667,7 @@ async fn collect(
         })
         .ok_or_else(|| {
             (
-                AppError::Usage(format!(
+                CollectionFailure::from(format!(
                     "cannot create a temporary file in {}",
                     dir.display()
                 )),
@@ -5712,13 +5678,12 @@ async fn collect(
     if let Some(paths) = paths {
         paths
             .verify_profile()
-            .map_err(|e| (AppError::Usage(e.to_string()), 0))?;
+            .map_err(|e| (e.to_string().into(), 0))?;
     }
     let total = match result {
         Ok(total) => total,
         Err(e) => {
-            // How much of it came before it stopped: a transfer the host refuses after serving
-            // some of it was withdrawn while it was being collected.
+            // Retain progress separately from the failure's eligibility for tunnel diagnosis.
             let got = std::fs::metadata(&part).map_or(0, |m| m.len());
             // **Only the `.part` is removed.** It is the one file this collector created;
             // whatever was in the directory before is not its to delete.
@@ -5728,7 +5693,7 @@ async fn collect(
     };
     let placed = place(&part, dest);
     let _ = std::fs::remove_file(&part);
-    let placed = placed.map_err(|e| (e, 0))?;
+    let placed = placed.map_err(|e| (e.to_string().into(), 0))?;
     println!(
         "vox: {} ({total} bytes) matches its announced SHA-256",
         placed.display()
@@ -5780,7 +5745,7 @@ async fn receive(
     mut file: std::fs::File,
     dir: &std::path::Path,
     offer: &Offer,
-) -> Result<u64, AppError> {
+) -> Result<u64, CollectionFailure> {
     // **A pull never fills the disk** (ADR-028 F-3): it stops below the reserve.
     let mut since = 0u64;
     use sha2::{Digest as _, Sha256};
@@ -5788,8 +5753,8 @@ async fn receive(
 
     let mut sock = tokio::time::timeout(READ_TIMEOUT, tokio::net::TcpStream::connect(bound))
         .await
-        .map_err(|_| AppError::Usage("the forward did not answer".into()))?
-        .map_err(|e| AppError::Usage(format!("connecting to the forward: {e}")))?;
+        .map_err(|_| CollectionFailure::transport("the forward did not answer"))?
+        .map_err(|e| CollectionFailure::transport(format!("connecting to the forward: {e}")))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -5801,63 +5766,68 @@ async fn receive(
         );
         sock.write_all(req.as_bytes())
             .await
-            .map_err(|e| AppError::Usage(format!("asking for the file: {e}")))?;
+            .map_err(|e| CollectionFailure::transport(format!("asking for the file: {e}")))?;
         // Skip the response head; whatever follows it is the body.
         let mut head = Vec::new();
         let body_start = loop {
-            let n = sock
-                .read(&mut buf)
+            let n = tokio::time::timeout(READ_TIMEOUT, sock.read(&mut buf))
                 .await
-                .map_err(|e| AppError::Usage(format!("reading the reply: {e}")))?;
+                .map_err(|_| CollectionFailure::transport("the sharer did not answer"))?
+                .map_err(|e| CollectionFailure::transport(format!("reading the reply: {e}")))?;
             if n == 0 {
-                return Err(AppError::Usage("the sharer closed before answering".into()));
+                return Err(if head.is_empty() {
+                    CollectionFailure::transport("the sharer closed before answering")
+                } else {
+                    "the sharer closed before answering".into()
+                });
             }
             head.extend_from_slice(&buf[..n]);
             if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
                 break i + 4;
             }
             if head.len() > 16 * 1024 {
-                return Err(AppError::Usage("the sharer's reply is not HTTP".into()));
+                return Err("the sharer's reply is not HTTP".into());
             }
         };
         if !head.starts_with(b"HTTP/1.1 200") && !head.starts_with(b"HTTP/1.0 200") {
-            return Err(AppError::Usage("the sharer refused the request".into()));
+            return Err("the sharer refused the request".into());
         }
         let rest = &head[body_start..];
         hasher.update(rest);
         std::io::Write::write_all(&mut file, rest)
-            .map_err(|e| AppError::Usage(format!("writing the download: {e}")))?;
+            .map_err(|e| format!("writing the download: {e}"))?;
         total += rest.len() as u64;
     }
     loop {
         let n = tokio::time::timeout(READ_TIMEOUT, sock.read(&mut buf))
             .await
             .map_err(|_| {
-                AppError::Usage(format!(
+                CollectionFailure::transport(format!(
                     "the transfer stalled for {}s after {total} of {} bytes; nothing was kept",
                     READ_TIMEOUT.as_secs(),
                     offer.size
                 ))
             })?
-            .map_err(|e| AppError::Usage(format!("reading the transfer: {e}")))?;
+            .map_err(|e| CollectionFailure::transport(format!("reading the transfer: {e}")))?;
         if n == 0 {
             break;
         }
         total += n as u64;
         if total > offer.size {
-            return Err(AppError::Usage(format!(
+            return Err(format!(
                 "the sender sent more than the {} bytes it announced; nothing was kept",
                 offer.size
-            )));
+            )
+            .into());
         }
         vox_core::node::pulls::still_room(dir, &mut since, n as u64)
-            .map_err(|e| AppError::Usage(format!("{e}; nothing was kept")))?;
+            .map_err(|e| format!("{e}; nothing was kept"))?;
         hasher.update(&buf[..n]);
         std::io::Write::write_all(&mut file, &buf[..n])
-            .map_err(|e| AppError::Usage(format!("writing the download: {e}")))?;
+            .map_err(|e| format!("writing the download: {e}"))?;
     }
     file.sync_all()
-        .map_err(|e| AppError::Usage(format!("flushing the download: {e}")))?;
+        .map_err(|e| format!("flushing the download: {e}"))?;
     drop(file);
 
     let got = hex(&hasher.finalize());
@@ -5865,11 +5835,12 @@ async fn receive(
         // **Nothing is kept.** `cat | nc` truncating silently is the classic way this idiom
         // bites; a file that looks complete and is not would reproduce exactly that failure
         // with extra steps. The caller removes the `.part`, which is all there is.
-        return Err(AppError::Usage(format!(
+        return Err(format!(
             "the transfer does not match what was announced — expected sha256 {} over {} bytes, \
              got {got} over {total}. Nothing was kept.",
             offer.sha256, offer.size
-        )));
+        )
+        .into());
     }
     Ok(total)
 }

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Vox</title>
+  <!-- The Vox mark (ADR-028 L-10) in the iPhone's light appearance (ADR-057 IO-22): the same
+       drawing as vox-mark.svg beside it, its planes the light text.primary (#16171a) and its
+       glint the light accent (#0a5f90), so the mark reads on the light bg.base. Colours are the
+       token file's `light` values (assets/theme/vox-tokens.json). -->
+  <!-- On a grid of 4 units: each arm is two faces of 44, the keel a diamond at the vertex. The
+       shadow face is 0.50, so the right arm holds at 128 px. Drawn from y 104 to 444. -->
+  <g id="planes" fill="#16171a">
+    <!-- left arm, outer face: in the light -->
+    <polygon points="80,104 124,104 220,328 256,400" fill-opacity="1"/>
+    <!-- left arm, inner face -->
+    <polygon points="124,104 168,104 256,296 220,328" fill-opacity="0.62"/>
+    <!-- right arm, inner face -->
+    <polygon points="344,104 388,104 292,328 256,296" fill-opacity="0.80"/>
+    <!-- right arm, outer face: in shadow -->
+    <polygon points="388,104 432,104 256,400 292,328" fill-opacity="0.50"/>
+    <!-- the keel, where the arms meet -->
+    <polygon points="256,296 292,328 256,400 220,328" fill-opacity="0.90"/>
+  </g>
+  <!-- the one glint, at the vertex -->
+  <path id="glint" fill="#0a5f90"
+        d="M256,372 L262,402 L292,408 L262,414 L256,444 L250,414 L220,408 L250,402 Z"/>
+</svg>

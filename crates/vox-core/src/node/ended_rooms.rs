@@ -3,8 +3,8 @@
 //! An ended room is passed on and deleted, name and all, so a member who then named it was told
 //! `nothing here matches "<room>"`: the same words as a typo. The decider wants the reason. So a
 //! node keeps a short record of the rooms it deleted for having ended — the room, its name, who
-//! ended it and when — and `vox room` verbs say "room <name> was ended for everyone by <who> at
-//! <time>" for as long as the record holds it.
+//! ended it and when — and `vox room` verbs say
+//! `"room <name> was ended for everyone by <who> at <time>"` for as long as the record holds it.
 //!
 //! The record is bounded ([`KEPT`] rooms, [`KEPT_MS`] old): it exists to explain a recent
 //! absence, not to remember every room ever. It is sealed under this identity like the keyring

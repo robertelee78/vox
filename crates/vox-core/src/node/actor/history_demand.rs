@@ -3543,8 +3543,8 @@ impl Node {
             } else {
                 guard.begin_session_gap(&inputs.store, instance, selector).map(Some)
             };
-            // A successful canonical commit set display_news. Use the existing room wake;
-            // no encrypted missing position is attributed to an invented Session ID.
+            // A successful canonical commit queued private Session news. The existing room
+            // wake publishes it; no missing position is attributed to a harness Session.
             inputs.frontier.private_wake(room);
             inputs.frontier.advanced(room, false, false);
             let selected = selected.map_err(|error| error.to_string())?;

@@ -28,7 +28,7 @@
 //! ADR-011 handshake proved, and [`crate::node::net::PeerPolicy`] admits the kind
 //! only for a member. But neither fact is what makes an SKDM trustworthy: the SKDM
 //! is root-signed by its author and verified against the author's admitted key by
-//! [`crate::node::channel::ChannelState::accept_skdm`], and it arrives inside a
+//! [`crate::group::skdm::Skdm::verify`], and it arrives inside a
 //! session bound to that identity's PQXDH handshake. A hostile relay can drop or
 //! reorder these frames; it cannot forge, read or replay one into a different
 //! channel or epoch.

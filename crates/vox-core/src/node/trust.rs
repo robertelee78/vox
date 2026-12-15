@@ -17,7 +17,7 @@
 //! ## The escalation it closes
 //!
 //! A room cannot be joined without the passphrase
-//! ([`ChannelState::join_channel_from_sealed`](crate::node::channel::ChannelState::join_channel_from_sealed)
+//! (`ChannelState::join_channel_from_sealed_owned`
 //! takes a channel secret sealed through Argon2id). But **admission is not joining**:
 //! [`admit_author`](crate::node::channel::ChannelState::admit_author) is a *log*
 //! fact, and `nat::service` admits a member-bundle record for an author this node
@@ -133,14 +133,14 @@ impl Capability {
 /// corrupt or hostile blob from forcing an unbounded allocation on load.
 pub const MAX_TRUSTED: usize = 1024;
 
-/// **For proofs only.** When set to a number below [`MAX_TRUSTED`], [`Keyring::trust_with`] refuses
+/// **For proofs only.** When set to a number below [`MAX_TRUSTED`], [`Keyring::trust_as`] refuses
 /// past that many identities instead, through the same refusal: R36's proof shows a full keyring's
 /// message without 1,100 production-Argon2id `trust add`s first (#85). Nothing a person runs sets
 /// it; unset, nothing changes. Not compiled in without the `test-knobs` feature (V210-105).
 #[cfg(feature = "test-knobs")]
 pub const TEST_KEYRING_CAP_ENV: &str = "VOX_TEST_KEYRING_CAP";
 
-/// How many identities [`Keyring::trust_with`] takes: [`MAX_TRUSTED`], or the test-only
+/// How many identities [`Keyring::trust_as`] takes: [`MAX_TRUSTED`], or the test-only
 /// `VOX_TEST_KEYRING_CAP` when it names fewer.
 #[must_use]
 pub fn trust_cap() -> usize {

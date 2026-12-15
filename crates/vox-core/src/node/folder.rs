@@ -28,6 +28,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use unicode_normalization::UnicodeNormalization as _;
 
+use crate::node::pulls::CollectionFailure;
+
 /// One file of a shared folder, as its announcement lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
@@ -309,11 +311,12 @@ pub async fn fetch_list(
     bound: SocketAddr,
     sha256: &str,
     count: u64,
-) -> Result<Vec<Listed>, String> {
+) -> Result<Vec<Listed>, CollectionFailure> {
     if count == 0 || count > MAX_FILES as u64 {
         return Err(format!(
             "it is announced with {count} files, and a shared folder holds 1 to {MAX_FILES}"
-        ));
+        )
+        .into());
     }
     // A generous bound on a list of `count` entries: each a path, a size and a hash.
     let most = count.saturating_mul(MAX_PATH as u64 + 128);
@@ -329,23 +332,27 @@ pub async fn fetch_list(
 }
 
 /// GET `target` from the share at `bound`, refusing a reply longer than `most` bytes.
-async fn get_body(bound: SocketAddr, target: &str, most: u64) -> Result<Vec<u8>, String> {
+async fn get_body(
+    bound: SocketAddr,
+    target: &str,
+    most: u64,
+) -> Result<Vec<u8>, CollectionFailure> {
     let mut sock = tokio::time::timeout(READ_TIMEOUT, tokio::net::TcpStream::connect(bound))
         .await
-        .map_err(|_| "the forward did not answer".to_owned())?
-        .map_err(|e| format!("connecting to the forward: {e}"))?;
+        .map_err(|_| CollectionFailure::transport("the forward did not answer"))?
+        .map_err(|e| CollectionFailure::transport(format!("connecting to the forward: {e}")))?;
     sock.write_all(
         format!("GET {target} HTTP/1.1\r\nHost: vox\r\nConnection: close\r\n\r\n").as_bytes(),
     )
     .await
-    .map_err(|e| format!("asking for it: {e}"))?;
+    .map_err(|e| CollectionFailure::transport(format!("asking for it: {e}")))?;
     let mut all = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = tokio::time::timeout(READ_TIMEOUT, sock.read(&mut buf))
             .await
-            .map_err(|_| "the sharer did not answer".to_owned())?
-            .map_err(|e| format!("reading the reply: {e}"))?;
+            .map_err(|_| CollectionFailure::transport("the sharer did not answer"))?
+            .map_err(|e| CollectionFailure::transport(format!("reading the reply: {e}")))?;
         if n == 0 {
             break;
         }
@@ -355,7 +362,11 @@ async fn get_body(bound: SocketAddr, target: &str, most: u64) -> Result<Vec<u8>,
         }
     }
     let Some(start) = all.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4) else {
-        return Err("the sharer's reply is not HTTP".into());
+        return Err(if all.is_empty() {
+            CollectionFailure::transport("the sharer's reply is not HTTP")
+        } else {
+            "the sharer's reply is not HTTP".into()
+        });
     };
     if !all.starts_with(b"HTTP/1.1 200") && !all.starts_with(b"HTTP/1.0 200") {
         return Err("the sharer refused it".into());
@@ -389,7 +400,7 @@ pub async fn pull(
     dir: &Path,
     list: &[Listed],
     prior: &BTreeMap<String, String>,
-) -> Result<Pulled, (String, Pulled)> {
+) -> Result<Pulled, (CollectionFailure, Pulled)> {
     pull_inner(bound, dir, list, prior, None).await
 }
 
@@ -403,7 +414,7 @@ pub async fn pull_profile(
     list: &[Listed],
     prior: &BTreeMap<String, String>,
     paths: &crate::node::paths::Paths,
-) -> Result<Pulled, (String, Pulled)> {
+) -> Result<Pulled, (CollectionFailure, Pulled)> {
     pull_inner(bound, dir, list, prior, Some(paths)).await
 }
 
@@ -413,74 +424,118 @@ async fn pull_inner(
     list: &[Listed],
     prior: &BTreeMap<String, String>,
     paths: Option<&crate::node::paths::Paths>,
-) -> Result<Pulled, (String, Pulled)> {
+) -> Result<Pulled, (CollectionFailure, Pulled)> {
     let mut done = Pulled::default();
     if let Err(e) = check(list) {
-        return Err((e, done));
+        return Err((e.into(), done));
     }
     for f in list {
-        let target = dir.join(&f.path);
-        let fail = |e: String, done: Pulled| Err((format!("{}: {e}", f.path), done));
-        match std::fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                let now = if meta.is_file() {
-                    let t = target.clone();
-                    tokio::task::spawn_blocking(move || digest(&t))
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .map(|(sha, _)| sha)
-                } else {
-                    None
-                };
-                if now.as_deref() == Some(f.sha256.as_str()) {
-                    done.here += 1;
-                    done.placed.push((f.path.clone(), f.sha256.clone()));
+        loop {
+            let target = dir.join(&f.path);
+            let fail = |e: CollectionFailure, done: Pulled| Err((e.at(&f.path), done));
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) => {
+                    let now = if meta.is_file() {
+                        let t = target.clone();
+                        tokio::task::spawn_blocking(move || digest(&t))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|(sha, _)| sha)
+                    } else {
+                        None
+                    };
+                    if now.as_deref() == Some(f.sha256.as_str()) {
+                        done.here += 1;
+                        done.placed.push((f.path.clone(), f.sha256.clone()));
+                        break;
+                    }
+                    // Replaced only while it is still the copy an earlier pull put there.
+                    if now.is_none() || prior.get(&f.path) != now.as_ref() {
+                        done.kept.push(f.path.clone());
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return fail(e.to_string().into(), done),
+            }
+            let Some(parent) = target.parent() else {
+                return fail("no folder to put it in".into(), done);
+            };
+            if let Some(paths) = paths {
+                if let Err(e) = paths.verify_profile() {
+                    return fail(e.to_string().into(), done);
+                }
+            }
+            if let Err(e) = make_parents(dir, parent) {
+                return fail(e.into(), done);
+            }
+            let part = if let Some(paths) = paths {
+                // Folder contents may have any ordinary dotfile name. Retry parts belong
+                // outside that namespace, on the profile's same filesystem.
+                let staging = paths.pulls_dir().join("parts");
+                if let Err(e) = crate::node::paths::create_private_dir(&staging) {
+                    return fail(e.to_string().into(), done);
+                }
+                let target_hash = crate::hash::sha256(target.as_os_str().as_encoded_bytes());
+                staging.join(format!("{}.{}.part", hex(&target_hash), f.sha256))
+            } else {
+                // An unmanaged destination keeps its original exclusive random temporary:
+                // never adopt an existing file in the person's chosen directory.
+                let name = target
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let mut nonce = [0u8; 8];
+                if getrandom::fill(&mut nonce).is_err() {
+                    return fail("no randomness for a temporary file".into(), done);
+                }
+                parent.join(format!(".{name}.{}.part", hex(&nonce)))
+            };
+            let opened = if paths.is_some() {
+                crate::node::pulls::open_part(&part)
+            } else {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&part)
+            };
+            let mut file = match opened {
+                Ok(file) => file,
+                Err(e) if paths.is_some() && e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Only lock contention (including an inode just placed by its
+                    // owner) waits. Recheck the target before trying to receive:
+                    // the other caller may have completed this very file.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                     continue;
                 }
-                // Replaced only while it is still the copy an earlier pull put there.
-                if now.is_none() || prior.get(&f.path) != now.as_ref() {
-                    done.kept.push(f.path.clone());
-                    continue;
+                Err(e) => return fail(format!("{}: {e}", part.display()).into(), done),
+            };
+            let got = fetch(
+                bound,
+                &url_path(&f.path),
+                &part,
+                &mut file,
+                f.size,
+                &f.sha256,
+            )
+            .await;
+            if let Some(paths) = paths {
+                if let Err(e) = paths.verify_profile() {
+                    return fail(e.to_string().into(), done);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return fail(e.to_string(), done),
-        }
-        let Some(parent) = target.parent() else {
-            return fail("no folder to put it in".into(), done);
-        };
-        if let Some(paths) = paths {
-            if let Err(e) = paths.verify_profile() {
-                return fail(e.to_string(), done);
+            let placed = got.and_then(|()| {
+                std::fs::rename(&part, &target)
+                    .map_err(|e| CollectionFailure::from(format!("putting it in place: {e}")))
+            });
+            if let Err(e) = placed {
+                let _ = std::fs::remove_file(&part);
+                return fail(e, done);
             }
+            done.fetched.push(f.path.clone());
+            done.placed.push((f.path.clone(), f.sha256.clone()));
+            break;
         }
-        if let Err(e) = make_parents(dir, parent) {
-            return fail(e, done);
-        }
-        let name = target
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let mut nonce = [0u8; 8];
-        if getrandom::fill(&mut nonce).is_err() {
-            return fail("no randomness for a temporary file".into(), done);
-        }
-        let part = parent.join(format!(".{name}.{}.part", hex(&nonce)));
-        let got = fetch(bound, &url_path(&f.path), &part, f.size, &f.sha256).await;
-        if let Some(paths) = paths {
-            if let Err(e) = paths.verify_profile() {
-                return fail(e.to_string(), done);
-            }
-        }
-        let placed = got.and_then(|()| {
-            std::fs::rename(&part, &target).map_err(|e| format!("putting it in place: {e}"))
-        });
-        if let Err(e) = placed {
-            let _ = std::fs::remove_file(&part);
-            return fail(e, done);
-        }
-        done.fetched.push(f.path.clone());
-        done.placed.push((f.path.clone(), f.sha256.clone()));
     }
     Ok(done)
 }
@@ -500,9 +555,18 @@ fn make_parents(dir: &Path, parent: &Path) -> Result<(), String> {
                     at.display()
                 ))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&at).map_err(|e| format!("{}: {e}", at.display()))?;
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&at) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+                        return Err(format!(
+                            "{} is in the way, and is not a folder",
+                            at.display()
+                        ));
+                    }
+                }
+                Err(e) => return Err(format!("{}: {e}", at.display())),
+            },
             Err(e) => return Err(format!("{}: {e}", at.display())),
         }
     }
@@ -515,35 +579,35 @@ async fn fetch(
     bound: SocketAddr,
     target: &str,
     part: &Path,
+    file: &mut std::fs::File,
     size: u64,
     sha256: &str,
-) -> Result<(), String> {
+) -> Result<(), CollectionFailure> {
     use sha2::{Digest as _, Sha256};
     use std::io::Write as _;
     let dir: PathBuf = part.parent().unwrap_or(part).to_path_buf();
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(part)
-        .map_err(|e| format!("{}: {e}", part.display()))?;
     let mut sock = tokio::time::timeout(READ_TIMEOUT, tokio::net::TcpStream::connect(bound))
         .await
-        .map_err(|_| "the forward did not answer".to_owned())?
-        .map_err(|e| format!("connecting to the forward: {e}"))?;
+        .map_err(|_| CollectionFailure::transport("the forward did not answer"))?
+        .map_err(|e| CollectionFailure::transport(format!("connecting to the forward: {e}")))?;
     sock.write_all(
         format!("GET {target} HTTP/1.1\r\nHost: vox\r\nConnection: close\r\n\r\n").as_bytes(),
     )
     .await
-    .map_err(|e| format!("asking for it: {e}"))?;
+    .map_err(|e| CollectionFailure::transport(format!("asking for it: {e}")))?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut head = Vec::new();
     let start = loop {
         let n = tokio::time::timeout(READ_TIMEOUT, sock.read(&mut buf))
             .await
-            .map_err(|_| "the sharer did not answer".to_owned())?
-            .map_err(|e| format!("reading the reply: {e}"))?;
+            .map_err(|_| CollectionFailure::transport("the sharer did not answer"))?
+            .map_err(|e| CollectionFailure::transport(format!("reading the reply: {e}")))?;
         if n == 0 {
-            return Err("the sharer closed before answering".into());
+            return Err(if head.is_empty() {
+                CollectionFailure::transport("the sharer closed before answering")
+            } else {
+                "the sharer closed before answering".into()
+            });
         }
         head.extend_from_slice(&buf[..n]);
         if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -559,7 +623,7 @@ async fn fetch(
             .next()
             .unwrap_or_default()
             .to_owned();
-        return Err(format!("the sharer refused it ({status})"));
+        return Err(format!("the sharer refused it ({status})").into());
     }
     let mut h = Sha256::new();
     let mut total = 0u64;
@@ -578,8 +642,8 @@ async fn fetch(
     loop {
         let n = tokio::time::timeout(READ_TIMEOUT, sock.read(&mut buf))
             .await
-            .map_err(|_| "the transfer stalled".to_owned())?
-            .map_err(|e| format!("reading the transfer: {e}"))?;
+            .map_err(|_| CollectionFailure::transport("the transfer stalled"))?
+            .map_err(|e| CollectionFailure::transport(format!("reading the transfer: {e}")))?;
         if n == 0 {
             break;
         }
@@ -591,7 +655,8 @@ async fn fetch(
         return Err(format!(
             "it does not match the list: expected sha256 {sha256} over {size} bytes, got {got} \
              over {total}"
-        ));
+        )
+        .into());
     }
     Ok(())
 }

@@ -195,8 +195,9 @@ impl Account {
                 let out = child.wait_with_output().unwrap_or_else(|e| {
                     panic!("APPARATUS: collect timed-out shipped vox {args:?}: {e}")
                 });
+                // Still running is not a wrong answer (ADR-018 §6): the command was alive.
                 panic!(
-                    "PRODUCT: shipped `vox {}` was still running after its source-owned \
+                    "CANNOT MEASURE: shipped `vox {}` was still running after its source-owned \
                      {bound:?} {} contract; stdout: {}; stderr: {}",
                     args.join(" "),
                     if bound == PAIR_WITHIN {
@@ -223,7 +224,7 @@ impl Account {
     /// Make node `name` with an identity, as a person does: `vox id --node <name>`.
     fn make_node(&self, name: &str) -> String {
         let (ok, out, err) = self.run(&["id", "--node", name], "");
-        assert!(ok, "APPARATUS: vox id for {name}: {out}{err}");
+        assert!(ok, "PRODUCT (staging): vox id for {name}: {out}{err}");
         out.trim().to_owned()
     }
 
@@ -554,14 +555,14 @@ fn make_room(a: &Account, node: &str) -> String {
     );
     assert!(
         ok,
-        "APPARATUS: room create on {node}: {out}{err}; Computer status after refusal: {}",
+        "PRODUCT (staging): room create on {node}: {out}{err}; Computer status after refusal: {}",
         computer(a, &["status"])
     );
     let (ok, list, err) = a.run(&["room", "list", "--node", node], "");
-    assert!(ok, "APPARATUS: room list on {node}: {err}");
+    assert!(ok, "PRODUCT (staging): room list on {node}: {err}");
     list.lines()
         .find_map(|l| l.split_whitespace().next().map(str::to_owned))
-        .unwrap_or_else(|| panic!("APPARATUS: no room listed on {node}: {list}"))
+        .unwrap_or_else(|| panic!("PRODUCT (staging): no room listed on {node}: {list}"))
 }
 
 /// The CLI deliberately accepts/displays a short room prefix, while daemon-side causal hooks
@@ -1053,6 +1054,9 @@ fn computer(a: &Account, args: &[&str]) -> serde_json::Value {
 }
 
 /// FX-42: explicit review remains human-visible while a JSON consumer gets one document.
+/// ADR-057 amendment 3 (H-14): a phone pairs as any computer does, so the shipped `vox` refuses
+/// `vox computer phone` as an unknown command. Mutant: the command kept (a `Phone` verb that
+/// answers): red PRODUCT.
 #[test]
 #[ignore = "real binaries with production Argon2id; run in release with test-knobs"]
 fn computer_pair_json_reviews_without_approving_the_peer() {
@@ -1077,6 +1081,12 @@ fn computer_pair_json_reviews_without_approving_the_peer() {
     let peer = invitation["this_computer"]["fingerprint"]
         .as_str()
         .expect("APPARATUS: invitation omitted this computer's fingerprint");
+    let (phone_ok, phone_out, phone_err) =
+        a.run(&["computer", "phone", peer, "--name", "my-phone"], "y\n");
+    assert!(
+        !phone_ok && phone_err.contains("unrecognized subcommand 'phone'"),
+        "PRODUCT: the shipped vox still takes `vox computer phone`: {phone_out}{phone_err}"
+    );
     assert!(
         err.contains(peer),
         "PRODUCT: JSON pairing did not show the authenticated peer for human review on stderr: {err}"
@@ -1541,15 +1551,44 @@ fn paired_ready_nodes_read_both_ways_and_survive_reselection() {
 }
 
 /// FX-40/FX-44: an offline private Session reaches its paired driver without resubmission.
+///
+/// Then the worker's computer removes the driver's computer while the removal's withdrawal in the
+/// shared room is held (apparatus, `VOX_TEST_RG3_HOLD_WITHDRAWAL`), and the worker's next Session
+/// step, sent through the real hook meanwhile, waits for it. Once the withdrawal is released and
+/// `vox computer status` shows the removal applied (the driver's node evicted), the worker's own
+/// `vox room session` shows the step and `vox status` no longer says it waits: no lock, unlock or
+/// restart in between. Mutant: a Session step refused by the unfinished withdrawal waits as
+/// `IngressReason::Permanent` again (`session_save.rs`): red PRODUCT.
 #[test]
 #[ignore = "real binaries with production Argon2id; run in release with test-knobs"]
 fn private_session_opened_offline_reaches_its_paired_driver() {
     watchdog::arm();
+    test_knobs::require(&["VOX_TEST_RG3_HOLD_WITHDRAWAL"]);
     let driver = Account::new();
     let worker = Account::new();
+    let hold = worker._tmp.path().join("withdrawal-hold");
+    let hold_env = [(
+        "VOX_TEST_RG3_HOLD_WITHDRAWAL",
+        hold.to_str().expect("APPARATUS: hold path"),
+    )];
+    let mut driver_fp = String::new();
     for (account, node) in [(&driver, "tail-driver"), (&worker, "tail-worker")] {
-        account.make_node(node);
-        let (ok, out, err) = account.run(&["node", "unlock", node, "--passphrase-file", "-"], PASS);
+        // The worker's daemon carries the inert hold from its start; it engages only once armed.
+        let env: &[(&str, &str)] = if node == "tail-worker" {
+            &hold_env
+        } else {
+            &[]
+        };
+        let (ok, id, err) = account.run_env(&["id", "--node", node], "", env);
+        assert!(ok, "PRODUCT (staging): vox id for {node}: {id}{err}");
+        if node == "tail-driver" {
+            driver_fp = id.trim().to_owned();
+        }
+        let (ok, out, err) = account.run_env(
+            &["node", "unlock", node, "--passphrase-file", "-"],
+            PASS,
+            env,
+        );
         assert!(
             ok,
             "APPARATUS: stage protected Ready node {node}: {out}{err}"
@@ -1583,6 +1622,7 @@ fn private_session_opened_offline_reaches_its_paired_driver() {
         "APPARATUS: obtain fresh two-member room link: {out}{err}"
     );
     let link = out.lines().find(|line| line.starts_with("vox://")).unwrap();
+    let full_room = full_room_id(link, &room);
     let (ok, out, err) = driver.run(
         &[
             "room",
@@ -1761,6 +1801,132 @@ fn private_session_opened_offline_reaches_its_paired_driver() {
         delivered,
         "PRODUCT: the paired driver could not read the original private Session after real peer return, without resubmitting it: stdout {}; stderr {}; worker log {}; driver log {}",
         shown.1, shown.2, worker.log(), driver.log()
+    );
+
+    // The worker's computer removes the driver's computer, its node evicted from the room they
+    // share. The removal's withdrawal there is held; the worker's next step is sent meanwhile.
+    let driver_computer = computer(&driver, &["status"])["this_computer"]["fingerprint"]
+        .as_str()
+        .expect("APPARATUS: the driver's computer fingerprint")
+        .to_owned();
+    let frontier = computer(&worker, &["status"])["frontier"]
+        .as_str()
+        .expect("APPARATUS: the worker's removal frontier")
+        .to_owned();
+    std::fs::write(&hold, &full_room).expect("APPARATUS: arm the withdrawal hold");
+    computer(
+        &worker,
+        &["remove", &driver_computer, "--confirm", &frontier],
+    );
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, || hold
+            .with_extension("engaged")
+            .is_file()),
+        "CANNOT MEASURE: the removal's withdrawal in the shared room never reached its hold within its bound; worker log {}",
+        worker.log()
+    );
+    // Two steps of the same Session while the withdrawal is held: the first is refused by it,
+    // the second queues behind the first.
+    const LATER: &str = "FX-step-sent-while-the-removal-withdraws";
+    const NEXT: &str = "FX-next-step-of-the-same-session";
+    let step = |prompt: &str| {
+        let payload = serde_json::json!({
+            "session_id": SESSION,
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": worker._tmp.path(),
+            "transcript_path": transcript,
+            "prompt": prompt,
+        });
+        let (ok, out, err) = worker.run_env(
+            &[
+                "agent",
+                "hook",
+                "--node",
+                "tail-worker",
+                "--room",
+                &room,
+                "--format",
+                "text",
+            ],
+            &payload.to_string(),
+            &[("CLAUDE_CODE_ENTRYPOINT", "cli")],
+        );
+        assert!(
+            ok,
+            "PRODUCT (staging): the hook refused the step {prompt}: {out}{err}"
+        );
+    };
+    step(LATER);
+    let session = || {
+        worker.run(
+            &[
+                "room",
+                "session",
+                &room,
+                SESSION,
+                "--node",
+                "tail-worker",
+                "--json",
+            ],
+            "",
+        )
+    };
+    let status = || worker.run(&["status", "--node", "tail-worker"], "").1;
+    const WAITING: &str = "this room's trust withdrawal is incomplete";
+    assert!(
+        wait_until(RETURN_WITHIN, || status().contains(WAITING)),
+        "CANNOT MEASURE: the later step was not shown waiting for the held withdrawal within its bound; vox status: {}; session: {}",
+        status(),
+        session().1
+    );
+    step(NEXT);
+    std::fs::remove_file(&hold).expect("APPARATUS: release the withdrawal hold");
+    // Completion boundary: the removal applied, its eviction done. The eviction runs only once
+    // the room's withdrawal has finished (`computer_removal.rs`).
+    let applied = || {
+        let shown = computer(&worker, &["status"]);
+        let done = shown["removals"].as_array().is_some_and(|removals| {
+            removals
+                .iter()
+                .any(|r| r["computer"] == driver_computer.as_str())
+                && removals
+                    .iter()
+                    .all(|r| r["pending"].as_array().is_some_and(Vec::is_empty))
+        });
+        let (ok, roster, _) = worker.run(&["room", "roster", &room, "--node", "tail-worker"], "");
+        done && ok && !roster.contains(&driver_fp)
+    };
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, applied),
+        "CANNOT MEASURE: the released removal did not show as applied (driver's node evicted) within its bound; computer status {}; worker log {}",
+        computer(&worker, &["status"]),
+        worker.log()
+    );
+    // Each held step once, in the order sent.
+    let shown_order = |json: &str| -> Vec<&'static str> {
+        json.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|row| {
+                let line = row["line"].as_str()?.to_owned();
+                [LATER, NEXT].into_iter().find(|p| line.contains(p))
+            })
+            .collect()
+    };
+    let mut later = (false, String::new(), String::new());
+    assert!(
+        wait_until(RETURN_WITHIN, || {
+            later = session();
+            later.0 && shown_order(&later.1) == [LATER, NEXT]
+        }),
+        "PRODUCT: the removal is applied, yet the worker's own `vox room session` does not show the two steps sent while its withdrawal ran, once each and in order: {}{}; vox status: {}",
+        later.1,
+        later.2,
+        status()
+    );
+    let said = status();
+    assert!(
+        !said.contains(WAITING),
+        "PRODUCT: the held step is shown, yet vox status still says it waits for the withdrawal: {said}"
     );
 }
 
@@ -5375,20 +5541,201 @@ fn computer_removal_resumes_its_saved_room_choices_after_restart() {
 }
 
 /// RG-8: the interactive question is asked once, and keeping rooms never restores offers.
+/// CJ-10's scope check (#1767), each staged between the question and its `y`: beta removed from
+/// the reviewed room and readmitted (the same node, a new membership), beta leaving the room and
+/// joining it again, alpha's admin authority in
+/// another reviewed room taken back, a second node of the removed computer admitted to a room the
+/// review did not list, and gamma admitted to the reviewed room are each refused in
+/// CJ-10's words with nothing removed; a service shared there instead changes no membership and
+/// no authority, so the removal goes through on the first answer.
 #[cfg(feature = "optional-proofs")]
 #[test]
 #[ignore = "two paired computers; release with test-knobs,optional-proofs"]
 fn computer_removal_keeps_rooms_without_offering_removed_nodes() {
     let mut journey = RoomTrustJourney::new(false);
-    let (ok, out, question) = journey.a.run(
-        &["computer", "remove", &journey.beta_computer, "--keep-rooms"],
-        "y\n",
+    let remove = ["computer", "remove", &journey.beta_computer, "--keep-rooms"];
+    // Staging the product must carry out: its refusal is the product's (staging).
+    let staged = |account: &Account, args: &[&str]| {
+        let (ok, out, err) = account.run(args, "");
+        assert!(
+            ok,
+            "PRODUCT (staging): `vox {}` failed: {out}{err}",
+            args.join(" ")
+        );
+        out
+    };
+    let roster = |room: &str| staged(&journey.a, &["room", "roster", room, "--node", "alpha"]);
+    let settled = |what: &str, done: &dyn Fn() -> bool| {
+        assert!(
+            wait_until(RETURN_WITHIN, done),
+            "CANNOT MEASURE: within {RETURN_WITHIN:?} {what}"
+        );
+    };
+    let refused = |case: &str, between: &dyn Fn()| {
+        let (ok, out, said) = remove_answered_after(&journey.a, &remove, between);
+        println!("[proof] #1767 {case} between question and answer: {out}{said}");
+        assert!(
+            !ok && said.contains("the rooms changed since you reviewed them; review again"),
+            "PRODUCT: {case} between the question and its answer must be refused as a changed \
+             scope: {out}{said}"
+        );
+        let status = computer(&journey.a, &["status"]);
+        assert!(
+            status["removals"].as_array().is_none_or(Vec::is_empty),
+            "PRODUCT: a removal refused for a changed scope ({case}) saved a removal: {status}"
+        );
+    };
+    let alpha = staged(&journey.a, &["id", "--node", "alpha"])
+        .trim()
+        .to_owned();
+    let gamma_room = make_room(&journey.c, "gamma");
+    let gamma_link = removal_link(&journey.c, "gamma", &gamma_room);
+    removal_join(&journey.a, "alpha", &gamma_link);
+    removal_join(&journey.b, "beta", &gamma_link);
+    let admins = |room: &str| {
+        staged(
+            &journey.a,
+            &["room", "admin", "list", room, "--node", "alpha"],
+        )
+    };
+    staged(
+        &journey.c,
+        &[
+            "room",
+            "admin",
+            "add",
+            &gamma_room,
+            &alpha,
+            "--node",
+            "gamma",
+        ],
     );
+    settled(
+        "alpha did not read its admin authority in gamma's room",
+        &|| admins(&gamma_room).contains(&alpha),
+    );
+    refused("alpha's admin authority taken back", &|| {
+        staged(
+            &journey.c,
+            &[
+                "room",
+                "admin",
+                "remove",
+                &gamma_room,
+                &alpha,
+                "--node",
+                "gamma",
+            ],
+        );
+        settled("alpha did not read its admin authority taken back", &|| {
+            !admins(&gamma_room).contains(&alpha)
+        });
+    });
+    refused("beta removed from the room and readmitted", &|| {
+        let room = journey.room.as_str();
+        staged(
+            &journey.a,
+            &[
+                "room",
+                "remove-member",
+                room,
+                &journey.beta,
+                "--node",
+                "alpha",
+            ],
+        );
+        settled("alpha did not read beta's removal", &|| {
+            !roster(room).contains(&journey.beta)
+        });
+        staged(
+            &journey.a,
+            &[
+                "room",
+                "readmit-member",
+                room,
+                &journey.beta,
+                "--node",
+                "alpha",
+            ],
+        );
+        removal_join(&journey.b, "beta", &journey.link);
+        settled("alpha did not read beta's readmission", &|| {
+            roster(room).contains(&journey.beta)
+        });
+    });
+    refused("beta left the room and joined it again", &|| {
+        let room = journey.room.as_str();
+        staged(&journey.b, &["room", "leave", room, "--node", "beta"]);
+        settled("alpha did not read beta's leave", &|| {
+            !roster(room).contains(&journey.beta)
+        });
+        removal_join(&journey.b, "beta", &journey.link);
+        settled("alpha did not read beta's return", &|| {
+            roster(room).contains(&journey.beta)
+        });
+    });
+    // A second node of the computer under removal, in no reviewed room yet.
+    let beta2 = journey.b.make_node("beta2");
+    staged(
+        &journey.b,
+        &["node", "unlock", "beta2", "--passphrase-file", "-"],
+    );
+    settled(
+        "alpha did not list beta2 among the removed computer's nodes",
+        &|| {
+            computer(&journey.a, &["status"])["nodes"]
+                .as_array()
+                .is_some_and(|nodes| {
+                    nodes.iter().any(|n| {
+                        n["fingerprint"] == beta2.as_str()
+                            && n["computer"] == journey.beta_computer.as_str()
+                    })
+                })
+        },
+    );
+    let healthy_link = removal_link(&journey.a, "alpha", &journey.healthy);
+    refused("beta2 admitted to a room the review did not list", &|| {
+        removal_join(&journey.b, "beta2", &healthy_link);
+        settled("alpha did not read beta2's admission", &|| {
+            roster(&journey.healthy).contains(&beta2)
+        });
+    });
+    refused("gamma admitted to the room", &|| {
+        let before = roster(&journey.room);
+        removal_join(&journey.c, "gamma", &journey.link);
+        settled("alpha did not read gamma's admission", &|| {
+            roster(&journey.room) != before
+        });
+    });
+    let (ok, out, question) = remove_answered_after(&journey.a, &remove, || {
+        let room = journey.room.as_str();
+        staged(
+            &journey.a,
+            &[
+                "service",
+                "add",
+                room,
+                "rg1767",
+                "127.0.0.1:9",
+                "--node",
+                "alpha",
+            ],
+        );
+        settled(
+            "alpha did not list the service it shared in the removal room",
+            &|| {
+                staged(&journey.a, &["service", "list", room, "--node", "alpha"]).contains("rg1767")
+            },
+        );
+    });
+    println!("[proof] #1767 a service shared between question and answer: {out}{question}");
     assert!(
         ok && question.matches("[y/N]").count() == 1
             && question.contains(&journey.beta)
             && question.contains("keep membership"),
-        "PRODUCT: removal did not ask once with the reviewed node and room choice: {out}{question}"
+        "PRODUCT: removal did not ask once with the reviewed node and room choice, or a service \
+         shared between the question and its answer (no membership or authority changed) \
+         refused it: {out}{question}"
     );
     assert!(
         wait_until(CHANGE_SHOWN_WITHIN, || grant_words(
@@ -5421,6 +5768,81 @@ fn computer_removal_keeps_rooms_without_offering_removed_nodes() {
         ok && !offers.contains(&journey.beta),
         "PRODUCT: removed computer's node offered despite --keep-rooms: {offers}{err}"
     );
+}
+
+/// `vox args` answered as a person answers its question: `between` runs once the `[y/N]`
+/// question is on the terminal, then `y` is typed. Whether it succeeded, its output, and all
+/// it printed to the terminal, the question included.
+#[cfg(feature = "optional-proofs")]
+fn remove_answered_after(
+    account: &Account,
+    args: &[&str],
+    between: impl FnOnce(),
+) -> (bool, String, String) {
+    let mut child = account
+        .cmd(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("APPARATUS: spawn vox {args:?}: {e}"));
+    let mut stderr = child
+        .stderr
+        .take()
+        .expect("APPARATUS: the command's terminal");
+    let (tx, said) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut question = Vec::new();
+    let deadline = Instant::now() + ACTOR_WITHIN;
+    while !String::from_utf8_lossy(&question).contains("[y/N]") {
+        match said.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => question.extend(chunk),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let out = child
+                    .wait_with_output()
+                    .expect("APPARATUS: the command's end");
+                panic!(
+                    "PRODUCT: `vox {}` ended without asking its question: {}{}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&question)
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                panic!(
+                    "CANNOT MEASURE: `vox {}` asked no question within {ACTOR_WITHIN:?}; it \
+                     printed: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&question)
+                );
+            }
+        }
+    }
+    between();
+    child
+        .stdin
+        .take()
+        .expect("APPARATUS: the command's input")
+        .write_all(b"y\n")
+        .expect("APPARATUS: answer the question");
+    let out = child
+        .wait_with_output()
+        .expect("APPARATUS: the command's end");
+    reader.join().expect("APPARATUS: the terminal reader");
+    question.extend(said.try_iter().flatten());
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&question).into_owned(),
+    )
 }
 
 #[cfg(feature = "optional-proofs")]
@@ -6642,18 +7064,34 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
 
     offline_for_enrollment(&c, "selection observer");
     computer(&a, &["personal", "new-personal"]);
-    assert!(
-        wait_until(Duration::from_secs(30), || has(
-            &ring(&b, "worker"),
-            &new,
-            true
-        ) && has(
-            &ring(&b, "worker"),
-            &old,
-            false
-        )),
-        "PRODUCT: personal selection did not move drive from old to new"
-    );
+    // The last answer is kept, so a red says whether it saw a wrong keyring or none at all.
+    let mut answer = (false, String::new(), String::new());
+    let moved = wait_until(Duration::from_secs(30), || {
+        answer = b.run(&["trust", "list", "--node", "worker"], "");
+        answer.0 && has(&answer.1, &new, true) && has(&answer.1, &old, false)
+    });
+    if !moved {
+        let (ok, out, err) = &answer;
+        assert!(
+            !err.contains("is applying a new computer trust revision"),
+            "CANNOT MEASURE: worker's keyring was still being applied when the wait ended, so whether the personal selection moved drive was not seen: {out}{err}"
+        );
+        assert!(
+            *ok,
+            "PRODUCT: worker's effective keyring unavailable: {out}{err}"
+        );
+        let row = |fp: &str| {
+            out.lines()
+                .find(|line| line.contains(fp))
+                .unwrap_or("no row")
+                .to_owned()
+        };
+        panic!(
+            "PRODUCT: personal selection did not move drive from old to new; worker lists new-personal as {:?} and old-personal as {:?}",
+            row(&new),
+            row(&old)
+        );
+    }
     let pending = computer(&a, &["status"]);
     assert!(
         pending["applications"]
@@ -6987,6 +7425,9 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
         true,
     );
     offline_for_enrollment(&c, "removal observer");
+    // `moving` is in no room and is locked across the removal (#1703).
+    let (ok, out, err) = a.run(&["node", "lock", "moving"], "");
+    assert!(ok, "PRODUCT (staging): lock moving: {out}{err}");
     let status = computer(&a, &["status"]);
     computer(
         &a,
@@ -7018,6 +7459,60 @@ fn enrolled_computers_follow_node_changes_and_retire_removed_authority() {
                 .iter()
                 .any(|v| v["computer"]["fingerprint"] == c_id && v["confirmed"] == false),
         "PRODUCT: removal/remaining offline application was not shown truthfully: {pending}"
+    );
+    // #1703: a locked node is told to unlock, and only it, judged once no unlock line names a
+    // Ready node of this computer. Mutant: the unlock line dropped for a node with no entry
+    // (`suppression_pending`, removal.rs): red PRODUCT. The tick's `is_unlocked()` guard has no
+    // mutant here: `vox node lock` detaches the actor, so this journey cannot stage a locked
+    // node whose actor ticks. The guard is kept because a core actor can hold a locked profile at
+    // its initial spawn and after a failed unlock (actor.rs, startup_save.rs), where an unguarded
+    // capture could change the unlock hint before a successful unlock; it rests on review.
+    let unlock_lines = |pending: &serde_json::Value| -> Vec<String> {
+        pending.as_array().map_or_else(Vec::new, |pending| {
+            pending
+                .iter()
+                .filter_map(|line| line.as_str())
+                .filter(|line| line.contains("run vox node unlock"))
+                .map(str::to_owned)
+                .collect()
+        })
+    };
+    let mut told = serde_json::Value::Null;
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, || {
+            told = computer(&a, &["status"])["pending_nodes"].clone();
+            unlock_lines(&told)
+                .iter()
+                .all(|line| !line.contains(&old) && !line.contains(&new))
+        }),
+        "CANNOT MEASURE: status kept telling Ready nodes to unlock within its bound, so the locked node's line cannot be judged: {told}"
+    );
+    assert!(
+        unlock_lines(&told)
+            .iter()
+            .any(|line| line.contains(&format!("run vox node unlock fp:{moving}"))),
+        "PRODUCT: the locked node `moving` is not told to unlock: {told}"
+    );
+    ready(&a, "moving");
+    // #1703: once `moving` is unlocked and this computer has applied the removal, its status
+    // tells a person to unlock none of its nodes: all are Ready, and `moving` is in no room, so
+    // only the removed-computer offer capture's own retry settles it. Mutant: no retry, the
+    // capture made only when a live policy is applied: red PRODUCT.
+    assert!(
+        wait_until(CHANGE_SHOWN_WITHIN, || computer(&a, &["status"])["applications"]
+            .as_array()
+            .is_some_and(|applications| applications
+                .iter()
+                .any(|v| v["computer"]["fingerprint"] == a_id && v["confirmed"] == true))),
+        "CANNOT MEASURE: this computer never showed its own application of the removal confirmed: {}",
+        computer(&a, &["status"])
+    );
+    assert!(
+        wait_until(RETURN_WITHIN, || {
+            told = computer(&a, &["status"])["pending_nodes"].clone();
+            told.as_array().is_some() && unlock_lines(&told).is_empty()
+        }),
+        "PRODUCT: this computer applied the removal and its nodes are Ready, yet its status still tells a person to unlock one: {told}"
     );
     drive(
         &b,

@@ -242,11 +242,17 @@ fn resolve_host(host: &str, port: &str, want6: Option<bool>) -> Result<Vec<Multi
         .to_socket_addrs()
         .map_err(|_| Error::MalformedAnchor("that host does not resolve"))?
         .collect();
+    // `/dns4/` on an IPv6-only iPhone network: DNS64 answers the name's IPv4 with the IPv6
+    // address that reaches it (ADR-057 IO-4), and nothing else. Filtered to IPv4, the anchor was
+    // refused as a name that "resolved to no address" on exactly the network that needs it.
+    let only_dns64 = cfg!(target_os = "ios")
+        && want6 == Some(false)
+        && !resolved.iter().any(std::net::SocketAddr::is_ipv4);
     let mut out: Vec<Multiaddr> = resolved
         .into_iter()
         .filter(|a| match want6 {
             Some(true) => a.is_ipv6(),
-            Some(false) => a.is_ipv4(),
+            Some(false) => a.is_ipv4() || only_dns64,
             None => true,
         })
         .map(Multiaddr::from)

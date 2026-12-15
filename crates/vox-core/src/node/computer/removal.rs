@@ -14,7 +14,11 @@ pub struct RemovalRoom {
     pub local_node: Digest32,
     /// Local admin when available, otherwise the room creator for the operator's command.
     pub command_node: Digest32,
-    /// Exact reviewed governance projection; changed rooms require another review.
+    /// The room's reviewed scope (CJ-10): the Admin page's `scope`, a stamp of its members, its
+    /// authority generation and whether the acting node may evict; zero for a closed room. Its
+    /// meaning changed in v0.5.0 (#1767; it was the governance display revision) with the layout
+    /// unchanged: a review taken before a daemon upgrade needs a fresh review, and stored pending
+    /// rows never compare it.
     pub revision: u64,
 }
 

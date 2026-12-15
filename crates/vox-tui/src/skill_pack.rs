@@ -9,7 +9,7 @@
 //! in the folder's manifest (`.vox-pack.json`, each file's SHA-256), and a file that no longer
 //! matches what Vox wrote is left alone and named. A `SKILL.md` written before the pack, by `vox
 //! setup` or by hand from `vox agent skill`, is refreshed when it is exactly a version Vox shipped
-//! ([`EARLIER`]), else kept. `vox setup` installs the same way.
+//! (`EARLIER`), else kept. `vox setup` installs the same way.
 
 use std::path::{Path, PathBuf};
 

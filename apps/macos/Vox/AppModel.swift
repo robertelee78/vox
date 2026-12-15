@@ -615,6 +615,46 @@ final class AppModel: ObservableObject {
         phase = .welcome(said: nil)
     }
 
+    /// Hold this window's node again after the daemon let go of the app's attachment: the daemon
+    /// was restarted under the window (#1761, ADR-034 WT-5). Asking nothing, and only while the
+    /// window acts as it, only as the same identity, only when the daemon lists it attached and
+    /// Ready: a Locked or detached node and another identity under its name are never held here.
+    /// It blocks no action of the person's: any request they start supersedes it, and it stops at
+    /// its next step. Whether the node is held again and its observation wholly restored (rooms
+    /// read again, the room on screen shown again); nil when it did not try.
+    func holdAgain(_ shown: NodeModel) async -> Bool? {
+        guard let client, self.node === shown, !nodeActionInProgress, attachNodeAsk == nil,
+              case let .attached(name, fingerprint) = phase,
+              name == shown.node, fingerprint == shown.me else { return nil }
+        let generation = nodeRequestGeneration
+        func current() -> Bool { ownsNodeRequest(client, generation) && self.node === shown }
+        do {
+            let nodes = try await client.nodes()
+            guard current() else { return nil }
+            guard let listed = nodes.first(where: { $0.name == name }), listed.state == "attached",
+                  listed.status == "Ready", listed.fingerprint == fingerprint else { return nil }
+            try await client.holdAgain(node: name, fingerprint: fingerprint)
+            guard current() else { return nil }
+            // The follow loop keeps running, and may be the caller: it is not restarted here, so
+            // this task is never cancelled under the full read below.
+            let resumed = try await shown.resumeAfterUnlock(restartFollow: false) { [weak self, weak shown] in
+                guard let self, let shown else { return false }
+                return self.ownsNodeRequest(client, generation) && self.node === shown
+            }
+            guard current() else { return nil }
+            // Held again and observed again is not yet restored: the follow loop's full read must
+            // land too, else this try did not succeed, and the notice says so.
+            if resumed { await shown.refreshMachineState() }
+            guard current() else { return nil }
+            if !resumed || !shown.observationRestored { shown.holdAgainIncomplete() }
+            return resumed && shown.observationRestored
+        } catch {
+            guard current() else { return nil }
+            shown.holdAgainFailed(sentence(error))
+            return false
+        }
+    }
+
     /// Attach again the node this window was opened with, after Detach (E-4): at once if it needs
     /// no passphrase, else its passphrase is asked for.
     func attachAgain() async {
@@ -1007,30 +1047,6 @@ final class AppModel: ObservableObject {
             agentSetupSaid = "\(request.name) is set up as node \(name), Ready and remembered."
         } catch { agentSetupFailed = sentence(error) }
     }
-}
-
-/// A failure as the daemon said it (M-7): the sentence alone, never a type's name, begun with a
-/// capital and ended with a full stop (P6).
-func sentence(_ error: Error) -> String {
-    switch error {
-    case let VoxError.Unreachable(reason): return asSentence(reason)
-    case let VoxError.ReadInterrupted(reason): return asSentence(reason)
-    case let VoxError.Failed(reason): return asSentence(reason)
-    case let VoxError.Detached(reason): return asSentence(reason)
-    case let VoxError.Unknown(reason): return asSentence(reason)
-    case let VoxError.WrongPassphrase(reason): return asSentence(reason)
-    case let VoxError.Busy(reason): return asSentence(reason)
-    default: return asSentence(error.localizedDescription)
-    }
-}
-
-/// `text` begun with a capital and ended with a full stop, its words otherwise as they came.
-func asSentence(_ text: String) -> String {
-    var said = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let first = said.first else { return said }
-    said = first.uppercased() + said.dropFirst()
-    if let last = said.last, !".!?".contains(last) { said += "." }
-    return said
 }
 
 /// Why Vox could not start acting as a node, by kind, with the sentence said (P4): the card says

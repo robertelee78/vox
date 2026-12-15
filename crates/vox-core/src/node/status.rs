@@ -1435,7 +1435,7 @@ pub struct PortCounters {
     /// connection's loop with an error.
     pub failed: u64,
     /// The last failure's reason, kept after rounds complete again as diagnostic history
-    /// (`vox status --json` `last_failure`). Set through [`PortCounters::note_failure`].
+    /// (`vox status --json` `last_failure`). Set through `PortCounters::note_failure`.
     pub last_failure: Option<String>,
     /// The rounds with this peer that had ended without error (`completed` + `partial`) when
     /// `last_failure` was recorded. The failure stands while that count has not grown

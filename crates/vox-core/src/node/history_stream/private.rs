@@ -152,6 +152,8 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
     match delivered {
         Ok(Delivered::Live(LivePageResult::Complete(true))) => {
             c.answered(RoundReason::Hint, true);
+            // The exchange advanced this node's pull: what was quiet before it is not now.
+            state.quiet = None;
         }
         Ok(_) => {
             c.answered(RoundReason::Hint, false);

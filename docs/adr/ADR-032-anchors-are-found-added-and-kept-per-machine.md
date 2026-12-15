@@ -73,7 +73,9 @@ do that."
   and the addresses it serves on, and MUST NOT announce itself unasked. The sheet MUST show each
   anchor found, with its short fingerprint and address, and the ones the person keeps (every one
   found, unless the person removes it) MUST become the room's anchors. Finding none MUST say so in
-  one sentence and MUST NOT hold up the create.
+  one sentence and MUST NOT hold up the create. *(Amended 2026-12-09 by ADR-057 amendment 1, IO-14
+  and IO-21, for the iPhone only; the Mac app and `vox room create` are unchanged.)* On the iPhone,
+  New Room offers the anchor field only, with no search for an anchor.
 - **AN-7. Authenticated.** A dial to an anchor found by a search MUST be authenticated as the
   fingerprint it answered with, so a forged answer costs a failed dial and nothing more.
 - **AN-8. Only the creator or an admin.** Only the room's creator, or an admin it delegated
@@ -81,7 +83,9 @@ do that."
   the room's menu in the app and `vox room anchors <room> add|remove` at a terminal, both of which
   MUST offer the same field and search. A change by anyone else MUST be refused, saying that the
   change is the admin's (`Fault::NotAdmin`), and every member MUST ignore a statement not signed by
-  the creator or an admin.
+  the creator or an admin. *(Amended 2026-12-09 by ADR-057 amendment 1, IO-14 and IO-21, for the
+  iPhone only; the Mac app and `vox room anchors` are unchanged.)* On the iPhone, the room's menu
+  offers the anchor field only, with no search; who may set or change a room's anchors is unchanged.
 
 ### 4. Added by hand
 

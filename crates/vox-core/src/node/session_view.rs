@@ -1031,6 +1031,7 @@ pub fn of_session(rows: Vec<SessionRow>, id: &str, node: &Digest32) -> Vec<Sessi
                 .as_ref()
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
+            r.entry_hash,
         )
     });
     mine

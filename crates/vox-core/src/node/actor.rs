@@ -47,6 +47,7 @@ use crate::node::paths::Paths;
 use crate::node::store::Store;
 
 mod admission;
+pub(crate) mod anchor_choices;
 mod computer;
 mod computer_removal;
 pub use computer::PolicySupersession;
@@ -8970,6 +8971,18 @@ impl Node {
                     self.note_peers_seen();
                     self.recover_storage();
                     self.resume_session_retirements();
+                    // #1703: an unlocked node whose rooms the Computer has not yet checked for
+                    // a removed computer's trust offers takes that capture here, however it got
+                    // here (a busy writer at the policy, an unlock or restart after a removal). A
+                    // room's own trust work captures only its room. A locked node is left as it
+                    // is: its status keeps telling a person to unlock it.
+                    if let (Some(profile), Some(computer)) = (&self.profile, &self.computer) {
+                        if profile.is_unlocked()
+                            && computer.offer_boundaries_owed(profile.fingerprint(), &[])
+                        {
+                            let _ = self.capture_open_computer_offer_boundaries().await;
+                        }
+                    }
                     self.retry_upgrades_if_due().await;
                     self.maintain_prekeys();
                     self.renew_records_if_due().await;
@@ -9625,7 +9638,7 @@ impl Node {
         let unheard = std::env::var_os(TEST_NO_NEARBY_ENV).is_some();
         #[cfg(not(feature = "test-knobs"))]
         let unheard = false;
-        let nearby = if self.headless.is_none() && !unheard {
+        let nearby = if !cfg!(target_os = "ios") && self.headless.is_none() && !unheard {
             self.presence.as_ref().and_then(|(p, _)| p.nearby())
         } else {
             None
@@ -22549,9 +22562,9 @@ impl Node {
         }
     }
 
-    /// Say [`NodeEvent::SessionEntry`] once for each session of the room `channel_id` with an
-    /// entry placed since it was last said (ADR-029 CL-2): its entries are not room messages, so no
-    /// other event tells a client of them. And say [`NodeEvent::Synced`], with nothing applied,
+    /// Say [`NodeEvent::SessionEntry`] for changed Session activity or coverage (ADR-029 CL-2),
+    /// including reserved room-wide markers: none is room conversation news.
+    /// And say [`NodeEvent::Synced`], with nothing applied,
     /// once a governance turn took shown rows away or brought retained ones back since it was last
     /// said (ADR-053 MP-11): no row arrived, so no other event tells a client to read the room's
     /// preview and unread again.

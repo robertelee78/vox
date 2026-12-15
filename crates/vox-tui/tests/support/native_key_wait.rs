@@ -1,5 +1,8 @@
 //! Native UI proof apparatus: a synthetic member withdraws its own board bundle while
 //! remaining connected. The app and the node under proof stay ordinary binaries.
+#[path = "../../../vox-core/tests/support/raw_sync.rs"]
+mod raw_sync;
+
 use std::{
     path::Path,
     sync::Arc,
@@ -70,13 +73,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = VoxEndpoint::bind(Arc::clone(&signer) as Arc<_>, local.parse()?)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
     let connection = endpoint.connect(addr, target, now).await?;
+    // Keys are offered only after a v3 history exchange on this exact connection and epoch.
+    match raw_sync::exchange_history(&connection, &room, epoch).await {
+        Ok(0) => {}
+        result => {
+            return Err(
+                format!("synthetic member history exchange did not complete: {result:?}").into(),
+            );
+        }
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
     let wire =
         BoardWithdraw::build(signer.as_ref(), &room, epoch, WithdrawScope::Member, now)?.to_wire();
     let mut client = RendezvousClient::open(&connection).await?;
     client.put(&wire).await?;
     let set = client.get(&room, epoch, RecordKinds::ALL).await?;
-    if set.bundles.iter().any(|bundle| bundle.author_id == member) {
-        return Err("synthetic member bundle remains on the target board".into());
+    if set.bundles.iter().any(|bundle| bundle.author_id == member)
+        || set
+            .prejoins
+            .iter()
+            .any(|prejoin| prejoin.asserted_id() == member)
+    {
+        return Err("synthetic member key material remains on the target board".into());
     }
     client.finish();
     println!("withdraw-ready");

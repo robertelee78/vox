@@ -5,6 +5,7 @@
 //! - [`process_args`]: another process's argv (macOS; Linux reads `/proc` without `unsafe`).
 //! - [`process_profile_env`]: only the profile-selection environment of a macOS process.
 //! - [`replacement_directory`] and [`remove_item`]: Foundation replacement storage and removal.
+//! - `nat64_synthesized` (iOS): the address an IPv6-only network reaches an IPv4 one at.
 //!
 //! **A UDP socket's own drop count.**
 //! A receiver whose socket buffer fills drops what arrives next, and the kernel counts it per
@@ -344,6 +345,113 @@ pub fn process_args(pid: u32) -> Option<Vec<String>> {
 #[must_use]
 pub fn process_args(_pid: u32) -> Option<Vec<String>> {
     None
+}
+
+/// **An IPv4 address as an IPv6-only network reaches it** (ADR-057 IO-4): the IPv6 address the
+/// system's resolver synthesizes for it under the network's NAT64 prefix (RFC 6146, RFC 7050),
+/// or `None` where the network reaches IPv4 as it is, or the resolver said nothing.
+///
+/// Apple's `getaddrinfo` synthesizes it for an IPv4 literal asked with `AI_DEFAULT` on a network
+/// with DNS64/NAT64 (Apple, "Supporting IPv6-only Networks"); a socket handed the IPv4 address
+/// itself has no route there. `std` answers a literal without asking the resolver, and no safe
+/// crate asks it with these flags. The `unsafe` is the call, a read of the list it returns, each
+/// entry's length checked, and its release.
+#[cfg(target_os = "ios")]
+#[must_use]
+pub fn nat64_synthesized(v4: std::net::Ipv4Addr) -> Option<std::net::Ipv6Addr> {
+    let host = std::ffi::CString::new(v4.to_string()).ok()?;
+    // SAFETY: an all-zero `addrinfo` is integers and null pointers, a valid value.
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_flags = libc::AI_DEFAULT;
+    hints.ai_family = libc::AF_UNSPEC;
+    hints.ai_socktype = libc::SOCK_DGRAM;
+    let mut list: *mut libc::addrinfo = std::ptr::null_mut();
+    // SAFETY: `host` is terminated and lives for the call; no service is passed; `list` is
+    // written only on success, and freed below.
+    if unsafe { libc::getaddrinfo(host.as_ptr(), std::ptr::null(), &hints, &mut list) } != 0 {
+        return None;
+    }
+    let mut found = None;
+    let mut at = list;
+    while found.is_none() && !at.is_null() {
+        // SAFETY: `at` is an entry of the list `getaddrinfo` returned, not yet freed.
+        let info = unsafe { &*at };
+        let whole = usize::try_from(info.ai_addrlen)
+            .is_ok_and(|n| n >= std::mem::size_of::<libc::sockaddr_in6>());
+        if info.ai_family == libc::AF_INET6 && !info.ai_addr.is_null() && whole {
+            // SAFETY: an `AF_INET6` entry's address is a `sockaddr_in6`, its length checked.
+            let sin6 = unsafe { info.ai_addr.cast::<libc::sockaddr_in6>().read_unaligned() };
+            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            // A v4-mapped answer is the IPv4 address again, not a synthesized one.
+            if ip.to_ipv4_mapped().is_none() {
+                found = Some(ip);
+            }
+        }
+        at = info.ai_next;
+    }
+    // SAFETY: `list` is what `getaddrinfo` returned, freed once.
+    unsafe { libc::freeaddrinfo(list) };
+    found
+}
+
+/// Interface indices of up interfaces that have an IPv6 link-local address.
+///
+/// A link-local address received without a zone must be dialled on a local link. The OS owns
+/// these indices; a peer's index has no meaning on this machine.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub fn ipv6_link_local_scopes() -> io::Result<Vec<u32>> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `list` is writable; a successful call returns a list freed once below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut scopes = Vec::new();
+    let mut at = list;
+    while !at.is_null() {
+        // SAFETY: `at` belongs to the live list returned by `getifaddrs`.
+        let info = unsafe { &*at };
+        if info.ifa_flags & libc::IFF_UP as u32 != 0 && !info.ifa_addr.is_null() {
+            // SAFETY: a non-null interface address starts with a `sockaddr` family.
+            let family = unsafe { (*info.ifa_addr).sa_family };
+            if i32::from(family) == libc::AF_INET6 {
+                // SAFETY: an AF_INET6 interface address is a `sockaddr_in6`.
+                let address =
+                    unsafe { info.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned() };
+                if std::net::Ipv6Addr::from(address.sin6_addr.s6_addr).is_unicast_link_local() {
+                    // SAFETY: the OS supplied this entry's NUL-terminated interface name.
+                    let scope = unsafe { libc::if_nametoindex(info.ifa_name) };
+                    if scope != 0 {
+                        scopes.push(scope);
+                    }
+                }
+            }
+        }
+        at = info.ifa_next;
+    }
+    // SAFETY: `list` is the successful `getifaddrs` result, freed once.
+    unsafe { libc::freeifaddrs(list) };
+    scopes.sort_unstable();
+    scopes.dedup();
+    Ok(scopes)
+}
+
+/// Interface enumeration is unavailable on this platform.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+pub fn ipv6_link_local_scopes() -> io::Result<Vec<u32>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "IPv6 link-local interface enumeration is unavailable",
+    ))
 }
 
 /// `KERN_PROCARGS2`'s layout: `argc` (a native `i32`), the executable's path and its terminating

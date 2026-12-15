@@ -21,6 +21,8 @@ use crate::node::paths::{
 };
 use zeroize::Zeroizing;
 
+mod host;
+pub use host::ComputerHost;
 mod diagnostics;
 pub use diagnostics::{
     ComputerNodeStatus, DiagnosticState, NodeDiagnostic, NodeDiagnosticProvider,
@@ -29,9 +31,9 @@ mod pairing;
 mod publication_gate;
 mod removal;
 pub use pairing::{
-    ComputerApplication, ComputerBindingAction, ComputerGroupConflict, ComputerGroupRetirement,
-    ComputerIdentity, ComputerNode, ComputerStatus, ExchangeRecord, Management, PairingPreview,
-    COMPUTER_PAIR_WITHIN,
+    is_pairing_code, ComputerApplication, ComputerBindingAction, ComputerGroupConflict,
+    ComputerGroupRetirement, ComputerIdentity, ComputerNode, ComputerStatus, ExchangeRecord,
+    Management, PairingPreview, COMPUTER_PAIR_WITHIN,
 };
 pub use removal::{RemovalProgress, RemovalRoom};
 
@@ -4059,6 +4061,12 @@ impl Computer {
             && state.applied.get(node).is_some_and(|applied| {
                 applied.revision == revision && applied.grants.contains_key(peer)
             })
+    }
+
+    /// The node saved as this computer's personal node, if one is.
+    #[must_use]
+    pub fn selected(&self) -> Option<Digest32> {
+        lock(&self.state).selected
     }
 
     /// The policy replaces a covered individual entry, including stronger drive. Aliases remain

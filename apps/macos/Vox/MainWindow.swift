@@ -656,12 +656,11 @@ private struct RoomRow: View {
     private var unread: Int { room.addressed + room.new }
     private var waits: Bool { room.need == .needsYou }
     /// The badge's number: what is unread, else what waits.
-    private var count: Int { unread > 0 ? unread : room.waiting + room.offered }
+    private var count: Int { RoomMarks.badge(unread: unread, waiting: room.waiting + room.offered) }
 
     /// MK-1: the mark supplements the count. A trust offer alone is not an addressed message.
     private var attention: String? {
-        if room.waiting > 0 || (room.addressed > 0 && room.urgent > 0) { return "@!" }
-        return room.addressed > 0 ? "@" : nil
+        RoomMarks.mark(addressed: room.addressed, urgent: room.urgent, waiting: room.waiting)
     }
 
     private var preview: String {
@@ -726,21 +725,6 @@ private struct RoomRow: View {
 
     private var secondary: Color {
         selected ? VoxTokens.Colors.selectionSecondary : VoxTokens.Colors.textSecondary
-    }
-}
-
-/// When a room's newest message came, as its row says it, as a chat list does: the time today,
-/// "Yesterday", the weekday within the week, else the date.
-enum RoomTime {
-    static func words(_ millis: UInt64, now: Date = Date()) -> String {
-        let when = TimelineTime.date(millis)
-        let calendar = Calendar.current
-        if calendar.isDate(when, inSameDayAs: now) { return TimelineTime.short(millis) }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
-           calendar.isDate(when, inSameDayAs: yesterday) { return "Yesterday" }
-        if let week = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now)),
-           when >= week { return when.formatted(.dateTime.weekday(.wide)) }
-        return when.formatted(date: .numeric, time: .omitted)
     }
 }
 
@@ -909,13 +893,12 @@ private enum TimelineKey {
 }
 
 /// Says when the person scrolls the timeline by hand, from their own input, never from a scroll
-/// the app asks for: a wheel or trackpad step over it, up (`away`) or down (`toward`), and a live
+/// the app asks for: a wheel or trackpad step over it, up or down, and a live
 /// scroll of its scroll view (the scroller dragged, a trackpad's gesture) starting and ending.
 /// A classic mouse wheel's steps post no live scroll, so the wheel is read from its events.
 private struct LiveScroll: NSViewRepresentable {
     let began: () -> Void
-    let ended: () -> Void
-    let toward: () -> Void
+    let ended: (Bool) -> Void
 
     func makeNSView(context: Context) -> Probe {
         let probe = Probe()
@@ -926,13 +909,11 @@ private struct LiveScroll: NSViewRepresentable {
     func updateNSView(_ probe: Probe, context: Context) {
         probe.began = began
         probe.ended = ended
-        probe.toward = toward
     }
 
     final class Probe: NSView {
         var began: (() -> Void)?
-        var ended: (() -> Void)?
-        var toward: (() -> Void)?
+        var ended: ((Bool) -> Void)?
         private var watched: [NSObjectProtocol] = []
         private var wheel: Any?
 
@@ -941,6 +922,17 @@ private struct LiveScroll: NSViewRepresentable {
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        // AppKit can finish a gesture before SwiftUI publishes the scrolled rows. Decide
+        // from the native viewport now, not the previous set of visible message IDs.
+        private func finishScroll() {
+            guard let scroll = enclosingScrollView, let document = scroll.documentView else { return }
+            let visible = scroll.documentVisibleRect
+            let atBottom = document.isFlipped
+                ? visible.maxY >= document.bounds.maxY - 1
+                : visible.minY <= document.bounds.minY + 1
+            ended?(atBottom)
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -959,8 +951,10 @@ private struct LiveScroll: NSViewRepresentable {
                 if event.scrollingDeltaY > 0 {
                     self.began?()
                 } else if event.scrollingDeltaY < 0 {
-                    // Judged once the step is drawn and its rows measured.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.toward?() }
+                    // A classic wheel may not send a live-scroll end. Let AppKit apply the step.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                        self?.finishScroll()
+                    }
                 }
                 return event
             }
@@ -971,7 +965,7 @@ private struct LiveScroll: NSViewRepresentable {
             })
             watched.append(center.addObserver(forName: NSScrollView.didEndLiveScrollNotification,
                                               object: scroll, queue: .main) { [weak self] _ in
-                self?.ended?()
+                self?.finishScroll()
             })
             setAccessibilityElement(false)
         }
@@ -1069,7 +1063,7 @@ private struct OfferBanner: View {
                 HStack(spacing: Space.s8) {
                     Circle().fill(VoxTokens.Colors.accent).frame(width: 6, height: 6)
                         .accessibilityHidden(true)
-                    Text("\(offer.short)… \(offer.whyWords) — trust?")
+                    Text(offer.waiting)
                     Spacer()
                     Text(open ? "Hide" : "Review…").foregroundStyle(VoxTokens.Colors.accent)
                 }
@@ -1527,14 +1521,9 @@ private struct RoomTimelineView: View {
                                     .background(LiveScroll(began: {
                                         following = false
                                         readLog.debug("follow in \(room, privacy: .public): following false, why: scrolled by hand")
-                                    }, ended: {
-                                        following = !model.hasNewerTimeline && (model.followItem.map { inView.contains($0) } ?? true)
+                                    }, ended: { atBottom in
+                                        following = atBottom && !model.hasNewerTimeline
                                         readLog.debug("follow in \(room, privacy: .public): following \(following), why: scroll by hand ended")
-                                    }, toward: {
-                                        guard !following, !model.hasNewerTimeline, let last = model.followItem,
-                                              inView.contains(last) else { return }
-                                        following = true
-                                        readLog.debug("follow in \(room, privacy: .public): following true, why: scrolled down to the newest line")
                                     }))
                             }
                             .coordinateSpace(name: "timeline")
@@ -1960,16 +1949,30 @@ private struct RoomTimelineView: View {
     }
 
     private var composeInput: some View {
-        TextField("Message \(model.roomName(room))…", text: input, axis: .vertical)
+        // Measure one-to-four nonselectable lines, not the editable cell's full intrinsic height.
+        // The zero-width suffix keeps a trailing empty line measurable.
+        Text("\(Text(verbatim: draft))\(Text(verbatim: "\u{200B}"))")
             .lineLimit(1...4)
-            .focused($composing)
-            .shiftReturnAddsLine(composing)
-            .help("Return sends; ⇧Return starts a new line; @name addresses; ! marks urgent")
-            .accessibilityLabel("Message \(model.roomName(room)), as \(model.node)")
-            .textFieldStyle(.plain)
-            .frame(minWidth: 80 * scale, maxWidth: .infinity, minHeight: Space.s24 * scale)
-            .onSubmit { send(urgent: urgent) }
-            .accessibilityIdentifier("compose")
+            .textSelection(.disabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .hidden()
+            .accessibilityHidden(true)
+            .frame(minWidth: 80 * scale, idealWidth: 80 * scale,
+                   maxWidth: .infinity, minHeight: Space.s24 * scale)
+            .overlay {
+                GeometryReader { field in
+                    TextField("Message \(model.roomName(room))…", text: input, axis: .vertical)
+                        .lineLimit(1...4)
+                        .focused($composing)
+                        .shiftReturnAddsLine(composing)
+                        .help("Return sends; ⇧Return starts a new line; @name addresses; ! marks urgent")
+                        .accessibilityLabel("Message \(model.roomName(room)), as \(model.node)")
+                        .textFieldStyle(.plain)
+                        .frame(width: field.size.width, height: field.size.height)
+                        .onSubmit { send(urgent: urgent) }
+                        .accessibilityIdentifier("compose")
+                }
+            }
     }
 
     private var composeAttachment: some View {
@@ -2251,10 +2254,7 @@ private struct RoomTimelineView: View {
                                    _ scroller: ScrollViewProxy, _ why: String) {
         if rowFrames != frames { rowFrames = frames }
         let bounds = CGRect(origin: .zero, size: size)
-        let visible = Set(frames.compactMap { id, frame in
-            let shown = frame.intersection(bounds)
-            return !shown.isNull && shown.height * 2 >= frame.height ? id : nil
-        })
+        let visible = ReadRule.seen(frames, in: bounds)
         if inView != visible { inView = visible }
         model.threadRootsVisible(in: room, ids: visible)
         let tail = model.timelineItems.suffix(3).map { item in
@@ -2408,7 +2408,7 @@ private struct MessageRow: View {
                     .textSelection(.enabled)
             }
             if let card = message.card {
-                LinkCardView(card: card)
+                LinkCardView(message: message.id, card: card)
             }
             if !message.work.isEmpty {
                 Text(message.work).caption().secondaryText().textSelection(.enabled)
@@ -2467,33 +2467,13 @@ private struct MessageRow: View {
 
     /// The row as one sentence: who, to whom, how, what, and what became of it.
     private var spoken: String {
-        var parts = [author]
-        if message.to.contains(me) { parts.append("to you") }
-        if message.urgent { parts.append("urgent") }
-        if message.late { parts.append("arrived late") }
-        parts.append("at \(TimelineTime.full(message.createdMillis))")
-        var said = parts.joined(separator: ", ") + ": "
-        if let file = message.file {
-            said += "\(file.folder ? "folder" : "file") \(file.name)"
-            if !file.note.isEmpty { said += ", \(file.note)" }
-        } else {
-            said += message.owed ? "not received yet" : message.text
-        }
-        if let card = message.card, !card.title.isEmpty { said += ", link: \(card.title)" }
-        if !message.tags.isEmpty { said += ", tagged \(message.tags.joined(separator: ", "))" }
-        if !pulledBy.isEmpty { said += ", pulled by \(pulledBy.joined(separator: ", "))" }
-        if !readBy.isEmpty {
-            said += ", read by \(readBy.joined(separator: ", "))"
-        } else if let whereabouts, message.author == me {
-            said += ", \(whereabouts)"
-        }
-        return said
+        message.spoken(me: me, pulledBy: pulledBy, readBy: readBy, whereabouts: whereabouts)
     }
 
     /// A share's text is its note.
     private var shownText: String { message.file?.note ?? message.text }
 
-    private var author: String { NodeModel.author(message, me: me) }
+    private var author: String { message.writer(me: me) }
 }
 
 /// The clock observes an in-flight read; it never changes node state or retires content.
@@ -2546,7 +2526,12 @@ private struct NodeStopped: View {
                         .accessibilityIdentifier("node-stopped-attach")
                 }
             } else {
-                Button("Try Again") { Task { await model.refreshMachineState() } }
+                if model.holdAgainSpent {
+                    Text("Vox tried three times to hold node \(model.node) again and has stopped. Try Again tries once more.")
+                        .secondaryText()
+                        .accessibilityIdentifier("node-hold-again-spent")
+                }
+                Button("Try Again") { Task { await model.tryAgain() } }
                     .accessibilityIdentifier("node-stopped-start-over")
             }
         }
@@ -2707,6 +2692,9 @@ private struct FileCard: View {
     @State private var details = false
     /// Why a copy was not saved, said on the card.
     @State private var saveFailed: String?
+    /// The announced thumbnail, decoded once, off the main thread, within bounds (`BoundedImage`);
+    /// nil while decoding and when it is none or too large, when the card's glyph is drawn.
+    @State private var thumb: CGImage?
 
     private var sharer: String {
         message.authorName.isEmpty ? String(message.author.prefix(12)) : message.authorName
@@ -2726,8 +2714,8 @@ private struct FileCard: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: Space.s12 * scale) {
-            if let image, let thumb = NSImage(data: image.thumb) {
-                Image(nsImage: thumb)
+            if let image, let thumb {
+                Image(nsImage: NSImage(cgImage: thumb, size: .zero))
                     .resizable()
                     .aspectRatio(CGFloat(image.width) / CGFloat(max(image.height, 1)), contentMode: .fit)
                     .frame(maxWidth: 160, maxHeight: 120)
@@ -2765,6 +2753,10 @@ private struct FileCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("file-\(file.name)")
         .accessibilityLabel("\(file.folder ? "folder" : "file") \(file.name), \(file.size) bytes")
+        .task(id: message.id) {
+            guard let data = image?.thumb else { return }
+            thumb = await Task.detached { BoundedImage.decode(data: data) }.value
+        }
     }
 
     /// Where this node's copy stands, in one line, with at most one way on.
@@ -2847,12 +2839,18 @@ private struct FileCard: View {
 /// in the message, so drawing it fetches nothing. Opening the link is the person's own choice.
 private struct LinkCardView: View {
     @Environment(\.voxTextScale) private var scale
+    /// The message that carries it: its image is decoded once per message.
+    let message: String
     let card: LinkCard
+    /// The card's image, decoded once, off the main thread, within bounds (`BoundedImage`): the
+    /// peer chose its bytes, and a small file can declare a huge image. Nil draws no image.
+    @State private var picture: CGImage?
 
     var body: some View {
         HStack(alignment: .top, spacing: Space.s12 * scale) {
-            if let data = card.image, let picture = NSImage(data: data) {
-                Image(nsImage: picture).resizable().aspectRatio(contentMode: .fit)
+            if let picture {
+                Image(nsImage: NSImage(cgImage: picture, size: .zero))
+                    .resizable().aspectRatio(contentMode: .fit)
                     .frame(maxWidth: 72, maxHeight: 72)
                     .clipShape(RoundedRectangle(cornerRadius: Radius.control * scale))
                     .accessibilityHidden(true)
@@ -2879,6 +2877,10 @@ private struct LinkCardView: View {
         .cardOutline()
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("card-\(card.url)")
+        .task(id: message) {
+            guard let data = card.image else { return }
+            picture = await Task.detached { BoundedImage.decode(data: data) }.value
+        }
     }
 }
 
@@ -3304,7 +3306,7 @@ private struct ThreadSummaryLine: View {
         VStack(alignment: .leading, spacing: Space.s4) {
             if let summary = model.threadSummaries[message.id], summary.replyCount > 0 {
                 Button { model.showThread(message) } label: {
-                    Text("\(summary.replyCount) \(summary.replyCount == 1 ? "reply" : "replies") · \(authors(summary)) · \(TimelineTime.short(summary.lastReplyMillis))")
+                    Text(summary.words)
                         .caption().fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.plain)
@@ -3336,11 +3338,6 @@ private struct ThreadSummaryLine: View {
                 }
             }
         }
-    }
-
-    private func authors(_ summary: ThreadSummary) -> String {
-        let names = summary.authors.map { $0.name.isEmpty ? String($0.fingerprint.prefix(12)) : $0.name }
-        return names.joined(separator: ", ") + (summary.nextAuthor == nil ? "" : ", …")
     }
 }
 
@@ -3418,7 +3415,7 @@ private struct ThreadPanel: View {
                     copied: {
                         guard model.threadSelectionIsCurrent(room: room, root: root, generation: generation) else { return nil }
                         return model.threadReplies.filter { model.selectedMessages.contains($0.id) }
-                            .map { "\(NodeModel.author($0, me: model.me)), \(NodeModel.copiedTime($0.createdMillis)): \(NodeModel.body($0))" }
+                            .map { "\($0.writer(me: model.me)), \(NodeModel.copiedTime($0.createdMillis)): \($0.shownBody)" }
                             .joined(separator: "\n")
                     }))
                 .id(focusNotification)

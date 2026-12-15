@@ -488,12 +488,18 @@ impl<'a> Read<'a> {
     pub fn activity_root_of(&self, tree: ActivityTree) -> u64 {
         match &self.header.activity.published {
             Roots::Counted(roots) => roots[tree.index()],
+            Roots::Arrival(roots) => roots.get(tree.index()).copied().unwrap_or(0),
+            Roots::Discard(_) => 0,
             Roots::Legacy(roots) => tree.legacy().map_or(0, |slot| roots[slot]),
         }
     }
     /// Whether the published roots are the stored-rank form (ADR-056 D-2), read as kept.
     pub fn activity_legacy(&self) -> bool {
         matches!(self.header.activity.published, Roots::Legacy(_))
+    }
+    /// The selector suffix is recorded creation time, sequence and immutable entry hash.
+    pub fn activity_authored(&self) -> bool {
+        matches!(self.header.activity.published, Roots::Counted(_))
     }
     /// One stored-rank slot of a published stored-rank form.
     pub fn legacy_find(&self, slot: usize, key: &Key) -> Result<Option<u64>> {
@@ -728,8 +734,10 @@ impl<'a, 's> Write<'a, 's> {
         }
         match &self.header.activity.published {
             Roots::Counted(roots) => Ok(roots[tree.index()]),
-            // The stored-rank form is read as kept and never written (ADR-056 D-2).
-            Roots::Legacy(_) => Err(invalid("Session activity stored-rank form is not written")),
+            // Old forms remain readable, never changed using new selector semantics.
+            Roots::Legacy(_) | Roots::Arrival(_) | Roots::Discard(_) => {
+                Err(invalid("Session activity old form is not written"))
+            }
         }
     }
     pub fn activity_find(&self, tree: ActivityTree, key: &Key) -> Result<Option<u64>> {

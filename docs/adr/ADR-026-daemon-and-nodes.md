@@ -229,7 +229,8 @@ network presence from the start: there is no interim design with one socket per 
   MUST NOT embed a node. A client has no node lock: SIGHUP MUST stop the client cleanly, the same as
   quitting, and the client MUST only drop its hold, so a node it attached implicitly detaches if that
   was its last holder (L-3) and one attached by hand or with `--keep` stays attached. The one
-  exception is the iOS app (v0.4.0), which hosts its own node because iOS runs no background daemon.
+  exception is the iOS app (v0.5.0, ADR-057), which hosts its own node because iOS runs no background daemon.
+  *(Amended 2026-12-07 by ADR-057 IO-2; previously v0.4.0.)*
   *Built for the TUI (#409): `the_tui_shows_the_room_truthfully_proof`, `tui_member_names_proof`, `tui_unread_backfill_proof`, `a_detach_leaves_no_secret_in_memory_proof` (SIGHUP
   mid-attach). Not built for the macOS app (ADR-014).*
 - **S-5. `vox lan up`.** The user-side `vox lan up` MUST be a daemon client holding a session (L-7).

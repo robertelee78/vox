@@ -1,7 +1,8 @@
 // Comparing a fingerprint, group by group, as it is typed or pasted (ADR-028 K-5, ADR-014 M-16;
 // P16, #624): a partial entry says how many groups match so far, a mismatch names its group and
 // says not to trust the node, and only then is Remove offered; a whole match is marked as one.
-// The same field on a keyring row, on a node's card, and, collapsed, on every offer.
+// The same field on a keyring row, on a node's card, and, collapsed, on every offer; shared by the
+// Mac app and the iPhone app's Trust sheet (apps/shared).
 
 import SwiftUI
 
@@ -44,20 +45,38 @@ enum Comparison: Equatable {
     }
 }
 
-/// The compare field and what it says. `remove`, when given, is offered only on a mismatch.
+/// The compare field and what it says. `remove`, when given, is offered only on a mismatch. On the
+/// iPhone, given its `phone`, Scan beside the field opens the scanner (S28, H-33), whose reading
+/// fills the field as a paste does: compared, never trusted.
 struct CompareField: View {
     let fingerprint: String
     let name: String
     /// The identifier prefix its parts carry: "<prefix>-compare", "<prefix>-compare-said".
     let id: String
     var remove: (() -> Void)?
+    #if os(iOS)
+    var phone: Phone?
+    @State private var scanning = false
+    #endif
     @State private var typed = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
-            TextField("Their fingerprint, pasted or typed", text: $typed).font(Theme.mono)
-                .accessibilityLabel("Their fingerprint, to compare with \(name)'s")
-                .accessibilityIdentifier("\(id)-compare")
+            HStack(spacing: Space.s8) {
+                TextField("Their fingerprint, pasted or typed", text: $typed).font(Theme.mono)
+                    .accessibilityLabel("Their fingerprint, to compare with \(name)'s")
+                    .accessibilityIdentifier("\(id)-compare")
+                #if os(iOS)
+                if let phone {
+                    Button("Scan") { scanning = true }
+                        .buttonStyle(VoxButtonStyle())
+                        .accessibilityIdentifier("\(id)-compare-scan")
+                        .sheet(isPresented: $scanning) {
+                            Scanner(phone: phone, kind: .fingerprint) { typed = $0 }
+                        }
+                }
+                #endif
+            }
             switch Comparison.of(typed, with: fingerprint) {
             case .empty:
                 EmptyView()

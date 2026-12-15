@@ -74,7 +74,8 @@
 //                           Session's entries rides that one callback since 7bc390c74
 //   (waits for a line on stdin: the id of a Session of the peer's, which gives this node drive)
 //   PEER DRIVE <bool> ENTRIES <n>
-//                           `sessions` and `sessionRead` of it, once drive shows (up to 90 s)
+//                           `sessions` and `sessionRead` of it, once drive shows (up to 90 s);
+//                           the baseline is captured before this readiness handshake
 //   (waits for a line on stdin: the peer took drive back)
 //   REVOKED HEARD <bool> DRIVE <bool>
 //                           whether the listener heard the room's Sessions change (up to 30 s), and
@@ -392,7 +393,6 @@ do {
         if held?.canDrive == true, await peerEntries(held) >= 1 { break }
         try await Task.sleep(nanoseconds: 250_000_000)
     }
-    say("PEER DRIVE \(held?.canDrive ?? false) ENTRIES \(await peerEntries(held))")
     func heardChange(after before: Int) async -> Bool {
         let until = Date().addingTimeInterval(30)
         while Date() < until {
@@ -412,6 +412,8 @@ do {
     let countsBefore = await seenCounts()
     let noticesBefore = listener.toldCounts().1
     var before = listener.heard(room: room)
+    // Only now may the peer take drive back: all baseline reads have completed.
+    say("PEER DRIVE \(held?.canDrive ?? false) ENTRIES \(await peerEntries(held))")
     _ = readLine()
     let revokeHeard = await heardChange(after: before)
     say("REVOKED HEARD \(revokeHeard) DRIVE \(await peerRow()?.canDrive ?? false)")

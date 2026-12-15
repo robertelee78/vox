@@ -20,7 +20,7 @@ const SEG_PRIVATE_PULLS: u64 = 23;
 const WORK_ROWS: usize = 32;
 const WORK_BYTES: usize = 1024 * 1024;
 const TRUST_CHANGED: &str = "private trust incarnation changed";
-const PULL_MARKS_PER_DONOR: usize = 32;
+pub(super) const PULL_MARKS_PER_DONOR: usize = 32;
 const PULL_CHECKPOINT_BYTES: usize = AUTHORS_HARD_LIMIT * (2048 + PULL_MARKS_PER_DONOR * 256) + 256;
 const PROJECTION_UNAVAILABLE: Digest32 = [0; 32];
 
@@ -1845,6 +1845,12 @@ impl ChannelState {
 }
 
 impl ChannelState {
+    /// Coverage changed only inside Sessions, never in the room's conversation or unread.
+    fn note_session_gap_changed(&mut self) {
+        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.drive.news.push(session_gap::NEWS.to_owned());
+    }
+
     pub(crate) fn begin_session_gap(
         &mut self,
         store: &Store,
@@ -1926,8 +1932,7 @@ impl ChannelState {
             boundary.after,
         )?;
         batch.commit()?;
-        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.display_news = true;
+        self.note_session_gap_changed();
         Ok(next)
     }
 
@@ -1973,8 +1978,7 @@ impl ChannelState {
             return Ok(false);
         }
         batch.commit()?;
-        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.display_news = true;
+        self.note_session_gap_changed();
         Ok(changed)
     }
 
@@ -2011,8 +2015,7 @@ impl ChannelState {
             authority_changed,
         )?;
         batch.commit()?;
-        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.display_news = true;
+        self.note_session_gap_changed();
         Ok(())
     }
 }

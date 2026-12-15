@@ -59,7 +59,8 @@ binds PQ freshness to every key delivery, not to the ratchet.
   sealed in an older session. The node MUST say why the key is waiting, with a reason distinct from
   "no bundle" and "no session could be opened", and what that costs.
 - **D-6. Any future payload.** A new kind of confidential payload on the pairwise channel, such as
-  v0.5.0 call keys, MUST follow D-1 until this ADR is reopened for that payload.
+  future call keys (calls are not in v0.5.0, ADR-057 IO-9), MUST follow D-1 until this ADR is reopened for that payload.
+  *(Amended 2026-12-07 by ADR-057 IO-9; the key-delivery requirement is unchanged.)*
 
 ### 2. Wire and receiver
 

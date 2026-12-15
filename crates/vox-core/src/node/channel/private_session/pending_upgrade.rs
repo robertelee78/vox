@@ -552,8 +552,7 @@ impl ChannelState {
         self.gen
             .fetch_add(pending.records, std::sync::atomic::Ordering::Relaxed);
         if pending.gap_changed {
-            self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.display_news = true;
+            self.note_session_gap_changed();
         }
         if let Some((peer, cursor, demands, _, notice)) = pending.cursor {
             self.private_sessions.cursors.insert(peer, cursor);

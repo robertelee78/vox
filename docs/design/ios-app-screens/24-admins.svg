@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-label="S24 Admins">
+<title>S24 Admins</title>
+<rect width="390" height="844" fill="#0c0d0f"/>
+<rect x="0" y="48" width="390" height="796" rx="10" fill="#16171a"/>
+<rect x="175" y="54" width="40" height="5" rx="2.5" fill="#8a857f"/>
+<text x="195" y="94" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="middle">Admins</text>
+<text x="370" y="94" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="end">Done</text>
+<text x="20" y="130" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#a8a299" text-anchor="start">An admin may end the room and set its</text>
+<text x="20" y="150" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" font-weight="400" fill="#a8a299" text-anchor="start">retention.</text>
+<rect x="16" y="150" width="358" height="104" rx="10" fill="#16171a"/>
+<text x="32" y="182" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#f0ece4" text-anchor="start">robert-mac</text>
+<text x="356" y="182" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#a8a299" text-anchor="end">creator</text>
+<line x1="32" y1="202" x2="374" y2="202" stroke="#303137" stroke-width="1"/>
+<text x="32" y="234" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#f0ece4" text-anchor="start">codex@studio</text>
+<rect x="244" y="214" width="116" height="30" rx="5" fill="#1c1d21" stroke="#8a857f" stroke-width="1"/>
+<text x="302.0" y="234.04" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#ff5f3a" text-anchor="middle">Remove Admin</text>
+<rect x="20" y="274" width="350" height="40" rx="5" fill="#1c1d21" stroke="#8a857f" stroke-width="1"/>
+<text x="195.0" y="299.76" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#f0ece4" text-anchor="middle">Make a Member Admin</text>
+<text x="20" y="346" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#8a857f" text-anchor="start">First Page · Next Admins · Reload Admins</text>
+<rect x="0" y="0" width="390" height="844" rx="0" fill="#0c0d0f" fill-opacity="0.72"/>
+<rect x="45.0" y="420" width="300" height="188" rx="14" fill="#1c1d21" stroke="#303137" stroke-width="1"/>
+<text x="195.0" y="450" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="middle">Make ann an admin?</text>
+<text x="195.0" y="474" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">An admin can end this room for everyone</text>
+<text x="195.0" y="492" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#f0ece4" text-anchor="middle">and change its retention.</text>
+<line x1="45.0" y1="514" x2="345.0" y2="514" stroke="#303137" stroke-width="1"/>
+<text x="195.0" y="542" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#f0ece4" text-anchor="middle">Make Admin</text>
+<line x1="45.0" y1="558" x2="345.0" y2="558" stroke="#303137" stroke-width="1"/>
+<text x="195.0" y="586" font-family="-apple-system, 'SF Pro Text', 'SF Pro', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#f0ece4" text-anchor="middle">Cancel</text>
+<rect x="128" y="831" width="134" height="5" rx="2.5" fill="#f0ece4"/>
+</svg>

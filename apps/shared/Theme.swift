@@ -9,9 +9,24 @@
 // material or a colour made translucent (L-6); the navigation layer's system material is the
 // system's, which turns it opaque itself. A face that names a text style follows the system's text
 // size; one the token file gives a fixed size keeps it.
+//
+// Shared by the Mac app and the iPhone app (apps/shared, compiled into both). On the iPhone every
+// face follows Dynamic Type, a token's fixed size included (ADR-057 IO-25 ruling 10), and the
+// colours follow the system's light or dark appearance through the generated colour sets (IO-22).
 
+#if os(macOS)
 import AppKit
+
+/// The platform's size for a label whose token gives none.
+private let systemFontSize = NSFont.systemFontSize
+#else
+import UIKit
+
+/// The platform's size for a label whose token gives none.
+private let systemFontSize = UIFont.systemFontSize
+#endif
 import SwiftUI
+import CoreText
 
 /// The spacing scale and the two corner radii, from the token file (L-1a). Inside the
 /// conversation they are taken at its text size (`voxPadding`, `voxTextScale`); elsewhere as they are.
@@ -81,8 +96,14 @@ enum Theme {
                            relativeTo: relativeTo)
         }
         let design: Font.Design = face.system == "monospaced" ? .monospaced : .default
+        #if os(iOS)
+        // Dynamic Type scales every screen on the iPhone (ADR-057 IO-25 ruling 10): a face is its
+        // text style there, at the person's text size, never a fixed size.
+        return .system(textStyle(face.system) ?? relativeTo, design: design, weight: weight)
+        #else
         let size = face.size ?? defaultSize ?? points(textStyle(face.system) ?? relativeTo)
         return .system(size: size * scale, weight: weight, design: design)
+        #endif
     }
 
     /// macOS's size for a text style at Actual Size, in points.
@@ -316,40 +337,20 @@ private struct SelectionMark: ViewModifier {
     }
 }
 
-/// A warning, before an alias is given, that the keyring holds another that equals it but for case
-/// (ADR-028 K-4): both are then shown with their fingerprint's first characters. Nothing when
-/// there is no clash.
-struct AliasClash: View {
-    @ObservedObject var model: NodeModel
-    let alias: String
-    /// The node being renamed, whose own alias is no clash.
-    var except: String? = nil
-
-    var body: some View {
-        if let other = clashingAlias(
-            others: model.trusted.filter { $0.fingerprint != except }.map(\.name), alias: alias) {
-            StateMark(kind: .attention,
-                      words: "Your keyring already has \(other), the same but for case: both will "
-                          + "be shown with the first characters of their fingerprints.")
-                .accessibilityIdentifier("alias-clash")
-        }
-    }
-}
-
 extension View {
     /// Draw as secondary text.
     func secondaryText() -> some View { modifier(SecondaryText()) }
 
     /// An uppercase eyebrow label, in the token file's face, tracking and case (L-7).
     func eyebrow() -> some View {
-        modifier(ScaledTypeset(face: VoxTokens.Fonts.appEyebrow, defaultSize: NSFont.systemFontSize))
+        modifier(ScaledTypeset(face: VoxTokens.Fonts.appEyebrow, defaultSize: systemFontSize))
     }
 
     /// The eyebrow's face, size and tracking, never its case: for what carries a name, a link or
     /// anything a person or a peer wrote, whose case is its content (an uppercased URL is another
     /// URL, an uppercased alias another name).
     func caption() -> some View {
-        modifier(ScaledTypeset(face: VoxTokens.Fonts.appEyebrow, defaultSize: NSFont.systemFontSize,
+        modifier(ScaledTypeset(face: VoxTokens.Fonts.appEyebrow, defaultSize: systemFontSize,
                                keepCase: true))
     }
 
@@ -413,8 +414,12 @@ extension View {
         contextMenu {
             ForEach(items.filter { !$0.words.isEmpty }, id: \.title) { item in
                 Button(item.title) {
+                    #if os(macOS)
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(item.words, forType: .string)
+                    #else
+                    UIPasteboard.general.string = item.words
+                    #endif
                 }
             }
         }
