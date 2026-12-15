@@ -1332,8 +1332,8 @@ impl Node {
                                 std::mem::take(&mut flow.governance),
                             );
                         }
-                        // An author's Session controls became current in a control-effects
-                        // step of this turn: permission news for the room's tellers, once.
+                        // An author's Session controls became current in this turn:
+                        // permission news for the room's tellers, once.
                         if std::mem::take(&mut flow.controls_ready) {
                             frontier.private_permission(room);
                         }

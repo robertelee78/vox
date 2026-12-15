@@ -1014,7 +1014,7 @@ pub(super) enum EntryReady {
 }
 
 /// The bound of one entry's admission operation: ONE default verifier budget, charged by its
-/// preflight, its control-prefix walks (the inline ones and the walk in a control's own effect
+/// preflight, its control-prefix walks (the inline ones and the walk in the entry's own effect
 /// transaction), its typed body and its validation, never replenished inside the operation;
 /// and the cooperative turn target (`runtime::LOCAL_TURN_BUDGET`), checked between bounded
 /// primitives (`design/adopt/ruling-join-consolidation.md`, condition 3).

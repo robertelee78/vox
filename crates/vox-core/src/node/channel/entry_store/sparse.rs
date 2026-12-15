@@ -1902,8 +1902,9 @@ impl Write<'_, '_> {
     }
     /// The token can only be constructed by the channel's typed effect dispatcher after
     /// its exact signed context and current checks finish. This method grants nothing by
-    /// source-completeness alone; all changes share the effect transaction. A control's effect
-    /// also advances its author's control prefixes (`advance_received_control_prefixes`).
+    /// source-completeness alone; all changes share the effect transaction. An ordinary post
+    /// can close the verified interval after the last control, with no later entry to wake
+    /// a rejoined reader's Sessions (#1791). Let the same checked walk advance in either case.
     /// Returns whether the package catalog changed, and whether the author's controls became
     /// current here.
     pub(in crate::node::channel) fn finish_history_effect(
@@ -1926,15 +1927,13 @@ impl Write<'_, '_> {
             self.set_missing(&entry.skeleton.author_id, entry.skeleton.seq, false)?;
         }
         let ready = match &entry.skeleton.v2 {
-            Some(v2) if v2.kind.is_control() => {
-                self.advance_received_control_prefixes(entry, v2.scope, work)?
-            }
-            _ => false,
+            Some(v2) => self.advance_received_control_prefixes(entry, v2.scope, work)?,
+            None => false,
         };
         Ok((self.directory.next_package != previous_package, ready))
     }
 
-    /// A received control's own effect advances its author's control-source, then
+    /// A received entry's effect advances its author's control-source, then
     /// control-effect prefix toward the author's committed size, with the existing walk
     /// (`advance_control_receipt`: it stops at a coverage gap, a missing or conflicting source
     /// and an unfinished effect, and never sets a prefix to a position), each step charged to
@@ -1980,7 +1979,9 @@ impl Write<'_, '_> {
                 )?
                 .unwrap_or(0))
         };
-        let before = effect_prefix(self)?;
+        if effect_prefix(self)? >= leaves {
+            return Ok(false);
+        }
         for effects in [false, true] {
             while work.take_control_lookup() {
                 if !matches!(
@@ -1991,7 +1992,7 @@ impl Write<'_, '_> {
                 }
             }
         }
-        Ok(before < leaves && effect_prefix(self)? >= leaves)
+        Ok(effect_prefix(self)? >= leaves)
     }
 
     /// Consume only the opaque token returned by this exact local publication. The caller has

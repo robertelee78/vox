@@ -1136,7 +1136,7 @@ fn effect_quantum_walked(
 
 /// One semantic effect (or refill) quantum and the legacy migration quantum it owes, inside an
 /// owned write: each prepared and installed under the room lock, each saved off it. Every
-/// native transaction rechecks the same flow grant. A control's effect walks its author's
+/// native transaction rechecks the same flow grant. An entry's effect walks its author's
 /// control prefixes on `work`, its operation's budget; `ready` says that walk made the author's
 /// controls current.
 #[allow(clippy::too_many_arguments)]
