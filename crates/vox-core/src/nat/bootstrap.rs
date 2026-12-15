@@ -94,6 +94,30 @@ impl BootstrapSet {
         Ok(())
     }
 
+    /// Combine routes supplied together for one identity, preserving preference order.
+    /// A later configuration refresh still replaces the old routes via [`Self::merge_endpoints`].
+    ///
+    /// # Errors
+    /// Returns an error without changing the set if the node or endpoint bound is exceeded.
+    pub fn add_routes(&mut self, node: BootstrapNode) -> Result<()> {
+        let Some(existing) = self.nodes.iter_mut().find(|n| n.id == node.id) else {
+            return self.add(node);
+        };
+        let current = existing.endpoints.addrs();
+        if node.endpoints.addrs().iter().all(|a| current.contains(a)) {
+            return Ok(());
+        }
+        let mut routes = Vec::with_capacity(current.len() + node.endpoints.len());
+        routes.extend_from_slice(current);
+        for address in node.endpoints.addrs() {
+            if !routes.contains(address) {
+                routes.push(*address);
+            }
+        }
+        existing.endpoints = EndpointList::new(routes)?;
+        Ok(())
+    }
+
     /// The nodes, in preference order.
     #[must_use]
     pub fn nodes(&self) -> &[BootstrapNode] {

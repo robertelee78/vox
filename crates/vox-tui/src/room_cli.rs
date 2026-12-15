@@ -6524,7 +6524,7 @@ async fn chosen_anchors(
             )));
         }
         for anchor in anchors {
-            set.add(anchor)?;
+            set.add_routes(anchor)?;
         }
     }
     if find {
