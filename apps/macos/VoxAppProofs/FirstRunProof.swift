@@ -8105,10 +8105,16 @@ final class FirstRunProof: XCTestCase {
         guard let unread579 else {
             throw Apparatus("alice's `vox room read --json` never showed bob's UNREAD-579 in 30 s, so its time cannot be checked")
         }
+        // Let the real refresh publish the first page while the opening roster read waits.
+        // That page must carry the same unread boundary as an initial-first open (#1777).
+        try rosterMarker("hold-before-initial", present: true)
         tap(ui, Key.id("room-mission"), "mission in the sidebar", premise: inRoom(vox, voxEnv, "mission"))
+        try waitRosterMarker("held-before-initial")
         let needsAt = Date(timeIntervalSince1970: TimeInterval(unread579.millis) / 1_000)
         let needsTime = Key.id("time-\(unread579.id)")
-        if present(ui, needsTime, timeout: 30, "bob's UNREAD-579 must show the time it was posted") {
+        let timeShown = present(ui, needsTime, timeout: 30, "bob's UNREAD-579 must show the time it was posted")
+        try rosterMarker("hold-before-initial", present: false)
+        if timeShown {
             let e = el(ui, needsTime)
             let short = needsAt.formatted(.dateTime.hour().minute())
             let full = needsAt.formatted(date: .complete, time: .standard)

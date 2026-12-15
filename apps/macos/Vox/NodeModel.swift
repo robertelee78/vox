@@ -1630,18 +1630,16 @@ final class NodeModel: ObservableObject {
                 // Exact selection's zero metadata is not a new history cursor/count.
             } else {
                 roomWindowSelection = ("", [], [])
+                // A refresh can publish the first page while show is still reading the roster.
+                // Capture its unread boundary before drawing any of those messages marks them read.
+                var openingUnread: RoomUnread?
+                if instance == nil {
+                    openingUnread = try await readUnreadSummary(id)
+                    guard current() else { return }
+                }
                 let page = try await client.roomViewRead(room: id, view: view)
                 guard current() else { return }
-                roomInstance = page.instance
-                roomOlder = page.older
-            roomProvisional = page.provisional
-                roomProvisional = page.provisional
-                roomBefore = page.before
-                let bounded = Self.boundedRoomRows(page.messages, newest: true)
-                roomOlder += UInt64(page.messages.count - bounded.count)
-                if roomOlder > 0 { roomBefore = bounded.first?.id }
-                messages = bounded
-                roomHasNewer = false
+                publishRoomPage(page, unread: openingUnread)
                 rejectedRoomMark = nil
                 watchReads(id)
             }
@@ -2430,14 +2428,16 @@ final class NodeModel: ObservableObject {
         _ = await show(selection, whileRecovering: false)
     }
 
-    private func publishRoomPage(_ page: FfiRoomRead, unread: RoomUnread) {
+    private func publishRoomPage(_ page: FfiRoomRead, unread: RoomUnread?) {
         roomInstance = page.instance
         roomHasNewer = false
         roomOlder = page.older
         roomProvisional = page.provisional
         roomBefore = page.before
-        unreadFrom = unread.first
-        unreadCount = Int(clamping: unread.addressed + unread.new + unread.coordination)
+        if let unread {
+            unreadFrom = unread.first
+            unreadCount = Int(clamping: unread.addressed + unread.new + unread.coordination)
+        }
         let bounded = Self.boundedRoomRows(page.messages, newest: true)
         roomOlder += UInt64(page.messages.count - bounded.count)
         if roomOlder > 0 { roomBefore = bounded.first?.id }
