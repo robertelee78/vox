@@ -532,9 +532,13 @@ fn delayed_app_reply(fault: AppReplyFault) {
             return;
         }
     }
-    let socket = alice.paths.account().socket();
-    let upstream = socket.with_extension("upstream");
-    std::fs::rename(&socket, &upstream).expect("APPARATUS: move scratch daemon socket");
+    // Only the app's connection is delayed. The independent CLI observations must
+    // still reach the real daemon at its own account socket.
+    let upstream = alice.paths.account().socket();
+    let app_data = tmp.path().join("app");
+    let socket = support::attach::account_socket(&app_data);
+    std::fs::create_dir_all(socket.parent().expect("APPARATUS: app socket directory"))
+        .expect("APPARATUS: create app transport directory");
     let listener = UnixListener::bind(&socket).expect("APPARATUS: bind delayed transport");
     let armed = Arc::new(AtomicBool::new(false));
     let delayed = Arc::new(AtomicBool::new(false));
@@ -611,7 +615,7 @@ fn delayed_app_reply(fault: AppReplyFault) {
     });
     let client = rt
         .block_on(vox_ffi::VoxClient::open(
-            alice.data.to_string_lossy().into_owned(),
+            app_data.to_string_lossy().into_owned(),
         ))
         .expect("PRODUCT: the app could not connect to the running daemon");
     let pass = vox_ffi::Passphrase::new(support::ID_PASS.as_bytes().to_vec())
