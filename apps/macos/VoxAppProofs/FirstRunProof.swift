@@ -9168,8 +9168,21 @@ final class FirstRunProof: XCTestCase {
         let hookResult = run(vox, ["agent", "hook", "--node", "dave", "--room", captionRoom, "--format", "text"],
                              env: daveEnv.merging(["CLAUDE_CODE_ENTRYPOINT": "cli"]) { $1 }, input: hookInput)
         guard hookResult.status == 0 else { throw Apparatus("Dave's real private Session could not open: \(hookResult.out)") }
-        let privateOwn = try staged(vox, ["room", "sessions", "--node", "dave", captionRoom, "--json"], env: daveEnv)
-        guard privateOwn.contains(privateSession) else { throw Apparatus("Dave's private Session is not present: \(privateOwn)") }
+        // Registration opens the Session in the background. Observe the one hook's exact
+        // opening, not a provisional listing taken before the opening was folded.
+        let ownDeadline = Date().addingTimeInterval(30)
+        var privateOwn = ""
+        var ownOpen = false
+        repeat {
+            privateOwn = try staged(vox, ["room", "sessions", "--node", "dave", captionRoom, "--json"], env: daveEnv)
+            ownOpen = privateOwn.split(separator: "\n").contains { line in
+                guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return false }
+                return row["id"] as? String == privateSession && row["node"] as? String == daveFp
+                    && row["open"] as? Bool == true
+            }
+            if !ownOpen { Thread.sleep(forTimeInterval: 0.5) }
+        } while !ownOpen && Date() < ownDeadline
+        guard ownOpen else { throw Apparatus("Dave's exact private Session did not open in 30 s: \(privateOwn)") }
         guard present(ui, Key.id("join-\(daveFp)"), timeout: 90,
                       "Dave's admission to the fresh room must have a join caption") else { return }
         for _ in 0..<2 {
@@ -9178,9 +9191,27 @@ final class FirstRunProof: XCTestCase {
             XCTAssertFalse(onScreen(ui).contains(privateCwd),
                            "PRODUCT: a join caption must not reveal a Session cwd without Drive")
         }
-        let privateList = try staged(vox, ["room", "sessions", "--node", "alice", captionRoom, "--json"], env: voxEnv)
-        XCTAssertFalse(privateList.contains(privateSession),
-                       "PRODUCT: Alice must not discover Dave's private Session without Drive")
+        // A leak is decisive even on an incomplete page. Absence is not: the stager also
+        // captures the CLI's provisional and fetching notes alongside its JSON rows.
+        func completeSessionList(_ listing: String) -> Bool {
+            listing.split(separator: "\n").allSatisfy { line in
+                guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return false }
+                return row["id"] is String
+            }
+        }
+        let privacyDeadline = Date().addingTimeInterval(30)
+        while true {
+            let listing = try staged(vox, ["room", "sessions", "--node", "alice", captionRoom, "--json"], env: voxEnv)
+            if listing.contains(privateSession) {
+                XCTFail("PRODUCT: Alice must not discover Dave's private Session without Drive")
+                return
+            }
+            if completeSessionList(listing) { break }
+            guard Date() < privacyDeadline else {
+                throw Apparatus("Alice's Session listing stayed incomplete for 30 s: \(listing)")
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
         let deniedDrive = run(vox, ["room", "session", "--node", "alice", captionRoom, privateSession,
                                    "--say", "MUST-NOT-REACH-DAVE"], env: voxEnv)
         XCTAssertNotEqual(deniedDrive.status, 0, "PRODUCT: Alice must not drive Dave's private Session")
@@ -9236,11 +9267,11 @@ final class FirstRunProof: XCTestCase {
             let result = run(vox, ["room", "sessions", "--node", "alice", captionRoom, "--json"], env: voxEnv)
             afterWithdrawal = result.out
             withdrawalStatus = result.status
-            if withdrawalStatus == 0 && !driveCurrent(afterWithdrawal) { break }
+            if withdrawalStatus == 0 && completeSessionList(afterWithdrawal) && !driveCurrent(afterWithdrawal) { break }
             Thread.sleep(forTimeInterval: 0.5)
         }
-        guard withdrawalStatus == 0 && !driveCurrent(afterWithdrawal) else {
-            throw Apparatus("Dave's withdrawn Drive still appears current to Alice: \(afterWithdrawal)")
+        guard withdrawalStatus == 0 && completeSessionList(afterWithdrawal) && !driveCurrent(afterWithdrawal) else {
+            throw Apparatus("Alice's listing did not establish Dave's Drive withdrawal: \(afterWithdrawal)")
         }
         tap(ui, Key.id("room-mission"), "switch while the old private caption is held")
         try rosterMarker("hold-caption", present: false)
