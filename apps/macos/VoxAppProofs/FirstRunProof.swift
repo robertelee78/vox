@@ -6600,7 +6600,10 @@ final class FirstRunProof: XCTestCase {
                     recordedReason = failure["why"] as? String
                 }
                 if let failed = locate(ui, Key.showing("Not pulled: ")), let snapshot = try? failed.snapshot() {
-                    displayedReason = snapshotShown(snapshot)
+                    let candidate = snapshotShown(snapshot)
+                    if candidate.hasPrefix("Not pulled: ") {
+                        displayedReason = candidate
+                    }
                 }
                 if recordedReason != nil && displayedReason != nil { break }
                 Thread.sleep(forTimeInterval: 0.25)
