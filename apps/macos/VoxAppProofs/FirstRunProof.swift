@@ -9534,16 +9534,35 @@ final class FirstRunProof: XCTestCase {
         }
         try staged(vox, ["room", "join", "--node", "alice", "--passphrase-file", roomPass, bobsLink],
                    env: voxEnv)
-        // Joining can restart observation; the CLI returning does not make the app's sidebar ready.
+        // The CLI can return before observation even stops. First see a post made after
+        // joining in the app's own row, then let any outstanding recovery finish.
+        let marker = "JOIN-\(UUID().uuidString.prefix(8))"
+        try staged(vox, ["room", "post", "--node", "bob", bobsRoom, marker], env: voxEnv)
+        let bobs = Key.id("room-bobs")
+        let previewBy = Date().addingTimeInterval(60)
+        var observed = false
+        repeat {
+            if let row = locate(ui, bobs), let snapshot = try? row.snapshot(),
+               snapshotShown(snapshot).contains(marker) {
+                observed = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        } while Date() < previewBy
+        guard observed else {
+            keepTree(ui, "bobs did not show the post made after joining")
+            throw Apparatus("cannot stage room actions: the bobs sidebar preview never showed \(marker)")
+        }
         let readyBy = Date().addingTimeInterval(30)
         while locate(ui, Key.id("node-stopped")) != nil && Date() < readyBy {
             Thread.sleep(forTimeInterval: 0.1)
         }
         if let stopped = locate(ui, Key.id("node-stopped")) {
             keepTree(ui, "observation recovery did not finish before the room action leg")
-            throw Apparatus("alice's observation did not recover after joining bobs; room actions were not staged: \(shown(stopped))")
+            let reason = (try? stopped.snapshot()).map(snapshotShown) ?? "notice unavailable"
+            throw Apparatus("alice's observation did not recover after joining bobs; room actions were not staged: \(reason)")
         }
-        guard tap(ui, Key.id("room-bobs"), "bobs in the sidebar", premise: inRoom(vox, voxEnv, "bobs")),
+        guard tap(ui, bobs, "bobs in the sidebar", premise: inRoom(vox, voxEnv, "bobs")),
               words(ui, Key.id("room-tab-name"), timeout: 10,
                     "selecting bobs must show that room before opening its End sheet",
                     until: { $0 == "bobs" }) != nil else { return }
