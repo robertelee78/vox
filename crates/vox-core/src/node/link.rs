@@ -450,29 +450,7 @@ pub fn change_manual_anchor(
 
 /// Add an anchor spec to a set, merging its address into an anchor already named.
 pub fn merge_anchor_spec(set: &mut crate::nat::bootstrap::BootstrapSet, text: &str) -> Result<()> {
-    let node = parse_anchor_spec(text)?;
-    match set.get(&node.id).cloned() {
-        Some(existing) => {
-            let mut addrs: Vec<Multiaddr> = existing.endpoints.addrs().to_vec();
-            for a in node.endpoints.addrs() {
-                if !addrs.contains(a) {
-                    addrs.push(*a);
-                }
-            }
-            let merged = BootstrapNode::new(existing.id, EndpointList::new(addrs)?)?;
-            let mut rebuilt = crate::nat::bootstrap::BootstrapSet::new();
-            for n in set.nodes() {
-                rebuilt.add(if n.id == merged.id {
-                    merged.clone()
-                } else {
-                    n.clone()
-                })?;
-            }
-            *set = rebuilt;
-            Ok(())
-        }
-        None => set.add(node),
-    }
+    set.add_routes(parse_anchor_spec(text)?)
 }
 
 /// Render an anchor the way [`parse_anchor_spec`] reads it, one line per address.
