@@ -894,8 +894,8 @@ fn a_holder_runs_without_its_control_socket() {
 
 /// A stopped `vox connect` must have ended, and said so, by then — whatever it was doing.
 const STOPS_WITHIN: Duration = Duration::from_secs(10);
-/// How long the join is left waiting on its frozen host after it announced, before it is stopped:
-/// into its wait for the host, well short of the dial's own give-up.
+/// Leave the join waiting on its frozen host after seeing the guest's dial, well short of
+/// the dial's own give-up.
 const LEFT_WAITING: Duration = Duration::from_secs(1);
 /// How soon after the signal the anchor must count the connect gone: its close arrives at once,
 /// and the anchor prints its count on its next 500 ms tick.
@@ -975,30 +975,26 @@ fn assert_says_stopped(e: &Ended, case: &str, name: &str, code: i32) {
     }
 }
 
-/// The latest `(members, pending)` the anchor's board line gives for `room12`.
-fn board_counts(anchor: &Proc, room12: &str) -> Option<(usize, usize)> {
-    // `<room>: <m> member(s), <p> pending`, rooms joined by `; ` (#396).
+/// The latest member count the anchor's board line gives for `room12`.
+fn board_members(anchor: &Proc, room12: &str) -> Option<usize> {
     let tag = format!("{room12}: ");
     anchor.stdout().iter().rev().find_map(|l| {
         let rest = l.strip_prefix("vox node: board — ")?;
         let counts = rest.split("; ").find_map(|e| e.strip_prefix(&tag))?;
-        let (m, p) = counts.split_once(", ")?;
-        Some((
-            m.split(' ').next()?.parse().ok()?,
-            p.strip_suffix(" pending")?.parse().ok()?,
-        ))
+        counts.split_whitespace().next()?.parse().ok()
     })
 }
 
-/// The latest number of peers `vox node` says it has connected.
-fn peers_connected(anchor: &Proc) -> Option<usize> {
-    anchor.stdout().iter().rev().find_map(|l| {
-        l.strip_prefix("vox node: ")?
-            .split_once(" peer(s) connected")?
-            .0
-            .parse()
-            .ok()
-    })
+/// Only the latest peer list counts. The frozen host can disappear independently of the guest.
+fn guest_connected(anchor: &Proc, guest: &str) -> Option<bool> {
+    let lines = anchor.out.lock().expect("APPARATUS: read anchor output");
+    let latest = lines
+        .iter()
+        .rev()
+        .find(|l| l.starts_with("vox node: ") && l.contains(" peer(s) connected "))?;
+    let (_, list) = latest.split_once(" peer(s) connected [")?;
+    let (peers, _) = list.split_once(']')?;
+    Some(peers.split(',').any(|fp| fp == guest))
 }
 
 /// V210-85, claim 7 — **a `vox connect` stopped mid-join by SIGTERM, SIGINT, SIGHUP or SIGQUIT
@@ -1013,14 +1009,13 @@ fn peers_connected(anchor: &Proc) -> Option<usize> {
 ///
 /// **Staging.** An anchor and a `vox serve` host. Once the host's room is on the board, the host
 /// is frozen (SIGSTOP): a join into it can then neither be answered nor get in, however late a
-/// stop lands, and nothing in the product is switched for the proof. Each stop is a guest of its
-/// own (a new identity), so its announce is one more pending record on the board; the stop is sent
-/// [`LEFT_WAITING`] after that, while the join waits on the frozen host.
+/// stop lands, and nothing in the product is switched for the proof. For each fresh guest wait for
+/// its own report of trying a circuit to the frozen host, then give it [`LEFT_WAITING`]. The
+/// anchor's sampled pending total is not a receipt for an individual guest's announcement.
 ///
-/// **A red names its side.** APPARATUS: a `kill` that failed. PRODUCT (staging): a join that ended
-/// on its own before the stop (its output is printed), a `vox id` that failed, a room never
-/// published. A connect that exits before it announces is the product's, quoted. Everything after
-/// the signal is the product's.
+/// **A red names its side.** APPARATUS: the guest's dial or presence was not observed before the
+/// stop, or `kill` failed. PRODUCT: a failed `vox id`, an unpublished room, or a stop that fails
+/// the status, explanation, host step or close requirements.
 ///
 /// **Mutations that must turn it red:** the verb runner printing nothing for an error; a signal not
 /// taken (that stop dies by it); the joiner not announcing its steps (no join step named); a stop
@@ -1057,17 +1052,19 @@ fn a_connect_stopped_by_a_signal_says_why() {
         })
         .trim()
         .to_owned();
-    let (ok, said, _) = must("vox id (host)", vox(&host_dir, &["id"], "", quick));
-    assert!(ok, "PRODUCT (staging): `vox id` (host) failed: {said}");
-    let host_fp = said
-        .split_whitespace()
-        .find(|w| {
-            w.len() == 52
-                && w.chars()
-                    .all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c))
-        })
-        .unwrap_or_else(|| panic!("PRODUCT (staging): no fingerprint in `vox id`: {said}"))
-        .to_owned();
+    let identity = |dir: &std::path::Path, who: &str| {
+        let (ok, said, _) = must("vox id", vox(dir, &["id"], "", quick));
+        assert!(ok, "PRODUCT (staging): `vox id` ({who}) failed: {said}");
+        said.split_whitespace()
+            .find(|w| {
+                w.len() == 52
+                    && w.chars()
+                        .all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c))
+            })
+            .unwrap_or_else(|| panic!("PRODUCT (staging): no fingerprint in `vox id`: {said}"))
+            .to_owned()
+    };
+    let host_fp = identity(&host_dir, "host");
     let host = Proc::spawn(
         "host",
         &host_dir,
@@ -1091,7 +1088,7 @@ fn a_connect_stopped_by_a_signal_says_why() {
     let (room, address, passphrase) = (field("room"), field("address"), field("passphrase"));
     let room12 = room[..12].to_owned();
     let deadline = Instant::now() + Duration::from_secs(240);
-    while board_counts(&anchor, &room12).is_none_or(|(m, _)| m < 1) {
+    while board_members(&anchor, &room12).is_none_or(|m| m < 1) {
         assert!(
             Instant::now() < deadline,
             "PRODUCT (staging): the host's room never showed on the anchor's board with its member.\n\
@@ -1106,6 +1103,7 @@ fn a_connect_stopped_by_a_signal_says_why() {
         .unwrap_or_else(|| panic!("APPARATUS: `kill -STOP` the host failed"));
 
     let host12 = &host_fp[..12];
+    let asking = format!("vox: connection to {} — asking ", &host_fp[..26]);
     let stops = [
         ("TERM", "SIGTERM", 143),
         ("INT", "SIGINT", 130),
@@ -1115,14 +1113,9 @@ fn a_connect_stopped_by_a_signal_says_why() {
     for (k, (sig, name, code)) in stops.iter().enumerate() {
         let case = format!("stopped by {name}");
         let guest = dir(&format!("guest-{k}"));
-        let (ok, said, _) = must("vox id (guest)", vox(&guest, &["id"], "", quick));
-        assert!(
-            ok,
-            "PRODUCT (staging) ({name}): `vox id` (guest) failed: {said}"
-        );
+        let guest_fp = identity(&guest, name);
         let file = guest.join("room-passphrase");
         std::fs::write(&file, &passphrase).expect("APPARATUS: write the room passphrase file");
-        let pending = board_counts(&anchor, &room12).map_or(0, |(_, p)| p);
         let mut connect = Proc::spawn(
             "connect",
             &guest,
@@ -1139,22 +1132,26 @@ fn a_connect_stopped_by_a_signal_says_why() {
             "",
         );
         let t0 = Instant::now();
-        // Its announce, as one more pending record on the board.
         let deadline = Instant::now() + Duration::from_secs(240);
-        while board_counts(&anchor, &room12).is_none_or(|(_, p)| p <= pending) {
+        while !connect
+            .stderr()
+            .lines()
+            .any(|line| line.starts_with(&asking) && line.contains(" for a circuit "))
+        {
             if let Ok(Some(status)) = connect.child.try_wait() {
                 std::thread::sleep(Duration::from_millis(100));
                 panic!(
-                    "PRODUCT: {case}: `vox connect` ended ({status}) before it announced itself on the \
-                     board, the room's member reachable there.\n--- stdout:\n{}\n--- stderr:\n{}",
+                    "APPARATUS: {case}: `vox connect` ended ({status}) before we observed a dial \
+                     to {host12}.\n--- stdout:\n{}\n--- stderr:\n{}\n--- anchor:\n{}",
                     connect.stdout().join("\n"),
-                    connect.stderr()
+                    connect.stderr(),
+                    anchor.stdout().join("\n")
                 );
             }
             assert!(
                 Instant::now() < deadline,
-                "PRODUCT (staging) ({name}): the guest's announce never showed on the anchor's board, \
-                 and its `vox connect` is still running.\n---- the connect ----\n{}\n{}\n\
+                "APPARATUS ({name}): no dial to {host12} observed while `vox connect` was \
+                 running.\n---- the connect ----\n{}\n{}\n\
                  ---- the anchor ----\n{}",
                 connect.stdout().join("\n"),
                 connect.stderr(),
@@ -1166,18 +1163,18 @@ fn a_connect_stopped_by_a_signal_says_why() {
         if let Ok(Some(status)) = connect.child.try_wait() {
             std::thread::sleep(Duration::from_millis(100));
             panic!(
-                "PRODUCT (staging) ({name}): the join ended on its own ({status}) before it could be \
-                 stopped mid-way.\n--- stdout:\n{}\n--- stderr:\n{}",
+                "APPARATUS ({name}): the join ended ({status}) before it could be stopped \
+                 mid-way.\n--- stdout:\n{}\n--- stderr:\n{}\n--- anchor:\n{}",
                 connect.stdout().join("\n"),
-                connect.stderr()
+                connect.stderr(),
+                anchor.stdout().join("\n")
             );
         }
-        let peers = peers_connected(&anchor).unwrap_or_else(|| {
-            panic!(
-                "PRODUCT (staging) ({name}): the anchor never said how many peers it has.\n{}",
-                anchor.stdout().join("\n")
-            )
-        });
+        assert!(
+            guest_connected(&anchor, &guest_fp) == Some(true),
+            "APPARATUS ({name}): the anchor did not list guest {guest_fp} before the signal.\n{}",
+            anchor.stdout().join("\n")
+        );
         assert!(
             signal(sig, connect.child.id()),
             "APPARATUS ({name}): `kill -{sig}` failed"
@@ -1190,7 +1187,7 @@ fn a_connect_stopped_by_a_signal_says_why() {
                     exited = Some((s, sent.elapsed()));
                 }
             }
-            if peers_connected(&anchor).is_some_and(|n| n < peers) {
+            if guest_connected(&anchor, &guest_fp) == Some(false) {
                 gone = Some(sent.elapsed());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1240,8 +1237,8 @@ fn a_connect_stopped_by_a_signal_says_why() {
         );
         let gone = gone.unwrap_or_else(|| {
             panic!(
-                "PRODUCT: {case}: the anchor still counted {peers} peers {:?} after the signal — the connect \
-                 did not close its connection to it.\n---- the anchor ----\n{}",
+                "PRODUCT: {case}: the anchor did not report guest {guest_fp} gone {:?} after the \
+                 signal — the connect did not close its connection to it.\n---- the anchor ----\n{}",
                 CLOSED_WITHIN + Duration::from_secs(30),
                 anchor.stdout().join("\n")
             )
