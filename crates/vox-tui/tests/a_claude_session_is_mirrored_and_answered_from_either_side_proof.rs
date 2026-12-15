@@ -3222,12 +3222,33 @@ fn a_rejoined_author_is_not_sent_its_old_session_steps() {
     }
     prompt["prompt"] = "new step after reader rejoined".into();
     w.hook_done(&room, &prompt);
-    let text = read_new("new step after reader rejoined");
-    assert!(
-        !text.contains("new step after author rejoined")
-            && !text.contains("own step before leaving the room"),
-        "PRODUCT: rejoined reader backfilled its prior membership's Session steps: {text}"
-    );
+    let read_returned = || {
+        let text = read_new("new step after reader rejoined");
+        assert!(
+            !text.contains("new step after author rejoined")
+                && !text.contains("own step before leaving the room"),
+            "PRODUCT: rejoined reader backfilled its prior membership's Session steps: {text}"
+        );
+    };
+    read_returned();
+
+    // #1791: an ordinary post after the last Session control must not leave the reader
+    // refreshing forever. See the post arrive before asking for the same Session again.
+    let marker = "ordinary message after return";
+    w.staged(AGENT, &["room", "post", &room, marker], None);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, shown, err) = w.vox(PERSON, &["room", "read", &room], None);
+        if shown.contains(marker) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "PRODUCT: rejoined reader never saw the author's later post: {shown}{err}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    read_returned();
     println!("[proof] author and reader rejoin receive new Session steps without backfilling the prior membership");
 }
 
