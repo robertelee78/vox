@@ -105,10 +105,19 @@ jobs:
         run: cargo clippy --all-targets --features vox-tui/test-knobs -- -D warnings
       - name: Clippy (optional proofs)
         run: cargo clippy -p vox-tui --all-targets --features optional-proofs -- -D warnings
+
+  mac-app:
+    name: Mac app builds
+    # Build the Apple Silicon slice and Swift app in parallel with the Rust workspace.
+    # In series the two builds exhausted the hosted Mac job's hour (#1781).
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       # The app is Swift; nothing above compiles it. Twice (v0.4.29) a tag's release build was the
       # first to find a Swift line the runner's compiler refused, an hour each time.
       - name: Build Vox.app (unsigned)
-        if: matrix.os == 'macos-26'
         run: scripts/build-macos-app.sh "$RUNNER_TEMP/app-build" >/dev/null
 
   ios-app:
