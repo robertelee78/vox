@@ -3193,7 +3193,10 @@ fn a_rejoined_author_is_not_sent_its_old_session_steps() {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    read_new("new step after author rejoined", "after the author rejoined");
+    read_new(
+        "new step after author rejoined",
+        "after the author rejoined",
+    );
     // The other direction: a returned reader needs a fresh release at its new membership,
     // while its old delivery record must not backfill the previous membership's steps.
     let link = w
