@@ -567,14 +567,18 @@ fn room_anchored_address(w: &ForwardedWorld) -> String {
 ///
 /// Since ADR-026 dave's join leaves his node running in a daemon that learns the host's record, so
 /// the node the forward reaches with is a fresh one: dave's node is attached on `[::1]` until his
-/// log holds the host's share, then that daemon is stopped by its pid.
+/// log holds the host's share, then that daemon is stopped by its pid. The forward's path to
+/// the anchor has latency: on loopback the background board sync can otherwise learn the host's
+/// address during the CLI's 100 ms room-reopen wait, before the forward asks for it (#1786).
 #[test]
 #[ignore = "production Argon2id + a real PoW, a third member staged; run in release"]
 fn a_node_reads_the_board_before_bridging() {
     use world::{args, VoxProc};
-    test_knobs::require(&["VOX_TEST_ADVERTISE"]);
+    test_knobs::require(&["VOX_TEST_ADVERTISE", "VOX_TEST_HOLD_REACH_MS"]);
     watchdog::arm();
-    let mut w = ForwardedWorld::new(true);
+    // As in the head-start proof, give the guest the first reach, not the host's reverse dial.
+    let hold = HOST_REACH_HOLD.as_millis().to_string();
+    let mut w = ForwardedWorld::new_with_host_env(true, &[("VOX_TEST_HOLD_REACH_MS", &hold)]);
     let anchored = room_anchored_address(&w);
     let (dave, dave_fp) = anchor_only_guest(&w, &anchored, "dave");
     let _reaper = world::Reaper(vec![dave.clone()]);
@@ -612,6 +616,17 @@ fn a_node_reads_the_board_before_bridging() {
     // a reach of its own — to sync, or to deliver — takes a circuit at once, which is legitimate
     // (the decider, 2026-10-02 and 2026-10-03). What the anchor carries is told apart by whose it is.
     let host_before = circuits_asked(&w.host_dir, &dave_fp, "the host");
+    // Delay only dave's path to the anchor. Its handshake and background sync should span
+    // the reopen poll, leaving time for the forward's own board read inside the head start.
+    let board = port_forward::PortForward::start(([127, 0, 0, 1], w.anchor.port()).into(), true);
+    board.set_delay(Duration::from_millis(40));
+    let (anchor_fp, _) = w.anchor.v6_spec.split_once('@').expect("APPARATUS: anchor");
+    let delayed = format!("{anchor_fp}@/ip6/::1/udp/{}", board.public.port());
+    let board_read = format!(
+        "connection to {} — its address was read from board {}'s record",
+        &w.host_fp[..26],
+        &anchor_fp[..12]
+    );
     let mut fwd = VoxProc::spawn(
         "dave-forward",
         &dave,
@@ -620,7 +635,7 @@ fn a_node_reads_the_board_before_bridging() {
             &w.hostname(),
             "127.0.0.1:0",
             "--anchor",
-            &w.anchor.v6_spec,
+            &delayed,
             "--listen",
             "[::1]:0",
         ]),
@@ -647,7 +662,7 @@ fn a_node_reads_the_board_before_bridging() {
     for note in said.lines().filter(|l| l.contains("connection to ")) {
         eprintln!("[proof] dave's forward said: {note}");
     }
-    let read_the_board = said.contains("its address was read from board");
+    let read_the_board = said.contains(&board_read);
     let held_none = read_the_board || asked > 0 || dial_backs > 0;
     assert!(
         held_none,
