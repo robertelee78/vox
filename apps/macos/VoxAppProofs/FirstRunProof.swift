@@ -8926,13 +8926,33 @@ final class FirstRunProof: XCTestCase {
             throw Apparatus("XCTest reads no keyboard focus on the composer after clicking it")
         }
         ui.typeKey("t", modifierFlags: [.command, .control])
+        guard let stillComposing = el(ui, compose).value(forKey: "hasKeyboardFocus") as? Bool else {
+            throw Apparatus("XCTest cannot read composer focus after Focus Timeline")
+        }
+        if stillComposing {
+            keepTree(ui, "Focus Timeline did not move focus off the composer")
+            XCTFail("PRODUCT: Focus Timeline must move keyboard focus off the composer before Tab")
+            return
+        }
+        // Full Keyboard Access visits the roster, Session tabs and file actions too. Bound the
+        // walk by the window's actual elements, not a fixed number of controls in an older room.
+        let tabLimit = ui.windows.firstMatch.descendants(matching: .any).count
+        guard tabLimit > 0 else { throw Apparatus("XCTest found no window elements for Tab traversal") }
         var tabs = 0
-        while tabs < 25 && el(ui, compose).value(forKey: "hasKeyboardFocus") as? Bool != true {
+        var reachedComposer = false
+        repeat {
             ui.typeKey(.tab, modifierFlags: [])
             tabs += 1
+            guard let focused = el(ui, compose).value(forKey: "hasKeyboardFocus") as? Bool else {
+                throw Apparatus("XCTest cannot read composer focus after \(tabs) Tabs")
+            }
+            reachedComposer = focused
+        } while !reachedComposer && tabs < tabLimit
+        guard reachedComposer else {
+            keepTree(ui, "Tab did not reach the composer")
+            XCTFail("PRODUCT: Tab from the timeline must reach the composer; after \(tabs) Tabs it has no keyboard focus")
+            return
         }
-        XCTAssertTrue(el(ui, compose).value(forKey: "hasKeyboardFocus") as? Bool == true,
-                      "PRODUCT: Tab from the timeline must reach the composer; after \(tabs) Tabs it has no keyboard focus")
         print("[proof] keyboard: Space and Return opened Quick Look; ↑ ↑ ↓ selected KEYS-B, KEYS-A, KEYS-B; Tab reached the composer in \(tabs)")
         }
 
