@@ -53,10 +53,10 @@
 //    to alice posts one local notification, titled with the room, saying who wrote to her, and
 //    never the message's text. Preconditions, not the proof's to arrange: Vox allowed to notify
 //    (the app says "notifications off" otherwise, an APPARATUS red) and no Focus on.
-// 9. Keys (ADR-014 M-20, #446): with quiet rooms aaa and bbb and mission needing alice, ⌘J from
-//    aaa goes to mission, not to bbb, the next room in the sidebar's order; To: bob ticked in
-//    mission is not carried into aaa; NEEDS-YOU-9, shown in mission and left at once, is recorded
-//    read in mission; ⌘⇧C on a selected service card copies its canonical address. The services
+// 9. Keys (ADR-014 M-20, #446): with quiet rooms aaa and bbb and mission listed first, ⌘1 opens
+//    mission; Focus Timeline and End show its newest message. To: bob ticked in mission is not
+//    carried into aaa; NEEDS-YOU-9, shown in mission and left at once, is recorded read there;
+//    ⌘⇧C on a selected service card copies its canonical address. The services
 //    view (⌘⇧S, M-17, #444) lists bob's share; its forward command, copied (canonical) and run,
 //    reaches bob's service; a service listening here, shared from the view in one step after it
 //    says bob can reach it, is reached by bob through his own `vox service list`.
@@ -120,8 +120,8 @@
 // services view's Copy: (9) goes red. Remove untrusts at once, saying nothing
 // first: (5) goes red. The note is posted as a message
 // of its own: (6) goes red.
-// A notification that carries the message's text: (8) goes red. ⌘J bound to the next room in
-// the sidebar's order: (9) goes red. The decision record oldest first: (10) goes red.
+// A notification that carries the message's text: (8) goes red. A numbered-room shortcut opening
+// another sidebar row: (9) goes red. The decision record oldest first: (10) goes red.
 // Untrust that leaves a member's live sessions running: (11) goes red. An app that counts
 // nothing from before it opened (no seeding from VoxClient.unread): (13) goes red. ↑/↓ that do not
 // move the selection, or Space and Return that open nothing: (14) goes red.
@@ -2480,13 +2480,20 @@ final class FirstRunProof: XCTestCase {
         }
         func waitProtectedWarning(_ timeout: TimeInterval) -> String? {
             let until = Date().addingTimeInterval(timeout)
+            var last: String? = ""
             while Date() < until {
-                let value = (locate(pairingUI, Key.id("trust-banner-member-" + protectedFp))
-                    ?? locate(pairingUI, Key.id("trust-banner"))).map(shown) ?? ""
-                if value.contains("room consent") && value.contains("not been observed") { return value }
+                if let element = locate(pairingUI, Key.id("trust-banner-member-" + protectedFp))
+                    ?? locate(pairingUI, Key.id("trust-banner")) {
+                    last = (try? element.snapshot()).map(snapshotShown)
+                } else { last = "" }
+                if let value = last, value.contains("room consent") && value.contains("not been observed") { return value }
                 Thread.sleep(forTimeInterval: 0.2)
             }
-            XCTFail("PRODUCT: paired member's missing room consent was not reported: \(onScreen(pairingUI))")
+            if last == nil {
+                XCTFail("APPARATUS: XCTest found the paired member's warning but could not read its final snapshot")
+            } else {
+                XCTFail("PRODUCT: paired member's missing room consent was not reported: \(onScreen(pairingUI))")
+            }
             return nil
         }
         guard let pendingConsent = waitProtectedWarning(90) else { return }
@@ -2517,11 +2524,16 @@ final class FirstRunProof: XCTestCase {
                     "the paired member must eventually show its observed reciprocal room consent",
                     until: { $0.contains("Reciprocal room consent is observed") && !$0.contains("stale") }) != nil else { return }
         let clearedUntil = Date().addingTimeInterval(90)
-        var remainingWarning = ""
+        var remainingWarningRead: String? = ""
         while Date() < clearedUntil {
-            remainingWarning = locate(pairingUI, Key.id("trust-banner")).map(shown) ?? ""
-            if !remainingWarning.contains("protected") { break }
+            if let element = locate(pairingUI, Key.id("trust-banner")) {
+                remainingWarningRead = (try? element.snapshot()).map(snapshotShown)
+            } else { remainingWarningRead = "" }
+            if let value = remainingWarningRead, !value.contains("protected") { break }
             Thread.sleep(forTimeInterval: 0.5)
+        }
+        guard let remainingWarning = remainingWarningRead else {
+            throw Apparatus("XCTest found the clearing trust warning but could not read its final snapshot")
         }
         XCTAssertFalse(remainingWarning.contains("protected"),
                        "PRODUCT: the protected member's warning must clear after reciprocal delivery: \(remainingWarning)")
@@ -6413,7 +6425,8 @@ final class FirstRunProof: XCTestCase {
     func testFirstRunUnlocksTheNodeAndQuitLeavesItReady() throws {
         let env = ProcessInfo.processInfo.environment
         let selectedStep = env["VOX_PROOF_STEP"] ?? ""
-        guard selectedStep.isEmpty || selectedStep == "stopped-download" || selectedStep == "composer-paste" else {
+        guard selectedStep.isEmpty || selectedStep == "stopped-download" || selectedStep == "composer-paste"
+                || selectedStep == "operation-outcomes" else {
             throw Apparatus("unsupported first-run journey step: \(selectedStep)")
         }
         guard let appPath = env["VOX_PROOF_APP"], let scratchPath = env["VOX_PROOF_SCRATCH"] else {
@@ -6587,7 +6600,10 @@ final class FirstRunProof: XCTestCase {
                     recordedReason = failure["why"] as? String
                 }
                 if let failed = locate(ui, Key.showing("Not pulled: ")), let snapshot = try? failed.snapshot() {
-                    displayedReason = snapshotShown(snapshot)
+                    let candidate = snapshotShown(snapshot)
+                    if candidate.hasPrefix("Not pulled: ") {
+                        displayedReason = candidate
+                    }
                 }
                 if recordedReason != nil && displayedReason != nil { break }
                 Thread.sleep(forTimeInterval: 0.25)
@@ -6677,8 +6693,10 @@ final class FirstRunProof: XCTestCase {
                 guard tap(ui, Key.showing("mission"), "open the staged mission room") else { return }
                 if selectedStep == "stopped-download" {
                     guard try stoppedDownload() else { return }
-                } else {
+                } else if selectedStep == "composer-paste" {
                     guard try composerPastes() else { return }
+                } else {
+                    try outcomes(ui, vox: vox, voxEnv: voxEnv, roomPass: roomPass)
                 }
                 return
             }
@@ -7861,11 +7879,17 @@ final class FirstRunProof: XCTestCase {
         try staged(vox, ["trust", "add", "--node", "alice", fayFp, "--name", "fay",
                          "--identity-passphrase-file", alicePass], env: voxEnv)
         let oneWayUntil = Date().addingTimeInterval(90)
-        var oneWay = ""
+        var oneWayRead: String? = ""
         while Date() < oneWayUntil {
-            oneWay = (locate(ui, Key.id("trust-banner-member-" + fayFp)) ?? locate(ui, banner)).map(shown) ?? ""
-            if oneWay.contains("fay") && oneWay.contains("room consent") && oneWay.contains("not been observed") { break }
+            if let element = locate(ui, Key.id("trust-banner-member-" + fayFp)) ?? locate(ui, banner) {
+                oneWayRead = (try? element.snapshot()).map(snapshotShown)
+            } else { oneWayRead = "" }
+            if let value = oneWayRead,
+               value.contains("fay") && value.contains("room consent") && value.contains("not been observed") { break }
             Thread.sleep(forTimeInterval: 0.2)
+        }
+        guard let oneWay = oneWayRead else {
+            throw Apparatus("XCTest found Fay's trust guidance but could not read its final snapshot")
         }
         guard oneWay.contains("fay") && oneWay.contains("room consent") && oneWay.contains("not been observed") else {
             XCTFail("PRODUCT: Fay's local grant must name unobserved room consent: \(oneWay)")
@@ -8081,10 +8105,16 @@ final class FirstRunProof: XCTestCase {
         guard let unread579 else {
             throw Apparatus("alice's `vox room read --json` never showed bob's UNREAD-579 in 30 s, so its time cannot be checked")
         }
+        // Let the real refresh publish the first page while the opening roster read waits.
+        // That page must carry the same unread boundary as an initial-first open (#1777).
+        try rosterMarker("hold-before-initial", present: true)
         tap(ui, Key.id("room-mission"), "mission in the sidebar", premise: inRoom(vox, voxEnv, "mission"))
+        try waitRosterMarker("held-before-initial")
         let needsAt = Date(timeIntervalSince1970: TimeInterval(unread579.millis) / 1_000)
         let needsTime = Key.id("time-\(unread579.id)")
-        if present(ui, needsTime, timeout: 30, "bob's UNREAD-579 must show the time it was posted") {
+        let timeShown = present(ui, needsTime, timeout: 30, "bob's UNREAD-579 must show the time it was posted")
+        try rosterMarker("hold-before-initial", present: false)
+        if timeShown {
             let e = el(ui, needsTime)
             let short = needsAt.formatted(.dateTime.hour().minute())
             let full = needsAt.formatted(date: .complete, time: .standard)
@@ -8414,7 +8444,7 @@ final class FirstRunProof: XCTestCase {
         // Mission taller than its timeline, so it can be scrolled up from its newest line below:
         // lines of alice's own, which are never unread.
         for n in 1...16 {
-            try staged(vox, ["room", "post", "--node", "alice", room, "FILL-\(n)"], env: voxEnv)
+            try staged(vox, ["room", "post", "--node", "alice", room, "FILL-\(n)-KEYS"], env: voxEnv)
         }
         tap(ui, aaa, "aaa in the sidebar", premise: inRoom(vox, voxEnv, "aaa"))
         try staged(vox, ["room", "post", "--node", "bob", "--to", aliceFp, room, "NEEDS-YOU-9"],
@@ -8431,11 +8461,15 @@ final class FirstRunProof: XCTestCase {
             .allElementsBoundByIndex.filter { $0.frame.width > 0 }.sorted { $0.frame.minY < $1.frame.minY }
         XCTAssertEqual(roomRows.first?.identifier, "room-mission",
                        "PRODUCT: the room with the newest message, mission, must be listed first (v0.4.3); the rows are \(roomRows.map(\.identifier))")
-        ui.typeKey("j", modifierFlags: .command)
-        // A message's text is a Text: its words are its accessibility value.
-        let landed = Key.showing("NEEDS-YOU-9")
+        ui.typeKey("1", modifierFlags: .command)
+        guard words(ui, Key.id("room-tab-name"), timeout: 15,
+                    "⌘1 from aaa must open mission, the first room in the sidebar",
+                    until: { $0 == "mission" }) != nil else { return }
+        ui.typeKey("t", modifierFlags: [.command, .control])
+        ui.typeKey(.end, modifierFlags: [])
+        let landed = Key.timelineRow("bob: NEEDS-YOU-9")
         present(ui, landed, timeout: 15,
-                "⌘J from room aaa must open mission, the room that needs alice, with its message NEEDS-YOU-9")
+                "Focus Timeline and End in mission must show bob's newest message NEEDS-YOU-9")
         // Shown means in the timeline's visible part by the app's own rule (half the row or more
         // inside the timeline), not hittable: a lazy timeline builds rows past its visible edge,
         // and one there is hittable while the app has not seen it (93b123e6f: L3288 green, L3313
@@ -8444,16 +8478,17 @@ final class FirstRunProof: XCTestCase {
         while Date() < inViewUntil && !halfInTimeline(ui, landed) { Thread.sleep(forTimeInterval: 0.2) }
         if !halfInTimeline(ui, landed) {
             keepTree(ui, "NEEDS-YOU-9 was not in view")
-            XCTFail("PRODUCT: ⌘J must open mission with its newest message, NEEDS-YOU-9, in view; it is in the timeline but not on screen")
+            XCTFail("PRODUCT: Focus Timeline and End in mission must show its newest message, NEEDS-YOU-9, in view; its timeline row is not on screen")
         }
         // Scrolled up by the person with a mouse wheel, the timeline stays where they put it: the
         // newest line is not pulled back into view. Premise: mission is taller than its timeline
         // (its first filler line is out of view at its newest line).
         let timelineView = el(ui, Key.id("timeline"))
+        var heldTail = landed
         var newestAfterExplicit = landed
-        if halfInTimeline(ui, Key.showing("FILL-1")) {
+        if halfInTimeline(ui, Key.timelineRow("you: FILL-1-KEYS")) {
             keepTree(ui, "mission fit its timeline")
-            XCTFail("APPARATUS: mission's lines all fit in its timeline (FILL-1 in view with NEEDS-YOU-9), so scrolling up cannot be told from not scrolling")
+            XCTFail("APPARATUS: mission's lines all fit in its timeline (FILL-1-KEYS in view with NEEDS-YOU-9), so scrolling up cannot be told from not scrolling")
         } else {
             // Premise: the scroll moved the timeline: within 0.5 s NEEDS-YOU-9 has gone down by
             // more than 20 pt, or out of the lazy timeline altogether.
@@ -8495,21 +8530,25 @@ final class FirstRunProof: XCTestCase {
                 while Date() < badgeUntil && locate(ui, badge) == nil {
                     Thread.sleep(forTimeInterval: 0.2)
                 }
-                let explicitRow = locateEverywhere(ui, Key.showing(explicit))
+                let explicitRow = locateEverywhere(ui, Key.timelineRow("bob: \(explicit)"))
                 let visiblePart = explicitRow?.frame.intersection(timelineView.frame)
                 guard locate(ui, badge) != nil,
                       visiblePart == nil || visiblePart!.isNull || visiblePart!.height <= 0 else {
                     throw Apparatus("explicit-read message must be wholly outside the selected room's viewport")
                 }
                 var beforeReadBy: [String]?
-                for line in run(vox, ["room", "read", "--node", "bob", "--json", room],
-                                env: voxEnv).out.split(separator: "\n") {
+                let beforeReceipts = try staged(vox, ["room", "read", "--node", "bob", "--json", room],
+                                                env: voxEnv)
+                for line in beforeReceipts.split(separator: "\n") {
                     guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                          row["text"] as? String == explicit else { continue }
+                          (row["envelope"] as? [String: Any])?["body"] as? String == explicit else { continue }
                     beforeReadBy = row["read_by"] == nil ? [] : row["read_by"] as? [String]
                 }
-                guard let beforeReadBy, !beforeReadBy.contains("alice") else {
-                    throw Apparatus("bob must observe that the exact offscreen message is not yet acknowledged by alice")
+                guard let beforeReadBy else {
+                    throw Apparatus("bob's receipt query did not contain the staged envelope body \(explicit): \(beforeReceipts.suffix(1200))")
+                }
+                guard !beforeReadBy.contains("alice") else {
+                    throw Apparatus("the staged offscreen message was already acknowledged before Mark as Read: \(beforeReadBy)")
                 }
                 tap(ui, Key.id("room-mark-read"), "Mark as Read beside the room-wide unread summary")
                 let clearUntil = Date().addingTimeInterval(15)
@@ -8527,7 +8566,7 @@ final class FirstRunProof: XCTestCase {
                     for line in run(vox, ["room", "read", "--node", "bob", "--json", room],
                                     env: voxEnv).out.split(separator: "\n") {
                         guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                              row["text"] as? String == explicit else { continue }
+                              (row["envelope"] as? [String: Any])?["body"] as? String == explicit else { continue }
                         readBy = row["read_by"] as? [String] ?? []
                     }
                     if !readBy.contains("alice") { Thread.sleep(forTimeInterval: 0.25) }
@@ -8537,20 +8576,21 @@ final class FirstRunProof: XCTestCase {
                 tap(ui, aaa, "aaa after explicit marking", premise: inRoom(vox, voxEnv, "aaa"))
                 tap(ui, Key.id("room-mission"), "mission after explicit marking",
                     premise: inRoom(vox, voxEnv, "mission"))
-                present(ui, Key.showing(explicit), timeout: 15,
+                present(ui, Key.timelineRow("bob: \(explicit)"), timeout: 15,
                         "returning to mission must retain its explicitly acknowledged message")
+                heldTail = Key.timelineRow("bob: \(explicit)")
                 XCTAssertNil(locate(ui, badge),
                              "PRODUCT: explicit Mark as Read must remain cleared after leaving and returning to mission")
                 timelineView.scroll(byDeltaX: 0, deltaY: 600)
                 let awayUntil = Date().addingTimeInterval(10)
-                while Date() < awayUntil && halfInTimeline(ui, Key.showing(explicit)) {
+                while Date() < awayUntil && halfInTimeline(ui, Key.timelineRow("bob: \(explicit)")) {
                     Thread.sleep(forTimeInterval: 0.2)
                 }
-                guard !halfInTimeline(ui, Key.showing(explicit)) else {
+                guard !halfInTimeline(ui, Key.timelineRow("bob: \(explicit)")) else {
                     throw Apparatus("timeline did not scroll away before staging later unread activity")
                 }
                 let laterUnread = "UNREAD-AFTER-EXPLICIT-\(UUID().uuidString)"
-                newestAfterExplicit = Key.showing(laterUnread)
+                newestAfterExplicit = Key.timelineRow("bob: \(laterUnread)")
                 try staged(vox, ["room", "post", "--node", "bob", "--to", aliceFp, room,
                                  laterUnread], env: bobSession)
                 present(ui, badge, timeout: 60,
@@ -8563,13 +8603,24 @@ final class FirstRunProof: XCTestCase {
                 XCTAssertNil(locate(ui, badge),
                              "PRODUCT: Room > Mark Room as Read (⇧⌘U) must clear fresh unread without navigation")
             }
-            // Down again to the newest line, including the explicit-read journey's fresh post.
+            // The wheel returns to the held page's tail; arrivals while scrolled away stay
+            // outside that page. End explicitly returns to the newest cached messages.
             timelineView.scroll(byDeltaX: 0, deltaY: -6000)
             let backUntil = Date().addingTimeInterval(10)
-            while Date() < backUntil && !halfInTimeline(ui, newestAfterExplicit) { Thread.sleep(forTimeInterval: 0.2) }
+            while Date() < backUntil && !halfInTimeline(ui, heldTail) { Thread.sleep(forTimeInterval: 0.2) }
+            if !halfInTimeline(ui, heldTail) {
+                keepTree(ui, "held page tail not back after a wheel scroll down")
+                XCTFail("PRODUCT: scrolled down with the mouse wheel to the end, mission's timeline must show its held page's last message")
+            }
+            ui.typeKey("t", modifierFlags: [.command, .control])
+            ui.typeKey(.end, modifierFlags: [])
+            let newestUntil = Date().addingTimeInterval(10)
+            while Date() < newestUntil && !halfInTimeline(ui, newestAfterExplicit) {
+                Thread.sleep(forTimeInterval: 0.2)
+            }
             if !halfInTimeline(ui, newestAfterExplicit) {
-                keepTree(ui, "newest message not back after a wheel scroll down")
-                XCTFail("PRODUCT: scrolled down with the mouse wheel to the end, mission's timeline must show its newest message")
+                keepTree(ui, "newest message not shown after End from a held page")
+                XCTFail("PRODUCT: Focus Timeline and End from a held page must load and show mission's newest cached message")
             }
         }
         // To: is the room's own: bob ticked in mission is not carried into aaa.
@@ -8660,7 +8711,7 @@ final class FirstRunProof: XCTestCase {
         forward.waitUntilExit()
         XCTAssertEqual(through, "THROUGH-THE-COPY\n",
                        "PRODUCT: a forward to the copied address \(copied), bound at \(bound), must carry bytes to bob's service and back")
-        print("[proof] ⌘J opened mission; ⌘⇧C copied \(copied)")
+        print("[proof] ⌘1 opened mission; Focus Timeline and End showed its newest message; ⌘⇧C copied \(copied)")
 
         // The services view (⌘⇧S, ADR-014 M-17, #444): bob's web share with its commands, the
         // readable address shown and the canonical one copied; the forward command, copied and
@@ -8671,14 +8722,13 @@ final class FirstRunProof: XCTestCase {
         let pasted = copiedBy(ui) {
             tap(ui, Key.id("copy-forward-\(cliAddress)"), "Copy on the forward command")
         }
-        if pasted != "vox forward \(canonical) 127.0.0.1:0" {
+        if pasted != "vox forward \(canonical) 127.0.0.1:0 --node alice" {
             keepTree(ui, "Copy on the forward command copied the wrong thing")
-            XCTFail("PRODUCT: Copy on the forward command must copy it with the canonical address, as `vox service list` gives it; the pasteboard holds \(pasted.debugDescription)")
+            XCTFail("PRODUCT: Copy on the forward command must carry the canonical address and acting node alice into the other terminal; the pasteboard holds \(pasted.debugDescription)")
         }
         let pastedArgs = pasted.split(separator: " ").dropFirst().map(String.init)
-        let pastedForward = try start(vox, Array(pastedArgs.prefix(1)) + ["--node", "alice"]
-                                      + Array(pastedArgs.dropFirst()),
-                                      env: voxEnv, until: "vox: forwarding ", product: true)
+        let pastedForward = try start(vox, pastedArgs, env: voxEnv,
+                                      until: "vox: forwarding ", product: true)
         let pastedAt = startedLine.split(separator: " ").dropFirst(2).first.map(String.init) ?? ""
         let pastedThrough = Line(pastedAt)?.roundTrip("PASTED-COMMAND\n") ?? ""
         pastedForward.terminate()
@@ -8882,13 +8932,33 @@ final class FirstRunProof: XCTestCase {
             throw Apparatus("XCTest reads no keyboard focus on the composer after clicking it")
         }
         ui.typeKey("t", modifierFlags: [.command, .control])
+        guard let stillComposing = el(ui, compose).value(forKey: "hasKeyboardFocus") as? Bool else {
+            throw Apparatus("XCTest cannot read composer focus after Focus Timeline")
+        }
+        if stillComposing {
+            keepTree(ui, "Focus Timeline did not move focus off the composer")
+            XCTFail("PRODUCT: Focus Timeline must move keyboard focus off the composer before Tab")
+            return
+        }
+        // Full Keyboard Access visits the roster, Session tabs and file actions too. Bound the
+        // walk by the window's actual elements, not a fixed number of controls in an older room.
+        let tabLimit = ui.windows.firstMatch.descendants(matching: .any).count
+        guard tabLimit > 0 else { throw Apparatus("XCTest found no window elements for Tab traversal") }
         var tabs = 0
-        while tabs < 25 && el(ui, compose).value(forKey: "hasKeyboardFocus") as? Bool != true {
+        var reachedComposer = false
+        repeat {
             ui.typeKey(.tab, modifierFlags: [])
             tabs += 1
+            guard let focused = el(ui, compose).value(forKey: "hasKeyboardFocus") as? Bool else {
+                throw Apparatus("XCTest cannot read composer focus after \(tabs) Tabs")
+            }
+            reachedComposer = focused
+        } while !reachedComposer && tabs < tabLimit
+        guard reachedComposer else {
+            keepTree(ui, "Tab did not reach the composer")
+            XCTFail("PRODUCT: Tab from the timeline must reach the composer; after \(tabs) Tabs it has no keyboard focus")
+            return
         }
-        XCTAssertTrue(el(ui, compose).value(forKey: "hasKeyboardFocus") as? Bool == true,
-                      "PRODUCT: Tab from the timeline must reach the composer; after \(tabs) Tabs it has no keyboard focus")
         print("[proof] keyboard: Space and Return opened Quick Look; ↑ ↑ ↓ selected KEYS-B, KEYS-A, KEYS-B; Tab reached the composer in \(tabs)")
         }
 
@@ -9023,7 +9093,7 @@ final class FirstRunProof: XCTestCase {
         try staged(vox, ["room", "join", "--node", "alice", "--passphrase-file", roomPass, instanceLink], env: voxEnv)
         guard present(ui, Key.id("room-instance-case"), timeout: 90,
                       "Alice's newly joined instance-case room must appear") else { return }
-        tap(ui, Key.id("room-instance-case"), "open Alice's first saved instance")
+        guard try openJoinedRoom(ui, "instance-case", id: instanceRoom, vox: vox, env: voxEnv) else { return }
         guard words(ui, Key.id("room-tab-members"), timeout: 60, "the original instance must have both members",
                     until: { $0 == "2 members" }) != nil else { return }
         func savedInstance() throws -> String {
@@ -9049,7 +9119,7 @@ final class FirstRunProof: XCTestCase {
         }
         guard present(ui, Key.id("room-instance-case"), timeout: 90,
                       "the rejoined same-ID room must return to the sidebar") else { return }
-        tap(ui, Key.id("room-instance-case"), "open the replacement saved instance")
+        guard try openJoinedRoom(ui, "instance-case", id: instanceRoom, vox: vox, env: voxEnv) else { return }
         try rosterMarker("hold-watch", present: false)
         try waitRosterMarker("published-rejected-watch")
         guard words(ui, Key.id("room-tab-members"), timeout: 60, "the replacement instance must show its roster",
@@ -9081,7 +9151,7 @@ final class FirstRunProof: XCTestCase {
         try staged(vox, ["room", "join", "--node", "alice", "--passphrase-file", roomPass, captionLink], env: voxEnv)
         guard present(ui, Key.id("room-drive-caption-case"), timeout: 90,
                       "the fresh Drive-caption room must appear") else { return }
-        tap(ui, Key.id("room-drive-caption-case"), "open the fresh room before Dave's admission")
+        guard try openJoinedRoom(ui, "drive-caption-case", id: captionRoom, vox: vox, env: voxEnv) else { return }
         guard words(ui, Key.id("room-tab-members"), timeout: 60,
                     "the fresh room must establish its two-member baseline",
                     until: { $0 == "2 members" }) != nil else { return }
@@ -9098,8 +9168,21 @@ final class FirstRunProof: XCTestCase {
         let hookResult = run(vox, ["agent", "hook", "--node", "dave", "--room", captionRoom, "--format", "text"],
                              env: daveEnv.merging(["CLAUDE_CODE_ENTRYPOINT": "cli"]) { $1 }, input: hookInput)
         guard hookResult.status == 0 else { throw Apparatus("Dave's real private Session could not open: \(hookResult.out)") }
-        let privateOwn = try staged(vox, ["room", "sessions", "--node", "dave", captionRoom, "--json"], env: daveEnv)
-        guard privateOwn.contains(privateSession) else { throw Apparatus("Dave's private Session is not present: \(privateOwn)") }
+        // Registration opens the Session in the background. Observe the one hook's exact
+        // opening, not a provisional listing taken before the opening was folded.
+        let ownDeadline = Date().addingTimeInterval(30)
+        var privateOwn = ""
+        var ownOpen = false
+        repeat {
+            privateOwn = try staged(vox, ["room", "sessions", "--node", "dave", captionRoom, "--json"], env: daveEnv)
+            ownOpen = privateOwn.split(separator: "\n").contains { line in
+                guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return false }
+                return row["id"] as? String == privateSession && row["node"] as? String == daveFp
+                    && row["open"] as? Bool == true
+            }
+            if !ownOpen { Thread.sleep(forTimeInterval: 0.5) }
+        } while !ownOpen && Date() < ownDeadline
+        guard ownOpen else { throw Apparatus("Dave's exact private Session did not open in 30 s: \(privateOwn)") }
         guard present(ui, Key.id("join-\(daveFp)"), timeout: 90,
                       "Dave's admission to the fresh room must have a join caption") else { return }
         for _ in 0..<2 {
@@ -9108,9 +9191,27 @@ final class FirstRunProof: XCTestCase {
             XCTAssertFalse(onScreen(ui).contains(privateCwd),
                            "PRODUCT: a join caption must not reveal a Session cwd without Drive")
         }
-        let privateList = try staged(vox, ["room", "sessions", "--node", "alice", captionRoom, "--json"], env: voxEnv)
-        XCTAssertFalse(privateList.contains(privateSession),
-                       "PRODUCT: Alice must not discover Dave's private Session without Drive")
+        // A leak is decisive even on an incomplete page. Absence is not: the stager also
+        // captures the CLI's provisional and fetching notes alongside its JSON rows.
+        func completeSessionList(_ listing: String) -> Bool {
+            listing.split(separator: "\n").allSatisfy { line in
+                guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return false }
+                return row["id"] is String
+            }
+        }
+        let privacyDeadline = Date().addingTimeInterval(30)
+        while true {
+            let listing = try staged(vox, ["room", "sessions", "--node", "alice", captionRoom, "--json"], env: voxEnv)
+            if listing.contains(privateSession) {
+                XCTFail("PRODUCT: Alice must not discover Dave's private Session without Drive")
+                return
+            }
+            if completeSessionList(listing) { break }
+            guard Date() < privacyDeadline else {
+                throw Apparatus("Alice's Session listing stayed incomplete for 30 s: \(listing)")
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
         let deniedDrive = run(vox, ["room", "session", "--node", "alice", captionRoom, privateSession,
                                    "--say", "MUST-NOT-REACH-DAVE"], env: voxEnv)
         XCTAssertNotEqual(deniedDrive.status, 0, "PRODUCT: Alice must not drive Dave's private Session")
@@ -9166,11 +9267,11 @@ final class FirstRunProof: XCTestCase {
             let result = run(vox, ["room", "sessions", "--node", "alice", captionRoom, "--json"], env: voxEnv)
             afterWithdrawal = result.out
             withdrawalStatus = result.status
-            if withdrawalStatus == 0 && !driveCurrent(afterWithdrawal) { break }
+            if withdrawalStatus == 0 && completeSessionList(afterWithdrawal) && !driveCurrent(afterWithdrawal) { break }
             Thread.sleep(forTimeInterval: 0.5)
         }
-        guard withdrawalStatus == 0 && !driveCurrent(afterWithdrawal) else {
-            throw Apparatus("Dave's withdrawn Drive still appears current to Alice: \(afterWithdrawal)")
+        guard withdrawalStatus == 0 && completeSessionList(afterWithdrawal) && !driveCurrent(afterWithdrawal) else {
+            throw Apparatus("Alice's listing did not establish Dave's Drive withdrawal: \(afterWithdrawal)")
         }
         tap(ui, Key.id("room-mission"), "switch while the old private caption is held")
         try rosterMarker("hold-caption", present: false)
@@ -9307,10 +9408,34 @@ final class FirstRunProof: XCTestCase {
         try staged(vox, ["room", "post", "--node", "alice", room, "WHERE-15"], env: voxEnv)
         try staged(vox, ["node", "attach", "bob", "--passphrase-file", bobPass], env: voxEnv)
         // FX-62: use the native member row, not a CLI removal.
-        guard present(ui, Key.id("member-remove-\(bobFp)"), timeout: 30,
-                      "the exact member row must offer Remove from Room",
+        // The lazy inspector may discard an offscreen action during a scroll. Look up Bob's
+        // exact button anew after each step; never ask a discarded row for its next frame.
+        let removeBob = Key.id("member-remove-\(bobFp)")
+        let memberInspector = el(ui, Key.id("inspector"))
+        guard memberInspector.waitForExistence(timeout: 30) else {
+            throw Apparatus("cannot stage Bob's removal: no member inspector")
+        }
+        var reachedBob = false
+        for step in 0...20 {
+            let viewport = memberInspector.frame
+            var delta: CGFloat = -200
+            if let button = locate(ui, removeBob), let snapshot = try? button.snapshot(), !snapshot.frame.isEmpty {
+                if viewport.contains(snapshot.frame) {
+                    reachedBob = true
+                    break
+                }
+                if snapshot.frame.minY < viewport.minY { delta = 200 }
+            }
+            if step == 20 { break }
+            memberInspector.scroll(byDeltaX: 0, deltaY: delta)
+        }
+        guard present(ui, removeBob, timeout: 30, "the exact member row must offer Remove from Room",
                       premise: member(vox, voxEnv, room, bobFp, "bob")) else { return }
-        tap(ui, Key.id("member-remove-\(bobFp)"), "Remove from Room beside bob's exact member row")
+        guard reachedBob else {
+            keepTree(ui, "Bob's removal control stayed outside the inspector")
+            throw Apparatus("cannot bring Bob's exact removal control into the inspector viewport")
+        }
+        guard tap(ui, removeBob, "Remove from Room beside bob's exact member row") else { return }
         guard present(ui, Key.showing("Remove this exact fingerprint in mission?"), timeout: 10,
                       "Remove must ask before changing mission") else { return }
         tap(ui, Key.id("room-membership-confirm"), "Confirm removing bob from mission")
@@ -9365,18 +9490,49 @@ final class FirstRunProof: XCTestCase {
         _ = run(vox, ["node", "detach", "alice"], env: voxEnv)
     }
 
+    /// A CLI join can return before the app even notices observation has stopped. Require
+    /// a fresh post in this room's sidebar preview, including on a same-ID rejoin.
+    private func openJoinedRoom(_ ui: XCUIApplication, _ name: String, id: String,
+                                vox: String, env: [String: String]) throws -> Bool {
+        let marker = "JOIN-\(UUID().uuidString.prefix(8))"
+        try staged(vox, ["room", "post", "--node", "bob", id, marker], env: env)
+        let target = Key.id("room-\(name)")
+        let previewBy = Date().addingTimeInterval(60)
+        var observed = false
+        repeat {
+            if let row = locate(ui, target), let snapshot = try? row.snapshot(),
+               snapshotShown(snapshot).contains(marker) {
+                observed = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        } while Date() < previewBy
+        guard observed else {
+            keepTree(ui, "\(name) did not show the post made after joining")
+            throw Apparatus("cannot stage room actions: the \(name) sidebar preview never showed \(marker)")
+        }
+        let readyBy = Date().addingTimeInterval(30)
+        while locate(ui, Key.id("node-stopped")) != nil && Date() < readyBy {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        if let stopped = locate(ui, Key.id("node-stopped")) {
+            keepTree(ui, "observation recovery did not finish before opening \(name)")
+            let reason = (try? stopped.snapshot()).map(snapshotShown) ?? "notice unavailable"
+            throw Apparatus("alice's observation did not recover after joining \(name): \(reason)")
+        }
+        guard tap(ui, target, "\(name) in the sidebar", premise: inRoom(vox, env, name)) else { return false }
+        return words(ui, Key.id("room-tab-name"), timeout: 10,
+                     "selecting \(name) must show that room before checking its members or actions",
+                     until: { $0 == name }) != nil
+    }
+
     /// (16) What an operation comes to, as a person meets it.
-    /// - #608 (D16): New Room with its passphrase field left empty says "No passphrase: anyone
-    ///   with the link can join." and makes the room, as `vox room list` lists it.
-    /// - #611 (D19): End for Everyone in a room alice did not create is refused by her node; the
-    ///   sheet stays open and says why, under its button.
-    /// - #615 (P6): that refusal is the status bar's, as a refusal, and is not shown in the
-    ///   Retention sheet opened next, which is another operation's; dismissed, it is gone.
-    ///
-    /// Mutants: New Room taking an empty field as nothing typed (D16): no room, red. The End sheet
-    /// closing whatever leaving did (D19): no reason shown, red. A sheet showing any operation's
-    /// failure (`failure(of:)` ignoring the operation, P6): the Retention sheet shows End's
-    /// refusal, red.
+    /// - #608 (D16): New Room with an empty passphrase makes a room with none.
+    /// - ADR-033 LY-9: End has its own sheet, explains why alice may not end bob's room,
+    ///   and does not offer the destructive action.
+    /// - #611 (D19): a rename the node refuses keeps its sheet open and says why.
+    /// - #615 (P6): that refusal is the status bar's, not the next Retention sheet's;
+    ///   dismissed, it is gone.
     private func outcomes(_ ui: XCUIApplication, vox: String, voxEnv: [String: String],
                           roomPass: String) throws {
         // #608: a room with no passphrase, made by the app.
@@ -9398,9 +9554,12 @@ final class FirstRunProof: XCTestCase {
             throw Product("New Room with an empty passphrase field must make a room with none; "
                 + "alice's `vox room list` lists no room \"open\": \(rooms)")
         }
+        guard words(ui, Key.id("room-tab-name"), timeout: 30,
+                    "the app must finish creating and show the new open room",
+                    until: { $0 == "open" }) != nil else { return }
         print("[proof] New Room with no passphrase made \"open\"")
 
-        // #611: a room bob made, which alice joins: her End for Everyone there is refused.
+        // LY-9: alice may read bob's room, but the End sheet must not offer her its destruction.
         try staged(vox, ["room", "create", "--node", "bob", "--passphrase-file", roomPass,
                          "--name", "bobs"], env: voxEnv)
         let bobsRoom = try line(staged(vox, ["room", "list", "--node", "bob"], env: voxEnv)) {
@@ -9411,29 +9570,40 @@ final class FirstRunProof: XCTestCase {
         }
         try staged(vox, ["room", "join", "--node", "alice", "--passphrase-file", roomPass, bobsLink],
                    env: voxEnv)
-        tap(ui, Key.id("room-bobs"), "bobs in the sidebar", premise: inRoom(vox, voxEnv, "bobs"))
+        guard try openJoinedRoom(ui, "bobs", id: bobsRoom, vox: vox, env: voxEnv) else { return }
         ui.menuBars.menuBarItems["Room"].click()
-        tap(ui, Key.menuItem("End for Everyone…"), "Room > End for Everyone…")
-        tap(ui, Key.id("leave-confirm"), "End for Everyone, in its sheet")
-        let refusal = words(ui, Key.id("leave-failed"), timeout: 30,
-                            "End for Everyone, refused by alice's node (she did not make bobs), must keep its sheet open and say why",
-                            until: { $0.contains("creator") }) ?? ""
-        if locate(ui, Key.id("leave-confirm")) == nil {
-            XCTFail("PRODUCT: a refused End for Everyone must keep its sheet open; it closed")
-        }
-        print("[proof] End for Everyone refused, said in its sheet: \(refusal)")
+        guard tap(ui, Key.menuItem("End for Everyone…"), "Room > End for Everyone…"),
+              present(ui, Key.id("end-room-confirm"), timeout: 10, "End must have its own confirmation sheet"),
+              let endReason = words(ui, Key.id("end-room-reason"), timeout: 30,
+                                    "End must explain why alice cannot end bob's room",
+                                    until: { $0.contains("creator") && $0.contains("admin") }) else { return }
+        XCTAssertFalse(el(ui, Key.id("end-room-confirm")).isEnabled,
+                       "PRODUCT: End must not be offered to alice in bob's room")
+        print("[proof] End not offered in bobs, explained in its own sheet: \(endReason)")
         ui.typeKey(.escape, modifierFlags: [])
 
-        // #615: the refusal is the status bar's, as a refusal; not the Retention sheet's.
+        // D19/P6: use a real refused operation, not an End action the permission sheet withholds.
+        ui.menuBars.menuBarItems["Room"].click()
+        guard tap(ui, Key.menuItem("Rename…"), "Room > Rename…") else { return }
+        type(ui, Key.id("rename-name"), "not-alices-room", "the refused new room name")
+        guard tap(ui, Key.id("rename-submit"), "Rename bob's room"),
+              let refusal = words(ui, Key.id("rename-said"), timeout: 30,
+                                  "a rename refused by alice's node must keep its sheet open and say why",
+                                  until: { $0.contains("creator") || $0.contains("admin") }) else { return }
+        XCTAssertNotNil(locate(ui, Key.id("rename-submit")),
+                        "PRODUCT: a refused Rename must keep its sheet open")
+        print("[proof] Rename refused, said in its sheet: \(refusal)")
+        ui.typeKey(.escape, modifierFlags: [])
+
         let barSays = words(ui, Key.id("status-outcome-refused"), timeout: 10,
-                            "the status bar must say End for Everyone was refused, as a refusal",
-                            until: { $0.contains("creator") }) ?? ""
+                            "the status bar must say Rename was refused, as a refusal",
+                            until: { $0.contains("creator") || $0.contains("admin") }) ?? ""
         ui.menuBars.menuBarItems["Room"].click()
         tap(ui, Key.menuItem("Retention…"), "Room > Retention…")
         present(ui, Key.id("retention-effect"), timeout: 10, "Room > Retention… must open its sheet")
         if let shownThere = locateEverywhere(ui, Key.id("retention-said")) {
             keepTree(ui, "the Retention sheet showed another operation's result")
-            XCTFail("PRODUCT: the Retention sheet must show only its own result; it shows End for Everyone's: \"\(shown(shownThere))\"")
+            XCTFail("PRODUCT: the Retention sheet must show only its own result; it shows Rename's: \"\(shown(shownThere))\"")
         }
         ui.typeKey(.escape, modifierFlags: [])
         tap(ui, Key.id("status-dismiss"), "the status bar's dismiss")
