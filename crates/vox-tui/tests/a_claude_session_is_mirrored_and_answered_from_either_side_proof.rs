@@ -3179,18 +3179,21 @@ fn a_rejoined_author_is_not_sent_its_old_session_steps() {
     }
     prompt["prompt"] = "new step after author rejoined".into();
     w.hook_done(&room, &prompt);
-    let read_new = |wanted: &str| {
+    let read_new = |wanted: &str, phase: &str| {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let (_, text, err) = w.vox(PERSON, &["room", "session", &room, SESSION], None);
             if text.contains(wanted) {
                 break text;
             }
-            assert!(Instant::now() < deadline, "PRODUCT: the rejoined Session did not deliver its new step {wanted:?}: {text}{err}");
+            assert!(
+                Instant::now() < deadline,
+                "PRODUCT: {phase}, the reader could not read {wanted:?} in the Session: {text}{err}"
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    read_new("new step after author rejoined");
+    read_new("new step after author rejoined", "after the author rejoined");
     // The other direction: a returned reader needs a fresh release at its new membership,
     // while its old delivery record must not backfill the previous membership's steps.
     let link = w
@@ -3222,15 +3225,15 @@ fn a_rejoined_author_is_not_sent_its_old_session_steps() {
     }
     prompt["prompt"] = "new step after reader rejoined".into();
     w.hook_done(&room, &prompt);
-    let read_returned = || {
-        let text = read_new("new step after reader rejoined");
+    let read_returned = |phase: &str| {
+        let text = read_new("new step after reader rejoined", phase);
         assert!(
             !text.contains("new step after author rejoined")
                 && !text.contains("own step before leaving the room"),
-            "PRODUCT: rejoined reader backfilled its prior membership's Session steps: {text}"
+            "PRODUCT: {phase}, the reader backfilled its prior membership's Session steps: {text}"
         );
     };
-    read_returned();
+    read_returned("after the reader rejoined");
 
     // #1791: an ordinary post after the last Session control must not leave the reader
     // refreshing forever. See the post arrive before asking for the same Session again.
@@ -3248,7 +3251,7 @@ fn a_rejoined_author_is_not_sent_its_old_session_steps() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    read_returned();
+    read_returned("after the author's later chat post");
     println!("[proof] author and reader rejoin receive new Session steps without backfilling the prior membership");
 }
 

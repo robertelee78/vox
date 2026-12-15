@@ -68,7 +68,7 @@ pub(crate) struct CompletedReceived {
     /// one to (`observe_public`).
     announced: Option<(Digest32, u64)>,
     poisoned: bool,
-    /// A control's effect made its author's controls current here (`finish_history_effect`).
+    /// The entry's effect made its author's controls current here (`finish_history_effect`).
     controls_ready: bool,
 }
 
