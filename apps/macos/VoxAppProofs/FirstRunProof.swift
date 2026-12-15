@@ -9408,10 +9408,34 @@ final class FirstRunProof: XCTestCase {
         try staged(vox, ["room", "post", "--node", "alice", room, "WHERE-15"], env: voxEnv)
         try staged(vox, ["node", "attach", "bob", "--passphrase-file", bobPass], env: voxEnv)
         // FX-62: use the native member row, not a CLI removal.
-        guard present(ui, Key.id("member-remove-\(bobFp)"), timeout: 30,
-                      "the exact member row must offer Remove from Room",
+        // The lazy inspector may discard an offscreen action during a scroll. Look up Bob's
+        // exact button anew after each step; never ask a discarded row for its next frame.
+        let removeBob = Key.id("member-remove-\(bobFp)")
+        let memberInspector = el(ui, Key.id("inspector"))
+        guard memberInspector.waitForExistence(timeout: 30) else {
+            throw Apparatus("cannot stage Bob's removal: no member inspector")
+        }
+        var reachedBob = false
+        for step in 0...20 {
+            let viewport = memberInspector.frame
+            var delta: CGFloat = -200
+            if let button = locate(ui, removeBob), let snapshot = try? button.snapshot(), !snapshot.frame.isEmpty {
+                if viewport.contains(snapshot.frame) {
+                    reachedBob = true
+                    break
+                }
+                if snapshot.frame.minY < viewport.minY { delta = 200 }
+            }
+            if step == 20 { break }
+            memberInspector.scroll(byDeltaX: 0, deltaY: delta)
+        }
+        guard present(ui, removeBob, timeout: 30, "the exact member row must offer Remove from Room",
                       premise: member(vox, voxEnv, room, bobFp, "bob")) else { return }
-        tap(ui, Key.id("member-remove-\(bobFp)"), "Remove from Room beside bob's exact member row")
+        guard reachedBob else {
+            keepTree(ui, "Bob's removal control stayed outside the inspector")
+            throw Apparatus("cannot bring Bob's exact removal control into the inspector viewport")
+        }
+        guard tap(ui, removeBob, "Remove from Room beside bob's exact member row") else { return }
         guard present(ui, Key.showing("Remove this exact fingerprint in mission?"), timeout: 10,
                       "Remove must ask before changing mission") else { return }
         tap(ui, Key.id("room-membership-confirm"), "Confirm removing bob from mission")
