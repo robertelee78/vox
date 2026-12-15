@@ -9093,7 +9093,7 @@ final class FirstRunProof: XCTestCase {
         try staged(vox, ["room", "join", "--node", "alice", "--passphrase-file", roomPass, instanceLink], env: voxEnv)
         guard present(ui, Key.id("room-instance-case"), timeout: 90,
                       "Alice's newly joined instance-case room must appear") else { return }
-        tap(ui, Key.id("room-instance-case"), "open Alice's first saved instance")
+        guard try openJoinedRoom(ui, "instance-case", id: instanceRoom, vox: vox, env: voxEnv) else { return }
         guard words(ui, Key.id("room-tab-members"), timeout: 60, "the original instance must have both members",
                     until: { $0 == "2 members" }) != nil else { return }
         func savedInstance() throws -> String {
@@ -9119,7 +9119,7 @@ final class FirstRunProof: XCTestCase {
         }
         guard present(ui, Key.id("room-instance-case"), timeout: 90,
                       "the rejoined same-ID room must return to the sidebar") else { return }
-        tap(ui, Key.id("room-instance-case"), "open the replacement saved instance")
+        guard try openJoinedRoom(ui, "instance-case", id: instanceRoom, vox: vox, env: voxEnv) else { return }
         try rosterMarker("hold-watch", present: false)
         try waitRosterMarker("published-rejected-watch")
         guard words(ui, Key.id("room-tab-members"), timeout: 60, "the replacement instance must show its roster",
@@ -9151,7 +9151,7 @@ final class FirstRunProof: XCTestCase {
         try staged(vox, ["room", "join", "--node", "alice", "--passphrase-file", roomPass, captionLink], env: voxEnv)
         guard present(ui, Key.id("room-drive-caption-case"), timeout: 90,
                       "the fresh Drive-caption room must appear") else { return }
-        tap(ui, Key.id("room-drive-caption-case"), "open the fresh room before Dave's admission")
+        guard try openJoinedRoom(ui, "drive-caption-case", id: captionRoom, vox: vox, env: voxEnv) else { return }
         guard words(ui, Key.id("room-tab-members"), timeout: 60,
                     "the fresh room must establish its two-member baseline",
                     until: { $0 == "2 members" }) != nil else { return }
@@ -9490,6 +9490,42 @@ final class FirstRunProof: XCTestCase {
         _ = run(vox, ["node", "detach", "alice"], env: voxEnv)
     }
 
+    /// A CLI join can return before the app even notices observation has stopped. Require
+    /// a fresh post in this room's sidebar preview, including on a same-ID rejoin.
+    private func openJoinedRoom(_ ui: XCUIApplication, _ name: String, id: String,
+                                vox: String, env: [String: String]) throws -> Bool {
+        let marker = "JOIN-\(UUID().uuidString.prefix(8))"
+        try staged(vox, ["room", "post", "--node", "bob", id, marker], env: env)
+        let target = Key.id("room-\(name)")
+        let previewBy = Date().addingTimeInterval(60)
+        var observed = false
+        repeat {
+            if let row = locate(ui, target), let snapshot = try? row.snapshot(),
+               snapshotShown(snapshot).contains(marker) {
+                observed = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        } while Date() < previewBy
+        guard observed else {
+            keepTree(ui, "\(name) did not show the post made after joining")
+            throw Apparatus("cannot stage room actions: the \(name) sidebar preview never showed \(marker)")
+        }
+        let readyBy = Date().addingTimeInterval(30)
+        while locate(ui, Key.id("node-stopped")) != nil && Date() < readyBy {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        if let stopped = locate(ui, Key.id("node-stopped")) {
+            keepTree(ui, "observation recovery did not finish before opening \(name)")
+            let reason = (try? stopped.snapshot()).map(snapshotShown) ?? "notice unavailable"
+            throw Apparatus("alice's observation did not recover after joining \(name): \(reason)")
+        }
+        guard tap(ui, target, "\(name) in the sidebar", premise: inRoom(vox, env, name)) else { return false }
+        return words(ui, Key.id("room-tab-name"), timeout: 10,
+                     "selecting \(name) must show that room before checking its members or actions",
+                     until: { $0 == name }) != nil
+    }
+
     /// (16) What an operation comes to, as a person meets it.
     /// - #608 (D16): New Room with an empty passphrase makes a room with none.
     /// - ADR-033 LY-9: End has its own sheet, explains why alice may not end bob's room,
@@ -9534,38 +9570,7 @@ final class FirstRunProof: XCTestCase {
         }
         try staged(vox, ["room", "join", "--node", "alice", "--passphrase-file", roomPass, bobsLink],
                    env: voxEnv)
-        // The CLI can return before observation even stops. First see a post made after
-        // joining in the app's own row, then let any outstanding recovery finish.
-        let marker = "JOIN-\(UUID().uuidString.prefix(8))"
-        try staged(vox, ["room", "post", "--node", "bob", bobsRoom, marker], env: voxEnv)
-        let bobs = Key.id("room-bobs")
-        let previewBy = Date().addingTimeInterval(60)
-        var observed = false
-        repeat {
-            if let row = locate(ui, bobs), let snapshot = try? row.snapshot(),
-               snapshotShown(snapshot).contains(marker) {
-                observed = true
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.25)
-        } while Date() < previewBy
-        guard observed else {
-            keepTree(ui, "bobs did not show the post made after joining")
-            throw Apparatus("cannot stage room actions: the bobs sidebar preview never showed \(marker)")
-        }
-        let readyBy = Date().addingTimeInterval(30)
-        while locate(ui, Key.id("node-stopped")) != nil && Date() < readyBy {
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        if let stopped = locate(ui, Key.id("node-stopped")) {
-            keepTree(ui, "observation recovery did not finish before the room action leg")
-            let reason = (try? stopped.snapshot()).map(snapshotShown) ?? "notice unavailable"
-            throw Apparatus("alice's observation did not recover after joining bobs; room actions were not staged: \(reason)")
-        }
-        guard tap(ui, bobs, "bobs in the sidebar", premise: inRoom(vox, voxEnv, "bobs")),
-              words(ui, Key.id("room-tab-name"), timeout: 10,
-                    "selecting bobs must show that room before opening its End sheet",
-                    until: { $0 == "bobs" }) != nil else { return }
+        guard try openJoinedRoom(ui, "bobs", id: bobsRoom, vox: vox, env: voxEnv) else { return }
         ui.menuBars.menuBarItems["Room"].click()
         guard tap(ui, Key.menuItem("End for Everyone…"), "Room > End for Everyone…"),
               present(ui, Key.id("end-room-confirm"), timeout: 10, "End must have its own confirmation sheet"),
