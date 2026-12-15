@@ -589,6 +589,23 @@ impl Write<'_, '_> {
         )? {
             return Ok(header);
         }
+        // A local single-entry promotion has a work locator but no published log row yet.
+        // Only the building DAG can read that witness from its provisional slot.
+        if let Some(p) = self.directory.promotion.as_ref().filter(|p| {
+            self.directory.phase == Phase::Building && p.from == p.through && at.log == p.first_log
+        }) {
+            return indexed_entry(
+                &source,
+                self.sek,
+                self.channel,
+                roots,
+                SegmentKind::ProvisionalLog,
+                Locator {
+                    log: p.witness,
+                    ..at
+                },
+            );
+        }
         indexed_entry(
             &source,
             self.sek,
