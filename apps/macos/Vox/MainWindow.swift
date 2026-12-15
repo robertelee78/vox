@@ -893,13 +893,12 @@ private enum TimelineKey {
 }
 
 /// Says when the person scrolls the timeline by hand, from their own input, never from a scroll
-/// the app asks for: a wheel or trackpad step over it, up (`away`) or down (`toward`), and a live
+/// the app asks for: a wheel or trackpad step over it, up or down, and a live
 /// scroll of its scroll view (the scroller dragged, a trackpad's gesture) starting and ending.
 /// A classic mouse wheel's steps post no live scroll, so the wheel is read from its events.
 private struct LiveScroll: NSViewRepresentable {
     let began: () -> Void
-    let ended: () -> Void
-    let toward: () -> Void
+    let ended: (Bool) -> Void
 
     func makeNSView(context: Context) -> Probe {
         let probe = Probe()
@@ -910,13 +909,11 @@ private struct LiveScroll: NSViewRepresentable {
     func updateNSView(_ probe: Probe, context: Context) {
         probe.began = began
         probe.ended = ended
-        probe.toward = toward
     }
 
     final class Probe: NSView {
         var began: (() -> Void)?
-        var ended: (() -> Void)?
-        var toward: (() -> Void)?
+        var ended: ((Bool) -> Void)?
         private var watched: [NSObjectProtocol] = []
         private var wheel: Any?
 
@@ -925,6 +922,17 @@ private struct LiveScroll: NSViewRepresentable {
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        // AppKit can finish a gesture before SwiftUI publishes the scrolled rows. Decide
+        // from the native viewport now, not the previous set of visible message IDs.
+        private func finishScroll() {
+            guard let scroll = enclosingScrollView, let document = scroll.documentView else { return }
+            let visible = scroll.documentVisibleRect
+            let atBottom = document.isFlipped
+                ? visible.maxY >= document.bounds.maxY - 1
+                : visible.minY <= document.bounds.minY + 1
+            ended?(atBottom)
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -943,8 +951,10 @@ private struct LiveScroll: NSViewRepresentable {
                 if event.scrollingDeltaY > 0 {
                     self.began?()
                 } else if event.scrollingDeltaY < 0 {
-                    // Judged once the step is drawn and its rows measured.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self.toward?() }
+                    // A classic wheel may not send a live-scroll end. Let AppKit apply the step.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                        self?.finishScroll()
+                    }
                 }
                 return event
             }
@@ -955,7 +965,7 @@ private struct LiveScroll: NSViewRepresentable {
             })
             watched.append(center.addObserver(forName: NSScrollView.didEndLiveScrollNotification,
                                               object: scroll, queue: .main) { [weak self] _ in
-                self?.ended?()
+                self?.finishScroll()
             })
             setAccessibilityElement(false)
         }
@@ -1511,14 +1521,9 @@ private struct RoomTimelineView: View {
                                     .background(LiveScroll(began: {
                                         following = false
                                         readLog.debug("follow in \(room, privacy: .public): following false, why: scrolled by hand")
-                                    }, ended: {
-                                        following = !model.hasNewerTimeline && (model.followItem.map { inView.contains($0) } ?? true)
+                                    }, ended: { atBottom in
+                                        following = atBottom && !model.hasNewerTimeline
                                         readLog.debug("follow in \(room, privacy: .public): following \(following), why: scroll by hand ended")
-                                    }, toward: {
-                                        guard !following, !model.hasNewerTimeline, let last = model.followItem,
-                                              inView.contains(last) else { return }
-                                        following = true
-                                        readLog.debug("follow in \(room, privacy: .public): following true, why: scrolled down to the newest line")
                                     }))
                             }
                             .coordinateSpace(name: "timeline")
