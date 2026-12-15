@@ -1282,12 +1282,19 @@ fn an_opencode_session_is_mirrored_and_driven() {
     // 33 typed controls, each `vox`'s outcome told on the returned channel as it finishes.
     let fill = |round: &str| {
         let (tx, typed) = std::sync::mpsc::channel();
+        // Spawn in order, wait concurrently. On macOS overlapping spawns can inherit a
+        // sibling's pipe writer, hiding the refusal until a held client times out (#1789).
         for i in 1..=33 {
             let text = format!("{round} control {i}");
-            let mut c = w.command(OPENCODE, &["room", "session", &w.room, OC, "--say", &text]);
+            let child = w
+                .command(OPENCODE, &["room", "session", &w.room, OC, "--say", &text])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let said = c.output().map(|o| {
+                let said = child.and_then(Child::wait_with_output).map(|o| {
                     let text = format!(
                         "{}{}",
                         String::from_utf8_lossy(&o.stdout),
