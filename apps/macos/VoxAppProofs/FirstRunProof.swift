@@ -8716,14 +8716,13 @@ final class FirstRunProof: XCTestCase {
         let pasted = copiedBy(ui) {
             tap(ui, Key.id("copy-forward-\(cliAddress)"), "Copy on the forward command")
         }
-        if pasted != "vox forward \(canonical) 127.0.0.1:0" {
+        if pasted != "vox forward \(canonical) 127.0.0.1:0 --node alice" {
             keepTree(ui, "Copy on the forward command copied the wrong thing")
-            XCTFail("PRODUCT: Copy on the forward command must copy it with the canonical address, as `vox service list` gives it; the pasteboard holds \(pasted.debugDescription)")
+            XCTFail("PRODUCT: Copy on the forward command must carry the canonical address and acting node alice into the other terminal; the pasteboard holds \(pasted.debugDescription)")
         }
         let pastedArgs = pasted.split(separator: " ").dropFirst().map(String.init)
-        let pastedForward = try start(vox, Array(pastedArgs.prefix(1)) + ["--node", "alice"]
-                                      + Array(pastedArgs.dropFirst()),
-                                      env: voxEnv, until: "vox: forwarding ", product: true)
+        let pastedForward = try start(vox, pastedArgs, env: voxEnv,
+                                      until: "vox: forwarding ", product: true)
         let pastedAt = startedLine.split(separator: " ").dropFirst(2).first.map(String.init) ?? ""
         let pastedThrough = Line(pastedAt)?.roundTrip("PASTED-COMMAND\n") ?? ""
         pastedForward.terminate()
