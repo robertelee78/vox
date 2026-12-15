@@ -8478,6 +8478,7 @@ final class FirstRunProof: XCTestCase {
         // newest line is not pulled back into view. Premise: mission is taller than its timeline
         // (its first filler line is out of view at its newest line).
         let timelineView = el(ui, Key.id("timeline"))
+        var heldTail = landed
         var newestAfterExplicit = landed
         if halfInTimeline(ui, Key.timelineRow("you: FILL-1-KEYS")) {
             keepTree(ui, "mission fit its timeline")
@@ -8571,6 +8572,7 @@ final class FirstRunProof: XCTestCase {
                     premise: inRoom(vox, voxEnv, "mission"))
                 present(ui, Key.timelineRow("bob: \(explicit)"), timeout: 15,
                         "returning to mission must retain its explicitly acknowledged message")
+                heldTail = Key.timelineRow("bob: \(explicit)")
                 XCTAssertNil(locate(ui, badge),
                              "PRODUCT: explicit Mark as Read must remain cleared after leaving and returning to mission")
                 timelineView.scroll(byDeltaX: 0, deltaY: 600)
@@ -8595,13 +8597,24 @@ final class FirstRunProof: XCTestCase {
                 XCTAssertNil(locate(ui, badge),
                              "PRODUCT: Room > Mark Room as Read (⇧⌘U) must clear fresh unread without navigation")
             }
-            // Down again to the newest line, including the explicit-read journey's fresh post.
+            // The wheel returns to the held page's tail; arrivals while scrolled away stay
+            // outside that page. End explicitly returns to the newest cached messages.
             timelineView.scroll(byDeltaX: 0, deltaY: -6000)
             let backUntil = Date().addingTimeInterval(10)
-            while Date() < backUntil && !halfInTimeline(ui, newestAfterExplicit) { Thread.sleep(forTimeInterval: 0.2) }
+            while Date() < backUntil && !halfInTimeline(ui, heldTail) { Thread.sleep(forTimeInterval: 0.2) }
+            if !halfInTimeline(ui, heldTail) {
+                keepTree(ui, "held page tail not back after a wheel scroll down")
+                XCTFail("PRODUCT: scrolled down with the mouse wheel to the end, mission's timeline must show its held page's last message")
+            }
+            ui.typeKey("t", modifierFlags: [.command, .control])
+            ui.typeKey(.end, modifierFlags: [])
+            let newestUntil = Date().addingTimeInterval(10)
+            while Date() < newestUntil && !halfInTimeline(ui, newestAfterExplicit) {
+                Thread.sleep(forTimeInterval: 0.2)
+            }
             if !halfInTimeline(ui, newestAfterExplicit) {
-                keepTree(ui, "newest message not back after a wheel scroll down")
-                XCTFail("PRODUCT: scrolled down with the mouse wheel to the end, mission's timeline must show its newest message")
+                keepTree(ui, "newest message not shown after End from a held page")
+                XCTFail("PRODUCT: Focus Timeline and End from a held page must load and show mission's newest cached message")
             }
         }
         // To: is the room's own: bob ticked in mission is not carried into aaa.
