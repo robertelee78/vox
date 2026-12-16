@@ -2421,7 +2421,18 @@ impl DaemonClient {
     /// restarted detached daemon with no Ready node cannot retire as idle underneath it.
     pub async fn observe_held(path: &std::path::Path) -> Result<DaemonObservation> {
         // An observer may already own restart admission; only ordinary clients wait for it.
-        let d = Self::greet(path, None, false).await?;
+        Self::check_peer(Self::greet(path, None, false).await?)
+    }
+
+    /// Open an account client on the verified peer, waiting through a daemon restart.
+    ///
+    /// # Errors
+    /// As [`Self::open_noting`], or if the greeting does not identify the socket peer.
+    pub async fn open_account(path: &std::path::Path, waiting: Option<fn()>) -> Result<Self> {
+        Self::check_peer(Self::greet(path, waiting, true).await?)?.into_client()
+    }
+
+    fn check_peer(d: DaemonObservation) -> Result<DaemonObservation> {
         // A restart may signal this process. Bind the Hello pid to the kernel's peer identity,
         // rather than trusting a number supplied in the greeting or in a stale lock file.
         let peer = d

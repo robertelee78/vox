@@ -62,22 +62,8 @@ impl AccountClient {
 
     async fn open_context(context: Arc<AccountConnector>, waiting: Option<fn()>) -> Result<Self> {
         let socket = context.account.socket();
-        let greeting = DaemonClient::observe_held(&socket);
-        tokio::pin!(greeting);
-        let observed = if let Some(waiting) = waiting {
-            match tokio::time::timeout(vox_core::node::profile::LOCK_PATIENCE, &mut greeting).await
-            {
-                Ok(observed) => observed,
-                Err(_) => {
-                    waiting();
-                    greeting.await
-                }
-            }
-        } else {
-            greeting.await
-        }?;
         Ok(Self {
-            daemon: observed.into_client()?,
+            daemon: DaemonClient::open_account(&socket, waiting).await?,
             context,
             first: true,
             broken: false,
