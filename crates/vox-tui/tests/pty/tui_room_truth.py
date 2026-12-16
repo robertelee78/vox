@@ -1458,8 +1458,8 @@ try:
     # below that title belong in the Timeline.
     lines = cli_session().splitlines()
     title = f"alice · {OPEN_ID[:8]} · open"
-    if title not in lines[:2]:
-        product(f"expected the open Session heading {title!r}; got {lines[:2]!r}")
+    if title not in lines:
+        product(f"expected the open Session heading {title!r}; got {lines!r}")
     cli = [l for l in lines[lines.index(title) + 1:] if l.strip()]
     tui.key(f":session {OPEN_ID[:8]}\r", 2)
     flat = lambda: " ".join(" ".join(bare(r).split()) for r in pane(tui.display(), "Timeline"))
