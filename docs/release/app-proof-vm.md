@@ -101,4 +101,7 @@ scripts/ios-proofs-vm.py --who
 The iPhone app's journey, `the_iphone_app_makes_reopens_and_erases_the_phones_node`, blocks the
 release (ADR-057 IO-8; final v0.5.0's claims, H-24): `scripts/release-gate.sh` skips it in its
 release suite and runs it once through this runner, in `vox-ios-proofs`, on the commit it gates.
-It runs in no CI workflow.
+It runs in no CI workflow. The standalone Room menu journey runs in the same guest.
+Start the gate on an unlocked Mac and keep it unlocked through the first step, phone lock/unlock.
+Only the host simulator demonstrated Complete file protection; the guest reported class C
+immediately after setting class A. All three journeys must pass.

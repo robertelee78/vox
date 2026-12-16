@@ -55,6 +55,11 @@ step() {
   if "$@"; then note "$name: ok"; else bad "$name"; fi
 }
 
+# Measure Complete protection first, while the operator's Mac is unlocked.
+# The Tart guest reports class C even immediately after a successful class A set.
+step "phone lock and unlock (unlocked Mac)" \
+  polite cargo test --release --workspace --features vox-tui/test-knobs --test ffi_swift_proof \
+  a_phone_node_stops_on_lock_and_opens_again_on_unlock -- --ignored --exact --nocapture
 step "fmt" cargo fmt --all --check
 step "clippy" polite cargo clippy --all-targets -- -D warnings
 # The proofs build with the test-only knobs (V210-105); no shipped build has them.
@@ -68,11 +73,14 @@ if VOX_MUTANT_SENDER=$(polite scripts/build-mutant-sender.sh); then
 else
   bad "building the mutant sender"
 fi
-# The iPhone app's journey (ADR-057 IO-8) is skipped here and run once below, in the Tart guest:
-# the simulator takes its keys from its Mac's keybag, so it cannot measure on a locked Mac.
+# The lock proof ran above; the two app journeys run in the unlocked guest below.
 step "release suite (every blocking proof; each optional one says NOT RUN)" \
   polite cargo test --release --workspace --no-fail-fast --features vox-tui/test-knobs -- --ignored \
+  --skip a_phone_node_stops_on_lock_and_opens_again_on_unlock \
+  --skip the_iphone_app_creates_a_room_and_uses_its_menu \
   --skip the_iphone_app_makes_reopens_and_erases_the_phones_node
+step "iPhone Room menu (the Tart guest)" \
+  python3 scripts/ios-proofs-vm.py --features vox-tui/test-knobs the_iphone_app_creates_a_room_and_uses_its_menu
 # ADR-057 IO-8, H-24: final v0.5.0's blocking journey drives the iPhone app's own screens against
 # real scratch daemons built from this commit, in the guest `vox-ios-proofs`
 # (docs/release/app-proof-vm.md). Never in CI.
