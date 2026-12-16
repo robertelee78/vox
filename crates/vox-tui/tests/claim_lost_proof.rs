@@ -125,12 +125,12 @@ fn apparatus_spawn() -> Duration {
     t.elapsed()
 }
 
-/// Red if the claim and its drain took past [`SHORT_TTL`]. They are `vox` verbs, so a slow one is
+/// Red if the claims and their drain exceeded their TTL. They are `vox` verbs, so a slow one is
 /// `PRODUCT (staging)`; it is `APPARATUS (runner stalled)` only when the apparatus clock taken right after
 /// (`/usr/bin/true`, not vox) is over [`APPARATUS_BUDGET`].
-fn recorded_within_ttl(since: Instant, what: &str) {
+fn recorded_within_ttl(since: Instant, ttl: Duration, what: &str) {
     let took = since.elapsed();
-    if took < SHORT_TTL {
+    if took < ttl {
         return;
     }
     let apparatus = apparatus_spawn();
@@ -142,7 +142,7 @@ fn recorded_within_ttl(since: Instant, what: &str) {
     );
     panic!(
         "PRODUCT (staging): claiming {what} and recording it in a drain took {took:?} (apparatus \
-         {apparatus:?}), past its {SHORT_TTL:?} TTL, so it may have lapsed before the drain saw it \
+         {apparatus:?}), past its {ttl:?} TTL, so it may have lapsed before the drain saw it \
          held"
     );
 }
@@ -171,7 +171,7 @@ fn the_drain_says_once_when_a_claim_was_lost_and_why() {
     claim(alice, "s1", r, "lapses", "2");
     let _ = drain(alice, r, "s1"); // records what s1 holds
     let quiet = drain(alice, r, "s1");
-    recorded_within_ttl(t, "`lapses` and draining twice");
+    recorded_within_ttl(t, SHORT_TTL, "`lapses` and draining twice");
     assert!(
         !quiet.contains("no longer hold"),
         "PRODUCT: a session whose claims did not change must be told nothing: {quiet:?}"
@@ -198,7 +198,7 @@ fn the_drain_says_once_when_a_claim_was_lost_and_why() {
     let t = Instant::now();
     claim(alice, "s1", r, "taken", "2");
     let _ = drain(alice, r, "s1");
-    recorded_within_ttl(t, "`taken`");
+    recorded_within_ttl(t, SHORT_TTL, "`taken`");
     std::thread::sleep(Duration::from_secs(4));
     until(
         bob,
@@ -229,7 +229,7 @@ fn the_drain_says_once_when_a_claim_was_lost_and_why() {
     let t = Instant::now();
     claim(alice, "s1", r, "reserved", "2");
     let _ = drain(alice, r, "s1");
-    recorded_within_ttl(t, "`reserved`");
+    recorded_within_ttl(t, SHORT_TTL, "`reserved`");
     std::thread::sleep(Duration::from_secs(4));
     until(
         bob,
@@ -280,7 +280,7 @@ fn the_drain_says_once_when_a_claim_was_lost_and_why() {
     let t = Instant::now();
     claim(alice, "s1", r, "gone", "2");
     let _ = drain(alice, r, "s1");
-    recorded_within_ttl(t, "`gone`");
+    recorded_within_ttl(t, SHORT_TTL, "`gone`");
     let o = alice.vox(Some("s1"), &["room", "release", r, "mine"]);
     assert!(o.ok, "PRODUCT: alice's release of `mine` failed: {o:?}");
     std::thread::sleep(Duration::from_secs(4));
@@ -300,16 +300,22 @@ fn the_drain_says_once_when_a_claim_was_lost_and_why() {
     // payload on a claim alice lost, a handoff to alice whose `to_session` carries it, and
     // a claim whose resource carries it. They start from bob's real claim row, so only the
     // forged field differs from what the CLI writes.
-    claim(alice, "s1", r, "victim", "2");
-    claim(alice, "s1", r, "victim2", "2");
-    claim(alice, "s1", r, "victim3", "2");
+    // The drain must see all 17 claims held together. Issuing them sequentially
+    // took 2.27 s on the release Mac, longer than a single short claim (#1800).
+    let batch_ttl = Duration::from_secs(10);
+    let ttl = batch_ttl.as_secs().to_string();
+    let started = Instant::now();
+    claim(alice, "s1", r, "victim", &ttl);
+    claim(alice, "s1", r, "victim2", &ttl);
+    claim(alice, "s1", r, "victim3", &ttl);
     // And one lapsed resource per character a name may not carry, each to be claimed by a
     // `from` led by that character: a sanitiser that lets any one through goes red on it.
     for i in 0..NAME_BREAKERS.len() {
-        claim(alice, "s1", r, &format!("brk{i:02}"), "2");
+        claim(alice, "s1", r, &format!("brk{i:02}"), &ttl);
     }
     let _ = drain(alice, r, "s1");
-    std::thread::sleep(Duration::from_secs(4));
+    recorded_within_ttl(started, batch_ttl, "the full batch");
+    std::thread::sleep(batch_ttl + Duration::from_secs(1));
     claim(bob, "b1", r, "victim2", "600");
     let rows = bob.vox(None, &["room", "read", r, "--json"]);
     let template = rows
