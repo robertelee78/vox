@@ -2594,26 +2594,32 @@ fn a_restart_owns_its_replacement_while_a_client_waits() {
             "APPARATUS: old daemon did not release its account: {}",
             a.log()
         );
-        let (client, hook) = std::thread::scope(|scope| {
-            let hook = scope.spawn(|| {
-                let session = if killed {
-                    "restart-killed"
-                } else {
-                    "restart-held"
-                };
-                let input =
-                    format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{session}"}}"#);
-                a.run(
-                    &["agent", "hook", "--node", "default", "--room", &room],
-                    &input,
-                )
-            });
-            let client = a.run(&["daemon", "--detach"], "");
-            (
-                client,
-                hook.join().expect("APPARATUS: hook worker panicked"),
-            )
-        });
+        // Deliver the whole prompt before spawning the other client. The hook
+        // reads to EOF, and both commands must arrive in the same restart gap.
+        let session = if killed {
+            "restart-killed"
+        } else {
+            "restart-held"
+        };
+        let mut prompt = a
+            .cmd(&["agent", "hook", "--node", "default", "--room", &room])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            prompt.stdin.take().unwrap(),
+            r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{session}"}}"#
+        )
+        .unwrap();
+        let client = a.run(&["daemon", "--detach"], "");
+        let result = prompt.wait_with_output().unwrap();
+        let hook = (
+            result.status.success(),
+            String::from_utf8_lossy(&result.stdout).into_owned(),
+            String::from_utf8_lossy(&result.stderr).into_owned(),
+        );
         let (client_ok, out, err) = client;
         if !killed {
             let _ = Command::new("kill")
@@ -2695,6 +2701,14 @@ fn a_restart_owns_its_replacement_while_a_client_waits() {
             a.log()
         );
     }
+    // The killed caller never confirmed its replacement. The next --restart
+    // finishes that handoff; it must not stop the replacement a second time.
+    let serving = a.lock_pid().expect("APPARATUS: no replacement to confirm");
+    let (ok, out, err) = a.run(&["daemon", "--restart"], "");
+    assert!(
+        ok && a.lock_pid() == Some(serving),
+        "PRODUCT: confirming the interrupted restart failed or replaced pid {serving}: {out}{err}"
+    );
     // The replacement greets, but the existing attach hold outlasts the hook's one patience.
     // Its expiry must defer truthfully, without consuming the room's news.
     let hold = a._tmp.path().join("hold-replacement-attach");
