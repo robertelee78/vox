@@ -1454,12 +1454,18 @@ try:
         product(f"bob, given drive, never read alice's Session to its turn's end with `vox room "
                 f"session` within 120 s; alice's `vox trust drive` said {granted!r}; it said "
                 f"{run('bob', 'room', 'session', room, OPEN_ID).stdout!r}")
-    cli = [l for l in cli_session().splitlines()[1:] if l.strip()]
+    # A room coverage notice can precede the Session title. Only the steps
+    # below that title belong in the Timeline.
+    lines = cli_session().splitlines()
+    title = f"alice · {OPEN_ID[:8]} · open"
+    if title not in lines:
+        product(f"expected the open Session heading {title!r}; got {lines!r}")
+    cli = [l for l in lines[lines.index(title) + 1:] if l.strip()]
     tui.key(f":session {OPEN_ID[:8]}\r", 2)
     flat = lambda: " ".join(" ".join(bare(r).split()) for r in pane(tui.display(), "Timeline"))
     tui.until(lambda: "— turn ended —" in flat(), 30, 1)
     # Each line `vox room session` printed is a line of the TUI's (the pane wraps; read it whole).
-    same = all(" ".join(l.split()).replace(" ", "") in flat().replace(" ", "") for l in cli)
+    same = bool(cli) and all(" ".join(l.split()).replace(" ", "") in flat().replace(" ", "") for l in cli)
     sealed_off = "Onlymembers" in flat().replace(" ", "")
     hint = tui.display()[-1]
     focus("Timeline")
