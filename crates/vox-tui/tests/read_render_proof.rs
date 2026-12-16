@@ -407,17 +407,14 @@ fn a_message_cannot_forge_a_row_in_read_or_tail() {
         "{FORGED}\u{27e8}U+001B\u{27e9}]0;owned\u{27e8}U+0007\u{27e9}\u{27e8}U+001B\u{27e9}[2J\
          \u{27e8}U+009B\u{27e9}31m\u{27e8}U+202E\u{27e9}lanimret\u{27e8}U+200B\u{27e9}"
     );
+    // Room coverage notices precede the Session, not its individual steps.
+    let heading = "alice · gso-cap\u{27e8}U+200B\u{27e9} · 5e55a0e2 · open";
+    let mut lines = read.stdout.lines();
     assert!(
-        read.stdout
-            .lines()
-            .next()
-            .is_some_and(|l| l.contains("gso-cap\u{27e8}U+200B\u{27e9}"))
-            && read
-                .stdout
-                .lines()
-                .any(|l| l == format!("typed at the terminal: go {shown}"))
-            && read.stdout.lines().any(|l| l.starts_with(&tool_line)),
-        "PRODUCT: bob's `vox room session` must name the Session on its first line and show each \
+        lines.any(|l| l == heading)
+            && lines.next() == Some(format!("typed at the terminal: go {shown}").as_str())
+            && lines.any(|l| l.starts_with(&tool_line)),
+        "PRODUCT: bob's `vox room session` must name the Session before its steps and show each \
          step on its own line, every control, bidi and hidden character in it as \
          \u{27e8}U+XXXX\u{27e9}:\n{}",
         read.stdout
