@@ -3536,6 +3536,7 @@ async fn observe(c: &Connection, snapshot: &RoomSnapshot) -> Result<()> {
         return Ok(());
     }
     let own = c.node;
+    let frontier = Arc::clone(&c.frontier);
     let (observed, own_observed) = c
         .with_room(move |room, store, pin| {
             let mut own_observed = false;
@@ -3564,7 +3565,7 @@ async fn observe(c: &Connection, snapshot: &RoomSnapshot) -> Result<()> {
                     None => None,
                 };
                 let listing = if compare {
-                    listing_step(room, store, author, &held, rival)?
+                    listing_step(room, store, &frontier, author, &held, rival)?
                 } else {
                     None
                 };
@@ -3649,6 +3650,7 @@ fn fork_ask_wanted(
 fn listing_step(
     room: &mut ChannelState,
     store: &Store,
+    frontier: &Frontier,
     author: Digest32,
     held: &PeerAuthor,
     rival: Option<(Digest32, u64)>,
@@ -3708,9 +3710,7 @@ fn listing_step(
             drop(read);
             // Held openings already prove it: recorded as any found fork.
             let (existing, conflicting) = *pair;
-            if room.record_history_fork(store, existing, conflicting)? {
-                room.publish_room_snapshot(store);
-            }
+            record_fork(room, store, frontier, existing, conflicting)?;
             None
         }
         _ => None,
@@ -3940,6 +3940,7 @@ async fn listed_object(c: &Connection, author: Digest32, query: Query) -> Result
     }
     let fork = reply.answer.fork.clone();
     let head = reply.answer.head().map(SignedHead::to_wire);
+    let frontier = Arc::clone(&c.frontier);
     let brought = c
         .with_room(move |room, store, pin| match query {
             Query::Fork(asked) => {
@@ -3954,11 +3955,7 @@ async fn listed_object(c: &Connection, author: Digest32, query: Query) -> Result
                 {
                     return Err(Error::MalformedBundle("fork response differs from request"));
                 }
-                let recorded = room.record_history_fork(store, existing, conflicting)?;
-                if recorded {
-                    room.publish_room_snapshot(store);
-                }
-                Ok(recorded)
+                record_fork(room, store, &frontier, existing, conflicting)
             }
             Query::HeadById(id) => {
                 let wire = head.ok_or(Error::MalformedBundle("head response kind"))?;
@@ -3985,6 +3982,23 @@ async fn listed_object(c: &Connection, author: Digest32, query: Query) -> Result
             .unobserve(c.room, c.peer, c.conn.serial(), author);
     }
     Ok(())
+}
+
+// Keeping a new fork retires the room's governance. Mark the fold due in
+// the same worker: the connection can retire before its caller resumes.
+fn record_fork(
+    room: &mut ChannelState,
+    store: &Store,
+    frontier: &Frontier,
+    existing: Entry,
+    conflicting: Entry,
+) -> Result<bool> {
+    let recorded = room.record_history_fork(store, existing, conflicting)?;
+    if recorded {
+        room.publish_room_snapshot(store);
+        frontier.advanced(room.channel_id(), false, true);
+    }
+    Ok(recorded)
 }
 
 /// Ask the peer the exact receipt of this node's feed when its Have names a role-complete head
@@ -4711,6 +4725,7 @@ async fn exchange<'a>(
     // The local work, checking the answer and handing its entries over, takes the job; it is
     // given back before the next request is written.
     let job = c.job().await?;
+    let frontier = Arc::clone(&c.frontier);
     let (checked, walked_now, hand_head, covered, debt) = c
         .with_room(move |room, store, pin| {
             let committed = std::sync::atomic::AtomicBool::new(false);
@@ -4731,9 +4746,7 @@ async fn exchange<'a>(
             // fork is recorded, and nothing under that head is admitted.
             if let Some(pair) = checked.fork.take() {
                 let (existing, conflicting) = *pair;
-                if room.record_history_fork(store, existing, conflicting)? {
-                    room.publish_room_snapshot(store);
-                }
+                record_fork(room, store, &frontier, existing, conflicting)?;
                 checked.brought = true;
                 checked.entries.clear();
                 checked.partial = None;
