@@ -4238,10 +4238,11 @@ fn a_phone_node_stops_on_lock_and_opens_again_on_unlock() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let pid = phone_said(&from_phone, &seen, "PID ")[4..].to_owned();
     let fp = phone_said(&from_phone, &seen, "FP ")[3..].to_owned();
-    let port: u16 = std::fs::read_to_string(data.join("nodes/default/port"))
+    // The phone shares the data root's UDP listener (ADR-026 D-3).
+    let port: u16 = std::fs::read_to_string(data.join(".daemon/port"))
         .ok()
         .and_then(|p| p.trim().parse().ok())
-        .expect("PRODUCT (staging): the started node wrote no port to its profile");
+        .expect("PRODUCT (staging): the started phone left no valid port in .daemon/port");
 
     // (1) What the platform says of the profile and the Keychain item.
     let keychain = phone_said(&from_phone, &seen, "KEYCHAIN ");
