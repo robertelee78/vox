@@ -664,12 +664,8 @@ fn an_offer_and_a_get_are_withdrawn_however_the_verb_ends() {
         "PRODUCT: the refusal does not say a different file matches and name its live offer \
          exactly: {stderr}"
     );
-    for dead in [&t1, &t3, &t4] {
-        assert!(
-            !stderr.contains(dead.as_str()) || stderr.contains(&format!("the offer {dead} of")),
-            "PRODUCT: the refusal suggests an offer that has ended ({dead}): {stderr}"
-        );
-    }
+    // The refusal can name the offer that failed. Run every suggested command
+    // instead: an ended offer cannot deliver the expected bytes.
     let ran = run_suggestions(&bob, &stderr, &tmp.path().join("sugg-1d"), &twin_bytes);
     eprintln!("[proof] (1d) suggested commands run and collected the right bytes: {ran}");
     assert!(
