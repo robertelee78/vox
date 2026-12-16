@@ -16293,7 +16293,7 @@ impl Node {
                 a.retire();
             }
         }
-        crate::node::status::SyncBook::with(&self.sync_book, *channel_id, *peer, |c| {
+        crate::node::status::SyncBook::with_existing(&self.sync_book, *channel_id, *peer, |c| {
             c.consecutive_failures = 0;
             c.failing_since = None;
         });

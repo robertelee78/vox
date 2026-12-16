@@ -1572,7 +1572,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let token = self.token;
-        SyncBook::with(&self.book, self.room, self.peer, |c| {
+        SyncBook::with_existing(&self.book, self.room, self.peer, |c| {
             c.running.remove(&token);
         });
     }
@@ -1598,7 +1598,7 @@ impl Stepper {
     /// The session is at `step` from now.
     pub fn step(&self, step: SyncStep) {
         let token = self.token;
-        SyncBook::with(&self.book, self.room, self.peer, |c| {
+        SyncBook::with_existing(&self.book, self.room, self.peer, |c| {
             if let Some(r) = c.running.get_mut(&token) {
                 *r = (r.0, step, std::time::Instant::now(), r.3);
             }
@@ -1831,6 +1831,19 @@ impl SyncBook {
     ) {
         let mut b = book.lock().unwrap_or_else(PoisonError::into_inner);
         f(b.ports.entry((room, peer)).or_default());
+    }
+
+    /// A late step or cleanup must not recreate counters after the node left.
+    pub(crate) fn with_existing(
+        book: &SharedSyncBook,
+        room: Digest32,
+        peer: Digest32,
+        f: impl FnOnce(&mut PortCounters),
+    ) {
+        let mut b = book.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(counters) = b.ports.get_mut(&(room, peer)) {
+            f(counters);
+        }
     }
 
     /// Forget every count kept for `room`: this node left it (V210-164).
