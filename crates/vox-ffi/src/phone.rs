@@ -101,6 +101,10 @@ impl VoxNode {
             let rt = rt.clone();
             runtime
                 .spawn_blocking(move || {
+                    // Unlike the daemon, the phone takes no account lock to create
+                    // the directory where the shared listener keeps its first port.
+                    vox_core::node::paths::create_private_dir(&account.daemon_dir())
+                        .map_err(|e| e.to_string())?;
                     ComputerHost::open(&rt, &account, &computer_name, bind, |line| {
                         eprintln!("vox node: {line}");
                     })
