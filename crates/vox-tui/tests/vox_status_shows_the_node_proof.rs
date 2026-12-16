@@ -801,19 +801,19 @@ fn vox_status_shows_rooms_peers_tunnels_udp_flows_and_what_is_unhealthy() {
     drop(tcp_fwd);
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut text = String::new();
+    // A sync warning can appear before the member is declared unreachable.
+    let warning = format!("trusted member {g} unreachable");
+    let flagged = |s: &str| s.contains("UNHEALTHY:") && s.contains(&warning);
     while Instant::now() < deadline {
         text = status_text(&host, "the host");
-        if text.contains("UNHEALTHY:") {
+        if flagged(&text) {
             break;
         }
         std::thread::sleep(Duration::from_secs(2));
     }
     eprintln!("[proof] the host's `vox status` with the guest gone:\n{text}");
     assert!(
-        text.contains("UNHEALTHY:")
-            && text
-                .lines()
-                .any(|l| l.contains(&format!("trusted member {g} unreachable"))),
+        flagged(&text),
         "PRODUCT: the host's trusted guest {g} went away, yet in 120 s `vox status` never flagged \
          it unreachable:\n{text}"
     );
