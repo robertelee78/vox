@@ -16566,8 +16566,8 @@ impl Node {
     ///
     /// **One owner per room and connection** ([`pull::BoardTurn`]): asked while its exchange
     /// runs, it owes one more, which reads both boards as they are when it starts; however many
-    /// growths arrive, at most one exchange runs and one waits. It ends with its connection's
-    /// registration (the loop's fence) or the connection's close. Each exchange takes the secret
+    /// growths arrive, at most one exchange runs and one waits. Retirement or close cancels
+    /// peer I/O, not installation of an answer already received. Each exchange takes the secret
     /// work's read lease for itself and gives it back; a lock in progress ends the owner.
     ///
     /// [`pull::BoardTurn`]: crate::node::history_stream::pull::BoardTurn
@@ -16626,20 +16626,16 @@ impl Node {
                     store: Arc::clone(&store),
                     signer: Arc::clone(&signer),
                 };
-                tokio::select! {
-                    biased;
-                    () = connection.fence.retired() => break,
-                    _ = connection.conn.quinn().closed() => break,
-                    _ = exchange_boards(
-                        &net,
-                        &connection.conn,
-                        &shared,
-                        install,
-                        scope.clone(),
-                        crate::time::Ms(clock()),
-                        (&observations, false),
-                    ) => {}
-                }
+                exchange_boards(
+                    &net,
+                    &connection.conn,
+                    &shared,
+                    install,
+                    scope.clone(),
+                    crate::time::Ms(clock()),
+                    (&observations, Some(&connection)),
+                )
+                .await;
                 let mut turn = connection
                     .board
                     .lock()
@@ -16734,7 +16730,7 @@ impl Node {
                         install,
                         scope,
                         now_ms,
-                        (&observations, true),
+                        (&observations, None),
                     )
                     .await;
                 });
@@ -23643,7 +23639,10 @@ async fn exchange_boards(
     install: BoardInstall,
     scope: BoardExchangeScope,
     now: crate::time::Ms,
-    observations: (&crate::node::status::SharedSyncBook, bool),
+    observations: (
+        &crate::node::status::SharedSyncBook,
+        Option<&crate::node::history_stream::pull::Connection>,
+    ),
 ) -> usize {
     tokio::select! {
         biased;
@@ -23668,23 +23667,45 @@ async fn exchange_boards_live(
     install: BoardInstall,
     scope: &BoardExchangeScope,
     now: crate::time::Ms,
-    observations: (&crate::node::status::SharedSyncBook, bool),
+    observations: (
+        &crate::node::status::SharedSyncBook,
+        Option<&crate::node::history_stream::pull::Connection>,
+    ),
 ) -> usize {
-    let (book, anchor_path) = observations;
+    let (book, member) = observations;
+    let anchor_path = member.is_none();
     let (cid, epoch) = (scope.channel_id, scope.epoch);
     let board = conn.peer_id();
-    let Some(owner) = net
-        .board_exchange_owner(scope, board, book, !anchor_path)
-        .await
-    else {
-        return 0;
+    // A pull loop can retire because the author is departed while its answer carries
+    // the very notice that proves readmission. Cancel peer waits, but let the room
+    // scope and publication authority govern installation of an answer we already have.
+    let disconnected = async {
+        let Some(member) = member else {
+            return std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = member.fence.retired() => {}
+            _ = conn.quinn().closed() => {}
+        }
     };
-    let cached = net.board_exchange_revision(board, scope);
-    let expected = cached.as_ref().map(|(remote, local, _)| (*remote, *local));
-    let Ok(read) = net
-        .fetch_channel_if_changed(conn, &cid, epoch, expected.map(|(remote, _)| remote))
-        .await
-    else {
+    tokio::pin!(disconnected);
+    let fetch = async {
+        let owner = net
+            .board_exchange_owner(scope, board, book, !anchor_path)
+            .await?;
+        let cached = net.board_exchange_revision(board, scope);
+        let expected = cached.as_ref().map(|(remote, local, _)| (*remote, *local));
+        let read = net
+            .fetch_channel_if_changed(conn, &cid, epoch, expected.map(|(remote, _)| remote))
+            .await
+            .ok()?;
+        Some((owner, cached, expected, read))
+    };
+    let Some((owner, cached, expected, read)) = (tokio::select! {
+        biased;
+        () = &mut disconnected => return 0,
+        result = fetch => result,
+    }) else {
         return 0;
     };
     net.note_board_exchange(
@@ -23953,7 +23974,12 @@ async fn exchange_boards_live(
         if !scope.is_live() || !current {
             return admitted;
         }
-        match offer_board_records(net, conn, scope, &missing, revision, book, anchor_path).await {
+        let offered = tokio::select! {
+            biased;
+            () = &mut disconnected => return admitted,
+            result = offer_board_records(net, conn, scope, &missing, revision, book, anchor_path) => result,
+        };
+        match offered {
             Ok(Some(chained)) => revision = chained,
             Ok(None) => {}
             Err(_) => return admitted,
