@@ -92,11 +92,8 @@ final class Driven: XCTestCase {
             let text = request["text"] as? String ?? ""
             let found = app.descendants(matching: .any)
                 .matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
-            var answer = seen(found, within)
-            if answer["ok"] as? Bool == true {
-                answer["id"] = found.identifier
-                if request["tap"] as? Bool == true { found.tap() }
-            }
+            let answer = seen(found, within)
+            if answer["ok"] as? Bool == true, request["tap"] as? Bool == true { found.tap() }
             return answer
         case "gone":
             let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
@@ -203,10 +200,14 @@ final class Driven: XCTestCase {
 
     /// The element's words, value and geometry, or what the screen holds.
     private func seen(_ element: XCUIElement, _ within: Double) -> [String: Any] {
-        guard element.waitForExistence(timeout: within) else { return ["ok": false, "screen": screen()] }
-        let f = element.frame, w = app.frame
-        return ["ok": true, "label": element.label, "value": "\(element.value ?? "")",
-                "enabled": element.isEnabled,
+        // A pending row can disappear while the screen updates. Read all fields
+        // from one observation rather than resolving the live query for each.
+        guard element.waitForExistence(timeout: within), let snapshot = try? element.snapshot() else {
+            return ["ok": false, "screen": screen()]
+        }
+        let f = snapshot.frame, w = app.frame
+        return ["ok": true, "id": snapshot.identifier, "label": snapshot.label,
+                "value": "\(snapshot.value ?? "")", "enabled": snapshot.isEnabled,
                 "frame": [f.minX, f.minY, f.width, f.height], "window": [w.width, w.height]]
     }
 
