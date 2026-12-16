@@ -2557,11 +2557,11 @@ impl Write<'_, '_> {
             {
                 return Err(invalid("promotion would overwrite an active log entry"));
             }
-            // A sparse source's log record is written by `publish_promotion`, in the transaction
-            // that switches the roots and advances the governance facts over it: the room's log
-            // never holds an entry its facts have not taken in (`governance/facts.rs`
-            // `current_ready`), even while its DAG facts take more than one transaction.
-            if p.sparse_head.is_none() {
+            // Single entries (including local posts) stay provisional until the root switch
+            // and governance receipt commit together. An earlier LogDb write makes a current
+            // room look stale and can cut a live service during a post (#1795). A multi-entry
+            // promotion still needs its predecessors in LogDb for the bounded suffix walk.
+            if p.from != p.through {
                 let sealed = seal_segment(self.sek, SegmentKind::LogDb, log, &wire)?;
                 self.batch
                     .put_segment(self.channel, SegmentKind::LogDb, log, &sealed)?;
@@ -2633,13 +2633,12 @@ impl Write<'_, '_> {
         if p.cursor <= p.through || !self.directory.work.is_empty() {
             return Err(invalid("promotion suffix or DAG facts incomplete"));
         }
-        if p.sparse_head.is_some() {
-            // The one sparse source's log record lands with the root switch (`promotion_chunk`).
-            if p.from != p.through
-                || self
-                    .batch
-                    .get_segment(self.channel, SegmentKind::LogDb, p.first_log)?
-                    .is_some()
+        if p.from == p.through {
+            // A single witness's log record lands with the root switch (`promotion_chunk`).
+            if self
+                .batch
+                .get_segment(self.channel, SegmentKind::LogDb, p.first_log)?
+                .is_some()
             {
                 return Err(invalid("promotion would overwrite an active log entry"));
             }
