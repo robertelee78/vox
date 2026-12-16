@@ -300,16 +300,25 @@ fn the_drain_says_once_when_a_claim_was_lost_and_why() {
     // payload on a claim alice lost, a handoff to alice whose `to_session` carries it, and
     // a claim whose resource carries it. They start from bob's real claim row, so only the
     // forged field differs from what the CLI writes.
-    claim(alice, "s1", r, "victim", "2");
-    claim(alice, "s1", r, "victim2", "2");
-    claim(alice, "s1", r, "victim3", "2");
+    // The drain must see all 17 claims held together. Issuing them sequentially
+    // took 2.27 s on the release Mac, longer than a single short claim (#1800).
+    let batch_ttl = Duration::from_secs(10);
+    let ttl = batch_ttl.as_secs().to_string();
+    let started = Instant::now();
+    claim(alice, "s1", r, "victim", &ttl);
+    claim(alice, "s1", r, "victim2", &ttl);
+    claim(alice, "s1", r, "victim3", &ttl);
     // And one lapsed resource per character a name may not carry, each to be claimed by a
     // `from` led by that character: a sanitiser that lets any one through goes red on it.
     for i in 0..NAME_BREAKERS.len() {
-        claim(alice, "s1", r, &format!("brk{i:02}"), "2");
+        claim(alice, "s1", r, &format!("brk{i:02}"), &ttl);
     }
     let _ = drain(alice, r, "s1");
-    std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        started.elapsed() < batch_ttl,
+        "APPARATUS: the initial drain did not record the whole batch within its {batch_ttl:?} TTL"
+    );
+    std::thread::sleep(batch_ttl + Duration::from_secs(1));
     claim(bob, "b1", r, "victim2", "600");
     let rows = bob.vox(None, &["room", "read", r, "--json"]);
     let template = rows
