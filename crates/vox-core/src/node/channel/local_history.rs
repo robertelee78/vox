@@ -52,10 +52,6 @@ impl TreeRangeSource for Source<'_, '_> {
     }
 }
 
-fn missing() -> Error {
-    Error::MalformedAtRest("authored history dependency missing")
-}
-
 fn authored_missing(stage: &'static str) -> Error {
     Error::MalformedAtRest(stage)
 }
@@ -317,11 +313,13 @@ impl ChannelState {
             let id = read
                 .sparse_author(author, LogScope::Public)?
                 .and_then(|state| state.committed)
-                .ok_or_else(missing)?;
-            let head = read.history_head(&id)?.ok_or_else(missing)?;
+                .ok_or_else(|| authored_missing("context update committed head missing"))?;
+            let head = read
+                .history_head(&id)?
+                .ok_or_else(|| authored_missing("context update head record missing"))?;
             context = read
                 .history_context(&head.root.frontier)?
-                .ok_or_else(missing)?;
+                .ok_or_else(|| authored_missing("context update frontier missing"))?;
         }
         let hashes = seen.iter().map(|reference| reference.hash).collect();
         let v2 = EntryV2 {
@@ -347,11 +345,17 @@ impl ChannelState {
         now_ms: u64,
     ) -> Result<()> {
         if entry.skeleton.v2.is_some() {
-            let pre = self.local_pre_context.take().ok_or_else(missing)?;
+            let pre = self
+                .local_pre_context
+                .take()
+                .ok_or_else(|| authored_missing("local entry pre-context missing"))?;
             let read = self
                 .entries
                 .read(profile.store(), &self.sek, &self.channel_id)?;
-            let budget = self.local_append_budget.take().ok_or_else(missing)?;
+            let budget = self
+                .local_append_budget
+                .take()
+                .ok_or_else(|| authored_missing("local entry append budget missing"))?;
             self.local_history = Some(prepare(&read, profile.signer()?, entry, pre, budget)?);
         }
         self.prepare_entry(profile.store(), entry, kind, key, now_ms)
@@ -768,14 +772,21 @@ pub(super) fn prepare(
     pre: ControlContext,
     mut budget: LocalAppendBudget,
 ) -> Result<Prepared> {
-    let v2 = entry.skeleton.v2.as_ref().ok_or_else(missing)?;
+    let v2 = entry
+        .skeleton
+        .v2
+        .as_ref()
+        .ok_or_else(|| authored_missing("local append v2 metadata missing"))?;
     let binding = TreeBinding {
         room: entry.skeleton.channel_id,
         scope: v2.scope,
         author: entry.skeleton.author_id,
     };
-    if signer.fingerprint() != binding.author || pre.hash() != v2.pre_context {
-        return Err(missing());
+    if signer.fingerprint() != binding.author {
+        return Err(authored_missing("local append author differs from signer"));
+    }
+    if pre.hash() != v2.pre_context {
+        return Err(authored_missing("local append pre-context differs"));
     }
     let previous = if entry.skeleton.seq == 1 {
         Descriptor::empty(binding)
@@ -783,10 +794,15 @@ pub(super) fn prepare(
         let id = read
             .sparse_author(&binding.author, binding.scope)?
             .and_then(|state| state.committed)
-            .ok_or_else(missing)?;
-        let head = read.history_head(&id)?.ok_or_else(missing)?;
-        if head.binding != binding || head.root.leaves + 1 != entry.skeleton.seq {
-            return Err(missing());
+            .ok_or_else(|| authored_missing("local append committed head missing"))?;
+        let head = read
+            .history_head(&id)?
+            .ok_or_else(|| authored_missing("local append head record missing"))?;
+        if head.binding != binding {
+            return Err(authored_missing("local append head binding differs"));
+        }
+        if head.root.leaves + 1 != entry.skeleton.seq {
+            return Err(authored_missing("local append sequence differs from head"));
         }
         head.root
     };
@@ -827,13 +843,18 @@ pub(super) fn prepare(
                 }
             }
             LocalTreeStep::Complete(root) => break root,
-            LocalTreeStep::MissingContext | LocalTreeStep::MissingRange => return Err(missing()),
+            LocalTreeStep::MissingContext => {
+                return Err(authored_missing("local append tree context missing"))
+            }
+            LocalTreeStep::MissingRange => {
+                return Err(authored_missing("local append tree range missing"))
+            }
             LocalTreeStep::Yielded => {
                 return Err(Error::SizeLimitExceeded("local append work quota"))
             }
         }
     };
-    let post = post.ok_or_else(missing)?;
+    let post = post.ok_or_else(|| authored_missing("local append post-context missing"))?;
     let source = Source {
         read,
         pre: &pre,
@@ -846,7 +867,11 @@ pub(super) fn prepare(
     let head = budget.verify_head(&signed, &signer.public_key())?;
     let mut siblings = Vec::new();
     for range in inclusion_ranges(entry.skeleton.seq, root.leaves)? {
-        siblings.push(budget.range(&source, binding, range)?.ok_or_else(missing)?);
+        siblings.push(
+            budget
+                .range(&source, binding, range)?
+                .ok_or_else(|| authored_missing("local inclusion sibling missing"))?,
+        );
     }
     let mut inclusion = InclusionVerifier::new(
         head.clone(),
@@ -861,7 +886,9 @@ pub(super) fn prepare(
         match budget.inclusion(&mut inclusion, &source)? {
             HistoryStep::Complete(value) => break value,
             HistoryStep::Progress(context) => budget.check_context(&source, &context)?,
-            HistoryStep::MissingContext(_) => return Err(missing()),
+            HistoryStep::MissingContext(_) => {
+                return Err(authored_missing("local inclusion context missing"))
+            }
             HistoryStep::Yielded => {
                 return Err(Error::SizeLimitExceeded("local inclusion work quota"))
             }
@@ -869,7 +896,11 @@ pub(super) fn prepare(
     };
     let mut nodes = Vec::new();
     for range in consistency_ranges(previous.leaves, root.leaves)? {
-        nodes.push(budget.range(&source, binding, range)?.ok_or_else(missing)?);
+        nodes.push(
+            budget
+                .range(&source, binding, range)?
+                .ok_or_else(|| authored_missing("local consistency range missing"))?,
+        );
     }
     let mut proof = ConsistencyVerifier::new(
         head.clone(),
@@ -884,7 +915,9 @@ pub(super) fn prepare(
         match budget.consistency(&mut proof, &source)? {
             HistoryStep::Complete(value) => break value,
             HistoryStep::Progress(context) => budget.check_context(&source, &context)?,
-            HistoryStep::MissingContext(_) => return Err(missing()),
+            HistoryStep::MissingContext(_) => {
+                return Err(authored_missing("local consistency context missing"))
+            }
             HistoryStep::Yielded => {
                 return Err(Error::SizeLimitExceeded("local consistency work quota"))
             }
