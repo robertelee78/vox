@@ -508,12 +508,9 @@ impl ChannelState {
                 }
             }
         }
-        // What this node knows of the author's controls, whatever committed head proved it.
-        // Coverage from 1 matters only while nothing of the author is admitted here
-        // (`controls_first`); once positions are published, each adds its own interval.
-        if row.walked.is_empty() {
-            row.controls_covered = read.history_controls_covered(&author)?;
-        }
+        // Late holders also serve verified control coverage to newer members.
+        // Keep it current even after the first position is admitted.
+        row.controls_covered = read.history_controls_covered(&author)?;
         // The author's controls: read whole once, then only the positions a commit touched
         // (a new control source touches its own position); none is ever removed.
         if old.is_none() {
@@ -540,17 +537,24 @@ impl ChannelState {
                 }
             }
         }
-        // Control intervals it answers under its committed head: the run of headers from 1,
-        // from which the serving walk rebuilds the head's whole tree. Coverage verified without
-        // those headers is kept per author and names no head to answer under.
-        let whole = row
-            .proof
-            .0
-            .first()
-            .filter(|&&(a, _)| a == 1)
-            .map_or(0, |&(_, b)| b.min(size));
-        let controls = if whole > 0 {
-            vec![(1, whole)]
+        // A full run of headers suffices. Beyond it the serving walk can collapse
+        // content using verified blocks, but needs a published header for each
+        // control. Coverage enumerates those controls before admission. They are
+        // admitted in order: each needs every earlier control of its author.
+        let whole = (row.proof.absent_from(1) - 1).min(size);
+        let covered = row.controls_covered.min(size);
+        let through = if covered > whole {
+            let admitted = row
+                .control_positions
+                .partition_point(|&seq| seq <= covered && row.proof.contains(seq));
+            row.control_positions
+                .get(admitted)
+                .map_or(covered, |&seq| covered.min(seq - 1))
+        } else {
+            whole
+        };
+        let controls = if through > 0 {
+            vec![(1, through)]
         } else {
             Vec::new()
         };
