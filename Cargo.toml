@@ -7,7 +7,7 @@ resolver = "2"
 members = ["crates/vox-core", "crates/vox-tui", "crates/vox-agentcomms", "crates/vox-ffi", "crates/vox-text", "crates/vox-theme", "crates/vox-sockdrops"]
 # Test apparatus only (V210-55, #242): built on its own by the proofs that need it, never a member,
 # never linked into vox.
-exclude = ["crates/vox-test-interpose", "vendor/redb"]
+exclude = ["crates/vox-test-interpose", "vendor/redb", "vendor/cipher"]
 
 [workspace.package]
 version = "0.5.0"
@@ -226,6 +226,9 @@ lto = "thin"
 # answer"). The copy asks with `IP_PKTINFO`, which XNU honours. One hunk in `src/unix.rs`, marked
 # "Vox:"; still so in quinn-udp 0.6.3 and upstream main.
 [patch.crates-io]
+# Wipe partial blocks before returning plaintext. Upstream cipher-0.5.2.crate SHA-256:
+# e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c
+cipher = { path = "vendor/cipher" }
 quinn-udp = { path = "vendor/quinn-udp" }
 # Native failures fence writes while immutable MVCC reads remain available for exact
 # live-snapshot recovery onto a fresh inode (ADR-038 S8).
