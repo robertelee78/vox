@@ -751,7 +751,10 @@ impl Node {
                     Saved::Governance(governance_save::Saved::StartupCleanup { blocks_current }),
                 ) => {
                     if blocks_current {
-                        prepared.progressed("cleaning up its earlier saved form", now.get());
+                        // This bounded cleanup committed. Yield to the other rooms,
+                        // but don't wait for unrelated traffic or a tick to resume it.
+                        prepared.progressed(stage_wait(Stage::Startup), now.get());
+                        prepared.legacy_cleanup_due = Some(std::time::Instant::now());
                         return Ok(false);
                     }
                     prepared.save.stage = Stage::Receiver;
