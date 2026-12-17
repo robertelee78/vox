@@ -1,20 +1,19 @@
 //! ADR-057 H-9 (#1626) — **the app says truthfully how messages reach a closed phone** (IO-5,
-//! IO-10, IO-12; PRD-001 R11; S6 and S10 of `docs/design/ios-app-screens.md`): one leg of the
+//! IO-10, IO-12; PRD-001 R11; S6, S8 and S10 of `docs/design/ios-app-screens.md`): one leg of the
 //! iPhone app's journey, after H-7's, in the room H-7 joined, which holds only the phone and one
 //! scratch `vox daemon` built from the same commit.
 //!
 //! What must hold, each a claim with its own assertion:
 //!
-//! 1. **One short general statement** says how messages reach this phone: the room screen shows
-//!    it in the decider's words ([`R25`], ADR-057 Amendment 2 (a) 1), pinned here: a ruling, not
-//!    the app's constant, so a wrong word in the app is red.
+//! 1. **Room Details, not the conversation**, shows how messages reach this phone in the
+//!    decider's words ([`R25`], ADR-057 Amendment 2 (a) 1).
 //! 2. **No room claims a member that stays on**: on the room screen and on Rooms no element but
 //!    that statement, and none that a person wrote (a message, its author's alias), speaks of a
 //!    member or node that stays on (or is always on).
 //! 3. **A post no member holds is shown as held here only**: with the daemon stopped (its PID,
 //!    started by H-7's leg), the phone's post shows in the room with the words under it that
-//!    `vox-text` gives a message no other node holds ([`ONLY_HERE`]) and no read receipt; the
-//!    statement is on the screen as it shows. Read receipts of earlier posts are the product's
+//!    `vox-text` gives a message no other node holds ([`ONLY_HERE`]) and no read receipt.
+//!    Read receipts of earlier posts are the product's
 //!    (ADR-028 RR-1, R-6) and not judged here.
 //! 4. **You says it too** (S10): the same statement, in the same words.
 //! 5. **The post arrives once the members overlap**: the daemon started again, its own
@@ -28,8 +27,8 @@
 //! (its messages, its rows, its version, the post's footer), is PRODUCT. A screen or footer not
 //! shown within [`TIMEOUT`] with the app running is CANNOT MEASURE (ADR-018 §6).
 //!
-//! Mutants, each run once, each red PRODUCT on its claim's assertion: (1) the room screen does not
-//! show the statement; (1) one word of the app's statement changed; (2) the room screen says its
+//! Mutants: (1) the conversation shows the statement or Room Details omits it;
+//! (1) one word of the app's statement changed; (2) the room screen says its
 //! member stays on; (3) this node's posts show a read receipt whether or not one was received;
 //! (4) You does not show the statement.
 
@@ -79,9 +78,14 @@ pub fn a_post_waits_for_a_member_and_the_app_says_how(
     let shown = screen(app, "(1) the room screen", |s| {
         s.iter().any(|e| e.id.starts_with("message-"))
     });
-    says_how(&shown, words, "(1) the room screen");
-    claims_no_member_stays_on(&shown, "(2) the room screen");
-    eprintln!("(1, 2) the room screen says {words:?} and claims no member that stays on");
+    check_chat(&shown);
+    app.tap("room-title", "(1) Room Details");
+    let details = screen(app, "(1) Room Details", |s| {
+        s.iter().any(|e| e.id.starts_with("details-member-"))
+    });
+    says_how(&details, words, "(1) Room Details");
+    app.act("back");
+    app.see("composer-field", "(1) back to chat");
 
     // (3) The daemon stopped, by its PID; the phone posts.
     drop(process);
@@ -126,8 +130,7 @@ pub fn a_post_waits_for_a_member_and_the_app_says_how(
         "PRODUCT (3): the phone's post, held by no other node, says {under:?} under it, not \
          {ONLY_HERE:?}"
     );
-    says_how(&shown, words, "(1) the room screen after the post");
-    claims_no_member_stays_on(&shown, "(2) the room screen after the post");
+    check_chat(&shown);
     eprintln!("(3) the phone's post, no other node holding it, says {under:?} and no receipt");
 
     // (2) Rooms, with the room's row.
@@ -228,6 +231,14 @@ pub(super) fn screen(
         );
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+fn check_chat(shown: &[Shown]) {
+    assert!(
+        !shown.iter().any(|e| e.id == STATEMENT || e.label == R25),
+        "PRODUCT (1): the delivery explanation takes up space in chat"
+    );
+    claims_no_member_stays_on(shown, "(2) the room screen");
 }
 
 /// The screen shows the statement, in the decider's words.

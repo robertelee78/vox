@@ -1,4 +1,4 @@
-// How messages reach this phone (ADR-057 H-9; IO-5, IO-10, IO-12; S6, S10): one short general
+// How messages reach this phone (ADR-057 H-9; IO-5, IO-10, IO-12; S8, S10): one short general
 // statement, the decider's words (ADR-057 Amendment 2 (a) 1), the same wherever it is shown. Vox
 // keeps no messages on a service and runs nothing while closed; a message is held by a member's
 // node that stayed on and is caught up when Vox is opened, or waits until members overlap. No room
