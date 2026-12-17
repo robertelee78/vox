@@ -4989,10 +4989,9 @@ async fn exchange<'a>(
     // the record of the author moved meanwhile (another connection's refill of the same package
     // committed, an admission of the same positions; the record read again above when it still
     // owed what the store no longer does), or the asked body is `owned` by another admission,
-    // or the coverage need asked for is `met` by what the store already held (`covered`): the
-    // record stops reading an author's coverage once it has admitted positions
-    // (`held_history`), so a need registered after the answer that met it is planned once
-    // more; `Frontier::covered` above met it, and no plan asks it again.
+    // or the coverage need asked for is `met` by what the store already held (`covered`):
+    // the plan's snapshot can predate the commit that met it. `Frontier::covered` above
+    // met it, and no plan asks it again.
     let gave = resume
         || !handing.is_empty()
         || checked.brought
