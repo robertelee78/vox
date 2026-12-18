@@ -21616,6 +21616,13 @@ impl Node {
             .collect();
         report.leaving = view.leaving.clone();
         for room in &view.open_channels {
+            let snapshot = self
+                .serving
+                .room(&room.channel_id)
+                .and_then(|open| open.snapshot.upgrade())
+                .and_then(|cell| cell.current())
+                .filter(|snapshot| snapshot.epoch() == room.epoch);
+            let history = snapshot.as_ref().and_then(|snapshot| snapshot.history());
             let mut members: Vec<_> = room
                 .members
                 .iter()
@@ -21628,6 +21635,13 @@ impl Node {
                         id: *m,
                         me: Some(*m) == me,
                         trusted: trusted.contains(m),
+                        inbound_consent: room
+                            .projection_failure
+                            .is_none()
+                            .then(|| room.consenting.binary_search(m).is_ok()),
+                        controls: history
+                            .and_then(|held| held.author(m))
+                            .map(|row| row.control_progress()),
                         connected: connected.contains(m),
                         daemon_answered: crate::node::status::SyncBook::daemon_answered(
                             &self.sync_book,
@@ -21694,6 +21708,7 @@ impl Node {
                 entries: summary.map_or(0, |c| c.entries),
                 log_entries: summary.map_or(0, |c| c.log_entries),
                 own_feed_through: room.own_feed_through,
+                history_waits: self.history_frontier.history_waits(&room.channel_id),
                 members,
             });
         }

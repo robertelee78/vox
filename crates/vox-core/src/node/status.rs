@@ -163,6 +163,10 @@ pub struct MemberStatus {
     pub me: bool,
     /// Whether this node's keyring trusts it.
     pub trusted: bool,
+    /// Whether this member's grant to us is observed. Unknown while the projection is stale.
+    pub inbound_consent: Option<bool>,
+    /// Local progress through this author's control history, when a snapshot exists.
+    pub controls: Option<ControlProgress>,
     /// Whether this node has a live connection to it now.
     pub connected: bool,
     /// The latest failed dial received the daemon's uniform node-unavailable refusal.
@@ -243,6 +247,30 @@ pub struct PreparingRoom {
     pub waiting: Option<(String, u64)>,
 }
 
+/// Progress within the verified control interval beginning at position one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlProgress {
+    /// Last position covered, including stretches with no controls.
+    pub through: u64,
+    /// How many controls the interval contains.
+    pub known: usize,
+    /// How many of those controls have a published header.
+    pub admitted: usize,
+    /// Earliest enumerated control in the interval without a published header.
+    pub next: Option<u64>,
+}
+
+/// One outstanding history dependency, not necessarily the only one blocking a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryWait {
+    /// Whose history is needed, including a possible former member.
+    pub author: Digest32,
+    /// What the reader is waiting for, without entry contents or hashes.
+    pub kind: &'static str,
+    /// The feed position or interval in the request.
+    pub range: (u64, u64),
+}
+
 /// One open room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomStatus {
@@ -297,6 +325,8 @@ pub struct RoomStatus {
     pub log_entries: u64,
     /// Last contiguous authenticated position in this node's own room feed.
     pub own_feed_through: u64,
+    /// One example per type of outstanding history dependency, not an exhaustive list.
+    pub history_waits: Vec<HistoryWait>,
     /// Its members.
     pub members: Vec<MemberStatus>,
 }
@@ -1757,6 +1787,15 @@ pub struct PrekeyNote {
 pub type SharedSyncBook = Arc<Mutex<SyncBook>>;
 
 impl SyncBook {
+    /// Node-wide dial attempts and this room's exchange counters, without opening a port.
+    #[must_use]
+    pub fn peer_activity(&self, room: Digest32, peer: Digest32) -> (u64, Option<&PortCounters>) {
+        (
+            self.ladders.get(&peer).copied().unwrap_or_default(),
+            self.ports.get(&(room, peer)),
+        )
+    }
+
     pub(crate) fn daemon_answered(book: &SharedSyncBook, room: Digest32, peer: Digest32) -> bool {
         book.lock()
             .unwrap_or_else(PoisonError::into_inner)

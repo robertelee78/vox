@@ -1896,6 +1896,53 @@ pub(crate) struct Frontier {
 }
 
 impl Frontier {
+    /// Seek once per kind, without scanning all waiting entries or retaining signed heads.
+    pub(crate) fn history_waits(&self, room: &Digest32) -> Vec<crate::node::status::HistoryWait> {
+        let inner = lock(&self.inner);
+        let Some(needs) = inner.needs.get(room) else {
+            return Vec::new();
+        };
+        let mut waits = Vec::new();
+        let author = [0; 32];
+        for start in [
+            Need::Position { author, seq: 0 },
+            Need::Controls {
+                author,
+                lo: 0,
+                hi: 0,
+            },
+            Need::Head { author, size: 0 },
+            Need::Fork { author, at: 0 },
+            Need::Unmatched {
+                author,
+                seq: 0,
+                hash: [0; 32],
+            },
+        ] {
+            let Some((need, _)) = needs.range(start..).next() else {
+                break;
+            };
+            if std::mem::discriminant(need) != std::mem::discriminant(&start) {
+                continue;
+            }
+            let (author, kind, range) = match *need {
+                Need::Position { author, seq } => {
+                    (author, "entry, proof or context at", (seq, seq))
+                }
+                Need::Controls { author, lo, hi } => (author, "control history", (lo, hi)),
+                Need::Head { author, size } => (author, "a newer head beyond", (size, size)),
+                Need::Fork { author, at } => (author, "fork proof at or before", (at, at)),
+                Need::Unmatched { author, seq, .. } => (author, "conflicting history", (seq, seq)),
+            };
+            waits.push(crate::node::status::HistoryWait {
+                author,
+                kind,
+                range,
+            });
+        }
+        waits
+    }
+
     fn change(&self) {
         self.changed.send_modify(|at| *at = at.wrapping_add(1));
     }
