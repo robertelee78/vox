@@ -352,6 +352,30 @@ impl Read<'_> {
             hash,
         )
     }
+    /// A sparse body can expire before its effect is visible in the DAG. Resolve only
+    /// the committed log row selected by retention, never a provisional replacement.
+    pub(crate) fn retention_entry(&self, hash: &Digest32, log: u64) -> Result<Entry> {
+        let source = self.source();
+        let roots = self.directory.active;
+        let at = source
+            .find(self.sek, self.channel, roots.hash, &hashed(hash))?
+            .ok_or(invalid("pruned entry missing"))?;
+        if at.log != log {
+            return Err(invalid("retention log locator differs"));
+        }
+        let entry = indexed_entry(
+            &source,
+            self.sek,
+            self.channel,
+            roots,
+            SegmentKind::LogDb,
+            at,
+        )?;
+        if entry.entry_hash() != *hash {
+            return Err(invalid("retention entry hash differs"));
+        }
+        Ok(entry)
+    }
     pub(crate) fn retention_due(
         &self,
         now: u64,

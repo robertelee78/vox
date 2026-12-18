@@ -704,10 +704,7 @@ impl ChannelState {
                 let mut due = Vec::new();
                 let mut bytes = 0usize;
                 for (hash, tracked) in selected {
-                    let entry = self
-                        .dag
-                        .get_by_hash(&read, &hash)?
-                        .ok_or(Error::MalformedAtRest("pruned entry missing"))?;
+                    let entry = read.retention_entry(&hash, tracked.log_id)?;
                     let size = entry.payload.as_ref().map_or(0, Vec::len);
                     if !due.is_empty()
                         && bytes.saturating_add(size) > entry_store::DUE_PAYLOAD_BYTES
