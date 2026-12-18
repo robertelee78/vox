@@ -4135,11 +4135,11 @@ fn controls_first(
             hi: size,
         })?
     } else {
+        // Body runs are paged; proof runs list only the newest MAX_HAVE_RUNS.
+        // A body offer already names a validated position. Requiring it again in
+        // the short proof list strands the oldest controls of a sparse author.
         let mut eligible = row.control_positions().iter().copied().filter(|&seq| {
-            seq <= size
-                && owed.from(seq) == seq
-                && run_of(&held.bodies, seq).is_some()
-                && covers(&held.proof, seq, seq)
+            seq <= size && owed.from(seq) == seq && run_of(&held.bodies, seq).is_some()
         });
         let first = eligible.next()?;
         let seq = std::iter::once(first)
@@ -4403,7 +4403,9 @@ fn choose(
                 // Exactly the position: its entry, and the receipt of the position below it
                 // that leads every Range answer (server.rs), which is all a need for it is.
                 // Pages are for the walk's debt (step 3).
-                None if covers(&held.proof, hi, hi) => RangeWant::Entries { lo: hi, hi },
+                None if covers(&held.proof, hi, hi) || covers(&held.bodies, hi, hi) => {
+                    RangeWant::Entries { lo: hi, hi }
+                }
                 None => continue,
             };
             let ask = Ask {
@@ -4543,9 +4545,9 @@ fn choose(
                 debts.reverse();
             }
             let owed = owed(&author, prefer);
-            // A position the peer serves: inside its body runs and its proof runs.
-            let pick =
-                |seq: u64| run_of(&held.bodies, seq).filter(|_| covers(&held.proof, seq, seq));
+            // As in controls_first, older body pages can outlive the proof listing.
+            // A correction withdrawing a proof withdraws its body too (AuthorHave::without).
+            let pick = |seq: u64| run_of(&held.bodies, seq);
             let span = MAX_PAGE_ENTRIES as u64 - 1;
             for (from, to) in debts {
                 let page = if newest {
