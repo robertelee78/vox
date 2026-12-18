@@ -85,7 +85,13 @@ final class Phone: ObservableObject {
     /// while the phone is unlocked (`VoxNodeProfile.prepare`).
     let dataDir: URL
     /// The node, while it is open. Read by extensions of this owner only; set only here.
-    private(set) var node: VoxNode?
+    private(set) var node: VoxNode? {
+        didSet {
+            networkObserver?.cancel()
+            networkObserver = node.map { VoxNetworkObserver.start(node: $0) }
+        }
+    }
+    private var networkObserver: VoxNetworkObserver?
     private var queue: Task<Void, Never>?
     private var wasShowingMade = false
 
@@ -169,8 +175,6 @@ final class Phone: ObservableObject {
         generation += 1
         fingerprint = node.fingerprint()
         node.subscribe(listener: Heard(phone: self))
-        // H-2 (IO-4): `VoxNetworkObserver.start(node: node)` is to start here once it is on the
-        // integration branch, and be cancelled in `stop()` before `node.stop()`.
         refresh()
         hear(node)
         phase = .open

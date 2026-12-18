@@ -24,6 +24,7 @@
 		B0000000000000000000B001 /* vox_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B001 /* vox_ffi.swift */; };
 		B0000000000000000000B002 /* VoxFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B002 /* VoxFFI.xcframework */; };
 		B0000000000000000000B003 /* VoxNodeProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B003 /* VoxNodeProfile.swift */; };
+		B0000000000000000000B004 /* VoxNetworkObserver.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B004 /* VoxNetworkObserver.swift */; };
 		B0000000000000000000B005 /* VoxTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B007 /* VoxTokens.swift */; };
 		B0000000000000000000B006 /* VoxTokens.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000B008 /* VoxTokens.xcassets */; };
 /* End PBXBuildFile section */
@@ -49,6 +50,7 @@
 		F0000000000000000000B001 /* vox_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = vox_ffi.swift; path = swift/vox_ffi.swift; sourceTree = VOX_FFI_DIR; };
 		F0000000000000000000B002 /* VoxFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = VoxFFI.xcframework; path = VoxFFI.xcframework; sourceTree = VOX_FFI_DIR; };
 		F0000000000000000000B003 /* VoxNodeProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VoxNodeProfile.swift; path = swift/VoxNodeProfile.swift; sourceTree = VOX_FFI_DIR; };
+		F0000000000000000000B004 /* VoxNetworkObserver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VoxNetworkObserver.swift; path = swift/VoxNetworkObserver.swift; sourceTree = VOX_FFI_DIR; };
 		F0000000000000000000B005 /* Vox.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Vox.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F0000000000000000000B006 /* VoxPhoneProofs.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = VoxPhoneProofs.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		F0000000000000000000B007 /* VoxTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = VoxTokens.swift; path = ../../target/theme/VoxTokens.swift; sourceTree = SOURCE_ROOT; };
@@ -110,6 +112,7 @@
 			children = (
 				F0000000000000000000B001 /* vox_ffi.swift */,
 				F0000000000000000000B003 /* VoxNodeProfile.swift */,
+				F0000000000000000000B004 /* VoxNetworkObserver.swift */,
 				F0000000000000000000B002 /* VoxFFI.xcframework */,
 			);
 			name = VoxFFI;
@@ -273,6 +276,7 @@
 			files = (
 				B0000000000000000000B001 /* vox_ffi.swift in Sources */,
 				B0000000000000000000B003 /* VoxNodeProfile.swift in Sources */,
+				B0000000000000000000B004 /* VoxNetworkObserver.swift in Sources */,
 				B0000000000000000000B005 /* VoxTokens.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
