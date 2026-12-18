@@ -266,13 +266,20 @@ async fn locked<T: Send + 'static>(
     .map_err(|_| Error::Unreachable("private Session step stopped"))?
 }
 
-/// What tells a connection's teller its last decision may no longer stand: the room's
-/// permission-change serial (`Frontier::private_permission`: membership, removal, standing,
-/// keyring Drive holders, this node's own floors, an author's Session controls becoming
-/// current, a completed preparation) and the private permission generation the room's last
-/// publication read (every committed Session floor or floor source,
-/// `RoomSnapshot::private_permission`).
-pub(super) type Serial = (u64, Option<u64>);
+/// A real permission change invalidates the walk. Public control readiness also
+/// wakes waiters and rechecks announcements, but cannot grant access on its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Serial {
+    pub(super) permission: u64,
+    pub(super) stored: Option<u64>,
+    pub(super) readiness: u64,
+}
+
+impl Serial {
+    fn same_permissions(self, other: Self) -> bool {
+        self.stored.is_some() && self.stored == other.stored && self.permission == other.permission
+    }
+}
 
 /// The one fact a waiting walk waits for, named by the look that could not decide without it;
 /// another serial ends every wait. Each keeps the publication it compares against, so an
@@ -284,7 +291,7 @@ enum Wait {
     /// decide: the step that ends a refresh commits and publishes the room.
     Room(Arc<RoomSnapshot>),
     /// A permission fact of `author`'s records is not here: its Session controls current (an
-    /// event, raised as permission news by the step that makes them current), a floor source
+    /// event, raised by the step that makes them current), a floor source
     /// (the floor generation), or a fact its own next entries bring (that author's held history
     /// moving; untouched authors' rows are shared between publications). A new private record
     /// (another tip than this one) resumes it too, as before this wait was named.
@@ -309,6 +316,15 @@ struct Pass {
     floor: u64,
 }
 
+/// Search bounds, never authority. With unchanged permissions there is nothing
+/// to announce between the last candidate and `upper`. Recheck the candidate
+/// itself on readiness: it may have expired or the peer may need a fresh tell.
+struct Walked {
+    serial: Serial,
+    upper: u64,
+    candidate: Option<u64>,
+}
+
 /// An anchor a pass found, to tell: the donor-local cursor, the authority its native decision
 /// ran under (the Have's write is fenced on it) and the serial of that pass.
 pub(super) struct Tell {
@@ -325,8 +341,7 @@ pub(super) struct Tell {
 #[derive(Default)]
 pub(super) struct Telling {
     pass: Option<Pass>,
-    /// The last finished pass: positions below this bound were walked under this serial.
-    walked: Option<(Serial, u64)>,
+    walked: Option<Walked>,
     /// News came while a pass ran: decide after it whether another is due.
     dirty: bool,
     /// The anchor last told and the serial of the pass that found it.
@@ -368,9 +383,9 @@ impl Telling {
     /// starts and restarts nothing. A waiting walk moves again only at its fact's own event
     /// (`Wait`) or another serial. A running pass goes on (a change is coalesced, `dirty`).
     /// Under an unchanged serial only arrivals above the last pass's bound are walked
-    /// (positions below it were walked under the same permission facts); a changed serial
-    /// walks again from the newest record down, and an anchor found under the old one is
-    /// decided again rather than written. A room with no private record walks nothing.
+    /// (positions below it were walked under the same permission facts). A peer
+    /// that was told an anchor may have been refused during refresh: check and
+    /// announce it again on readiness. A peer with no anchor has nothing to retry.
     pub(super) fn news(&mut self, tip: &Cursor, serial: Serial, snapshot: &Arc<RoomSnapshot>) {
         if let Some((at, wait)) = &self.waiting {
             let ended = *at != serial
@@ -400,22 +415,26 @@ impl Telling {
         self.dirty = false;
         // No private record was ever stored here: nothing to walk, no native step.
         if tip.after == 0 {
-            self.walked = Some((serial, upper));
+            self.walked = None;
             return;
         }
-        let floor = match &self.walked {
-            Some((walked, bound)) if *walked == serial => {
-                if upper <= *bound {
+        let (before, floor) = match &self.walked {
+            Some(old) if old.serial == serial || old.serial.same_permissions(serial) => {
+                if upper > old.upper {
+                    (upper, old.upper.saturating_sub(1))
+                } else if old.serial != serial {
+                    let Some(at) = old.candidate else { return };
+                    (at.saturating_add(1).min(upper), 0)
+                } else {
                     return;
                 }
-                bound.saturating_sub(1)
             }
-            _ => 0,
+            _ => (upper, 0),
         };
         self.pass = Some(Pass {
             serial,
             upper,
-            before: upper,
+            before,
             floor,
         });
     }
@@ -504,12 +523,24 @@ impl Telling {
             }
             Ok(Quantum::Exhausted) => {
                 completed();
-                self.finish();
+                // Exhausting new arrivals leaves the earlier candidate in place.
+                // If readiness changed too, recheck it before finishing the pass.
+                match self.walked.as_ref().filter(|_| pass.floor != 0) {
+                    Some(Walked {
+                        candidate: Some(at),
+                        serial,
+                        ..
+                    }) if *serial != pass.serial => {
+                        pass.before = at.saturating_add(1);
+                        pass.floor = 0;
+                    }
+                    old => self.finish(old.and_then(|walk| walk.candidate)),
+                }
             }
             Ok(Quantum::Found(anchor, authority)) => {
                 completed();
                 let serial = pass.serial;
-                self.finish();
+                self.finish(Some(anchor.after));
                 if self.told.as_ref() != Some(&(anchor.clone(), serial)) {
                     return Ok(Some(Tell {
                         anchor,
@@ -533,9 +564,13 @@ impl Telling {
         self.told = Some((tell.anchor, tell.serial));
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, candidate: Option<u64>) {
         if let Some(pass) = self.pass.take() {
-            self.walked = Some((pass.serial, pass.upper));
+            self.walked = Some(Walked {
+                serial: pass.serial,
+                upper: pass.upper,
+                candidate,
+            });
         }
     }
 

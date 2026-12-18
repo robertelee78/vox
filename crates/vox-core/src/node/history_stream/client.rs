@@ -1290,7 +1290,7 @@ pub(crate) struct LocalResult {
     pub(crate) busy: bool,
     pub(crate) byte_pressure: Option<crate::node::history_budget::BytePressure>,
     /// An entry's operation made its author's controls current here, which they were not:
-    /// permission news for the room's tellers (`Flow::controls_ready`).
+    /// wake the room's private loops (`Flow::controls_ready`).
     pub(crate) controls_ready: bool,
     /// With a need: the other authors' controls (author, position) the stopped entry lacks
     /// too; it waits for each in turn (`pull::Frontier::settled`).

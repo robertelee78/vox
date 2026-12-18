@@ -292,8 +292,8 @@ impl PendingUpgrade {
         }
         // Every author's Session controls current here (`index_session_floors`, the same
         // predicate on the heads and flags captured with this step): an author whose controls
-        // are not is the fact this walk waits for, raised as permission news by the step that
-        // makes them current (`Work::Controls`, a control-effects admission).
+        // are not is the fact this walk waits for. An admission or `Work::Controls`
+        // wakes it when they become current.
         let read = self.index.read(store, sek, &self.room)?;
         for (author, head) in &self.heads {
             if !control_ready(&read, sek, &self.room, author, *head, self.controls_pending)? {

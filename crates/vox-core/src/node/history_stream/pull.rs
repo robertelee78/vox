@@ -1393,8 +1393,21 @@ pub(crate) struct PrivateSettled {
 #[derive(Default)]
 struct PrivateDebt {
     owed: BTreeMap<super::RequestId, PrivateOwed>,
-    news: HashMap<Digest32, (u64, u64)>,
+    news: HashMap<Digest32, PrivateNews>,
     settled: Vec<PrivateSettled>,
+}
+
+#[derive(Default)]
+struct PrivateNews {
+    revision: u64,
+    permission: u64,
+    readiness: u64,
+}
+
+enum PrivateChange {
+    Wake,
+    Permission,
+    ControlsReady,
 }
 
 /// What one live request asks: its author and its want. Whatever head it names, it asks the
@@ -2104,39 +2117,45 @@ impl Frontier {
         lock(&self.private)
             .news
             .get(&room)
-            .map_or(0, |(news, _)| *news)
+            .map_or(0, |news| news.revision)
     }
 
-    /// How many times `room`'s private news was a change of what this node may serve a peer
-    /// (`private_permission`): a connection's teller decides what it tells again at another.
-    pub(super) fn private_permission_serial(&self, room: Digest32) -> u64 {
-        lock(&self.private)
-            .news
-            .get(&room)
-            .map_or(0, |(_, permission)| *permission)
+    fn private_serial(&self, room: Digest32, stored: Option<u64>) -> super::private::Serial {
+        let private = lock(&self.private);
+        let news = private.news.get(&room);
+        super::private::Serial {
+            permission: news.map_or(0, |n| n.permission),
+            stored,
+            readiness: news.map_or(0, |n| n.readiness),
+        }
     }
 
     /// A local change that can make `room`'s old automatic private debt runnable, or a waiting
     /// private page admissible (a key, floor, opening, projection, trust or governance change):
     /// every loop of the room plans its private debt again.
     pub(crate) fn private_wake(&self, room: Digest32) {
-        self.private_news_raise(room, false);
+        self.private_news_raise(room, PrivateChange::Wake);
     }
 
-    /// `private_wake`, for a committed change of what this node may serve a peer (membership,
-    /// removal or standing, the keyring's Drive holders, Session floors, an author's Session
-    /// controls becoming current): its permission-change serial moves too, so every teller of
-    /// the room decides again what it tells. Raised only by the step that made the change.
+    /// A committed change in what a peer may receive invalidates every discovery walk.
     pub(crate) fn private_permission(&self, room: Digest32) {
-        self.private_news_raise(room, true);
+        self.private_news_raise(room, PrivateChange::Permission);
     }
 
-    fn private_news_raise(&self, room: Digest32, permission: bool) {
+    /// Even an ordinary chat post can bring a prefix back to the current head.
+    /// Wake both loops without treating that alone as a change to access.
+    pub(crate) fn private_controls_ready(&self, room: Digest32) {
+        self.private_news_raise(room, PrivateChange::ControlsReady);
+    }
+
+    fn private_news_raise(&self, room: Digest32, change: PrivateChange) {
         let mut private = lock(&self.private);
-        let (news, serial) = private.news.entry(room).or_default();
-        *news = news.wrapping_add(1);
-        if permission {
-            *serial = serial.wrapping_add(1);
+        let news = private.news.entry(room).or_default();
+        news.revision = news.revision.wrapping_add(1);
+        match change {
+            PrivateChange::Wake => {}
+            PrivateChange::Permission => news.permission = news.permission.wrapping_add(1),
+            PrivateChange::ControlsReady => news.readiness = news.readiness.wrapping_add(1),
         }
         drop(private);
         lock(&self.inner).quiet.remove(&room);
@@ -3323,10 +3342,9 @@ async fn tell(c: &Connection) -> Result<()> {
         // once at the first publication that can decide.
         let tip_now = tip.borrow_and_update().clone();
         let deciding = if c.serving.private().is_some() {
-            let serial = (
-                c.frontier.private_permission_serial(c.room),
-                snapshot.private_permission(),
-            );
+            let serial = c
+                .frontier
+                .private_serial(c.room, snapshot.private_permission());
             match snapshot.private_peer(&c.peer) {
                 Some(true) => {
                     telling.news(&tip_now, serial, &snapshot);
