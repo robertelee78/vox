@@ -208,6 +208,22 @@ impl HeldAuthor {
         self.controls_covered
     }
 
+    /// Within verified coverage, published controls form a prefix (`held_author`).
+    pub(crate) fn control_progress(&self) -> crate::node::status::ControlProgress {
+        let through = self.controls_covered.min(self.committed_size());
+        let known = self
+            .control_positions
+            .partition_point(|&seq| seq <= through);
+        let covered = &self.control_positions[..known];
+        let admitted = covered.partition_point(|&seq| self.proof.contains(seq));
+        crate::node::status::ControlProgress {
+            through,
+            known,
+            admitted,
+            next: covered.get(admitted).copied(),
+        }
+    }
+
     /// The positions of the author's controls that coverage enumerated, ascending.
     pub(crate) fn control_positions(&self) -> &[u64] {
         &self.control_positions

@@ -17,6 +17,7 @@ struct RoomDetails: View {
     @State private var failure: String?
     /// The member whose node card is open.
     @State private var card: Card?
+    @State private var showingSync = false
 
     private var name: String {
         let room = phone.rooms.first { $0.id == id }
@@ -30,6 +31,9 @@ struct RoomDetails: View {
                     Text("Retention · \(Retention.words(retention))")
                         .accessibilityIdentifier("details-retention")
                 }
+                Button("Sync details") { showingSync = true }
+                    .buttonStyle(VoxButtonStyle())
+                    .accessibilityIdentifier("details-sync")
                 Text("Members").eyebrow().secondaryText()
                 ForEach(members, id: \.fingerprint) { member in
                     if member.fingerprint == phone.fingerprint {
@@ -66,6 +70,10 @@ struct RoomDetails: View {
                        trust: Trust.of(inKeyring: !member.name.isEmpty,
                                        trustsYou: inbound.contains(member.fingerprint)),
                        changed: { await changed() })
+        }
+        .sheet(isPresented: $showingSync) {
+            RoomSyncDetails(phone: phone, room: id, members: members)
+                .id(phone.generation)
         }
         .refreshable { await read() }
     }

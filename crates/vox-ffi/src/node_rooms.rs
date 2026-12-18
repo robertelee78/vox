@@ -49,6 +49,25 @@ pub struct RoomDeparture {
     pub waiting: bool,
 }
 
+/// A room-only diagnostic snapshot. Only the fingerprint is for local name lookup;
+/// the shareable text is built from counters and fixed labels, never logs.
+#[derive(uniffi::Record)]
+pub struct RoomSyncMember {
+    pub fingerprint: String,
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct RoomSyncReport {
+    pub summary: String,
+    pub members: Vec<RoomSyncMember>,
+}
+
+fn position(value: Option<u64>) -> String {
+    value.map_or_else(|| "—".to_owned(), |n| n.to_string())
+}
+
 #[uniffi::export]
 impl VoxNode {
     /// Resolve what a person typed in an anchor field: `fingerprint@address`, checked as input
@@ -207,6 +226,116 @@ impl VoxNode {
         let node = self.node()?;
         self.on_node(async move { member_observation_of(&mut asking(&node)?, channel_id).await })
             .await
+    }
+
+    /// Local room progress for troubleshooting delivery. No network request or history fetch.
+    ///
+    /// # Errors
+    /// An invalid room, or a room or node that is not open.
+    pub async fn room_sync_report(&self, room: String) -> Result<RoomSyncReport, VoxError> {
+        use std::fmt::Write as _;
+
+        let id = digest(&room, "room id")?;
+        let node = self.node()?;
+        self.on_node(async move {
+            let report = node.status().await.map_err(|e| failed(e.to_string()))?;
+            let room = report
+                .rooms
+                .iter()
+                .find(|r| r.id == id)
+                .ok_or_else(|| failed("Room not open."))?;
+            let peers = || room.members.iter().filter(|m| !m.me);
+            let mut summary = format!(
+                "Vox {} · {} of {} peers connected\nMy feed: {} · Received key generations: {}\nGovernance revision: {}",
+                env!("CARGO_PKG_VERSION"),
+                peers().filter(|m| m.connected).count(),
+                peers().count(),
+                room.own_feed_through,
+                room.received_key_generations,
+                room.governance_revision
+            );
+            if room.trust_applying {
+                summary.push_str("\nApplying trust changes");
+            }
+            if room.key_packages_pending {
+                summary.push_str("\nProcessing key packages");
+            }
+            if room.render_backfill_pending {
+                summary.push_str("\nRendering saved messages");
+            }
+            for wait in &room.history_waits {
+                let who = if report.identity == Some(wait.author) {
+                    "this phone".to_owned()
+                } else {
+                    peers().position(|m| m.id == wait.author).map_or_else(
+                        || "another author".to_owned(),
+                        |i| format!("Peer {}", i + 1),
+                    )
+                };
+                let (first, last) = wait.range;
+                let _ = write!(summary, "\nWaiting on {who}: {} {first}", wait.kind);
+                if last != first {
+                    let _ = write!(summary, "–{last}");
+                }
+            }
+            let mut members = Vec::new();
+            for (i, member) in peers().enumerate() {
+                let path = report
+                    .peers
+                    .iter()
+                    .find(|p| p.id == member.id)
+                    .map_or(if member.connected { "connected" } else { "not connected" }, |p| p.path);
+                let consent = match member.inbound_consent {
+                    Some(true) => "consent observed",
+                    Some(false) => "consent not observed",
+                    None => "consent unavailable",
+                };
+                let (dials, activity) = {
+                    let book = node.sync_book().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (dials, port) = book.peer_activity(id, member.id);
+                    (dials, port.map(|p| (p.fetched_completed, p.fetched_empty, p.history_fetched, p.history_served, p.failed, p.last_failure_stands())))
+                };
+                let mut detail = format!("{path} · {consent}\nDials from this phone: {dials}");
+                if let Some((completed, empty, fetched, served, failed, standing)) = activity {
+                    let _ = write!(detail, "\nFetch rounds: {completed} completed, {empty} empty\nHistory updates: {fetched} saved, {served} served · {failed} failed rounds");
+                    if standing {
+                        detail.push_str("\nLast exchange failed");
+                    }
+                } else {
+                    detail.push_str("\nNo room exchanges recorded");
+                }
+                let _ = write!(
+                    detail,
+                    "\nAdvertised: {} · Verified prefix: {}\nLatest shown: {} · Receipt for mine: {}",
+                    position(member.advertised_through), position(member.verified_through),
+                    position(member.holds_through), position(member.held_through)
+                );
+                if let Some((end, span)) = member.live_window {
+                    let _ = write!(detail, "\nLive window through {end}: unfinished span {span}");
+                }
+                if let Some(c) = member.controls {
+                    let _ = write!(detail, "\nControls through {}: {} of {} admitted", c.through, c.admitted, c.known);
+                    if let Some(next) = c.next {
+                        let _ = write!(detail, " · Next needed: {next}");
+                    }
+                }
+                if room.frozen.contains(&member.id) {
+                    detail.push_str("\nHistory frozen");
+                }
+                if member.key_delivery_pending {
+                    detail.push_str("\nMy key delivery is pending");
+                }
+                if let Some(why) = member.not_shown {
+                    let _ = write!(detail, "\n{why}");
+                }
+                members.push(RoomSyncMember {
+                    fingerprint: b32_encode(&member.id),
+                    label: format!("Peer {}", i + 1),
+                    detail,
+                });
+            }
+            Ok(RoomSyncReport { summary, members })
+        }).await
     }
 
     /// Make `member` an admin of `room`, or (`admin` false) take it back; its creator only.
