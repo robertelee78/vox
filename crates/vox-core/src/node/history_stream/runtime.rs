@@ -72,7 +72,7 @@ pub(crate) struct Flow {
     pub(crate) rendered: bool,
     pub(crate) governance: bool,
     /// A control-effects step made an author's Session controls current (`LocalResult::
-    /// controls_ready`): its admission task raises permission news for the room's tellers.
+    /// controls_ready`): its admission task wakes the room's private loops.
     pub(crate) controls_ready: bool,
     /// Set at the durable/user-visible work edge and drained by the actor before it classifies
     /// the worker result. This survives any later cancellation, error or supersession.
