@@ -4161,8 +4161,8 @@ async fn receipt(c: &Connection) -> Result<bool> {
 /// an admission failing (the validator's order: a post waits for every earlier control of its
 /// author, governance/sparse.rs): for an author of whom nothing is admitted here, the control
 /// coverage of its history; then each control that coverage enumerated and that is neither
-/// admitted nor ready, in admission or waiting, as a page of its one position (the receipt of
-/// its predecessor leads it), one no live request asks (`asked`) first. Controls of different
+/// admitted nor ready, in admission or waiting, as a page of consecutive controls (one
+/// predecessor receipt leads the page). Prefer positions no live request asks. Controls of different
 /// authors then wait for one another here, in the frontier. Asked of this peer under the head
 /// [`under`] names.
 fn controls_first(
@@ -4185,15 +4185,36 @@ fn controls_first(
         // Body runs are paged; proof runs list only the newest MAX_HAVE_RUNS.
         // A body offer already names a validated position. Requiring it again in
         // the short proof list strands the oldest controls of a sparse author.
-        let mut eligible = row.control_positions().iter().copied().filter(|&seq| {
-            seq <= size && owed.from(seq) == seq && run_of(&held.bodies, seq).is_some()
+        let controls = row.control_positions();
+        let mut eligible = controls.iter().enumerate().filter_map(|(i, &seq)| {
+            if seq > size || owed.from(seq) != seq {
+                return None;
+            }
+            let (_, end) = run_of(&held.bodies, seq)?;
+            Some((i, seq, end))
         });
         let first = eligible.next()?;
-        let seq = std::iter::once(first)
+        let (i, lo, end) = std::iter::once(first)
             .chain(eligible)
-            .find(|&seq| !asked.is_some_and(|runs| runs.contains(seq)))
+            .find(|&(_, seq, _)| !asked.is_some_and(|runs| runs.contains(seq)))
             .unwrap_or(first);
-        RangeWant::Entries { lo: seq, hi: seq }
+        // Never widen across ordinary content, a hole in the offer, or another
+        // request. If all positions are in flight, keep the single-position retry.
+        let ceiling = end
+            .min(size)
+            .min(lo.saturating_add(MAX_PAGE_ENTRIES as u64 - 1));
+        let mut limit = owed.run_end(lo, ceiling);
+        if let Some(runs) = asked {
+            limit = limit.min(runs.present_from(lo).saturating_sub(1));
+        }
+        let mut hi = lo;
+        for &next in &controls[i + 1..] {
+            if next > limit || next != hi + 1 {
+                break;
+            }
+            hi = next;
+        }
+        RangeWant::Entries { lo, hi }
     };
     Some(Ask {
         author,
