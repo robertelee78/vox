@@ -55,7 +55,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// One notification for a Session waiting on this node (P1), replacing that Session's earlier
-    /// one: which Session, never what it asks (R-10). Clicking it opens that request.
+    /// one: which Session, never what it asks (R-10). Clicking it navigates to its reference;
+    /// it never arms a decision without the person selecting the displayed exact request.
     func postWaiting(room: String, roomName: String, node: String, session: String,
                      reference: String, label: String) {
         let content = UNMutableNotificationContent()

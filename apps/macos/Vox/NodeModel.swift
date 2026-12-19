@@ -868,9 +868,14 @@ final class NodeModel: ObservableObject {
     @Published var sessionAttachAsked = 0
     /// Asks the room on screen to send its draft urgent (⌘↩).
     @Published var urgentAsked = 0
-    /// The message selected in the timeline, and the one the composer replies to (⌘R): the one
-    /// the keyboard is on.
-    @Published var selectedMessage: String?
+    /// The row the timeline keyboard is on; a request is armed only from this exact row.
+    @Published var selectedMessage: String? {
+        didSet {
+            selectedRequest = highlightedSessionEntry?.request.map {
+                SelectedRequest(reference: $0.reference, occurrence: $0.occurrence)
+            }
+        }
+    }
     /// Every message selected in the timeline, for ⌘C (v0.4.1): the one above, and those ⌘-click,
     /// ⇧-click, ⇧↑/⇧↓ or a drag across rows added.
     @Published var selectedMessages: Set<String> = []
@@ -4957,11 +4962,6 @@ extension NodeModel {
                     && (selected?.occurrence == nil || entry.request?.occurrence == selected?.occurrence)
                     && !sessionEntries.contains(where: { $0.id == entry.id })
             }
-            if let selected, selected.occurrence == nil,
-               let shown = (sessionEntries + [selectedEarlierRequest].compactMap { $0 })
-                .compactMap(\.request).last(where: { $0.reference == selected.reference }) {
-                selectedRequest = SelectedRequest(reference: shown.reference, occurrence: shown.occurrence)
-            }
         } catch {
             guard currentContext() else { return }
             selectedEarlierRequest = nil
@@ -5067,24 +5067,34 @@ extension NodeModel {
         } while waitingScanDirty && !Task.isCancelled
     }
 
-    /// Open `room`, its Session `session` of `node`, and select its request `reference`, centred
-    /// (P1): where a notification and ⌘J land.
+    /// Navigate to a notification's reference without arming a decision. A reused reference
+    /// may locate a newer row; the person must select that displayed row before a shortcut.
     func openRequest(room: String, node: String, session: String, reference: String) async {
         await show(.room(room))
         showing = .session(node: node, id: session)
+        selectedMessage = nil
+        selectedMessages = []
         selectedRequest = SelectedRequest(reference: reference, occurrence: nil)
         if let s = shownSession, s.canDrive { await refreshSessionRequests(room: room, session: s) }
+    }
+
+    /// Resolve the highlighted row without rebuilding or sorting the timeline for menu state.
+    private var highlightedSessionEntry: FfiSessionEntry? {
+        guard showingSession, let row = selectedMessage, row.hasPrefix("entry-") else { return nil }
+        let id = row.dropFirst("entry-".count)
+        if let entry = sessionEntries.first(where: { $0.id == id }) { return entry }
+        return selectedEarlierRequest.flatMap { $0.id == id ? $0 : nil }
     }
 
     /// The approval selected in the Session on screen, open and this node's to answer: what
     /// ⌥⌘Y and ⌥⌘N act on (P1). Questions are answered by their options, not these keys.
     var selectedApproval: (session: FfiSession, room: String, reference: String, occurrence: String)? {
         guard let selected = selectedRequest, let occurrence = selected.occurrence,
+              let row = selectedMessage, selectedMessages.count == 1, selectedMessages.contains(row),
+              let entry = highlightedSessionEntry,
+              let r = entry.request,
+              r.reference == selected.reference, r.occurrence == occurrence,
               let s = shownSession, s.canDrive, s.open, let room = roomOnScreen,
-              let r = (sessionEntries + [selectedEarlierRequest].compactMap { $0 })
-                .compactMap(\.request).first(where: {
-                    $0.reference == selected.reference && $0.occurrence == occurrence
-                }),
               r.state == nil, !r.isQuestion else { return nil }
         return (s, room, r.reference, occurrence)
     }
