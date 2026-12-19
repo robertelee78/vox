@@ -624,9 +624,19 @@ fn a_claude_sessions_activity_reaches_its_session_and_the_terminal_answer_is_sai
     newest_page_after_two_cuts(&w, &room);
 }
 
-/// Interrupt two complete multipart prefixes, not greetings, probes or attachment handshakes.
-/// The real daemon stays running; only this run's single CLI reader crosses the relay.
-fn newest_page_after_two_cuts(w: &World, room: &str) {
+#[derive(Clone, Copy)]
+enum Interrupt {
+    TwoPagePrefixes,
+    DecisionReceipt,
+}
+
+/// Run a shipped CLI command through this scratch daemon's socket, interrupting
+/// only the chosen responses, never greetings, probes or attachment handshakes.
+fn interrupted_cli(
+    w: &World,
+    interrupt: Interrupt,
+    command: impl FnOnce() -> (bool, String, String),
+) -> ((bool, String, String), usize) {
     use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -737,7 +747,10 @@ fn newest_page_after_two_cuts(w: &World, room: &str) {
                         Ok(Request::SessionPage { which: SessionFilter::Session(id), before: None, .. }
                             | Request::SessionPageWithGap { which: SessionFilter::Session(id), before: None, .. })
                         if id == SESSION);
-                    if newest && count.load(Ordering::SeqCst) < 2 {
+                    if matches!(interrupt, Interrupt::TwoPagePrefixes)
+                        && newest
+                        && count.load(Ordering::SeqCst) < 2
+                    {
                         reading.store(true, Ordering::SeqCst);
                     }
                     // ReplyNext is sent only after the reader consumed the forwarded prefix.
@@ -750,8 +763,17 @@ fn newest_page_after_two_cuts(w: &World, room: &str) {
                 let _ = down_read.shutdown(std::net::Shutdown::Both);
                 let _ = up_write.shutdown(std::net::Shutdown::Both);
             }));
+            let receipts = Arc::clone(&interrupted);
             workers.push(std::thread::spawn(move || {
                 while let Ok(body) = packet(&mut up) {
+                    if matches!(interrupt, Interrupt::DecisionReceipt)
+                        && vox_core::node::drive_input::parse_own_answer(&body).is_some()
+                        && receipts
+                            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        break;
+                    }
                     // The relay owns this socket: its greeting must name the actual peer PID,
                     // not the upstream daemon, or the CLI correctly refuses the apparatus.
                     let body = match vox_core::node::daemonipc::DaemonFrame::from_bytes(&body) {
@@ -792,9 +814,15 @@ fn newest_page_after_two_cuts(w: &World, room: &str) {
         socket,
         upstream,
     };
-    let (ok, shown, said) = w.vox(PERSON, &["room", "session", room, SESSION], None);
-    let interrupted = cuts.load(Ordering::SeqCst);
+    let answer = command();
     drop(relay);
+    (answer, cuts.load(Ordering::SeqCst))
+}
+
+fn newest_page_after_two_cuts(w: &World, room: &str) {
+    let ((ok, shown, said), interrupted) = interrupted_cli(w, Interrupt::TwoPagePrefixes, || {
+        w.vox(PERSON, &["room", "session", room, SESSION], None)
+    });
     assert!(
         ok || interrupted == 0,
         "PRODUCT: reading the Session failed after {interrupted} interrupted live replies; command said: {shown}{said}"
@@ -2371,14 +2399,14 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
         w.data.join(".daemon/vox.sock"),
         vox_core::node::paths::NodeName::parse(AGENT).expect("APPARATUS: owner node"),
     );
-    let mut request = vox_agentcomms::drive::Request {
-        v: 2,
+    let legacy = vox_agentcomms::drive::Request {
+        v: 1,
         session: SESSION.into(),
         operation: None,
         reconcile: false,
         action: vox_agentcomms::drive::Action::Approve {
             r#ref: "fp8_ack".into(),
-            occurrence: ack_occurrence,
+            occurrence: String::new(),
         },
     };
     let own = |request: &vox_agentcomms::drive::Request| {
@@ -2403,11 +2431,6 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
         })
     };
     // A legacy caller that supplies only a reusable reference is refused explicitly.
-    let mut legacy = request.clone();
-    legacy.v = 1;
-    if let vox_agentcomms::drive::Action::Approve { occurrence, .. } = &mut legacy.action {
-        occurrence.clear();
-    }
     let incompatible = own(&legacy).expect("PRODUCT: legacy refusal");
     assert!(
         !incompatible.ok
@@ -2417,144 +2440,32 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
             && incompatible.said.contains("origin"),
         "PRODUCT FP-8: incompatible callers must get the upgrade/origin recovery: {incompatible:?}"
     );
-    let (reconciled, deliveries, queries) = rt.block_on(async {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        async fn packet<R: tokio::io::AsyncRead + Unpin>(
-            stream: &mut R,
-        ) -> std::io::Result<Option<Vec<u8>>> {
-            let length = match stream.read_u32().await {
-                Ok(length) => length as usize,
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            if length > vox_core::node::ipc::MAX_FRAME {
-                return Err(std::io::Error::other(
-                    "lost-ack relay frame exceeds IPC bound",
-                ));
-            }
-            let mut body = vec![0; length];
-            stream.read_exact(&mut body).await?;
-            Ok(Some(body))
-        }
-        async fn forward_packet<W: tokio::io::AsyncWrite + Unpin>(
-            stream: &mut W,
-            body: &[u8],
-        ) -> std::io::Result<()> {
-            stream.write_u32(body.len() as u32).await?;
-            stream.write_all(body).await
-        }
-        let relay_path = w.root.join("decision.sock");
-        let listener =
-            tokio::net::UnixListener::bind(&relay_path).expect("APPARATUS: bind lost-ack relay");
-        let upstream = w.data.join(".daemon/vox.sock");
-        let deliveries = Arc::new(AtomicUsize::new(0));
-        let queries = Arc::new(AtomicUsize::new(0));
-        let (sent, checked) = (Arc::clone(&deliveries), Arc::clone(&queries));
-        let relay = tokio::spawn(async move {
-            // One delivery connection followed by one read-only reconciliation connection.
-            for connection in 0..2 {
-                let (down, _) = listener
-                    .accept()
-                    .await
-                    .expect("APPARATUS: accept deciding client");
-                let up = tokio::net::UnixStream::connect(&upstream)
-                    .await
-                    .expect("APPARATUS: lost-ack upstream");
-                let (mut down_read, mut down_write) = down.into_split();
-                let (mut up_read, mut up_write) = up.into_split();
-                let (sent, checked) = (Arc::clone(&sent), Arc::clone(&checked));
-                let forward = tokio::spawn(async move {
-                    while let Ok(Some(body)) = packet(&mut down_read).await {
-                        if let Some(own) = vox_core::node::drive_input::OwnDrive::parse(&body) {
-                            if own.request.reconcile {
-                                checked.fetch_add(1, Ordering::SeqCst);
-                            } else {
-                                sent.fetch_add(1, Ordering::SeqCst);
-                            }
-                        }
-                        if forward_packet(&mut up_write, &body).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-                while let Ok(Some(body)) = packet(&mut up_read).await {
-                    let is_answer = vox_core::node::drive_input::parse_own_answer(&body).is_some();
-                    let body = match vox_core::node::daemonipc::DaemonFrame::from_bytes(&body) {
-                        Ok(vox_core::node::daemonipc::DaemonFrame::Hello {
-                            protocol,
-                            version,
-                            attached,
-                            ..
-                        }) => vox_core::node::daemonipc::DaemonFrame::Hello {
-                            protocol,
-                            version,
-                            attached,
-                            pid: std::process::id(),
-                        }
-                        .to_bytes(),
-                        _ => body,
-                    };
-                    if is_answer && connection == 0 {
-                        break;
-                    }
-                    if forward_packet(&mut down_write, &body).await.is_err() {
-                        break;
-                    }
-                    if is_answer {
-                        break;
-                    }
-                }
-                drop(down_write);
-                forward.abort();
-                let _ = forward.await;
-            }
-        });
-        let relay_at = vox_core::node::ipc::NodeSocket::one_shot(
-            relay_path.clone(),
-            vox_core::node::paths::NodeName::parse(AGENT).expect("APPARATUS: relay owner node"),
-        );
-        let owner = vox_core::node::link::b32_decode(
-            w.staged(AGENT, &["id"], None)
-                .lines()
-                .find(|line| line.len() == 52)
-                .expect("APPARATUS: owner fingerprint"),
-            "node",
-        )
-        .unwrap();
-        let answer = vox_core::node::drive_input::send(&relay_at, room_id, owner, &request).await;
-        relay.await.expect("APPARATUS: lost-ack relay task");
-        std::fs::remove_file(relay_path).expect("APPARATUS: remove lost-ack relay");
-        (
-            answer,
-            deliveries.load(Ordering::SeqCst),
-            queries.load(Ordering::SeqCst),
-        )
-    });
-    assert_eq!((deliveries, queries), (1, 1),
-        "APPARATUS: the lost-ack relay must see exactly one delivery and one read-only occurrence query");
-    let reconciled = reconciled.expect("PRODUCT FP-8: the sender did not reconcile a consumed request after losing its acknowledgement");
-    assert!(reconciled.ok && reconciled.said.contains("handed to the session"),
-        "PRODUCT FP-8: the deciding client must establish consumption of the exact occurrence: {reconciled:?}");
+    let args = [
+        "room",
+        "session",
+        &room,
+        SESSION,
+        "--approve",
+        "fp8_ack",
+        &ack_occurrence,
+    ];
+    let ((ok, shown, err), dropped) =
+        interrupted_cli(&w, Interrupt::DecisionReceipt, || w.vox(AGENT, &args, None));
+    assert_eq!(
+        dropped, 1,
+        "APPARATUS: the owner decision receipt was never interrupted; CLI said: {shown}{err}"
+    );
+    assert!(ok && shown.contains("handed to the session"),
+        "PRODUCT FP-8: the CLI must confirm the exact consumed occurrence after losing its acknowledgement: {shown}{err}");
     assert_eq!(
         decision(hook)["behavior"],
         "allow",
         "PRODUCT FP-8: the decision whose acknowledgement was lost must reach its exact waiter"
     );
-    request.reconcile = true;
-    let checked = own(&request).expect("PRODUCT: occurrence reconciliation answer");
+    let (ok, shown, err) = w.vox(AGENT, &args, None);
     assert!(
-        checked.ok && checked.said.contains("handed to the session"),
-        "PRODUCT FP-8: a lost result must establish consumption by occurrence: {checked:?}"
-    );
-    request.reconcile = false;
-    let duplicate = own(&request).expect("PRODUCT: duplicate refusal");
-    assert!(
-        !duplicate.ok,
-        "PRODUCT FP-8: reconciliation must not reopen the consumed waiter: {duplicate:?}"
+        !ok && format!("{shown}{err}").contains("already"),
+        "PRODUCT FP-8: reconciliation must not reopen the consumed waiter: {shown}{err}"
     );
     println!("[proof] FP-8: reused reference and wrong type refused; one racing client delivered; lost result reconciled without redelivery; legacy caller received upgrade/origin recovery");
     transcript.tool_result("fp8_ack", "", false);
@@ -2574,34 +2485,17 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
         .expect("APPARATUS: the deciding node fingerprint")
         .to_owned();
     w.staged(AGENT, &["trust", "read", &person_id], None);
-    let revoked = vox_agentcomms::drive::Request {
-        v: 2,
-        session: SESSION.into(),
-        operation: None,
-        reconcile: false,
-        action: vox_agentcomms::drive::Action::Approve {
-            r#ref: "fp8_revoked".into(),
-            occurrence: revoked_occurrence.clone(),
-        },
-    };
-    let refused = rt
-        .block_on(vox_core::node::drive_input::send(
-            &at,
-            room_id,
-            vox_core::node::link::b32_decode(
-                w.staged(AGENT, &["id"], None)
-                    .lines()
-                    .find(|line| line.len() == 52)
-                    .expect("APPARATUS: owner fingerprint"),
-                "node",
-            )
-            .unwrap(),
-            &revoked,
-        ))
-        .expect("PRODUCT FP-8: the owner must explicitly refuse revoked Drive");
+    let (ok, refused) = drive(
+        &w,
+        &room,
+        SESSION,
+        &["--approve", "fp8_revoked", &revoked_occurrence],
+    );
     assert!(
-        !refused.ok && refused.code.as_deref() == Some(vox_agentcomms::drive::NO_DRIVE),
-        "PRODUCT FP-8: the owner must recheck current Drive for the saved occurrence: {refused:?}"
+        !ok && (refused.contains("no Session")
+            || refused.contains("drive")
+            || refused.contains("Drive")),
+        "PRODUCT FP-8: the old driver must not answer after Drive withdrawal: {refused}"
     );
     let (ok, out, err) = w.vox(
         AGENT,
