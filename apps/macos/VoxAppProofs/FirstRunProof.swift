@@ -4929,6 +4929,10 @@ final class FirstRunProof: XCTestCase {
                         throw Apparatus("the native request hook did not start: \(started.out)")
                     }
                     pendingHookPid = pid
+                    // Arrow navigation pins the held Session window. Ask for newest activity
+                    // through the real UI before expecting a newly staged request to appear.
+                    ui.typeKey("t", modifierFlags: [.command, .control])
+                    ui.typeKey(.end, modifierFlags: [])
                     return path
                 }
                 func hookDecision(_ path: String) throws -> [String: Any] {
