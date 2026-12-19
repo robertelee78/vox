@@ -2491,10 +2491,11 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
         SESSION,
         &["--approve", "fp8_revoked", &revoked_occurrence],
     );
+    println!("[proof] FP-8: after Drive withdrawal the deciding CLI said: {refused}");
     assert!(
-        !ok && (refused.contains("no Session")
-            || refused.contains("drive")
-            || refused.contains("Drive")),
+        !ok && (refused.contains("no Session in this room is named")
+            || refused.contains("no open Session in this room")
+            || refused.contains("does not trust you with drive")),
         "PRODUCT FP-8: the old driver must not answer after Drive withdrawal: {refused}"
     );
     let (ok, out, err) = w.vox(
