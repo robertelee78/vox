@@ -7297,21 +7297,65 @@ async fn found_frame(
     result
 }
 
-/// Read a collection's pages, joining a row that crosses a frame without dropping any bytes.
-pub(crate) async fn read_reply(s: &mut UnixStream) -> Result<Option<Vec<u8>>> {
-    let Some(mut body) = read_frame(s).await? else {
+/// Only an authority file may cross ordinary request frames. Reuse the existing
+/// page/cursor exchange, as for an account opening. Reject other prefixes before
+/// requesting more bytes, and do not let an interrupted upload turn into a command.
+#[cfg(feature = "authority-candidate")]
+async fn read_node_request(s: &mut UnixStream) -> Result<Option<Vec<u8>>> {
+    let Some(body) = read_frame(s).await? else {
         return Ok(None);
     };
+    let mut d = Decoder::new(&body);
+    if !matches!((d.array(), d.uint()), (Ok(4), Ok(T_REPLY_PAGE))) {
+        return Ok(Some(body));
+    }
+    let _cursor = d.uint()?;
+    let _more = d.uint()?;
+    let mut prefix = Decoder::new(d.bytes()?);
+    if prefix.array()? != 3
+        || prefix.uint()? != T_ROOM_PAGE_REQ
+        || prefix.bytes()?.len() != 32
+        || prefix.array()? != 4
+        || prefix.uint()? != 7
+    {
+        return Err(Error::MalformedIpc("unexpected paged request"));
+    }
+    read_parts(
+        s,
+        body,
+        Some(crate::node::api::AUTHORITY_ARTIFACT_MAX + 128),
+    )
+    .await
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+use self::read_frame as read_node_request;
+
+/// Read a collection's pages, joining a row that crosses a frame without dropping any bytes.
+pub(crate) async fn read_reply(s: &mut UnixStream) -> Result<Option<Vec<u8>>> {
+    let Some(body) = read_frame(s).await? else {
+        return Ok(None);
+    };
+    read_parts(s, body, None).await
+}
+
+async fn read_parts(
+    s: &mut UnixStream,
+    mut body: Vec<u8>,
+    upload_limit: Option<usize>,
+) -> Result<Option<Vec<u8>>> {
     let mut joined = Vec::new();
     let mut bounded_session = None;
     loop {
         let mut d = Decoder::new(&body);
         if !matches!((d.array(), d.uint()), (Ok(4), Ok(T_REPLY_PAGE))) {
             return if joined.is_empty()
-                || matches!(
-                    Frame::from_bytes(&body),
-                    Ok(Frame::Error { .. } | Frame::NodeDetached { .. })
-                ) {
+                || (upload_limit.is_none()
+                    && matches!(
+                        Frame::from_bytes(&body),
+                        Ok(Frame::Error { .. } | Frame::NodeDetached { .. })
+                    ))
+            {
                 Ok(Some(body))
             } else {
                 Err(Error::MalformedIpc("ipc reply page missing"))
@@ -7327,6 +7371,9 @@ pub(crate) async fn read_reply(s: &mut UnixStream) -> Result<Option<Vec<u8>>> {
         let part = d.bytes().map_err(|_| bad())?;
         if cursor != joined.len() as u64 || (more && part.is_empty()) {
             return Err(bad());
+        }
+        if upload_limit.is_some_and(|limit| part.len() > limit.saturating_sub(joined.len())) {
+            return Err(Error::SizeLimitExceeded("room authority upload"));
         }
         if bounded_session != Some(false)
             && joined
@@ -7686,7 +7733,7 @@ async fn serve_requests(
     // terminal, because from then on the connection is a one-way stream.
     loop {
         let next = tokio::select! {
-            next = read_frame(&mut stream) => next?,
+            next = read_node_request(&mut stream) => next?,
             () = node_detached(&mut watch) => {
                 if let Some(b) = gone(&node) {
                     let _ = write_frame(&mut stream, &b).await;
@@ -11098,7 +11145,25 @@ impl IpcClient {
         } = self;
         let exchange = async {
             // Wiped once sent: it may carry a passphrase (V210-94).
-            if let Err(e) = write_frame(stream, &zeroize::Zeroizing::new(req.to_bytes())).await {
+            let sent = {
+                let body = zeroize::Zeroizing::new(req.to_bytes());
+                #[cfg(feature = "authority-candidate")]
+                let upload = matches!(
+                    req,
+                    Request::GovernancePage {
+                        query: crate::node::api::GovernanceQuery::Authority { .. },
+                        ..
+                    }
+                );
+                #[cfg(not(feature = "authority-candidate"))]
+                let upload = false;
+                if upload {
+                    write_reply(stream, &body).await
+                } else {
+                    write_frame(stream, &body).await
+                }
+            };
+            if let Err(e) = sent {
                 return Err(named(path, e).await);
             }
             let Some(body) = read_reply(stream).await? else {
