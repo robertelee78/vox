@@ -342,13 +342,15 @@ fn request_state(
     bodies: &[Body],
     names: &dyn Names,
 ) -> Option<String> {
-    if b.str("occurrence").is_empty() {
-        return Some(vox_agentcomms::drive::INCOMPATIBLE_DECISION.into());
-    }
     if b.fields.get("answerable").and_then(Value::as_bool) == Some(false) {
         return Some(format!("not answerable from Vox: {}", b.str("why")));
     }
-    resolved.get(&at).map(|&i| outcome_words(&bodies[i], names))
+    if let Some(&i) = resolved.get(&at) {
+        return Some(outcome_words(&bodies[i], names));
+    }
+    b.str("occurrence")
+        .is_empty()
+        .then(|| vox_agentcomms::drive::INCOMPATIBLE_DECISION.into())
 }
 
 type RequestKey<'a> = (Digest32, &'a str, &'a str, &'a str, &'a str);
