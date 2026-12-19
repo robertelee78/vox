@@ -333,6 +333,9 @@ fn render(v: &Value) -> Result<String, AppError> {
         let _ = writeln!(o, "daemon log: {path}");
     }
     o.push_str(&render_stores(v));
+    if let Some(ms) = v["uptime_ms"].as_u64() {
+        let _ = writeln!(o, "node uptime at this reading: {} s", ms / 1000);
+    }
     let _ = writeln!(
         o,
         "governance work: {}",
@@ -464,14 +467,17 @@ fn render(v: &Value) -> Result<String, AppError> {
             )
         );
         if r["key_packages_waiting_on_authority"] == true {
-            let _ = writeln!(o, "    key packages waiting for room authority");
+            let _ = writeln!(
+                o,
+                "    key packages waiting for room governance to be applied here"
+            );
         } else if r["key_packages_pending"] == true {
             let _ = writeln!(o, "    local key package processing pending");
         }
         for wait in r["history_waits"].as_array().into_iter().flatten() {
             let _ = write!(
                 o,
-                "    waiting on {}: {} {}",
+                "    history wait (example) on {}: {} {}",
                 short(s(wait, "author")),
                 s(wait, "kind"),
                 wait["first"]

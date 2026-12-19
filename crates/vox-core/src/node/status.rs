@@ -167,7 +167,7 @@ pub struct MemberStatus {
     pub inbound_consent: Option<bool>,
     /// Local progress through this author's control history, when a snapshot exists.
     pub controls: Option<ControlProgress>,
-    /// Does a live room connection advertise the next required body or coverage?
+    /// Does a live room connection list the next control position or coverage interval?
     /// An offer is a locator, not evidence of receipt or of permission.
     pub control_offer: Option<bool>,
     /// Whether this node has a live connection to it now.
@@ -239,9 +239,9 @@ impl MemberStatus {
             }
             if let Some(offered) = self.control_offer {
                 let what = if c.next.is_some() {
-                    "control body"
+                    "control position (header or body)"
                 } else {
-                    "coverage"
+                    "coverage through the committed head"
                 };
                 let _ = write!(
                     detail,
@@ -254,7 +254,7 @@ impl MemberStatus {
                 );
             }
             if let Some(position) = c.pending_effect {
-                let _ = write!(detail, "\nWaiting for local application at {position}");
+                let _ = write!(detail, "\nAdmitted but not yet applied at {position}");
             }
             let end = c.kinds.through.max(c.through);
             if end == 0 {
@@ -322,11 +322,9 @@ pub struct ControlKinds {
 
 impl ControlKinds {
     pub(crate) fn observe(&mut self, seq: u64, kind: crate::log::history::SignedEntryKind) {
-        if kind.is_control() {
-            self.through = self.through.max(seq);
-            // The signed wire tags for control kinds are contiguous from one.
-            self.counts[kind as usize - 1] += 1;
-        }
+        self.through = self.through.max(seq);
+        // The signed wire tags for control kinds are contiguous from one.
+        self.counts[kind as usize - 1] += 1;
     }
 }
 
@@ -336,6 +334,7 @@ impl std::fmt::Display for ControlKinds {
         if self.through == 0 {
             return f.write_str("none");
         }
+        let mut separator = "";
         for (kind, label) in [
             (Kind::Governance, "governance"),
             (Kind::Checkpoint, "checkpoints"),
@@ -348,7 +347,8 @@ impl std::fmt::Display for ControlKinds {
         ] {
             let count = self.counts[kind as usize - 1];
             if count != 0 {
-                write!(f, "{label} {count}; ")?;
+                write!(f, "{separator}{label} {count}")?;
+                separator = "; ";
             }
         }
         Ok(())
@@ -776,6 +776,11 @@ impl StatusReport {
     pub fn to_json(&self) -> String {
         let mut j = String::from("{\"status\":\"Ready\",");
         let _ = write!(j, "\"now_ms\":{},", self.now);
+        let _ = write!(
+            j,
+            "\"uptime_ms\":{},",
+            self.now.saturating_sub(self.started)
+        );
         let _ = write!(j, "\"not_receiving_after_ms\":{},", NOT_RECEIVING_AFTER);
         let _ = write!(
             j,

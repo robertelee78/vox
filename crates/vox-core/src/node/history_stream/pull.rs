@@ -850,8 +850,9 @@ impl Holdings {
                         Some(seq) => {
                             let at = held.bodies.partition_point(|&(_, hi)| hi < seq);
                             held.bodies.get(at).is_some_and(|&(lo, _)| lo <= seq)
+                                || covers(&held.proof, seq, seq)
                         }
-                        None => covers(&held.controls, progress.through + 1, progress.through + 1),
+                        None => covers(&held.controls, progress.through + 1, progress.head),
                     })
         }))
     }

@@ -259,7 +259,7 @@ impl VoxNode {
                 summary.push_str("\nApplying trust changes");
             }
             if room.key_packages_waiting_on_authority {
-                summary.push_str("\nKey packages waiting for room authority");
+                summary.push_str("\nKey packages waiting for room governance to be applied here");
             } else if room.key_packages_pending {
                 summary.push_str("\nLocal key package processing pending");
             }
@@ -276,7 +276,7 @@ impl VoxNode {
                     )
                 };
                 let (first, last) = wait.range;
-                let _ = write!(summary, "\nWaiting on {who}: {} {first}", wait.kind);
+                let _ = write!(summary, "\nHistory wait (example) on {who}: {} {first}", wait.kind);
                 if last != first {
                     let _ = write!(summary, "–{last}");
                 }
