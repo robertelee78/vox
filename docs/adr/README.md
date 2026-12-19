@@ -69,7 +69,8 @@ primitive) precedes ADR-007 (consent, which is stored on the log) in build order
 | [057](ADR-057-the-ios-app.md) | The iOS App (Accepted 2026-12-07, not built: independent phone node; the phone an ordinary ADR-035 computer, paired like any two computers (amendment 3); one TestFlight upload of v0.5.0 with Sessions (amendment 4); amendment 1 accepted 2026-12-09 after one independent review, its further answers not reviewed again: no push and no background work, the app catches up when opened; files and text, the Mac's Room menu, system light or dark and QR in v0.5.0; Erase This Phone's Node; a Session-steps fault and a link-local dial fault to be fixed in v0.5.0; amendment 2 accepted 2026-12-10: delivery wording, the login account as computer trust's protection, and H-6/H-7/H-18 clarifications; amendment 3 accepted 2026-12-11: the phone is a computer, paired as any two computers pair under existing computer policy, replacing the computer-to-phone delegation; the Mac also shows its pairing code as a QR code for the phone to scan; amendment 4 recorded 2026-12-12 from his answers: one TestFlight upload instead of a separate chat beta, the identifier us.vox.app, the approved Vox mark as the icon, export compliance changing no cryptography, and a review finding on local-network permission) | 010, 012, 014, 018, 023, 026, 028, 029, 031, 032, 033, 035, 038, 052, 055 |
 
 [ADR-059: Current room access from fence posts](ADR-059-current-room-access-from-fence-posts.md)
-is proposed for v0.5.4. It depends on ADR-007, ADR-018, ADR-036 and ADR-053 through ADR-057.
+is accepted for implementation in v0.5.4. It depends on ADR-007, ADR-018, ADR-029, ADR-031,
+ADR-036 and ADR-053 through ADR-057.
 Current chat, active Sessions and pending approvals must not wait for an archive replay.
 
 [ADR-058: A Mac Needs No Graphical Login for CLI Lifecycle Operations](ADR-058-headless-macos-lifecycle-and-hotfix-publication.md)
