@@ -4948,10 +4948,14 @@ final class FirstRunProof: XCTestCase {
                         "the live request \(reference) must expose its approval control") else {
                         throw Product("the live request \(reference) has no approval control")
                     }
+                    guard let control = locate(ui, Key.id("request-approve-\(reference)")) else {
+                        throw Apparatus("the visible request \(reference) lost its approval control")
+                    }
+                    scrollTo(ui, control)
+                    let controlFrame = control.frame
                     guard let row = ui.buttons.matching(NSPredicate(
                         format: "identifier BEGINSWITH %@", "request-row-")).allElementsBoundByIndex.first(where: {
-                            $0.descendants(matching: .button)
-                                .matching(identifier: "request-approve-\(reference)").firstMatch.exists
+                            $0.frame.contains(controlFrame)
                         }) else {
                         throw Apparatus("the visible request \(reference) has no enclosing timeline row")
                     }
@@ -4982,6 +4986,9 @@ final class FirstRunProof: XCTestCase {
                     input: ["command": "touch FP8-ARROW-B", "description": "Approve B, not A"])
                 let rowA = try selectRequest("toolu_FP8_ARROW_A")
                 let rowB = try requestRow("toolu_FP8_ARROW_B")
+                guard rowA.identifier != rowB.identifier else {
+                    throw Apparatus("the two live A/B requests did not resolve to distinct visible rows")
+                }
                 print("[proof] FP-8 arrow targets: A \(rowA.identifier), B \(rowB.identifier)")
                 ui.typeKey(.downArrow, modifierFlags: [])
                 let movedToB = rowB.isSelected && !rowA.isSelected
