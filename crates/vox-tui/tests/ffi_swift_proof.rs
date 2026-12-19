@@ -1647,7 +1647,9 @@ fn a_computer(
     let waiting_occurrence = waiting_request["occurrence"].as_str().unwrap_or_default();
     // The agent's node refuses an answer until it has read the request's transcript to its end,
     // and says so: the program tries again, as a person would.
-    let approve = format!("approve-step {phone_room} {agent_fp} {AGENT_SESSION} {waiting_ref} {waiting_occurrence}");
+    let approve = format!(
+        "approve-step {phone_room} {agent_fp} {AGENT_SESSION} {waiting_ref} {waiting_occurrence}"
+    );
     let approved = until_shown(
         watch,
         "the agent's node taking the program's approval once it has read the request",
@@ -5829,10 +5831,17 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         hook
     };
     let request_occurrence = |reference: &str| {
-        let out = d.command(&["room", "session", &room, session, "--json"])
-            .output().expect("APPARATUS: reading the exact request");
-        assert!(out.status.success(), "PRODUCT: reading a request failed: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).lines()
+        let out = d
+            .command(&["room", "session", &room, session, "--json"])
+            .output()
+            .expect("APPARATUS: reading the exact request");
+        assert!(
+            out.status.success(),
+            "PRODUCT: reading a request failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .find(|row| row["ref"] == reference && row["waiting"] == true)
             .and_then(|row| row["occurrence"].as_str().map(str::to_owned))

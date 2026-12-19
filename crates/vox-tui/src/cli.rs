@@ -1513,7 +1513,10 @@ impl SessionDriveArgs {
         } else if let Some(t) = &self.slash {
             Action::Slash { text: t.clone() }
         } else if let Some(v) = &self.approve {
-            Action::Approve { r#ref: v[0].clone(), occurrence: v[1].clone() }
+            Action::Approve {
+                r#ref: v[0].clone(),
+                occurrence: v[1].clone(),
+            }
         } else if let Some(v) = &self.reject {
             Action::Reject {
                 r#ref: v[0].clone(),

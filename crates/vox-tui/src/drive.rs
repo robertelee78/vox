@@ -47,8 +47,11 @@ impl NotDelivered {
         match self {
             NotDelivered::Refused(why) => format!("not delivered to {label}: {why}"),
             NotDelivered::NotSent(why) => format!("not sent to {label}: {why}"),
-            NotDelivered::NoAnswer(why) if why.starts_with("consumption of this request occurrence") =>
-                format!("{label}: {why}"),
+            NotDelivered::NoAnswer(why)
+                if why.starts_with("consumption of this request occurrence") =>
+            {
+                format!("{label}: {why}")
+            }
             NotDelivered::NoAnswer(_) => {
                 format!("no answer from {label}: it may or may not have been delivered")
             }

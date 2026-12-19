@@ -918,7 +918,9 @@ impl UiState {
                     return Action::Redraw;
                 };
                 let act = match (line.waiting, c) {
-                    (Some(Waiting::Approval), 'a') => DriveAct::Approve(line.reference.clone(), line.occurrence.clone()),
+                    (Some(Waiting::Approval), 'a') => {
+                        DriveAct::Approve(line.reference.clone(), line.occurrence.clone())
+                    }
                     (Some(Waiting::Approval), 'r') => {
                         DriveAct::Reject(line.reference.clone(), line.occurrence.clone(), None)
                     }

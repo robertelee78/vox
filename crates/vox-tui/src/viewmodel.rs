@@ -403,7 +403,11 @@ pub enum DriveAct {
     Reject(String, String, Option<String>),
     /// Answer the question request with this ref: for each question, an option's number as shown
     /// or text typed as the answer (DR-1.5).
-    Answer(String, String, Vec<(crate::session_drive_ui::Question, String)>),
+    Answer(
+        String,
+        String,
+        Vec<(crate::session_drive_ui::Question, String)>,
+    ),
     /// Send the session the file or folder at this path, with a note (DR-1.7).
     File(String, Option<String>),
 }

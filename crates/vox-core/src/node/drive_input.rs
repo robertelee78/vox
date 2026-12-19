@@ -120,9 +120,15 @@ pub async fn send(
         request.operation = Some(operation_id().map_err(Unsent::Unreachable)?);
     }
     if request.action.request().is_some()
-        && (request.v != 2 || request.action.request().is_some_and(|(_, _, occurrence)| occurrence.is_empty()))
+        && (request.v != 2
+            || request
+                .action
+                .request()
+                .is_some_and(|(_, _, occurrence)| occurrence.is_empty()))
     {
-        return Err(Unsent::Unreachable(vox_agentcomms::drive::INCOMPATIBLE_DECISION.into()));
+        return Err(Unsent::Unreachable(
+            vox_agentcomms::drive::INCOMPATIBLE_DECISION.into(),
+        ));
     }
     let result = send_checked(at, room, peer, &request, None).await;
     if request.action.request().is_some() {

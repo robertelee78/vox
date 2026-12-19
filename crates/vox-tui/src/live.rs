@@ -2068,8 +2068,12 @@ impl DaemonCore {
                 DriveAct::Interrupt => d::interrupt(&paths, &t).await,
                 DriveAct::Stop => d::stop(&paths, &t).await,
                 DriveAct::Approve(r, occurrence) => d::approve(&paths, &t, r, occurrence).await,
-                DriveAct::Reject(r, occurrence, why) => d::reject(&paths, &t, r, occurrence, why.as_deref()).await,
-                DriveAct::Answer(r, occurrence, answers) => d::answer(&paths, &t, r, occurrence, answers).await,
+                DriveAct::Reject(r, occurrence, why) => {
+                    d::reject(&paths, &t, r, occurrence, why.as_deref()).await
+                }
+                DriveAct::Answer(r, occurrence, answers) => {
+                    d::answer(&paths, &t, r, occurrence, answers).await
+                }
                 DriveAct::File(path, note) => {
                     d::file(&paths, &t, std::path::Path::new(path), note.as_deref()).await
                 }
@@ -2528,7 +2532,11 @@ impl DaemonCore {
         let questions = |reference: &str, occurrence: &str| {
             mine.iter()
                 .filter_map(|r| serde_json::from_str::<serde_json::Value>(&r.body).ok())
-                .find(|v| v["kind"] == "question" && v["ref"] == reference && v["occurrence"] == occurrence)
+                .find(|v| {
+                    v["kind"] == "question"
+                        && v["ref"] == reference
+                        && v["occurrence"] == occurrence
+                })
                 .map(|v| crate::session_drive_ui::questions(&v))
                 .unwrap_or_default()
         };
@@ -2536,13 +2544,23 @@ impl DaemonCore {
             .into_iter()
             .map(|l| crate::viewmodel::SessionLineView {
                 questions: if l.waiting == Some(crate::session_cli::Waiting::Question) {
-                    questions(&l.reference, l.request.as_ref().map(|q| q.occurrence.as_str()).unwrap_or_default())
+                    questions(
+                        &l.reference,
+                        l.request
+                            .as_ref()
+                            .map(|q| q.occurrence.as_str())
+                            .unwrap_or_default(),
+                    )
                 } else {
                     Vec::new()
                 },
                 text: l.text,
                 details: l.details,
-                occurrence: l.request.as_ref().map(|q| q.occurrence.clone()).unwrap_or_default(),
+                occurrence: l
+                    .request
+                    .as_ref()
+                    .map(|q| q.occurrence.clone())
+                    .unwrap_or_default(),
                 reference: l.reference,
                 waiting: l.waiting,
             })

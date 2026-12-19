@@ -96,7 +96,12 @@ pub async fn stop(paths: &Paths, t: &Target) -> Result<String, String> {
 ///
 /// # Errors
 /// As [`say`].
-pub async fn approve(paths: &Paths, t: &Target, reference: &str, occurrence: &str) -> Result<String, String> {
+pub async fn approve(
+    paths: &Paths,
+    t: &Target,
+    reference: &str,
+    occurrence: &str,
+) -> Result<String, String> {
     act(
         paths,
         t,

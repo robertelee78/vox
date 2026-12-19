@@ -980,8 +980,14 @@ pub fn render(lines: &[Line], details: bool, answer_with: &str) -> String {
                 })
                 .collect::<Option<Vec<_>>>()
         });
-        let occurrence = l.request.as_ref().map(|q| q.occurrence.as_str()).unwrap_or_default();
-        let pasted = vox_text::shell::arg(&l.reference).zip(vox_text::shell::arg(occurrence)).zip(pairs);
+        let occurrence = l
+            .request
+            .as_ref()
+            .map(|q| q.occurrence.as_str())
+            .unwrap_or_default();
+        let pasted = vox_text::shell::arg(&l.reference)
+            .zip(vox_text::shell::arg(occurrence))
+            .zip(pairs);
         match (l.waiting, l.reference.as_str(), pasted) {
             (_, "", _) | (None, _, _) => {}
             (Some(_), _, None) => s.push_str(

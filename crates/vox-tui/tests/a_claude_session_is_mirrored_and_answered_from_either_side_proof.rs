@@ -1144,14 +1144,21 @@ impl StandIn {
 
 fn occurrence(w: &World, room: &str, session: &str, reference: &str) -> String {
     let (ok, out, err) = w.vox(AGENT, &["room", "session", room, session, "--json"], None);
-    assert!(ok, "PRODUCT: reading the displayed request occurrence failed: {out}{err}");
+    assert!(
+        ok,
+        "PRODUCT: reading the displayed request occurrence failed: {out}{err}"
+    );
     out.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|row| matches!(row["kind"].as_str(), Some("approval" | "question")) && row["ref"] == reference)
+        .filter(|row| {
+            matches!(row["kind"].as_str(), Some("approval" | "question")) && row["ref"] == reference
+        })
         .last()
         .and_then(|row| row["occurrence"].as_str().map(str::to_owned))
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| panic!("PRODUCT: the displayed request {reference} has no occurrence: {out}"))
+        .unwrap_or_else(|| {
+            panic!("PRODUCT: the displayed request {reference} has no occurrence: {out}")
+        })
 }
 
 /// `vox room session ROOM SESSION <act...>` as the person, the driver: (succeeded, what it said).
@@ -1854,7 +1861,12 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
         );
     };
     let first_occurrence = occurrence(&w, &room, SESSION, &printed);
-    let (ok, said) = drive(&w, &room, SESSION, &["--approve", &printed, &first_occurrence]);
+    let (ok, said) = drive(
+        &w,
+        &room,
+        SESSION,
+        &["--approve", &printed, &first_occurrence],
+    );
     println!("[proof] 1. --approve toolu_2: {said}");
     let d = decision(hook);
     assert!(
@@ -1877,7 +1889,17 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
     // ---- 2. rejected in the Session, with a reason ----
     let e3 = serde_json::json!({ "command": "touch e3" });
     let hook = ask("toolu_3", "Bash", &e3);
-    let (ok, said) = drive(&w, &room, SESSION, &["--reject", "toolu_3", &occurrence(&w, &room, SESSION, "toolu_3"), "not now"]);
+    let (ok, said) = drive(
+        &w,
+        &room,
+        SESSION,
+        &[
+            "--reject",
+            "toolu_3",
+            &occurrence(&w, &room, SESSION, "toolu_3"),
+            "not now",
+        ],
+    );
     println!("[proof] 2. --reject toolu_3: {said}");
     let d = decision(hook);
     let message = d["message"].as_str().unwrap_or_default().to_owned();
@@ -1908,7 +1930,12 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
         &w,
         &room,
         SESSION,
-        &["--answer", &printed, &occurrence(&w, &room, SESSION, &printed), "Which colour?=Blue"],
+        &[
+            "--answer",
+            &printed,
+            &occurrence(&w, &room, SESSION, &printed),
+            "Which colour?=Blue",
+        ],
     );
     println!("[proof] 3. --answer toolu_q: {said}");
     let d = decision(hook);
@@ -1937,7 +1964,16 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
     let hook = ask("toolu_4", "Bash", &e4);
     // The terminal's rejection has claimed the request (Claude Code's first-claim rule); the
     // Session's approval then reaches the hook, which the harness no longer listens to.
-    let (_, said) = drive(&w, &room, SESSION, &["--approve", "toolu_4", &occurrence(&w, &room, SESSION, "toolu_4")]);
+    let (_, said) = drive(
+        &w,
+        &room,
+        SESSION,
+        &[
+            "--approve",
+            "toolu_4",
+            &occurrence(&w, &room, SESSION, "toolu_4"),
+        ],
+    );
     println!("[proof] 4. --approve toolu_4 after the terminal claimed it: {said}");
     let _late = decision(hook);
     transcript.tool_result(
@@ -1953,7 +1989,16 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
         "PRODUCT: arm 4: only the terminal's rejection took effect; the Session must not also say \
          it was approved here:\n{plain}"
     );
-    let (ok, said) = drive(&w, &room, SESSION, &["--approve", "toolu_4", &occurrence(&w, &room, SESSION, "toolu_4")]);
+    let (ok, said) = drive(
+        &w,
+        &room,
+        SESSION,
+        &[
+            "--approve",
+            "toolu_4",
+            &occurrence(&w, &room, SESSION, "toolu_4"),
+        ],
+    );
     println!("[proof] 4. a second --approve toolu_4 after the record: {said}");
     assert!(
         !ok && said.contains("already answered at the terminal"),
@@ -1971,7 +2016,14 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
     let (ok, out, err) = w.vox(
         AGENT,
         &[
-            "room", "session", &room, SESSION, "--reject", "toolu_5", &occurrence(&w, &room, SESSION, "toolu_5"), &huge,
+            "room",
+            "session",
+            &room,
+            SESSION,
+            "--reject",
+            "toolu_5",
+            &occurrence(&w, &room, SESSION, "toolu_5"),
+            &huge,
         ],
         None,
     );
@@ -1996,7 +2048,15 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
     );
     let (ok, out, err) = w.vox(
         AGENT,
-        &["room", "session", &room, SESSION, "--approve", "toolu_5", &occurrence(&w, &room, SESSION, "toolu_5")],
+        &[
+            "room",
+            "session",
+            &room,
+            SESSION,
+            "--approve",
+            "toolu_5",
+            &occurrence(&w, &room, SESSION, "toolu_5"),
+        ],
         None,
     );
     let said = format!("{out}{err}").trim().to_owned();
@@ -2172,7 +2232,15 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
     // Released as its operator would: the Session's own node rejects it.
     let (ok, out, err) = w.vox(
         AGENT,
-        &["room", "session", &room, SESSION, "--reject", "toolu_7", &occurrence(&w, &room, SESSION, "toolu_7")],
+        &[
+            "room",
+            "session",
+            &room,
+            SESSION,
+            "--reject",
+            "toolu_7",
+            &occurrence(&w, &room, SESSION, "toolu_7"),
+        ],
         None,
     );
     let d = decision(hook);
@@ -2188,72 +2256,150 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
     let opening = serde_json::json!({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": replacement}
     ]}});
-    writeln!(std::fs::OpenOptions::new().append(true).open(&transcript.0).unwrap(), "{opening}")
-        .expect("APPARATUS: append the replacement harness call");
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript.0)
+            .unwrap(),
+        "{opening}"
+    )
+    .expect("APPARATUS: append the replacement harness call");
     let hook = ask("toolu_2", "Bash", &replacement);
     let shown = session_says("Bash: touch FP8-NEW-REQUEST — approve or reject?");
     let current_occurrence = occurrence(&w, &room, SESSION, "toolu_2");
-    assert_ne!(first_occurrence, current_occurrence,
-        "PRODUCT: a reused reference must name a different request occurrence; {shown}");
+    assert_ne!(
+        first_occurrence, current_occurrence,
+        "PRODUCT: a reused reference must name a different request occurrence; {shown}"
+    );
     for action in ["--approve", "--reject"] {
         let (ok, said) = drive(&w, &room, SESSION, &[action, "toolu_2", &first_occurrence]);
         assert!(!ok && said.contains("stale"),
             "PRODUCT FP-8: {action} on the old occurrence must refuse without answering the new question: {said}");
     }
-    let (ok, said) = drive(&w, &room, SESSION,
-        &["--answer", "toolu_2", &current_occurrence, "Which colour?=Blue"]);
-    assert!(!ok && said.contains("different request"),
-        "PRODUCT FP-8: an Answer cannot consume an approval occurrence: {said}");
+    let (ok, said) = drive(
+        &w,
+        &room,
+        SESSION,
+        &[
+            "--answer",
+            "toolu_2",
+            &current_occurrence,
+            "Which colour?=Blue",
+        ],
+    );
+    assert!(
+        !ok && said.contains("different request"),
+        "PRODUCT FP-8: an Answer cannot consume an approval occurrence: {said}"
+    );
     let (ok, said) = drive(&w, &room, SESSION, &["--approve", "toolu_2"]);
-    assert!(!ok && said.contains("OCCURRENCE"),
-        "PRODUCT FP-8: reference-only CLI decisions must require the displayed occurrence: {said}");
+    assert!(
+        !ok && said.contains("OCCURRENCE"),
+        "PRODUCT FP-8: reference-only CLI decisions must require the displayed occurrence: {said}"
+    );
 
     // Two actual clients race on the same displayed occurrence; exactly one reaches the hook.
     let mut contenders = Vec::new();
     for node in [PERSON, AGENT] {
-        contenders.push(w.command(node, &["room", "session", &room, SESSION,
-            "--approve", "toolu_2", &current_occurrence])
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .spawn().expect("APPARATUS: start a deciding client"));
+        contenders.push(
+            w.command(
+                node,
+                &[
+                    "room",
+                    "session",
+                    &room,
+                    SESSION,
+                    "--approve",
+                    "toolu_2",
+                    &current_occurrence,
+                ],
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("APPARATUS: start a deciding client"),
+        );
     }
-    let outcomes: Vec<_> = contenders.into_iter().map(|child| child.wait_with_output()
-        .expect("APPARATUS: wait for deciding client")).collect();
-    assert_eq!(outcomes.iter().filter(|out| out.status.success()).count(), 1,
+    let outcomes: Vec<_> = contenders
+        .into_iter()
+        .map(|child| {
+            child
+                .wait_with_output()
+                .expect("APPARATUS: wait for deciding client")
+        })
+        .collect();
+    assert_eq!(
+        outcomes.iter().filter(|out| out.status.success()).count(),
+        1,
         "PRODUCT FP-8: exactly one racing client must deliver; got {:?}",
-        outcomes.iter().map(|out| format!("{} {}{}", out.status,
-            String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))).collect::<Vec<_>>());
-    assert_eq!(decision(hook)["behavior"], "allow",
-        "PRODUCT FP-8: the winning fresh decision must reach the waiting harness");
-    let (ok, said) = drive(&w, &room, SESSION, &["--reject", "toolu_2", &current_occurrence]);
-    assert!(!ok && said.contains("already"),
-        "PRODUCT FP-8: a duplicate must not deliver a second decision: {said}");
+        outcomes
+            .iter()
+            .map(|out| format!(
+                "{} {}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        decision(hook)["behavior"],
+        "allow",
+        "PRODUCT FP-8: the winning fresh decision must reach the waiting harness"
+    );
+    let (ok, said) = drive(
+        &w,
+        &room,
+        SESSION,
+        &["--reject", "toolu_2", &current_occurrence],
+    );
+    assert!(
+        !ok && said.contains("already"),
+        "PRODUCT FP-8: a duplicate must not deliver a second decision: {said}"
+    );
     transcript.tool_result("toolu_2", "", false);
 
-    // A lost result is reconciled by occurrence, never by delivering again. The apparatus
-    // drops the answer socket after writing the real own-node request.
-    let hook = ask("fp8_ack", "Bash", &serde_json::json!({"command": "touch FP8-ACK"}));
+    // A lost result is reconciled by occurrence, never by delivering again. A relay below
+    // drops the owner's first acknowledgement and forwards its read-only reconciliation.
+    let hook = ask(
+        "fp8_ack",
+        "Bash",
+        &serde_json::json!({"command": "touch FP8-ACK"}),
+    );
     session_says("Bash: touch FP8-ACK — approve or reject?");
     let ack_occurrence = occurrence(&w, &room, SESSION, "fp8_ack");
     let own_at = vox_core::node::ipc::NodeSocket::one_shot(
         w.data.join(".daemon/vox.sock"),
-        vox_core::node::paths::NodeName::parse(AGENT).expect("APPARATUS: owner node"));
+        vox_core::node::paths::NodeName::parse(AGENT).expect("APPARATUS: owner node"),
+    );
     let mut request = vox_agentcomms::drive::Request {
-        v: 2, session: SESSION.into(), operation: None, reconcile: false,
+        v: 2,
+        session: SESSION.into(),
+        operation: None,
+        reconcile: false,
         action: vox_agentcomms::drive::Action::Approve {
-            r#ref: "fp8_ack".into(), occurrence: ack_occurrence,
+            r#ref: "fp8_ack".into(),
+            occurrence: ack_occurrence,
         },
     };
-    let own = |request: &vox_agentcomms::drive::Request, lose_answer: bool| {
+    let own = |request: &vox_agentcomms::drive::Request| {
         rt.block_on(async {
-            let body = vox_core::node::drive_input::OwnDrive { room: room_id, request: request.clone() }
-                .to_bytes().expect("APPARATUS: own decision frame");
-            let (mut stream, _) = vox_core::node::ipc::open_as(&own_at).await
+            let body = vox_core::node::drive_input::OwnDrive {
+                room: room_id,
+                request: request.clone(),
+            }
+            .to_bytes()
+            .expect("APPARATUS: own decision frame");
+            let (mut stream, _) = vox_core::node::ipc::open_as(&own_at)
+                .await
                 .expect("APPARATUS: own decision connection");
-            vox_core::node::ipc::write_frame(&mut stream, &body).await
+            vox_core::node::ipc::write_frame(&mut stream, &body)
+                .await
                 .expect("APPARATUS: write own decision");
-            if lose_answer { return None; }
-            let frame = vox_core::node::ipc::read_frame(&mut stream).await
-                .expect("APPARATUS: read decision").expect("PRODUCT: owner closed without decision");
+            let frame = vox_core::node::ipc::read_frame(&mut stream)
+                .await
+                .expect("APPARATUS: read decision")
+                .expect("PRODUCT: owner closed without decision");
             vox_core::node::drive_input::parse_own_answer(&frame)
         })
     };
@@ -2263,46 +2409,218 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
     if let vox_agentcomms::drive::Action::Approve { occurrence, .. } = &mut legacy.action {
         occurrence.clear();
     }
-    let incompatible = own(&legacy, false).expect("PRODUCT: legacy refusal");
-    assert!(!incompatible.ok && incompatible.said.contains("update the owning computer first")
-        && incompatible.said.contains("origin"),
-        "PRODUCT FP-8: incompatible callers must get the upgrade/origin recovery: {incompatible:?}");
-    own(&request, true);
-    assert_eq!(decision(hook)["behavior"], "allow",
-        "PRODUCT FP-8: the decision whose acknowledgement was lost must reach its exact waiter");
+    let incompatible = own(&legacy).expect("PRODUCT: legacy refusal");
+    assert!(
+        !incompatible.ok
+            && incompatible
+                .said
+                .contains("update the owning computer first")
+            && incompatible.said.contains("origin"),
+        "PRODUCT FP-8: incompatible callers must get the upgrade/origin recovery: {incompatible:?}"
+    );
+    let (reconciled, deliveries, queries) = rt.block_on(async {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        async fn packet<R: tokio::io::AsyncRead + Unpin>(
+            stream: &mut R,
+        ) -> std::io::Result<Option<Vec<u8>>> {
+            let length = match stream.read_u32().await {
+                Ok(length) => length as usize,
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if length > vox_core::node::ipc::MAX_FRAME {
+                return Err(std::io::Error::other(
+                    "lost-ack relay frame exceeds IPC bound",
+                ));
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await?;
+            Ok(Some(body))
+        }
+        async fn forward_packet<W: tokio::io::AsyncWrite + Unpin>(
+            stream: &mut W,
+            body: &[u8],
+        ) -> std::io::Result<()> {
+            stream.write_u32(body.len() as u32).await?;
+            stream.write_all(body).await
+        }
+        let relay_path = w.root.join("decision.sock");
+        let listener =
+            tokio::net::UnixListener::bind(&relay_path).expect("APPARATUS: bind lost-ack relay");
+        let upstream = w.data.join(".daemon/vox.sock");
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let (sent, checked) = (Arc::clone(&deliveries), Arc::clone(&queries));
+        let relay = tokio::spawn(async move {
+            // One delivery connection followed by one read-only reconciliation connection.
+            for connection in 0..2 {
+                let (down, _) = listener
+                    .accept()
+                    .await
+                    .expect("APPARATUS: accept deciding client");
+                let up = tokio::net::UnixStream::connect(&upstream)
+                    .await
+                    .expect("APPARATUS: lost-ack upstream");
+                let (mut down_read, mut down_write) = down.into_split();
+                let (mut up_read, mut up_write) = up.into_split();
+                let (sent, checked) = (Arc::clone(&sent), Arc::clone(&checked));
+                let forward = tokio::spawn(async move {
+                    while let Ok(Some(body)) = packet(&mut down_read).await {
+                        if let Some(own) = vox_core::node::drive_input::OwnDrive::parse(&body) {
+                            if own.request.reconcile {
+                                checked.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                sent.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        if forward_packet(&mut up_write, &body).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                while let Ok(Some(body)) = packet(&mut up_read).await {
+                    let is_answer = vox_core::node::drive_input::parse_own_answer(&body).is_some();
+                    let body = match vox_core::node::daemonipc::DaemonFrame::from_bytes(&body) {
+                        Ok(vox_core::node::daemonipc::DaemonFrame::Hello {
+                            protocol,
+                            version,
+                            attached,
+                            ..
+                        }) => vox_core::node::daemonipc::DaemonFrame::Hello {
+                            protocol,
+                            version,
+                            attached,
+                            pid: std::process::id(),
+                        }
+                        .to_bytes(),
+                        _ => body,
+                    };
+                    if is_answer && connection == 0 {
+                        break;
+                    }
+                    if forward_packet(&mut down_write, &body).await.is_err() {
+                        break;
+                    }
+                    if is_answer {
+                        break;
+                    }
+                }
+                drop(down_write);
+                forward.abort();
+                let _ = forward.await;
+            }
+        });
+        let relay_at = vox_core::node::ipc::NodeSocket::one_shot(
+            relay_path.clone(),
+            vox_core::node::paths::NodeName::parse(AGENT).expect("APPARATUS: relay owner node"),
+        );
+        let owner = vox_core::node::link::b32_decode(
+            w.staged(AGENT, &["id"], None)
+                .lines()
+                .find(|line| line.len() == 52)
+                .expect("APPARATUS: owner fingerprint"),
+            "node",
+        )
+        .unwrap();
+        let answer = vox_core::node::drive_input::send(&relay_at, room_id, owner, &request).await;
+        relay.await.expect("APPARATUS: lost-ack relay task");
+        std::fs::remove_file(relay_path).expect("APPARATUS: remove lost-ack relay");
+        (
+            answer,
+            deliveries.load(Ordering::SeqCst),
+            queries.load(Ordering::SeqCst),
+        )
+    });
+    assert_eq!((deliveries, queries), (1, 1),
+        "APPARATUS: the lost-ack relay must see exactly one delivery and one read-only occurrence query");
+    let reconciled = reconciled.expect("PRODUCT FP-8: the sender did not reconcile a consumed request after losing its acknowledgement");
+    assert!(reconciled.ok && reconciled.said.contains("handed to the session"),
+        "PRODUCT FP-8: the deciding client must establish consumption of the exact occurrence: {reconciled:?}");
+    assert_eq!(
+        decision(hook)["behavior"],
+        "allow",
+        "PRODUCT FP-8: the decision whose acknowledgement was lost must reach its exact waiter"
+    );
     request.reconcile = true;
-    let checked = own(&request, false).expect("PRODUCT: occurrence reconciliation answer");
-    assert!(checked.ok && checked.said.contains("handed to the session"),
-        "PRODUCT FP-8: a lost result must establish consumption by occurrence: {checked:?}");
+    let checked = own(&request).expect("PRODUCT: occurrence reconciliation answer");
+    assert!(
+        checked.ok && checked.said.contains("handed to the session"),
+        "PRODUCT FP-8: a lost result must establish consumption by occurrence: {checked:?}"
+    );
     request.reconcile = false;
-    let duplicate = own(&request, false).expect("PRODUCT: duplicate refusal");
-    assert!(!duplicate.ok, "PRODUCT FP-8: reconciliation must not reopen the consumed waiter: {duplicate:?}");
+    let duplicate = own(&request).expect("PRODUCT: duplicate refusal");
+    assert!(
+        !duplicate.ok,
+        "PRODUCT FP-8: reconciliation must not reopen the consumed waiter: {duplicate:?}"
+    );
     println!("[proof] FP-8: reused reference and wrong type refused; one racing client delivered; lost result reconciled without redelivery; legacy caller received upgrade/origin recovery");
     transcript.tool_result("fp8_ack", "", false);
 
     // A displayed occurrence confers no continuing Drive after withdrawal.
-    let hook = ask("fp8_revoked", "Bash", &serde_json::json!({"command": "touch FP8-REVOKED"}));
+    let hook = ask(
+        "fp8_revoked",
+        "Bash",
+        &serde_json::json!({"command": "touch FP8-REVOKED"}),
+    );
     session_says("Bash: touch FP8-REVOKED — approve or reject?");
     let revoked_occurrence = occurrence(&w, &room, SESSION, "fp8_revoked");
-    let person_id = w.staged(PERSON, &["id"], None).lines()
-        .find(|line| line.len() == 52).expect("APPARATUS: the deciding node fingerprint").to_owned();
+    let person_id = w
+        .staged(PERSON, &["id"], None)
+        .lines()
+        .find(|line| line.len() == 52)
+        .expect("APPARATUS: the deciding node fingerprint")
+        .to_owned();
     w.staged(AGENT, &["trust", "read", &person_id], None);
     let revoked = vox_agentcomms::drive::Request {
-        v: 2, session: SESSION.into(), operation: None, reconcile: false,
+        v: 2,
+        session: SESSION.into(),
+        operation: None,
+        reconcile: false,
         action: vox_agentcomms::drive::Action::Approve {
-            r#ref: "fp8_revoked".into(), occurrence: revoked_occurrence.clone(),
+            r#ref: "fp8_revoked".into(),
+            occurrence: revoked_occurrence.clone(),
         },
     };
-    let refused = rt.block_on(vox_core::node::drive_input::send(&at, room_id,
-        vox_core::node::link::b32_decode(w.staged(AGENT, &["id"], None).lines()
-            .find(|line| line.len() == 52).expect("APPARATUS: owner fingerprint"), "node").unwrap(), &revoked))
+    let refused = rt
+        .block_on(vox_core::node::drive_input::send(
+            &at,
+            room_id,
+            vox_core::node::link::b32_decode(
+                w.staged(AGENT, &["id"], None)
+                    .lines()
+                    .find(|line| line.len() == 52)
+                    .expect("APPARATUS: owner fingerprint"),
+                "node",
+            )
+            .unwrap(),
+            &revoked,
+        ))
         .expect("PRODUCT FP-8: the owner must explicitly refuse revoked Drive");
-    assert!(!refused.ok && refused.code.as_deref() == Some(vox_agentcomms::drive::NO_DRIVE),
-        "PRODUCT FP-8: the owner must recheck current Drive for the saved occurrence: {refused:?}");
-    let (ok, out, err) = w.vox(AGENT, &["room", "session", &room, SESSION,
-        "--approve", "fp8_revoked", &revoked_occurrence], None);
-    assert!(ok && decision(hook)["behavior"] == "allow",
-        "PRODUCT FP-8: the revoked decision must leave the live waiter for its owner: {out}{err}");
+    assert!(
+        !refused.ok && refused.code.as_deref() == Some(vox_agentcomms::drive::NO_DRIVE),
+        "PRODUCT FP-8: the owner must recheck current Drive for the saved occurrence: {refused:?}"
+    );
+    let (ok, out, err) = w.vox(
+        AGENT,
+        &[
+            "room",
+            "session",
+            &room,
+            SESSION,
+            "--approve",
+            "fp8_revoked",
+            &revoked_occurrence,
+        ],
+        None,
+    );
+    assert!(
+        ok && decision(hook)["behavior"] == "allow",
+        "PRODUCT FP-8: the revoked decision must leave the live waiter for its owner: {out}{err}"
+    );
     w.staged(AGENT, &["trust", "drive", &person_id], None);
     transcript.tool_result("fp8_revoked", "", false);
 
@@ -2352,33 +2670,69 @@ fn an_approval_is_answered_from_either_side_and_the_first_answer_wins() {
         listed.1
     );
 
-    let hook = ask("fp8_ended", "Bash", &serde_json::json!({"command": "touch FP8-ENDED"}));
+    let hook = ask(
+        "fp8_ended",
+        "Bash",
+        &serde_json::json!({"command": "touch FP8-ENDED"}),
+    );
     let ended_occurrence = occurrence(&w, &room, SESSION, "fp8_ended");
-    w.hook_done(&room, &ev("SessionEnd", serde_json::json!({"reason": "prompt_input_exit"})));
+    w.hook_done(
+        &room,
+        &ev(
+            "SessionEnd",
+            serde_json::json!({"reason": "prompt_input_exit"}),
+        ),
+    );
     let ended = vox_agentcomms::drive::Request {
-        v: 2, session: SESSION.into(), operation: None, reconcile: false,
-        action: vox_agentcomms::drive::Action::Approve { r#ref: "fp8_ended".into(), occurrence: ended_occurrence },
+        v: 2,
+        session: SESSION.into(),
+        operation: None,
+        reconcile: false,
+        action: vox_agentcomms::drive::Action::Approve {
+            r#ref: "fp8_ended".into(),
+            occurrence: ended_occurrence,
+        },
     };
-    let refusal = own(&ended, false).expect("PRODUCT FP-8: ended Session refusal");
-    assert!(!refusal.ok && refusal.said.contains("not open"),
-        "PRODUCT FP-8: ending a Session must refuse its displayed occurrence: {refusal:?}");
+    let refusal = own(&ended).expect("PRODUCT FP-8: ended Session refusal");
+    assert!(
+        !refusal.ok && refusal.said.contains("not open"),
+        "PRODUCT FP-8: ending a Session must refuse its displayed occurrence: {refusal:?}"
+    );
     let released = wait_within(hook, Duration::from_secs(20))
         .expect("PRODUCT FP-8: ending the Session did not release its hook");
-    assert!(!String::from_utf8_lossy(&released.stdout).contains("\"allow\""),
-        "PRODUCT FP-8: an ended request received an approval");
+    assert!(
+        !String::from_utf8_lossy(&released.stdout).contains("\"allow\""),
+        "PRODUCT FP-8: an ended request received an approval"
+    );
 
-    w.hook_done(&room, &ev("UserPromptSubmit", serde_json::json!({"prompt": "after Session end", "prompt_id": "fp8-reopen"})));
-    let hook = ask("fp8_restart", "Bash", &serde_json::json!({"command": "touch FP8-RESTART"}));
+    w.hook_done(
+        &room,
+        &ev(
+            "UserPromptSubmit",
+            serde_json::json!({"prompt": "after Session end", "prompt_id": "fp8-reopen"}),
+        ),
+    );
+    let hook = ask(
+        "fp8_restart",
+        "Bash",
+        &serde_json::json!({"command": "touch FP8-RESTART"}),
+    );
     let restart_occurrence = occurrence(&w, &room, SESSION, "fp8_restart");
     drop(_daemon);
     let _ = wait_within(hook, Duration::from_secs(20));
     w.staged(AGENT, &["node", "attach", AGENT], None);
     let _restarted_daemon = Daemon(w.data.clone());
     let restarted = vox_agentcomms::drive::Request {
-        v: 2, session: SESSION.into(), operation: None, reconcile: false,
-        action: vox_agentcomms::drive::Action::Approve { r#ref: "fp8_restart".into(), occurrence: restart_occurrence },
+        v: 2,
+        session: SESSION.into(),
+        operation: None,
+        reconcile: false,
+        action: vox_agentcomms::drive::Action::Approve {
+            r#ref: "fp8_restart".into(),
+            occurrence: restart_occurrence,
+        },
     };
-    let refusal = own(&restarted, false).expect("PRODUCT FP-8: restarted owner refusal");
+    let refusal = own(&restarted).expect("PRODUCT FP-8: restarted owner refusal");
     assert!(!refusal.ok,
         "PRODUCT FP-8: a restarted owner without the live waiter must not accept the displayed occurrence: {refusal:?}");
     println!("[proof] FP-8: revoked Drive, ended Session and restarted owner refused saved occurrences; the authorized owner still answered the fresh live request");

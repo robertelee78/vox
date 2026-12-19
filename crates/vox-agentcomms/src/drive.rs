@@ -117,9 +117,13 @@ impl Action {
     #[must_use]
     pub fn request(&self) -> Option<(&str, &str, &str)> {
         match self {
-            Self::Approve { r#ref, occurrence } | Self::Reject { r#ref, occurrence, .. } =>
-                Some(("approval", r#ref, occurrence)),
-            Self::Answer { r#ref, occurrence, .. } => Some(("question", r#ref, occurrence)),
+            Self::Approve { r#ref, occurrence }
+            | Self::Reject {
+                r#ref, occurrence, ..
+            } => Some(("approval", r#ref, occurrence)),
+            Self::Answer {
+                r#ref, occurrence, ..
+            } => Some(("question", r#ref, occurrence)),
             _ => None,
         }
     }
@@ -127,7 +131,11 @@ impl Action {
     /// Only request decisions use the occurrence-bound contract.
     #[must_use]
     pub fn version(&self) -> u64 {
-        if self.request().is_some() { 2 } else { 1 }
+        if self.request().is_some() {
+            2
+        } else {
+            1
+        }
     }
 
     /// The action's name, as the Session's `drive` entry says it.
@@ -170,7 +178,6 @@ pub const NO_DRIVE: &str = "no-drive";
 /// No reference-only fallback is safe when either side lacks occurrence-bound decisions.
 pub const INCOMPATIBLE_DECISION: &str =
     "Approvals and answers require compatible Vox versions: update the owning computer first and the deciding clients together, or answer at the origin";
-
 
 /// The receiver could not confirm its saved room pause state (for example a storage failure).
 /// This is distinct from a refusal which is known not to have changed it.

@@ -3144,12 +3144,19 @@ impl Router {
             pause: None,
         };
         if req.action.request().is_some()
-            && (req.v != 2 || req.action.request().is_some_and(|(_, _, occurrence)| occurrence.is_empty()))
+            && (req.v != 2
+                || req
+                    .action
+                    .request()
+                    .is_some_and(|(_, _, occurrence)| occurrence.is_empty()))
         {
             return refuse(vox_agentcomms::drive::INCOMPATIBLE_DECISION.into());
         }
         if req.v != req.action.version() || (req.reconcile && req.action.request().is_none()) {
-            return refuse(format!("drive protocol {} is not one this vox speaks", req.v));
+            return refuse(format!(
+                "drive protocol {} is not one this vox speaks",
+                req.v
+            ));
         }
         // A fingerprint outlives locking in the actor's view. Bind this request to the
         // currently attached actor, not merely to the same identity after a replacement.
@@ -3388,11 +3395,18 @@ impl Router {
                 copy.insert("text".into(), serde_json::json!(text));
             }
             Action::Approve { r#ref, occurrence }
-            | Action::Reject { r#ref, occurrence, .. }
-            | Action::Answer { r#ref, occurrence, .. } => {
+            | Action::Reject {
+                r#ref, occurrence, ..
+            }
+            | Action::Answer {
+                r#ref, occurrence, ..
+            } => {
                 copy.insert("ref".into(), serde_json::json!(r#ref));
                 copy.insert("occurrence".into(), serde_json::json!(occurrence));
-                copy.insert("request_kind".into(), serde_json::json!(req.action.request().map(|r| r.0)));
+                copy.insert(
+                    "request_kind".into(),
+                    serde_json::json!(req.action.request().map(|r| r.0)),
+                );
             }
             Action::Interrupt | Action::Stop | Action::RoomPause { .. } => {}
             Action::File {
@@ -3630,7 +3644,11 @@ impl Router {
         // Session end/rebinding and request delivery share the lifecycle fence. Authority is
         // rechecked below after any transcript wait, with no await before taking the waiter.
         let _decision_lifecycle = if req.action.request().is_some() {
-            Some(self.session_lifecycle(node, &req.session).lock_owned().await)
+            Some(
+                self.session_lifecycle(node, &req.session)
+                    .lock_owned()
+                    .await,
+            )
         } else {
             None
         };
@@ -3705,7 +3723,11 @@ impl Router {
                 )
                 .await,
             ),
-            Action::Reject { r#ref, occurrence, why } => handed(
+            Action::Reject {
+                r#ref,
+                occurrence,
+                why,
+            } => handed(
                 sink.answer(
                     node,
                     &req.session,
@@ -3722,7 +3744,11 @@ impl Router {
                 )
                 .await,
             ),
-            Action::Answer { r#ref, occurrence, answers } => handed(
+            Action::Answer {
+                r#ref,
+                occurrence,
+                answers,
+            } => handed(
                 sink.answer(
                     node,
                     &req.session,

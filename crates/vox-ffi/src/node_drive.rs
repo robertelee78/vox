@@ -74,13 +74,27 @@ impl VoxNode {
         let action = match action {
             NodeDriveAction::Text { text } => Action::Text { text },
             NodeDriveAction::Interrupt => Action::Interrupt,
-            NodeDriveAction::Approve { reference, occurrence } => Action::Approve { r#ref: reference, occurrence },
-            NodeDriveAction::Reject { reference, occurrence, why } => Action::Reject {
+            NodeDriveAction::Approve {
+                reference,
+                occurrence,
+            } => Action::Approve {
+                r#ref: reference,
+                occurrence,
+            },
+            NodeDriveAction::Reject {
+                reference,
+                occurrence,
+                why,
+            } => Action::Reject {
                 r#ref: reference,
                 occurrence,
                 why,
             },
-            NodeDriveAction::Answer { reference, occurrence, answers } => Action::Answer {
+            NodeDriveAction::Answer {
+                reference,
+                occurrence,
+                answers,
+            } => Action::Answer {
                 r#ref: reference,
                 occurrence,
                 answers: answers.into_iter().collect(),

@@ -7459,13 +7459,27 @@ impl VoxClient {
             DriveAction::Interrupt => Action::Interrupt,
             DriveAction::Stop => Action::Stop,
             DriveAction::Slash { command } => Action::Slash { text: command },
-            DriveAction::Approve { reference, occurrence } => Action::Approve { r#ref: reference, occurrence },
-            DriveAction::Reject { reference, occurrence, why } => Action::Reject {
+            DriveAction::Approve {
+                reference,
+                occurrence,
+            } => Action::Approve {
+                r#ref: reference,
+                occurrence,
+            },
+            DriveAction::Reject {
+                reference,
+                occurrence,
+                why,
+            } => Action::Reject {
                 r#ref: reference,
                 occurrence,
                 why,
             },
-            DriveAction::Answer { reference, occurrence, answers } => Action::Answer {
+            DriveAction::Answer {
+                reference,
+                occurrence,
+                answers,
+            } => Action::Answer {
                 r#ref: reference,
                 occurrence,
                 answers: answers.into_iter().collect(),
