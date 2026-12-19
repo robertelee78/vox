@@ -1333,8 +1333,12 @@ private struct RoomTimelineView: View {
                                 focused: timelineFocused
                                     && model.selectedMessage == item.id) {
                         clicked(item.id)
+                        model.selectedRequest = entry.request.map {
+                            NodeModel.SelectedRequest(reference: $0.reference, occurrence: $0.occurrence)
+                        }
                     }
-                    .accessibilityIdentifier("entry-row-\(entry.id)")
+                    .accessibilityIdentifier(entry.request == nil
+                        ? "entry-row-\(entry.id)" : "request-row-\(entry.id)")
                     .reportsFrame(of: item.id)
                     .id(item.id)
             }
@@ -2193,10 +2197,13 @@ private struct RoomTimelineView: View {
     }
 
     /// Scroll the request `reference`'s entry to the middle of the timeline, once it is drawn.
-    private func centre(_ reference: String?, _ scroller: ScrollViewProxy) {
-        guard let reference,
+    private func centre(_ selected: NodeModel.SelectedRequest?, _ scroller: ScrollViewProxy) {
+        guard let selected,
               let entry = (model.sessionEntries + [model.selectedEarlierRequest].compactMap { $0 })
-                .first(where: { $0.request?.reference == reference }) else { return }
+                .first(where: {
+                    $0.request?.reference == selected.reference
+                        && (selected.occurrence == nil || $0.request?.occurrence == selected.occurrence)
+                }) else { return }
         withAnimation(Theme.motion(reduced: reduceMotion)) {
             scroller.scrollTo("entry-\(entry.id)", anchor: .center)
         }

@@ -460,9 +460,13 @@ final class NodeModel: ObservableObject {
     /// A Session's draft, by its destination (`room/node/session`).
     var sessionDrafts: [String: String] = [:]
 
-    /// The request selected in the Session on screen, by its reference: what Approve (⌥⌘Y) and
-    /// Reject (⌥⌘N) act on, and where ⌘J and a notification land (P1).
-    @Published var selectedRequest: String?
+    /// A notification may locate a reference; only a displayed occurrence may be decided.
+    struct SelectedRequest: Equatable {
+        let reference: String
+        let occurrence: String?
+    }
+    /// The exact request selected in the Session on screen (P1, FP-8).
+    @Published var selectedRequest: SelectedRequest?
     /// The requests waiting on this node already known, by `room/node/session/reference`: one
     /// that is new notifies, once per Session (P1). Taken in silence the first time, so opening
     /// Vox notifies nothing.
@@ -4921,7 +4925,7 @@ extension NodeModel {
                 && epoch == nodeObservationEpoch && generation == roomReadGeneration
         }
         var references = Set(sessionEntries.compactMap { $0.request?.reference })
-        if let selected { references.insert(selected) }
+        if let selected { references.insert(selected.reference) }
         guard !references.isEmpty else {
             selectedEarlierRequest = nil
             return
@@ -4949,7 +4953,14 @@ extension NodeModel {
                 sessionWindowRevision = UUID()
             }
             selectedEarlierRequest = current.first { entry in
-                entry.request?.reference == selected && !sessionEntries.contains(where: { $0.id == entry.id })
+                entry.request?.reference == selected?.reference
+                    && (selected?.occurrence == nil || entry.request?.occurrence == selected?.occurrence)
+                    && !sessionEntries.contains(where: { $0.id == entry.id })
+            }
+            if let selected, selected.occurrence == nil,
+               let shown = (sessionEntries + [selectedEarlierRequest].compactMap { $0 })
+                .compactMap(\.request).last(where: { $0.reference == selected.reference }) {
+                selectedRequest = SelectedRequest(reference: shown.reference, occurrence: shown.occurrence)
             }
         } catch {
             guard currentContext() else { return }
@@ -5061,19 +5072,21 @@ extension NodeModel {
     func openRequest(room: String, node: String, session: String, reference: String) async {
         await show(.room(room))
         showing = .session(node: node, id: session)
-        selectedRequest = reference
+        selectedRequest = SelectedRequest(reference: reference, occurrence: nil)
         if let s = shownSession, s.canDrive { await refreshSessionRequests(room: room, session: s) }
     }
 
     /// The approval selected in the Session on screen, open and this node's to answer: what
     /// ⌥⌘Y and ⌥⌘N act on (P1). Questions are answered by their options, not these keys.
     var selectedApproval: (session: FfiSession, room: String, reference: String, occurrence: String)? {
-        guard let reference = selectedRequest, let s = shownSession, s.canDrive, s.open,
-              let room = roomOnScreen,
+        guard let selected = selectedRequest, let occurrence = selected.occurrence,
+              let s = shownSession, s.canDrive, s.open, let room = roomOnScreen,
               let r = (sessionEntries + [selectedEarlierRequest].compactMap { $0 })
-                .compactMap(\.request).first(where: { $0.reference == reference }),
+                .compactMap(\.request).first(where: {
+                    $0.reference == selected.reference && $0.occurrence == occurrence
+                }),
               r.state == nil, !r.isQuestion else { return nil }
-        return (s, room, reference, r.occurrence)
+        return (s, room, r.reference, occurrence)
     }
 
     /// Approve (⌥⌘Y) or Reject (⌥⌘N) the selected approval, and say what came of it (P1).
