@@ -870,15 +870,13 @@ final class NodeModel: ObservableObject {
     @Published var urgentAsked = 0
     /// The row the timeline keyboard is on; a request is armed only from this exact row.
     @Published var selectedMessage: String? {
-        didSet {
-            selectedRequest = highlightedSessionEntry?.request.map {
-                SelectedRequest(reference: $0.reference, occurrence: $0.occurrence)
-            }
-        }
+        didSet { syncSelectedRequest() }
     }
     /// Every message selected in the timeline, for ⌘C (v0.4.1): the one above, and those ⌘-click,
     /// ⇧-click, ⇧↑/⇧↓ or a drag across rows added.
-    @Published var selectedMessages: Set<String> = []
+    @Published var selectedMessages: Set<String> = [] {
+        didSet { syncSelectedRequest() }
+    }
     /// Where a ⇧-click or ⇧↑/⇧↓ range starts.
     var selectionAnchor: String?
     @Published var replyTo: RoomMessage?
@@ -5078,9 +5076,17 @@ extension NodeModel {
         if let s = shownSession, s.canDrive { await refreshSessionRequests(room: room, session: s) }
     }
 
-    /// Resolve the highlighted row without rebuilding or sorting the timeline for menu state.
+    /// Row movement and range/toggle changes must agree before a shortcut is armed.
+    private func syncSelectedRequest() {
+        selectedRequest = highlightedSessionEntry?.request.map {
+            SelectedRequest(reference: $0.reference, occurrence: $0.occurrence)
+        }
+    }
+
+    /// Resolve the sole highlighted row without rebuilding or sorting the timeline for menu state.
     private var highlightedSessionEntry: FfiSessionEntry? {
-        guard showingSession, let row = selectedMessage, row.hasPrefix("entry-") else { return nil }
+        guard showingSession, let row = selectedMessage, selectedMessages.count == 1,
+              selectedMessages.contains(row), row.hasPrefix("entry-") else { return nil }
         let id = row.dropFirst("entry-".count)
         if let entry = sessionEntries.first(where: { $0.id == id }) { return entry }
         return selectedEarlierRequest.flatMap { $0.id == id ? $0 : nil }
