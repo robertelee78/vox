@@ -96,8 +96,7 @@ struct RoomScreen: View {
                         }
                         .accessibilityIdentifier("room-earlier")
                     } else if read && !preparing && !shown.isEmpty {
-                        // Nothing earlier to read: every row this node holds of the room is shown.
-                        Text("This is the beginning of the room.").secondaryText()
+                        Text("Earliest messages on this phone.").secondaryText()
                             .accessibilityIdentifier("room-beginning")
                     }
                     if preparing {
@@ -120,7 +119,7 @@ struct RoomScreen: View {
                             .secondaryText()
                     }
                     if read && shown.isEmpty && !preparing && failure == nil {
-                        Text("Nothing has been said here yet.").secondaryText()
+                        Text("No messages on this phone yet. Tap the room title for Sync details.").secondaryText()
                             .accessibilityIdentifier("room-empty")
                     }
                     ForEach(shown, id: \.id) { message in

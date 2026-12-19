@@ -167,6 +167,9 @@ pub struct MemberStatus {
     pub inbound_consent: Option<bool>,
     /// Local progress through this author's control history, when a snapshot exists.
     pub controls: Option<ControlProgress>,
+    /// Does a live room connection list the next control position or coverage interval?
+    /// An offer is a locator, not evidence of receipt or of permission.
+    pub control_offer: Option<bool>,
     /// Whether this node has a live connection to it now.
     pub connected: bool,
     /// The latest failed dial received the daemon's uniform node-unavailable refusal.
@@ -211,6 +214,69 @@ pub const NOT_SHOWN_NO_KEY: &str =
     "some of its posts held here are not shown: no sender key from this member is held here";
 
 impl MemberStatus {
+    /// An observation about receiving from this member, safe for the unnamed
+    /// phone report. No peer-supplied reason or other member's name enters it.
+    #[must_use]
+    pub fn read_progress(&self) -> String {
+        let mut detail = String::new();
+        if let Some(c) = self.controls {
+            let _ = write!(
+                detail,
+                "Controls through {}: {} of {} admitted",
+                c.through, c.admitted, c.known
+            );
+            if let Some(last) = c.last {
+                let _ = write!(detail, " · Last admitted: {last}");
+            }
+            if let Some(next) = c.next {
+                let _ = write!(detail, " · Next needed: {next}");
+            } else if c.through < c.head.saturating_sub(1) {
+                let _ = write!(
+                    detail,
+                    " · Coverage not yet verified from {}",
+                    c.through + 1
+                );
+            }
+            if let Some(offered) = self.control_offer {
+                let what = if c.next.is_some() {
+                    "control position (header or body)"
+                } else {
+                    "coverage through the committed head"
+                };
+                let _ = write!(
+                    detail,
+                    "\nNext {what}: {}",
+                    if offered {
+                        "advertised by a connected provider"
+                    } else {
+                        "no connected provider advertising it"
+                    }
+                );
+            }
+            if let Some(position) = c.pending_effect {
+                let _ = write!(detail, "\nAdmitted but not yet applied at {position}");
+            }
+            let end = c.kinds.through.max(c.through);
+            if end == 0 {
+                detail.push_str("\nNo verified control interval yet");
+            } else {
+                let partial = if c.admitted < c.known || end > c.through {
+                    " (partial)"
+                } else {
+                    ""
+                };
+                let _ = write!(
+                    detail,
+                    "\nVerified control headers, positions 1–{end}{partial}: {}",
+                    c.kinds
+                );
+            }
+        } else {
+            detail.push_str("Control history unavailable");
+        }
+        detail
+    }
+
     /// A connected member has >=20 missing live entries and no observed walk for 60 seconds.
     /// This excludes older on-demand history and bodies marked owed after a peer reported
     /// them unavailable; held but undecryptable bodies are named by `key_waits` and
@@ -247,6 +313,48 @@ pub struct PreparingRoom {
     pub waiting: Option<(String, u64)>,
 }
 
+/// Validated signed controls, not a count of applied permissions or messages.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ControlKinds {
+    through: u64,
+    counts: [u64; 8],
+}
+
+impl ControlKinds {
+    pub(crate) fn observe(&mut self, seq: u64, kind: crate::log::history::SignedEntryKind) {
+        self.through = self.through.max(seq);
+        // The signed wire tags for control kinds are contiguous from one.
+        self.counts[kind as usize - 1] += 1;
+    }
+}
+
+impl std::fmt::Display for ControlKinds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::log::history::SignedEntryKind as Kind;
+        if self.through == 0 {
+            return f.write_str("none");
+        }
+        let mut separator = "";
+        for (kind, label) in [
+            (Kind::Governance, "governance"),
+            (Kind::Checkpoint, "checkpoints"),
+            (Kind::StepPolicy, "step policies"),
+            (Kind::SessionFloor, "Session floors"),
+            (Kind::PrivateSupport, "private support"),
+            (Kind::KeyPackage, "key packages"),
+            (Kind::ContextUpdate, "context updates"),
+            (Kind::Termination, "terminations"),
+        ] {
+            let count = self.counts[kind as usize - 1];
+            if count != 0 {
+                write!(f, "{separator}{label} {count}")?;
+                separator = "; ";
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Progress within the verified control interval beginning at position one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlProgress {
@@ -258,6 +366,14 @@ pub struct ControlProgress {
     pub admitted: usize,
     /// Earliest enumerated control in the interval without a published header.
     pub next: Option<u64>,
+    /// Last control admitted in the covered prefix.
+    pub last: Option<u64>,
+    /// First admitted control still waiting on its local effect.
+    pub pending_effect: Option<u64>,
+    /// End of this author's committed history on this node.
+    pub head: u64,
+    /// Breakdown of already validated controls, including those outside the prefix.
+    pub kinds: ControlKinds,
 }
 
 /// One outstanding history dependency, not necessarily the only one blocking a message.
@@ -302,6 +418,8 @@ pub struct RoomStatus {
     pub received_key_generations: usize,
     /// Whether this room still owes a bounded retained key-package processing turn.
     pub key_packages_pending: bool,
+    /// Logged key packages waiting for this room's governance-ready transition.
+    pub key_packages_waiting_on_authority: bool,
     /// Whether a saved keyring change (`vox trust remove`, `vox trust add`) is still being
     /// applied here: until it is, this node's posts here wait for it.
     pub trust_applying: bool,
@@ -658,6 +776,11 @@ impl StatusReport {
     pub fn to_json(&self) -> String {
         let mut j = String::from("{\"status\":\"Ready\",");
         let _ = write!(j, "\"now_ms\":{},", self.now);
+        let _ = write!(
+            j,
+            "\"uptime_ms\":{},",
+            self.now.saturating_sub(self.started)
+        );
         let _ = write!(j, "\"not_receiving_after_ms\":{},", NOT_RECEIVING_AFTER);
         let _ = write!(
             j,
@@ -757,7 +880,7 @@ impl StatusReport {
                     else { software.and_then(|s| s.application.release.as_deref()) };
                 let warning = crate::node::api::version_warning(self.application_release.as_deref(), release);
                 format!(
-                    "{{\"id\":{},\"me\":{},\"trusted\":{},\"connected\":{},\"daemon_answered\":{},\"advertised_through\":{},\"last_seen_ms\":{},\"last_sync_ms\":{},\"key_waits\":{},\"held_through\":{},\"holds_through\":{},\"verified_through\":{},\"missing_live_entries\":{},\"receipt_wait_ms\":{},\"key_delivery_pending\":{},\"not_shown\":{},\"application_release\":{},\"history_protocol\":{},\"claim_rules\":{},\"version_warning\":{}}}",
+                    "{{\"id\":{},\"me\":{},\"trusted\":{},\"connected\":{},\"daemon_answered\":{},\"advertised_through\":{},\"last_seen_ms\":{},\"last_sync_ms\":{},\"key_waits\":{},\"held_through\":{},\"holds_through\":{},\"verified_through\":{},\"missing_live_entries\":{},\"receipt_wait_ms\":{},\"key_delivery_pending\":{},\"not_shown\":{},\"application_release\":{},\"history_protocol\":{},\"claim_rules\":{},\"version_warning\":{},\"inbound_consent\":{},\"read_progress\":{}}}",
                     q(&b32_encode(&m.id)),
                     m.me,
                     m.trusted,
@@ -777,12 +900,18 @@ impl StatusReport {
                     release.map_or_else(|| "null".to_owned(), q),
                     software.map_or_else(|| "null".to_owned(), |s| s.history_protocol.to_string()),
                     software.and_then(|s| s.application.claim_rules.as_deref()).map_or_else(|| "null".to_owned(), q),
-                    warning.as_deref().map_or_else(|| "null".to_owned(), q)
+                    warning.as_deref().map_or_else(|| "null".to_owned(), q),
+                    match m.inbound_consent {Some(true) => "true", Some(false) => "false", None => "null"},
+                    q(&m.read_progress())
                 )
             });
             let frozen = list(r.frozen.iter().map(|d| q(&b32_encode(d))));
+            let waits = list(r.history_waits.iter().map(|w| {
+                format!("{{\"author\":{},\"kind\":{},\"first\":{},\"last\":{}}}",
+                    q(&b32_encode(&w.author)), q(w.kind), w.range.0, w.range.1)
+            }));
             format!(
-                "{{\"id\":{},\"name\":{},\"epoch\":{},\"last_sync_ms\":{},\"not_receiving\":{},\"retention\":{},\"step_retention\":{},\"key_generations\":{},\"received_key_generations\":{},\"key_packages_pending\":{},\"trust_applying\":{},\"governance_revision\":{},\"render_backfill_pending\":{},\"frozen\":[{}],\"refused_below_checkpoint\":{},\"entries\":{},\"log_entries\":{},\"own_feed_through\":{},\"members\":[{}]}}",
+                "{{\"id\":{},\"name\":{},\"epoch\":{},\"last_sync_ms\":{},\"not_receiving\":{},\"retention\":{},\"step_retention\":{},\"key_generations\":{},\"received_key_generations\":{},\"key_packages_pending\":{},\"key_packages_waiting_on_authority\":{},\"trust_applying\":{},\"governance_revision\":{},\"render_backfill_pending\":{},\"frozen\":[{}],\"refused_below_checkpoint\":{},\"entries\":{},\"log_entries\":{},\"own_feed_through\":{},\"history_waits\":[{}],\"members\":[{}]}}",
                 q(&b32_encode(&r.id)),
                 q(&r.name),
                 r.epoch,
@@ -793,6 +922,7 @@ impl StatusReport {
                 r.key_generations,
                 r.received_key_generations,
                 r.key_packages_pending,
+                r.key_packages_waiting_on_authority,
                 r.trust_applying,
                 r.governance_revision,
                 r.render_backfill_pending,
@@ -801,6 +931,7 @@ impl StatusReport {
                 r.entries,
                 r.log_entries,
                 r.own_feed_through,
+                waits,
                 list(members)
             )
         });

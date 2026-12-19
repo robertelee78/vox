@@ -21631,6 +21631,9 @@ impl Node {
                         .feed_coverage
                         .iter()
                         .find(|coverage| coverage.member == *m);
+                    let controls = history
+                        .and_then(|held| held.author(m))
+                        .map(|row| row.control_progress());
                     MemberStatus {
                         id: *m,
                         me: Some(*m) == me,
@@ -21639,9 +21642,11 @@ impl Node {
                             .projection_failure
                             .is_none()
                             .then(|| room.consenting.binary_search(m).is_ok()),
-                        controls: history
-                            .and_then(|held| held.author(m))
-                            .map(|row| row.control_progress()),
+                        controls,
+                        control_offer: controls.as_ref().filter(|_| Some(*m) != me).and_then(|c| {
+                            self.history_holdings
+                                .control_offer(room.channel_id, room.epoch, m, c)
+                        }),
                         connected: connected.contains(m),
                         daemon_answered: crate::node::status::SyncBook::daemon_answered(
                             &self.sync_book,
@@ -21700,6 +21705,9 @@ impl Node {
                 key_generations: room.key_generations,
                 received_key_generations: room.received_key_generations,
                 key_packages_pending: room.key_packages_pending,
+                key_packages_waiting_on_authority: self
+                    .key_package_governance_wait
+                    .contains(&room.channel_id),
                 trust_applying: room.trust_reconciled_through < self.trust_generation,
                 governance_revision: room.governance_revision,
                 render_backfill_pending: room.render_backfill_pending,

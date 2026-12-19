@@ -254,11 +254,14 @@ impl VoxNode {
                 room.received_key_generations,
                 room.governance_revision
             );
+            let _ = write!(summary, "\nNode uptime: {} s", report.now.saturating_sub(report.started) / 1000);
             if room.trust_applying {
                 summary.push_str("\nApplying trust changes");
             }
-            if room.key_packages_pending {
-                summary.push_str("\nProcessing key packages");
+            if room.key_packages_waiting_on_authority {
+                summary.push_str("\nKey packages waiting for room governance to be applied here");
+            } else if room.key_packages_pending {
+                summary.push_str("\nLocal key package processing pending");
             }
             if room.render_backfill_pending {
                 summary.push_str("\nRendering saved messages");
@@ -273,7 +276,7 @@ impl VoxNode {
                     )
                 };
                 let (first, last) = wait.range;
-                let _ = write!(summary, "\nWaiting on {who}: {} {first}", wait.kind);
+                let _ = write!(summary, "\nHistory wait (example) on {who}: {} {first}", wait.kind);
                 if last != first {
                     let _ = write!(summary, "–{last}");
                 }
@@ -313,12 +316,7 @@ impl VoxNode {
                 if let Some((end, span)) = member.live_window {
                     let _ = write!(detail, "\nLive window through {end}: unfinished span {span}");
                 }
-                if let Some(c) = member.controls {
-                    let _ = write!(detail, "\nControls through {}: {} of {} admitted", c.through, c.admitted, c.known);
-                    if let Some(next) = c.next {
-                        let _ = write!(detail, " · Next needed: {next}");
-                    }
-                }
+                let _ = write!(detail, "\n{}", member.read_progress());
                 if room.frozen.contains(&member.id) {
                     detail.push_str("\nHistory frozen");
                 }

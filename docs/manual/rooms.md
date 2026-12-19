@@ -32,6 +32,13 @@ Some preparation depends on history or other members and may take longer. `vox r
 `vox status` and `vox doctor --room` report the current state without waiting for the room to open.
 The daemon's console says `holding room … open` when a preparing room becomes readable.
 
+For missing replies, run `vox status` or on iPhone tap the room title, then **Sync details**.
+Compare two readings while Vox stays open. “Last admitted” is a verified control position,
+not a displayed post. The counts describe signed headers already verified here, not the
+total still to fetch. A connected provider can offer another member's history. No offer
+recorded now does not mean that member refused to trust you. Your receipts cover what you
+sent, not what you can read.
+
 ## Create or join
 
 To create a room and print its link, run:

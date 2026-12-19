@@ -168,6 +168,11 @@ pub(crate) struct HeldAuthor {
     /// found.
     controls_covered: u64,
     control_positions: Vec<u64>,
+    /// Counts from the same validated headers already read to publish this row.
+    kinds: crate::node::status::ControlKinds,
+    /// A control can wait on another author's context after its header is here.
+    /// Track these positions directly: effects need not finish in position order.
+    unapplied_controls: Runs,
     /// The Have this node tells of the author: its newest page, with its heads, proof and
     /// controls; and its older pages of body runs (`AuthorHave::bodies_span`), oldest first.
     pub(crate) have: AuthorHave,
@@ -221,6 +226,10 @@ impl HeldAuthor {
             known,
             admitted,
             next: covered.get(admitted).copied(),
+            last: admitted.checked_sub(1).map(|i| covered[i]),
+            pending_effect: self.unapplied_controls.iter().next().map(|(lo, _)| lo),
+            head: self.committed_size(),
+            kinds: self.kinds,
         }
     }
 
@@ -276,19 +285,24 @@ impl HeldAuthor {
         read: &entry_store::Read<'_>,
         author: &Digest32,
         seq: u64,
+        count_new: bool,
     ) -> Result<()> {
         let header = read.history_position_header(author, seq)?;
         let walked = match &header {
             Some(header) => completed(room, read, header)?,
             None => false,
         };
-        let package = header.as_ref().is_some_and(|header| {
-            header
-                .skeleton
-                .v2
-                .as_ref()
-                .is_some_and(|v2| v2.kind == SignedEntryKind::KeyPackage)
-        });
+        let kind = header
+            .as_ref()
+            .and_then(|entry| entry.skeleton.v2.as_ref())
+            .map(|v2| v2.kind);
+        if let Some(control) = kind.filter(|k| k.is_control()) {
+            if count_new {
+                self.kinds.observe(seq, control);
+            }
+            self.unapplied_controls.set(seq, !walked);
+        }
+        let package = kind == Some(SignedEntryKind::KeyPackage);
         // A package's body is held here exactly when its published entry carries it
         // (`Read::history_body_stored`, the fact serving sends from): not when a debt or the
         // missing set says so. Its live debt says only that recovery still owes it, and is
@@ -470,7 +484,11 @@ impl ChannelState {
             }
         };
         for &seq in positions {
-            row.position(self, read, &author, seq)?;
+            // On rebuild the two disjoint walks below count all validated
+            // controls. Subsequent body, effect and expiry changes revisit
+            // the same immutable header and must not count it a second time.
+            let new_header = old.is_some() && !row.proof.contains(seq);
+            row.position(self, read, &author, seq, new_header)?;
         }
         let conflict = state
             .observed_conflict
@@ -520,7 +538,7 @@ impl ChannelState {
             // a need below it that is already met is found so by the answer check.
             for seq in row.floor.max(1)..=size {
                 if row.proof.contains(seq) {
-                    row.position(self, read, &author, seq)?;
+                    row.position(self, read, &author, seq, true)?;
                 }
             }
         }
@@ -549,7 +567,7 @@ impl ChannelState {
             // stored payload, never from the runs above.
             for seq in row.control_positions.clone() {
                 if (seq < row.floor || seq > size) && row.proof.contains(seq) {
-                    row.position(self, read, &author, seq)?;
+                    row.position(self, read, &author, seq, true)?;
                 }
             }
         }

@@ -333,6 +333,9 @@ fn render(v: &Value) -> Result<String, AppError> {
         let _ = writeln!(o, "daemon log: {path}");
     }
     o.push_str(&render_stores(v));
+    if let Some(ms) = v["uptime_ms"].as_u64() {
+        let _ = writeln!(o, "node uptime at this reading: {} s", ms / 1000);
+    }
     let _ = writeln!(
         o,
         "governance work: {}",
@@ -463,6 +466,27 @@ fn render(v: &Value) -> Result<String, AppError> {
                 r.get("step_retention").and_then(Value::as_u64).unwrap_or(0)
             )
         );
+        if r["key_packages_waiting_on_authority"] == true {
+            let _ = writeln!(
+                o,
+                "    key packages waiting for room governance to be applied here"
+            );
+        } else if r["key_packages_pending"] == true {
+            let _ = writeln!(o, "    local key package processing pending");
+        }
+        for wait in r["history_waits"].as_array().into_iter().flatten() {
+            let _ = write!(
+                o,
+                "    history wait (example) on {}: {} {}",
+                short(s(wait, "author")),
+                s(wait, "kind"),
+                wait["first"]
+            );
+            if wait["first"] != wait["last"] {
+                let _ = write!(o, "–{}", wait["last"]);
+            }
+            o.push('\n');
+        }
         if r["trust_applying"] == true {
             let _ = writeln!(
                 o,
@@ -511,6 +535,19 @@ fn render(v: &Value) -> Result<String, AppError> {
                     .as_u64()
                     .map_or_else(|| "none shown".to_owned(), |seq| seq.to_string()),
             );
+            if !flag("me") && m.get("inbound_consent").is_some() {
+                let consent = match m["inbound_consent"].as_bool() {
+                    Some(true) => "observed",
+                    Some(false) => "not observed",
+                    None => "unavailable",
+                };
+                let _ = writeln!(o, "      room consent: {consent}");
+                if let Some(progress) = m.get("read_progress").and_then(Value::as_str) {
+                    for line in progress.lines() {
+                        let _ = writeln!(o, "      {line}");
+                    }
+                }
+            }
             if let Some(said) = m.get("key_waits").and_then(Value::as_str) {
                 let _ = writeln!(o, "      {said}");
             }
