@@ -398,12 +398,12 @@ pub enum DriveAct {
     /// Stop it (its Ctrl-C).
     Stop,
     /// Approve the approval request with this ref (DR-1.4).
-    Approve(String),
+    Approve(String, String),
     /// Reject the approval request with this ref, with the reason the model is given, if any.
-    Reject(String, Option<String>),
+    Reject(String, String, Option<String>),
     /// Answer the question request with this ref: for each question, an option's number as shown
     /// or text typed as the answer (DR-1.5).
-    Answer(String, Vec<(crate::session_drive_ui::Question, String)>),
+    Answer(String, String, Vec<(crate::session_drive_ui::Question, String)>),
     /// Send the session the file or folder at this path, with a note (DR-1.7).
     File(String, Option<String>),
 }
@@ -417,6 +417,8 @@ pub struct SessionLineView {
     pub details: Vec<(String, String)>,
     /// The harness's id for the request it is about (`ref`), empty for none.
     pub reference: String,
+    /// Owner-minted occurrence of the displayed request.
+    pub occurrence: String,
     /// What it waits for from a driver: an open approval or question, or `None` (DR-1.4, DR-1.5).
     pub waiting: Option<crate::session_cli::Waiting>,
     /// A waiting question's questions and their options, for an answer.

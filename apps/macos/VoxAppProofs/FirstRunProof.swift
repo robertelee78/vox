@@ -3761,7 +3761,7 @@ final class FirstRunProof: XCTestCase {
     func testSessionsAreDrivenWhereTheyAreShown() throws {
         let env = ProcessInfo.processInfo.environment
         let selectedStep = env["VOX_PROOF_STEP"] ?? ""
-        guard selectedStep.isEmpty || selectedStep == "room-ask" || selectedStep == "omp-image" else {
+        guard selectedStep.isEmpty || selectedStep == "room-ask" || selectedStep == "omp-image" || selectedStep == "requests" else {
             throw Apparatus("unsupported Sessions journey step: \(selectedStep)")
         }
         if !selectedStep.isEmpty { print("SELECTED PROOF STEP: \(selectedStep)") }
@@ -4009,7 +4009,7 @@ final class FirstRunProof: XCTestCase {
         let asked = root.appendingPathComponent("asked")
         var pendingHookPid: String?
         defer { if let pendingHookPid { _ = stager.run(["/bin/kill", pendingHookPid], env: [:]) } }
-        if selectedStep.isEmpty {
+        if selectedStep.isEmpty || selectedStep == "requests" {
             for (session, words) in [(s1, "S1-WORDS"), (s2, "S2-WORDS")] {
                 try stager.write(Data(("{\"type\":\"custom-title\",\"customTitle\":\"" + words + "\"}\n").utf8), to: work + "/\(session).jsonl")
                 // A bounded hook says to try again on the next turn when the daemon is still
@@ -4851,7 +4851,7 @@ final class FirstRunProof: XCTestCase {
             }
         }
 
-        if selectedStep.isEmpty {
+        if selectedStep.isEmpty || selectedStep == "requests" {
             let s1Read = { self.run(vox, ["room", "session", "--node", "alice", "--json", room, s1], env: voxEnv).out }
             // P1: the room's mark leads to its Session; the waiting request is selected by a click.
             // Next Room That Needs You and its shortcut were removed by the decider (#766).
@@ -4913,6 +4913,56 @@ final class FirstRunProof: XCTestCase {
             XCTAssertTrue(answered.contains("\"allow\""),
                           "PRODUCT: ⌥⌘Y must approve the selected request: S1's hook must get allow; it printed \(answered.debugDescription)")
 
+
+            if selectedStep == "requests" {
+                // The same real hook apparatus is answered through all three native controls.
+                func stageRequest(_ reference: String, tool: String, input: [String: Any]) throws -> String {
+                    try hook(event(s1, "PreToolUse", ["tool_name": tool, "tool_input": input, "tool_use_id": reference]))
+                    let path = root.appendingPathComponent(reference).path
+                    try stager.write(Data(event(s1, "PermissionRequest", ["tool_name": tool,
+                        "tool_input": input, "permission_suggestions": []]).utf8), to: path + ".json")
+                    let started = stager.run(["/bin/sh", "-c",
+                        "cd \"$1\" || exit 1; \"$2\" agent hook --node claude-a --room \"$3\" < \"$4.json\" > \"$4.out\" 2>&1 & echo $!",
+                        "hook", work, vox, room, path], env: hookEnv)
+                    let pid = started.out.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard started.status == 0, Int32(pid) != nil else {
+                        throw Apparatus("the native request hook did not start: \(started.out)")
+                    }
+                    pendingHookPid = pid
+                    return path
+                }
+                func hookDecision(_ path: String) throws -> [String: Any] {
+                    let until = Date().addingTimeInterval(20)
+                    var output = ""
+                    repeat {
+                        output = stager.run(["/bin/cat", path + ".out"], env: [:]).out
+                        if let frame = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
+                           let specific = frame["hookSpecificOutput"] as? [String: Any],
+                           let decision = specific["decision"] as? [String: Any] { return decision }
+                        Thread.sleep(forTimeInterval: 0.25)
+                    } while Date() < until
+                    throw Product("the native decision did not reach its originating hook: \(output)")
+                }
+                let reject = try stageRequest("toolu_FP8_R", tool: "Bash",
+                    input: ["command": "touch FP8-REJECT", "description": "Do not create this file"])
+                tap(ui, Key.id("request-reject-toolu_FP8_R"), "Reject the displayed exact approval")
+                let rejection = try hookDecision(reject)
+                XCTAssertEqual(rejection["behavior"] as? String, "deny",
+                    "PRODUCT FP-8: Reject must reach the displayed request's originating hook: \(rejection)")
+                let question = try stageRequest("toolu_FP8_Q", tool: "AskUserQuestion",
+                    input: ["questions": [["question": "FP8 Which colour?", "header": "Colour",
+                        "multiSelect": false, "options": [
+                            ["label": "Red", "description": "red"],
+                            ["label": "Blue", "description": "blue"]]]]])
+                tap(ui, Key.id("request-option-toolu_FP8_Q-2"), "Answer the displayed exact question Blue")
+                let answer = try hookDecision(question)
+                let updated = answer["updatedInput"] as? [String: Any]
+                let answers = updated?["answers"] as? [String: String]
+                XCTAssertEqual(answers?["FP8 Which colour?"], "Blue",
+                    "PRODUCT FP-8: Answer must reach the displayed question's originating hook: \(answer)")
+                print("[proof] FP-8 native requests: selected approval shortcut, Reject and Answer reached their originating live hooks; other Sessions journeys NOT RUN")
+                return
+            }
 
             // D12: work's draft survives going to other and back.
             tap(ui, Key.id("session-general"), "General in work's Sessions")

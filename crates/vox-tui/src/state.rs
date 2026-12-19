@@ -918,13 +918,14 @@ impl UiState {
                     return Action::Redraw;
                 };
                 let act = match (line.waiting, c) {
-                    (Some(Waiting::Approval), 'a') => DriveAct::Approve(line.reference.clone()),
+                    (Some(Waiting::Approval), 'a') => DriveAct::Approve(line.reference.clone(), line.occurrence.clone()),
                     (Some(Waiting::Approval), 'r') => {
-                        DriveAct::Reject(line.reference.clone(), None)
+                        DriveAct::Reject(line.reference.clone(), line.occurrence.clone(), None)
                     }
                     (Some(Waiting::Question), '1'..='9') if line.questions.len() == 1 => {
                         DriveAct::Answer(
                             line.reference.clone(),
+                            line.occurrence.clone(),
                             vec![(line.questions[0].clone(), c.to_string())],
                         )
                     }
@@ -2185,10 +2186,11 @@ pub fn parse_command(line: &str, ui: &UiState, vm: &ViewModel) -> Option<Parsed>
                     )));
                 };
                 if verb == "approve" {
-                    DriveAct::Approve(l.reference.clone())
+                    DriveAct::Approve(l.reference.clone(), l.occurrence.clone())
                 } else {
                     DriveAct::Reject(
                         l.reference.clone(),
+                        l.occurrence.clone(),
                         Some(rest.to_owned()).filter(|w| !w.is_empty()),
                     )
                 }
@@ -2213,6 +2215,7 @@ pub fn parse_command(line: &str, ui: &UiState, vm: &ViewModel) -> Option<Parsed>
                 }
                 DriveAct::Answer(
                     l.reference.clone(),
+                    l.occurrence.clone(),
                     l.questions
                         .iter()
                         .cloned()

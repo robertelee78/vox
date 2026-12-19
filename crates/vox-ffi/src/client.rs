@@ -1504,6 +1504,7 @@ fn session_entry(
         }),
         request: l.request.as_ref().map(|q| FfiRequest {
             reference: q.reference.clone(),
+            occurrence: q.occurrence.clone(),
             is_question: q.is_question,
             questions: q
                 .questions
@@ -1545,6 +1546,8 @@ pub struct FfiSessionFile {
 pub struct FfiRequest {
     /// What [`VoxClient::drive`]'s approve, reject or answer takes.
     pub reference: String,
+    /// Owner-minted identity of the request displayed to the person.
+    pub occurrence: String,
     /// A question, rather than an approval.
     pub is_question: bool,
     /// A question's parts; none for an approval.
@@ -1824,7 +1827,8 @@ pub(crate) async fn drive_send(
         };
     }
     let request = Drive {
-        v: 1,
+        reconcile: false,
+        v: action.version(),
         session,
         operation: Some(operation.clone()),
         action,
@@ -2190,11 +2194,15 @@ pub enum DriveAction {
     Approve {
         /// The request's `ref`.
         reference: String,
+        /// Owner-minted occurrence copied from the displayed request.
+        occurrence: String,
     },
     /// Reject it, with the reason the model is given.
     Reject {
         /// The request's `ref`.
         reference: String,
+        /// Owner-minted occurrence copied from the displayed request.
+        occurrence: String,
         /// Why.
         why: Option<String>,
     },
@@ -2202,6 +2210,8 @@ pub enum DriveAction {
     Answer {
         /// The request's `ref`.
         reference: String,
+        /// Owner-minted occurrence copied from the displayed request.
+        occurrence: String,
         /// Each question's answer; several choices joined with ", ".
         answers: HashMap<String, String>,
     },
@@ -7449,13 +7459,15 @@ impl VoxClient {
             DriveAction::Interrupt => Action::Interrupt,
             DriveAction::Stop => Action::Stop,
             DriveAction::Slash { command } => Action::Slash { text: command },
-            DriveAction::Approve { reference } => Action::Approve { r#ref: reference },
-            DriveAction::Reject { reference, why } => Action::Reject {
+            DriveAction::Approve { reference, occurrence } => Action::Approve { r#ref: reference, occurrence },
+            DriveAction::Reject { reference, occurrence, why } => Action::Reject {
                 r#ref: reference,
+                occurrence,
                 why,
             },
-            DriveAction::Answer { reference, answers } => Action::Answer {
+            DriveAction::Answer { reference, occurrence, answers } => Action::Answer {
                 r#ref: reference,
+                occurrence,
                 answers: answers.into_iter().collect(),
             },
         };

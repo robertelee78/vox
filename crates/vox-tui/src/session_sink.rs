@@ -227,6 +227,8 @@ fn call_bytes(call: &ToolCall) -> usize {
 
 /// One approval or question waiting.
 struct Ask {
+    /// The room in which this exact owner request was admitted.
+    room: vox_core::hash::Digest32,
     /// Distinguishes a replacement using the same harness id across an admission await.
     ticket: Arc<()>,
     /// `approval` or `question`.
@@ -959,7 +961,7 @@ impl Sink {
         transcript: String,
     ) -> Option<String> {
         let lifecycle = (self.lifecycle_of)(node, session).lock_owned().await;
-        (self.room_of)(node, session)?;
+        let room = (self.room_of)(node, session)?;
         let Ok(Value::Object(mut entry)) = serde_json::from_str::<Value>(&body) else {
             return None;
         };
@@ -1000,6 +1002,7 @@ impl Sink {
                     s.asks.insert(
                         id.clone(),
                         Ask {
+                            room,
                             ticket: Arc::clone(&ticket),
                             of: of.clone(),
                             occurrence: occurrence.clone(),
@@ -1274,7 +1277,7 @@ impl Sink {
         check: impl Fn(&Given) -> Result<(), String> + Send + Sync + 'static,
     ) -> Option<(oneshot::Receiver<Given>, RequestTicket)> {
         let lifecycle = (self.lifecycle_of)(node, session).lock_owned().await;
-        (self.room_of)(node, session)?;
+        let room = (self.room_of)(node, session)?;
         let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(&entry) else {
             return None;
         };
@@ -1296,6 +1299,7 @@ impl Sink {
             s.asks.insert(
                 id.clone(),
                 Ask {
+                    room,
                     ticket: Arc::clone(&ticket),
                     of,
                     occurrence,
@@ -1439,11 +1443,15 @@ impl Sink {
     /// A member with drive answered `id` in the Session (the drive router calls this once it has
     /// checked drive and the session, DR-2, DR-5). The first answer is handed to the waiting
     /// hook; any later one is refused with the reason.
+    #[allow(clippy::too_many_arguments)]
     pub async fn answer(
         &self,
         node: &NodeName,
         session: &str,
         id: &str,
+        room: &vox_core::hash::Digest32,
+        occurrence: &str,
+        reconcile: bool,
         answerer: (&str, &str),
         given: Given,
         authorize: impl FnOnce(&mut dyn FnMut() -> Handed) -> Handed,
@@ -1481,6 +1489,24 @@ impl Sink {
                 .is_none_or(|(ticket, _)| !Arc::ptr_eq(ticket, &ask.ticket))
             {
                 return Handed::Refused(NOT_WAITING.into());
+            }
+            let kind = match &given {
+                Given::Approve { .. } => "approval",
+                Given::Answer(_) => "question",
+            };
+            // Match the public occurrence and its type while holding the very lock that
+            // takes the waiter. A reusable harness reference never selects a newer ask.
+            if ask.room != *room || occurrence.is_empty() || ask.occurrence != occurrence || ask.of != kind {
+                return Handed::Refused(
+                    "that request occurrence is stale or belongs to a different request; read the current request or answer at the origin".into(),
+                );
+            }
+            if reconcile {
+                return if ask.given.as_ref().is_some_and(|(who, decision)| who == by && decision == &given) {
+                    Handed::ToHarness
+                } else {
+                    Handed::Refused("consumption of that request occurrence is not established; inspect the origin before deciding again".into())
+                };
             }
             if scan.as_ref().is_some_and(|scan| !scan.ready_to_answer()) {
                 return Handed::Refused(

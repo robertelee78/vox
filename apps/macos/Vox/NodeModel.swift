@@ -5067,20 +5067,20 @@ extension NodeModel {
 
     /// The approval selected in the Session on screen, open and this node's to answer: what
     /// ⌥⌘Y and ⌥⌘N act on (P1). Questions are answered by their options, not these keys.
-    var selectedApproval: (session: FfiSession, room: String, reference: String)? {
+    var selectedApproval: (session: FfiSession, room: String, reference: String, occurrence: String)? {
         guard let reference = selectedRequest, let s = shownSession, s.canDrive, s.open,
               let room = roomOnScreen,
               let r = (sessionEntries + [selectedEarlierRequest].compactMap { $0 })
                 .compactMap(\.request).first(where: { $0.reference == reference }),
               r.state == nil, !r.isQuestion else { return nil }
-        return (s, room, reference)
+        return (s, room, reference, r.occurrence)
     }
 
     /// Approve (⌥⌘Y) or Reject (⌥⌘N) the selected approval, and say what came of it (P1).
     func answerSelected(approve: Bool) async {
         guard let a = selectedApproval else { return }
-        let action: DriveAction = approve ? .approve(reference: a.reference)
-            : .reject(reference: a.reference, why: nil)
+        let action: DriveAction = approve ? .approve(reference: a.reference, occurrence: a.occurrence)
+            : .reject(reference: a.reference, occurrence: a.occurrence, why: nil)
         // What came of it is this operation's outcome (P6): done, refused, or not known.
         let operation = approve ? "approve-request" : "reject-request"
         let attempt = begin(operation)

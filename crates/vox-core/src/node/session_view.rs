@@ -170,6 +170,8 @@ pub struct FileLine {
 pub struct RequestLine {
     /// What a driver's approve, reject or answer names.
     pub reference: String,
+    /// Owner-minted identity of this exact request, never a reusable harness reference.
+    pub occurrence: String,
     /// A question, rather than an approval.
     pub is_question: bool,
     /// A question's parts, each its text and its options' labels, as the session wrote them: what
@@ -340,6 +342,9 @@ fn request_state(
     bodies: &[Body],
     names: &dyn Names,
 ) -> Option<String> {
+    if b.str("occurrence").is_empty() {
+        return Some(vox_agentcomms::drive::INCOMPATIBLE_DECISION.into());
+    }
     if b.fields.get("answerable").and_then(Value::as_bool) == Some(false) {
         return Some(format!("not answerable from Vox: {}", b.str("why")));
     }
@@ -618,6 +623,7 @@ pub fn lines(rows: &[SessionRow], label: &str, names: &dyn Names) -> Vec<Line> {
                 let state = request_state(b, at, &resolved, &bodies, names);
                 request = Some(RequestLine {
                     reference: b.reference().to_owned(),
+                    occurrence: b.str("occurrence").to_owned(),
                     is_question: false,
                     questions: Vec::new(),
                     state: state.clone(),
@@ -680,6 +686,7 @@ pub fn lines(rows: &[SessionRow], label: &str, names: &dyn Names) -> Vec<Line> {
                 let state = request_state(b, at, &resolved, &bodies, names);
                 request = Some(RequestLine {
                     reference: b.reference().to_owned(),
+                    occurrence: b.str("occurrence").to_owned(),
                     is_question: true,
                     questions: parts,
                     state: state.clone(),
@@ -973,28 +980,29 @@ pub fn render(lines: &[Line], details: bool, answer_with: &str) -> String {
                 })
                 .collect::<Option<Vec<_>>>()
         });
-        let pasted = vox_text::shell::arg(&l.reference).zip(pairs);
+        let occurrence = l.request.as_ref().map(|q| q.occurrence.as_str()).unwrap_or_default();
+        let pasted = vox_text::shell::arg(&l.reference).zip(vox_text::shell::arg(occurrence)).zip(pairs);
         match (l.waiting, l.reference.as_str(), pasted) {
             (_, "", _) | (None, _, _) => {}
             (Some(_), _, None) => s.push_str(
                 "    waiting: answer it in the Vox app or TUI, or at the session's terminal: a \
                  pasted command cannot carry its ref or a question's text whole\n",
             ),
-            (Some(Waiting::Approval), _, Some((r, _))) => s.push_str(&format!(
-                "    waiting: {answer_with} --approve {r}, or {answer_with} --reject {r}\n"
+            (Some(Waiting::Approval), _, Some(((r, occurrence), _))) => s.push_str(&format!(
+                "    waiting: {answer_with} --approve {r} {occurrence}, or {answer_with} --reject {r} {occurrence}\n"
             )),
             // A question, too, is answered by a command a person can paste (ADR-029 DR-1.5):
             // the ref whole, then one `QUESTION=ANSWER` pair per question, its text filled in and
             // the answer left to type. The earlier sentence named the flag and no command, and
             // a person reading the Session in a terminal had nothing to copy.
-            (Some(Waiting::Question), _, Some((r, pairs))) => {
+            (Some(Waiting::Question), _, Some(((r, occurrence), pairs))) => {
                 let pairs = if pairs.is_empty() {
                     "QUESTION=ANSWER".to_owned()
                 } else {
                     pairs.join(" ")
                 };
                 s.push_str(&format!(
-                    "    waiting: {answer_with} --answer {r} {pairs}\n"
+                    "    waiting: {answer_with} --answer {r} {occurrence} {pairs}\n"
                 ));
             }
         }

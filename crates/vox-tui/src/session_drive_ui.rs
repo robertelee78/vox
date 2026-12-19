@@ -96,12 +96,13 @@ pub async fn stop(paths: &Paths, t: &Target) -> Result<String, String> {
 ///
 /// # Errors
 /// As [`say`].
-pub async fn approve(paths: &Paths, t: &Target, reference: &str) -> Result<String, String> {
+pub async fn approve(paths: &Paths, t: &Target, reference: &str, occurrence: &str) -> Result<String, String> {
     act(
         paths,
         t,
         Action::Approve {
             r#ref: reference.to_owned(),
+            occurrence: occurrence.to_owned(),
         },
     )
     .await
@@ -115,6 +116,7 @@ pub async fn reject(
     paths: &Paths,
     t: &Target,
     reference: &str,
+    occurrence: &str,
     why: Option<&str>,
 ) -> Result<String, String> {
     act(
@@ -122,6 +124,7 @@ pub async fn reject(
         t,
         Action::Reject {
             r#ref: reference.to_owned(),
+            occurrence: occurrence.to_owned(),
             why: why
                 .map(str::trim)
                 .filter(|w| !w.is_empty())
@@ -173,6 +176,7 @@ pub async fn answer(
     paths: &Paths,
     t: &Target,
     reference: &str,
+    occurrence: &str,
     questions: &[(Question, String)],
 ) -> Result<String, String> {
     let mut answers = BTreeMap::new();
@@ -198,6 +202,7 @@ pub async fn answer(
         t,
         Action::Answer {
             r#ref: reference.to_owned(),
+            occurrence: occurrence.to_owned(),
             answers,
         },
     )
@@ -249,7 +254,8 @@ async fn act(paths: &Paths, t: &Target, action: Action) -> Result<String, String
         ));
     }
     let request = Request {
-        v: 1,
+        reconcile: false,
+        v: action.version(),
         session: t.session.clone(),
         operation: None,
         action,

@@ -936,6 +936,7 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         id,
         alice_fp_for_drive,
         &vox_agentcomms::drive::Request {
+            reconcile: false,
             v: 1,
             session: SESSION.to_owned(),
             operation: None,
