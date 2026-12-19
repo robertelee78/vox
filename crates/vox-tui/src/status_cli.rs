@@ -463,6 +463,24 @@ fn render(v: &Value) -> Result<String, AppError> {
                 r.get("step_retention").and_then(Value::as_u64).unwrap_or(0)
             )
         );
+        if r["key_packages_waiting_on_authority"] == true {
+            let _ = writeln!(o, "    key packages waiting for room authority");
+        } else if r["key_packages_pending"] == true {
+            let _ = writeln!(o, "    local key package processing pending");
+        }
+        for wait in r["history_waits"].as_array().into_iter().flatten() {
+            let _ = write!(
+                o,
+                "    waiting on {}: {} {}",
+                short(s(wait, "author")),
+                s(wait, "kind"),
+                wait["first"]
+            );
+            if wait["first"] != wait["last"] {
+                let _ = write!(o, "–{}", wait["last"]);
+            }
+            o.push('\n');
+        }
         if r["trust_applying"] == true {
             let _ = writeln!(
                 o,
@@ -511,6 +529,19 @@ fn render(v: &Value) -> Result<String, AppError> {
                     .as_u64()
                     .map_or_else(|| "none shown".to_owned(), |seq| seq.to_string()),
             );
+            if !flag("me") && m.get("inbound_consent").is_some() {
+                let consent = match m["inbound_consent"].as_bool() {
+                    Some(true) => "observed",
+                    Some(false) => "not observed",
+                    None => "unavailable",
+                };
+                let _ = writeln!(o, "      room consent: {consent}");
+                if let Some(progress) = m.get("read_progress").and_then(Value::as_str) {
+                    for line in progress.lines() {
+                        let _ = writeln!(o, "      {line}");
+                    }
+                }
+            }
             if let Some(said) = m.get("key_waits").and_then(Value::as_str) {
                 let _ = writeln!(o, "      {said}");
             }

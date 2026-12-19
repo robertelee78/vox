@@ -168,6 +168,8 @@ pub(crate) struct HeldAuthor {
     /// found.
     controls_covered: u64,
     control_positions: Vec<u64>,
+    /// Counts from the same validated headers already read to publish this row.
+    kinds: crate::node::status::ControlKinds,
     /// The Have this node tells of the author: its newest page, with its heads, proof and
     /// controls; and its older pages of body runs (`AuthorHave::bodies_span`), oldest first.
     pub(crate) have: AuthorHave,
@@ -221,6 +223,12 @@ impl HeldAuthor {
             known,
             admitted,
             next: covered.get(admitted).copied(),
+            last: admitted.checked_sub(1).map(|i| covered[i]),
+            pending_effect: covered[..admitted]
+                .get(covered[..admitted].partition_point(|&seq| self.walked.contains(seq)))
+                .copied(),
+            head: self.committed_size(),
+            kinds: self.kinds,
         }
     }
 
@@ -276,8 +284,14 @@ impl HeldAuthor {
         read: &entry_store::Read<'_>,
         author: &Digest32,
         seq: u64,
+        count_new: bool,
     ) -> Result<()> {
         let header = read.history_position_header(author, seq)?;
+        if count_new {
+            if let Some(v2) = header.as_ref().and_then(|entry| entry.skeleton.v2.as_ref()) {
+                self.kinds.observe(seq, v2.kind);
+            }
+        }
         let walked = match &header {
             Some(header) => completed(room, read, header)?,
             None => false,
@@ -470,7 +484,11 @@ impl ChannelState {
             }
         };
         for &seq in positions {
-            row.position(self, read, &author, seq)?;
+            // On rebuild the two disjoint walks below count all validated
+            // controls. Subsequent body, effect and expiry changes revisit
+            // the same immutable header and must not count it a second time.
+            let new_header = old.is_some() && !row.proof.contains(seq);
+            row.position(self, read, &author, seq, new_header)?;
         }
         let conflict = state
             .observed_conflict
@@ -520,7 +538,7 @@ impl ChannelState {
             // a need below it that is already met is found so by the answer check.
             for seq in row.floor.max(1)..=size {
                 if row.proof.contains(seq) {
-                    row.position(self, read, &author, seq)?;
+                    row.position(self, read, &author, seq, true)?;
                 }
             }
         }
@@ -549,7 +567,7 @@ impl ChannelState {
             // stored payload, never from the runs above.
             for seq in row.control_positions.clone() {
                 if (seq < row.floor || seq > size) && row.proof.contains(seq) {
-                    row.position(self, read, &author, seq)?;
+                    row.position(self, read, &author, seq, true)?;
                 }
             }
         }

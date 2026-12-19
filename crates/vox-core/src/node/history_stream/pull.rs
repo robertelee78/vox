@@ -827,6 +827,35 @@ impl Holdings {
             .unwrap_or_default()
     }
 
+    /// A live holder can offer another author's history. Report only the
+    /// advertised interval, never assume the offer will pass verification.
+    pub(crate) fn control_offer(
+        &self,
+        room: Digest32,
+        epoch: u64,
+        author: &Digest32,
+        progress: &crate::node::status::ControlProgress,
+    ) -> Option<bool> {
+        if progress.next.is_none() && progress.through >= progress.head.saturating_sub(1) {
+            return None;
+        }
+        Some(lock(&self.peers).iter().any(|((r, _, _), peer)| {
+            *r == room
+                && peer.exchanged == Some(epoch)
+                && peer.quinn.close_reason().is_none()
+                && peer
+                    .authors
+                    .get(author)
+                    .is_some_and(|held| match progress.next {
+                        Some(seq) => {
+                            let at = held.bodies.partition_point(|&(_, hi)| hi < seq);
+                            held.bodies.get(at).is_some_and(|&(lo, _)| lo <= seq)
+                        }
+                        None => covers(&held.controls, progress.through + 1, progress.through + 1),
+                    })
+        }))
+    }
+
     /// The highest head of its own feed the peer said it holds, on its latest connection: an
     /// unauthoritative locator, as `vox status` names it.
     pub(crate) fn advertised_through(&self, room: Digest32, peer: Digest32) -> Option<u64> {
