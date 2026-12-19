@@ -1150,10 +1150,9 @@ fn occurrence(w: &World, room: &str, session: &str, reference: &str) -> String {
     );
     out.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|row| {
+        .rfind(|row| {
             matches!(row["kind"].as_str(), Some("approval" | "question")) && row["ref"] == reference
         })
-        .last()
         .and_then(|row| row["occurrence"].as_str().map(str::to_owned))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| {
