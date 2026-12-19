@@ -4955,7 +4955,8 @@ final class FirstRunProof: XCTestCase {
                         }) else {
                         throw Apparatus("the visible request \(reference) has no enclosing timeline row")
                     }
-                    return row
+                    // Bind the immutable row id, not its ordinal in a live XCUI collection.
+                    return ui.buttons.matching(identifier: row.identifier).firstMatch
                 }
                 func selectRequest(_ reference: String) throws -> XCUIElement {
                     let row = try requestRow(reference)
@@ -4981,8 +4982,11 @@ final class FirstRunProof: XCTestCase {
                     input: ["command": "touch FP8-ARROW-B", "description": "Approve B, not A"])
                 let rowA = try selectRequest("toolu_FP8_ARROW_A")
                 let rowB = try requestRow("toolu_FP8_ARROW_B")
+                print("[proof] FP-8 arrow targets: A \(rowA.identifier), B \(rowB.identifier)")
                 ui.typeKey(.downArrow, modifierFlags: [])
-                XCTAssertTrue(rowB.isSelected && !rowA.isSelected,
+                let movedToB = rowB.isSelected && !rowA.isSelected
+                if !movedToB { keepTree(ui, "FP-8 A-to-B arrow did not select B") }
+                XCTAssertTrue(movedToB,
                     "PRODUCT FP-8: Down from A must move the visible selection to B")
                 ui.typeKey("y", modifierFlags: [.command, .option])
                 let arrowApproval = try hookDecision(arrowB)
@@ -4992,7 +4996,9 @@ final class FirstRunProof: XCTestCase {
                 XCTAssertFalse(untouchedA.contains("behavior"),
                     "PRODUCT FP-8: approving highlighted B must leave A's live hook unanswered: \(untouchedA)")
                 ui.typeKey(.upArrow, modifierFlags: [])
-                XCTAssertTrue(rowA.isSelected && !rowB.isSelected,
+                let movedToA = rowA.isSelected && !rowB.isSelected
+                if !movedToA { keepTree(ui, "FP-8 B-to-A arrow did not select A") }
+                XCTAssertTrue(movedToA,
                     "PRODUCT FP-8: Up from B must move the visible selection back to A")
                 ui.typeKey("n", modifierFlags: [.command, .option])
                 let arrowRejection = try hookDecision(arrowA)
