@@ -1508,6 +1508,18 @@ impl<'a> View<'a> {
             .transpose()
     }
 
+    pub(super) fn authority_facts(&self) -> &Read<'_> {
+        &self.facts
+    }
+
+    pub(super) fn authority_grant(&self, target: &Digest32) -> Result<Grant> {
+        self.authority(target).map(|(grant, _)| grant)
+    }
+
+    pub(super) fn authority_effect(&self, kind: u64, first: bool) -> Result<Option<Entry>> {
+        self.effect(kind, first)
+    }
+
     fn authority(&self, target: &Digest32) -> Result<(Grant, DenyReason)> {
         if target == &self.root {
             return Ok((Grant::root(), DenyReason::NotAdmin));

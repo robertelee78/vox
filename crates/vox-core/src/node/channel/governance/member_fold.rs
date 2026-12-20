@@ -1107,15 +1107,22 @@ fn current_step(writer: &mut Write<'_, '_>, state: &mut MembershipFold) -> Resul
             }
             return Ok(());
         }
+        let mut source_key = hash_key(&target);
+        source_key[32..].copy_from_slice(&removal);
+        let source_log = writer
+            .get(Table::MemberRemovals, &source_key)?
+            .ok_or(Error::MalformedAtRest("fence removal source missing"))?;
+        writer.put(
+            Table::FenceRemovals,
+            source_key,
+            state.removal_cut.is_none().then_some(source_log),
+        )?;
         state.removal = None;
         state.after_readmission = None;
         if let Some(cut) = state.removal_cut.take() {
             state.target_cut = state.target_cut.max(Some(cut));
         } else {
             state.removed = true;
-            let mut last = hash_key(&target);
-            last[32..].fill(u8::MAX);
-            state.after = Some(last);
         }
     }
     let next = writer.first(Table::MemberRemovals, state.after)?;
@@ -1130,6 +1137,17 @@ fn current_step(writer: &mut Write<'_, '_>, state: &mut MembershipFold) -> Resul
     if let Some(target) = state.target {
         if next_target != Some(target) {
             let key = hash_key(&target);
+            let signed_cut = if state.removed {
+                RecipientCutState::Removed
+            } else if let Some((_, hash)) = state.target_cut {
+                RecipientCutState::After(hash)
+            } else {
+                RecipientCutState::NotRemoved
+            };
+            let old = writer.get(Table::FenceMembershipCuts, &key)?;
+            let record =
+                writer.save_record(old, &write_recipient_cut(state.generation, &signed_cut))?;
+            writer.put(Table::FenceMembershipCuts, key, Some(record))?;
             // Rule F2 B: a proved forker is out whatever its signed removals and readmissions
             // say; no readmission overrides the derived exclusion.
             let removed = state.removed || forked(writer, &target)?;
@@ -1196,6 +1214,8 @@ fn current_step(writer: &mut Write<'_, '_>, state: &mut MembershipFold) -> Resul
     if writer.get(Table::MemberDecisions, &hash_key(&hash))? == Some(state.generation) {
         state.removal = Some(hash);
         state.after_readmission = None;
+    } else {
+        writer.put(Table::FenceRemovals, key, None)?;
     }
     Ok(())
 }

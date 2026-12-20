@@ -430,7 +430,7 @@ impl ChannelState {
 /// position. A proof replaced by a lower one (`record_history_fork`) lists another, so the Have
 /// is told again. A peer never trusts it: it only spares asking for a proof the peer already
 /// holds, and its position gates nothing (the fork rule, `pull::FORK_ASKS`). No new wire field.
-fn fork_listing(proof: &ForkProof) -> (Digest32, u64) {
+pub(super) fn fork_listing(proof: &ForkProof) -> (Digest32, u64) {
     let (a, b) = (proof.existing.entry_hash(), proof.conflicting.entry_hash());
     let mut hashes = [0u8; 64];
     hashes[..32].copy_from_slice(&a.min(b));

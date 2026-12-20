@@ -134,11 +134,17 @@ pub enum StructTag {
     MemberRemoval = 0x0024,
     /// A creator-signed member readmission (ADR-007 G-29).
     MemberReadmission = 0x0025,
+    /// Creator's complete administrative base (ADR-059).
+    AuthorityBase = 0x0026,
+    /// One issuer's own head-bound administrative changes (ADR-059).
+    AuthorityIssuer = 0x0027,
+    /// An eligible admin's assembly of independently verified statements (ADR-059).
+    AuthorityAssembly = 0x0028,
 }
 
 impl StructTag {
     /// All registered tags, in ascending order.
-    pub const ALL: [StructTag; 33] = [
+    pub const ALL: [StructTag; 36] = [
         StructTag::LogEntry,
         StructTag::Skdm,
         StructTag::AdminCert,
@@ -172,6 +178,9 @@ impl StructTag {
         StructTag::ControlContext,
         StructTag::MemberRemoval,
         StructTag::MemberReadmission,
+        StructTag::AuthorityBase,
+        StructTag::AuthorityIssuer,
+        StructTag::AuthorityAssembly,
     ];
 
     /// The 2-byte tag value.
@@ -320,6 +329,9 @@ impl StructTag {
             StructTag::ControlContext => "vox/log-context/v1",
             StructTag::MemberRemoval => "vox/member-removal/v1",
             StructTag::MemberReadmission => "vox/member-readmission/v1",
+            StructTag::AuthorityBase => "vox/authority-base/v1",
+            StructTag::AuthorityIssuer => "vox/authority-issuer/v1",
+            StructTag::AuthorityAssembly => "vox/authority-assembly/v1",
         }
     }
 }

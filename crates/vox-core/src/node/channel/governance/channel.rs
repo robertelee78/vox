@@ -716,6 +716,8 @@ impl ChannelState {
             | Query::Shares { revision, .. }
             | Query::Consent { revision, .. } => *revision,
             Query::Service { .. } | Query::Admin { .. } => None,
+            #[cfg(feature = "authority-candidate")]
+            Query::Authority { .. } => None,
         };
         let revision = self.governance_revision(crate::time::Ms(self.now_hint))?;
         if expected.is_some_and(|expected| expected != revision) {
@@ -724,6 +726,12 @@ impl ChannelState {
             ));
         }
         Ok(match query {
+            #[cfg(feature = "authority-candidate")]
+            Query::Authority { .. } => {
+                return Err(crate::error::Error::Profile(
+                    "authority candidate needs the read-only native evidence worker",
+                ));
+            }
             Query::Admin { target } => Page::Admin {
                 target,
                 admin: self.is_admin(store, &target, crate::time::Ms(self.now_hint))?,

@@ -33,6 +33,8 @@ pub(super) struct Grant {
     pub admin: bool,
     pub policy: bool,
     pub expiry: u64,
+    /// Exact original governing certificate; genesis has none.
+    pub source: Option<Digest32>,
 }
 
 impl Grant {
@@ -42,6 +44,7 @@ impl Grant {
             admin: true,
             policy: false,
             expiry: 0,
+            source: None,
         }
     }
     pub(super) fn capabilities(self) -> CapabilitySet {
@@ -58,20 +61,23 @@ impl Grant {
         self.admin || self.policy
     }
     pub(super) fn write(self, e: &mut Encoder) {
-        e.array(2)
+        e.array(3)
             .uint(
                 u64::from(self.present)
                     | (u64::from(self.admin) << 1)
                     | (u64::from(self.policy) << 2),
             )
             .uint(self.expiry);
+        option(e, self.source);
     }
     pub(super) fn read(d: &mut Decoder<'_>) -> Result<Self> {
-        if d.array()? != 2 {
+        let arity = d.array()?;
+        if !matches!(arity, 2 | 3) {
             return Err(invalid("governance grant arity"));
         }
         let bits = d.uint()?;
         let expiry = d.uint()?;
+        let source = if arity == 3 { read_option(d)? } else { None };
         if bits > 7 || (bits & 1 == 0 && (bits != 0 || expiry != 0)) {
             return Err(invalid("governance grant bounds"));
         }
@@ -80,6 +86,7 @@ impl Grant {
             admin: bits & 2 != 0,
             policy: bits & 4 != 0,
             expiry,
+            source,
         })
     }
 }
@@ -259,6 +266,7 @@ impl Query {
                     .iter()
                     .any(|c| *c == Capability::Policy),
                 expiry: cert.body.expiry_ms,
+                source: Some(candidate.entry_hash()),
             })),
             Some((hash, revoke_log)) => {
                 self.after_revoke = Some(hash);
@@ -352,7 +360,46 @@ pub(super) fn save_revocation(
         .uint(generation)
         .uint(u64::from(authorized));
     let record = writer.save_record(old, &e.finish())?;
-    writer.put(Table::RevocationDecisions, key, Some(record))
+    writer.put(Table::RevocationDecisions, key, Some(record))?;
+    if authorized {
+        let log = writer
+            .evidence_locator(hash)?
+            .ok_or(invalid("fence revocation source missing"))?;
+        let entry = writer.entry(log)?;
+        let GovBody::AdminRevocation(revocation) = GovEntry::body_bound_to(&entry)? else {
+            return Err(invalid("fence revocation original kind"));
+        };
+        let named_log = writer
+            .evidence_locator(&revocation.body.revoked_delegation_hash)?
+            .ok_or(invalid("fence revocation certificate missing"))?;
+        let GovBody::AdminCert(named) = GovEntry::body_bound_to(&writer.entry(named_log)?)? else {
+            return Err(invalid("fence revocation certificate kind"));
+        };
+        let mut index = hash_key(&named.body.delegate_id());
+        index[32..].copy_from_slice(&entry.skeleton.author_id);
+        let previous = writer.get(Table::FenceRevocations, &index)?;
+        let replaces = if let Some(previous) = previous {
+            let bytes = writer.record(previous)?;
+            let mut d = Decoder::new(&bytes);
+            if d.array()? != 3 || d.uint()? != 1 {
+                return Err(invalid("fence revocation index"));
+            }
+            let old_generation = d.uint()?;
+            let old_log = d.uint()?;
+            d.finish()?;
+            old_generation != generation
+                || writer.entry(old_log)?.skeleton.seq <= entry.skeleton.seq
+        } else {
+            true
+        };
+        if replaces {
+            let mut e = Encoder::new();
+            e.array(3).uint(1).uint(generation).uint(log);
+            let record = writer.save_record(previous, &e.finish())?;
+            writer.put(Table::FenceRevocations, index, Some(record))?;
+        }
+    }
+    Ok(())
 }
 
 /// A persisted, bounded scan of root cutoffs and their causal restorations.
