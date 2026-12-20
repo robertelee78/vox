@@ -193,6 +193,8 @@ pub(crate) struct PreparedContent {
     author: Digest32,
     hash: Digest32,
     generation: Option<u64>,
+    #[cfg(feature = "authority-candidate")]
+    current: Option<Box<current::Grant>>,
     outcome: PreparedOutcome,
 }
 
@@ -205,6 +207,14 @@ impl PreparedContent {
     ) -> Result<()> {
         if let Some(generation) = self.generation {
             governance::check_removal_generation_in(batch, sek, room, generation)?;
+        }
+        #[cfg(feature = "authority-candidate")]
+        if let Some(grant) = self.current.as_deref() {
+            let index = entry_store::EntryIndex::default();
+            let view = index.in_batch(batch, sek, room)?;
+            if view.current_grant(&self.author, current::wall())?.as_ref() != Some(grant) {
+                return Err(Error::Profile(governance::REFRESHING));
+            }
         }
         Ok(())
     }
@@ -353,6 +363,8 @@ impl SemanticProjection {
         payload: &[u8],
         historical: bool,
     ) -> Result<PreparedContent> {
+        #[cfg(feature = "authority-candidate")]
+        let mut current = None;
         let decision = (|| {
             let generation = channel.removal_generation(store)?;
             let view = match channel.checked_governance(store, channel.now_hint) {
@@ -366,6 +378,33 @@ impl SemanticProjection {
                 channel.body_render_decision(&view, generation, entry, channel.now_hint, || {
                     self.already_readable(channel, store, &hash)
                 })?;
+            #[cfg(feature = "authority-candidate")]
+            let decided = if decided != Some(true)
+                && author != channel.me()
+                && !channel.has_left(&author)
+                && !channel.dag.is_frozen(&author)
+                && channel.ended(channel.now_hint).is_none()
+                && (matches!(
+                    view.content_eligibility(entry)?,
+                    governance::ContentEligibility::Eligible
+                ) || view.never_removed(&author)?)
+                && matches!(
+                    view.recipient_body_eligibility(&channel.me(), entry, channel.now_hint)?,
+                    governance::ContentEligibility::Eligible
+                ) {
+                current = channel
+                    .entries
+                    .read(store, &channel.sek, &self.room)?
+                    .current_body(entry, crate::time::Ms(channel.now_hint))?
+                    .map(Box::new);
+                if current.is_some() {
+                    Some(true)
+                } else {
+                    decided
+                }
+            } else {
+                decided
+            };
             drop(view);
             let Some(eligible) = decided else {
                 return Err(Error::Profile(governance::REFRESHING));
@@ -386,6 +425,8 @@ impl SemanticProjection {
             author,
             hash,
             generation,
+            #[cfg(feature = "authority-candidate")]
+            current,
             outcome,
         })
     }
@@ -562,8 +603,8 @@ impl SemanticProjection {
         let PreparedContent {
             author,
             hash,
-            generation: _,
             outcome,
+            ..
         } = prepared;
         let (decoded, drive) = match outcome {
             PreparedOutcome::Applied => return Ok(ProjectionOutcome::Applied),

@@ -956,12 +956,20 @@ impl Work {
             .unwrap_or_else(|error| error.into_inner())
             .promotions;
         let me = self.me;
-        let (epoch, creator, members, revision, counters, prior, can_authority) = self
-            .turn(move |room, store, now| {
+        let (epoch, creator, members, proof_members, revision, counters, prior, can_authority) =
+            self.turn(move |room, store, now| {
+                let members = room.members();
+                let mut proof_members = Vec::new();
+                for member in &members {
+                    if room.room_peer_current(store, member)? {
+                        proof_members.push(*member);
+                    }
+                }
                 Ok((
                     room.join_context()?.epoch,
                     room.genesis().creator_pubkey().fingerprint(),
-                    room.members(),
+                    members,
+                    proof_members,
                     room.authority_publication_revision(store, now)?,
                     room.authority_publication_controls(store)?,
                     room.fence_manifest(store, Subject::Authority(me))?,
@@ -1012,14 +1020,20 @@ impl Work {
         let mut sender_targets = BTreeMap::new();
         let mut missing = Vec::new();
         let mut missing_authority_recipient = false;
+        let mut member_bytes = Vec::with_capacity(proof_members.len() * 32);
+        for member in &proof_members {
+            member_bytes.extend_from_slice(member);
+        }
+        let member_digest = sha256_concat(&[&member_bytes]);
         let selective = prior
             .as_ref()
             .filter(|_| current_own && can_authority)
             .map(|manifest| {
                 sha256_concat(&[
-                    b"vox/authority-recipient-publication/v1",
+                    b"vox/authority-recipient-publication/v2",
                     &revision,
                     &manifest.digest,
+                    &member_digest,
                 ])
             });
         for recipient in members
@@ -1262,9 +1276,10 @@ impl Work {
                 sha256_concat(&[&artifact.to_wire().map_err(refusal)?])
             };
             let selective_revision = sha256_concat(&[
-                b"vox/authority-recipient-publication/v1",
+                b"vox/authority-recipient-publication/v2",
                 &revision,
                 &full_digest,
+                &member_digest,
             ]);
             Some((full_digest, selective_revision))
         } else {
@@ -1272,7 +1287,7 @@ impl Work {
         };
         // Adding a delivery target does not require another signed room cut. Derive
         // missing answers only from a tree reproducing the existing signed root.
-        if own && missing_authority_recipient && !generated {
+        if own && (generated || missing_authority_recipient) {
             use crate::governance::authority_tree::{FactKind, Subject as LookupSubject};
             let root = artifact
                 .statements
@@ -1280,7 +1295,7 @@ impl Work {
                 .ok_or("Pending: creator base missing")?
                 .statement
                 .commitment;
-            let targets = members
+            let targets = proof_members
                 .iter()
                 .copied()
                 .map(|identity| LookupSubject {
@@ -1312,6 +1327,7 @@ impl Work {
         } else {
             None
         };
+        let proof_members = Arc::new(proof_members);
         for recipient in members
             .into_iter()
             .filter(|recipient| *recipient != self.me)
@@ -1330,6 +1346,7 @@ impl Work {
                     .await?;
                 if !unchanged {
                     let artifact = Arc::clone(&artifact);
+                    let proof_members = Arc::clone(&proof_members);
                     let selection = Arc::clone(
                         selection
                             .as_ref()
@@ -1339,7 +1356,7 @@ impl Work {
                     let bytes = tokio::task::spawn_blocking(move || {
                         let (_job, _charge) = (job, charge);
                         artifact
-                            .for_identity_indexed(recipient, &selection)?
+                            .for_members_indexed(recipient, &proof_members, &selection)?
                             .to_wire()
                     })
                     .await

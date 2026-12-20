@@ -111,6 +111,8 @@ pub(super) fn place_age_in(
 
 mod attention;
 pub(crate) use attention::Attention;
+#[cfg(feature = "authority-candidate")]
+pub(crate) mod current;
 mod diagnostics;
 pub(crate) mod entry_store;
 #[cfg(feature = "authority-candidate")]
@@ -5191,7 +5193,7 @@ impl ChannelState {
     /// G-9), so this is what a client says of a newcomer: which members already trust it.
     pub fn trusted_by(&self, _store: &Store) -> Result<BTreeMap<Digest32, BTreeSet<Digest32>>> {
         let members = self.members();
-        self.with_consent_facts(|facts| {
+        let by = self.with_consent_facts(|facts| {
             let mut by: BTreeMap<Digest32, BTreeSet<Digest32>> = BTreeMap::new();
             for author in &members {
                 for reader in &members {
@@ -5201,7 +5203,28 @@ impl ChannelState {
                 }
             }
             by
-        })
+        })?;
+        #[cfg(feature = "authority-candidate")]
+        let by = {
+            let mut by = by;
+            if _store
+                .get_meta_prefix::<32>(&current::basis_key(&self.channel_id))?
+                .is_some()
+            {
+                let me = self.me();
+                for author in members {
+                    if author != me
+                        && self
+                            .current_read(_store, &author, current::wall())?
+                            .is_some()
+                    {
+                        by.entry(me).or_default().insert(author);
+                    }
+                }
+            }
+            by
+        };
+        Ok(by)
     }
 
     /// The consent facts shared with the completed semantic governance projection. Ordinary
@@ -7105,7 +7128,14 @@ impl ChannelState {
     /// this identity on the log (ADR-007 per-sender consent). Reading also needs the
     /// sender key itself (the SKDM).
     pub fn may_read(&self, _store: &Store, author: &Digest32, me: &Digest32) -> Result<bool> {
-        self.with_consent_facts(|facts| facts.can_read(me, author))
+        let ordinary = self.with_consent_facts(|facts| facts.can_read(me, author))?;
+        #[cfg(feature = "authority-candidate")]
+        if !ordinary && *me == self.me() {
+            return Ok(self
+                .current_read(_store, author, current::wall())?
+                .is_some());
+        }
+        Ok(ordinary)
     }
 
     /// **The time to stamp a new post with**: the clock, or just past the latest signed time of

@@ -2975,7 +2975,7 @@ fn answered(frame: Frame) -> Result<Frame, VoxError> {
 }
 
 /// An answer no request expects here, named by its variant only: frames carry room content.
-fn unexpected(frame: &Frame) -> VoxError {
+pub(crate) fn unexpected(frame: &Frame) -> VoxError {
     let debug = format!("{frame:?}");
     let name = debug
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -3334,7 +3334,7 @@ async fn room_ids(client: &mut IpcClient) -> Result<Vec<vox_core::node::ipc::Roo
 
 /// Send `req` and read its answer, as a refusal or a detach where it is one. A daemon that stops
 /// answering once it was asked leaves it not known whether it was done.
-async fn ask(client: &mut IpcClient, req: &Request) -> Result<Frame, VoxError> {
+pub(crate) async fn ask(client: &mut IpcClient, req: &Request) -> Result<Frame, VoxError> {
     answered(client.request(req).await.map_err(|e| VoxError::Unknown {
         reason: format!(
             "the vox daemon stopped answering before it said whether this was done: {e}"

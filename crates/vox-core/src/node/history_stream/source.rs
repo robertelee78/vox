@@ -93,6 +93,12 @@ pub(super) struct Source {
     /// The earliest deadline of a body this answer carries, and the retention generation it
     /// was reckoned under (ADR-056 D-5): shared by the answer's clones, checked at each write.
     until: Arc<std::sync::Mutex<Option<crate::node::sessionstream::Expiring>>>,
+    /// The service revision under which this answer was first authorized. All clones and every
+    /// physical write retain the same revision, including when no revision was yet recorded.
+    #[cfg(feature = "authority-candidate")]
+    current_basis: Arc<std::sync::Mutex<Option<Option<Digest32>>>>,
+    #[cfg(feature = "authority-candidate")]
+    current_deadline: Arc<std::sync::Mutex<Option<u64>>>,
     /// What admitted a returning author's own-history recovery on this answer
     /// (`Node::start_bounded_inbound`): `None` when nothing did. Held at every write
     /// ([`Self::still_admitted`]).
@@ -127,6 +133,10 @@ impl Source {
             retirement_request,
             snapshot: None,
             until: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "authority-candidate")]
+            current_basis: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "authority-candidate")]
+            current_deadline: Arc::new(std::sync::Mutex::new(None)),
             recovery: None,
         }
     }
@@ -190,10 +200,80 @@ impl Source {
     /// The access a served read requires, decided on the room's published snapshot; the
     /// peer's applied removal is read in the store, as the room-locked check read it.
     fn snapshot_access(&self, snapshot: &RoomSnapshot) -> Result<()> {
+        #[cfg(feature = "authority-candidate")]
+        self.bind_current_basis(&snapshot.room())?;
         if !self.snapshot_admits(snapshot)
             || snapshot.peer_removal_applied(&self.store, &self.peer)?
         {
             return Err(Error::Unreachable("history room access changed"));
+        }
+        #[cfg(feature = "authority-candidate")]
+        {
+            let (eligibility, deadline) = snapshot.with(|room| {
+                let read = room.history_read(&self.store)?;
+                Ok((
+                    read.current_service(
+                        &self.peer,
+                        None,
+                        crate::time::Ms(crate::transport::quic::unix_now_ms()),
+                    )?,
+                    read.service_deadline()?,
+                ))
+            })?;
+            if eligibility != crate::node::channel::governance::ContentEligibility::Eligible {
+                return Err(Error::Unreachable("history authority unavailable"));
+            }
+            if deadline != 0 {
+                let mut bound = self
+                    .current_deadline
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *bound = Some(bound.map_or(deadline, |old| old.min(deadline)));
+            }
+            self.check_current_basis(&snapshot.room())?;
+            self.check_current_deadline(crate::transport::quic::unix_now_ms())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn bind_current_basis(&self, room: &Digest32) -> Result<()> {
+        let basis = self
+            .store
+            .get_meta_prefix::<32>(&crate::node::channel::current::service_key(room))?;
+        let mut bound = self.current_basis.lock().unwrap_or_else(|e| e.into_inner());
+        match *bound {
+            Some(previous) if previous != basis => {
+                Err(Error::Unreachable("history authority changed"))
+            }
+            Some(_) => Ok(()),
+            None => {
+                *bound = Some(basis);
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn check_current_basis(&self, room: &Digest32) -> Result<()> {
+        let bound = self.current_basis.lock().unwrap_or_else(|e| e.into_inner());
+        let basis = self
+            .store
+            .get_meta_prefix::<32>(&crate::node::channel::current::service_key(room))?;
+        if *bound != Some(basis) {
+            return Err(Error::Unreachable("history authority changed"));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn check_current_deadline(&self, now: u64) -> Result<()> {
+        let deadline = self
+            .current_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(Error::Unreachable("history authority expired"));
         }
         Ok(())
     }
@@ -1101,7 +1181,8 @@ impl Source {
     ///   orders before or after this whole check and poll);
     /// - for a returning author's recovery, the keyring incarnation it was admitted under;
     /// - no body it carries is past its deadline or its retention basis
-    ///   (`sessionstream::Expiring::check`).
+    ///   (`sessionstream::Expiring::check`);
+    /// - with current witnesses, the service revision and its deadline still hold.
     ///
     /// Nothing here takes the room key's lock, which a committer may hold while it waits for the
     /// fence.
@@ -1116,6 +1197,11 @@ impl Source {
                 != removal
         {
             return Err(Error::Unreachable("history room access changed"));
+        }
+        #[cfg(feature = "authority-candidate")]
+        {
+            self.check_current_basis(&snapshot.room())?;
+            self.check_current_deadline(now)?;
         }
         // A returning author is served its own history only under what admitted it: as a
         // member, or as an author that left asking for its receipt and its own history, until

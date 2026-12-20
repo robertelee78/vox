@@ -186,6 +186,7 @@ impl ChannelState {
             None,
             kind,
             &self.history_splits(store)?,
+            &[],
         )
     }
 
@@ -387,17 +388,57 @@ pub(super) fn required_cut(
     let Some(cut) = governance::View::room_cut(store, sek, room, now)? else {
         return Ok(None);
     };
-    let Some((cut_author, seq)) = read.locate(&cut)? else {
+    let Some(reference) = required_reference(
+        read,
+        &cut,
+        kind == SignedEntryKind::Content && read.sparse_enabled(),
+    )?
+    else {
         return Err(Error::Profile(governance::REFRESHING));
     };
+    let (cut_author, seq) = (reference.author, reference.seq);
     if !read.sparse_enabled() {
         return Ok(Some(cut));
     }
     let reach = AuthoredReach::new(read, author)?;
     if !reach.committed(&cut_author, seq) && !reach.settled(&cut_author, seq)? {
+        #[cfg(feature = "authority-candidate")]
+        if kind == SignedEntryKind::Content
+            && read.current_coordinate(&reference)?
+            && read.current_writer_frontiers()?.iter().any(|frontier| {
+                frontier.coordinates.iter().any(|coordinate| {
+                    coordinate.author == cut_author
+                        && (coordinate.seq > seq
+                            || (coordinate.seq == seq && coordinate.hash == reference.hash))
+                })
+            })
+        {
+            return Ok(Some(cut));
+        }
         return Err(Error::Profile(governance::REFRESHING));
     }
     Ok(Some(cut))
+}
+
+fn required_reference(
+    read: &entry_store::Read<'_>,
+    hash: &Digest32,
+    use_current: bool,
+) -> Result<Option<EntryReference>> {
+    if let Some((author, seq)) = read.locate(hash)? {
+        return Ok(Some(EntryReference {
+            author,
+            seq,
+            hash: *hash,
+        }));
+    }
+    #[cfg(feature = "authority-candidate")]
+    if use_current {
+        return read.current_reference(hash);
+    }
+    #[cfg(not(feature = "authority-candidate"))]
+    let _ = use_current;
+    Ok(None)
 }
 
 /// The sources `authored_context` joins for one author, read once: its own committed
@@ -484,6 +525,7 @@ pub(super) fn authored_context(
     reserved: Option<&Digest32>,
     kind: SignedEntryKind,
     splits: &governance::Splits,
+    current_frontiers: &[ControlContext],
 ) -> Result<(ControlContext, Vec<EntryReference>, bool)> {
     if authors.len() > MAX_CONTEXT_AUTHORS {
         return Err(Error::SizeLimitExceeded("local context authors"));
@@ -514,10 +556,9 @@ pub(super) fn authored_context(
     let original = context.hash();
     let mut required_positions = Vec::with_capacity(required.len());
     for hash in required {
-        let (required_author, seq) = read
-            .locate(hash)?
+        let reference = required_reference(read, hash, !current_frontiers.is_empty())?
             .ok_or_else(|| authored_missing("required governance ancestor missing"))?;
-        required_positions.push((required_author, seq));
+        required_positions.push((reference.author, reference.seq));
     }
     // The test-side attacker: a delegated admin whose removal leaves its target out of `seen`.
     #[cfg(feature = "test-knobs")]
@@ -568,9 +609,26 @@ pub(super) fn authored_context(
         // The test-side attacker: a member whose posts name forged hints in `seen`.
         #[cfg(feature = "test-knobs")]
         forge_seen(read, &mut seen)?;
-        let advance = required_positions.iter().any(|(required_author, seq)| {
+        let required_advance = required_positions.iter().any(|(required_author, seq)| {
             reached_by(&context, author, own_seq, required_author) < *seq
-        }) || !applied_changes(read, binding, authors, &context, own_seq)?.is_empty();
+        });
+        let advance = if current_frontiers.is_empty() {
+            required_advance
+                || !applied_changes(read, binding, authors, &context, own_seq, false)?.is_empty()
+        } else {
+            let current = join_current_frontiers(
+                read,
+                binding,
+                &context,
+                own_seq,
+                splits,
+                current_frontiers,
+            )?;
+            // Check every applied change before writing the carrier, even if the adopted
+            // frontier itself already requires one.
+            let changes = applied_changes(read, binding, authors, &current, own_seq, true)?;
+            current != context || required_advance || !changes.is_empty()
+        };
         return Ok((context, seen, advance));
     }
     for reference in &seen {
@@ -605,9 +663,26 @@ pub(super) fn authored_context(
         }
     }
     if kind == SignedEntryKind::ContextUpdate {
+        if !current_frontiers.is_empty() {
+            context = join_current_frontiers(
+                read,
+                binding,
+                &context,
+                own_seq,
+                splits,
+                current_frontiers,
+            )?;
+        }
         // The advance before Content acknowledges every applied real change and required
         // ancestor, whether or not its author won one of the sixteen `seen` slots.
-        for (other, seq) in applied_changes(read, binding, authors, &context, own_seq)? {
+        for (other, seq) in applied_changes(
+            read,
+            binding,
+            authors,
+            &context,
+            own_seq,
+            !current_frontiers.is_empty(),
+        )? {
             context = join_prefix(read, binding, context, other, seq, splits)?;
         }
         for (required_author, seq) in &required_positions {
@@ -699,6 +774,7 @@ fn applied_changes(
     authors: &BTreeMap<Digest32, CompositePublicKey>,
     context: &ControlContext,
     own_seq: u64,
+    require_complete: bool,
 ) -> Result<Vec<(Digest32, u64)>> {
     let author = binding.author;
     let reached: Vec<_> = authors
@@ -714,9 +790,56 @@ fn applied_changes(
         };
         if read.history_range(other_binding, 1, seq)?.is_some() {
             joinable.push((other, seq));
+        } else if require_complete {
+            return Err(Error::Profile(governance::REFRESHING));
         }
     }
     Ok(joinable)
+}
+
+/// Join only complete, independently witnessed current frontiers. The original own aggregate
+/// remains the base; no hint or numerical boundary supplies a control coordinate.
+fn join_current_frontiers(
+    read: &entry_store::Read<'_>,
+    binding: TreeBinding,
+    context: &ControlContext,
+    own_seq: u64,
+    splits: &governance::Splits,
+    frontiers: &[ControlContext],
+) -> Result<ControlContext> {
+    let mut joined = context.clone();
+    for frontier in frontiers {
+        if frontier.room != binding.room || frontier.scope != binding.scope {
+            return Err(Error::Profile(governance::REFRESHING));
+        }
+        for coordinate in &frontier.coordinates {
+            if coordinate.author == binding.author && coordinate.seq > own_seq {
+                return Err(Error::Profile(governance::REFRESHING));
+            }
+            if splits
+                .reaching(&coordinate.author, coordinate.seq)
+                .is_some()
+            {
+                let matched = read
+                    .history_validated_header(&coordinate.author, coordinate.seq)?
+                    .is_some_and(|(_, control)| control.entry_hash() == coordinate.hash);
+                if splits.ignores(coordinate, matched) {
+                    return Err(Error::Profile(governance::REFRESHING));
+                }
+            }
+            #[cfg(feature = "authority-candidate")]
+            if !joined.coordinates.iter().any(|held| {
+                held.author == coordinate.author
+                    && (held.seq > coordinate.seq
+                        || (held.seq == coordinate.seq && held.hash == coordinate.hash))
+            }) && !read.current_coordinate(coordinate)?
+            {
+                return Err(Error::Profile(governance::REFRESHING));
+            }
+        }
+        joined = joined.join(frontier)?;
+    }
+    Ok(joined)
 }
 
 /// Join the authenticated prefix frontier of `who` through `seq`, less the coordinates this

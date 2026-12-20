@@ -788,6 +788,24 @@ pub(crate) trait ServedRoom {
     }
 }
 
+#[cfg(feature = "authority-candidate")]
+fn current_body_eligibility(
+    room: &dyn ServedRoom,
+    store: &Store,
+    recipient: &Digest32,
+    entry: &Entry,
+    ordinary: governance::ContentEligibility,
+) -> Result<governance::ContentEligibility> {
+    if ordinary != governance::ContentEligibility::Eligible {
+        return Ok(ordinary);
+    }
+    room.history_read(store)?.current_service(
+        recipient,
+        Some(entry),
+        crate::time::Ms(crate::transport::quic::unix_now_ms()),
+    )
+}
+
 impl ServedRoom for ChannelState {
     fn channel_id(&self) -> Digest32 {
         ChannelState::channel_id(self)
@@ -833,7 +851,11 @@ impl ServedRoom for ChannelState {
         recipient: &Digest32,
         entry: &Entry,
     ) -> Result<governance::ContentEligibility> {
-        ChannelState::recipient_body_eligibility(self, store, recipient, entry)
+        let ordinary = ChannelState::recipient_body_eligibility(self, store, recipient, entry)?;
+        #[cfg(feature = "authority-candidate")]
+        return current_body_eligibility(self, store, recipient, entry, ordinary);
+        #[cfg(not(feature = "authority-candidate"))]
+        Ok(ordinary)
     }
     fn served_expiry(
         &self,
@@ -907,7 +929,7 @@ impl ServedRoom for RoomView<'_> {
         recipient: &Digest32,
         entry: &Entry,
     ) -> Result<governance::ContentEligibility> {
-        governance::recipient_body_eligibility_at(
+        let ordinary = governance::recipient_body_eligibility_at(
             store,
             self.room.sek(),
             &self.channel_id(),
@@ -915,7 +937,11 @@ impl ServedRoom for RoomView<'_> {
             self.snapshot.now_hint,
             recipient,
             entry,
-        )
+        )?;
+        #[cfg(feature = "authority-candidate")]
+        return current_body_eligibility(self, store, recipient, entry, ordinary);
+        #[cfg(not(feature = "authority-candidate"))]
+        Ok(ordinary)
     }
     fn served_expiry(
         &self,

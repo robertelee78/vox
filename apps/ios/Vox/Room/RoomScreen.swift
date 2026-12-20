@@ -28,6 +28,9 @@ struct RoomScreen: View {
     @State private var provisional = false
     @State private var read = false
     @State private var readingEarlier = false
+    @State private var historyStatus: FfiHistoryDemandStatus?
+    @State private var requestingHistory = false
+    @State private var historyTask: Task<Void, Never>?
     @State private var failure: String?
     /// The offer the Trust sheet (S9) is open for.
     @State private var trusting: Trusting?
@@ -95,6 +98,18 @@ struct RoomScreen: View {
                             Task { await readEarlier() }
                         }
                         .accessibilityIdentifier("room-earlier")
+                    } else if room?.olderMessagesNotLoaded == true {
+                        Text("Older messages not loaded").secondaryText()
+                        Button("Load older history") { historyTask = Task { await requestOlderHistory() } }
+                            .disabled(requestingHistory || instance.isEmpty)
+                            .accessibilityIdentifier("room-history-older")
+                        if let historyStatus {
+                            Text(historyStatus.detail).secondaryText()
+                            if historyStatus.request != nil && ["more", "paused", "unavailable"].contains(historyStatus.phase) {
+                                Button("Resume") { historyTask = Task { await requestOlderHistory(resume: true) } }
+                                    .disabled(requestingHistory)
+                            }
+                        }
                     } else if read && !preparing && !shown.isEmpty {
                         Text("Earliest messages on this phone.").secondaryText()
                             .accessibilityIdentifier("room-beginning")
@@ -175,6 +190,7 @@ struct RoomScreen: View {
             }
         }
         .onChange(of: phone.generation) { clear() }
+        .onDisappear { historyTask?.cancel() }
         .sheet(item: $trusting) { TrustSheet(phone: phone, offer: $0.offer) }
     }
 
@@ -222,6 +238,39 @@ struct RoomScreen: View {
                 failure = room?.preparing == true ? nil : sentence(error)
                 return
             }
+        }
+    }
+
+    /// Ask for one bounded peer-history quantum only on the person's request.
+    private func requestOlderHistory(resume: Bool = false) async {
+        guard !requestingHistory, !instance.isEmpty else { return }
+        let generation = phone.generation
+        let savedInstance = instance
+        let before = (earlier.first ?? newest.first)?.id
+        let request = resume ? historyStatus?.request : nil
+        guard !resume || request != nil else { return }
+        requestingHistory = true
+        defer { requestingHistory = false }
+        do {
+            let node = try phone.open
+            var status = try await node.roomHistoryDemand(
+                room: id, instance: savedInstance,
+                action: resume ? "resume" : (before == nil ? "newest" : "older"),
+                before: resume ? nil : before, request: request)
+            while ["preparing", "pending"].contains(status.phase) {
+                guard generation == phone.generation, instance == savedInstance, !Task.isCancelled else { return }
+                historyStatus = status
+                try await Task.sleep(for: .seconds(1))
+                status = try await node.roomHistoryDemand(room: id, instance: savedInstance,
+                    action: "status", before: nil, request: nil)
+            }
+            guard generation == phone.generation, instance == savedInstance, !Task.isCancelled else { return }
+            historyStatus = status
+            phone.refresh()
+            if before != nil { await readEarlier() } else { await readNewest() }
+        } catch {
+            guard generation == phone.generation, instance == savedInstance, !Task.isCancelled else { return }
+            failure = sentence(error)
         }
     }
 
@@ -283,6 +332,10 @@ struct RoomScreen: View {
         provisional = false
         read = false
         readingEarlier = false
+        historyTask?.cancel()
+        historyTask = nil
+        historyStatus = nil
+        requestingHistory = false
         failure = nil
         trusting = nil
         footers = [:]

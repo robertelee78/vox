@@ -193,7 +193,7 @@ pub(crate) fn announced(
 }
 
 pub(crate) fn binding(room: &ChannelState, store: &Store) -> Result<Digest32> {
-    super::authorization_generation(
+    super::transfer_generation(
         store,
         room.me(),
         room.channel_id(),

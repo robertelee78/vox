@@ -669,7 +669,11 @@ private struct RoomRow: View {
         }
         if room.offered > 0 { return room.offerSaid }
         if room.waiting > 0 { return room.waiting == 1 ? "a Session needs you" : "\(room.waiting) Session requests need you" }
-        return room.last?.words ?? ""
+        let first = room.last?.words ?? ""
+        if room.olderMessagesNotLoaded == true {
+            return first.isEmpty ? "Older messages not loaded" : first + " · Older messages not loaded"
+        }
+        return first
     }
 
     var body: some View {
@@ -720,7 +724,7 @@ private struct RoomRow: View {
         .overlay(alignment: .bottom) { Hairline().offset(y: Space.s4 + 1) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("room-\(room.name)")
-        .accessibilityLabel("\(room.name), \(room.need.words), \(room.words)\(preview.isEmpty ? "" : ", \(preview)")")
+        .accessibilityLabel("\(room.name), \(room.olderMessagesNotLoaded == false ? room.need.words : "history incomplete"), \(room.words)\(preview.isEmpty ? "" : ", \(preview)")")
     }
 
     private var secondary: Color {
@@ -1096,13 +1100,13 @@ private struct RoomUnreadBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s4) {
             HStack(alignment: .firstTextBaseline, spacing: Space.s8) {
-                Text("Room-wide: \(room.addressed) addressed · \(room.new) new · \(room.coordination) coordination")
+                Text("\(room.olderMessagesNotLoaded == false ? "Room-wide" : "Loaded messages"): \(room.addressed) addressed · \(room.new) new · \(room.coordination) coordination")
                     .secondaryText()
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .layoutPriority(-1)
-                    .help("Room-wide: \(room.addressed) addressed · \(room.new) new · \(room.coordination) coordination")
-                    .accessibilityLabel("Room-wide: \(room.addressed) addressed, \(room.new) new, \(room.coordination) coordination")
+                    .help("\(room.olderMessagesNotLoaded == false ? "Room-wide" : "Loaded messages"): \(room.addressed) addressed · \(room.new) new · \(room.coordination) coordination")
+                    .accessibilityLabel("\(room.olderMessagesNotLoaded == false ? "Room-wide" : "Loaded messages"): \(room.addressed) addressed, \(room.new) new, \(room.coordination) coordination")
                     .accessibilityIdentifier("room-unread-summary")
                 Button("Mark as Read") {
                     let target = room.id, actor = model.me, epoch = model.observationToken
@@ -1454,6 +1458,14 @@ private struct RoomTimelineView: View {
                 }
                 if !model.showingSession {
                     VStack(alignment: .leading, spacing: Space.s4) {
+                        if let room = model.rooms.first(where: { $0.id == model.roomOnScreen }),
+                           room.olderMessagesNotLoaded == true {
+                            HStack {
+                                Text("Older messages not loaded").secondaryText()
+                                Button("Load older history") { Task { await model.requestOlderHistory() } }
+                                    .disabled(model.roomHistoryBusy || model.roomHistoryCanResume)
+                            }
+                        }
                         if model.roomHistoryBusy { ProgressView("Loading requested history…").controlSize(.small) }
                         if let state = model.roomHistoryStatus {
                             Text(state.detail).secondaryText()
@@ -3372,7 +3384,13 @@ private struct ThreadPanel: View {
                 Button("Reply in Thread") { model.replyTo = root }
                     .accessibilityIdentifier("thread-reply-root")
             } else {
-                Text("The starting message is not on this room's retained page.").secondaryText()
+                Text(model.rooms.first(where: { $0.id == room })?.olderMessagesNotLoaded == true
+                     ? "Older messages not loaded"
+                     : "The starting message is not on this room's retained page.").secondaryText()
+                if model.rooms.first(where: { $0.id == room })?.olderMessagesNotLoaded == true {
+                    Button("Load older history") { Task { await model.requestOlderHistory() } }
+                        .disabled(model.roomHistoryBusy || model.roomHistoryCanResume)
+                }
             }
             ScrollViewReader { reader in
                 let root = model.openThread ?? ""
@@ -3402,7 +3420,8 @@ private struct ThreadPanel: View {
                                 .accessibilityIdentifier("thread-error")
                             Button("Reload first replies") { model.retryThread() }
                         } else if model.threadReplies.isEmpty {
-                            Text("No retained replies you can read.").secondaryText()
+                            Text(model.rooms.first(where: { $0.id == room })?.olderMessagesNotLoaded == true
+                                 ? "Older messages not loaded" : "No retained replies you can read.").secondaryText()
                                 .accessibilityIdentifier("thread-empty")
                         }
                         if model.threadHasEarlier && !model.threadLoading {

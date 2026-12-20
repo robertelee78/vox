@@ -1105,7 +1105,11 @@ impl UiState {
                     && self.focus == Focus::Timeline
                     && !matches!(self.showing, Showing::Session(..))
                 {
-                    if let Some(active) = vm.active.as_ref().filter(|c| c.room_older > 0) {
+                    if let Some(active) = vm
+                        .active
+                        .as_ref()
+                        .filter(|c| c.room_older > 0 || c.older_messages_not_loaded)
+                    {
                         let first = room_messages(active, &self.showing).next();
                         if first.is_none_or(|row| self.selected_message == Some(row.entry_hash)) {
                             if let Some(channel_id) = self.active_channel_id(vm) {
@@ -1136,7 +1140,11 @@ impl UiState {
                             .saturating_sub(TIMELINE_PAGE),
                     );
                 } else {
-                    if let Some(active) = vm.active.as_ref().filter(|c| c.room_older > 0) {
+                    if let Some(active) = vm
+                        .active
+                        .as_ref()
+                        .filter(|c| c.room_older > 0 || c.older_messages_not_loaded)
+                    {
                         let first = room_messages(active, &self.showing).next();
                         if first.is_none_or(|row| self.on_screen.contains(&row.entry_hash)) {
                             if let Some(channel_id) = self.active_channel_id(vm) {

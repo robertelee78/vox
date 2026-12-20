@@ -64,6 +64,26 @@ pub(crate) fn authorization_generation(
     instance: [u8; 16],
     epoch: u64,
 ) -> Result<Digest32> {
+    let binding = transfer_generation(store, node, room, instance, epoch)?;
+    #[cfg(feature = "authority-candidate")]
+    if let Some(basis) = store.get_meta_prefix::<32>(&super::channel::current::basis_key(&room))? {
+        return Ok(crate::hash::sha256_concat(&[
+            b"vox/history-current/v1",
+            &binding,
+            &basis,
+        ]));
+    }
+    Ok(binding)
+}
+
+// A promoted proof must not invalidate its own transfer by changing read authority.
+pub(crate) fn transfer_generation(
+    store: &super::store::Store,
+    node: Digest32,
+    room: Digest32,
+    instance: [u8; 16],
+    epoch: u64,
+) -> Result<Digest32> {
     let nonce =
         store.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(super::trust::TRUST_META_KEY)?;
     let removal = super::channel::governance::removal_generation(store, &room)?;
@@ -81,6 +101,25 @@ pub(crate) fn authorization_generation_in(
     instance: [u8; 16],
     epoch: u64,
 ) -> Result<Digest32> {
+    let binding = transfer_generation_in(batch, node, room, instance, epoch)?;
+    #[cfg(feature = "authority-candidate")]
+    if let Some(basis) = batch.get_meta_prefix::<32>(&super::channel::current::basis_key(&room))? {
+        return Ok(crate::hash::sha256_concat(&[
+            b"vox/history-current/v1",
+            &binding,
+            &basis,
+        ]));
+    }
+    Ok(binding)
+}
+
+pub(crate) fn transfer_generation_in(
+    batch: &super::store::Batch<'_>,
+    node: Digest32,
+    room: Digest32,
+    instance: [u8; 16],
+    epoch: u64,
+) -> Result<Digest32> {
     let nonce =
         batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(super::trust::TRUST_META_KEY)?;
     let removal = super::channel::governance::removal_generation_in(batch, &room)?;
@@ -89,7 +128,7 @@ pub(crate) fn authorization_generation_in(
     ))
 }
 
-fn generation_from_nonce(
+pub(crate) fn generation_from_nonce(
     node: Digest32,
     room: Digest32,
     instance: [u8; 16],

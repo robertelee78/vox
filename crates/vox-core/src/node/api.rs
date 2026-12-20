@@ -856,6 +856,8 @@ pub struct ChannelDetail {
     pub holds_through: Vec<(Digest32, u64)>,
     /// Contiguous-prefix and current-live-window receipt positions, not message counts.
     pub feed_coverage: Vec<FeedCoverage>,
+    /// Older messages may be missing from this local view; unread totals are incomplete.
+    pub older_messages_not_loaded: bool,
     /// The nodes whose Sessions this node can read inside here (ADR-029 SC-2), sorted: itself, and
     /// each node whose drive key it holds. What a Session's `can_drive` is said from.
     pub drive_from: Vec<Digest32>,

@@ -73,6 +73,8 @@ pub(crate) struct PendingText {
     /// The readmission cut decided under the room lock at preparation (#1171). Only
     /// Content, KeyPackage and ContextUpdate appends use it; no run reads governance again.
     authoring_cut: AuthoringCut,
+    /// True only for a text reply and its automatically generated context update.
+    current_reply: bool,
 }
 
 /// Prepared before any write: either the exact cut (or none) a restricted append names,
@@ -398,6 +400,7 @@ impl ChannelState {
             presence: self.presence.get(&me).copied(),
             history_pin: Some(history_pin),
             authoring_cut,
+            current_reply: false,
             #[cfg(feature = "mutant-sender")]
             history_mode: self.genesis.body.policy.history_mode,
         };
@@ -924,8 +927,17 @@ impl PendingText {
             return Ok(None);
         }
         self.sek.with(|sek| {
+            let read = self.entries.read(store, sek, &self.room)?;
+            #[cfg(feature = "authority-candidate")]
+            let current_frontiers = if self.current_reply {
+                read.current_writer_frontiers()?
+            } else {
+                Vec::new()
+            };
+            #[cfg(not(feature = "authority-candidate"))]
+            let current_frontiers = Vec::new();
             local_history::authored_context(
-                &self.entries.read(store, sek, &self.room)?,
+                &read,
                 self.room,
                 &self.authors,
                 self.dag
@@ -938,12 +950,14 @@ impl PendingText {
                 // Rule F3: read at this authoring, as the room's own route reads it; nothing is
                 // read when the room's DAG held no fork proof at preparation.
                 &governance::splits(store, sek, &self.room, &self.creator, self.forked)?,
+                &current_frontiers,
             )
             .map(Some)
         })
     }
 
     fn append_text(&mut self, store: &Store, signer: &dyn RootSigner, text: &str) -> Result<()> {
+        self.current_reply = true;
         let content = Content::text(self.now_millis, text)?;
         let required = self.required(SignedEntryKind::Content)?;
         // ADR-053 M0: a ContextUpdate precedes this post only for a real change the
@@ -1012,6 +1026,7 @@ impl PendingText {
         if let Some(rendered) = &self.durable_text {
             self.seal_visibility(store, rendered)?;
         }
+        self.current_reply = false;
         self.cleanup(store)
     }
 

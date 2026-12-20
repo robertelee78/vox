@@ -417,7 +417,7 @@ async fn send_answer(
                 && (snapshot.generation() != generation
                     || deadline.is_some_and(|d| (private.evidence.clock)() >= d)))
             || pin.as_ref().is_some_and(|pin| !pin.valid())
-            || history_stream::authorization_generation(&store, private.node, id, instance, epoch)?
+            || history_stream::transfer_generation(&store, private.node, id, instance, epoch)?
                 != binding
         {
             return Err(refused());
@@ -472,7 +472,11 @@ pub(crate) async fn admit(c: &Connection, evidence: Evidence) -> Result<()> {
         .map_err(|_| Error::Profile("room evidence admission worker stopped"))??;
     fence::published(c.node, c.room);
     c.frontier.wake();
-    if matches!(subject, Subject::AuthorityFor { .. }) {
+    if matches!(
+        subject,
+        Subject::AuthorityFor { .. } | Subject::Authority(_)
+    ) || matches!(subject, Subject::Sender { recipient, .. } if recipient == c.node)
+    {
         local
             .evidence
             .events

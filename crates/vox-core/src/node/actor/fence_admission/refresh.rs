@@ -108,14 +108,6 @@ pub(in crate::node::actor) async fn refresh(
             crate::hash::sha256(&input.finish()),
         )
     };
-    if cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .refreshed
-        == Some(stamp)
-    {
-        return Ok(());
-    }
     let sweep = Arc::new(Sweep {
         serving: Arc::clone(serving),
         local,
@@ -124,6 +116,13 @@ pub(in crate::node::actor) async fn refresh(
         id,
         binding,
     });
+    let last = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .refreshed;
+    if last == Some(stamp) {
+        return sweep.adopt(false).await;
+    }
     let mut after = None;
     let mut complete = true;
     let mut refreshed = false;
@@ -195,5 +194,154 @@ pub(in crate::node::actor) async fn refresh(
     if refreshed {
         fence::published(sweep.local.node, id);
     }
-    Ok(())
+    sweep.adopt(last.is_none()).await
+}
+
+impl Sweep {
+    fn adopt_one(&self, author: Digest32, reopening: bool) -> Result<bool> {
+        let now = Ms((self.local.evidence.clock)());
+        let subject = Subject::Sender {
+            sender: author,
+            recipient: self.local.node,
+        };
+        let evidence = {
+            let _lease = self
+                .local
+                .secret_work
+                .try_read()
+                .map_err(|_| Error::AtRestLocked)?;
+            let mut room = self.room.blocking_lock();
+            self.check(&room)?;
+            if !self.local.evidence.reads(&author) || !eligible(&room, &self.store, &author)? {
+                return Ok(false);
+            }
+            if room.current_read(&self.store, &author, now)?.is_some() {
+                if reopening {
+                    room.current_packages_changed(&self.store, &author)?;
+                }
+                return Ok(reopening);
+            }
+            let Some(hold) = room.fence_summary(&self.store, subject)? else {
+                return Ok(false);
+            };
+            if hold.binding != self.binding {
+                return Ok(false);
+            }
+            let read = room.history_read(&self.store)?;
+            let Some(head) = room.history_head(&self.store, &author)? else {
+                return Ok(false);
+            };
+            if read.control_sources_complete(&head.id(), head.root.leaves)?
+                && read.control_effects_complete(&head.id(), head.root.leaves)?
+            {
+                return Ok(false);
+            }
+            room.fence_load(&self.store, subject)?.ok_or_else(refused)?
+        };
+        let proof = verify::for_adoption(
+            Arc::clone(&self.local),
+            Arc::clone(&self.room),
+            Arc::clone(&self.store),
+            evidence,
+        )?;
+        let _lease = self
+            .local
+            .secret_work
+            .try_read()
+            .map_err(|_| Error::AtRestLocked)?;
+        let mut room = self.room.blocking_lock();
+        self.check(&room)?;
+        let _policy = self
+            .local
+            .authority
+            .try_acquire_publication()?
+            .ok_or_else(refused)?;
+        // The actor owns current trust. ChannelState's prune snapshot can be
+        // empty at open or stale after a trust edit. The durable nonce is
+        // compared again in the same transaction that seals the grant.
+        if !self.local.evidence.reads(&author) {
+            return Err(refused());
+        }
+        if !room.adopt_current(&self.store, proof, Ms((self.local.evidence.clock)()))? {
+            return Ok(false);
+        }
+        match room.current_packages_changed(&self.store, &author) {
+            Ok(()) | Err(Error::SizeLimitExceeded(_)) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn adopt(self: &Arc<Self>, reopening: bool) -> Result<()> {
+        let worker = Arc::clone(self);
+        let (members, mut changed) = tokio::task::spawn_blocking(move || {
+            let _lease = worker
+                .local
+                .secret_work
+                .try_read()
+                .map_err(|_| Error::AtRestLocked)?;
+            let mut room = worker.room.blocking_lock();
+            worker.check(&room)?;
+            let retired = if room.history_publication_busy(&worker.store)? {
+                false
+            } else {
+                room.retire_settled_access(&worker.store, Ms((worker.local.evidence.clock)()))?
+            };
+            Ok::<_, Error>((room.members(), retired))
+        })
+        .await
+        .map_err(|_| Error::Profile("current room recovery worker stopped"))??;
+        for author in members {
+            if author == self.local.node {
+                continue;
+            }
+            let result = loop {
+                let worker = Arc::clone(self);
+                let result =
+                    tokio::task::spawn_blocking(move || worker.adopt_one(author, reopening))
+                        .await
+                        .map_err(|_| Error::Profile("current read worker stopped"))?;
+                if !matches!(
+                    result,
+                    Err(Error::Profile(
+                        "room publication is busy; retry this operation"
+                    ))
+                ) {
+                    break result;
+                }
+                // A proof may arrive while a sparse publication owns the directory.
+                // Subscribe under the room lock before checking for its release.
+                let room = self.room.lock().await;
+                self.check(&room)?;
+                let released = room.history_publication_wake();
+                let busy = room.history_publication_busy(&self.store)?;
+                drop(room);
+                if busy {
+                    released.await;
+                }
+            };
+            match result {
+                Ok(installed) => changed |= installed,
+                // A missing sender package or issuer branch has no bearing on
+                // a different sender. Retry on new local or transferred evidence.
+                Err(
+                    Error::Profile(_)
+                    | Error::StreamRefused(_)
+                    | Error::MalformedGovernance(_)
+                    | Error::MalformedBundle(_)
+                    | Error::SignatureInvalid
+                    | Error::SizeLimitExceeded(_),
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if changed {
+            self.local
+                .evidence
+                .events
+                .send(NetEvent::CurrentAccessChanged { room: self.id })
+                .await
+                .map_err(|_| Error::AtRestLocked)?;
+        }
+        Ok(())
+    }
 }

@@ -50,11 +50,16 @@ struct RoomRow: View {
         // A count still catching up is said to be so, a zero too, whichever wait the line leads
         // with: it is what the node holds so far, not the room's (ADR-056 D-4).
         if sessions?.catchingUp == true {
-            guard let first = waits.first else { return "Session requests: catching up" }
+            let suffix = room.olderMessagesNotLoaded ? " · Older messages not loaded" : ""
+            guard let first = waits.first else { return "Session requests: catching up" + suffix }
             let sessionLeads = offers.isEmpty && asks.isEmpty
-            return first + (sessionLeads ? ", catching up" : " · Session requests catching up")
+            return first + (sessionLeads ? ", catching up" : " · Session requests catching up") + suffix
         }
-        return waits.first ?? latest?.preview(me: me) ?? ""
+        let first = waits.first ?? latest?.preview(me: me) ?? ""
+        if room.olderMessagesNotLoaded {
+            return first.isEmpty ? "Older messages not loaded" : first + " · Older messages not loaded"
+        }
+        return first
     }
 
     var body: some View {

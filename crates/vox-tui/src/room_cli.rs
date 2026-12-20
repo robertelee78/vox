@@ -1509,6 +1509,59 @@ fn row_value(
     })
 }
 
+/// Describe a known parked history gap and the existing command to request its older page.
+pub(crate) async fn older_gap_notice(
+    client: &mut IpcClient,
+    channel_id: Digest32,
+) -> Option<String> {
+    let reply = client
+        .exchange(&vox_core::node::snapshot::request_body())
+        .await
+        .ok()?;
+    let snap = vox_core::node::snapshot::NodeSnapshot::from_bytes(&reply).ok()??;
+    if !snap
+        .open
+        .iter()
+        .any(|room| room.channel_id == channel_id && room.older_messages_not_loaded)
+    {
+        return None;
+    }
+    let room = id(&channel_id);
+    let before = match client
+        .request(&Request::RoomPage {
+            channel_id,
+            before: None,
+            limit: 1,
+        })
+        .await
+        .ok()
+    {
+        Some(Frame::RoomPage { rows, .. }) => rows.first().map(|row| id(&row.entry_hash)),
+        _ => None,
+    };
+    let node = client.node_name()?;
+    let command = match before {
+        Some(before) => vox_text::shell::node_command(
+            &[
+                "vox",
+                "room",
+                "read",
+                &room,
+                "--history",
+                "older",
+                "--before",
+                &before,
+            ],
+            node.as_str(),
+        ),
+        None => vox_text::shell::node_command(
+            &["vox", "room", "read", &room, "--history", "newest"],
+            node.as_str(),
+        ),
+    };
+    Some(format!("older messages not loaded; unread messages and asks may be unknown. Request history: {command}"))
+}
+
 /// This node's names for its rooms, their members and shares, and its keyring, as its snapshot
 /// gives them: what an address is written readable with (ADR-028 S-1a). None when the node does
 /// not say, so an address is left canonical.
@@ -2475,6 +2528,9 @@ pub async fn read(
         Some(instance) => instance,
         None => footer_instance(&mut client, channel_id).await?,
     };
+    if let Some(notice) = older_gap_notice(&mut client, channel_id).await {
+        eprintln!("vox: {notice}");
+    }
     let since = match since {
         None => None,
         Some(s) => Some(parse_since(s)?),

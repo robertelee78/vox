@@ -1,0 +1,1227 @@
+//! Local, operation-scoped receipts over the exact FP-4 objects. Nothing here
+//! changes the history prefix, acknowledges an old body, or supplies a key.
+
+use super::entry_store::{Read, Transaction, View};
+use super::fence_store::{active, Records};
+use super::{governance, ChannelState, Store};
+use crate::atrest::sek::Sek;
+use crate::cbor::{Decoder, Encoder};
+use crate::error::{Error, Result};
+use crate::governance::authority_cut::VerifiedAuthority;
+use crate::governance::authority_value::Membership;
+use crate::governance::sender_statement::{
+    AdministrativeEligibility, ConsentValue, VerifiedSenderStatement,
+};
+use crate::hash::{sha256_concat, Digest32};
+use crate::log::entry::Entry;
+use crate::log::history::{
+    ControlContext, EntryReference, HeadTarget, LogScope, SignedEntryKind, SignedHead,
+    MAX_CONTEXT_AUTHORS, MAX_PAGE_ENTRIES,
+};
+use crate::node::fence_post::Subject;
+use crate::time::Ms;
+
+const MAX_RECORD: usize = 256 * 1024;
+
+/// The verification worker returns the exact storage inputs it compared. No
+/// network-supplied slot or sequence number alone can construct this receipt.
+pub(crate) struct Adoption {
+    pub(crate) sender: VerifiedSenderStatement,
+    pub(crate) authority: VerifiedAuthority,
+    pub(crate) manifests: Vec<(Subject, Digest32)>,
+    pub(crate) controls: Vec<(EntryReference, SignedEntryKind)>,
+    pub(crate) valid_until: u64,
+    pub(crate) heads: Vec<(Digest32, Option<Digest32>, u64)>,
+    pub(crate) binding: Digest32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Grant {
+    pub(crate) sender: Digest32,
+    pub(crate) recipient: Digest32,
+    pub(crate) epoch: u64,
+    pub(crate) generation: u64,
+    pub(crate) iteration: u32,
+    previous: Digest32,
+    pub(crate) floor: (u64, u32),
+    pub(crate) grant: EntryReference,
+    pub(crate) skdm_ref: Digest32,
+    pub(crate) basis: Digest32,
+    pub(crate) head: HeadTarget,
+}
+
+fn invalid() -> Error {
+    Error::MalformedAtRest("current read witness binding")
+}
+fn digest(d: &mut Decoder<'_>) -> Result<Digest32> {
+    d.bytes()?.try_into().map_err(|_| invalid())
+}
+fn slot(kind: u8, author: &Digest32) -> [u8; 64] {
+    let mut key = [0; 64];
+    key[0] = kind;
+    key[1..33].copy_from_slice(author);
+    key
+}
+
+pub(crate) fn basis_key(room: &Digest32) -> String {
+    format!("room-current-basis/{}", crate::node::link::b32_encode(room))
+}
+
+pub(crate) fn service_key(room: &Digest32) -> String {
+    format!(
+        "room-current-service/{}",
+        crate::node::link::b32_encode(room)
+    )
+}
+
+pub(super) fn inventory_slot(recipient: &Digest32) -> [u8; 64] {
+    slot(8, recipient)
+}
+
+fn inventory_binding(
+    input: &impl Records,
+    recipient: &Digest32,
+    transfer: Digest32,
+) -> Result<Digest32> {
+    let stamp = input
+        .record(&inventory_slot(recipient), 32)?
+        .ok_or_else(invalid)?;
+    Ok(sha256_concat(&[
+        b"vox/current-issuers/v1",
+        &transfer,
+        &stamp,
+    ]))
+}
+
+// Public relay uses the independently established issuer projection, never
+// the sender's grant to *this* reader. No payload or sender key is copied.
+fn service_record(proof: &Adoption, owner: Digest32, members: &[Digest32]) -> Result<Vec<u8>> {
+    let mut e = Encoder::new();
+    let s = proof.sender.statement();
+    let admin=proof.manifests.iter().find(|(subject,_)|matches!(subject,
+        Subject::AuthorityFor{signer,recipient} if *signer==proof.authority.statement().signer && *recipient==s.recipient
+    )).ok_or_else(invalid)?;
+    e.array(9)
+        .uint(1)
+        .uint(proof.valid_until)
+        .bytes(&owner)
+        .bytes(&s.recipient)
+        .uint(s.epoch)
+        .bytes(&proof.binding);
+    e.array(2);
+    admin.0.encode(&mut e);
+    e.bytes(&admin.1);
+    // The worker records the sender first, then all checked issuer endpoints.
+    let issuers = proof
+        .heads
+        .get(1..)
+        .filter(|heads| !heads.is_empty())
+        .ok_or_else(invalid)?;
+    e.array(issuers.len());
+    for (author, id, count) in issuers {
+        e.array(3)
+            .bytes(author)
+            .bytes(&id.ok_or_else(invalid)?)
+            .uint(*count);
+    }
+    e.array(members.len());
+    for who in members {
+        e.array(2).bytes(who);
+        match proof.authority.membership(who) {
+            Some(Membership::Unrestricted) => {
+                e.array(1).uint(1);
+            }
+            Some(Membership::Removed(_)) => {
+                e.array(1).uint(2);
+            }
+            Some(Membership::Readmitted(cut)) => {
+                e.array(2).uint(3);
+                cut.encode(&mut e);
+            }
+            None => {
+                e.array(1).uint(0);
+            }
+        }
+    }
+    Ok(e.finish())
+}
+
+impl Read<'_> {
+    pub(crate) fn current_binding(
+        &self,
+        recipient: &Digest32,
+        transfer: Digest32,
+    ) -> Result<Digest32> {
+        inventory_binding(self, recipient, transfer)
+    }
+
+    /// The ordinary verifier may finish while a shortcut is in use. Once
+    /// every issuer is independently current, the shortcut must no longer
+    /// fence service or prevent learning a later removal/readmission.
+    fn service_settled(&self, bytes: &[u8], now: Ms) -> Result<bool> {
+        let mut d = Decoder::new(bytes);
+        if d.array()? != 9 || d.uint()? != 1 {
+            return Err(invalid());
+        }
+        let _expires = d.uint()?;
+        let owner = digest(&mut d)?;
+        let _me = digest(&mut d)?;
+        let epoch = d.uint()?;
+        let _binding = digest(&mut d)?;
+        if d.array()? != 2 {
+            return Err(invalid());
+        }
+        let _subject = Subject::decode(&mut d)?;
+        let _id = digest(&mut d)?;
+        for _ in 0..d.array()? {
+            if d.array()? != 3 {
+                return Err(invalid());
+            }
+            let who = digest(&mut d)?;
+            let anchor = digest(&mut d)?;
+            let _count = d.uint()?;
+            let Some(head) = self.target(&who)? else {
+                return Ok(false);
+            };
+            if head.tail_epoch != epoch
+                || !self.committed(&who, &anchor)?
+                || !self.control_sources_complete(&head.id(), head.root.leaves)?
+                || !self.control_effects_complete(&head.id(), head.root.leaves)?
+            {
+                return Ok(false);
+            }
+        }
+        let Transaction::Snapshot(snapshot) = self.transaction() else {
+            unreachable!()
+        };
+        match governance::View::pinned(snapshot, self.sek(), self.channel(), owner, now.get()) {
+            Ok(_) => Ok(true),
+            Err(e) if governance::refreshing(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    pub(crate) fn service_deadline(&self) -> Result<u64> {
+        let Some(bytes) = self.fence_record(&slot(7, self.channel()), MAX_RECORD)? else {
+            return Ok(0);
+        };
+        let mut d = Decoder::new(&bytes);
+        if d.array()? != 9 || d.uint()? != 1 {
+            return Err(invalid());
+        }
+        Ok(d.uint()?)
+    }
+
+    pub(crate) fn current_service(
+        &self,
+        peer: &Digest32,
+        entry: Option<&Entry>,
+        now: Ms,
+    ) -> Result<governance::ContentEligibility> {
+        use governance::{
+            ContentEligibility::{Eligible, Ineligible, Refreshing},
+            RecipientCut,
+        };
+        let Some(bytes) = self.fence_record(&slot(7, self.channel()), MAX_RECORD)? else {
+            return Ok(Eligible);
+        };
+        let mut d = Decoder::new(&bytes);
+        if d.array()? != 9 || d.uint()? != 1 {
+            return Err(invalid());
+        }
+        let expiry = d.uint()?;
+        let owner = digest(&mut d)?;
+        let me = digest(&mut d)?;
+        let epoch = d.uint()?;
+        let binding = digest(&mut d)?;
+        if d.array()? != 2 {
+            return Err(invalid());
+        }
+        let subject = Subject::decode(&mut d)?;
+        let id = digest(&mut d)?;
+        let Transaction::Snapshot(snapshot) = self.transaction() else {
+            unreachable!()
+        };
+        let nonce = snapshot.get_meta_prefix(crate::node::trust::TRUST_META_KEY)?;
+        let removal = snapshot
+            .get_meta_prefix::<8>(&governance::removal_generation_key(self.channel()))?
+            .map(u64::from_be_bytes)
+            .unwrap_or(0);
+        if (expiry != 0 && now.get() >= expiry)
+            || !active(self, subject, id)?
+            || binding
+                != inventory_binding(
+                    self,
+                    &me,
+                    crate::node::history_stream::generation_from_nonce(
+                        me,
+                        *self.channel(),
+                        self.sparse_history_instance(),
+                        epoch,
+                        nonce,
+                        removal,
+                    ),
+                )?
+        {
+            return Ok(Refreshing);
+        }
+        for _ in 0..d.array()? {
+            if d.array()? != 3 {
+                return Err(invalid());
+            }
+            let who = digest(&mut d)?;
+            let anchor = digest(&mut d)?;
+            let count = d.uint()?;
+            if !self.committed(&who, &anchor)?
+                || self
+                    .target(&who)?
+                    .is_none_or(|h| h.root.controls != count || h.tail_epoch != epoch)
+            {
+                return Ok(Refreshing);
+            }
+        }
+        let mut recipient = RecipientCut::Refreshing;
+        let mut author = RecipientCut::Refreshing;
+        for _ in 0..d.array()? {
+            if d.array()? != 2 {
+                return Err(invalid());
+            }
+            let who = digest(&mut d)?;
+            let cut = match (d.array()?, d.uint()?) {
+                (1, 0) => RecipientCut::Refreshing,
+                (1, 1) => RecipientCut::Unrestricted,
+                (1, 2) => RecipientCut::Removed,
+                (2, 3) => RecipientCut::After(EntryReference::decode(&mut d)?),
+                _ => return Err(invalid()),
+            };
+            if who == *peer {
+                recipient = cut;
+            } else if entry.is_some_and(|e| e.skeleton.author_id == who) {
+                author = cut;
+            }
+        }
+        d.finish()?;
+        match recipient {
+            RecipientCut::Removed => return Ok(Ineligible),
+            RecipientCut::Refreshing => return Ok(Refreshing),
+            _ => {}
+        }
+        let Some(entry) = entry else {
+            return Ok(Eligible);
+        };
+        if entry.skeleton.author_id != *peer {
+            match &author {
+                RecipientCut::Removed => return Ok(Ineligible),
+                RecipientCut::Refreshing => return Ok(Refreshing),
+                RecipientCut::After(at) => {
+                    let Some(v) = entry.skeleton.v2.as_ref() else {
+                        return Ok(Refreshing);
+                    };
+                    let Some(pre) = self.history_context(&v.pre_context)? else {
+                        return Ok(Refreshing);
+                    };
+                    if !pre.coordinates.contains(at) {
+                        return Ok(Refreshing);
+                    }
+                }
+                RecipientCut::Unrestricted => {}
+            }
+        }
+        if matches!(recipient, RecipientCut::Unrestricted) {
+            return Ok(Eligible);
+        }
+        let view = match governance::View::pinned(
+            snapshot,
+            self.sek(),
+            self.channel(),
+            owner,
+            now.get(),
+        ) {
+            Ok(view) => view,
+            Err(e) if governance::refreshing(&e) => return Ok(Refreshing),
+            Err(e) => return Err(e),
+        };
+        view.body_eligibility_after(&recipient, peer, entry)
+    }
+}
+
+/// The held slots, the signing generation and the exact committed branches
+/// against which this node made its decision. Versions are local sealed data.
+pub(crate) struct Witness {
+    grant: Grant,
+    owner: Digest32,
+    expires: u64,
+    instance: [u8; 16],
+    binding: Digest32,
+    manifests: Vec<(Subject, Digest32)>,
+    heads: Vec<(Digest32, Digest32, u64)>,
+    controls: Vec<(EntryReference, SignedEntryKind)>,
+    returns: Vec<EntryReference>,
+    first_live: u64,
+}
+
+impl Witness {
+    fn encode(&self) -> Result<Vec<u8>> {
+        let g = &self.grant;
+        let mut e = Encoder::new();
+        e.array(20)
+            .uint(1)
+            .bytes(&self.owner)
+            .bytes(&self.instance)
+            .bytes(&self.binding)
+            .bytes(&g.recipient)
+            .uint(g.generation)
+            .uint(u64::from(g.iteration))
+            .bytes(&g.previous)
+            .uint(g.floor.0)
+            .uint(u64::from(g.floor.1));
+        g.grant.encode(&mut e);
+        e.bytes(&g.skdm_ref).bytes(&g.basis);
+        g.head.encode(&mut e);
+        e.uint(self.expires)
+            .uint(self.first_live)
+            .array(self.manifests.len());
+        for (subject, id) in &self.manifests {
+            e.array(2);
+            subject.encode(&mut e);
+            e.bytes(id);
+        }
+        e.array(self.heads.len());
+        for (author, head, controls) in &self.heads {
+            e.array(3).bytes(author).bytes(head).uint(*controls);
+        }
+        e.array(self.controls.len());
+        for (position, kind) in &self.controls {
+            e.array(2);
+            position.encode(&mut e);
+            e.uint(*kind as u64);
+        }
+        e.array(self.returns.len());
+        for position in &self.returns {
+            position.encode(&mut e);
+        }
+        let bytes = e.finish();
+        if bytes.len() > MAX_RECORD {
+            return Err(Error::SizeLimitExceeded("current read witness"));
+        }
+        Ok(bytes)
+    }
+
+    fn load(read: &impl Records, author: &Digest32) -> Result<Option<Self>> {
+        let Some(bytes) = read.record(&slot(4, author), MAX_RECORD)? else {
+            return Ok(None);
+        };
+        let mut d = Decoder::new(&bytes);
+        if d.array()? != 20 || d.uint()? != 1 {
+            return Err(invalid());
+        }
+        let owner = digest(&mut d)?;
+        let instance = d.bytes()?.try_into().map_err(|_| invalid())?;
+        let binding = digest(&mut d)?;
+        let recipient = digest(&mut d)?;
+        let generation = d.uint()?;
+        let iteration = u32::try_from(d.uint()?).map_err(|_| invalid())?;
+        let previous = digest(&mut d)?;
+        let floor = (d.uint()?, u32::try_from(d.uint()?).map_err(|_| invalid())?);
+        let grant = EntryReference::decode(&mut d)?;
+        let skdm_ref = digest(&mut d)?;
+        let basis = digest(&mut d)?;
+        let head = HeadTarget::decode(&mut d)?;
+        let expires = d.uint()?;
+        let first_live = d.uint()?;
+        if head.binding.author != *author
+            || grant.author != *author
+            || head.binding.scope != LogScope::Public
+            || grant.seq > head.root.leaves
+            || first_live == 0
+            || recipient == *author
+        {
+            return Err(invalid());
+        }
+        let mut manifests = Vec::new();
+        for _ in 0..d.array()? {
+            if d.array()? != 2 || manifests.len() > MAX_CONTEXT_AUTHORS {
+                return Err(invalid());
+            }
+            manifests.push((Subject::decode(&mut d)?, digest(&mut d)?));
+        }
+        let mut heads = Vec::new();
+        for _ in 0..d.array()? {
+            if d.array()? != 3 || heads.len() > MAX_CONTEXT_AUTHORS {
+                return Err(invalid());
+            }
+            heads.push((digest(&mut d)?, digest(&mut d)?, d.uint()?));
+        }
+        let mut controls = Vec::new();
+        for _ in 0..d.array()? {
+            if d.array()? != 2 {
+                return Err(invalid());
+            }
+            controls.push((
+                EntryReference::decode(&mut d)?,
+                SignedEntryKind::decode(d.uint()?)?,
+            ));
+        }
+        let mut returns = Vec::new();
+        for _ in 0..d.array()? {
+            returns.push(EntryReference::decode(&mut d)?);
+        }
+        d.finish()?;
+        Ok(Some(Self {
+            grant: Grant {
+                sender: *author,
+                recipient,
+                epoch: head.tail_epoch,
+                generation,
+                iteration,
+                previous,
+                floor,
+                grant,
+                skdm_ref,
+                basis,
+                head,
+            },
+            owner,
+            instance,
+            binding,
+            expires,
+            manifests,
+            heads,
+            controls,
+            returns,
+            first_live,
+        }))
+    }
+
+    fn live(&self, input: &impl Access, now: Ms) -> Result<bool> {
+        let g = &self.grant;
+        let (tx, sek, room, instance) = input.parts();
+        if *room != g.head.binding.room
+            || instance != self.instance
+            || (self.expires != 0 && now.get() >= self.expires)
+        {
+            return Ok(false);
+        }
+        let (nonce, removal) = match tx {
+            Transaction::Batch(batch) => (
+                batch.get_meta_prefix(crate::node::trust::TRUST_META_KEY)?,
+                governance::removal_generation_in(batch, room)?,
+            ),
+            Transaction::Snapshot(snapshot) => (
+                snapshot.get_meta_prefix(crate::node::trust::TRUST_META_KEY)?,
+                snapshot
+                    .get_meta_prefix::<8>(&governance::removal_generation_key(room))?
+                    .map(u64::from_be_bytes)
+                    .unwrap_or(0),
+            ),
+        };
+        if inventory_binding(
+            input,
+            &g.recipient,
+            crate::node::history_stream::generation_from_nonce(
+                g.recipient,
+                *room,
+                instance,
+                g.epoch,
+                nonce,
+                removal,
+            ),
+        )? != self.binding
+        {
+            return Ok(false);
+        }
+        for &(subject, id) in &self.manifests {
+            if !active(input, subject, id)? {
+                return Ok(false);
+            }
+        }
+        for &(author, accepted, controls) in &self.heads {
+            let Some(head) = input.target(&author)? else {
+                return Ok(false);
+            };
+            // The captured endpoint was on this exact accepted chain. Every
+            // ordinary successor must extend it; a changed control total needs
+            // its actual suffix checked, never a numeric extrapolation.
+            if head.binding.room != *room
+                || head.tail_epoch != g.epoch
+                || head.root.controls != controls
+                || !input.committed(&author, &accepted)?
+            {
+                return Ok(false);
+            }
+        }
+        let view = match tx {
+            Transaction::Snapshot(snapshot) => {
+                governance::View::pinned(snapshot, sek, room, self.owner, now.get())
+            }
+            Transaction::Batch(batch) => {
+                governance::View::in_batch(batch, sek, room, self.owner, now.get())
+            }
+        };
+        let view = match view {
+            Ok(v) => v,
+            Err(e) if governance::refreshing(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if view.is_member_removed(&g.sender)?
+            || view.is_member_removed(&g.recipient)?
+            || view
+                .consent_reset(&g.sender)?
+                .is_some_and(|seq| seq >= g.grant.seq)
+            || view
+                .latest_revocation(&g.sender, &g.recipient)?
+                .is_some_and(|(seq, epoch, generation)| {
+                    epoch == g.epoch && (seq >= g.grant.seq || generation > g.floor.0)
+                })
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+fn parked(input: &impl Records, author: &Digest32) -> Result<Option<u64>> {
+    if let Some(w) = Witness::load(input, author)? {
+        return Ok(Some(w.first_live));
+    }
+    input
+        .record(&slot(9, author), 8)?
+        .map(|bytes| {
+            Ok(u64::from_be_bytes(
+                bytes.as_slice().try_into().map_err(|_| invalid())?,
+            ))
+        })
+        .transpose()
+}
+
+trait Access: Records {
+    fn parts(&self) -> (Transaction<'_, '_>, &Sek, &Digest32, [u8; 16]);
+    fn target(&self, author: &Digest32) -> Result<Option<SignedHead>>;
+    fn committed(&self, author: &Digest32, id: &Digest32) -> Result<bool>;
+    fn witness(&self, author: &Digest32, now: Ms) -> Result<Option<Witness>>
+    where
+        Self: Sized,
+    {
+        let Some(w) = Witness::load(self, author)? else {
+            return Ok(None);
+        };
+        Ok(w.live(self, now)?.then_some(w))
+    }
+}
+
+impl Access for Read<'_> {
+    fn parts(&self) -> (Transaction<'_, '_>, &Sek, &Digest32, [u8; 16]) {
+        (
+            self.transaction(),
+            self.sek(),
+            self.channel(),
+            self.sparse_history_instance(),
+        )
+    }
+    fn target(&self, author: &Digest32) -> Result<Option<SignedHead>> {
+        let Some(state) = self.sparse_author(author, LogScope::Public)? else {
+            return Ok(None);
+        };
+        if state.observed_conflict.is_some() || self.history_termination(author)?.is_some() {
+            return Ok(None);
+        }
+        if let Some(id) = self.history_unresolved_head(author)? {
+            if !self.history_head_accepted(
+                &id,
+                crate::log::history::TreeBinding {
+                    room: *self.channel(),
+                    author: *author,
+                    scope: LogScope::Public,
+                },
+            )? {
+                return Ok(None);
+            }
+        }
+        state
+            .committed
+            .map(|id| self.history_head(&id))
+            .transpose()
+            .map(Option::flatten)
+    }
+    fn committed(&self, author: &Digest32, id: &Digest32) -> Result<bool> {
+        self.history_head_committed(
+            id,
+            crate::log::history::TreeBinding {
+                room: *self.channel(),
+                author: *author,
+                scope: LogScope::Public,
+            },
+        )
+    }
+}
+
+impl Access for View<'_, '_> {
+    fn parts(&self) -> (Transaction<'_, '_>, &Sek, &Digest32, [u8; 16]) {
+        let (tx, sek, room) = self.current_parts();
+        (tx, sek, room, self.sparse_history_instance())
+    }
+    fn target(&self, author: &Digest32) -> Result<Option<SignedHead>> {
+        self.current_target(author)
+    }
+    fn committed(&self, author: &Digest32, id: &Digest32) -> Result<bool> {
+        self.current_committed(author, id)
+    }
+}
+
+impl View<'_, '_> {
+    pub(crate) fn current_grant(&self, author: &Digest32, now: Ms) -> Result<Option<Grant>> {
+        Ok(self.witness(author, now)?.map(|w| w.grant))
+    }
+    pub(crate) fn parked_before(&self, author: &Digest32) -> Result<Option<u64>> {
+        parked(self, author)
+    }
+}
+
+impl Read<'_> {
+    pub(crate) fn current_grant(&self, author: &Digest32, now: Ms) -> Result<Option<Grant>> {
+        Ok(self.witness(author, now)?.map(|w| w.grant))
+    }
+    pub(crate) fn parked_before(&self, author: &Digest32) -> Result<Option<u64>> {
+        parked(self, author)
+    }
+    pub(super) fn current_window(&self, author: &Digest32) -> Result<(Option<u64>, Option<u64>)> {
+        let Some(w) = self.witness(author, wall())? else {
+            return Ok((None, None));
+        };
+        let package = w.controls.iter().find_map(|(at, kind)| {
+            (*kind == SignedEntryKind::KeyPackage
+                && at.hash == w.grant.previous
+                && at.author == *author
+                && at.seq.checked_add(1) == Some(w.grant.grant.seq))
+            .then_some(at.seq)
+        });
+        Ok((Some(w.grant.head.root.leaves), package))
+    }
+
+    pub(crate) fn current_coordinate(&self, coordinate: &EntryReference) -> Result<bool> {
+        if let Some((head, entry)) =
+            self.history_validated_header(&coordinate.author, coordinate.seq)?
+        {
+            if entry.entry_hash() != coordinate.hash
+                || !entry
+                    .skeleton
+                    .v2
+                    .as_ref()
+                    .is_some_and(|v| v.kind.is_control())
+            {
+                return Ok(false);
+            }
+            if self.control_sources_complete(&head, coordinate.seq)?
+                && self.control_effects_complete(&head, coordinate.seq)?
+            {
+                return Ok(true);
+            }
+        }
+        let Some(w) = self.witness(&coordinate.author, wall())? else {
+            return Ok(false);
+        };
+        Ok(w.controls.iter().any(|(at, kind)| {
+            at == coordinate && kind.is_control() && *kind != SignedEntryKind::Termination
+        }))
+    }
+
+    pub(crate) fn current_reference(&self, hash: &Digest32) -> Result<Option<EntryReference>> {
+        let Some(bytes) = self.fence_record(&slot(6, hash), 128)? else {
+            return Ok(None);
+        };
+        let mut d = Decoder::new(&bytes);
+        let r = EntryReference::decode(&mut d)?;
+        d.finish()?;
+        if r.hash != *hash {
+            return Err(invalid());
+        }
+        Ok(self.current_coordinate(&r)?.then_some(r))
+    }
+
+    fn current_frontier(&self, author: &Digest32) -> Result<Option<ControlContext>> {
+        let Some(w) = self.witness(author, wall())? else {
+            return Ok(None);
+        };
+        let bytes = self
+            .fence_record(&slot(5, author), MAX_RECORD)?
+            .ok_or_else(invalid)?;
+        let context = ControlContext::from_wire(&bytes)?;
+        if context.hash() != w.grant.head.root.frontier
+            || context.room != *self.channel()
+            || context.scope != LogScope::Public
+        {
+            return Err(invalid());
+        }
+        Ok(Some(context))
+    }
+
+    pub(crate) fn current_writer_frontiers(&self) -> Result<Vec<ControlContext>> {
+        let mut frontiers = Vec::new();
+        let Transaction::Snapshot(snapshot) = self.transaction() else {
+            unreachable!()
+        };
+        if snapshot
+            .get_meta_prefix::<32>(&basis_key(self.channel()))?
+            .is_none()
+        {
+            return Ok(frontiers);
+        }
+        let mut after = None;
+        while let Some((author, _)) = self.history_author_after(after)? {
+            after = Some(author);
+            if let Some(frontier) = self.current_frontier(&author)? {
+                frontiers.push(frontier);
+            } else if Witness::load(self, &author)?.is_some() {
+                let head = self
+                    .target(&author)?
+                    .ok_or(Error::Profile(governance::REFRESHING))?;
+                if !self.control_sources_complete(&head.id(), head.root.leaves)?
+                    || !self.control_effects_complete(&head.id(), head.root.leaves)?
+                {
+                    return Err(Error::Profile(governance::REFRESHING));
+                }
+            }
+        }
+        Ok(frontiers)
+    }
+
+    fn operation(&self, entry: &Entry, now: Ms) -> Result<Option<Witness>> {
+        let s = &entry.skeleton;
+        let Some(v2) = &s.v2 else {
+            return Ok(None);
+        };
+        if v2.scope != LogScope::Public
+            || s.channel_id != *self.channel()
+            || !matches!(
+                v2.kind,
+                SignedEntryKind::Content
+                    | SignedEntryKind::KeyPackage
+                    | SignedEntryKind::ContextUpdate
+            )
+        {
+            return Ok(None);
+        }
+        let Some(w) = self.witness(&s.author_id, now)? else {
+            return Ok(None);
+        };
+        let g = &w.grant;
+        if g.epoch != s.epoch
+            || (v2.kind == SignedEntryKind::KeyPackage && v2.recipient != Some(g.recipient))
+        {
+            return Ok(None);
+        }
+        let initial = v2.kind == SignedEntryKind::KeyPackage
+            && s.seq.checked_add(1) == Some(g.grant.seq)
+            && entry.entry_hash() == g.previous;
+        if !initial && (s.seq <= g.grant.seq || s.seq < w.first_live) {
+            return Ok(None);
+        }
+        let Some(pre) = self.history_context(&v2.pre_context)? else {
+            return Ok(None);
+        };
+        if pre.room != s.channel_id || pre.scope != v2.scope || pre.hash() != v2.pre_context {
+            return Err(invalid());
+        }
+        if !initial {
+            let Some(own) = pre.coordinates.iter().find(|r| r.author == g.sender) else {
+                return Ok(None);
+            };
+            if own.seq < g.grant.seq
+                || !w
+                    .controls
+                    .iter()
+                    .any(|(r, kind)| r == own && kind.is_control())
+            {
+                return Ok(None);
+            }
+        }
+        for cut in &w.returns {
+            let Some(at) = pre.coordinates.iter().find(|r| r.author == cut.author) else {
+                return Ok(None);
+            };
+            if at != cut
+                && (at.seq <= cut.seq
+                    || !self.current_coordinate(at)?
+                    || !self.current_coordinate(cut)?)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(w))
+    }
+
+    pub(crate) fn current_parent(
+        &self,
+        entry: &Entry,
+        parent: &governance::SparseParent,
+    ) -> Result<bool> {
+        let Some(w) = self.operation(entry, wall())? else {
+            return Ok(false);
+        };
+        let header = parent.header();
+        if header.skeleton.author_id != w.grant.sender
+            || header.entry_hash() != entry.skeleton.prev_hash
+            || header.skeleton.seq.checked_add(1) != Some(entry.skeleton.seq)
+        {
+            return Ok(false);
+        }
+        let prefix = parent.prefix();
+        if prefix.leaves != header.skeleton.seq
+            || !self.history_head_committed(&parent.head_id(), w.grant.head.binding)?
+        {
+            return Ok(false);
+        }
+        if entry.entry_hash() == w.grant.previous
+            && entry.skeleton.seq.checked_add(1) == Some(w.grant.grant.seq)
+        {
+            return Ok(true);
+        }
+        if prefix.leaves == w.grant.head.root.leaves {
+            return Ok(prefix == w.grant.head.root);
+        }
+        if prefix.leaves > w.grant.head.root.leaves {
+            if prefix.controls == w.grant.head.root.controls {
+                return Ok(true);
+            }
+            let Some(context) = self.history_context(&prefix.frontier)? else {
+                return Ok(false);
+            };
+            let Some(tip) = context
+                .coordinates
+                .iter()
+                .find(|r| r.author == w.grant.sender)
+            else {
+                return Ok(false);
+            };
+            return Ok(w.controls.iter().any(|(at, kind)| {
+                at == tip && kind.is_control() && at.seq > w.grant.head.root.leaves
+            }));
+        }
+        // The parent and grant are both authenticated on the selected branch.
+        // Earlier content is never admitted merely because it is below a cut.
+        Ok(prefix.leaves >= w.grant.grant.seq && prefix.frontier == w.grant.head.root.frontier)
+    }
+
+    pub(crate) fn current_dependency(
+        &self,
+        entry: &Entry,
+        coordinate: &EntryReference,
+    ) -> Result<bool> {
+        if self.operation(entry, wall())?.is_none() {
+            return Ok(false);
+        }
+        self.current_coordinate(coordinate)
+    }
+
+    pub(crate) fn current_body(&self, entry: &Entry, now: Ms) -> Result<Option<Grant>> {
+        let Some(w) = self.operation(entry, now)? else {
+            return Ok(None);
+        };
+        let g = w.grant;
+        let s = &entry.skeleton;
+        let Some((head, accepted)) = self.history_validated_header(&s.author_id, s.seq)? else {
+            return Ok(None);
+        };
+        if accepted.entry_hash() != entry.entry_hash()
+            || !self.history_head_committed(&head, g.head.binding)?
+        {
+            return Ok(None);
+        }
+        let Some(v2) = &s.v2 else {
+            return Ok(None);
+        };
+        let Some(payload) = entry.payload.as_deref() else {
+            return Ok(None);
+        };
+        match v2.kind {
+            SignedEntryKind::Content => {
+                let Ok(message) = crate::group::GroupMessage::from_wire(payload) else {
+                    return Ok(None);
+                };
+                let h = &message.header;
+                if h.channel_id != *self.channel()
+                    || h.epoch != g.epoch
+                    || h.author_id != g.sender
+                    || h.chain_id != g.generation
+                    || (h.chain_id, h.iteration) < (g.floor.0, u64::from(g.floor.1))
+                {
+                    return Ok(None);
+                }
+            }
+            SignedEntryKind::KeyPackage if v2.recipient == Some(g.recipient) => {}
+            _ => return Ok(None),
+        }
+        Ok(Some(g))
+    }
+}
+
+pub(super) fn wall() -> Ms {
+    Ms(crate::transport::quic::unix_now_ms())
+}
+
+impl ChannelState {
+    pub(crate) fn retire_settled_access(&mut self, store: &Store, now: Ms) -> Result<bool> {
+        let key = basis_key(&self.channel_id);
+        let Some(basis) = store.get_meta_prefix::<32>(&key)? else {
+            return Ok(false);
+        };
+        let read = self.history_read(store)?;
+        let service = slot(7, &self.channel_id);
+        let Some(bytes) = read.fence_record(&service, MAX_RECORD)? else {
+            return Ok(false);
+        };
+        if !read.service_settled(&bytes, now)? {
+            return Ok(false);
+        }
+        let mut settled = Vec::new();
+        let mut after = None;
+        while let Some((author, _)) = read.history_author_after(after)? {
+            after = Some(author);
+            if let Some(w) = Witness::load(&read, &author)? {
+                if !read.history_control_ready(&author, LogScope::Public)? {
+                    return Ok(false);
+                }
+                let Some(head) = read.target(&author)? else {
+                    return Ok(false);
+                };
+                if !read.control_sources_complete(&head.id(), head.root.leaves)? {
+                    return Ok(false);
+                }
+                settled.push((author, w));
+            }
+        }
+        drop(read);
+        let next = sha256_concat(&[b"vox/current-settled/v1", &basis]);
+        self.fence_write(store, |write, _| {
+            write.fence_guard(|batch| {
+                if batch.get_meta_prefix::<32>(&key)? != Some(basis) {
+                    return Err(Error::Profile(governance::REFRESHING));
+                }
+                Ok(())
+            })?;
+            for (author, w) in &settled {
+                for (at, _) in &w.controls {
+                    if at.author == *author {
+                        write.fence_replace(slot(6, &at.hash), None)?;
+                    }
+                }
+                write.fence_replace(slot(5, author), None)?;
+                write.fence_replace(slot(4, author), None)?;
+                // A complete control walk does not settle missing bodies.
+                write.fence_replace(slot(9, author), Some(&w.first_live.to_be_bytes()))?;
+                write.change_access(&key, &next, *author)?;
+            }
+            write.fence_replace(service, None)
+        })?;
+        self.entries.committed();
+        self.read_mark_scan = None;
+        self.read_mark_complete = None;
+        self.publish_room_snapshot(store);
+        Ok(true)
+    }
+
+    /// Installation is intentionally separate from receipt of the last network
+    /// page. Reopening after either commit can finish from the local slots.
+    pub(crate) fn adopt_current(
+        &mut self,
+        store: &Store,
+        mut proof: Adoption,
+        now: Ms,
+    ) -> Result<bool> {
+        let s = proof.sender.statement();
+        let author = s.sender;
+        if self.ended(now.get()).is_some()
+            || s.room != self.channel_id
+            || s.epoch != self.epoch
+            || s.recipient != self.me()
+            || author == self.me()
+            || self.has_left(&author)
+            || self.has_left(&self.me())
+            || self.dag.is_frozen(&author)
+            || self.dag.is_frozen(&self.me())
+            || s.value.termination.is_some()
+            || proof.sender.administrative_eligibility() != AdministrativeEligibility::NotExcluded
+            || proof.valid_until != proof.authority.valid_until()
+        {
+            return Ok(false);
+        }
+        let ConsentValue::Grant { source, skdm_ref } = &s.value.consent else {
+            return Ok(false);
+        };
+        let Some(floor) = s.value.entitlement else {
+            return Ok(false);
+        };
+        if s.value.boundary.is_some_and(|cut| floor.0 <= cut.0)
+            || s.value.reset.as_ref().is_some_and(|r| r.seq >= source.seq)
+            || s.value
+                .withdrawal
+                .as_ref()
+                .is_some_and(|r| r.seq >= source.seq)
+        {
+            return Ok(false);
+        }
+        let mut returns = Vec::new();
+        for incarnation in [&s.sender_incarnation, &s.recipient_incarnation] {
+            if incarnation.departure.is_some() && incarnation.presence.is_none() {
+                return Ok(false);
+            }
+            returns.extend(
+                incarnation
+                    .presence
+                    .iter()
+                    .chain(&incarnation.readmission)
+                    .cloned(),
+            );
+        }
+        let artifact = &proof.sender.artifact().evidence;
+        let original = artifact.sources.get(&source.hash).ok_or_else(invalid)?;
+        let frontier = artifact
+            .contexts
+            .get(&s.head.head.root.frontier)
+            .ok_or_else(invalid)?;
+        let read = self.history_read(store)?;
+        let Some(current) = read.target(&author)? else {
+            return Err(Error::Profile(
+                "Pending: sender's accepted branch is unresolved",
+            ));
+        };
+        if current.root.leaves < s.head.head.root.leaves
+            || (read.control_sources_complete(&current.id(), current.root.leaves)?
+                && read.control_effects_complete(&current.id(), current.root.leaves)?)
+        {
+            return Ok(false);
+        }
+        let mut heads = Vec::new();
+        for (who, expected, controls) in &mut proof.heads {
+            let Some(head) = read.target(who)? else {
+                return Err(Error::Profile(
+                    "Pending: issuer's accepted branch is unresolved",
+                ));
+            };
+            if self.dag.is_frozen(who)
+                || Some(head.id()) != *expected
+                || head.root.controls < *controls
+            {
+                return Ok(false);
+            }
+            *controls = head.root.controls;
+            heads.push((*who, head.id(), *controls));
+        }
+        let owner = self.genesis().creator_pubkey().fingerprint();
+        let service = service_record(&proof, owner, &self.members())?;
+        self.adoption_sender_originals(store, &proof.authority, s, now)?;
+        let grant = Grant {
+            sender: author,
+            recipient: s.recipient,
+            epoch: s.epoch,
+            generation: s.value.generation,
+            iteration: s.value.iteration,
+            previous: original.entry.skeleton.prev_hash,
+            floor,
+            grant: source.clone(),
+            skdm_ref: *skdm_ref,
+            basis: sha256_concat(&[
+                b"vox/current-read/v1",
+                &proof.sender.id(),
+                &proof.authority.id(),
+                &proof.binding,
+            ]),
+            head: s.head.head,
+        };
+        // An unchanged grant can predate a long stretch of ordinary posts.
+        // Size the live window from the verified extension, not the grant date.
+        let first_live = current
+            .root
+            .leaves
+            .saturating_sub(MAX_PAGE_ENTRIES as u64 - 1)
+            .max(source.seq);
+        let witness = Witness {
+            grant,
+            owner,
+            expires: proof.valid_until,
+            instance: read.sparse_history_instance(),
+            binding: proof.binding,
+            manifests: proof.manifests,
+            heads,
+            controls: proof.controls,
+            returns,
+            first_live,
+        };
+        let prior = Witness::load(&read, &author)?;
+        if prior.as_ref().is_some_and(|w| {
+            w.grant.head.root.leaves > witness.grant.head.root.leaves
+                || w.grant.generation > witness.grant.generation
+                || w.grant.grant.seq > source.seq
+                || w.grant.floor > floor
+        }) || !witness.live(&read, now)?
+        {
+            return Err(Error::Profile(
+                "Pending: current grant no longer agrees with local evidence",
+            ));
+        }
+        let bytes = witness.encode()?;
+        if prior.as_ref().map(Witness::encode).transpose()?.as_ref() == Some(&bytes) {
+            return Ok(false);
+        }
+        let context = frontier.to_wire()?;
+        drop(read);
+        let key = basis_key(&self.channel_id);
+        self.fence_write(store, |write, _| {
+            let next = write.fence_guard(|batch| {
+                let view = self.entries.in_batch(batch, &self.sek, &self.channel_id)?;
+                if !witness.live(&view, now)? {
+                    return Err(Error::Profile(governance::REFRESHING));
+                }
+                let prior = batch.get_meta_prefix::<32>(&key)?.unwrap_or_default();
+                Ok(sha256_concat(&[
+                    b"vox/current-transition/v1",
+                    &prior,
+                    &bytes,
+                ]))
+            })?;
+            if let Some(old) = &prior {
+                for (at, _) in &old.controls {
+                    if at.author == author {
+                        write.fence_replace(slot(6, &at.hash), None)?;
+                    }
+                }
+            }
+            for (at, _) in &witness.controls {
+                if at.author == author {
+                    let mut e = Encoder::new();
+                    at.encode(&mut e);
+                    write.fence_replace(slot(6, &at.hash), Some(&e.finish()))?;
+                }
+            }
+            write.fence_replace(slot(7, &self.channel_id), Some(&service))?;
+            write.fence_replace(slot(5, &author), Some(&context))?;
+            write.fence_replace(slot(4, &author), Some(&bytes))?;
+            write.change_access(&key, &next, author)?;
+            write.lower_backfill(author, first_live)
+        })?;
+        self.entries.committed();
+        self.read_mark_scan = None;
+        self.read_mark_complete = None;
+        self.publish_room_snapshot(store);
+        Ok(true)
+    }
+
+    pub(crate) fn current_read(
+        &self,
+        store: &Store,
+        author: &Digest32,
+        now: Ms,
+    ) -> Result<Option<Grant>> {
+        if self.ended(now.get()).is_some()
+            || self.has_left(author)
+            || self.has_left(&self.me())
+            || self.dag.is_frozen(author)
+            || self.dag.is_frozen(&self.me())
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .history_read(store)?
+            .current_grant(author, now)?
+            .filter(|grant| grant.recipient == self.me() && grant.epoch == self.epoch))
+    }
+}

@@ -420,6 +420,8 @@ pub struct RoomStatus {
     pub key_packages_pending: bool,
     /// Logged key packages waiting for this room's governance-ready transition.
     pub key_packages_waiting_on_authority: bool,
+    /// A parked interval can contain unread text or requests, even when the local count is zero.
+    pub older_messages_not_loaded: bool,
     /// Automatic room evidence progress. Never a claim that message access was granted.
     #[cfg(feature = "authority-candidate")]
     pub fence_progress: String,
@@ -917,7 +919,7 @@ impl StatusReport {
                     q(&b32_encode(&w.author)), q(w.kind), w.range.0, w.range.1)
             }));
             #[cfg(feature = "authority-candidate")]
-            let evidence = format!("\"room_evidence\":{},", q(&format!("{}; {}", r.fence_progress, r.fence_transfers)));
+            let evidence = format!("\"room_evidence\":{},\"older_messages_not_loaded\":{},", q(&format!("{}; {}", r.fence_progress, r.fence_transfers)),r.older_messages_not_loaded);
             #[cfg(not(feature = "authority-candidate"))]
             let evidence = "";
             format!(
