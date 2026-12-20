@@ -737,6 +737,9 @@ pub struct ChannelDetail {
     pub(crate) history_read: Option<std::sync::Arc<crate::node::channel::history::ReadResource>>,
     /// Exact metadata publication that belongs to this view's Computer-policy projection.
     pub(crate) history_read_revision: u64,
+    /// Scheduling edge for the producer. Content-only appends leave it unchanged.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) own_controls: Option<u64>,
     /// This node's durable room pause. It never gates direct operator input.
     pub pause: vox_agentcomms::drive::PauseState,
     /// Ordinary reply wakes at/below this saved readable-arrival boundary are held for a turn.

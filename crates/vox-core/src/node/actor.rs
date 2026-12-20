@@ -470,15 +470,18 @@ fn detail_of(
     let publication = ch.display_publication(store)?;
     let display_stamp = publication.display_stamp;
     #[cfg(feature = "authority-candidate")]
-    let older_messages_not_loaded = ch
+    let (older_messages_not_loaded, own_controls) = ch
         .room_snapshot()
         .current()
         .and_then(|snapshot| {
-            snapshot
-                .history()
-                .map(|history| history.older_messages_not_loaded())
+            let history = snapshot.history()?;
+            let controls = history
+                .author(&ch.me())
+                .and_then(|row| row.committed.as_ref())
+                .map(|head| head.root.controls);
+            Some((history.older_messages_not_loaded(), controls))
         })
-        .unwrap_or(false);
+        .unwrap_or_default();
     #[cfg(not(feature = "authority-candidate"))]
     let older_messages_not_loaded = false;
     let display_revision = match prev.filter(|p| {
@@ -660,6 +663,8 @@ fn detail_of(
         holds_through,
         feed_coverage,
         older_messages_not_loaded,
+        #[cfg(feature = "authority-candidate")]
+        own_controls,
         // The authors this node can answer for now; a refreshing author is named in each
         // listing's revision rather than holding the whole room's detail back (ADR-037 R4).
         drive_from,

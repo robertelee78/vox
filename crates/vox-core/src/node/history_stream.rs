@@ -44,6 +44,8 @@ pub const PREAMBLE_VERSION: u64 = 3;
 pub const DONE_RESERVE: usize = 512;
 /// A captured flow grant no longer names current authorization; this is not a disk failure.
 pub(crate) const AUTHORIZATION_CHANGED: &str = "history authorization changed before publication";
+#[cfg(feature = "authority-candidate")]
+const SERVICE_CHANGED: &str = "history authority changed";
 // One frame tag plus the canonical CBOR encoding of any u8 mode bitmap.
 const MAX_HELLO_FRAME_BYTES: usize = 3;
 // Conservative bound for the tag, request ID, query and canonical head target (ADR-053 P).
@@ -321,6 +323,13 @@ pub(crate) async fn serve(
     // a new connection starts both again.
     if result.is_err() && receipt_pending.is_some() {
         conn.close(crate::wire::WireError::TransportFailed);
+    }
+    // Never complete an answer assembled under the old permission. A
+    // change during the write can leave the same history available, so
+    // the asker otherwise parks forever waiting for a different inventory.
+    #[cfg(feature = "authority-candidate")]
+    if matches!(result, Err(Error::Unreachable(SERVICE_CHANGED))) {
+        holdings.renew_service(preamble.room, peer, conn.serial());
     }
     (result, served_object)
 }

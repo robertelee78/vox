@@ -350,6 +350,8 @@ struct Peer {
     /// bound in the room is read ([`Holdings::others`]).
     quinn: quinn::Connection,
     version: tokio::sync::watch::Sender<u64>,
+    #[cfg(feature = "authority-candidate")]
+    renew_service: bool,
     /// The peer's private Session anchor as its last Have that carried one told it (only a
     /// peer that found a record it may serve this node, `Frame::PrivateHolding`), with how many
     /// private announcements this connection received: each one, the same number again
@@ -432,6 +434,8 @@ impl Holdings {
                     kept: RECORD_KEPT_BYTES,
                     quinn: quinn.clone(),
                     version: tokio::sync::watch::Sender::new(0),
+                    #[cfg(feature = "authority-candidate")]
+                    renew_service: false,
                     private: None,
                     receipt_served: 0,
                     exchanged: None,
@@ -488,11 +492,23 @@ impl Holdings {
             .map_or(0, |p| *p.version.borrow())
     }
 
+    // Coalesce aborted answers on this connection. Only an actual change
+    // of the serving basis during a request triggers this, not a refusal
+    // under unchanged authority.
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn renew_service(&self, room: Digest32, peer: Digest32, serial: u64) {
+        if let Some(entry) = lock(&self.peers).get_mut(&(room, peer, serial)) {
+            if !entry.renew_service {
+                entry.renew_service = true;
+                entry.version.send_modify(|at| *at = at.wrapping_add(1));
+            }
+        }
+    }
+
     /// A Have the peer sent on connection `conn`. A HOLDING is the peer saying what it serves
     /// for the room (ADR-054), so it is news for that connection's loop each time it comes,
-    /// changed or not: a loop sends one unchanged only when it starts for a new room instance or
-    /// epoch (a room reopened on a running node), and a loop parked on that peer's refusal while
-    /// the room was closed must hear that it serves again. A private section is private news
+    /// changed or not: a loop parked on a refusal must hear when the room reopens or its
+    /// serving authority changes. A private section is private news
     /// each time, a same-number one included (`ruling-private-tip.md`). Returns its version on
     /// that connection (0 once it is closed: not kept).
     pub(crate) fn merge(
@@ -3588,12 +3604,14 @@ async fn tell(c: &Connection) -> Result<()> {
     let mut told: BTreeMap<(Digest32, u64), AuthorHave> = BTreeMap::new();
     // The record and the peer's Have version last compared: neither changed, nothing to tell.
     let mut compared: Option<(Arc<HeldHistory>, u64)> = None;
+    #[cfg(feature = "authority-candidate")]
+    let mut told_access = None;
     loop {
         c.until_news().await?;
-        let before = c.news();
         published.borrow_and_update();
         frontier.borrow_and_update();
         let version = *peer_have.borrow_and_update();
+        let before = c.news();
         let snapshot = current(c, &cell)?;
         // A peer that is not a member is told only its own row. What it was told of other
         // authors while it was one went with its leave; it is told them afresh when it is a
@@ -3637,6 +3655,20 @@ async fn tell(c: &Connection) -> Result<()> {
             telling.reset();
             true
         };
+        // Reannounce just the peer's own current row, not the archive.
+        // This also wakes a peer refused while the service proof was stale.
+        #[cfg(feature = "authority-candidate")]
+        if snapshot.history().is_some() {
+            let renewed = compared.as_ref().is_none_or(|(_, at)| *at != version)
+                && lock(&c.holdings.peers)
+                    .get_mut(&(c.room, c.peer, c.conn.serial()))
+                    .is_some_and(|entry| std::mem::take(&mut entry.renew_service));
+            let prior = told_access.replace(before.access_generation);
+            if renewed || prior.is_some_and(|at| at != before.access_generation) {
+                told.retain(|(author, _), have| *author != c.peer || !have.is_newest_page());
+                compared = None;
+            }
+        }
         let held = snapshot
             .history()
             .filter(|now| {

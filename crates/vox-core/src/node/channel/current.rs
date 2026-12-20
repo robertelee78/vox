@@ -359,6 +359,9 @@ pub(crate) struct Witness {
     heads: Vec<(Digest32, Digest32, u64)>,
     controls: Vec<(EntryReference, SignedEntryKind)>,
     returns: Vec<EntryReference>,
+    // An independently held earlier grant can cover the rotation interval
+    // before the same recipient's grant is reissued in the new generation.
+    rotation: Option<EntryReference>,
     first_live: u64,
 }
 
@@ -366,7 +369,7 @@ impl Witness {
     fn encode(&self) -> Result<Vec<u8>> {
         let g = &self.grant;
         let mut e = Encoder::new();
-        e.array(20)
+        e.array(21)
             .uint(1)
             .bytes(&self.owner)
             .bytes(&self.instance)
@@ -402,6 +405,10 @@ impl Witness {
         for position in &self.returns {
             position.encode(&mut e);
         }
+        e.array(usize::from(self.rotation.is_some()));
+        if let Some(rotation) = &self.rotation {
+            rotation.encode(&mut e);
+        }
         let bytes = e.finish();
         if bytes.len() > MAX_RECORD {
             return Err(Error::SizeLimitExceeded("current read witness"));
@@ -414,7 +421,7 @@ impl Witness {
             return Ok(None);
         };
         let mut d = Decoder::new(&bytes);
-        if d.array()? != 20 || d.uint()? != 1 {
+        if d.array()? != 21 || d.uint()? != 1 {
             return Err(invalid());
         }
         let owner = digest(&mut d)?;
@@ -468,8 +475,14 @@ impl Witness {
         for _ in 0..d.array()? {
             returns.push(EntryReference::decode(&mut d)?);
         }
+        let rotation = match d.array()? {
+            0 => None,
+            1 => Some(EntryReference::decode(&mut d)?),
+            _ => return Err(invalid()),
+        };
         d.finish()?;
         Ok(Some(Self {
+            rotation,
             grant: Grant {
                 sender: *author,
                 recipient,
@@ -819,7 +832,10 @@ impl Read<'_> {
         let initial = v2.kind == SignedEntryKind::KeyPackage
             && s.seq.checked_add(1) == Some(g.grant.seq)
             && entry.entry_hash() == g.previous;
-        if !initial && (s.seq <= g.grant.seq || s.seq < w.first_live) {
+        let rotating = v2.kind == SignedEntryKind::Content
+            && s.seq < g.grant.seq
+            && w.rotation.as_ref().is_some_and(|cut| s.seq > cut.seq);
+        if !initial && ((!rotating && s.seq <= g.grant.seq) || s.seq < w.first_live) {
             return Ok(None);
         }
         let Some(pre) = self.history_context(&v2.pre_context)? else {
@@ -832,12 +848,22 @@ impl Read<'_> {
             let Some(own) = pre.coordinates.iter().find(|r| r.author == g.sender) else {
                 return Ok(None);
             };
-            if own.seq < g.grant.seq
-                || !w
-                    .controls
-                    .iter()
-                    .any(|(r, kind)| r == own && kind.is_control())
-            {
+            let allowed = if rotating {
+                w.rotation.as_ref().is_some_and(|reset| {
+                    own == reset
+                        || (own.seq > reset.seq
+                            && own.seq < s.seq
+                            && w.controls
+                                .iter()
+                                .any(|(r, kind)| r == own && *kind == SignedEntryKind::Governance))
+                })
+            } else {
+                own.seq >= g.grant.seq
+                    && w.controls
+                        .iter()
+                        .any(|(r, kind)| r == own && kind.is_control())
+            };
+            if !allowed {
                 return Ok(None);
             }
         }
@@ -881,6 +907,16 @@ impl Read<'_> {
             && entry.skeleton.seq.checked_add(1) == Some(w.grant.grant.seq)
         {
             return Ok(true);
+        }
+        if entry.skeleton.seq < w.grant.grant.seq
+            && entry.skeleton.v2.as_ref().is_some_and(|v| {
+                v.kind == SignedEntryKind::Content && v.pre_context == prefix.frontier
+            })
+        {
+            return Ok(w
+                .rotation
+                .as_ref()
+                .is_some_and(|at| prefix.leaves >= at.seq));
         }
         if prefix.leaves == w.grant.head.root.leaves {
             return Ok(prefix == w.grant.head.root);
@@ -1139,14 +1175,69 @@ impl ChannelState {
             ]),
             head: s.head.head,
         };
+        let prior = Witness::load(&read, &author)?;
+        // A sibling's frontier may still name the preceding signed control.
+        // Keep that exact tip across a refresh of the same accepted branch;
+        // never import its older consent, key material, or historical cursors.
+        let mut rotation = None;
+        let previous = prior.as_ref().filter(|old| {
+            old.grant.recipient == s.recipient
+                && old.grant.epoch == s.epoch
+                && old.instance == read.sparse_history_instance()
+                && old.returns == returns
+        });
+        if let Some(old) = previous {
+            let anchor = old
+                .heads
+                .iter()
+                .find(|(who, _, _)| *who == author)
+                .ok_or_else(invalid)?;
+            if !read.committed(&author, &anchor.1)? {
+                return Ok(false);
+            }
+            let bytes = read
+                .fence_record(&slot(5, &author), MAX_RECORD)?
+                .ok_or_else(invalid)?;
+            let prior_context = ControlContext::from_wire(&bytes)?;
+            if prior_context.hash() != old.grant.head.root.frontier {
+                return Err(invalid());
+            }
+            if let Some((tip, kind)) = old
+                .controls
+                .iter()
+                .find(|(at, _)| at.author == author && prior_context.coordinates.contains(at))
+            {
+                if !proof.controls.iter().any(|(at, _)| at == tip) {
+                    proof.controls.push((tip.clone(), *kind));
+                }
+            }
+        }
+        if let (Some(old), Some(reset)) = (previous, &s.value.reset) {
+            // Do not extend an old authorization across a withdrawal, a
+            // membership transition, or a newly granted entitlement.
+            if old.grant.floor==floor && old.grant.grant.seq<reset.seq && reset.seq<source.seq
+                && s.value.withdrawal.as_ref().is_none_or(|withdrawal|withdrawal.seq<old.grant.grant.seq)
+                && old.grant.generation.checked_add(1)==Some(s.value.generation)
+                && s.value.presence.as_ref()==Some(reset)
+                && artifact.sources.get(&reset.hash).is_some_and(|source|matches!(
+                    crate::governance::entry::GovEntry::body_bound_to(&source.entry),
+                    Ok(crate::governance::entry::GovBody::Presence(p)) if p.body.here && p.body.chain_id==s.value.generation))
+            {
+                rotation=Some(reset.clone());
+            } else if old.grant.grant==*source && old.grant.generation==grant.generation
+                && old.grant.floor==floor && old.rotation.as_ref()==Some(reset) {
+                rotation=old.rotation.clone();
+            }
+        }
         // An unchanged grant can predate a long stretch of ordinary posts.
         // Size the live window from the verified extension, not the grant date.
         let first_live = current
             .root
             .leaves
             .saturating_sub(MAX_PAGE_ENTRIES as u64 - 1)
-            .max(source.seq);
+            .max(rotation.as_ref().map_or(source.seq, |at| at.seq));
         let witness = Witness {
+            rotation,
             grant,
             owner,
             expires: proof.valid_until,
@@ -1158,7 +1249,6 @@ impl ChannelState {
             returns,
             first_live,
         };
-        let prior = Witness::load(&read, &author)?;
         if prior.as_ref().is_some_and(|w| {
             w.grant.head.root.leaves > witness.grant.head.root.leaves
                 || w.grant.generation > witness.grant.generation

@@ -1408,9 +1408,16 @@ impl Work {
                     .await
                     .map_err(|error| error.to_string())?
                     .map_err(refusal)?;
-                    sender_authority
-                        .merge_memberships(&answer)
-                        .map_err(refusal)?;
+                    // An older recipient answer may still be in flight. It
+                    // says nothing about the new cut. Fall through to the
+                    // ordinary complete projection, just as for a missing answer.
+                    if sender_authority.id() == answer.id()
+                        && sender_authority.basis() == answer.basis()
+                    {
+                        sender_authority
+                            .merge_memberships(&answer)
+                            .map_err(refusal)?;
+                    }
                 }
             }
             let has_recipient = sender_authority.membership(&recipient).is_some();

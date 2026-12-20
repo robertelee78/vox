@@ -76,6 +76,7 @@ impl Node {
                     let changed = authorization
                         || previous.is_some_and(|old| {
                             old.governance_revision != room.governance_revision
+                                || old.own_controls != room.own_controls
                                 || old.key_generations != room.key_generations
                                 || old.key_packages_pending && !room.key_packages_pending
                                 || old.received_key_generations != room.received_key_generations

@@ -696,6 +696,36 @@ impl SenderArtifact {
             }
         }
         if let ConsentValue::Grant { source, .. } = &statement.value.consent {
+            if let Some(reset) = &statement.value.reset {
+                let preceding = self
+                    .evidence
+                    .sources
+                    .get(&source.hash)
+                    .and_then(|s| s.entry.skeleton.v2.as_ref())
+                    .and_then(|v| self.evidence.contexts.get(&v.pre_context))
+                    .and_then(|ctx| {
+                        ctx.coordinates
+                            .iter()
+                            .find(|at| at.author == sender && at.seq > reset.seq)
+                    })
+                    .cloned();
+                if let Some(at) =
+                    preceding.filter(|at| self.evidence.sources.contains_key(&at.hash))
+                {
+                    let entry = check_source(
+                        &mut self.evidence,
+                        &at,
+                        Some(statement.head.head.id()),
+                        room,
+                        statement.epoch,
+                    )?;
+                    if matches!(GovEntry::body_bound_to(&entry),Ok(GovBody::ConsentGrant(g)) if g.body.target_id!=recipient && g.body.author_id==sender && g.body.epoch==statement.epoch)
+                        && !controls.iter().any(|(held, _)| held == &at)
+                    {
+                        controls.push((at, SignedEntryKind::Governance));
+                    }
+                }
+            }
             let hash = self
                 .evidence
                 .sources

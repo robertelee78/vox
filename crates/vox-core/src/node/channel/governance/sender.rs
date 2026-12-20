@@ -648,6 +648,29 @@ impl ChannelState {
         // When consent followed a package, carry its signed locator so a
         // reader can ask for that one delivery outside its live window.
         if let ConsentValue::Grant { source, .. } = &own.consent {
+            // Reissuing grants can interleave with posts. Carry the exact
+            // preceding grant to another member if it is the control the
+            // reissue acknowledges, not that member's key package.
+            if let Some(reset) = &own.reset {
+                let grant = sources
+                    .get(&source.hash)
+                    .ok_or(invalid("original grant missing"))?;
+                if let Some(v2) = grant.skeleton.v2.as_ref() {
+                    if let Some(tip) = read.history_context(&v2.pre_context)?.and_then(|context| {
+                        context
+                            .coordinates
+                            .into_iter()
+                            .find(|r| r.author == self.me() && r.seq > reset.seq)
+                    }) {
+                        if let Some(entry) = view.source(&tip.hash)? {
+                            if matches!(GovEntry::body_bound_to(&entry),Ok(GovBody::ConsentGrant(g)) if g.body.target_id!=recipient)
+                            {
+                                keep(&mut sources, entry);
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(seq) = source.seq.checked_sub(1).filter(|seq| *seq != 0) {
                 if let Some(header) = read.history_position_header(&self.me(), seq)? {
                     if header.skeleton.v2.as_ref().is_some_and(|v| {

@@ -258,9 +258,7 @@ impl Source {
             .get_meta_prefix::<32>(&crate::node::channel::current::service_key(room))?;
         let mut bound = self.current_basis.lock().unwrap_or_else(|e| e.into_inner());
         match *bound {
-            Some(previous) if previous != basis => {
-                Err(Error::Unreachable("history authority changed"))
-            }
+            Some(previous) if previous != basis => Err(Error::Unreachable(super::SERVICE_CHANGED)),
             Some(_) => Ok(()),
             None => {
                 *bound = Some(basis);
@@ -276,7 +274,7 @@ impl Source {
             .store
             .get_meta_prefix::<32>(&crate::node::channel::current::service_key(room))?;
         if *bound != Some(basis) {
-            return Err(Error::Unreachable("history authority changed"));
+            return Err(Error::Unreachable(super::SERVICE_CHANGED));
         }
         Ok(())
     }
