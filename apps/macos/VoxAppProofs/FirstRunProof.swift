@@ -4972,10 +4972,14 @@ final class FirstRunProof: XCTestCase {
                     let frame = row.frame
                     let timeline = ui.scrollViews.matching(identifier: "timeline").firstMatch
                     let visible = frame.intersection(timeline.frame).intersection(ui.windows.firstMatch.frame)
-                    let point = CGPoint(x: visible.maxX - 2, y: visible.midY)
-                    guard row.isHittable, timeline.exists, visible.width > 4, visible.height > 4,
+                    // The right edge becomes the scroll bar once the transcript grows.
+                    // Use the left padding and the actual request control's hit eligibility:
+                    // a nested AX button need not expose its enclosing row as hittable.
+                    let point = CGPoint(x: visible.minX + 2, y: visible.midY)
+                    let control = ui.buttons.matching(identifier: "request-approve-\(reference)").firstMatch
+                    guard control.isHittable, timeline.exists, visible.width > 4, visible.height > 4,
                           frame.contains(point), timeline.frame.contains(point),
-                          systemOverlayOver(point, targetHittable: row.isHittable) == nil else {
+                          systemOverlayOver(point, targetHittable: control.isHittable) == nil else {
                         keepTree(ui, "FP-8 request \(reference) has no exposed row padding")
                         throw Apparatus("the request \(reference) has no visible row padding to select")
                     }
