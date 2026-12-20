@@ -66,6 +66,16 @@ pub struct SourceEvidence {
     pub inclusion: InclusionProof,
 }
 
+/// Owned navigation metadata for one immutable artifact, built once per
+/// publication and shared by recipient selections. It confers no authority.
+pub(crate) struct SelectionIndex {
+    root: Digest32,
+    by_root: BTreeMap<Digest32, BTreeMap<Subject, usize>>,
+    fixed: BTreeSet<Subject>,
+    identities: BTreeSet<Digest32>,
+    consistency: BTreeMap<Digest32, Vec<usize>>,
+}
+
 /// Bounded candidate file carrying original evidence and keyed current lookups.
 #[derive(Default)]
 pub struct Artifact {
@@ -317,6 +327,345 @@ impl Artifact {
             endpoints,
         })
     }
+    /// Prepare a recipient-specific carrier before its owner signs the FP-4 transport
+    /// manifest. Other historical membership leaves are never sent as an exclusion
+    /// roster. Administrative issuer eligibility and the selected identity keep their
+    /// original authenticated present/absent answers and necessary source evidence.
+    pub fn for_identity(&self, target: Digest32) -> Result<Self> {
+        let index = self.selection_index()?;
+        self.for_identity_indexed(target, &index)
+    }
+
+    pub(crate) fn selection_index(&self) -> Result<SelectionIndex> {
+        let root = self
+            .statements
+            .first()
+            .ok_or(invalid("Pending: creator statement missing"))?
+            .statement
+            .commitment;
+        let mut identities = BTreeSet::new();
+        for statement in &self.statements {
+            identities.insert(statement.statement.signer);
+            identities.extend(
+                statement
+                    .statement
+                    .boundaries
+                    .iter()
+                    .map(|boundary| boundary.head.binding.author),
+            );
+        }
+        identities.extend(
+            self.endpoints
+                .iter()
+                .map(|boundary| boundary.head.binding.author),
+        );
+        let mut by_root = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut fixed = BTreeSet::new();
+        for (index, (commitment, proof)) in self.lookups.iter().enumerate() {
+            by_root
+                .entry(*commitment)
+                .or_default()
+                .insert(proof.subject(), index);
+            if *commitment == root && proof.subject().kind != FactKind::Membership {
+                fixed.insert(proof.subject());
+                if proof.subject().kind == FactKind::Issuer
+                    && proof.verify(proof.subject(), root)?.is_some()
+                {
+                    identities.insert(proof.subject().identity);
+                }
+            }
+        }
+        // Only the post-base interval, never the older exclusion archive.
+        for proof in &self.controls {
+            for token in &proof.tokens {
+                if let crate::log::history::ControlToken::Leaf(entry) = token {
+                    if let Some(source) = self.sources.get(&entry.entry_hash()) {
+                        match GovEntry::body_bound_to(&source.entry) {
+                            Ok(GovBody::MemberRemoval(body)) => {
+                                identities.insert(body.target_id);
+                            }
+                            Ok(GovBody::MemberReadmission(body)) => {
+                                identities.insert(body.target_id);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let mut consistency = BTreeMap::<_, Vec<_>>::new();
+        for (index, (old, current, _)) in self.consistency.iter().enumerate() {
+            consistency.entry(*old).or_default().push(index);
+            consistency.entry(*current).or_default().push(index);
+        }
+        Ok(SelectionIndex {
+            root,
+            by_root,
+            fixed,
+            identities,
+            consistency,
+        })
+    }
+
+    pub(crate) fn for_identity_indexed(
+        &self,
+        target: Digest32,
+        index: &SelectionIndex,
+    ) -> Result<Self> {
+        let root = self
+            .statements
+            .first()
+            .ok_or(invalid("Pending: creator statement missing"))?
+            .statement
+            .commitment;
+        if root != index.root {
+            return Err(invalid(
+                "selective authority index belongs to another commitment",
+            ));
+        }
+        let mut identities = index.identities.clone();
+        identities.insert(target);
+        let mut selected = index.fixed.clone();
+        selected.extend(identities.iter().map(|identity| Subject {
+            kind: FactKind::Membership,
+            identity: *identity,
+        }));
+        let primary = index.by_root.get(&root).ok_or(invalid(
+            "Pending: current keyed authority support unavailable",
+        ))?;
+        let mut lookups = Vec::new();
+        let mut nested = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        for subject in selected {
+            let slot = primary.get(&subject).ok_or(invalid(
+                "Pending: exact recipient or issuer membership proof unavailable",
+            ))?;
+            let (owner, proof) = self
+                .lookups
+                .get(*slot)
+                .ok_or(invalid("selective authority lookup index"))?;
+            if *owner != root || proof.subject() != subject {
+                return Err(invalid("selective authority lookup binding"));
+            }
+            if let Some(bytes) = proof.verify(subject, root)? {
+                let value = Value::from_wire(subject.kind, bytes)?;
+                nested.extend(value.nested_roots().into_iter().flatten());
+                sources.extend(value.sources().into_iter().map(|source| source.hash));
+            }
+            lookups.push((*owner, proof.clone()));
+        }
+        while let Some(commitment) = nested.pop_first() {
+            if !visited.insert(commitment) {
+                continue;
+            }
+            if let Some(proofs) = index.by_root.get(&commitment) {
+                for slot in proofs.values() {
+                    let (owner, proof) = &self.lookups[*slot];
+                    if let Some(bytes) = proof.verify(proof.subject(), *owner)? {
+                        let value = Value::from_wire(proof.subject().kind, bytes)?;
+                        nested.extend(value.nested_roots().into_iter().flatten());
+                        sources.extend(value.sources().into_iter().map(|source| source.hash));
+                    }
+                    lookups.push((*owner, proof.clone()));
+                }
+            }
+        }
+        let mut heads_needed = BTreeSet::new();
+        let mut context_pending = BTreeSet::new();
+        for boundary in self
+            .statements
+            .iter()
+            .flat_map(|statement| &statement.statement.boundaries)
+            .chain(self.endpoints.iter())
+        {
+            sources.insert(boundary.terminal);
+            heads_needed.insert(boundary.head.id());
+            context_pending.extend([boundary.acknowledged, boundary.head.root.frontier]);
+        }
+        for proof in &self.controls {
+            heads_needed.insert(proof.head_id);
+            for token in &proof.tokens {
+                match token {
+                    crate::log::history::ControlToken::Leaf(entry) => {
+                        sources.insert(entry.entry_hash());
+                    }
+                    crate::log::history::ControlToken::Collapse(descriptor) => {
+                        context_pending.insert(descriptor.frontier);
+                    }
+                    crate::log::history::ControlToken::Branch => {}
+                }
+            }
+        }
+        // Only signed endpoints and the effective acts evaluated in an assembly
+        // need original issuer coordinates. An inclusion sibling's frontier is
+        // a hash input, not another request to walk every predecessor.
+        let mut causal = BTreeSet::new();
+        for boundary in self
+            .statements
+            .iter()
+            .flat_map(|s| &s.statement.boundaries)
+            .chain(&self.endpoints)
+        {
+            causal.extend([boundary.acknowledged, boundary.head.root.frontier]);
+        }
+        if !self.endpoints.is_empty() {
+            for hash in &sources {
+                if let Some(header) = self
+                    .sources
+                    .get(hash)
+                    .and_then(|s| s.entry.skeleton.v2.as_ref())
+                {
+                    causal.insert(header.pre_context);
+                }
+            }
+        }
+        context_pending.extend(&causal);
+        let mut kept = BTreeMap::new();
+        let mut contexts = BTreeMap::new();
+        let mut kept_consistency = BTreeSet::new();
+        let mut processed_heads = BTreeSet::new();
+        loop {
+            while let Some(hash) = context_pending.pop_first() {
+                if contexts.contains_key(&hash) {
+                    continue;
+                }
+                let context = self
+                    .contexts
+                    .get(&hash)
+                    .ok_or(invalid("Pending: selective original context unavailable"))?;
+                if causal.contains(&hash) {
+                    sources.extend(
+                        context
+                            .coordinates
+                            .iter()
+                            .filter(|coordinate| index.identities.contains(&coordinate.author))
+                            .map(|coordinate| coordinate.hash),
+                    );
+                }
+                contexts.insert(hash, context.clone());
+            }
+            if let Some(hash) = sources.pop_first() {
+                if kept.contains_key(&hash) {
+                    continue;
+                }
+                let source = self.sources.get(&hash).ok_or(invalid(
+                    "Pending: selective authority original dependency unavailable",
+                ))?;
+                heads_needed.insert(source.head);
+                context_pending.extend(
+                    source
+                        .inclusion
+                        .siblings
+                        .iter()
+                        .map(|sibling| sibling.frontier),
+                );
+                if let Some(v2) = &source.entry.skeleton.v2 {
+                    context_pending.insert(v2.pre_context);
+                }
+                match GovEntry::body_bound_to(&source.entry) {
+                    Ok(GovBody::AdminRevocation(body)) => {
+                        sources.insert(body.body.revoked_delegation_hash);
+                    }
+                    Ok(GovBody::AdminCert(cert)) if !self.endpoints.is_empty() => {
+                        let delegate = cert.body.delegate_id();
+                        if let Some(tip) = source
+                            .entry
+                            .skeleton
+                            .v2
+                            .as_ref()
+                            .and_then(|v| v.seen.iter().find(|tip| tip.author == delegate))
+                            .filter(|tip| self.sources.contains_key(&tip.hash))
+                        {
+                            sources.insert(tip.hash);
+                        }
+                    }
+                    _ => {}
+                }
+                kept.insert(hash, source.clone());
+                continue;
+            }
+            let next = heads_needed
+                .iter()
+                .find(|head| !processed_heads.contains(*head))
+                .copied();
+            if let Some(id) = next {
+                processed_heads.insert(id);
+                let head = self
+                    .heads
+                    .get(&id)
+                    .ok_or(invalid("Pending: selective original head unavailable"))?;
+                context_pending.insert(head.root.frontier);
+                if let Some(proofs) = index.consistency.get(&id) {
+                    for slot in proofs {
+                        let (old, current, proof) = &self.consistency[*slot];
+                        if heads_needed.contains(old)
+                            && heads_needed.contains(current)
+                            && kept_consistency.insert(*slot)
+                        {
+                            context_pending.extend(proof.nodes.iter().map(|node| node.frontier));
+                        }
+                    }
+                }
+                continue;
+            }
+            if context_pending.is_empty() {
+                break;
+            }
+        }
+        let mut keys = BTreeSet::new();
+        keys.extend(
+            heads_needed
+                .iter()
+                .filter_map(|id| self.heads.get(id).map(|head| head.binding.author)),
+        );
+        keys.extend(kept.values().map(|source| source.entry.skeleton.author_id));
+        keys.extend(self.forks.iter().map(|proof| proof.author_id));
+        keys.extend(
+            self.statements
+                .iter()
+                .map(|statement| statement.statement.signer),
+        );
+        Ok(Self {
+            genesis: self.genesis.clone(),
+            statements: self.statements.clone(),
+            keys: keys
+                .into_iter()
+                .map(|identity| {
+                    self.keys
+                        .get(&identity)
+                        .cloned()
+                        .map(|key| (identity, key))
+                        .ok_or(invalid(
+                            "Pending: selective authority original identity unavailable",
+                        ))
+                })
+                .collect::<Result<_>>()?,
+            heads: heads_needed
+                .into_iter()
+                .map(|id| {
+                    self.heads
+                        .get(&id)
+                        .cloned()
+                        .map(|head| (id, head))
+                        .ok_or(invalid(
+                            "Pending: selective authority original head unavailable",
+                        ))
+                })
+                .collect::<Result<_>>()?,
+            sources: kept,
+            contexts,
+            lookups,
+            forks: self.forks.clone(),
+            consistency: kept_consistency
+                .into_iter()
+                .map(|slot| self.consistency[slot].clone())
+                .collect(),
+            controls: self.controls.clone(),
+            endpoints: self.endpoints.clone(),
+        })
+    }
+
     /// Exact keyed proof lookup; missing support is Pending at the caller, not absence.
     pub fn lookup(&self, root: Digest32, subject: Subject) -> Option<&Lookup> {
         self.lookups

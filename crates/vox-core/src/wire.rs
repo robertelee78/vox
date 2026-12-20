@@ -146,11 +146,14 @@ pub enum StructTag {
     /// Recipient-private sealed sender evidence (ADR-059 FP-3).
     #[cfg(feature = "authority-candidate")]
     SealedSenderStatement = 0x002A,
+    /// Immutable version, length and page identities of one evidence transfer.
+    #[cfg(feature = "authority-candidate")]
+    FenceManifest = 0x002B,
 }
 
 impl StructTag {
     /// All registered tags, in ascending order.
-    pub const ALL: [StructTag; 36 + 2 * cfg!(feature = "authority-candidate") as usize] = [
+    pub const ALL: [StructTag; 36 + 3 * cfg!(feature = "authority-candidate") as usize] = [
         StructTag::LogEntry,
         StructTag::Skdm,
         StructTag::AdminCert,
@@ -191,6 +194,8 @@ impl StructTag {
         StructTag::SenderStatement,
         #[cfg(feature = "authority-candidate")]
         StructTag::SealedSenderStatement,
+        #[cfg(feature = "authority-candidate")]
+        StructTag::FenceManifest,
     ];
 
     /// The 2-byte tag value.
@@ -346,6 +351,8 @@ impl StructTag {
             StructTag::SenderStatement => "vox/sender-statement/v1",
             #[cfg(feature = "authority-candidate")]
             StructTag::SealedSenderStatement => "vox/sealed-sender-statement/v1",
+            #[cfg(feature = "authority-candidate")]
+            StructTag::FenceManifest => "vox/fence-manifest/v1",
         }
     }
 }

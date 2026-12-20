@@ -56,6 +56,10 @@ mod authority_candidate;
 mod consent_release;
 mod consent_save;
 mod construction_save;
+#[cfg(feature = "authority-candidate")]
+pub(crate) mod fence_admission;
+#[cfg(feature = "authority-candidate")]
+mod fence_publication;
 mod governance;
 mod governance_save;
 mod history_demand;
@@ -884,6 +888,10 @@ fn net_event_name(e: &NetEvent) -> &'static str {
         NetEvent::PrivateDriveRoomReady { .. } => "resuming private work after room release",
         NetEvent::IngressPublicationReady { .. } => "resuming Session ingress after publication",
         NetEvent::PrivateLoopPage(_) => "applying private Session records",
+        #[cfg(feature = "authority-candidate")]
+        NetEvent::FencePublicationFinished { .. } => "publishing room evidence",
+        #[cfg(feature = "authority-candidate")]
+        NetEvent::FenceReceived { .. } => "refreshing evidence after verified transfer",
         NetEvent::OwnRecoveryRoomReady { .. } => "resuming own recovery after room release",
         NetEvent::SkdmRefused { .. } => "re-owing a key the recipient did not take",
         NetEvent::PublishDone { .. } => "filing what a board said to a publish",
@@ -1318,6 +1326,16 @@ enum NetEvent {
     },
     /// A private Session page a connection's loop fetched, for the native private admission.
     PrivateLoopPage(Box<crate::node::history_stream::private::PrivatePage>),
+    #[cfg(feature = "authority-candidate")]
+    FencePublicationFinished {
+        room: Digest32,
+        generation: u64,
+        result: std::result::Result<(), String>,
+    },
+    #[cfg(feature = "authority-candidate")]
+    FenceReceived {
+        room: Digest32,
+    },
     PrivateReleaseDue {
         room: Digest32,
         peer: Digest32,
@@ -2548,6 +2566,19 @@ async fn serve_typed(
             let (net, serial) = (Arc::clone(net), conn.serial());
             tokio::spawn(async move {
                 private_serve::serve(&net, serial, peer, send, recv).await;
+            });
+        }
+        #[cfg(feature = "authority-candidate")]
+        Ok(Inbound::Fence {
+            peer,
+            conn,
+            send,
+            recv,
+        }) => {
+            state.failures = 0;
+            let net = Arc::clone(net);
+            tokio::spawn(async move {
+                fence_admission::serve(&net, conn, peer, send, recv).await;
             });
         }
         Ok(Inbound::Sync { peer, send, recv }) => {
@@ -7011,6 +7042,8 @@ pub struct Node {
     role_connection_serials: BTreeMap<Digest32, u64>,
     /// Next periodic anchor-board read, unix milliseconds.
     next_board_read_at: u64,
+    #[cfg(feature = "authority-candidate")]
+    fence_publication: fence_publication::Publications,
     /// The room instance each room's ports were last discovered for.
     discovered: BTreeMap<Digest32, crate::node::ports::RoomRef>,
     /// Rooms to discover ports for (every connected peer) when the current event ends.
@@ -7777,6 +7810,8 @@ impl Node {
             connected: std::collections::BTreeSet::new(),
             role_connection_serials: BTreeMap::new(),
             next_board_read_at: 0,
+            #[cfg(feature = "authority-candidate")]
+            fence_publication: fence_publication::Publications::default(),
             discovered: BTreeMap::new(),
             discover_rooms: std::collections::BTreeSet::new(),
             discover_peers: std::collections::BTreeSet::new(),
@@ -12162,6 +12197,10 @@ impl Node {
             // Nothing to do but publish the view, which every event does once handled.
             NetEvent::BoardWithdrew => {}
             NetEvent::BoardGrew { channel_id } => {
+                #[cfg(feature = "authority-candidate")]
+                if self.channels.contains_key(&channel_id) {
+                    self.schedule_fence_publication(channel_id);
+                }
                 // Pass it on, which for a member means its anchors. A node that is not a member of
                 // this room falls out of `publish_channel_to_anchor` on its missing admission, so
                 // an anchor receiving a mirror does not mirror it onward and this cannot ring
@@ -13352,6 +13391,21 @@ impl Node {
                 self.begin_owned_private_admission(channel_id, shared, admission, guard, reply)
                     .await;
             }
+            #[cfg(feature = "authority-candidate")]
+            NetEvent::FencePublicationFinished {
+                room,
+                generation,
+                result,
+            } => {
+                self.finish_fence_publication(room, generation, result);
+            }
+            #[cfg(feature = "authority-candidate")]
+            NetEvent::FenceReceived { room } => {
+                if self.channels.contains_key(&room) {
+                    self.schedule_fence_publication(room);
+                    self.drive_fence_publication();
+                }
+            }
             NetEvent::PrivateLoopPage(page) => {
                 self.private_loop_page(*page).await;
             }
@@ -13843,6 +13897,8 @@ impl Node {
                     Inbound::Session { .. } => {
                         // The stream loop reads the bounded preamble off the actor.
                     }
+                    #[cfg(feature = "authority-candidate")]
+                    Inbound::Fence { .. } => {} // Served off the actor.
                     Inbound::Sync { .. } => {
                         // Unreachable: the stream loop converts these into
                         // `NetEvent::SyncRequest` once the preamble is read.
@@ -21734,6 +21790,10 @@ impl Node {
                 key_packages_waiting_on_authority: self
                     .key_package_governance_wait
                     .contains(&room.channel_id),
+                #[cfg(feature = "authority-candidate")]
+                fence_progress: self.fence_publication_status(&room.channel_id),
+                #[cfg(feature = "authority-candidate")]
+                fence_transfers: self.fence_transfers(room),
                 trust_applying: room.trust_reconciled_through < self.trust_generation,
                 governance_revision: room.governance_revision,
                 render_backfill_pending: room.render_backfill_pending,
@@ -22951,7 +23011,11 @@ impl Node {
         self.status_reads
             .retain(|id, _| self.channels.contains_key(id));
         self.status_reads.extend(read);
+        #[cfg(feature = "authority-candidate")]
+        self.schedule_changed_fences(&view);
         self.view_tx.send_replace(view);
+        #[cfg(feature = "authority-candidate")]
+        self.drive_fence_publication();
     }
 
     /// The node's view, built **without waiting long on any room a session holds.**

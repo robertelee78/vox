@@ -5,6 +5,8 @@
 use super::*;
 
 pub(crate) type Key = [u8; 64];
+#[cfg(feature = "authority-candidate")]
+pub(crate) type RecordChanges = BTreeMap<Key, (Option<u64>, Option<u64>)>;
 
 /// What a counted branch keeps beside each child link (ADR-056 D-1.1): how many members are
 /// under it and the sum of their byte weights. A member's weight is its leaf value.
@@ -62,6 +64,114 @@ impl Page {
             Self::Branch(_) | Self::Ranked(_) => return Err(invalid("uncounted page")),
         }
         Ok(out)
+    }
+}
+
+/// Owned current page shape for incremental candidate publication. Old page IDs
+/// are comparison labels only: a reclaimed old page is never reopened.
+#[cfg(feature = "authority-candidate")]
+#[derive(Default)]
+pub(crate) struct CurrentTree {
+    root: u64,
+    pages: BTreeMap<u64, CurrentPage>,
+}
+#[cfg(feature = "authority-candidate")]
+enum CurrentPage {
+    Branch(Vec<u64>),
+    Leaf(Vec<(Key, u64)>),
+}
+#[cfg(feature = "authority-candidate")]
+#[derive(Default)]
+pub(crate) struct CurrentChanges {
+    target: Option<u64>,
+    pending: Vec<u64>,
+    retired: Vec<u64>,
+    kept: std::collections::BTreeSet<u64>,
+    fresh: BTreeMap<u64, CurrentPage>,
+    removed: BTreeMap<u64, CurrentPage>,
+    changes: RecordChanges,
+    removing: bool,
+}
+#[cfg(feature = "authority-candidate")]
+impl CurrentTree {
+    pub(crate) fn cancel(&mut self, work: &mut CurrentChanges) {
+        self.pages.append(&mut work.removed);
+        *work = CurrentChanges::default();
+    }
+
+    /// At most `pages` current/owned pages per turn. No read transaction or
+    /// reference to a reclaimable page survives this call.
+    pub(crate) fn advance(
+        &mut self,
+        read: &Read<'_>,
+        target: u64,
+        work: &mut CurrentChanges,
+        pages: usize,
+    ) -> Result<Option<RecordChanges>> {
+        if work.target != Some(target) && !work.removing {
+            *work = CurrentChanges::default();
+            work.target = Some(target);
+            if target != 0 {
+                work.pending.push(target);
+            }
+            if self.root != 0 {
+                work.retired.push(self.root);
+            }
+        }
+        for _ in 0..pages.max(1) {
+            if !work.removing {
+                if let Some(id) = work.pending.pop() {
+                    if self.pages.contains_key(&id) {
+                        work.kept.insert(id);
+                        continue;
+                    }
+                    let page = match read.source.page(read.sek, read.room, id)? {
+                        Page::Leaf(rows) => {
+                            let rows = rows.into_iter().map(number).collect::<Result<Vec<_>>>()?;
+                            for (key, value) in &rows {
+                                work.changes.entry(*key).or_default().1 = Some(*value);
+                            }
+                            CurrentPage::Leaf(rows)
+                        }
+                        Page::Branch(rows) => {
+                            let children: Vec<_> =
+                                rows.into_iter().map(|(_, child)| child).collect();
+                            work.pending.extend(children.iter().copied());
+                            CurrentPage::Branch(children)
+                        }
+                        _ => return Err(invalid("governance current tree page kind")),
+                    };
+                    work.fresh.insert(id, page);
+                    continue;
+                }
+                work.removing = true;
+            }
+            if let Some(id) = work.retired.pop() {
+                if work.kept.contains(&id) {
+                    continue;
+                }
+                if let Some(page) = self.pages.remove(&id) {
+                    match &page {
+                        CurrentPage::Branch(children) => {
+                            work.retired.extend(children.iter().copied())
+                        }
+                        CurrentPage::Leaf(rows) => {
+                            for (key, value) in rows {
+                                work.changes.entry(*key).or_default().0 = Some(*value);
+                            }
+                        }
+                    }
+                    work.removed.insert(id, page);
+                }
+                continue;
+            }
+            self.pages.append(&mut work.fresh);
+            self.root = work.target.unwrap_or(target);
+            let changes = std::mem::take(&mut work.changes);
+            *work = CurrentChanges::default();
+            return Ok(Some(changes));
+        }
+        Ok(None)
     }
 }
 

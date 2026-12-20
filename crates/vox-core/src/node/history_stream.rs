@@ -9,6 +9,8 @@ mod bundle;
 mod client;
 mod credit;
 mod driver;
+#[cfg(feature = "authority-candidate")]
+pub(crate) mod fence;
 pub(crate) mod private;
 pub(crate) mod pull;
 pub(crate) mod runtime;

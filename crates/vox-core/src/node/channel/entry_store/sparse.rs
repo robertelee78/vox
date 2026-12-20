@@ -404,6 +404,142 @@ impl ObjectKind {
         }
     }
 }
+// Candidate evidence uses the room's existing page allocator and tree, but not a history
+// root: ordinary source publication must never replace its durable current/incoming roots.
+// The fixed sealed pointer contains no identity, permission, key or legacy cursor.
+#[cfg(feature = "authority-candidate")]
+const FENCE_ROOT: u64 = 39;
+#[cfg(feature = "authority-candidate")]
+const FENCE_RECORD_BYTES: usize = 256 * 1024;
+
+#[cfg(feature = "authority-candidate")]
+impl Source<'_> {
+    fn fence_root(&self, sek: &Sek, channel: &Digest32) -> Result<u64> {
+        let Some(bytes) =
+            self.open_bounded(sek, channel, SegmentKind::KeyMaterial, FENCE_ROOT, 32)?
+        else {
+            return Ok(0);
+        };
+        let mut d = Decoder::new(&bytes);
+        if d.array()? != 2 || d.uint()? != 1 {
+            return Err(invalid("fence store root format"));
+        }
+        let root = d.uint()?;
+        d.finish()?;
+        Ok(root)
+    }
+
+    fn fence_record(
+        &self,
+        sek: &Sek,
+        channel: &Digest32,
+        key: &Key,
+        limit: usize,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let root = self.fence_root(sek, channel)?;
+        self.number(sek, channel, root, key)?
+            .map(|id| self.sparse_record(sek, channel, id, limit.min(FENCE_RECORD_BYTES)))
+            .transpose()
+    }
+
+    fn fence_after(
+        &self,
+        sek: &Sek,
+        channel: &Digest32,
+        key: &Key,
+    ) -> Result<Option<(Key, Zeroizing<Vec<u8>>)>> {
+        let root = self.fence_root(sek, channel)?;
+        self.first(sek, channel, root, key, 0)?
+            .filter(|(key, _)| key[0] == 1)
+            .map(|(key, value)| {
+                let Value::Number(id) = value else {
+                    return Err(invalid("fence store locator kind"));
+                };
+                let bytes = self.sparse_record(sek, channel, id, 1024)?;
+                Ok((key, bytes))
+            })
+            .transpose()
+    }
+}
+
+#[cfg(feature = "authority-candidate")]
+impl Read<'_> {
+    pub(crate) fn fence_record(
+        &self,
+        key: &[u8; 64],
+        limit: usize,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.source()
+            .fence_record(self.sek, self.channel, key, limit)
+    }
+
+    pub(crate) fn fence_after(&self, key: &[u8; 64]) -> Result<Option<(Key, Zeroizing<Vec<u8>>)>> {
+        self.source().fence_after(self.sek, self.channel, key)
+    }
+}
+
+#[cfg(feature = "authority-candidate")]
+impl Write<'_, '_> {
+    pub(crate) fn fence_record(
+        &self,
+        key: &[u8; 64],
+        limit: usize,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        Source::Batch(self.batch).fence_record(self.sek, self.channel, key, limit)
+    }
+
+    pub(crate) fn fence_after(&self, key: &[u8; 64]) -> Result<Option<(Key, Zeroizing<Vec<u8>>)>> {
+        Source::Batch(self.batch).fence_after(self.sek, self.channel, key)
+    }
+
+    pub(crate) fn fence_guard<T>(&self, check: impl FnOnce(&Batch<'_>) -> Result<T>) -> Result<T> {
+        check(self.batch)
+    }
+
+    pub(crate) fn fence_replace(&mut self, key: [u8; 64], bytes: Option<&[u8]>) -> Result<()> {
+        // Building rollback deletes its allocation interval. Switched/rebuilding roots also
+        // belong to their existing owner. Wait for that bounded owner; do not race its writer.
+        if self.directory.phase != Phase::Idle {
+            return Err(Error::Profile(
+                "room publication is busy; retry this operation",
+            ));
+        }
+        if bytes.is_some_and(|bytes| bytes.len() > FENCE_RECORD_BYTES) {
+            return Err(Error::SizeLimitExceeded("fence store record"));
+        }
+        let source = Source::Batch(self.batch);
+        let root = source.fence_root(self.sek, self.channel)?;
+        if root >= self.directory.next_page {
+            return Err(invalid("fence store root allocation"));
+        }
+        let old = source.number(self.sek, self.channel, root, &key)?;
+        if let (Some(id), Some(bytes)) = (old, bytes) {
+            if source
+                .sparse_record(self.sek, self.channel, id, FENCE_RECORD_BYTES)?
+                .as_slice()
+                == bytes
+            {
+                return Ok(());
+            }
+        } else if old.is_none() && bytes.is_none() {
+            return Ok(());
+        }
+        let value = bytes
+            .map(|bytes| self.save_sparse_record(None, bytes, FENCE_RECORD_BYTES))
+            .transpose()?
+            .map(Value::Number);
+        let root = self.change_value(root, key, value)?;
+        if let Some(old) = old {
+            self.retire(old)?;
+        }
+        let mut e = Encoder::new();
+        e.array(2).uint(1).uint(root);
+        let sealed = seal_segment(self.sek, SegmentKind::KeyMaterial, FENCE_ROOT, &e.finish())?;
+        self.batch
+            .put_segment(self.channel, SegmentKind::KeyMaterial, FENCE_ROOT, &sealed)
+    }
+}
+
 fn object_key(kind: ObjectKind, hash: &Digest32) -> Key {
     let mut key = hashed(hash);
     key[32] = kind as u8;

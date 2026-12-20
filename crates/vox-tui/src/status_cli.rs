@@ -466,6 +466,9 @@ fn render(v: &Value) -> Result<String, AppError> {
                 r.get("step_retention").and_then(Value::as_u64).unwrap_or(0)
             )
         );
+        if let Some(progress) = r["room_evidence"].as_str() {
+            let _ = writeln!(o, "    room evidence: {progress}");
+        }
         if r["key_packages_waiting_on_authority"] == true {
             let _ = writeln!(
                 o,

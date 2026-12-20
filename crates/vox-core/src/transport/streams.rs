@@ -62,6 +62,9 @@ pub enum StreamKind {
     Session = 13,
     /// Optional signed node-name metadata, independent of room and trust authority (#796).
     Presentation = 15,
+    /// Optional immutable current-room evidence, separately negotiated (ADR-059 FP-4).
+    #[cfg(feature = "authority-candidate")]
+    Fence = 16,
     /// Daemon management only (ADR-035); never admitted by a node or room.
     Computer = 14,
 }
@@ -90,6 +93,8 @@ impl StreamKind {
             13 => Some(Self::Session),
             14 => Some(Self::Computer),
             15 => Some(Self::Presentation),
+            #[cfg(feature = "authority-candidate")]
+            16 => Some(Self::Fence),
             _ => None,
         }
     }
