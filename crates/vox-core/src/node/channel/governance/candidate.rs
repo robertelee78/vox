@@ -22,7 +22,7 @@ use crate::log::history::{
     MAX_CONTROL_HEADERS, MAX_PROOF_TOKENS, MAX_TREE_DEPTH,
 };
 use crate::node::store::Store;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn pending(why: &'static str) -> Error {
     Error::Profile(why)
@@ -148,6 +148,9 @@ fn keep_context(
 struct Interval {
     target: Boundary,
     next: Option<u64>,
+    // Older sources are pinned to the heads that proved them. A revoked
+    // issuer can have such sources without a live base boundary.
+    prefixes: BTreeSet<Digest32>,
 }
 
 /// A request-owned export continuation. Each turn emits one ordinary control page
@@ -268,8 +271,28 @@ impl ArtifactBuild {
                     Interval {
                         target: *endpoint,
                         next: first,
+                        prefixes: BTreeSet::new(),
                     },
                 );
+            }
+        }
+        if let Some(base) = &verified_base {
+            for boundary in &base.statement().boundaries {
+                if let Some(interval) = required.get_mut(&boundary.head.binding.author) {
+                    if boundary.head.root.leaves == interval.target.head.root.leaves
+                        && boundary != &interval.target
+                    {
+                        return Err(pending(
+                            "Unusable: original issuer branch contradicts creator base",
+                        ));
+                    }
+                    interval.prefixes.insert(boundary.head.id());
+                }
+            }
+            for source in artifact.sources.values() {
+                if let Some(interval) = required.get_mut(&source.entry.skeleton.author_id) {
+                    interval.prefixes.insert(source.head);
+                }
             }
         }
         artifact.endpoints = required.values().map(|interval| interval.target).collect();
@@ -306,46 +329,40 @@ impl ArtifactBuild {
                 "Pending: original interval endpoint SignedHead missing",
             ))?;
         self.artifact.heads.insert(head.id(), head.clone());
-        if !self
-            .artifact
-            .consistency
-            .iter()
-            .any(|(_, new, _)| *new == head.id())
-        {
-            if let Some(old) = self.base.as_ref().and_then(|base| {
-                base.statement()
-                    .boundaries
-                    .iter()
-                    .find(|b| b.head.binding == binding)
-            }) {
-                if old.head.root.leaves > head.root.leaves {
-                    return Err(pending("Pending: ordinary endpoint is below creator base"));
-                }
-                if old.head.root.leaves == head.root.leaves {
-                    if old != &interval.target {
-                        return Err(pending(
-                            "Unusable: original issuer branch contradicts creator base",
-                        ));
-                    }
-                } else {
-                    let mut nodes = Vec::new();
-                    for selected in consistency_ranges(old.head.root.leaves, head.root.leaves)? {
-                        let value =
-                            range(read, &head, selected, &mut self.artifact.contexts, &mut 0)?;
-                        keep_context(read, &mut self.artifact.contexts, value.frontier)?;
-                        nodes.push(value);
-                    }
-                    self.artifact.consistency.push((
-                        old.head.id(),
-                        head.id(),
-                        ConsistencyProof {
-                            from: old.head.root.leaves,
-                            to: head.root.leaves,
-                            nodes,
-                        },
-                    ));
-                }
+        // One exact prefix per turn. In particular the creator's context
+        // can name an older control even when the new appointment sees a
+        // different (content) tip. Both are bound to the selected branch.
+        while let Some(old_id) = interval.prefixes.pop_first() {
+            if old_id == head.id() {
+                continue;
             }
+            let old = self
+                .artifact
+                .heads
+                .get(&old_id)
+                .ok_or(pending("Pending: original issuer source head missing"))?;
+            if old.binding != binding || old.root.leaves >= head.root.leaves {
+                return Err(pending(
+                    "Unusable: original issuer source does not precede selected head",
+                ));
+            }
+            let from = old.root.leaves;
+            let mut nodes = Vec::new();
+            for selected in consistency_ranges(from, head.root.leaves)? {
+                let value = range(read, &head, selected, &mut self.artifact.contexts, &mut 0)?;
+                keep_context(read, &mut self.artifact.contexts, value.frontier)?;
+                nodes.push(value);
+            }
+            self.artifact.consistency.push((
+                old_id,
+                head.id(),
+                ConsistencyProof {
+                    from,
+                    to: head.root.leaves,
+                    nodes,
+                },
+            ));
+            return Ok(false);
         }
         if interval.next.is_none() {
             let creator = self.authority.creator;
@@ -390,34 +407,18 @@ impl ArtifactBuild {
                     ));
                 }
                 self.pending.entry(tip.hash).or_insert(entry);
-                if let Some(previous) = self.artifact.sources.get(&tip.hash) {
-                    if previous.head != head.id() {
-                        let old_id = previous.head;
-                        let old = self
-                            .artifact
-                            .heads
-                            .get(&old_id)
-                            .ok_or(pending(
-                                "Pending: original appointment-tip head unavailable",
-                            ))?
-                            .clone();
-                        let mut nodes = Vec::new();
-                        for selected in consistency_ranges(old.root.leaves, head.root.leaves)? {
-                            let value =
-                                range(read, &head, selected, &mut self.artifact.contexts, &mut 0)?;
-                            keep_context(read, &mut self.artifact.contexts, value.frontier)?;
-                            nodes.push(value);
+                if self
+                    .artifact
+                    .sources
+                    .get(&tip.hash)
+                    .is_some_and(|s| s.head != head.id())
+                {
+                    // Retain a supplied body while reproving this tip under the
+                    // new head. The creator-base branch receipt was added above.
+                    if let Some(previous) = self.artifact.sources.remove(&tip.hash) {
+                        if previous.entry.payload.is_some() {
+                            self.pending.insert(tip.hash, previous.entry);
                         }
-                        self.artifact.consistency.push((
-                            old_id,
-                            head.id(),
-                            ConsistencyProof {
-                                from: old.root.leaves,
-                                to: head.root.leaves,
-                                nodes,
-                            },
-                        ));
-                        self.artifact.sources.remove(&tip.hash);
                     }
                 }
             }
