@@ -4971,10 +4971,12 @@ final class FirstRunProof: XCTestCase {
                     scrollTo(ui, row)
                     let frame = row.frame
                     let timeline = ui.scrollViews.matching(identifier: "timeline").firstMatch
-                    let point = CGPoint(x: frame.maxX - 2, y: frame.minY + 2)
-                    guard row.isHittable, timeline.exists, timeline.frame.contains(point),
-                          ui.windows.firstMatch.frame.contains(point),
+                    let visible = frame.intersection(timeline.frame).intersection(ui.windows.firstMatch.frame)
+                    let point = CGPoint(x: visible.maxX - 2, y: visible.midY)
+                    guard row.isHittable, timeline.exists, visible.width > 4, visible.height > 4,
+                          frame.contains(point), timeline.frame.contains(point),
                           systemOverlayOver(point, targetHittable: row.isHittable) == nil else {
+                        keepTree(ui, "FP-8 request \(reference) has no exposed row padding")
                         throw Apparatus("the request \(reference) has no visible row padding to select")
                     }
                     row.coordinate(withNormalizedOffset: .zero)
