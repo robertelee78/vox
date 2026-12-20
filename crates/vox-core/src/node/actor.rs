@@ -13529,6 +13529,15 @@ impl Node {
             } => {
                 #[cfg(feature = "authority-candidate")]
                 if let crate::node::channel::history::Query::Governance(
+                    crate::node::api::GovernanceQuery::Sender { peer, artifact },
+                ) = query
+                {
+                    self.begin_sender_candidate(channel_id, peer, artifact, reply)
+                        .await;
+                    return;
+                }
+                #[cfg(feature = "authority-candidate")]
+                if let crate::node::channel::history::Query::Governance(
                     crate::node::api::GovernanceQuery::Authority {
                         target,
                         artifact,

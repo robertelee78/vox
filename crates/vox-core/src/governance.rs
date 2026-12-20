@@ -100,6 +100,8 @@ pub mod membership;
 pub mod name;
 pub mod policy;
 pub mod presence;
+#[cfg(feature = "authority-candidate")]
+pub mod sender_statement;
 pub mod share;
 pub mod step_policy;
 

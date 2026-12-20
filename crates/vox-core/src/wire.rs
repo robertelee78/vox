@@ -140,11 +140,17 @@ pub enum StructTag {
     AuthorityIssuer = 0x0027,
     /// An eligible admin's assembly of independently verified statements (ADR-059).
     AuthorityAssembly = 0x0028,
+    /// One sender's recipient-bound current consent statement (ADR-059 FP-3).
+    #[cfg(feature = "authority-candidate")]
+    SenderStatement = 0x0029,
+    /// Recipient-private sealed sender evidence (ADR-059 FP-3).
+    #[cfg(feature = "authority-candidate")]
+    SealedSenderStatement = 0x002A,
 }
 
 impl StructTag {
     /// All registered tags, in ascending order.
-    pub const ALL: [StructTag; 36] = [
+    pub const ALL: [StructTag; 36 + 2 * cfg!(feature = "authority-candidate") as usize] = [
         StructTag::LogEntry,
         StructTag::Skdm,
         StructTag::AdminCert,
@@ -181,6 +187,10 @@ impl StructTag {
         StructTag::AuthorityBase,
         StructTag::AuthorityIssuer,
         StructTag::AuthorityAssembly,
+        #[cfg(feature = "authority-candidate")]
+        StructTag::SenderStatement,
+        #[cfg(feature = "authority-candidate")]
+        StructTag::SealedSenderStatement,
     ];
 
     /// The 2-byte tag value.
@@ -332,6 +342,10 @@ impl StructTag {
             StructTag::AuthorityBase => "vox/authority-base/v1",
             StructTag::AuthorityIssuer => "vox/authority-issuer/v1",
             StructTag::AuthorityAssembly => "vox/authority-assembly/v1",
+            #[cfg(feature = "authority-candidate")]
+            StructTag::SenderStatement => "vox/sender-statement/v1",
+            #[cfg(feature = "authority-candidate")]
+            StructTag::SealedSenderStatement => "vox/sealed-sender-statement/v1",
         }
     }
 }
