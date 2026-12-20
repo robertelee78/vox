@@ -426,7 +426,17 @@ impl ChannelState {
                 return Ok(None);
             }
         }
-        let result = self.derive_authority(store, &mut work.derivation, now)?;
+        let result = match self.derive_authority(store, &mut work.derivation, now) {
+            Ok(result) => result,
+            Err(error) => {
+                // A turn may advance its issuer cursor before finding a missing
+                // terminal or effect prefix. Only an explicit yield is resumable.
+                // Keep the last complete projection and unconsumed changed keys.
+                work.input = None;
+                work.derivation = AuthorityDerivation::new();
+                return Err(error);
+            }
+        };
         if let Some(projection) = &result {
             work.cached = Some(projection.clone());
             work.revokes = work.derivation.revokes.clone();

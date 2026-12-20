@@ -6,12 +6,12 @@ use super::{
     PrivateServing, ServedRoom, Store, VoxConnection,
 };
 use crate::error::{Error, Result};
+use crate::node::channel::fence_store::Pin;
 use crate::node::fence_post::{Evidence, Subject};
 use crate::node::fencestream::{self, Answer, Ask, Query};
 use crate::node::history_budget::Lane;
 use crate::node::history_stream::{self, fence, pull::Connection, Place, Serving};
 use crate::time::{Clock, Ms};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 mod refresh;
@@ -202,7 +202,7 @@ fn may_serve(
 
 struct Prepared {
     answer: Answer,
-    pin: Option<Arc<AtomicBool>>,
+    pin: Option<Arc<Pin>>,
     instance: [u8; 16],
     binding: Digest32,
     deadline: Option<u64>,
@@ -216,14 +216,15 @@ fn pages(
     subject: Subject,
     id: Digest32,
     first: u32,
-) -> Result<(Answer, Option<Arc<AtomicBool>>)> {
+) -> Result<(Answer, Option<Arc<Pin>>)> {
     let binding = fence::binding(room, store)?;
     let mut slot = conn
         .fence_hold
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if slot.as_ref().is_none_or(|hold| {
-        hold.manifest().id() != id
+        !hold.validity().valid()
+            || hold.manifest().id() != id
             || hold.manifest().subject != subject
             || hold.manifest().room != room.channel_id()
             || (subject.owner() != room.me() && hold.binding() != binding)
@@ -268,7 +269,7 @@ fn response(
     peer: Digest32,
     query: Query,
     now: Ms,
-) -> Result<(Answer, Option<Arc<AtomicBool>>)> {
+) -> Result<(Answer, Option<Arc<Pin>>)> {
     if matches!(query, Query::Probe) {
         return if fence::probe_received(room.me(), conn) {
             Ok((Answer::Supported, None))
@@ -291,6 +292,20 @@ fn response(
     }
     match query {
         Query::Discover { subjects } => {
+            // The peer has left its previous page loop in this room. A fresh
+            // discovery must not strand the old pin on an otherwise live socket.
+            {
+                let mut slot = conn
+                    .fence_hold
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot
+                    .as_ref()
+                    .is_some_and(|hold| hold.manifest().room == room.channel_id())
+                {
+                    *slot = None;
+                }
+            }
             let mut manifests = Vec::new();
             for subject in subjects {
                 if !may_serve(room, store, &peer, subject, now)? {
@@ -401,9 +416,7 @@ async fn send_answer(
             || (carries
                 && (snapshot.generation() != generation
                     || deadline.is_some_and(|d| (private.evidence.clock)() >= d)))
-            || pin
-                .as_ref()
-                .is_some_and(|valid| !valid.load(Ordering::Acquire))
+            || pin.as_ref().is_some_and(|pin| !pin.valid())
             || history_stream::authorization_generation(&store, private.node, id, instance, epoch)?
                 != binding
         {

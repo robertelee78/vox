@@ -340,28 +340,71 @@ pub(crate) struct HoldPage {
     pub(crate) next: Option<Digest32>,
 }
 #[derive(Default)]
-pub(crate) struct Pins(BTreeMap<(Digest32, Digest32), Weak<AtomicBool>>);
+pub(crate) struct Pins(BTreeMap<(Digest32, Digest32), Weak<Pin>>);
+
+/// A stalled connection must not keep a retired generation alive indefinitely.
+/// Only holders and in-flight writes own the sender. A waiter never owns a pin.
+pub(crate) struct Pin {
+    valid: AtomicBool,
+    released: tokio::sync::watch::Sender<()>,
+    deadline: tokio::time::Instant,
+}
+
+impl Pin {
+    pub(crate) fn valid(&self) -> bool {
+        self.valid.load(Ordering::Acquire) && tokio::time::Instant::now() < self.deadline
+    }
+}
+
+pub(crate) struct Release {
+    edge: tokio::sync::watch::Receiver<()>,
+    deadline: tokio::time::Instant,
+}
+
+impl Release {
+    pub(crate) async fn wait(mut self) {
+        let _ = tokio::time::timeout_at(self.deadline, self.edge.changed()).await;
+    }
+}
+
+pub(crate) enum Reclaim {
+    Ready,
+    More,
+    Pinned(Release),
+}
 impl Pins {
-    fn held(&self, room: Digest32, id: Digest32) -> bool {
-        self.0
-            .get(&(room, id))
-            .and_then(Weak::upgrade)
-            .is_some_and(|pin| pin.load(Ordering::Acquire))
+    fn release(&self, room: Digest32, id: Digest32) -> Option<Release> {
+        let pin = self.0.get(&(room, id))?.upgrade()?;
+        pin.valid().then(|| Release {
+            edge: pin.released.subscribe(),
+            deadline: pin.deadline,
+        })
     }
     fn invalidate(&mut self, room: Digest32, id: Digest32) {
         if let Some(pin) = self.0.remove(&(room, id)).and_then(|pin| pin.upgrade()) {
-            pin.store(false, Ordering::Release);
+            pin.valid.store(false, Ordering::Release);
+            pin.released.send_replace(());
         }
     }
-    fn acquire(&mut self, room: Digest32, id: Digest32) -> Result<Arc<AtomicBool>> {
-        if let Some(pin) = self.0.get(&(room, id)).and_then(Weak::upgrade) {
+    fn acquire(&mut self, room: Digest32, id: Digest32) -> Result<Arc<Pin>> {
+        if let Some(pin) = self
+            .0
+            .get(&(room, id))
+            .and_then(Weak::upgrade)
+            .filter(|p| p.valid())
+        {
             return Ok(pin);
         }
-        self.0.retain(|_, pin| pin.strong_count() != 0);
+        self.0
+            .retain(|_, pin| pin.upgrade().is_some_and(|p| p.valid()));
         if self.0.len() >= MAX_PINS {
             return Err(pending("room evidence serving credits are occupied"));
         }
-        let pin = Arc::new(AtomicBool::new(true));
+        let pin = Arc::new(Pin {
+            valid: AtomicBool::new(true),
+            released: tokio::sync::watch::Sender::new(()),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        });
         self.0.insert((room, id), Arc::downgrade(&pin));
         Ok(pin)
     }
@@ -370,7 +413,7 @@ impl Pins {
 /// A connection retains only this exact generation pin, never a database snapshot, key,
 /// plaintext artifact or authorization. Lock revokes the weak key; invalidation revokes the pin.
 pub(crate) struct FenceHold {
-    pin: Arc<AtomicBool>,
+    pin: Arc<Pin>,
     sek: WeakSek,
     room: Digest32,
     subject: Subject,
@@ -384,11 +427,11 @@ impl FenceHold {
     pub(crate) fn binding(&self) -> Digest32 {
         self.binding
     }
-    pub(crate) fn validity(&self) -> Arc<AtomicBool> {
+    pub(crate) fn validity(&self) -> Arc<Pin> {
         Arc::clone(&self.pin)
     }
     pub(crate) fn page(&self, store: &Store, index: usize) -> Result<Option<Vec<u8>>> {
-        if !self.pin.load(Ordering::Acquire) {
+        if !self.pin.valid() {
             return Ok(None);
         }
         self.sek.with(|sek| {
@@ -400,7 +443,7 @@ impl FenceHold {
             if !slot
                 .exact(self.manifest.id(), false)
                 .is_some_and(|hold| hold.serve && hold.binding == self.binding)
-                || !self.pin.load(Ordering::Acquire)
+                || !self.pin.valid()
             {
                 return Ok(None);
             }
@@ -1044,6 +1087,79 @@ impl ChannelState {
             binding: hold.binding,
         }))
     }
+    /// A global cleanup cursor may have passed this subject. Select it directly
+    /// and subscribe to its exact generation under the same pin lock as deletion.
+    pub(crate) fn fence_reclaim(&self, store: &Store, subject: Subject) -> Result<Reclaim> {
+        self.fence_write(store, |write, pins| {
+            let Some(mut slot) = Slot::load(write, subject)? else {
+                return Ok(Reclaim::Ready);
+            };
+            let Some(retired) = &slot.retired else {
+                return Ok(Reclaim::Ready);
+            };
+            if let Some(release) = pins.release(self.channel_id, retired.id) {
+                return Ok(Reclaim::Pinned(release));
+            }
+            let mut stats = Stats::load(write)?;
+            self.reclaim_pages(write, &mut slot, &mut stats)?;
+            stats.save(write)?;
+            Ok(Reclaim::More)
+        })
+    }
+
+    fn reclaim_pages(
+        &self,
+        write: &mut entry_store::Write<'_, '_>,
+        slot: &mut Slot,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        let retired = slot
+            .retired
+            .as_mut()
+            .ok_or(invalid("fence retired generation missing"))?;
+        retired.serve = false;
+        let manifest = manifest(write, slot.subject, retired.id)?;
+        let mut removed = 0;
+        for index in 0..manifest.pages.len() {
+            if retired.has(index) {
+                write.fence_replace(page_key(&retired.id, index), None)?;
+                retired.clear(index);
+                removed += 1;
+                if removed == 4 {
+                    break;
+                }
+            }
+        }
+        if retired.pages == [0; 2] {
+            write.fence_replace(object_key(&retired.id), None)?;
+            stats.reserved = stats
+                .reserved
+                .checked_sub(manifest.length)
+                .ok_or(invalid("fence reserved accounting"))?;
+            slot.retired = None;
+        }
+        if slot.current.is_none()
+            && slot.incoming.is_none()
+            && slot.retired.is_none()
+            && slot.blocked.is_none()
+        {
+            write.fence_replace(subject_key(slot.subject), None)?;
+            stats.subjects = stats
+                .subjects
+                .checked_sub(1)
+                .ok_or(invalid("fence subject accounting"))?;
+            if foreign(slot.subject, self.me()) {
+                stats.foreign = stats
+                    .foreign
+                    .checked_sub(1)
+                    .ok_or(invalid("fence foreign accounting"))?;
+            }
+        } else {
+            slot.save(write)?;
+        }
+        Ok(())
+    }
+
     /// Visit at most sixteen current subjects and delete at most four immutable pages.
     /// Accounting charges declared length at Begin, so a malicious sparse transfer cannot
     /// evade credits by withholding pages. Expiry/discard never touches current usable data.
@@ -1095,49 +1211,10 @@ impl ChannelState {
                 let Some(retired) = slot.retired.as_mut() else {
                     continue;
                 };
-                if pins.held(self.channel_id, retired.id) {
+                if pins.release(self.channel_id, retired.id).is_some() {
                     continue;
                 }
-                retired.serve = false;
-                let manifest = manifest(write, slot.subject, retired.id)?;
-                let mut removed = 0;
-                for index in 0..manifest.pages.len() {
-                    if retired.has(index) {
-                        write.fence_replace(page_key(&retired.id, index), None)?;
-                        retired.clear(index);
-                        removed += 1;
-                        if removed == 4 {
-                            break;
-                        }
-                    }
-                }
-                if retired.pages == [0; 2] {
-                    write.fence_replace(object_key(&retired.id), None)?;
-                    stats.reserved = stats
-                        .reserved
-                        .checked_sub(manifest.length)
-                        .ok_or(invalid("fence reserved accounting"))?;
-                    slot.retired = None;
-                }
-                if slot.current.is_none()
-                    && slot.incoming.is_none()
-                    && slot.retired.is_none()
-                    && slot.blocked.is_none()
-                {
-                    write.fence_replace(subject_key(slot.subject), None)?;
-                    stats.subjects = stats
-                        .subjects
-                        .checked_sub(1)
-                        .ok_or(invalid("fence subject accounting"))?;
-                    if foreign(slot.subject, self.me()) {
-                        stats.foreign = stats
-                            .foreign
-                            .checked_sub(1)
-                            .ok_or(invalid("fence foreign accounting"))?;
-                    }
-                } else {
-                    slot.save(write)?;
-                }
+                self.reclaim_pages(write, &mut slot, &mut stats)?;
                 // Resume the same subject if it still owes pages, not after a complete room
                 // scan; every turn is bounded independently of room size and archive age.
                 if slot.retired.is_some() {

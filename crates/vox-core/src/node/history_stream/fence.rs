@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use super::pull::Connection;
 use crate::error::{Error, Result};
 use crate::hash::Digest32;
+use crate::node::channel::fence_store::Reclaim;
 use crate::node::channel::ChannelState;
 use crate::node::fence_post::{Manifest, Subject, MAX_BYTES};
 use crate::node::fencestream::{self, Answer, Ask, Query};
@@ -524,7 +525,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         // An old incoming generation is reclaimed only in the existing bounded storage
         // quantum. Do not repeat discovery or retain a network request while doing it.
         let (_job, _charge) = charges(c, fencestream::ANSWER_ENVELOPE).await?;
-        let (manifest, ready, more) = c
+        let (manifest, ready, step) = c
             .with_room(move |room, store, _| {
                 let current = binding(room, store)?;
                 let ready = room
@@ -535,19 +536,32 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                         crate::transport::quic::unix_now_ms(),
                     )?
                     .is_some();
-                let more = if ready {
-                    false
+                let step = if ready {
+                    Reclaim::Ready
                 } else {
-                    room.fence_maintenance(store, crate::transport::quic::unix_now_ms())?
+                    match room.fence_reclaim(store, manifest.subject)? {
+                        Reclaim::Ready
+                            if room.fence_maintenance(
+                                store,
+                                crate::transport::quic::unix_now_ms(),
+                            )? =>
+                        {
+                            Reclaim::More
+                        }
+                        step => step,
+                    }
                 };
-                Ok((manifest, ready, more))
+                Ok((manifest, ready, step))
             })
             .await?;
         asking.active = Some(manifest.subject);
         if !ready {
-            if !more {
-                // A pin or local publication must change before another scan can help.
-                return Err(Error::Profile("room evidence awaits incoming reclamation"));
+            match step {
+                Reclaim::Pinned(release) => asking.released = Some(Box::pin(release.wait())),
+                Reclaim::More => {}
+                Reclaim::Ready => {
+                    return Err(Error::Profile("room evidence storage credits exhausted"))
+                }
             }
             asking.replacement = Some(manifest);
         }

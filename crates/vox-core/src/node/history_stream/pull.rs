@@ -3306,6 +3306,22 @@ pub(crate) async fn run(connection: Arc<Connection>) {
     }
     connection.fence.retire();
     closed.abort();
+    #[cfg(feature = "authority-candidate")]
+    {
+        // A displaced connection may stay alive for unrelated tunnels. Its
+        // retired room loop no longer needs a multi-answer generation pin.
+        let mut hold = connection
+            .conn
+            .fence_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hold
+            .as_ref()
+            .is_some_and(|pin| pin.manifest().room == connection.room)
+        {
+            *hold = None;
+        }
+    }
     // The body this loop was assembling goes with the loop, whatever ended it.
     drop(
         connection

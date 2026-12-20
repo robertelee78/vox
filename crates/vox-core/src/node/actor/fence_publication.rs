@@ -8,6 +8,7 @@ use crate::governance::authority_cut::{Boundary, Conflicts, VerifiedAuthority};
 use crate::governance::sender_statement::SealedSenderArtifact;
 use crate::hash::sha256_concat;
 use crate::identity::keyagreement::PrekeyBundlePublic;
+use crate::node::channel::fence_store::{Reclaim, Release};
 use crate::node::channel::governance::candidate::ArtifactBuild;
 use crate::node::channel::governance::sender::SenderEvidenceBuild;
 use crate::node::channel::{AuthorityPublication, ChannelState};
@@ -151,6 +152,7 @@ impl Node {
                     report: Arc::clone(&self.fence_publication.rooms[&id].report),
                     cache: Arc::clone(&self.fence_publication.rooms[&id].cache),
                     capacity: None,
+                    blocked: Arc::default(),
                 })
             })();
             self.fence_publication.next = self.fence_publication.next.wrapping_add(1);
@@ -173,7 +175,16 @@ impl Node {
             let generation = state.generation;
             let tx = self.net_tx.clone();
             tokio::spawn(async move {
+                let blocked = Arc::clone(&work.blocked);
                 let result = work.run().await;
+                // The run relinquishes its worker, buffers, signing lifetime and
+                // local room before waiting for an existing reader to finish.
+                if let Some(release) =
+                    Arc::into_inner(blocked).and_then(std::sync::OnceLock::into_inner)
+                {
+                    release.wait().await;
+                    let _ = tx.send(NetEvent::FenceReceived { room: id }).await;
+                }
                 let _ = tx
                     .send(NetEvent::FencePublicationFinished {
                         room: id,
@@ -293,6 +304,7 @@ struct Work {
     report: Arc<std::sync::Mutex<Report>>,
     cache: Arc<std::sync::Mutex<AuthorityPublication>>,
     capacity: Option<Arc<BufferCharge>>,
+    blocked: Arc<std::sync::OnceLock<Release>>,
 }
 
 enum NativeTurn<T, F> {
@@ -838,32 +850,37 @@ impl Work {
             })
             .await?;
         let id = manifest.id();
-        self.turn(move |room, store, _| {
-            if let Some(plan) = room.fence_plan(store, subject)? {
-                if plan.manifest.id() != id {
-                    room.fence_discard(store, subject, plan.manifest.id())?;
+        // A room-wide scan can pass this slot while a reader owns it. Finish
+        // this subject first, without scanning unrelated entries at every begin.
+        loop {
+            let begin = manifest.clone();
+            let step = self
+                .turn(move |room, store, now| {
+                    let step = room.fence_reclaim(store, subject)?;
+                    if !matches!(step, Reclaim::Ready) {
+                        return Ok(step);
+                    }
+                    if let Some(plan) = room.fence_plan(store, subject)? {
+                        if plan.manifest.id() != id {
+                            room.fence_discard(store, subject, plan.manifest.id())?;
+                            return Ok(Reclaim::More);
+                        }
+                    }
+                    room.fence_begin(store, &begin, revision, now.get())?;
+                    Ok(Reclaim::Ready)
+                })
+                .await?;
+            match step {
+                Reclaim::Ready => break,
+                Reclaim::More => tokio::task::yield_now().await,
+                Reclaim::Pinned(release) => {
+                    let _ = self.blocked.set(release);
+                    return Err(
+                        "Pending: a reader is finishing the previous room evidence transfer".into(),
+                    );
                 }
             }
-            Ok(())
-        })
-        .await?;
-        // Reclaim only bounded retired/incomplete pages. The last good generation
-        // remains readable until the guarded atomic promotion below.
-        loop {
-            if !self
-                .turn(|room, store, now| room.fence_maintenance(store, now.get()))
-                .await?
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
         }
-        let begin = manifest.clone();
-        self.turn(move |room, store, now| {
-            room.fence_begin(store, &begin, revision, now.get())
-                .map(|_| ())
-        })
-        .await?;
         for index in 0..manifest.pages.len() {
             let data = Arc::clone(&bytes);
             self.turn(move |room, store, _| {

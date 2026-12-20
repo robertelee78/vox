@@ -142,18 +142,40 @@ pub(in crate::node::actor) async fn refresh(
         .await
         .map_err(|_| Error::Profile("room evidence inventory worker stopped"))??;
         for hold in page.holds {
-            let worker = Arc::clone(&sweep);
-            let result = tokio::task::spawn_blocking(move || {
-                worker.revisit(hold.manifest.subject, hold.manifest.id())
-            })
-            .await
-            .map_err(|_| Error::Profile("room evidence revalidation worker stopped"))?;
+            let subject = hold.manifest.subject;
+            let id = hold.manifest.id();
+            let result = loop {
+                let worker = Arc::clone(&sweep);
+                let result = tokio::task::spawn_blocking(move || worker.revisit(subject, id))
+                    .await
+                    .map_err(|_| Error::Profile("room evidence revalidation worker stopped"))?;
+                if !matches!(
+                    result,
+                    Err(Error::Profile(
+                        "room publication is busy; retry this operation"
+                    ))
+                ) {
+                    break result;
+                }
+                let room = sweep.room.lock().await;
+                sweep.check(&room)?;
+                let released = room.history_publication_wake();
+                let busy = room.history_publication_busy(&sweep.store)?;
+                drop(room);
+                if busy {
+                    released.await;
+                }
+            };
             match result {
                 Ok(changed) => refreshed |= changed,
                 // A missing dependency leaves this slot hidden under its old
                 // binding. Other independent subjects can still be revalidated.
                 Err(
-                    Error::Profile(_) | Error::StreamRefused(_) | Error::MalformedGovernance(_),
+                    Error::Profile(_)
+                    | Error::StreamRefused(_)
+                    | Error::MalformedGovernance(_)
+                    | Error::MalformedBundle(_)
+                    | Error::SignatureInvalid,
                 ) => complete = false,
                 Err(error) => return Err(error),
             }
