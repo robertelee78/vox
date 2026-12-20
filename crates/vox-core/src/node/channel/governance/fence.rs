@@ -157,6 +157,7 @@ impl AuthorityDerivation {
 impl ChannelState {
     /// Recheck the independent source generation AND exact selected heads before signing
     /// or releasing read-only evidence. A routine head move cannot silently mix generations.
+    #[cfg(feature = "authority-candidate")]
     pub(crate) fn authority_projection_current(
         &self,
         store: &Store,

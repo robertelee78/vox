@@ -475,13 +475,30 @@ impl ArtifactBuild {
                     } else {
                         header.clone()
                     };
-                    if let Ok(GovBody::MemberReadmission(body)) = GovEntry::body_bound_to(&entry) {
-                        for hash in body.removal_entry_hashes {
-                            let original = read.history_entry(&hash)?.ok_or(pending(
-                                "Pending: original readmission removal evidence missing",
-                            ))?;
-                            self.pending.entry(hash).or_insert(original);
+                    // A later grant can supersede the named certificate in the
+                    // current projection. Include the original dependency anyway.
+                    let mut include = |hash| -> Result<()> {
+                        if !self.artifact.sources.contains_key(&hash) {
+                            if let std::collections::btree_map::Entry::Vacant(slot) =
+                                self.pending.entry(hash)
+                            {
+                                slot.insert(read.history_entry(&hash)?.ok_or(pending(
+                                    "Pending: original administrative dependency missing",
+                                ))?);
+                            }
                         }
+                        Ok(())
+                    };
+                    match GovEntry::body_bound_to(&entry) {
+                        Ok(GovBody::AdminRevocation(body)) => {
+                            include(body.body.revoked_delegation_hash)?
+                        }
+                        Ok(GovBody::MemberReadmission(body)) => {
+                            for hash in body.removal_entry_hashes {
+                                include(hash)?;
+                            }
+                        }
+                        _ => {}
                     }
                     if let Some(v2) = &entry.skeleton.v2 {
                         keep_context(read, &mut self.artifact.contexts, v2.pre_context)?;

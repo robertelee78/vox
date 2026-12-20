@@ -3065,7 +3065,7 @@ pub fn run() -> ExitCode {
                         RoomCmd::Leave(a) => crate::room_cli::leave(&paths, &a.room).await,
                         RoomCmd::End(a) => crate::room_cli::end(&paths, &a.room).await,
                         #[cfg(feature = "authority-candidate")]
-                        RoomCmd::Authority(a) => crate::room_cli::authority(&paths, &a).await,
+                        RoomCmd::Authority(a) => crate::room_cli::authority(&paths, a).await,
                         RoomCmd::Admin(a) => {
                             crate::room_cli::admin(&paths, &a.action, &a.room, a.member.as_deref())
                                 .await
