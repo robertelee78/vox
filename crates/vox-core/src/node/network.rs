@@ -411,6 +411,18 @@ impl MembershipOracle for SharedMembership {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Inbound {
+    /// A member requests immutable, recipient-scoped current-room evidence.
+    #[cfg(feature = "authority-candidate")]
+    Fence {
+        /// The authenticated requester.
+        peer: Digest32,
+        /// The existing authenticated connection, including its exact incarnation.
+        conn: Arc<VoxConnection>,
+        /// The stream's send half.
+        send: SendStream,
+        /// The stream's receive half.
+        recv: RecvStream,
+    },
     /// A peer asks for identity-authenticated presentation metadata.
     Presentation {
         /// Authenticated requester.
@@ -1379,6 +1391,13 @@ impl NodeNet {
             StreamKind::Agree => Ok(Inbound::Agree { peer, send, recv }),
             StreamKind::Seat => Ok(Inbound::Seat { peer, send, recv }),
             StreamKind::Session => Ok(Inbound::Session { peer, send, recv }),
+            #[cfg(feature = "authority-candidate")]
+            StreamKind::Fence => Ok(Inbound::Fence {
+                peer,
+                conn: Arc::clone(conn),
+                send,
+                recv,
+            }),
             StreamKind::Presentation => Ok(Inbound::Presentation { peer, send, recv }),
             // Closed at the gate (`net::refuse_second_exchange`) before any stream is dispatched: one more
             // identity stream is a second exchange on one connection (ADR-011 requirement 33).

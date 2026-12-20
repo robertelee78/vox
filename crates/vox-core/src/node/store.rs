@@ -817,6 +817,8 @@ pub struct Store {
     /// Per room: what committed batches changed of its history since the room last took it,
     /// for the room's in-memory record of what it holds (`channel::held_history`).
     history_touched: Mutex<BTreeMap<Digest32, HistoryTouched>>,
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fence_pins: Mutex<super::channel::fence_store::Pins>,
     /// The emission fence (ADR-056 D-5): an output that may expire or lose its authority takes
     /// it shared around its check and one non-blocking write poll (`sessionstream::write_checked`),
     /// and a batch takes it exclusive only around the instant its commit becomes visible with
@@ -949,6 +951,8 @@ impl Store {
             profile_owner: None,
             give_back: Arc::default(),
             history_touched: Mutex::default(),
+            #[cfg(feature = "authority-candidate")]
+            fence_pins: Mutex::default(),
             emission: Arc::default(),
         };
         store.init_schema()?;
@@ -983,6 +987,8 @@ impl Store {
             profile_owner: None,
             give_back: Arc::default(),
             history_touched: Mutex::default(),
+            #[cfg(feature = "authority-candidate")]
+            fence_pins: Mutex::default(),
             emission: Arc::default(),
         };
         if store.schema_is_current()? {

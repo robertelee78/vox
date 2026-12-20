@@ -165,6 +165,9 @@ pub(crate) struct ArtifactBuild {
     intervals: Vec<Interval>,
     interval: usize,
     prepared_sources: bool,
+    previous: Option<Artifact>,
+    reuse_after: Option<Digest32>,
+    reuse_intervals: BTreeMap<Digest32, Interval>,
 }
 impl ArtifactBuild {
     pub(crate) fn new(
@@ -176,7 +179,9 @@ impl ArtifactBuild {
         _now: u64,
     ) -> Result<Self> {
         let creator = channel.genesis.creator_pubkey().fingerprint();
-        let (mut artifact, verified_base, unsigned) = if signer.fingerprint() == creator {
+        let (mut artifact, verified_base, unsigned) = if signer.fingerprint() == creator
+            && base.is_none()
+        {
             (
                 Artifact {
                     genesis: Some(channel.genesis.clone()),
@@ -315,7 +320,93 @@ impl ArtifactBuild {
             },
             interval: 0,
             prepared_sources: false,
+            previous: None,
+            reuse_after: None,
+            reuse_intervals: BTreeMap::new(),
         })
+    }
+
+    /// Reuse original verified inclusion objects from the last immutable creator
+    /// generation. Only new current sources need fresh inclusions; one bounded
+    /// consistency path per old source head connects them to the selected new cut.
+    pub(crate) fn reuse_previous(&mut self, previous: Artifact) {
+        if self.base.is_none() {
+            self.previous = Some(previous);
+        }
+    }
+
+    fn reuse_turn(&mut self) -> Result<()> {
+        let Some(previous) = &self.previous else {
+            return Ok(());
+        };
+        for _ in 0..16 {
+            let next = match self.reuse_after {
+                Some(after) => self
+                    .pending
+                    .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+                    .next(),
+                None => self.pending.iter().next(),
+            };
+            let Some((hash, original)) = next else {
+                self.previous = None;
+                self.intervals = std::mem::take(&mut self.reuse_intervals)
+                    .into_values()
+                    .collect();
+                return Ok(());
+            };
+            self.reuse_after = Some(*hash);
+            let Some(source) = previous.sources.get(hash) else {
+                continue;
+            };
+            if source.entry.entry_hash() != original.entry_hash() {
+                continue;
+            }
+            let Some(target) = self
+                .authority
+                .boundaries
+                .iter()
+                .find(|boundary| boundary.head.binding.author == original.skeleton.author_id)
+                .copied()
+            else {
+                continue;
+            };
+            let Some(head) = previous.heads.get(&source.head) else {
+                continue;
+            };
+            if head.binding != target.head.binding || head.root.leaves > target.head.root.leaves {
+                continue;
+            }
+            self.artifact.heads.insert(head.id(), head.clone());
+            let mut contexts: Vec<_> = source
+                .inclusion
+                .siblings
+                .iter()
+                .map(|sibling| sibling.frontier)
+                .collect();
+            contexts.push(head.root.frontier);
+            if let Some(v2) = &source.entry.skeleton.v2 {
+                contexts.push(v2.pre_context);
+            }
+            for hash in contexts {
+                let context = previous.contexts.get(&hash).ok_or(pending(
+                    "Pending: retained original inclusion context unavailable",
+                ))?;
+                self.artifact.contexts.insert(hash, context.clone());
+            }
+            self.artifact.sources.insert(*hash, source.clone());
+            let interval = self
+                .reuse_intervals
+                .entry(target.head.binding.author)
+                .or_insert_with(|| Interval {
+                    target,
+                    next: Some(target.head.root.leaves + 1),
+                    prefixes: BTreeSet::new(),
+                });
+            if head.id() != target.head.id() {
+                interval.prefixes.insert(head.id());
+            }
+        }
+        Ok(())
     }
 
     fn interval_page(&mut self, read: &Read<'_>) -> Result<bool> {
@@ -548,6 +639,10 @@ impl ArtifactBuild {
                 "Pending: authority source generation or selected heads changed",
             ));
         }
+        if self.previous.is_some() {
+            self.reuse_turn()?;
+            return Ok(false);
+        }
         let read = channel.history_read(store)?;
         if !self.interval_page(&read)? {
             return Ok(false);
@@ -734,7 +829,7 @@ pub(super) fn original_source(
 }
 
 /// Read one bounded canonical consistency path from the existing indexed history.
-pub(super) fn original_consistency(
+pub(crate) fn original_consistency(
     read: &Read<'_>,
     old: crate::log::history::HeadTarget,
     current: &SignedHead,

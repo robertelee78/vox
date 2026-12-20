@@ -11,7 +11,7 @@ use crate::node::channel::governance::sender::{SenderEvidenceBuild, SenderEviden
 use crate::node::channel::{AuthorityDerivation, AuthorityProjection};
 
 type Answer = std::result::Result<crate::node::channel::history::Reply, String>;
-fn refusal(error: crate::error::Error) -> String {
+pub(super) fn refusal(error: crate::error::Error) -> String {
     match error {
         crate::error::Error::Profile(why)
             if why.starts_with("Pending:")
@@ -25,11 +25,11 @@ fn refusal(error: crate::error::Error) -> String {
     }
 }
 #[derive(Clone)]
-struct Live {
-    view: watch::Receiver<NodeView>,
+pub(super) struct Live {
+    pub(super) view: watch::Receiver<NodeView>,
     resource: Arc<crate::node::channel::history::ReadResource>,
 }
-fn current(live: &Live, room: Digest32) -> std::result::Result<(), String> {
+pub(super) fn current(live: &Live, room: Digest32) -> std::result::Result<(), String> {
     if live.view.has_changed().is_err() {
         return Err("Pending: the node stopped".into());
     }
@@ -50,7 +50,7 @@ fn current(live: &Live, room: Digest32) -> std::result::Result<(), String> {
 }
 
 impl Node {
-    fn evidence_lifetime(&self, id: Digest32) -> std::result::Result<Live, String> {
+    pub(super) fn evidence_lifetime(&self, id: Digest32) -> std::result::Result<Live, String> {
         let view = self.view_tx.subscribe();
         let resource = view
             .borrow()

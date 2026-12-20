@@ -372,6 +372,33 @@ impl VerifiedAuthority {
         self.memberships.get(target)
     }
 
+    /// Merge independently verified keyed answers only at the identical signed
+    /// boundary and lineage. This cannot splice incomparable cuts or assert absence.
+    pub fn merge_memberships(&mut self, other: &Self) -> Result<()> {
+        if self.id != other.id || self.basis != other.basis || self.statement != other.statement {
+            return Err(invalid(
+                "cannot merge membership proofs from different authority cuts",
+            ));
+        }
+        for (identity, membership) in &other.memberships {
+            if self
+                .memberships
+                .get(identity)
+                .is_some_and(|held| held != membership)
+            {
+                return Err(invalid(
+                    "conflicting verified membership at the same authority cut",
+                ));
+            }
+        }
+        for (identity, membership) in &other.memberships {
+            self.memberships
+                .entry(*identity)
+                .or_insert_with(|| membership.clone());
+        }
+        Ok(())
+    }
+
     /// Exact admitted statement; no legacy cursor is advanced by this value.
     pub fn statement(&self) -> &Statement {
         &self.statement
@@ -598,6 +625,7 @@ pub(crate) struct Issuer {
     pub standing: bool,
 }
 /// Completed independent ordinary fold. Its fields are crate-private: peer claims cannot mint it.
+#[derive(Clone)]
 pub struct IndependentAuthority {
     pub(crate) room: Digest32,
     pub(crate) epoch: u64,

@@ -42,6 +42,10 @@ pub mod decisions;
 pub mod drive;
 pub mod drive_input;
 pub mod ended_rooms;
+#[cfg(feature = "authority-candidate")]
+pub(crate) mod fence_post;
+#[cfg(feature = "authority-candidate")]
+pub(crate) mod fencestream;
 pub mod folder;
 pub mod headless;
 pub mod history_budget;

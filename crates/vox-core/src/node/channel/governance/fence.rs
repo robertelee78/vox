@@ -1,6 +1,7 @@
 //! Read-only, bounded derivation from the ordinary settled governance sources.
 //! No advertised head, display cache or positive roster becomes authority here.
 
+use super::super::entry_store::session_tree::{CurrentChanges, CurrentTree, RecordChanges};
 use super::super::ChannelState;
 use super::facts::{hash_key, Read, Table};
 use super::view::{read_recipient_cut, RecipientCutState, View};
@@ -14,7 +15,7 @@ use crate::hash::{sha256_concat, Digest32};
 use crate::log::entry::Entry;
 use crate::log::history::{ControlContext, EntryReference, LogScope, SignedHead};
 use crate::node::store::Store;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const ROWS: usize = 64;
 fn invalid(why: &'static str) -> Error {
@@ -56,10 +57,17 @@ pub struct AuthorityDerivation {
     heads: BTreeMap<Digest32, SignedHead>,
     contexts: BTreeMap<Digest32, ControlContext>,
     issuer_after: Option<Digest32>,
+    restricted: Option<BTreeSet<Digest32>>,
+    prune_after: Option<Digest32>,
+    prune_root: Option<Digest32>,
+    prune_roots: BTreeSet<Digest32>,
+    needed_roots: BTreeSet<Digest32>,
+    needed_sources: BTreeSet<Digest32>,
 }
 
 /// Completed independently derived current facts for FP-3/4 and the candidate CLI.
 /// This object neither publishes evidence nor adopts a current-state shortcut.
+#[derive(Clone)]
 pub struct AuthorityProjection {
     /// Opaque independent ordinary source/effect basis.
     pub authority: IndependentAuthority,
@@ -77,6 +85,86 @@ pub struct AuthorityProjection {
     pub heads: BTreeMap<Digest32, SignedHead>,
     /// Original content-addressed authenticated control-context objects.
     pub contexts: BTreeMap<Digest32, ControlContext>,
+}
+
+/// Publication retains only owned current-page metadata and a completed projection,
+/// never a database snapshot or a read lease on retired pages.
+#[derive(Default)]
+pub(crate) struct AuthorityPublication {
+    input: Option<Digest32>,
+    trees: [CurrentTree; 3],
+    changes: CurrentChanges,
+    table: usize,
+    pending: RecordChanges,
+    dirty: BTreeSet<Digest32>,
+    ready: bool,
+    derivation: AuthorityDerivation,
+    cached: Option<AuthorityProjection>,
+    revokes: BTreeMap<(Digest32, Digest32), Entry>,
+}
+
+impl AuthorityPublication {
+    /// Borrow a completed ordinary basis for an independent admission comparison.
+    /// The caller must still recheck its exact source generation and selected heads.
+    pub(crate) fn completed_authority(&self) -> Option<IndependentAuthority> {
+        self.cached
+            .as_ref()
+            .map(|projection| projection.authority.clone())
+    }
+}
+
+enum CurrentRow {
+    Done,
+    Skip([u8; 64]),
+    Row([u8; 64], u64),
+}
+fn next_current(
+    facts: &Read<'_>,
+    table: Table,
+    after: Option<[u8; 64]>,
+    selected: Option<&BTreeSet<Digest32>>,
+) -> Result<CurrentRow> {
+    let Some(selected) = selected else {
+        return Ok(match facts.first(table, after)? {
+            Some((key, value)) => CurrentRow::Row(key, value),
+            None => CurrentRow::Done,
+        });
+    };
+    let target = match after {
+        None => selected.iter().next().copied(),
+        Some(key) => {
+            let identity: Digest32 = key[..32]
+                .try_into()
+                .map_err(|_| invalid("current fact target"))?;
+            if key[32..] != [255; 32] && selected.contains(&identity) {
+                Some(identity)
+            } else {
+                selected
+                    .range((
+                        std::ops::Bound::Excluded(identity),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .next()
+                    .copied()
+            }
+        }
+    };
+    let Some(target) = target else {
+        return Ok(CurrentRow::Done);
+    };
+    let row = if after.is_some_and(|key| key[..32] == target && key[32..] != [255; 32]) {
+        facts.first(table, after)?
+    } else {
+        facts.at_or_after(table, hash_key(&target))?
+    };
+    if let Some((key, value)) = row {
+        if key[..32] == target {
+            return Ok(CurrentRow::Row(key, value));
+        }
+    }
+    let mut skipped = hash_key(&target);
+    skipped[32..].fill(255);
+    Ok(CurrentRow::Skip(skipped))
 }
 
 impl AuthorityDerivation {
@@ -155,6 +243,200 @@ impl AuthorityDerivation {
 }
 
 impl ChannelState {
+    /// Stable relevant source/effect inputs. Ordinary messages do not change this
+    /// revision; selected signed heads are pinned separately by each completed build.
+    pub(crate) fn authority_publication_revision(
+        &self,
+        store: &Store,
+        now: crate::time::Ms,
+    ) -> Result<Digest32> {
+        self.require_legacy_current(store)?;
+        if self.poisoned.get() || self.has_left(&self.me()) {
+            return Err(Error::Profile("Pending: room is not eligible to publish"));
+        }
+        Ok(self
+            .checked_governance(store, now.get())?
+            .authority_inputs(self.epoch))
+    }
+
+    /// Current local administrative eligibility, never inferred from carrying a
+    /// base. A non-admin complete own-feed sender does not start a room-wide fold.
+    pub(crate) fn authority_publication_signer(
+        &self,
+        store: &Store,
+        now: crate::time::Ms,
+    ) -> Result<bool> {
+        if self.me() == self.genesis.creator_pubkey().fingerprint() {
+            return Ok(true);
+        }
+        let view = self.checked_governance(store, now.get())?;
+        let grant = view.authority_grant(&self.me())?;
+        Ok(grant.present
+            && grant.grants_policy()
+            && !view.is_member_removed(&self.me())?
+            && !self.has_left(&self.me())
+            && !self.dag.is_frozen(&self.me()))
+    }
+
+    /// Refresh scheduling observations only. A count never establishes an absence
+    /// or validity boundary; the producer still verifies each selected exact head.
+    pub(crate) fn authority_publication_controls(
+        &self,
+        store: &Store,
+    ) -> Result<BTreeMap<Digest32, u64>> {
+        let read = self.history_read(store)?;
+        let mut controls = BTreeMap::new();
+        for author in self.authors.keys() {
+            if let Some(id) = read
+                .sparse_author(author, LogScope::Public)?
+                .and_then(|state| state.committed)
+            {
+                if let Some(head) = read.history_head(&id)? {
+                    controls.insert(*author, head.root.controls);
+                }
+            }
+        }
+        Ok(controls)
+    }
+
+    /// Reuse an already completed ordinary projection for sender publication, or
+    /// advance its current-source refresh. No full derivation per recipient.
+    pub(crate) fn publication_sender_projection(
+        &self,
+        store: &Store,
+        work: &mut AuthorityPublication,
+        now: crate::time::Ms,
+    ) -> Result<Option<AuthorityProjection>> {
+        if let Some(projection) = &work.cached {
+            if self.authority_projection_current(store, &projection.authority, now)? {
+                return Ok(Some(projection.clone()));
+            }
+        }
+        self.advance_authority_publication(store, work, now)
+    }
+
+    /// Cold capture is bounded once; subsequent generations read only changed COW
+    /// paths and the affected current subjects. Reclaimed old page IDs are never read.
+    pub(crate) fn advance_authority_publication(
+        &self,
+        store: &Store,
+        work: &mut AuthorityPublication,
+        now: crate::time::Ms,
+    ) -> Result<Option<AuthorityProjection>> {
+        let view = self.checked_governance(store, now.get())?;
+        let input = view.authority_inputs(self.epoch);
+        if work.input != Some(input) {
+            work.input = Some(input);
+            if work.table < work.trees.len() {
+                work.trees[work.table].cancel(&mut work.changes);
+            }
+            work.table = 0;
+            work.ready = false;
+            work.derivation = AuthorityDerivation::new();
+        }
+        if !work.ready {
+            for _ in 0..ROWS {
+                if let Some((key, (old, new))) = work.pending.pop_first() {
+                    if old != new {
+                        work.dirty.insert(
+                            key[..32]
+                                .try_into()
+                                .map_err(|_| invalid("publication changed target"))?,
+                        );
+                    }
+                    continue;
+                }
+                let tables = [
+                    Table::FenceMembershipCuts,
+                    Table::FenceRemovals,
+                    Table::FenceRevocations,
+                ];
+                if work.table == tables.len() {
+                    work.ready = true;
+                    if let Some(previous) = work.cached.as_ref().cloned() {
+                        let AuthorityProjection {
+                            authority,
+                            facts,
+                            nested,
+                            sources,
+                            ..
+                        } = previous;
+                        let issuers: Vec<_> = authority.issuers.keys().copied().collect();
+                        drop(authority);
+                        let mut tree = std::sync::Arc::try_unwrap(facts)
+                            .unwrap_or_else(|tree| (*tree).clone());
+                        for identity in issuers {
+                            tree.remove(Subject {
+                                kind: FactKind::Issuer,
+                                identity,
+                            });
+                        }
+                        for kind in [
+                            FactKind::Name,
+                            FactKind::Retention,
+                            FactKind::End,
+                            FactKind::Idle,
+                            FactKind::Anchors,
+                        ] {
+                            tree.remove(Subject {
+                                kind,
+                                identity: [0; 32],
+                            });
+                        }
+                        for identity in &work.dirty {
+                            tree.remove(Subject {
+                                kind: FactKind::Membership,
+                                identity: *identity,
+                            });
+                        }
+                        work.derivation.tree = tree;
+                        work.derivation.nested = std::sync::Arc::try_unwrap(nested)
+                            .unwrap_or_else(|nested| (*nested).clone());
+                        work.derivation.sources = sources;
+                        work.derivation.revokes = work
+                            .revokes
+                            .iter()
+                            .filter(|((target, _), _)| !work.dirty.contains(target))
+                            .map(|(key, entry)| (*key, entry.clone()))
+                            .collect();
+                        work.derivation.restricted = Some(work.dirty.clone());
+                        work.derivation.inputs = Some(input);
+                        work.derivation.issuer(
+                            &view,
+                            self.genesis.creator_pubkey().fingerprint(),
+                            self.genesis.creator_pubkey().fingerprint(),
+                        )?;
+                    }
+                    break;
+                }
+                let Some(changes) = view.authority_facts().current_changes(
+                    tables[work.table],
+                    &mut work.trees[work.table],
+                    &mut work.changes,
+                )?
+                else {
+                    return Ok(None);
+                };
+                work.pending = changes;
+                work.table += 1;
+            }
+            if !work.ready {
+                return Ok(None);
+            }
+        }
+        let result = self.derive_authority(store, &mut work.derivation, now)?;
+        if let Some(projection) = &result {
+            work.cached = Some(projection.clone());
+            work.revokes = work.derivation.revokes.clone();
+            work.dirty.clear();
+            // A later refresh reuses the completed current map, not the original
+            // phase cursors or a previous read transaction.
+            work.ready = false;
+            work.input = None;
+        }
+        Ok(result)
+    }
+
     /// Recheck the independent source generation AND exact selected heads before signing
     /// or releasing read-only evidence. A routine head move cannot silently mix generations.
     #[cfg(feature = "authority-candidate")]
@@ -228,11 +510,22 @@ impl ChannelState {
                 }
                 1 => {
                     let facts = view.authority_facts();
-                    let Some((key, record)) = facts.first(Table::FenceRevocations, work.after)?
-                    else {
-                        work.phase = 2;
-                        work.after = None;
-                        continue;
+                    let (key, record) = match next_current(
+                        facts,
+                        Table::FenceRevocations,
+                        work.after,
+                        work.restricted.as_ref(),
+                    )? {
+                        CurrentRow::Row(key, record) => (key, record),
+                        CurrentRow::Skip(key) => {
+                            work.after = Some(key);
+                            continue;
+                        }
+                        CurrentRow::Done => {
+                            work.phase = 2;
+                            work.after = None;
+                            continue;
+                        }
                     };
                     work.after = Some(key);
                     let bytes = facts.record(record)?;
@@ -272,13 +565,22 @@ impl ChannelState {
                     }
                 }
                 2 => {
-                    let Some((key, log)) = view
-                        .authority_facts()
-                        .first(Table::FenceRemovals, work.after)?
-                    else {
-                        work.phase = 3;
-                        work.after = None;
-                        continue;
+                    let (key, log) = match next_current(
+                        view.authority_facts(),
+                        Table::FenceRemovals,
+                        work.after,
+                        work.restricted.as_ref(),
+                    )? {
+                        CurrentRow::Row(key, record) => (key, record),
+                        CurrentRow::Skip(key) => {
+                            work.after = Some(key);
+                            continue;
+                        }
+                        CurrentRow::Done => {
+                            work.phase = 3;
+                            work.after = None;
+                            continue;
+                        }
                     };
                     work.after = Some(key);
                     let target: Digest32 = key[..32]
@@ -308,13 +610,22 @@ impl ChannelState {
                     )?;
                 }
                 3 => {
-                    let Some((key, record)) = view
-                        .authority_facts()
-                        .first(Table::FenceMembershipCuts, work.after)?
-                    else {
-                        work.phase = 4;
-                        work.after = None;
-                        continue;
+                    let (key, record) = match next_current(
+                        view.authority_facts(),
+                        Table::FenceMembershipCuts,
+                        work.after,
+                        work.restricted.as_ref(),
+                    )? {
+                        CurrentRow::Row(key, record) => (key, record),
+                        CurrentRow::Skip(key) => {
+                            work.after = Some(key);
+                            continue;
+                        }
+                        CurrentRow::Done => {
+                            work.phase = 4;
+                            work.after = None;
+                            continue;
+                        }
                     };
                     work.after = Some(key);
                     let target: Digest32 = key[..32]
@@ -622,6 +933,72 @@ impl ChannelState {
                     work.heads.insert(author, head);
                 }
                 7 => {
+                    let tree = match work.prune_root {
+                        Some(root) => work.nested.get(&root),
+                        None => Some(&work.tree),
+                    };
+                    let next = tree.and_then(|tree| tree.entries_after(work.prune_after).next());
+                    if let Some((subject, bytes)) = next {
+                        let value = Value::from_wire(subject.kind, bytes)?;
+                        work.needed_sources
+                            .extend(value.sources().into_iter().map(|source| source.hash));
+                        work.prune_roots.extend(
+                            value
+                                .nested_roots()
+                                .into_iter()
+                                .flatten()
+                                .filter(|root| !work.needed_roots.contains(root)),
+                        );
+                        work.prune_after = Some(subject.key());
+                        continue;
+                    }
+                    if let Some(root) = work.prune_roots.pop_first() {
+                        work.needed_roots.insert(root);
+                        work.prune_root = Some(root);
+                        work.prune_after = None;
+                    } else {
+                        work.phase = 8;
+                        work.prune_after = None;
+                    }
+                }
+                8 => {
+                    let next = match work.prune_after {
+                        Some(after) => work
+                            .sources
+                            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+                            .next(),
+                        None => work.sources.iter().next(),
+                    }
+                    .map(|(hash, _)| *hash);
+                    if let Some(hash) = next {
+                        work.prune_after = Some(hash);
+                        if !work.needed_sources.contains(&hash) {
+                            work.sources.remove(&hash);
+                        }
+                    } else {
+                        work.phase = 9;
+                        work.prune_after = None;
+                    }
+                }
+                9 => {
+                    let next = match work.prune_after {
+                        Some(after) => work
+                            .nested
+                            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+                            .next(),
+                        None => work.nested.iter().next(),
+                    }
+                    .map(|(root, _)| *root);
+                    if let Some(root) = next {
+                        work.prune_after = Some(root);
+                        if !work.needed_roots.contains(&root) {
+                            work.nested.remove(&root);
+                        }
+                    } else {
+                        work.phase = 10;
+                    }
+                }
+                10 => {
                     let mut issuers = BTreeMap::new();
                     for (&author, input) in &work.issuers {
                         let key = self
@@ -684,7 +1061,9 @@ impl ChannelState {
                         heads: std::mem::take(&mut work.heads),
                         contexts: std::mem::take(&mut work.contexts),
                     };
+                    let revokes = std::mem::take(&mut work.revokes);
                     *work = AuthorityDerivation::new();
+                    work.revokes = revokes;
                     return Ok(Some(projection));
                 }
                 _ => return Err(invalid("authority derivation phase")),

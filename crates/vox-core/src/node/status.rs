@@ -420,6 +420,12 @@ pub struct RoomStatus {
     pub key_packages_pending: bool,
     /// Logged key packages waiting for this room's governance-ready transition.
     pub key_packages_waiting_on_authority: bool,
+    /// Automatic room evidence progress. Never a claim that message access was granted.
+    #[cfg(feature = "authority-candidate")]
+    pub fence_progress: String,
+    /// Anonymous connection totals for the phone's shareable delivery report.
+    #[cfg(feature = "authority-candidate")]
+    pub fence_transfers: String,
     /// Whether a saved keyring change (`vox trust remove`, `vox trust add`) is still being
     /// applied here: until it is, this node's posts here wait for it.
     pub trust_applying: bool,
@@ -910,8 +916,12 @@ impl StatusReport {
                 format!("{{\"author\":{},\"kind\":{},\"first\":{},\"last\":{}}}",
                     q(&b32_encode(&w.author)), q(w.kind), w.range.0, w.range.1)
             }));
+            #[cfg(feature = "authority-candidate")]
+            let evidence = format!("\"room_evidence\":{},", q(&format!("{}; {}", r.fence_progress, r.fence_transfers)));
+            #[cfg(not(feature = "authority-candidate"))]
+            let evidence = "";
             format!(
-                "{{\"id\":{},\"name\":{},\"epoch\":{},\"last_sync_ms\":{},\"not_receiving\":{},\"retention\":{},\"step_retention\":{},\"key_generations\":{},\"received_key_generations\":{},\"key_packages_pending\":{},\"key_packages_waiting_on_authority\":{},\"trust_applying\":{},\"governance_revision\":{},\"render_backfill_pending\":{},\"frozen\":[{}],\"refused_below_checkpoint\":{},\"entries\":{},\"log_entries\":{},\"own_feed_through\":{},\"history_waits\":[{}],\"members\":[{}]}}",
+                "{{{evidence}\"id\":{},\"name\":{},\"epoch\":{},\"last_sync_ms\":{},\"not_receiving\":{},\"retention\":{},\"step_retention\":{},\"key_generations\":{},\"received_key_generations\":{},\"key_packages_pending\":{},\"key_packages_waiting_on_authority\":{},\"trust_applying\":{},\"governance_revision\":{},\"render_backfill_pending\":{},\"frozen\":[{}],\"refused_below_checkpoint\":{},\"entries\":{},\"log_entries\":{},\"own_feed_through\":{},\"history_waits\":[{}],\"members\":[{}]}}",
                 q(&b32_encode(&r.id)),
                 q(&r.name),
                 r.epoch,

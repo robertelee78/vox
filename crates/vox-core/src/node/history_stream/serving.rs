@@ -42,6 +42,9 @@ pub(crate) enum Place {
     /// The exchange of a connection's one loop: its Have (`have`), or its one ask (a Range, a
     /// listed fork or head, its own receipt). One of each per connection and room.
     Loop { have: bool },
+    /// One optional proof answer. It cannot retire a concurrent legacy history answer.
+    #[cfg(feature = "authority-candidate")]
+    Fence,
 }
 
 struct Entry {

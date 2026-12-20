@@ -1633,6 +1633,8 @@ fn finish_connection(
         tracked: None,
         introduced: Mutex::new(std::collections::BTreeSet::new()),
         other_version: Mutex::new(None),
+        #[cfg(feature = "authority-candidate")]
+        fence_hold: Mutex::new(None),
     })
 }
 
@@ -1713,6 +1715,20 @@ pub struct VoxConnection {
     introduced: Mutex<std::collections::BTreeSet<Digest32>>,
     /// The unsupported history protocol the peer actually reported on this connection.
     other_version: Mutex<Option<u64>>,
+    /// One immutable optional evidence target, pinned across bounded page requests. This
+    /// retains neither room permission nor a live SEK; every response rechecks both.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fence_hold: Mutex<Option<crate::node::channel::fence_store::FenceHold>>,
+}
+
+#[cfg(feature = "authority-candidate")]
+impl std::fmt::Debug for VoxConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoxConnection")
+            .field("serial", &self.serial)
+            .field("peer", &self.peer_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for VoxConnection {

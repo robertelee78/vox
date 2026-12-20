@@ -20,12 +20,14 @@ use crate::node::sessionstream::{self, Ask, Page};
 /// secret-work lease lock and policy authority. The serve and its every physical write check
 /// that incarnation is still the durable one; a newer one is never sampled in its place.
 pub(crate) struct PrivateServing {
-    node: Digest32,
+    pub(super) node: Digest32,
     holders: BTreeSet<Digest32>,
-    incarnation: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
-    secret_work: Arc<tokio::sync::RwLock<()>>,
-    authority: computer::ComputerAuthority,
+    pub(super) incarnation: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
+    pub(super) secret_work: Arc<tokio::sync::RwLock<()>>,
+    pub(super) authority: computer::ComputerAuthority,
     clock: crate::time::MillisClock,
+    #[cfg(feature = "authority-candidate")]
+    pub(super) evidence: super::fence_admission::Local,
 }
 
 impl Node {
@@ -45,6 +47,8 @@ impl Node {
                     secret_work: Arc::clone(&self.secret_work),
                     authority,
                     clock: Arc::clone(&self.millis_clock),
+                    #[cfg(feature = "authority-candidate")]
+                    evidence: super::fence_admission::Local::new(self),
                 })
             });
         self.serving.set_private(private);

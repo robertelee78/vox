@@ -2905,7 +2905,7 @@ const NOT_MEMBER: &str = "connection's peer is no longer a member";
 
 impl Connection {
     /// One bounded local step under the room's lock, off the async runtime.
-    async fn with_room<T: Send + 'static>(
+    pub(super) async fn with_room<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut ChannelState, &Store, &PendingHistoryRead) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -3838,6 +3838,10 @@ async fn ask(c: &Connection) -> Result<()> {
     // contexts.
     let mut continued: Option<(Ask, BTreeSet<Digest32>, Marked<'_>)> = None;
     let mut private = super::private::Asking::default();
+    #[cfg(feature = "authority-candidate")]
+    let mut fence = super::fence::Asking::new(c);
+    #[cfg(feature = "authority-candidate")]
+    let mut fence_news = fence.subscribe();
     loop {
         if lock(&c.parked).is_some() {
             // A parked connection keeps no request marked: another connection may ask it.
@@ -3849,6 +3853,8 @@ async fn ask(c: &Connection) -> Result<()> {
         peer_have.borrow_and_update();
         published.borrow_and_update();
         frontier.borrow_and_update();
+        #[cfg(feature = "authority-candidate")]
+        fence_news.borrow_and_update();
         let snapshot = current(c, &cell)?;
         // Nothing is asked of an author that is not a member (returning, or departed and owed
         // its receipt): its loop only tells it. When membership ends between quanta, the
@@ -3878,6 +3884,24 @@ async fn ask(c: &Connection) -> Result<()> {
                 }
             }
         }
+        // Optional evidence gets one bounded turn, then private and public each get their
+        // turn before it may run again. Unsupported transport never parks ordinary history.
+        #[cfg(feature = "authority-candidate")]
+        if member && continued.is_none() && !fence.yielded && !private.yielded {
+            match super::fence::turn(c, &mut fence).await {
+                Ok(true) => {
+                    fence.yielded = true;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    fence.defer(c);
+                    crate::node::status::SyncBook::with(&c.book, c.room, c.peer, |status| {
+                        status.note_failure(format!("optional room evidence: {error}"));
+                    });
+                }
+            }
+        }
         // Private Sessions (ruling correction 2): one exchange of a saved private request owed
         // to this donor, of the old automatic private debt, or of the peer's newer private tip.
         // After one, the next turn goes to the public plan first (`Asking::yielded`).
@@ -3895,6 +3919,10 @@ async fn ask(c: &Connection) -> Result<()> {
                 }
             }
         }
+        #[cfg(feature = "authority-candidate")]
+        let fence_skipped = std::mem::take(&mut fence.yielded);
+        #[cfg(not(feature = "authority-candidate"))]
+        let fence_skipped = false;
         // C5: nothing is asked until this connection's assembly has room for one more answer
         // ([`Assembly`]); what holds it then is this node's admission, never a peer.
         let key = (c.room, c.peer);
@@ -3938,14 +3966,22 @@ async fn ask(c: &Connection) -> Result<()> {
             },
         };
         let Some((ask, received, mark)) = next else {
-            if skipped {
-                // The public plan had nothing: the private debt's turn.
+            if skipped || fence_skipped {
+                // The public plan had nothing: the next bounded auxiliary turn may run.
                 continue;
             }
             loop {
                 tokio::select! {
                     biased;
                     () = c.fence.retired() => return Ok(()),
+                    () = async {
+                        #[cfg(feature = "authority-candidate")]
+                        {
+                            let _ = fence_news.changed().await;
+                        }
+                        #[cfg(not(feature = "authority-candidate"))]
+                        std::future::pending::<()>().await;
+                    } => break,
                     changed = peer_have.changed() => match changed {
                         Ok(()) => break,
                         Err(_) => return Ok(()),
@@ -3967,7 +4003,12 @@ async fn ask(c: &Connection) -> Result<()> {
                                 && now.is_member(&c.peer)
                                 && now.history().map(Arc::as_ptr) == history.as_ref().map(Arc::as_ptr)
                         });
-                        if !same || private.undecided() {
+                        #[cfg(feature = "authority-candidate")]
+                        let evidence_news = now.as_ref().map(|now| now.generation())
+                            != Some(snapshot.generation());
+                        #[cfg(not(feature = "authority-candidate"))]
+                        let evidence_news = false;
+                        if !same || private.undecided() || evidence_news {
                             break;
                         }
                     }

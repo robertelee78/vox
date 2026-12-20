@@ -887,6 +887,16 @@ impl<'a> Read<'a> {
     pub(super) fn deadline(&self) -> u64 {
         self.header.authority_deadline
     }
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn current_changes(
+        &self,
+        table: Table,
+        current: &mut session_tree::CurrentTree,
+        work: &mut session_tree::CurrentChanges,
+    ) -> Result<Option<session_tree::RecordChanges>> {
+        current.advance(&self.tree(), self.root(table), work, 16)
+    }
+
     /// The root of one named table: it differs whenever the table's rows do.
     pub(super) fn root(&self, table: Table) -> u64 {
         self.header.roots[table as usize]

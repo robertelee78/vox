@@ -157,7 +157,7 @@ fn sibling(key: Digest32, height: usize) -> Digest32 {
 
 /// Incrementally constructed current-value tree. Each insertion updates exactly 256
 /// ancestors; a lookup opens at most 256 nodes, never a list of historical acts.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct FactTree {
     values: BTreeMap<Digest32, (Subject, Vec<u8>)>,
     nodes: BTreeMap<(u16, Digest32), Digest32>,
@@ -220,6 +220,34 @@ impl FactTree {
         }
         Ok(())
     }
+    /// Remove a superseded current fact, updating only its 256 ancestors.
+    pub fn remove(&mut self, subject: Subject) {
+        let key = subject.key();
+        if self.values.remove(&key).is_none() {
+            return;
+        }
+        self.nodes.remove(&(0, key));
+        let mut hash = defaults()[0];
+        for height in 0..256 {
+            let other = self
+                .nodes
+                .get(&(height as u16, sibling(key, height)))
+                .copied()
+                .unwrap_or(defaults()[height]);
+            hash = if right(&key, height) {
+                parent(&other, &hash)
+            } else {
+                parent(&hash, &other)
+            };
+            let slot = ((height + 1) as u16, prefix(key, height + 1));
+            if hash == defaults()[height + 1] {
+                self.nodes.remove(&slot);
+            } else {
+                self.nodes.insert(slot, hash);
+            }
+        }
+    }
+
     /// Current subjects only, for bounded publication cursors, never historical events.
     pub fn subjects(&self) -> impl Iterator<Item = Subject> + '_ {
         self.values.values().map(|(subject, _)| *subject)
@@ -237,6 +265,17 @@ impl FactTree {
         self.values
             .values()
             .map(|(subject, value)| (*subject, value.as_slice()))
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn entries_after(
+        &self,
+        after: Option<Digest32>,
+    ) -> impl Iterator<Item = (Subject, &[u8])> {
+        let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        self.values
+            .range((lower, std::ops::Bound::Unbounded))
+            .map(|(_, (subject, value))| (*subject, value.as_slice()))
     }
 
     /// Prove one present value or exact absence, without enumerating other subjects.

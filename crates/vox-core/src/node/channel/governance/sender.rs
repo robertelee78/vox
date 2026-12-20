@@ -5,11 +5,11 @@
 use super::super::{AuthorityDerivation, AuthorityProjection, ChannelState};
 use super::candidate;
 use super::facts::{hash_key, position, return_cut_key, ReturnCut, Table};
-use super::view::View;
+use super::view::{read_recipient_cut, RecipientCutState, View};
 use crate::cbor::{Decoder, Encoder};
 use crate::error::{Error, Result};
 use crate::governance::authority_artifact::Artifact;
-use crate::governance::authority_cut::{Boundary, IndependentAuthority};
+use crate::governance::authority_cut::{Boundary, VerifiedAuthority};
 use crate::governance::authority_value::Membership;
 use crate::governance::entry::{GovBody, GovEntry};
 use crate::governance::sender_statement::{
@@ -142,7 +142,7 @@ impl ChannelState {
         &self,
         store: &Store,
         view: &View<'_>,
-        authority: &IndependentAuthority,
+        membership: &Membership,
         author: Digest32,
         recipient: Digest32,
         sources: &mut BTreeMap<Digest32, Entry>,
@@ -196,7 +196,7 @@ impl ChannelState {
                 _ => Err(invalid("sender withdrawal original binding")),
             })
             .transpose()?;
-        let (presence, incarnation) = self.sender_incarnation(view, authority, author, sources)?;
+        let (presence, incarnation) = self.sender_incarnation(view, membership, author, sources)?;
         let read = self.history_read(store)?;
         let termination = read
             .history_termination(&author)?
@@ -223,7 +223,7 @@ impl ChannelState {
     fn sender_incarnation(
         &self,
         view: &View<'_>,
-        authority: &IndependentAuthority,
+        membership: &Membership,
         author: Digest32,
         sources: &mut BTreeMap<Digest32, Entry>,
     ) -> Result<(Option<EntryReference>, MembershipIncarnation)> {
@@ -288,11 +288,11 @@ impl ChannelState {
                 ))
             }
         };
-        if let Membership::Readmitted(cut) = authority.membership(author)? {
+        if let Membership::Readmitted(cut) = membership {
             let entry = view.source(&cut.hash)?.ok_or(pending(
                 "Pending: original creator readmission is unavailable",
             ))?;
-            if reference(&entry) != cut {
+            if &reference(&entry) != cut {
                 return Err(invalid("sender readmission original coordinate"));
             }
             current.readmission = Some(keep(sources, entry));
@@ -359,6 +359,49 @@ impl ChannelState {
     }
 }
 
+/// A verified administrative basis is not a full-history receipt. It supplies only
+/// exact issuer boundaries and independently authenticated participant exclusions.
+struct SenderBasis {
+    authority: Vec<Boundary>,
+    heads: BTreeMap<Digest32, SignedHead>,
+    forks: Vec<crate::log::dag::ForkProof>,
+    sender: Membership,
+    recipient: Membership,
+}
+impl SenderBasis {
+    fn ordinary(
+        projection: AuthorityProjection,
+        sender: Digest32,
+        recipient: Digest32,
+    ) -> Result<Self> {
+        Ok(Self {
+            sender: projection.authority.membership(sender)?,
+            recipient: projection.authority.membership(recipient)?,
+            authority: projection.authority.boundaries,
+            heads: projection.heads,
+            forks: projection.forks,
+        })
+    }
+
+    fn verified(
+        authority: &VerifiedAuthority,
+        sender: Digest32,
+        recipient: Digest32,
+    ) -> Result<Self> {
+        Ok(Self {
+            authority: authority.statement().boundaries.clone(),
+            heads: BTreeMap::new(),
+            forks: Vec::new(),
+            sender: authority.membership(&sender).cloned().ok_or(pending(
+                "Pending: verified authority lacks the sender's exact membership proof",
+            ))?,
+            recipient: authority.membership(&recipient).cloned().ok_or(pending(
+                "Pending: verified authority lacks the recipient's exact membership proof",
+            ))?,
+        })
+    }
+}
+
 struct Plan {
     stamp: Digest32,
     statement: SenderStatement,
@@ -373,6 +416,8 @@ pub(crate) struct SenderEvidenceBuild {
     recipient: Digest32,
     read_trusted: bool,
     derivation: AuthorityDerivation,
+    authority: Option<VerifiedAuthority>,
+    projection: Option<AuthorityProjection>,
     plan: Option<Plan>,
 }
 impl SenderEvidenceBuild {
@@ -381,31 +426,109 @@ impl SenderEvidenceBuild {
             recipient,
             read_trusted,
             derivation: AuthorityDerivation::new(),
+            authority: None,
+            projection: None,
             plan: None,
+        }
+    }
+
+    /// Reuse this turn's completed ordinary projection across recipient registers.
+    pub(crate) fn from_projection(
+        recipient: Digest32,
+        read_trusted: bool,
+        projection: AuthorityProjection,
+    ) -> Self {
+        Self {
+            projection: Some(projection),
+            ..Self::new(recipient, read_trusted)
+        }
+    }
+
+    /// A complete own-feed sender may use independently verified FP-2 evidence;
+    /// it does not thereby acquire or assert a historical administrative prefix.
+    pub(crate) fn from_verified(
+        recipient: Digest32,
+        read_trusted: bool,
+        authority: VerifiedAuthority,
+    ) -> Self {
+        Self {
+            authority: Some(authority),
+            ..Self::new(recipient, read_trusted)
         }
     }
 }
 
 impl ChannelState {
+    fn sender_membership_current(
+        &self,
+        view: &View<'_>,
+        identity: Digest32,
+        membership: &Membership,
+    ) -> Result<()> {
+        let facts = view.authority_facts();
+        let Some(record) = facts.get(Table::FenceMembershipCuts, &hash_key(&identity))? else {
+            // No stronger original is held here. The independently verified
+            // keyed answer, including a witnessed exclusion, is not replaced.
+            return Ok(());
+        };
+        let (generation, cut) = read_recipient_cut(&facts.record(record)?)?;
+        if generation != view.authority_generation() {
+            return Err(pending(
+                "Pending: original administrative membership effect is not settled",
+            ));
+        }
+        let compatible = match (cut, membership) {
+            (RecipientCutState::NotRemoved, Membership::Unrestricted) => true,
+            (RecipientCutState::Removed, Membership::Removed(_)) => true,
+            (RecipientCutState::After(hash), Membership::Readmitted(source)) => hash == source.hash,
+            _ => false,
+        };
+        if !compatible {
+            return Err(pending(
+                "Unusable: authority membership contradicts stronger settled originals",
+            ));
+        }
+        if let Membership::Removed(claimed) = membership {
+            let mut row = facts.at_or_after(Table::FenceRemovals, hash_key(&identity))?;
+            while let Some((key, _)) = row {
+                if key[..32] != identity {
+                    break;
+                }
+                let hash: Digest32 = key[32..]
+                    .try_into()
+                    .map_err(|_| invalid("original removal key"))?;
+                if !claimed.contains_key(&hash) {
+                    return Err(pending(
+                        "Unusable: authority omitted a stronger original concurrent removal",
+                    ));
+                }
+                row = facts.first(Table::FenceRemovals, Some(key))?;
+            }
+        }
+        Ok(())
+    }
+
     fn sender_plan(
         &self,
         store: &Store,
-        projection: AuthorityProjection,
+        basis: SenderBasis,
         recipient: Digest32,
         now: Ms,
     ) -> Result<Plan> {
         let view = self.checked_governance(store, now.get())?;
+        self.sender_membership_current(&view, self.me(), &basis.sender)?;
+        self.sender_membership_current(&view, recipient, &basis.recipient)?;
         let mut sources = BTreeMap::new();
         let own = self.sender_single_writer(
             store,
             &view,
-            &projection.authority,
+            &basis.sender,
             self.me(),
             recipient,
             &mut sources,
         )?;
         let (_, recipient_incarnation) =
-            self.sender_incarnation(&view, &projection.authority, recipient, &mut sources)?;
+            self.sender_incarnation(&view, &basis.recipient, recipient, &mut sources)?;
         let read = self.history_read(store)?;
         let head = settled_head(&read, &self.me())?;
         let recipient_head = settled_head(&read, &recipient)?;
@@ -420,7 +543,7 @@ impl ChannelState {
         } else {
             None
         };
-        for selected in &projection.authority.boundaries {
+        for selected in &basis.authority {
             let required = if selected.head.binding.author == self.me() {
                 Some(head.target())
             } else if selected.head.binding.author == recipient {
@@ -434,7 +557,7 @@ impl ChannelState {
                 ));
             }
         }
-        let mut heads = projection.heads;
+        let mut heads = basis.heads;
         heads.insert(self.me(), head);
         heads.insert(recipient, recipient_head);
         let entitlement = self
@@ -478,7 +601,7 @@ impl ChannelState {
                 ));
             }
         }
-        let mut authority = projection.authority.boundaries.clone();
+        let mut authority = basis.authority;
         authority.sort_by_key(|boundary| boundary.head.binding.author);
         let statement = SenderStatement {
             room: self.channel_id,
@@ -516,7 +639,7 @@ impl ChannelState {
                     Ok((author, key.clone()))
                 })
                 .collect::<Result<_>>()?,
-            forks: projection
+            forks: basis
                 .forks
                 .into_iter()
                 .filter(|proof| proof.author_id == self.me() || proof.author_id == recipient)
@@ -628,11 +751,28 @@ impl ChannelState {
         self.require_own_history_current()?;
         self.require_forward_migrated()?;
         if work.plan.is_none() {
-            let Some(projection) = self.derive_authority(store, &mut work.derivation, now)? else {
-                return Ok(None);
+            let basis = if let Some(authority) = &work.authority {
+                self.sender_verified_authority_current(store, authority, now)?;
+                SenderBasis::verified(authority, self.me(), work.recipient)?
+            } else {
+                let projection = match work.projection.take() {
+                    Some(projection) => projection,
+                    None => {
+                        let Some(projection) =
+                            self.derive_authority(store, &mut work.derivation, now)?
+                        else {
+                            return Ok(None);
+                        };
+                        projection
+                    }
+                };
+                SenderBasis::ordinary(projection, self.me(), work.recipient)?
             };
-            work.plan = Some(self.sender_plan(store, projection, work.recipient, now)?);
+            work.plan = Some(self.sender_plan(store, basis, work.recipient, now)?);
             return Ok(None);
+        }
+        if let Some(authority) = &work.authority {
+            self.sender_verified_authority_current(store, authority, now)?;
         }
         if !self.sender_evidence_current(store, work, now)? {
             return Err(pending(
@@ -721,6 +861,104 @@ impl ChannelState {
         Ok(None)
     }
 
+    /// Exact locally accepted issuer endpoints must remain covered by this opaque
+    /// independently verified token. Missing or newer issuer evidence stays pending.
+    pub(crate) fn sender_verified_authority_current(
+        &self,
+        store: &Store,
+        authority: &VerifiedAuthority,
+        now: Ms,
+    ) -> Result<()> {
+        if authority.statement().room != self.channel_id
+            || authority.statement().epoch != self.epoch
+            || self.poisoned.get()
+            || self.has_left(&self.me())
+            || self.ended(now.get()).is_some()
+        {
+            return Err(pending(
+                "Pending: verified sender authority no longer applies",
+            ));
+        }
+        let view = self.checked_governance(store, now.get())?;
+        // Stronger settled original removals/readmissions are never replaced by
+        // an owner's completeness claim, including when the claim names equal heads.
+        let identities = std::iter::once(self.me()).chain(
+            authority
+                .statement()
+                .boundaries
+                .iter()
+                .map(|boundary| boundary.head.binding.author),
+        );
+        for identity in identities {
+            let Some(membership) = authority.membership(&identity) else {
+                return Err(pending(
+                    "Pending: verified authority lacks a required exact membership proof",
+                ));
+            };
+            self.sender_membership_current(&view, identity, membership)?;
+        }
+        let read = self.history_read(store)?;
+        for boundary in &authority.statement().boundaries {
+            if read
+                .sparse_author(&boundary.head.binding.author, LogScope::Public)?
+                .and_then(|state| state.committed)
+                != Some(boundary.head.id())
+            {
+                return Err(pending(
+                    "Pending: verified authority needs the current issuer interval",
+                ));
+            }
+            if self.dag.is_frozen(&boundary.head.binding.author) {
+                return Err(pending(
+                    "Unusable: verified authority depends on a locally excluded issuer",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Scheduling revision for this recipient only. Content iteration and another
+    /// author's consent are not refresh triggers. All exact endpoints are rechecked
+    /// independently before a completed statement can be published.
+    pub(crate) fn sender_publication_revision(
+        &self,
+        store: &Store,
+        recipient: &Digest32,
+        now: Ms,
+    ) -> Result<Digest32> {
+        self.require_legacy_current(store)?;
+        let view = self.checked_governance(store, now.get())?;
+        let facts = view.authority_facts();
+        let mut e = Encoder::new();
+        e.array(13).uint(self.epoch).uint(self.sender.chain_id());
+        for (table, key) in [
+            (Table::Consent, pair(&self.me(), recipient)),
+            (Table::EverRevoked, pair(&self.me(), recipient)),
+            (Table::ConsentReset, hash_key(&self.me())),
+            (Table::Presence, hash_key(&self.me())),
+            (Table::Presence, hash_key(recipient)),
+            (Table::SenderRemovalCuts, return_cut_key(recipient)),
+            (Table::FenceMembershipCuts, hash_key(&self.me())),
+            (Table::FenceMembershipCuts, hash_key(recipient)),
+        ] {
+            e.uint(facts.get(table, &key)?.unwrap_or(0));
+        }
+        match self.entitled.get(recipient) {
+            Some((generation, iteration)) => {
+                e.array(2).uint(*generation).uint(*iteration);
+            }
+            None => {
+                e.array(0);
+            }
+        }
+        e.uint(self.trust_reconciled_generation)
+            .uint(u64::from(self.forward_migrated));
+        Ok(sha256_concat(&[
+            b"vox/sender-publication-inputs/v1",
+            &e.finish(),
+        ]))
+    }
+
     /// The actor rechecks this after sealing and before physical egress, under its
     /// publication/retention/identity/trust guards. A partial build is never current.
     pub(crate) fn sender_evidence_current(
@@ -737,6 +975,9 @@ impl ChannelState {
             || plan.stamp != self.sender_input_stamp(store, &work.recipient, now)?
         {
             return Ok(false);
+        }
+        if let Some(authority) = &work.authority {
+            self.sender_verified_authority_current(store, authority, now)?;
         }
         let read = self.history_read(store)?;
         for head in plan.heads.values() {
@@ -942,13 +1183,17 @@ impl ChannelState {
         let local = self.sender_single_writer(
             store,
             &view,
-            &projection.authority,
+            &projection.authority.membership(statement.sender)?,
             statement.sender,
             self.me(),
             &mut sources,
         )?;
-        let (_, recipient_incarnation) =
-            self.sender_incarnation(&view, &projection.authority, self.me(), &mut sources)?;
+        let (_, recipient_incarnation) = self.sender_incarnation(
+            &view,
+            &projection.authority.membership(self.me())?,
+            self.me(),
+            &mut sources,
+        )?;
         if local.consent != statement.value.consent
             || local.reset != statement.value.reset
             || local.withdrawal != statement.value.withdrawal
