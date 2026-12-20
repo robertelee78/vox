@@ -420,6 +420,8 @@ pub struct RoomStatus {
     pub key_packages_pending: bool,
     /// Logged key packages waiting for this room's governance-ready transition.
     pub key_packages_waiting_on_authority: bool,
+    /// A parked interval can contain unread text or requests, even when the local count is zero.
+    pub older_messages_not_loaded: bool,
     /// Automatic room evidence progress. Never a claim that message access was granted.
     #[cfg(feature = "authority-candidate")]
     pub fence_progress: String,
@@ -921,7 +923,8 @@ impl StatusReport {
             #[cfg(not(feature = "authority-candidate"))]
             let evidence = "";
             format!(
-                "{{{evidence}\"id\":{},\"name\":{},\"epoch\":{},\"last_sync_ms\":{},\"not_receiving\":{},\"retention\":{},\"step_retention\":{},\"key_generations\":{},\"received_key_generations\":{},\"key_packages_pending\":{},\"key_packages_waiting_on_authority\":{},\"trust_applying\":{},\"governance_revision\":{},\"render_backfill_pending\":{},\"frozen\":[{}],\"refused_below_checkpoint\":{},\"entries\":{},\"log_entries\":{},\"own_feed_through\":{},\"history_waits\":[{}],\"members\":[{}]}}",
+                "{{{evidence}\"older_messages_not_loaded\":{},\"id\":{},\"name\":{},\"epoch\":{},\"last_sync_ms\":{},\"not_receiving\":{},\"retention\":{},\"step_retention\":{},\"key_generations\":{},\"received_key_generations\":{},\"key_packages_pending\":{},\"key_packages_waiting_on_authority\":{},\"trust_applying\":{},\"governance_revision\":{},\"render_backfill_pending\":{},\"frozen\":[{}],\"refused_below_checkpoint\":{},\"entries\":{},\"log_entries\":{},\"own_feed_through\":{},\"history_waits\":[{}],\"members\":[{}]}}",
+                r.older_messages_not_loaded,
                 q(&b32_encode(&r.id)),
                 q(&r.name),
                 r.epoch,

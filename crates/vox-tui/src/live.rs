@@ -3320,6 +3320,10 @@ impl DaemonCore {
                 waiting_catching_up: self.waiting.get(&c.channel_id).is_some_and(|w| w.1),
                 unread: self.unread.get(&c.channel_id).map_or(0, |u| u.new),
                 coordination: self.unread.get(&c.channel_id).map_or(0, |u| u.coordination),
+                older_messages_not_loaded: snap
+                    .open
+                    .iter()
+                    .any(|d| d.channel_id == c.channel_id && d.older_messages_not_loaded),
                 // A Session waiting on this node, for a member with drive, needs the person
                 // (ADR-028 W-2 as amended, ADR-029 CL-2).
                 group: if self.waiting.get(&c.channel_id).is_some_and(|w| w.0 > 0) {
@@ -3527,6 +3531,7 @@ impl DaemonCore {
                         .as_ref()
                         .filter(|t| t.channel_id == d.channel_id)
                         .map_or(0, |t| t.older),
+                    older_messages_not_loaded: d.older_messages_not_loaded,
                     page: self
                         .timeline
                         .as_ref()
@@ -4545,14 +4550,45 @@ impl CoreHandle for DaemonCore {
                 CommandStatus::Done
             }
             Command::OlderRoom { channel_id } => {
-                if let Some(t) = self
+                let gap =
+                    self.snapshot.open.iter().any(|room| {
+                        room.channel_id == channel_id && room.older_messages_not_loaded
+                    });
+                let Some(t) = self
                     .timeline
                     .as_mut()
                     .filter(|t| t.channel_id == channel_id)
-                {
+                else {
+                    return CommandStatus::Said("the room page is not ready".into());
+                };
+                if t.older > 0 {
                     t.want_older = true;
+                    return CommandStatus::Done;
                 }
-                CommandStatus::Done
+                if !gap {
+                    return CommandStatus::Done;
+                }
+                let instance = t.instance;
+                let action = match t.rows.first() {
+                    Some(row) => vox_core::node::api::HistoryDemandAction::Older {
+                        before: row.entry_hash,
+                    },
+                    None => vox_core::node::api::HistoryDemandAction::Newest,
+                };
+                match self.request(&Request::HistoryDemand {
+                    channel_id,
+                    instance,
+                    action,
+                }) {
+                    Ok(Frame::HistoryDemand { status })
+                        if status.room == channel_id && status.instance == instance =>
+                    {
+                        CommandStatus::Said(status.detail)
+                    }
+                    Ok(Frame::Error { reason }) => CommandStatus::Said(reason),
+                    Err(lost) => lost_status(lost),
+                    _ => CommandStatus::Said("history request outcome is unknown".into()),
+                }
             }
             Command::ShowThread { channel_id, root } => {
                 if self.active == Some(channel_id) {

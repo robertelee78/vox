@@ -266,6 +266,31 @@ impl Drop for PendingHistoryRead {
 }
 
 impl ReadResource {
+    /// Evidence slots use the entry allocator, so even a hidden page advances
+    /// the directory revision. Hold readers across that commit just as for a
+    /// retention switch. Never refresh a stale view or a pinned save this way.
+    #[cfg(feature = "authority-candidate")]
+    pub(in crate::node::channel) fn commit_evidence(
+        &self,
+        batch: crate::node::store::Batch<'_>,
+        before: u64,
+        after: u64,
+    ) -> Result<()> {
+        let mut current = self
+            .publication
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        batch.commit()?;
+        if let Some(active) = current
+            .as_mut()
+            .filter(|p| p.pending_snapshot.is_none() && p.directory_revision == before)
+        {
+            active.directory_revision = after;
+            active.revision = active.revision.wrapping_add(1).max(1);
+        }
+        Ok(())
+    }
+
     /// The store this room's reads come from.
     pub(crate) fn store(&self) -> Weak<Store> {
         Weak::clone(&self.store)

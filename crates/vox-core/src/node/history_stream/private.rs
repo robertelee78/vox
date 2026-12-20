@@ -70,6 +70,8 @@ pub(super) struct Asking {
     live_last: bool,
     /// A selected archive slice gives an available live/automatic turn first next time.
     archive_last: bool,
+    /// Whether this room's automatic archive work was parked at the last look.
+    parked: bool,
     /// A private exchange just ran: the public plan has the next turn.
     pub(super) yielded: bool,
 }
@@ -95,6 +97,15 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
     let tip = c.holdings.private_tip(c.room, c.peer, c.conn.serial());
     let at = (tip.clone(), c.frontier.private_news(c.room));
     let published = c.cell.current();
+    // Donor-private cursors are not public author coordinates.
+    let parked = published
+        .as_ref()
+        .and_then(|snapshot| snapshot.history())
+        .is_some_and(|history| history.has_adoption());
+    if state.parked != parked {
+        state.parked = parked;
+        state.quiet = None;
+    }
     let republished = state
         .undecided
         .as_ref()
@@ -102,7 +113,8 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
     if state.quiet.as_ref() == Some(&at) && !republished {
         return archive_or_idle(c, state, owed).await;
     }
-    let (peer, prefer_live, told) = (c.peer, !state.live_last, tip);
+    // Keep automatic archive refetch parked rather than comparing unrelated clocks.
+    let (peer, prefer_live, told) = (c.peer, parked || !state.live_last, tip);
     let chosen = locked(c, move |room, store| {
         room.select_private_ask(
             store,
@@ -125,9 +137,14 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
             return archive_or_idle(c, state, owed).await;
         }
     };
+    let automatic = ask.query.archive();
+    if parked && automatic {
+        state.quiet = Some(at);
+        state.undecided = published;
+        return archive_or_idle(c, state, owed).await;
+    }
     state.undecided = None;
     state.archive_last = false;
-    let automatic = ask.query.archive();
     state.live_last = !automatic;
     let revision = ask.revision;
     // The peer's answer arrives in this connection's own memory; shared admission (a job and

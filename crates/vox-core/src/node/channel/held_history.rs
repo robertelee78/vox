@@ -152,6 +152,18 @@ pub(crate) struct HeldAuthor {
     pub(crate) conflict: bool,
     /// The walk's floor (set by the author's first committed head): nothing below is owed.
     floor: u64,
+    /// Scheduling boundaries from a valid adopted witness, not verified walk progress.
+    #[cfg(feature = "authority-candidate")]
+    adopted_through: Option<u64>,
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) current_package: Option<u64>,
+    #[cfg(feature = "authority-candidate")]
+    parked_before: Option<u64>,
+    #[cfg(feature = "authority-candidate")]
+    suffix_covered: Option<u64>,
+    /// Actual contiguous role-complete receipt, independent of the adopted cut.
+    #[cfg(feature = "authority-candidate")]
+    held_through: u64,
     /// Positions whose header is validated here; of those, the ones whose body is held; and
     /// the ones whose admission completed (body held, not needed, or its lifetime over).
     proof: Runs,
@@ -264,6 +276,38 @@ impl HeldAuthor {
         self.floor
     }
 
+    /// First position of the automatic live walk; older positions remain independently owed
+    /// when explicitly requested.
+    pub(crate) fn scheduling_floor(&self) -> u64 {
+        #[cfg(feature = "authority-candidate")]
+        if let Some(first) = self.parked_before {
+            return self.floor.max(first);
+        }
+        self.floor
+    }
+
+    pub(crate) fn adopted_through(&self) -> Option<u64> {
+        #[cfg(feature = "authority-candidate")]
+        {
+            self.adopted_through
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            None
+        }
+    }
+
+    pub(crate) fn suffix_covered(&self) -> Option<u64> {
+        #[cfg(feature = "authority-candidate")]
+        {
+            self.suffix_covered
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            None
+        }
+    }
+
     /// What the walk still owes, `(lowest, highest)`: from the floor to the committed head, less
     /// the positions admission completed at either end.
     pub(crate) fn window(&self) -> Option<(u64, u64)> {
@@ -272,7 +316,7 @@ impl HeldAuthor {
             return None;
         }
         let (from, to) = (
-            self.walked.absent_from(self.floor),
+            self.walked.absent_from(self.scheduling_floor()),
             self.walked.absent_below(through),
         );
         (from <= to).then_some((from, to))
@@ -333,6 +377,22 @@ pub(crate) struct HeldHistory {
 }
 
 impl HeldHistory {
+    /// A parked interval is unknown until each of its positions has actually completed.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn older_messages_not_loaded(&self) -> bool {
+        self.authors.values().any(|row| {
+            row.parked_before.is_some_and(|first| {
+                row.walked.absent_from(row.held_through.saturating_add(1)) < first
+            })
+        })
+    }
+
+    pub(crate) fn has_adoption(&self) -> bool {
+        self.authors
+            .values()
+            .any(|row| row.adopted_through().is_some())
+    }
+
     pub(crate) fn author(&self, author: &Digest32) -> Option<&HeldAuthor> {
         self.authors.get(author).map(|row| &**row)
     }
@@ -527,16 +587,32 @@ impl ChannelState {
         // non-empty commit, or, for a store written before floors existed, at its upgrade
         // (`followed_floor`), so every author with a committed head has one.
         row.floor = state.floor;
+        #[cfg(feature = "authority-candidate")]
+        {
+            (row.adopted_through, row.current_package) = read.current_window(&author)?;
+            row.parked_before = read.parked_before(&author)?;
+            row.held_through = read.history_held_through(&author).map_or(0, |(seq, _)| seq);
+            row.suffix_covered = match row.adopted_through.and_then(|cut| cut.checked_add(1)) {
+                Some(first) => read.controls_covered_from(&author, first)?,
+                None => None,
+            };
+        }
         // While this node's own history is behind, its whole own prefix is owed, from position
         // 1: native completion needs every own position through the target held
         // (`require_own_recovery_complete`), not only the walk's window.
         if author == self.me() && self.own_behind {
             row.floor = 1;
+            #[cfg(feature = "authority-candidate")]
+            {
+                row.parked_before = None;
+                row.adopted_through = None;
+                row.suffix_covered = None;
+            }
         }
         if old.is_none() {
             // The walk reads its own positions once, here; below the floor nothing is owed, and
             // a need below it that is already met is found so by the answer check.
-            for seq in row.floor.max(1)..=size {
+            for seq in row.scheduling_floor().max(1)..=size {
                 if row.proof.contains(seq) {
                     row.position(self, read, &author, seq, true)?;
                 }
@@ -566,7 +642,10 @@ impl ChannelState {
             // so each package position is read by `HeldAuthor::position`, its body from its
             // stored payload, never from the runs above.
             for seq in row.control_positions.clone() {
-                if (seq < row.floor || seq > size) && row.proof.contains(seq) {
+                if (seq < row.floor || seq > size)
+                    && row.adopted_through().is_none_or(|cut| seq > cut)
+                    && row.proof.contains(seq)
+                {
                     row.position(self, read, &author, seq, true)?;
                 }
             }

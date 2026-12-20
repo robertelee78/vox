@@ -76,6 +76,7 @@ impl Node {
                     let changed = authorization
                         || previous.is_some_and(|old| {
                             old.governance_revision != room.governance_revision
+                                || old.own_controls != room.own_controls
                                 || old.key_generations != room.key_generations
                                 || old.key_packages_pending && !room.key_packages_pending
                                 || old.received_key_generations != room.received_key_generations
@@ -417,7 +418,7 @@ async fn send_answer(
                 && (snapshot.generation() != generation
                     || deadline.is_some_and(|d| (private.evidence.clock)() >= d)))
             || pin.as_ref().is_some_and(|pin| !pin.valid())
-            || history_stream::authorization_generation(&store, private.node, id, instance, epoch)?
+            || history_stream::transfer_generation(&store, private.node, id, instance, epoch)?
                 != binding
         {
             return Err(refused());
@@ -472,7 +473,11 @@ pub(crate) async fn admit(c: &Connection, evidence: Evidence) -> Result<()> {
         .map_err(|_| Error::Profile("room evidence admission worker stopped"))??;
     fence::published(c.node, c.room);
     c.frontier.wake();
-    if matches!(subject, Subject::AuthorityFor { .. }) {
+    if matches!(
+        subject,
+        Subject::AuthorityFor { .. } | Subject::Authority(_)
+    ) || matches!(subject, Subject::Sender { recipient, .. } if recipient == c.node)
+    {
         local
             .evidence
             .events

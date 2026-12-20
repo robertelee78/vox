@@ -356,8 +356,15 @@ pub struct VerifiedAuthority {
     pub(crate) basis: Digest32,
     pub(crate) memberships: BTreeMap<Digest32, super::authority_value::Membership>,
     pub(crate) lookups: BTreeMap<(Digest32, Subject), Option<Value>>,
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) deadline: u64,
 }
 impl VerifiedAuthority {
+    #[cfg(feature = "authority-candidate")]
+    /// First expiry affecting this independently verified authority, or zero.
+    pub(crate) fn valid_until(&self) -> u64 {
+        self.deadline
+    }
     /// Stable statement identity.
     pub fn id(&self) -> Digest32 {
         self.id
@@ -733,6 +740,8 @@ impl IndependentAuthority {
             statement: s.clone(),
             id: s.id()?,
             basis: self.basis,
+            #[cfg(feature = "authority-candidate")]
+            deadline: self.valid_until,
             lookups: BTreeMap::new(),
             memberships: candidate
                 .statement

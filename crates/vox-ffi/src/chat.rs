@@ -12,7 +12,8 @@ use vox_core::node::link::b32_encode;
 
 use crate::client::{
     fenced_thread_window, footers_of, offer_info, rendered, room_read_fence, roster_of, shown_name,
-    shown_names, thread_root_row, Member, MessageFooters, OfferInfo, RoomMessage,
+    shown_names, thread_root_row, FfiHistoryDemandStatus, Member, MessageFooters, OfferInfo,
+    RoomMessage,
 };
 use crate::{digest, failed, input_fingerprint, VoxError, VoxNode};
 
@@ -66,6 +67,92 @@ fn names_and_me(
 
 #[uniffi::export]
 impl VoxNode {
+    /// Request or inspect one bounded history operation for the exact saved room.
+    pub async fn room_history_demand(
+        &self,
+        room: String,
+        instance: Vec<u8>,
+        action: String,
+        before: Option<String>,
+        request: Option<Vec<u8>>,
+    ) -> Result<FfiHistoryDemandStatus, VoxError> {
+        use vox_core::node::api::{HistoryDemandAction as Action, HistoryDemandPhase as Phase};
+        use vox_core::node::ipc::{Frame, Request};
+        let channel_id = digest(&room, "room id")?;
+        let instance: [u8; 16] = instance
+            .try_into()
+            .map_err(|_| failed("The saved room identity must contain exactly 16 bytes."))?;
+        let request: Option<[u8; 16]> = request
+            .map(|value| {
+                value
+                    .try_into()
+                    .map_err(|_| failed("The history request must contain exactly 16 bytes."))
+            })
+            .transpose()?;
+        let action = match action.as_str() {
+            "newest" if request.is_none() && before.is_none() => Action::Newest,
+            "older" if request.is_none() => Action::Older {
+                before: digest(
+                    before
+                        .as_deref()
+                        .ok_or_else(|| failed("Older history requires its displayed entry."))?,
+                    "entry",
+                )?,
+            },
+            "status" if request.is_none() && before.is_none() => Action::Status,
+            "resume" if before.is_none() => Action::Resume {
+                request: request.ok_or_else(|| failed("Resume requires the saved request."))?,
+            },
+            "cancel" if before.is_none() => Action::Cancel {
+                request: request.ok_or_else(|| failed("Cancel requires the saved request."))?,
+            },
+            _ => return Err(failed("The history action or its arguments are invalid.")),
+        };
+        let node = self.node()?;
+        self.on_node(async move {
+            let mut c =
+                vox_core::node::ipc::in_process(&node).map_err(|e| failed(e.to_string()))?;
+            match crate::client::ask(
+                &mut c,
+                &Request::HistoryDemand {
+                    channel_id,
+                    instance,
+                    action,
+                },
+            )
+            .await?
+            {
+                Frame::HistoryDemand { status }
+                    if status.room == channel_id && status.instance == instance =>
+                {
+                    let phase = match status.phase {
+                        Phase::Idle => "idle",
+                        Phase::Cached => "cached",
+                        Phase::Preparing => "preparing",
+                        Phase::Pending => "pending",
+                        Phase::More => "more",
+                        Phase::Paused => "paused",
+                        Phase::Unavailable => "unavailable",
+                        Phase::Complete => "complete",
+                        Phase::Cancelled => "cancelled",
+                        Phase::Busy => "busy",
+                    };
+                    Ok(FfiHistoryDemandStatus {
+                        room: b32_encode(&channel_id),
+                        instance: instance.to_vec(),
+                        request: status.request.map(|id| id.to_vec()),
+                        phase: phase.into(),
+                        detail: status.detail,
+                        remaining: status.remaining as u64,
+                        offset: status.offset,
+                    })
+                }
+                other => Err(crate::client::unexpected(&other)),
+            }
+        })
+        .await
+    }
+
     /// Read one page of `room`, newest when `before` is absent, as [`Self::read_page`] reads it,
     /// each message rendered as the daemon client renders it, its author named by this node's
     /// keyring.

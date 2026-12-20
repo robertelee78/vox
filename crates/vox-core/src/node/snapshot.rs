@@ -52,6 +52,8 @@ pub struct OpenRoomSnap {
     pub member_consent: Vec<Digest32>,
     /// Checked governance revision for selected-page refresh.
     pub governance_revision: u64,
+    /// The local timeline does not cover all older messages.
+    pub older_messages_not_loaded: bool,
     /// The other members that consent to this identity reading them here, in fingerprint order:
     /// the inbound half of `member_consent`, so a client can show who trusts this node (ADR-028 L-4).
     pub consenting: Vec<Digest32>,
@@ -200,6 +202,7 @@ impl NodeSnapshot {
                     members: d.members.clone(),
                     member_consent: d.member_consent.clone(),
                     governance_revision: d.governance_revision,
+                    older_messages_not_loaded: d.older_messages_not_loaded,
                     consenting: d.consenting.clone(),
                     withdrawn: d.withdrawn.clone(),
                     equivocations: d.equivocations.clone(),
@@ -272,7 +275,7 @@ impl NodeSnapshot {
         }
         e.array(self.open.len());
         for o in &self.open {
-            e.array(18)
+            e.array(18 + usize::from(o.older_messages_not_loaded))
                 .bytes(&o.channel_id)
                 .text(o.name.as_deref().unwrap_or_default());
             digests(&mut e, &o.members);
@@ -307,6 +310,9 @@ impl NodeSnapshot {
                 e.uint(seconds);
             }
             e.uint(o.display_revision).bytes(&o.session_revision);
+            if o.older_messages_not_loaded {
+                e.uint(1);
+            }
         }
         // The keyring's rows, its drive entries, then its state: 0 being applied, 1 known,
         // 2 suspended (trust storage failed), 3 not answered. Rows only for a known keyring.
@@ -397,7 +403,7 @@ impl NodeSnapshot {
         let mut open = Vec::new();
         for _ in 0..d.array().map_err(bad("ipc snapshot open rooms"))? {
             let fields = d.array().map_err(bad("ipc snapshot open room"))?;
-            if fields != 18 {
+            if !matches!(fields, 18 | 19) {
                 return Err(Error::MalformedIpc("ipc snapshot open room"));
             }
             let channel_id = digest(&mut d)?;
@@ -449,8 +455,13 @@ impl NodeSnapshot {
                 _ => return Err(Error::MalformedIpc("ipc snapshot local step retention")),
             };
             let display_revision = d.uint().map_err(bad("ipc snapshot display revision"))?;
+            let older_messages_not_loaded = fields == 19;
             let session_revision = digest(&mut d)?;
+            if older_messages_not_loaded && d.uint().map_err(bad("ipc older history gap"))? != 1 {
+                return Err(Error::MalformedIpc("ipc older history gap"));
+            }
             open.push(OpenRoomSnap {
+                older_messages_not_loaded,
                 channel_id,
                 display_revision,
                 session_revision,

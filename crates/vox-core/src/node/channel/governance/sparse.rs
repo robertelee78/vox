@@ -851,10 +851,16 @@ impl SparseValidation {
             // usable, so a withheld termination keeps this entry pending, never accepted.
             let own_parent = self.parent == 0 && entry.skeleton.seq > 1;
             if !input.control_sources_complete(&parent.head_id(), through)? {
-                return Ok(SparseValidationStep::ControlPrefixPending {
-                    head: parent.head_id(),
-                    through,
-                });
+                #[cfg(feature = "authority-candidate")]
+                let current = input.current_parent(entry, parent)?;
+                #[cfg(not(feature = "authority-candidate"))]
+                let current = false;
+                if !current {
+                    return Ok(SparseValidationStep::ControlPrefixPending {
+                        head: parent.head_id(),
+                        through,
+                    });
+                }
             }
             // A termination in that prefix is now recorded: a later position is the
             // author's fault, refused here rather than at publication.
@@ -945,23 +951,27 @@ impl SparseValidation {
                 // must belong to this node's consistency-accepted author commitment. This
                 // also rejects a malformed context hidden in an omitted content leaf.
                 // Each such fact is checked once: the same coordinate as the entry's own is
-                // checked by the identical call in the context phase below, and a published
-                // parent's frontier (`check_published`: its own pre-context, joined with
-                // itself for a control) was checked by that parent's own admission here; the
-                // later endpoint's source prefix covers the lower one's. A coordinate naming a
-                // proved splitter (rule F3) is checked here whatever its parent, for its
-                // deferral.
+                // checked by the identical call in the context phase below. Without current
+                // witnesses a published parent's already-validated frontier can rely on the
+                // later endpoint's complete source prefix. A current witness discharges only
+                // its exact coordinate, so it cannot establish that earlier endpoint. A
+                // coordinate naming a proved splitter (rule F3) is checked here whatever its
+                // parent, for its deferral.
                 let same = pre
                     .coordinates
                     .binary_search_by_key(&earlier.author, |coordinate| coordinate.author)
                     .is_ok_and(|at| pre.coordinates[at].seq == earlier.seq);
-                if !(same || matches!(parent, SparseParent::Published { .. }))
+                // A current witness for the later coordinate does not cover an earlier
+                // coordinate merely because both appear in the same published prefix.
+                if (!same
+                    && (!matches!(parent, SparseParent::Published { .. })
+                        || cfg!(feature = "authority-candidate")))
                     || splits.reaching(&earlier.author, earlier.seq).is_some()
                 {
                     if !budget.take_control_lookup() {
                         return Ok(SparseValidationStep::Yielded);
                     }
-                    match validate_control_coordinate(input, &pre, earlier)? {
+                    match validate_control_coordinate(input, entry, &pre, earlier)? {
                         Some(
                             SparseValidationStep::Mismatch(reference)
                             | SparseValidationStep::MissingControl(reference),
@@ -990,7 +1000,7 @@ impl SparseValidation {
             if !budget.take_control_lookup() {
                 return Ok(SparseValidationStep::Yielded);
             }
-            match validate_control_coordinate(input, &pre, coordinate)? {
+            match validate_control_coordinate(input, entry, &pre, coordinate)? {
                 // Rule F3: not this node's accepted control, naming a proved splitter at or
                 // after its boundary: no early return here (sec-5 condition 2).
                 Some(
@@ -1057,14 +1067,20 @@ fn defer(deferred: &mut Vec<Deferred>, reference: &EntryReference, underclaim: b
     }
 }
 
+#[cfg_attr(not(feature = "authority-candidate"), allow(unused_variables))]
 fn validate_control_coordinate(
     input: &entry_store::Read<'_>,
+    entry: &Entry,
     context: &ControlContext,
     coordinate: &EntryReference,
 ) -> Result<Option<SparseValidationStep>> {
     let Some((head, control)) =
         input.history_validated_header(&coordinate.author, coordinate.seq)?
     else {
+        #[cfg(feature = "authority-candidate")]
+        if input.current_dependency(entry, coordinate)? {
+            return Ok(None);
+        }
         return Ok(Some(SparseValidationStep::MissingControl(
             coordinate.clone(),
         )));
@@ -1082,6 +1098,10 @@ fn validate_control_coordinate(
         return Err(Error::MalformedBundle(
             "signed context coordinate is not the exact validated control",
         ));
+    }
+    #[cfg(feature = "authority-candidate")]
+    if input.current_dependency(entry, coordinate)? {
+        return Ok(None);
     }
     if !input.control_sources_complete(&head, coordinate.seq)? {
         return Ok(Some(SparseValidationStep::ControlPrefixPending {

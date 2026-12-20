@@ -14,7 +14,7 @@ use super::{entry_store, ChannelState, Store};
 use crate::atrest::sek::WeakSek;
 use crate::cbor::{Decoder, Encoder};
 use crate::error::{Error, Result};
-use crate::hash::{sha256, Digest32};
+use crate::hash::{sha256, sha256_concat, Digest32};
 use crate::node::fence_post::{
     Evidence, Manifest, Subject, MAX_BYTES, MAX_MANIFEST_BYTES, PAGE_BYTES,
 };
@@ -85,7 +85,7 @@ fn foreign(subject: Subject, me: Digest32) -> bool {
     }
 }
 
-trait Records {
+pub(super) trait Records {
     fn record(&self, key: &Key, limit: usize) -> Result<Option<Zeroizing<Vec<u8>>>>;
 }
 impl Records for entry_store::Read<'_> {
@@ -93,6 +93,18 @@ impl Records for entry_store::Read<'_> {
         self.fence_record(key, limit)
     }
 }
+impl Records for entry_store::View<'_, '_> {
+    fn record(&self, key: &Key, limit: usize) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.fence_record(key, limit)
+    }
+}
+
+pub(super) fn active(read: &impl Records, subject: Subject, id: Digest32) -> Result<bool> {
+    Ok(Slot::load(read, subject)?
+        .and_then(|slot| slot.current)
+        .is_some_and(|hold| hold.serve && hold.id == id))
+}
+
 impl Records for entry_store::Write<'_, '_> {
     fn record(&self, key: &Key, limit: usize) -> Result<Option<Zeroizing<Vec<u8>>>> {
         self.fence_record(key, limit)
@@ -270,6 +282,23 @@ impl Slot {
             None => {
                 e.array(0);
             }
+        }
+        let previous = Self::load(write, self.subject)?;
+        let held = |slot: &Self| slot.current.as_ref().filter(|h| h.serve).map(|h| h.id);
+        if previous.as_ref().and_then(held) != held(self) {
+            let key = subject_key(self.subject);
+            if let Subject::AuthorityFor { recipient, .. } = self.subject {
+                let stamp = super::current::inventory_slot(&recipient);
+                let prior = write.fence_record(&stamp, 32)?.unwrap_or_default();
+                let next = sha256_concat(&[
+                    b"vox/issuer-selection/v1",
+                    &prior,
+                    &key,
+                    &held(self).unwrap_or_default(),
+                ]);
+                write.fence_replace(stamp, Some(&next))?;
+            }
+            write.current_service_changed(&key)?;
         }
         write.fence_replace(subject_key(self.subject), Some(&e.finish()))
     }
@@ -469,7 +498,7 @@ impl ChannelState {
     pub(crate) fn fence_carrier(&self, store: &Store) -> Result<bool> {
         self.is_admin(store, &self.me(), crate::time::Ms(self.now_hint))
     }
-    fn fence_write<T>(
+    pub(super) fn fence_write<T>(
         &self,
         store: &Store,
         operation: impl FnOnce(&mut entry_store::Write<'_, '_>, &mut Pins) -> Result<T>,
@@ -496,8 +525,14 @@ impl ChannelState {
         if write.unchanged(segments) {
             return Ok(result);
         }
+        let before = write.fence_revision();
         write.seal()?;
-        batch.commit()?;
+        let after = write.fence_revision();
+        if let Some(resource) = self.history_read_resource() {
+            resource.commit_evidence(batch, before, after)?;
+        } else {
+            batch.commit()?;
+        }
         Ok(result)
     }
     pub(crate) fn fence_summary(

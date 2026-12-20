@@ -229,6 +229,8 @@ pub struct Room {
     pub waiting: String,
     /// Since when it waits for that, unix milliseconds; 0 when it has not said.
     pub waiting_since_ms: u64,
+    /// A verified current view has parked older messages for explicit retrieval.
+    pub older_messages_not_loaded: bool,
 }
 
 /// One rendered message.
@@ -509,10 +511,23 @@ impl VoxNode {
     #[must_use]
     pub fn rooms(&self) -> Vec<Room> {
         self.node()
-            .map(|node| node.view().channels)
+            .map(|node| {
+                let view = node.view();
+                view.channels
+                    .into_iter()
+                    .map(|c| {
+                        let older_messages_not_loaded = view
+                            .open_channels
+                            .iter()
+                            .find(|detail| detail.channel_id == c.channel_id)
+                            .is_some_and(|detail| detail.older_messages_not_loaded);
+                        (c, older_messages_not_loaded)
+                    })
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default()
             .into_iter()
-            .map(|c| Room {
+            .map(|(c, older_messages_not_loaded)| Room {
                 id: b32_encode(&c.channel_id),
                 name: c.name.unwrap_or_default(),
                 open: c.open,
@@ -523,6 +538,7 @@ impl VoxNode {
                     .map(|(what, _)| what.clone())
                     .unwrap_or_default(),
                 waiting_since_ms: c.waiting.as_ref().map_or(0, |(_, since)| *since),
+                older_messages_not_loaded,
             })
             .collect()
     }

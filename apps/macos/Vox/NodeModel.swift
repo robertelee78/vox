@@ -64,6 +64,8 @@ final class NodeModel: ObservableObject {
         var new = 0
         var coordination = 0
         var unreadScanLimited = false
+        /// Nil until the node's room status has been observed.
+        var olderMessagesNotLoaded: Bool? = nil
         /// Approvals and questions waiting on this node in Sessions it may drive here (ADR-029
         /// CL-2).
         var waiting = 0
@@ -95,6 +97,8 @@ final class NodeModel: ObservableObject {
             if urgent > 0 { parts.append("\(urgent) urgent") }
             if new > 0 { parts.append("\(new) new") }
             if coordination > 0 { parts.append("\(coordination) coordination") }
+            if olderMessagesNotLoaded == true { parts.append("Older messages not loaded") }
+            if open && olderMessagesNotLoaded == nil { parts.append("History availability unknown") }
             return parts.isEmpty ? "nothing unread" : parts.joined(separator: ", ")
         }
     }
@@ -2247,6 +2251,31 @@ final class NodeModel: ObservableObject {
         scheduleUnread(room)
     }
 
+    private var roomGapObservation = UUID()
+
+    /// Read the explicit gap state without holding up the room list or foreground startup.
+    private func refreshRoomGaps() async {
+        let token = UUID(), epoch = nodeObservationEpoch
+        roomGapObservation = token
+        do {
+            let json = try await client.status()
+            guard let data = json.data(using: .utf8),
+                  let report = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rows = report["rooms"] as? [[String: Any]] else { return }
+            guard roomGapObservation == token, nodeObservationEpoch == epoch, !Task.isCancelled else { return }
+            let gaps = Dictionary(rows.compactMap { row -> (String, Bool)? in
+                guard let id = row["id"] as? String,
+                      let gap = row["older_messages_not_loaded"] as? Bool else { return nil }
+                return (id, gap)
+            }, uniquingKeysWith: { _, latest in latest })
+            for index in rooms.indices where rooms[index].open {
+                rooms[index].olderMessagesNotLoaded = gaps[rooms[index].id]
+            }
+        } catch {
+            // Retain the last observation; a status failure does not discard cached rows.
+        }
+    }
+
     /// The rooms, the keyring, the nodes on this Mac and the peers, read again.
     @discardableResult
     func refresh(restartObservation: Bool = true) async -> Bool {
@@ -2269,6 +2298,7 @@ final class NodeModel: ObservableObject {
                     room.new = held.new
                     room.coordination = held.coordination
                     room.unreadScanLimited = held.unreadScanLimited
+                    room.olderMessagesNotLoaded = held.olderMessagesNotLoaded
                     room.waiting = held.waiting
                     room.offered = held.offered
                     room.offerSaid = held.offerSaid
@@ -2277,6 +2307,7 @@ final class NodeModel: ObservableObject {
                 return room
             }
             if now != rooms { rooms = now }
+            Task { await refreshRoomGaps() }
             for room in now where room.open {
                 await readLast(room.id)
                 guard epoch == nodeObservationEpoch, !Task.isCancelled else { return false }

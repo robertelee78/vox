@@ -165,6 +165,8 @@ enum Native {
         ring: Arc<tokio::sync::Mutex<crate::node::prekeys::PrekeyRing>>,
         trusted: BTreeSet<Digest32>,
         eligible: bool,
+        #[cfg(feature = "authority-candidate")]
+        current: Option<Box<super::current::Grant>>,
     },
     Respond {
         initial: Box<crate::pairwise::InitialMessage>,
@@ -218,6 +220,10 @@ struct Receiver {
     count: usize,
     normal: Result<receiver_overlay::Stamp>,
     drive_stamp: receiver_overlay::Stamp,
+    #[cfg(feature = "authority-candidate")]
+    current: Option<Box<super::current::Grant>>,
+    #[cfg(feature = "authority-candidate")]
+    current_after_grant: bool,
 }
 
 enum Delta {
@@ -321,6 +327,62 @@ pub(crate) struct Completed {
 }
 
 impl ChannelState {
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn current_packages_changed(
+        &mut self,
+        store: &Store,
+        author: &Digest32,
+    ) -> Result<()> {
+        let read = self.entries.read(store, &self.sek, &self.channel_id)?;
+        let now = crate::time::Ms(self.now_hint);
+        let locator = if let Some(grant) = read.current_grant(author, now)? {
+            if let Some(seq) = grant.grant.seq.checked_sub(1).filter(|seq| *seq != 0) {
+                if let Some(header) = read.history_position_header(author, seq)? {
+                    if let Some(entry) = read.history_entry(&header.entry_hash())? {
+                        if read.current_body(&entry, now)?.as_ref() == Some(&grant) {
+                            read.log_id(&entry.entry_hash())?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.key_packages.retry_current(author, locator)?;
+        self.receivers_blocked = None;
+        self.origins_blocked = None;
+        Ok(())
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn current_package(
+        &self,
+        store: &Store,
+        entry: &Entry,
+    ) -> Result<Option<Box<super::current::Grant>>> {
+        if matches!(
+            self.content_eligibility(store, entry)?,
+            governance::ContentEligibility::Ineligible
+        ) || matches!(
+            self.recipient_body_eligibility(store, &self.me(), entry)?,
+            governance::ContentEligibility::Ineligible
+        ) {
+            return Ok(None);
+        }
+        self.entries
+            .read(store, &self.sek, &self.channel_id)?
+            .current_body(entry, crate::time::Ms(self.now_hint))
+            .map(|grant| grant.map(Box::new))
+    }
+
     pub(crate) fn prepare_pending_package(
         &mut self,
         store: &Arc<Store>,
@@ -418,6 +480,8 @@ impl ChannelState {
                 // past lacks its cut is old key material, whichever peer relayed it.
                 // A version-1 package was sealed under the policy that released older history:
                 // it is never opened, so no prekey is spent on it and nothing installs.
+                #[cfg(feature = "authority-candidate")]
+                let mut current = None;
                 let eligible = if !pending.package.opens() {
                     false
                 } else if self.own_history_behind() {
@@ -437,12 +501,32 @@ impl ChannelState {
                                 governance::ContentEligibility::Eligible => true,
                                 governance::ContentEligibility::Ineligible => false,
                                 governance::ContentEligibility::Refreshing => {
+                                    #[cfg(feature = "authority-candidate")]
+                                    {
+                                        current = self.current_package(store, &entry)?;
+                                        if current.is_some() {
+                                            true
+                                        } else {
+                                            return Err(Error::Profile(governance::REFRESHING));
+                                        }
+                                    }
+                                    #[cfg(not(feature = "authority-candidate"))]
                                     return Err(Error::Profile(governance::REFRESHING));
                                 }
                             }
                         }
                         governance::ContentEligibility::Ineligible => false,
                         governance::ContentEligibility::Refreshing => {
+                            #[cfg(feature = "authority-candidate")]
+                            {
+                                current = self.current_package(store, &entry)?;
+                                if current.is_some() {
+                                    true
+                                } else {
+                                    return Err(Error::Profile(governance::REFRESHING));
+                                }
+                            }
+                            #[cfg(not(feature = "authority-candidate"))]
                             return Err(Error::Profile(governance::REFRESHING));
                         }
                     }
@@ -453,6 +537,8 @@ impl ChannelState {
                     ring,
                     trusted,
                     eligible,
+                    #[cfg(feature = "authority-candidate")]
+                    current,
                 }
             }
             Work::Respond {
@@ -593,6 +679,10 @@ impl ChannelState {
             probe && std::env::var("VOX_TEST_FWD_MUTANT").as_deref() != Ok("direct-accepted");
         let selected = (|| {
             let Some(skdm) = skdm else { return Ok(None) };
+            #[cfg(feature = "authority-candidate")]
+            let mut current = None;
+            #[cfg(feature = "authority-candidate")]
+            let mut current_after_grant = false;
             if !key_boundary_off("package-open")
                 && self.is_member_removed(store, &skdm.body.author_id)?
             {
@@ -656,6 +746,14 @@ impl ChannelState {
                             return Err(Error::StreamRefused("key-package author is not eligible"));
                         }
                         governance::ContentEligibility::Refreshing => {
+                            #[cfg(feature = "authority-candidate")]
+                            {
+                                current = self.current_package(store, &entry)?;
+                                if current.is_none() {
+                                    return Err(Error::Profile(governance::REFRESHING));
+                                }
+                            }
+                            #[cfg(not(feature = "authority-candidate"))]
                             return Err(Error::Profile(governance::REFRESHING));
                         }
                     }
@@ -668,9 +766,40 @@ impl ChannelState {
                             ));
                         }
                         governance::ContentEligibility::Refreshing => {
+                            #[cfg(feature = "authority-candidate")]
+                            {
+                                current = self.current_package(store, &entry)?;
+                                if current.is_none() {
+                                    return Err(Error::Profile(governance::REFRESHING));
+                                }
+                            }
+                            #[cfg(not(feature = "authority-candidate"))]
                             return Err(Error::Profile(governance::REFRESHING));
                         }
                     }
+                }
+                #[cfg(feature = "authority-candidate")]
+                if let Some(grant) = &current {
+                    current_after_grant = entry.skeleton.seq > grant.grant.seq;
+                }
+            }
+            #[cfg(feature = "authority-candidate")]
+            if let Some(grant) = &current {
+                let body = &skdm.body;
+                if drive
+                    || body.channel_id != self.channel_id
+                    || body.epoch != grant.epoch
+                    || body.author_id != grant.sender
+                    || grant.recipient != self.me()
+                    || body.chain_id != grant.generation
+                    || body.iteration > u64::from(grant.iteration)
+                    || (body.chain_id, body.iteration) < (grant.floor.0, u64::from(grant.floor.1))
+                    || (!current_after_grant
+                        && crate::governance::membership::skdm_ref(&skdm) != grant.skdm_ref)
+                {
+                    return Err(Error::StreamRefused(
+                        "key package differs from current grant",
+                    ));
                 }
             }
             self.require_legacy_current(store)?;
@@ -698,6 +827,10 @@ impl ChannelState {
                     self.receiver_persistence.next_normal()
                 },
                 drive_stamp: self.receiver_persistence.drive(),
+                #[cfg(feature = "authority-candidate")]
+                current,
+                #[cfg(feature = "authority-candidate")]
+                current_after_grant,
             }))
         })();
         let selected = match selected {
@@ -828,6 +961,8 @@ impl Prepared {
                 if let Some(generation) = pending.removal_generation {
                     governance::check_removal_generation(store, sek, &pending.room, generation)?;
                 }
+                #[cfg(feature = "authority-candidate")]
+                let room = pending.room;
                 match native {
                     Native::Select {
                         mut queue,
@@ -854,7 +989,17 @@ impl Prepared {
                                             .get(&entry.skeleton.author_id)
                                             .copied()
                                             .unwrap_or(0)
-                                        || read.history_effect_finished(&entry.entry_hash())?))
+                                        || read.history_effect_finished(&entry.entry_hash())?
+                                        || {
+                                            #[cfg(feature = "authority-candidate")]
+                                            {
+                                                read.current_body(entry, now)?.is_some()
+                                            }
+                                            #[cfg(not(feature = "authority-candidate"))]
+                                            {
+                                                false
+                                            }
+                                        }))
                             },
                             (pending.root, pending.now, pending.membership),
                         )?;
@@ -886,7 +1031,17 @@ impl Prepared {
                         ring,
                         trusted,
                         eligible,
+                        #[cfg(feature = "authority-candidate")]
+                        current,
                     } => {
+                        #[cfg(feature = "authority-candidate")]
+                        if let Some(grant) = current.as_deref() {
+                            let index = entry_store::EntryIndex::default();
+                            let read = index.read(store, sek, &room)?;
+                            if read.current_grant(&pending.author, now)?.as_ref() != Some(grant) {
+                                return Err(Error::Profile(governance::REFRESHING));
+                            }
+                        }
                         poison = true;
                         let locator = (pending.author, pending.log_id);
                         let skdm = if !eligible {
@@ -1082,6 +1237,14 @@ impl Prepared {
                             receipt.floor_wait = receipt.floor_baseline;
                             return Ok(Saved::Installed(receipt));
                         };
+                        #[cfg(feature = "authority-candidate")]
+                        if let Some(grant) = selected.current.as_deref() {
+                            let index = entry_store::EntryIndex::default();
+                            let read = index.read(store, sek, &pending.room)?;
+                            if read.current_grant(&grant.sender, now)?.as_ref() != Some(grant) {
+                                return Err(Error::Profile(governance::REFRESHING));
+                            }
+                        }
                         let mut restored_drive = false;
                         if receipt.drive
                             && selected.skdm.body.iteration
@@ -1274,6 +1437,18 @@ impl Prepared {
                                 &pending.room,
                                 generation,
                             )?;
+                        }
+                        #[cfg(feature = "authority-candidate")]
+                        if let Some(grant) = selected.current.as_deref() {
+                            let index = entry_store::EntryIndex::default();
+                            let view = index.in_batch(&batch, sek, &pending.room)?;
+                            if view.current_grant(&grant.sender, now)?.as_ref() != Some(grant)
+                                || (!selected.current_after_grant
+                                    && crate::governance::membership::skdm_ref(&selected.skdm)
+                                        != grant.skdm_ref)
+                            {
+                                return Err(Error::Profile(governance::REFRESHING));
+                            }
                         }
                         poison = true;
                         let slot = (selected.skdm.body.author_id, candidate.chain_id());

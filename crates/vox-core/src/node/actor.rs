@@ -469,11 +469,28 @@ fn detail_of(
     let (frozen, refused_below_checkpoint) = ch.fork_watch();
     let publication = ch.display_publication(store)?;
     let display_stamp = publication.display_stamp;
-    let display_revision =
-        match prev.filter(|p| ch.display_is_current(&p.display_stamp, &display_stamp)) {
-            Some(p) => p.display_revision,
-            None => sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        };
+    #[cfg(feature = "authority-candidate")]
+    let (older_messages_not_loaded, own_controls) = ch
+        .room_snapshot()
+        .current()
+        .and_then(|snapshot| {
+            let history = snapshot.history()?;
+            let controls = history
+                .author(&ch.me())
+                .and_then(|row| row.committed.as_ref())
+                .map(|head| head.root.controls);
+            Some((history.older_messages_not_loaded(), controls))
+        })
+        .unwrap_or_default();
+    #[cfg(not(feature = "authority-candidate"))]
+    let older_messages_not_loaded = false;
+    let display_revision = match prev.filter(|p| {
+        p.older_messages_not_loaded == older_messages_not_loaded
+            && ch.display_is_current(&p.display_stamp, &display_stamp)
+    }) {
+        Some(p) => p.display_revision,
+        None => sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    };
     let read_summary_stamp = publication.read_summary_stamp;
     let (read_by, held) = match prev.filter(|p| {
         ch.display_is_current(&p.display_stamp, &display_stamp)
@@ -509,6 +526,15 @@ fn detail_of(
     let same_trust = prev.filter(|p| {
         p.governance_revision == governance_revision && p.members == members && p.epoch == epoch
     });
+    #[cfg(feature = "authority-candidate")]
+    let same_trust = if store
+        .get_meta_prefix::<32>(&crate::node::channel::current::basis_key(&ch.channel_id()))?
+        .is_some()
+    {
+        None
+    } else {
+        same_trust
+    };
     let (trusted_by, member_consent, consenting, withdrawn, offer_bases) = match same_trust {
         Some(p) => (
             p.trusted_by.clone(),
@@ -636,6 +662,9 @@ fn detail_of(
         held_through,
         holds_through,
         feed_coverage,
+        older_messages_not_loaded,
+        #[cfg(feature = "authority-candidate")]
+        own_controls,
         // The authors this node can answer for now; a refreshing author is named in each
         // listing's revision rather than holding the whole room's detail back (ADR-037 R4).
         drive_from,
@@ -892,6 +921,8 @@ fn net_event_name(e: &NetEvent) -> &'static str {
         NetEvent::FencePublicationFinished { .. } => "publishing room evidence",
         #[cfg(feature = "authority-candidate")]
         NetEvent::FenceReceived { .. } => "refreshing evidence after verified transfer",
+        #[cfg(feature = "authority-candidate")]
+        NetEvent::CurrentAccessChanged { .. } => "resuming current room reads",
         NetEvent::OwnRecoveryRoomReady { .. } => "resuming own recovery after room release",
         NetEvent::SkdmRefused { .. } => "re-owing a key the recipient did not take",
         NetEvent::PublishDone { .. } => "filing what a board said to a publish",
@@ -1334,6 +1365,10 @@ enum NetEvent {
     },
     #[cfg(feature = "authority-candidate")]
     FenceReceived {
+        room: Digest32,
+    },
+    #[cfg(feature = "authority-candidate")]
+    CurrentAccessChanged {
         room: Digest32,
     },
     PrivateReleaseDue {
@@ -13406,6 +13441,17 @@ impl Node {
                     self.drive_fence_publication();
                 }
             }
+            #[cfg(feature = "authority-candidate")]
+            NetEvent::CurrentAccessChanged { room } => {
+                if self.channels.contains_key(&room) {
+                    self.history_frontier.current_access_changed(room);
+                    self.history_frontier.advanced(room, true, true);
+                    self.status_reads.remove(&room);
+                    self.fresh_details.remove(&room);
+                    self.governance_work.wake_room(room);
+                    self.key_package_rooms.entry(room).or_insert(false);
+                }
+            }
             NetEvent::PrivateLoopPage(page) => {
                 self.private_loop_page(*page).await;
             }
@@ -21803,6 +21849,7 @@ impl Node {
                 log_entries: summary.map_or(0, |c| c.log_entries),
                 own_feed_through: room.own_feed_through,
                 history_waits: self.history_frontier.history_waits(&room.channel_id),
+                older_messages_not_loaded: room.older_messages_not_loaded,
                 members,
             });
         }

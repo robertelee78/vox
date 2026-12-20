@@ -54,6 +54,7 @@ pub(crate) struct TransferTotals {
 #[derive(Default)]
 struct RoomNews {
     credentials: u64,
+    awaiting_branch: bool,
     local: u64,
     remote: u64,
     status: TransferStatus,
@@ -157,6 +158,21 @@ pub(crate) fn changed(node: Digest32, room: Digest32) {
     }
 }
 
+pub(super) fn branch_ready(node: Digest32, room: Digest32) {
+    let links = lock(&LINKS);
+    for registered in links.values().filter(|registered| registered.node == node) {
+        let mut rooms = lock(&registered.link.rooms);
+        let Some(news) = rooms.get_mut(&room) else {
+            continue;
+        };
+        if std::mem::take(&mut news.awaiting_branch) {
+            news.credentials = news.credentials.saturating_add(1);
+            drop(rooms);
+            registered.link.changed.send_replace(());
+        }
+    }
+}
+
 /// Admit the connection's first inbound probe only. Actor membership/room gates run first.
 pub(crate) fn probe_received(node: Digest32, conn: &Arc<VoxConnection>) -> bool {
     let link = link(node, conn);
@@ -193,7 +209,7 @@ pub(crate) fn announced(
 }
 
 pub(crate) fn binding(room: &ChannelState, store: &Store) -> Result<Digest32> {
-    super::authorization_generation(
+    super::transfer_generation(
         store,
         room.me(),
         room.channel_id(),
@@ -491,8 +507,12 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         news.status.support = Some(true);
         (news.credentials, news.local.max(1), news.remote)
     };
+    let at = (credentials, local, remote);
+    if asking.blocked == Some(at) {
+        return Ok(false);
+    }
+    asking.blocked = None;
     if asking.told < local {
-        asking.told = local;
         let _changed = Changed(Arc::clone(&link));
         let ask = Ask {
             room: c.room,
@@ -506,13 +526,9 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                 "room evidence announcement unavailable",
             ));
         }
+        asking.told = local;
         return Ok(true);
     }
-    let at = (credentials, local, remote);
-    if asking.blocked == Some(at) {
-        return Ok(false);
-    }
-    asking.blocked = None;
     // Finish the old pass before acknowledging newer publications. Otherwise
     // a late announcement for an already visited subject is silently lost.
     if asking.pass != Some(at) && asking.active.is_none() && asking.next >= asking.subjects.len() {
@@ -599,7 +615,15 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                 })
                 .await?;
             if let Some(evidence) = evidence {
-                crate::node::actor::fence_admission::admit(c, evidence).await?;
+                // Arm before the verifier takes its snapshots, so a head
+                // committed concurrently cannot be lost behind a parked pass.
+                lock(&link.rooms).entry(c.room).or_default().awaiting_branch = true;
+                let result = crate::node::actor::fence_admission::admit(c, evidence).await;
+                if !matches!(&result,Err(Error::Profile(reason)) if reason.starts_with("Pending: original") || reason.starts_with("Pending: ordinary control"))
+                {
+                    lock(&link.rooms).entry(c.room).or_default().awaiting_branch = false;
+                }
+                result?;
                 SyncBook::with(&c.book, c.room, c.peer, |port| {
                     let status = &mut port.evidence;
                     status.admitted = status.admitted.saturating_add(1);

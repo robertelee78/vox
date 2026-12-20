@@ -44,6 +44,8 @@ pub const PREAMBLE_VERSION: u64 = 3;
 pub const DONE_RESERVE: usize = 512;
 /// A captured flow grant no longer names current authorization; this is not a disk failure.
 pub(crate) const AUTHORIZATION_CHANGED: &str = "history authorization changed before publication";
+#[cfg(feature = "authority-candidate")]
+const SERVICE_CHANGED: &str = "history authority changed";
 // One frame tag plus the canonical CBOR encoding of any u8 mode bitmap.
 const MAX_HELLO_FRAME_BYTES: usize = 3;
 // Conservative bound for the tag, request ID, query and canonical head target (ADR-053 P).
@@ -58,6 +60,26 @@ const ACK_FRAME_MAX_BYTES: usize = 128;
 /// generation invalidate queued work after either kind of authority change. This digest
 /// grants no rights; current membership and body admission still apply.
 pub(crate) fn authorization_generation(
+    store: &super::store::Store,
+    node: Digest32,
+    room: Digest32,
+    instance: [u8; 16],
+    epoch: u64,
+) -> Result<Digest32> {
+    let binding = transfer_generation(store, node, room, instance, epoch)?;
+    #[cfg(feature = "authority-candidate")]
+    if let Some(basis) = store.get_meta_prefix::<32>(&super::channel::current::basis_key(&room))? {
+        return Ok(crate::hash::sha256_concat(&[
+            b"vox/history-current/v1",
+            &binding,
+            &basis,
+        ]));
+    }
+    Ok(binding)
+}
+
+// A promoted proof must not invalidate its own transfer by changing read authority.
+pub(crate) fn transfer_generation(
     store: &super::store::Store,
     node: Digest32,
     room: Digest32,
@@ -81,6 +103,25 @@ pub(crate) fn authorization_generation_in(
     instance: [u8; 16],
     epoch: u64,
 ) -> Result<Digest32> {
+    let binding = transfer_generation_in(batch, node, room, instance, epoch)?;
+    #[cfg(feature = "authority-candidate")]
+    if let Some(basis) = batch.get_meta_prefix::<32>(&super::channel::current::basis_key(&room))? {
+        return Ok(crate::hash::sha256_concat(&[
+            b"vox/history-current/v1",
+            &binding,
+            &basis,
+        ]));
+    }
+    Ok(binding)
+}
+
+pub(crate) fn transfer_generation_in(
+    batch: &super::store::Batch<'_>,
+    node: Digest32,
+    room: Digest32,
+    instance: [u8; 16],
+    epoch: u64,
+) -> Result<Digest32> {
     let nonce =
         batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(super::trust::TRUST_META_KEY)?;
     let removal = super::channel::governance::removal_generation_in(batch, &room)?;
@@ -89,7 +130,7 @@ pub(crate) fn authorization_generation_in(
     ))
 }
 
-fn generation_from_nonce(
+pub(crate) fn generation_from_nonce(
     node: Digest32,
     room: Digest32,
     instance: [u8; 16],
@@ -203,6 +244,8 @@ pub(crate) async fn serve(
             )
             .serving(snapshot)
             .recovering_under(recovery);
+            #[cfg(feature = "authority-candidate")]
+            let source=source.for_query(&asked.query);
             let mut io = transport::Transport::new(job);
             let answered = server::answer(
                 &source,
@@ -280,6 +323,13 @@ pub(crate) async fn serve(
     // a new connection starts both again.
     if result.is_err() && receipt_pending.is_some() {
         conn.close(crate::wire::WireError::TransportFailed);
+    }
+    // Never complete an answer assembled under the old permission. A
+    // change during the write can leave the same history available, so
+    // the asker otherwise parks forever waiting for a different inventory.
+    #[cfg(feature = "authority-candidate")]
+    if matches!(result, Err(Error::Unreachable(SERVICE_CHANGED))) {
+        holdings.renew_service(preamble.room, peer, conn.serial());
     }
     (result, served_object)
 }

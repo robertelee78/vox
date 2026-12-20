@@ -242,6 +242,8 @@ pub struct ChannelSummary {
     pub unread: usize,
     /// Unread coordination traffic (presence, progress, claims), counted only: the third level.
     pub coordination: usize,
+    /// Older messages may contain unread text or questions.
+    pub older_messages_not_loaded: bool,
     /// Approvals and questions waiting on this node in Sessions it may drive here (ADR-029
     /// CL-2).
     pub waiting: usize,
@@ -286,6 +288,8 @@ pub struct ChannelView {
     pub timeline: std::sync::Arc<Vec<MessageView>>,
     /// Messages before the oldest room page on screen; Up at the first loads another page.
     pub room_older: u64,
+    /// Older messages remain on demand rather than in the local page.
+    pub older_messages_not_loaded: bool,
     /// Published page position; navigation changes only after a successful read.
     pub page: RoomPagePosition,
     /// Authoritative summaries for the General messages loaded here.

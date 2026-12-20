@@ -946,7 +946,7 @@ pub(super) const CATCH_UP_FLUSH_EVERY: u64 = 64;
 /// The lowest position of `row`'s unbroken run reaching down from the walk's floor: every
 /// position from it to the floor is held or its admission completed.
 fn run_lowest(row: &super::held_history::HeldAuthor) -> u64 {
-    let mut seq = row.floor().saturating_sub(1);
+    let mut seq = row.scheduling_floor().saturating_sub(1);
     while seq > 0 {
         let unheld = row.unheld_below(seq);
         if unheld == 0 {

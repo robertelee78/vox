@@ -487,6 +487,30 @@ impl Queue {
         self.replay_requested = self.replay_requested.max(self.through);
         self.start_replay();
     }
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn retry_current(&mut self, author: &Digest32, log_id: Option<u64>) -> Result<()> {
+        let mut found = false;
+        for ((held_author, _, held_log), wait) in &mut self.floor_wait {
+            if held_author == author {
+                wait.pending = true;
+                found |= Some(*held_log) == log_id;
+            }
+        }
+        if let Some(log_id) = log_id.filter(|_| !found) {
+            if self.floor_wait.len() >= FLOOR_WAITS_HARD_LIMIT {
+                return Err(Error::SizeLimitExceeded("key-package exact waits"));
+            }
+            self.floor_wait.insert(
+                (*author, u64::MAX, log_id),
+                FloorWait {
+                    cursor: 0,
+                    binding: (0, 0, 0),
+                    pending: true,
+                },
+            );
+        }
+        Ok(())
+    }
     fn start_replay(&mut self) {
         if self.replay.is_none() && self.replay_requested != 0 {
             self.replay = Some(Replay {
@@ -721,6 +745,8 @@ impl Queue {
                 };
                 (cursor, id, overflow_author)
             };
+            #[cfg(feature = "authority-candidate")]
+            let mut awaiting = false;
             let package = match store.get_segment(room, SegmentKind::LogDb, id)? {
                 // Legacy log-only waits may outlive eviction. A current catalog
                 // locator with a missing body is still malformed, never success.
@@ -729,8 +755,13 @@ impl Queue {
                 Some(segment) => {
                     let wire = open_segment(sek, SegmentKind::LogDb, id, &segment)?;
                     let entry = Entry::from_wire(&wire)?;
-                    (verified(&entry)?
-                        && expected_author.is_none_or(|author| author == entry.skeleton.author_id))
+                    let verified = verified(&entry)?;
+                    #[cfg(feature = "authority-candidate")]
+                    {
+                        awaiting = !verified;
+                    }
+                    (expected_author.is_none_or(|author| author == entry.skeleton.author_id)
+                        && (verified || cfg!(feature = "authority-candidate")))
                     .then_some(&entry)
                     .and_then(|entry| entry.payload.as_deref())
                     .filter(|payload| KeyPackage::is_key_package(payload))
@@ -747,6 +778,21 @@ impl Queue {
                 // Capture before Open and before authorized_floor_step, not after
                 // either stage has advanced evidence. Acknowledgement reuses it.
                 let binding = floor_binding(&package.author)?;
+                #[cfg(feature = "authority-candidate")]
+                if awaiting {
+                    self.attempt = Some(Attempt {
+                        cursor,
+                        log_id: id,
+                        author: package.author,
+                        replay,
+                        floor_exact: exact.is_some(),
+                        floor_overflow: overflow_author.is_some(),
+                        binding,
+                    });
+                    self.attempted(store, sek, room, (&package.author, id), None, false)?;
+                    changed = false;
+                    continue;
+                }
                 if let Some(author) = overflow_author {
                     let overflow = self
                         .floor_overflow

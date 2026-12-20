@@ -591,14 +591,24 @@ impl View<'_> {
             {
                 return Err(Failure::Request(LEGACY_HISTORY_REQUIRED));
             }
-            if row.author != me && !facts.can_read(&me, &row.author) {
-                return Err(Failure::Request(LEGACY_HISTORY_REQUIRED));
-            }
             let entry = self
                 .rendered
                 .order()
                 .entry(&row.entry_hash)?
                 .ok_or(Error::MalformedAtRest("cached row source missing"))?;
+            if row.author != me && !facts.can_read(&me, &row.author) {
+                #[cfg(feature = "authority-candidate")]
+                let current = self
+                    .rendered
+                    .read_index()
+                    .current_body(&entry, super::current::wall())?
+                    .is_some();
+                #[cfg(not(feature = "authority-candidate"))]
+                let current = false;
+                if !current {
+                    return Err(Failure::Request(LEGACY_HISTORY_REQUIRED));
+                }
+            }
             if self
                 .entry_expiry(&entry)?
                 .is_some_and(|at| self.ch.now_hint >= at)

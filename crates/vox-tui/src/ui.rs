@@ -385,8 +385,18 @@ fn render_sidebar(frame: &mut Frame, area: Rect, vm: &ViewModel, ui: &UiState) {
             // Needs you is headed already, with its offers.
             if c.group != needs_you || !headed {
                 let n = vm.channels.iter().filter(|o| o.group == c.group).count();
+                let label = if c.group == vox_agentcomms::attention::RoomGroup::Quiet
+                    && vm
+                        .channels
+                        .iter()
+                        .any(|room| room.group == c.group && room.older_messages_not_loaded)
+                {
+                    "quiet or unknown"
+                } else {
+                    c.group.label()
+                };
                 items.push(
-                    ListItem::new(format!("{} ({n})", c.group.label()))
+                    ListItem::new(format!("{label} ({n})"))
                         .style(Style::default().add_modifier(Modifier::BOLD)),
                 );
             }
@@ -408,6 +418,8 @@ fn render_sidebar(frame: &mut Frame, area: Rect, vm: &ViewModel, ui: &UiState) {
             }),
             (c.unread > 0).then(|| format!("{} new", c.unread)),
             (c.coordination > 0).then(|| format!("{} coordination", c.coordination)),
+            c.older_messages_not_loaded
+                .then(|| "older messages not loaded; unread and asks unknown".to_owned()),
         ]
         .into_iter()
         .flatten()
@@ -721,8 +733,15 @@ fn render_channel(frame: &mut Frame, area: Rect, vm: &ViewModel, ui: &mut UiStat
         ),
         Showing::General => (
             channel.notices.clone(),
-            if channel.room_older > 0 {
+            if channel.room_older > 0 && channel.older_messages_not_loaded {
+                format!(
+                    " — {} saved older · older messages not loaded · ↑ at top to load",
+                    channel.room_older
+                )
+            } else if channel.room_older > 0 {
                 format!(" — {} older · ↑ at top to load", channel.room_older)
+            } else if channel.older_messages_not_loaded {
+                " — older messages not loaded · ↑ at top to request".to_owned()
             } else {
                 String::new()
             },

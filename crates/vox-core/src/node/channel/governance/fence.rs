@@ -256,9 +256,23 @@ impl ChannelState {
         if self.poisoned.get() || self.has_left(&self.me()) {
             return Err(Error::Profile("Pending: room is not eligible to publish"));
         }
-        Ok(self
+        // An issuer's own new control moves the issuer boundary needed by
+        // readers even when the set of administrators did not change.
+        let inputs = self
             .checked_governance(store, now.get())?
-            .authority_inputs(self.epoch))
+            .authority_inputs(self.epoch);
+        let read = self.entries.read(store, &self.sek, &self.channel_id)?;
+        let own = read
+            .sparse_author(&self.me(), LogScope::Public)?
+            .and_then(|a| a.committed)
+            .map(|id| read.history_head(&id))
+            .transpose()?
+            .flatten();
+        Ok(sha256_concat(&[
+            b"vox/current-issuer-publication/v1",
+            &inputs,
+            &own.map_or(0, |h| h.root.controls).to_be_bytes(),
+        ]))
     }
 
     /// Current local administrative eligibility, never inferred from carrying a

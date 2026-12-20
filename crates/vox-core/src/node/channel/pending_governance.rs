@@ -364,9 +364,11 @@ impl ChannelState {
                     break;
                 };
                 after = Some(author);
-                if author != self.me()
-                    && !(consent.can_read(&self.me(), &author) && self.has_sender_key(&author))
-                {
+                let can_read = consent.can_read(&self.me(), &author);
+                #[cfg(feature = "authority-candidate")]
+                let can_read = can_read
+                    || (author != self.me() && read.current_grant(&author, now)?.is_some());
+                if author != self.me() && !(can_read && self.has_sender_key(&author)) {
                     edits.insert(author, None);
                     continue;
                 }

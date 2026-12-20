@@ -21,7 +21,7 @@ use crate::identity::composite::RootSigner;
 use crate::log::entry::Entry;
 use crate::log::history::{
     ConsistencyVerifier, ConsistentPrefix, EntryReference, HeadTarget, HistoryStep, LogScope,
-    SignedHead, WorkBudget,
+    SignedEntryKind, SignedHead, WorkBudget,
 };
 use crate::node::store::Store;
 use crate::time::Ms;
@@ -459,6 +459,98 @@ impl SenderEvidenceBuild {
 }
 
 impl ChannelState {
+    /// Compare only facts actually held locally. Missing local rows do not
+    /// contradict a portable assertion, nor establish absence.
+    pub(crate) fn adoption_sender_originals(
+        &self,
+        store: &Store,
+        authority: &VerifiedAuthority,
+        statement: &SenderStatement,
+        now: Ms,
+    ) -> Result<()> {
+        let view = self.checked_governance(store, now.get())?;
+        let sender = authority
+            .membership(&statement.sender)
+            .ok_or(pending("Pending: sender membership proof missing"))?;
+        let recipient = authority
+            .membership(&statement.recipient)
+            .ok_or(pending("Pending: recipient membership proof missing"))?;
+        self.sender_membership_current(&view, statement.sender, sender)?;
+        self.sender_membership_current(&view, statement.recipient, recipient)?;
+        let mut sources = BTreeMap::new();
+        // Read only independently held sender facts here. The verified
+        // authority may carry a readmission not yet present in the local fold.
+        let local = self.sender_single_writer(
+            store,
+            &view,
+            &Membership::Unrestricted,
+            statement.sender,
+            statement.recipient,
+            &mut sources,
+        )?;
+        let compare = |held: Option<&EntryReference>, claimed: Option<&EntryReference>| {
+            if let Some(held) = held {
+                if !claimed.is_some_and(|claimed| {
+                    claimed == held || (claimed.author == held.author && claimed.seq > held.seq)
+                }) {
+                    return Err(pending(
+                        "Unusable: sender statement rolls back a held original",
+                    ));
+                }
+            }
+            Ok(())
+        };
+        fn consent(value: &ConsentValue) -> Option<&EntryReference> {
+            match value {
+                ConsentValue::Absent => None,
+                ConsentValue::Grant { source, .. } | ConsentValue::Denied { source } => {
+                    Some(source)
+                }
+            }
+        }
+        compare(consent(&local.consent), consent(&statement.value.consent))?;
+        compare(local.reset.as_ref(), statement.value.reset.as_ref())?;
+        compare(
+            local.withdrawal.as_ref(),
+            statement.value.withdrawal.as_ref(),
+        )?;
+        compare(local.presence.as_ref(), statement.value.presence.as_ref())?;
+        compare(
+            local.termination.as_ref(),
+            statement.value.termination.as_ref(),
+        )?;
+        let (_, recipient_incarnation) = self.sender_incarnation(
+            &view,
+            &Membership::Unrestricted,
+            statement.recipient,
+            &mut sources,
+        )?;
+        for (held, claimed) in [
+            (&local.incarnation, &statement.sender_incarnation),
+            (&recipient_incarnation, &statement.recipient_incarnation),
+        ] {
+            compare(held.presence.as_ref(), claimed.presence.as_ref())?;
+            compare(held.departure.as_ref(), claimed.departure.as_ref())?;
+            compare(held.readmission.as_ref(), claimed.readmission.as_ref())?;
+        }
+        if let Some((_, epoch, generation)) =
+            view.latest_revocation(&statement.sender, &statement.recipient)?
+        {
+            if epoch == self.epoch
+                && (statement.value.generation < generation
+                    || statement
+                        .value
+                        .entitlement
+                        .is_some_and(|floor| floor.0 < generation))
+            {
+                return Err(pending(
+                    "Unusable: sender key boundary rolls back a held withdrawal",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn sender_membership_current(
         &self,
         view: &View<'_>,
@@ -533,6 +625,62 @@ impl ChannelState {
         let head = settled_head(&read, &self.me())?;
         let recipient_head = settled_head(&read, &recipient)?;
         let own_boundary = boundary(&read, &head, &mut sources)?;
+        // The last control can be well before the terminal post and its parent.
+        // Include its original signed header, not the recipient's private payload.
+        let frontier = read
+            .history_context(&head.root.frontier)?
+            .ok_or(pending("Pending: own sender frontier missing"))?;
+        if let Some(tip) = frontier.coordinates.iter().find(|c| c.author == self.me()) {
+            let header = read
+                .history_position_header(&tip.author, tip.seq)?
+                .ok_or(pending("Pending: original sender frontier header missing"))?;
+            if header.entry_hash() != tip.hash
+                || !header
+                    .skeleton
+                    .v2
+                    .as_ref()
+                    .is_some_and(|h| h.kind.is_control())
+            {
+                return Err(invalid("sender frontier differs from original control"));
+            }
+            sources.entry(tip.hash).or_insert(header);
+        }
+        // When consent followed a package, carry its signed locator so a
+        // reader can ask for that one delivery outside its live window.
+        if let ConsentValue::Grant { source, .. } = &own.consent {
+            // Reissuing grants can interleave with posts. Carry the exact
+            // preceding grant to another member if it is the control the
+            // reissue acknowledges, not that member's key package.
+            if let Some(reset) = &own.reset {
+                let grant = sources
+                    .get(&source.hash)
+                    .ok_or(invalid("original grant missing"))?;
+                if let Some(v2) = grant.skeleton.v2.as_ref() {
+                    if let Some(tip) = read.history_context(&v2.pre_context)?.and_then(|context| {
+                        context
+                            .coordinates
+                            .into_iter()
+                            .find(|r| r.author == self.me() && r.seq > reset.seq)
+                    }) {
+                        if let Some(entry) = view.source(&tip.hash)? {
+                            if matches!(GovEntry::body_bound_to(&entry),Ok(GovBody::ConsentGrant(g)) if g.body.target_id!=recipient)
+                            {
+                                keep(&mut sources, entry);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(seq) = source.seq.checked_sub(1).filter(|seq| *seq != 0) {
+                if let Some(header) = read.history_position_header(&self.me(), seq)? {
+                    if header.skeleton.v2.as_ref().is_some_and(|v| {
+                        v.kind == SignedEntryKind::KeyPackage && v.recipient == Some(recipient)
+                    }) {
+                        sources.entry(header.entry_hash()).or_insert(header);
+                    }
+                }
+            }
+        }
         let predecessor = if head.root.leaves > 1 {
             let entry = read
                 .history_position_header(&self.me(), head.root.leaves - 1)?
@@ -917,9 +1065,8 @@ impl ChannelState {
         Ok(())
     }
 
-    /// Scheduling revision for this recipient only. Content iteration and another
-    /// author's consent are not refresh triggers. All exact endpoints are rechecked
-    /// independently before a completed statement can be published.
+    /// Refresh the sender frontier when its controls change, including a grant
+    /// to somebody else. Ordinary posts do not change the control count.
     pub(crate) fn sender_publication_revision(
         &self,
         store: &Store,
@@ -930,7 +1077,17 @@ impl ChannelState {
         let view = self.checked_governance(store, now.get())?;
         let facts = view.authority_facts();
         let mut e = Encoder::new();
-        e.array(13).uint(self.epoch).uint(self.sender.chain_id());
+        let read = self.history_read(store)?;
+        let own = read
+            .sparse_author(&self.me(), LogScope::Public)?
+            .and_then(|a| a.committed)
+            .map(|id| read.history_head(&id))
+            .transpose()?
+            .flatten();
+        e.array(14)
+            .uint(self.epoch)
+            .uint(self.sender.chain_id())
+            .uint(own.map_or(0, |head| head.root.controls));
         for (table, key) in [
             (Table::Consent, pair(&self.me(), recipient)),
             (Table::EverRevoked, pair(&self.me(), recipient)),

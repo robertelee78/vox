@@ -51,6 +51,9 @@ struct ThreadScreen: View {
     @State private var pulled: [String: String] = [:]
     @State private var pulling: [String: PullState] = [:]
     @State private var failure: String?
+    @State private var historyStatus: FfiHistoryDemandStatus?
+    @State private var requestingHistory = false
+    @State private var historyTask: Task<Void, Never>?
     /// A Later replies read is under way: another waits for it.
     @State private var loadingLater = false
 
@@ -70,6 +73,17 @@ struct ThreadScreen: View {
                     if let start {
                         row(start)
                         Hairline()
+                    } else if phone.rooms.first(where: { $0.id == room })?.olderMessagesNotLoaded == true {
+                        Text("Older messages not loaded").secondaryText()
+                        Button("Load older history") { historyTask = Task { await requestOlderHistory() } }
+                            .disabled(requestingHistory || instance.isEmpty)
+                        if let historyStatus {
+                            Text(historyStatus.detail).secondaryText()
+                            if historyStatus.request != nil && ["more", "paused", "unavailable"].contains(historyStatus.phase) {
+                                Button("Resume") { historyTask = Task { await requestOlderHistory(resume: true) } }
+                                    .disabled(requestingHistory)
+                            }
+                        }
                     }
                     ForEach(shownReplies, id: \.id) { row($0) }
                     if later != nil {
@@ -100,7 +114,8 @@ struct ThreadScreen: View {
                                // thread opened from General to answer is left.
                                cancel: { if picked != nil { picked = nil } else { dismiss() } })
             } else {
-                Composer(phone: phone, room: room, name: "thread", re: root)
+                Composer(phone: phone, room: room, name: "thread",
+                         re: start == nil ? (shownReplies.last?.id ?? root) : root)
             }
         }
         .contentSurface()
@@ -118,6 +133,7 @@ struct ThreadScreen: View {
                 await readPulls()
             }
         }
+        .onDisappear { historyTask?.cancel() }
         // Stopped: what the thread showed is cleared, the route kept (IO-13, IO-25 ruling 7).
         .onChange(of: phone.generation) {
             start = nil
@@ -128,6 +144,10 @@ struct ThreadScreen: View {
             pulled = [:]
             pulling = [:]
             failure = nil
+            historyTask?.cancel()
+            historyTask = nil
+            historyStatus = nil
+            requestingHistory = false
             sent = []
         }
     }
@@ -146,7 +166,14 @@ struct ThreadScreen: View {
         let generation = phone.generation
         guard phone.phase == .open else { return }
         do {
-            let first = try await phone.threadRoot(room, root: root)
+            var rootFailure: String?
+            let first: RoomMessage?
+            do {
+                first = try await phone.threadRoot(room, root: root)
+            } catch {
+                first = nil
+                rootFailure = sentence(error)
+            }
             var window = try await phone.thread(room, root: root)
             var read = window.messages
             while let next = window.after, read.count < max(replies.count, 1) {
@@ -166,10 +193,40 @@ struct ThreadScreen: View {
             replies = read.filter(\.isConversation)
             later = window.after
             instance = window.instance
-            failure = nil
+            failure = rootFailure
             await readFooters()
         } catch {
             guard generation == phone.generation else { return }
+            failure = sentence(error)
+        }
+    }
+
+    private func requestOlderHistory(resume: Bool = false) async {
+        guard !requestingHistory, !instance.isEmpty else { return }
+        let generation = phone.generation, savedInstance = instance
+        let before = shownReplies.first?.id
+        let request = resume ? historyStatus?.request : nil
+        guard !resume || request != nil else { return }
+        requestingHistory = true
+        defer { requestingHistory = false }
+        do {
+            let node = try phone.open
+            var status = try await node.roomHistoryDemand(room: room, instance: savedInstance,
+                action: resume ? "resume" : (before == nil ? "newest" : "older"),
+                before: resume ? nil : before, request: request)
+            while ["preparing", "pending"].contains(status.phase) {
+                guard generation == phone.generation, instance == savedInstance, !Task.isCancelled else { return }
+                historyStatus = status
+                try await Task.sleep(for: .seconds(1))
+                status = try await node.roomHistoryDemand(room: room, instance: savedInstance,
+                    action: "status", before: nil, request: nil)
+            }
+            guard generation == phone.generation, instance == savedInstance, !Task.isCancelled else { return }
+            historyStatus = status
+            phone.refresh()
+            await read()
+        } catch {
+            guard generation == phone.generation, instance == savedInstance, !Task.isCancelled else { return }
             failure = sentence(error)
         }
     }

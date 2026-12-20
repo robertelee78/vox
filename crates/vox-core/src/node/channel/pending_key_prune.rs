@@ -314,6 +314,10 @@ pub(crate) struct Prepared {
     entries: u64,
     origins: Option<Origins>,
     origin_error: Option<Error>,
+    #[cfg(feature = "authority-candidate")]
+    parked_basis: BTreeMap<Digest32, Option<u64>>,
+    #[cfg(feature = "authority-candidate")]
+    parked: bool,
     pin: Option<history::PendingHistoryRead>,
 }
 
@@ -428,6 +432,20 @@ impl ChannelState {
             return Ok(true);
         }
         if self.retired_releases {
+            #[cfg(feature = "authority-candidate")]
+            {
+                let read = self.entries.read(store, &self.sek, &self.channel_id)?;
+                for author in self.authors.keys() {
+                    if read.parked_before(author)?.is_some_and(|first| {
+                        first > 1
+                            && read
+                                .history_held_through(author)
+                                .is_none_or(|(through, _)| through < first - 1)
+                    }) {
+                        return Ok(false);
+                    }
+                }
+            }
             self.retired_releases = store
                 .snapshot()?
                 .segment_id_after(&self.channel_id, SegmentKind::ReceiverReleases, None)?
@@ -487,12 +505,35 @@ impl ChannelState {
         if self.chains_advanced {
             return Ok(None);
         }
+        #[cfg(feature = "authority-candidate")]
+        let (parked_basis, parked) = {
+            let read = self.entries.read(store, &self.sek, &self.channel_id)?;
+            let mut basis = BTreeMap::new();
+            let mut parked = false;
+            for author in self.authors.keys() {
+                let first = read.parked_before(author)?;
+                parked |= first.is_some_and(|first| {
+                    first > 1
+                        && read
+                            .history_held_through(author)
+                            .is_none_or(|(through, _)| through < first.saturating_sub(1))
+                });
+                basis.insert(*author, first);
+            }
+            (basis, parked)
+        };
+        #[cfg(not(feature = "authority-candidate"))]
+        let parked = false;
         self.origins_blocked = None;
         // Set when the decision below kept every retired generation: the clock deadline it
         // waits for, if any.
         let mut kept_all: Option<Option<u64>> = None;
         let origins = (|| -> Result<Option<Origins>> {
             if self.key_generations() <= 1 {
+                return Ok(None);
+            }
+            if parked {
+                kept_all = Some(None);
                 return Ok(None);
             }
             // The migration reads the retained origins for the catch-up it keeps (R9): no
@@ -613,6 +654,10 @@ impl ChannelState {
             entries,
             origins,
             origin_error,
+            #[cfg(feature = "authority-candidate")]
+            parked_basis,
+            #[cfg(feature = "authority-candidate")]
+            parked,
             pin: Some(pin),
         }))
     }
@@ -625,6 +670,10 @@ impl Prepared {
         // The retired release index (segment kind 18) held copies of signed releases that
         // nothing reads: the first pass deletes them all, in one batch.
         let purged = (|| -> Result<()> {
+            #[cfg(feature = "authority-candidate")]
+            if self.parked {
+                return Ok(());
+            }
             let releases = SegmentKind::ReceiverReleases;
             if store
                 .snapshot()?
@@ -634,6 +683,16 @@ impl Prepared {
                 return Ok(());
             }
             let mut batch = store.batch()?;
+            #[cfg(feature = "authority-candidate")]
+            self.sek.with(|sek| -> Result<()> {
+                let view = self.index.in_batch(&batch, sek, &self.room)?;
+                for (author, first) in &self.parked_basis {
+                    if view.parked_before(author)? != *first {
+                        return Err(Error::Profile(governance::REFRESHING));
+                    }
+                }
+                Ok(())
+            })?;
             while let Some(id) = batch.segment_id_after(&self.room, releases, None)? {
                 batch.delete_segment(&self.room, releases, id)?;
             }
@@ -659,9 +718,28 @@ impl Prepared {
                     .index
                     .read_snapshot(Arc::clone(&snapshot), sek, &self.room)?;
                 let rendered = self.index.render_snapshot(snapshot, sek, &self.room)?;
+                #[cfg(feature = "authority-candidate")]
+                let feeds = {
+                    let mut feeds = Feeds::new();
+                    for (author, feed) in &self.feeds {
+                        let first = read.parked_before(author)?;
+                        if first.is_none_or(|first| {
+                            read.history_held_through(author)
+                                .is_some_and(|(through, _)| through >= first.saturating_sub(1))
+                                || first <= 1
+                        }) {
+                            feeds.insert(*author, feed.clone());
+                        }
+                    }
+                    feeds
+                };
+                #[cfg(feature = "authority-candidate")]
+                let feeds = &feeds;
+                #[cfg(not(feature = "authority-candidate"))]
+                let feeds = &self.feeds;
                 let (mut gone, finished, stopped) = select_receivers(
                     &self.slots,
-                    &self.feeds,
+                    feeds,
                     &read,
                     |hash| rendered.fact(hash).map(|fact| fact.is_some()),
                     self.expiry,
@@ -676,6 +754,15 @@ impl Prepared {
                 // Reconstruct under the native writer, never by copying live room key caches.
                 let mut batch = store.batch()?;
                 receiver_overlay::require_written_stamps(&batch, sek, &self.room, self.written)?;
+                #[cfg(feature = "authority-candidate")]
+                {
+                    let view = self.index.in_batch(&batch, sek, &self.room)?;
+                    for (author, first) in &self.parked_basis {
+                        if view.parked_before(author)? != *first {
+                            return Err(Error::Profile(governance::REFRESHING));
+                        }
+                    }
+                }
                 let snapshot = store.snapshot()?;
                 let sealed =
                     snapshot.get_segment(&self.room, SegmentKind::KeyMaterial, SEG_RECEIVERS)?;
@@ -759,6 +846,15 @@ impl Prepared {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.sek.with(|sek| -> Result<()> {
                     let mut batch = store.batch()?;
+                    #[cfg(feature = "authority-candidate")]
+                    {
+                        let view = self.index.in_batch(&batch, sek, &self.room)?;
+                        for (author, first) in &self.parked_basis {
+                            if view.parked_before(author)? != *first {
+                                return Err(Error::Profile(governance::REFRESHING));
+                            }
+                        }
+                    }
                     let sealed = batch
                         .get_segment(&self.room, SegmentKind::KeyMaterial, SEG_ORIGINS)?
                         .ok_or(Error::MalformedAtRest("key prune origins missing"))?;

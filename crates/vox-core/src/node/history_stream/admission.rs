@@ -836,6 +836,10 @@ pub(super) fn promote_head(
     if conflict {
         return Err(invalid("conflicting authenticated heads retained"));
     }
+    // An envelope may have arrived before the exact branch it needs. Wake
+    // only admissions actually awaiting a history proof, not every discovery.
+    #[cfg(feature = "authority-candidate")]
+    super::fence::branch_ready(room.me(), signed.binding.room);
     // Staging evidence for the ADR-053 P acts: which head of which author this node committed.
     #[cfg(feature = "test-knobs")]
     eprintln!(
@@ -1800,6 +1804,7 @@ fn prerequisites(
             match preflight(
                 &input,
                 &splits,
+                entry,
                 &pre,
                 parents,
                 parent,
@@ -1905,9 +1910,11 @@ fn prerequisites(
 /// only if complete through the earlier one. Authors in `skip` (a control of theirs is already
 /// noted missing in this pass) are passed over, uncharged.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "authority-candidate"), allow(unused_variables))]
 fn preflight(
     input: &entry_store::Read<'_>,
     splits: &governance::Splits,
+    entry: &Entry,
     pre: &ControlContext,
     parents: &[Option<governance::SparseParent>],
     parent: usize,
@@ -1946,6 +1953,10 @@ fn preflight(
                 input.control_sources_complete(&parent_head, through)?
             };
             if !complete {
+                #[cfg(feature = "authority-candidate")]
+                if input.current_parent(entry, receipt)? {
+                    continue;
+                }
                 return Ok(Preflight::Control {
                     head: parent_head,
                     through,
@@ -2004,6 +2015,10 @@ fn preflight(
             if coordinate_deferred(splits, coordinate) {
                 continue;
             }
+            #[cfg(feature = "authority-candidate")]
+            if input.current_dependency(entry, coordinate)? {
+                continue;
+            }
             let Some(control_head) = input
                 .sparse_author(&coordinate.author, LogScope::Public)?
                 .and_then(|state| state.committed)
@@ -2034,6 +2049,10 @@ fn preflight(
                 author: coordinate.author,
                 at: coordinate.seq,
             }));
+        }
+        #[cfg(feature = "authority-candidate")]
+        if input.current_dependency(entry, coordinate)? {
+            continue;
         }
         for effects in [false, true] {
             let complete = if effects {

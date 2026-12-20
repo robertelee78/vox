@@ -162,10 +162,30 @@ impl ChannelState {
                     continue;
                 }
                 let Some((head, control)) = held else {
+                    #[cfg(feature = "authority-candidate")]
+                    if input.current_dependency(&header, coordinate)? {
+                        cursor.next += 1;
+                        continue;
+                    }
+                    #[cfg(feature = "authority-candidate")]
+                    if matches!(
+                        v2.kind,
+                        SignedEntryKind::Content
+                            | SignedEntryKind::KeyPackage
+                            | SignedEntryKind::ContextUpdate
+                    ) {
+                        waiting = Some(HistoryEffectProgress::GovernancePending);
+                        break;
+                    }
                     return Err(Error::MalformedAtRest("validated history control vanished"));
                 };
                 if control.entry_hash() != coordinate.hash {
                     return Err(Error::MalformedAtRest("history control binding changed"));
+                }
+                #[cfg(feature = "authority-candidate")]
+                if input.current_dependency(&header, coordinate)? {
+                    cursor.next += 1;
+                    continue;
                 }
                 if !input.control_effects_complete(&head, coordinate.seq)? {
                     waiting = Some(HistoryEffectProgress::ControlPending {

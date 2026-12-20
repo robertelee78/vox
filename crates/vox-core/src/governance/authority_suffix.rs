@@ -478,7 +478,7 @@ pub(super) fn verify(
     base: &VerifiedAuthority,
     assembly: &SignedStatement,
     now: u64,
-) -> Result<BTreeMap<Digest32, Membership>> {
+) -> Result<(BTreeMap<Digest32, Membership>, u64)> {
     let creator = base.statement().signer;
     let root = base.statement().commitment;
     let receipts = artifact.verified_consistency(base)?;
@@ -944,5 +944,26 @@ pub(super) fn verify(
             ));
         }
     }
-    state.memberships()
+    // This is the verified source set, not arbitrary carrier-supplied certificates.
+    // Re-evaluate the assembly at the next possible expiry, including appointments
+    // first seen in the suffix and not present in the creator's earlier base.
+    let deadline = state
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.body {
+            GovBody::AdminCert(cert)
+                if declared.contains(&cert.body.delegate_id()) && cert.body.expiry_ms > now =>
+            {
+                Some(cert.body.expiry_ms)
+            }
+            _ => None,
+        })
+        .chain(
+            [base.valid_until()]
+                .into_iter()
+                .filter(|expiry| *expiry > now),
+        )
+        .min()
+        .unwrap_or(0);
+    Ok((state.memberships()?, deadline))
 }

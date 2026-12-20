@@ -11,7 +11,7 @@
 //! this node holds (`channel::held_history`), and the frontier. A peer's Have only says where
 //! to ask; a holder's answer corrects it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -350,6 +350,8 @@ struct Peer {
     /// bound in the room is read ([`Holdings::others`]).
     quinn: quinn::Connection,
     version: tokio::sync::watch::Sender<u64>,
+    #[cfg(feature = "authority-candidate")]
+    renew_service: bool,
     /// The peer's private Session anchor as its last Have that carried one told it (only a
     /// peer that found a record it may serve this node, `Frame::PrivateHolding`), with how many
     /// private announcements this connection received: each one, the same number again
@@ -432,6 +434,8 @@ impl Holdings {
                     kept: RECORD_KEPT_BYTES,
                     quinn: quinn.clone(),
                     version: tokio::sync::watch::Sender::new(0),
+                    #[cfg(feature = "authority-candidate")]
+                    renew_service: false,
                     private: None,
                     receipt_served: 0,
                     exchanged: None,
@@ -488,11 +492,23 @@ impl Holdings {
             .map_or(0, |p| *p.version.borrow())
     }
 
+    // Coalesce aborted answers on this connection. Only an actual change
+    // of the serving basis during a request triggers this, not a refusal
+    // under unchanged authority.
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn renew_service(&self, room: Digest32, peer: Digest32, serial: u64) {
+        if let Some(entry) = lock(&self.peers).get_mut(&(room, peer, serial)) {
+            if !entry.renew_service {
+                entry.renew_service = true;
+                entry.version.send_modify(|at| *at = at.wrapping_add(1));
+            }
+        }
+    }
+
     /// A Have the peer sent on connection `conn`. A HOLDING is the peer saying what it serves
     /// for the room (ADR-054), so it is news for that connection's loop each time it comes,
-    /// changed or not: a loop sends one unchanged only when it starts for a new room instance or
-    /// epoch (a room reopened on a running node), and a loop parked on that peer's refusal while
-    /// the room was closed must hear that it serves again. A private section is private news
+    /// changed or not: a loop parked on a refusal must hear when the room reopens or its
+    /// serving authority changes. A private section is private news
     /// each time, a same-number one included (`ruling-private-tip.md`). Returns its version on
     /// that connection (0 once it is closed: not kept).
     pub(crate) fn merge(
@@ -985,6 +1001,12 @@ pub(crate) struct Ready {
     /// it across a wait under its own charge: the copies of this entry share it, and the one
     /// that resumes takes it.
     checked: Option<Arc<StdMutex<Option<KeptChecked>>>>,
+    /// Current-access generation under which this root was taken for admission.
+    access_generation: u64,
+    /// Scheduling hint only. A held control through this position need not
+    /// prevent a first validation turn. Preflight still checks the exact
+    /// grant, context and parent in the current transaction.
+    scheduled_cut: u64,
 }
 
 /// What admission checked of one root, kept with it while it waits in the frontier, under its
@@ -1252,6 +1274,8 @@ enum Wait {
     Need(Need),
 }
 
+type Waiters = BTreeMap<(Digest32, u64), Option<(Digest32, Ready)>>;
+
 #[derive(Default)]
 struct FrontierInner {
     /// Per room: the needs that dropped entries wait for, each with the head admission named,
@@ -1268,9 +1292,16 @@ struct FrontierInner {
     /// connection that checked it, as that connection's assembly ([`Assembly`]): past a bound,
     /// only its place is kept and it is fetched again once the wait is over. No scan and no
     /// network round: the wait's end moves them to the ready set.
-    waiting: HashMap<(Digest32, Wait), Vec<Waiter>>,
+    waiting: HashMap<(Digest32, Wait), Waiters>,
     /// Per (room, author, seq) of a dropped entry: what it waits for; not owed meanwhile.
     waits_for: HashMap<(Digest32, Digest32, u64), Wait>,
+    /// Waiting positions ordered by the access generation that made them wait.
+    wait_generations: BTreeSet<(Digest32, u64, Digest32, u64)>,
+    wait_generation: HashMap<(Digest32, Digest32, u64), u64>,
+    reconsidering: BTreeSet<Digest32>,
+    reconsidered: Option<Digest32>,
+    deferred_releases: VecDeque<(Digest32, Wait)>,
+    deferred_release_set: HashSet<(Digest32, Wait)>,
     /// Per (room, author): the positions ready or in admission, as runs: owned by the room's
     /// admission.
     busy: HashMap<(Digest32, Digest32), Runs>,
@@ -1319,6 +1350,8 @@ struct FrontierInner {
     /// and cause is said once, and this is no larger than what is retained. A failure with no
     /// root keeps one per room.
     said: HashMap<(Digest32, Option<(Digest32, u64)>), String>,
+    /// Changes only when the room's independent current-access evidence changes.
+    access_generation: HashMap<Digest32, u64>,
 }
 
 impl FrontierInner {
@@ -1503,11 +1536,13 @@ impl Drop for Marked<'_> {
     }
 }
 
-/// An entry waiting: its author and seq, and its kept copy (the connection that checked it,
-/// and the entry), unless it gave way ([`Frontier::shed`]).
-type Waiter = ((Digest32, u64), Option<(Digest32, Ready)>);
-
 impl FrontierInner {
+    fn defer_release(&mut self, room: Digest32, wait: Wait) {
+        if self.deferred_release_set.insert((room, wait)) {
+            self.deferred_releases.push_back((room, wait));
+        }
+    }
+
     /// A position became ready, entered admission, waits, or none of these: its runs follow,
     /// and the room's view is built again on its next read. Returns whether a held control left
     /// the frontier unpublished here (owed again): its waiters must then be released.
@@ -1582,7 +1617,10 @@ impl FrontierInner {
                     self.queue(room, post);
                 }
             }
-        } else if let Some(below) = self.blocker(room, &item.entry) {
+        } else if let Some(below) = self
+            .blocker(room, &item.entry)
+            .filter(|below| *below > item.scheduled_cut)
+        {
             if let Some(peer) = self.admitting.remove(&(room, author, seq)) {
                 self.wait(
                     room,
@@ -1620,10 +1658,14 @@ impl FrontierInner {
         kept: Option<(Digest32, Ready)>,
     ) {
         self.waits_for.insert((room, author, seq), wait);
+        let generation = self.access_generation.get(&room).copied().unwrap_or(0);
+        self.wait_generations
+            .insert((room, generation, author, seq));
+        self.wait_generation.insert((room, author, seq), generation);
         self.waiting
             .entry((room, wait))
             .or_default()
-            .push(((author, seq), kept));
+            .insert((author, seq), kept);
         if let Wait::At(a, s) = wait {
             if let Some(ready) = self.ready.get_mut(&room) {
                 ready.promote(a, s);
@@ -1643,12 +1685,8 @@ impl FrontierInner {
         for item in self.ready.remove(&room).unwrap_or_default().into_items() {
             let (author, seq) = (item.entry.skeleton.author_id, item.entry.skeleton.seq);
             let peer = self.admitting.remove(&(room, author, seq));
-            self.waits_for.insert((room, author, seq), wait);
             let kept = peer.map(|peer| (peer, item));
-            self.waiting
-                .entry((room, wait))
-                .or_default()
-                .push(((author, seq), kept));
+            self.wait(room, (author, seq), wait, kept);
             self.refresh(room, author, seq);
         }
     }
@@ -1672,6 +1710,10 @@ impl FrontierInner {
             }
             for ((author, seq), kept) in waiters {
                 self.waits_for.remove(&(room, author, seq));
+                if let Some(generation) = self.wait_generation.remove(&(room, author, seq)) {
+                    self.wait_generations
+                        .remove(&(room, generation, author, seq));
+                }
                 match kept {
                     Some((peer, ready)) => {
                         if let Some((a, s)) = self.next_rest(room, (author, seq), wait) {
@@ -1988,6 +2030,22 @@ impl Frontier {
 
     fn change(&self) {
         self.changed.send_modify(|at| *at = at.wrapping_add(1));
+    }
+
+    /// Reconsider parked admissions when independently verified current-access evidence changes.
+    /// This does not meet a need or publish a receipt; shed entries become owed again.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn current_access_changed(&self, room: Digest32) {
+        let mut inner = lock(&self.inner);
+        let generation = inner.access_generation.entry(room).or_default();
+        *generation = generation.wrapping_add(1);
+        inner.needs.remove(&room);
+        inner.quiet.remove(&room);
+        inner.reconsidering.insert(room);
+        inner.views.remove(&room);
+        drop(inner);
+        self.handed.notify_one();
+        self.change();
     }
 
     /// Mark `ask` as the one live request of connection `key` (room, peer, serial), replacing
@@ -2326,12 +2384,140 @@ impl Frontier {
 
     /// The rooms whose ready set is not empty.
     pub(crate) fn ready_rooms(&self) -> Vec<Digest32> {
-        lock(&self.inner)
+        let mut inner = lock(&self.inner);
+        // A shed control may have arbitrarily many dependents. Release at most one quantum,
+        // retaining its place in the queue until all of its waiters have been reconsidered.
+        let mut released = false;
+        for _ in 0..64 {
+            let Some((room, wait)) = inner.deferred_releases.pop_front() else {
+                break;
+            };
+            let (item, empty) = match inner.waiting.get_mut(&(room, wait)) {
+                Some(waiters) => (waiters.pop_first(), waiters.is_empty()),
+                None => (None, true),
+            };
+            if empty {
+                inner.deferred_release_set.remove(&(room, wait));
+                inner.waiting.remove(&(room, wait));
+                if let Wait::At(a, s) = wait {
+                    if let Some(ready) = inner.ready.get_mut(&room) {
+                        ready.demote(a, s);
+                    }
+                }
+            } else {
+                inner.deferred_releases.push_back((room, wait));
+            }
+            let Some(((author, seq), kept)) = item else {
+                continue;
+            };
+            released = true;
+            inner.waits_for.remove(&(room, author, seq));
+            if let Some(generation) = inner.wait_generation.remove(&(room, author, seq)) {
+                inner
+                    .wait_generations
+                    .remove(&(room, generation, author, seq));
+            }
+            if let Some((peer, mut ready)) = kept {
+                let generation = inner.access_generation.get(&room).copied().unwrap_or(0);
+                if ready.access_generation != generation {
+                    drop(ready.take_checked());
+                    ready.access_generation = generation;
+                    inner.rest.remove(&(room, author, seq));
+                    inner.admitting.insert((room, author, seq), peer);
+                    let urgent = is_control(&ready.entry);
+                    inner.ready.entry(room).or_default().push(ready, urgent);
+                    inner.refresh(room, author, seq);
+                } else if let Some((a, s)) = inner.next_rest(room, (author, seq), wait) {
+                    inner.wait(room, (author, seq), Wait::At(a, s), Some((peer, ready)));
+                } else {
+                    inner.make_ready(room, peer, ready);
+                }
+            } else {
+                inner.rest.remove(&(room, author, seq));
+                if inner.refresh(room, author, seq) {
+                    inner.defer_release(room, Wait::At(author, seq));
+                }
+            }
+        }
+        let room = inner
+            .reconsidered
+            .and_then(|last| {
+                inner
+                    .reconsidering
+                    .range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
+                    .next()
+                    .copied()
+            })
+            .or_else(|| inner.reconsidering.first().copied());
+        if let Some(room) = room {
+            inner.reconsidering.remove(&room);
+            inner.reconsidered = Some(room);
+            let generation = inner.access_generation.get(&room).copied().unwrap_or(0);
+            for _ in 0..64 {
+                let next = inner
+                    .wait_generations
+                    .range((room, 0, [0; 32], 0)..(room, generation, [0; 32], 0))
+                    .next()
+                    .copied();
+                let Some((_, old, author, seq)) = next else {
+                    break;
+                };
+                inner.wait_generations.remove(&(room, old, author, seq));
+                inner.wait_generation.remove(&(room, author, seq));
+                let Some(wait) = inner.waits_for.remove(&(room, author, seq)) else {
+                    continue;
+                };
+                let (kept, empty) = match inner.waiting.get_mut(&(room, wait)) {
+                    Some(waiters) => {
+                        let kept = waiters.remove(&(author, seq)).flatten();
+                        (kept, waiters.is_empty())
+                    }
+                    None => (None, false),
+                };
+                if empty {
+                    inner.waiting.remove(&(room, wait));
+                    if let Wait::At(a, s) = wait {
+                        if let Some(ready) = inner.ready.get_mut(&room) {
+                            ready.demote(a, s);
+                        }
+                    }
+                }
+                inner.rest.remove(&(room, author, seq));
+                if let Some((peer, mut item)) = kept {
+                    drop(item.take_checked());
+                    item.access_generation = generation;
+                    inner.admitting.insert((room, author, seq), peer);
+                    let urgent = is_control(&item.entry);
+                    inner.ready.entry(room).or_default().push(item, urgent);
+                }
+                if inner.refresh(room, author, seq) {
+                    inner.defer_release(room, Wait::At(author, seq));
+                }
+            }
+            if inner
+                .wait_generations
+                .range((room, 0, [0; 32], 0)..(room, generation, [0; 32], 0))
+                .next()
+                .is_some()
+            {
+                inner.reconsidering.insert(room);
+            }
+        }
+        let more = !inner.reconsidering.is_empty() || !inner.deferred_releases.is_empty();
+        let rooms = inner
             .ready
             .iter()
             .filter(|(_, ready)| !ready.is_empty())
             .map(|(room, _)| *room)
-            .collect()
+            .collect();
+        drop(inner);
+        if more {
+            self.handed.notify_one();
+        }
+        if room.is_some() || released {
+            self.change();
+        }
+        rooms
     }
 
     /// Whether the room's ready set holds an entry.
@@ -2401,14 +2587,31 @@ impl Frontier {
         }
         #[cfg(feature = "test-knobs")]
         inner.held_consents.extend(held);
-        item
+        item.map(|mut item| {
+            let generation = inner.access_generation.get(&room).copied().unwrap_or(0);
+            if item.access_generation != generation {
+                drop(item.take_checked());
+                item.access_generation = generation;
+            }
+            item
+        })
     }
 
     /// An admission that is replaced (its authorization changed) gives its root back to the
     /// ready set, still in admission, in its class: the room's next admission takes it in its
     /// author's turn.
-    pub(crate) fn give_back(&self, room: Digest32, item: Ready) {
-        lock(&self.inner).queue(room, item);
+    pub(crate) fn give_back(&self, room: Digest32, mut item: Ready) {
+        let mut inner = lock(&self.inner);
+        let generation = inner.access_generation.get(&room).copied().unwrap_or(0);
+        if item.access_generation != generation {
+            drop(item.take_checked());
+            item.access_generation = generation;
+            let urgent = is_control(&item.entry);
+            inner.ready.entry(room).or_default().push(item, urgent);
+            inner.quiet.remove(&room);
+        } else {
+            inner.queue(room, item);
+        }
     }
 
     /// Admission of this entry ended unpublished: failed, or dropped for `need` (with the head
@@ -2430,6 +2633,22 @@ impl Frontier {
     ) {
         let mut inner = lock(&self.inner);
         inner.admitting.remove(&(room, author, seq));
+        if let Some((peer, mut item)) = kept.as_ref().cloned().filter(|(_, item)| {
+            item.access_generation != inner.access_generation.get(&room).copied().unwrap_or(0)
+        }) {
+            drop(item.take_checked());
+            item.access_generation = inner.access_generation.get(&room).copied().unwrap_or(0);
+            inner.rest.remove(&(room, author, seq));
+            inner.admitting.insert((room, author, seq), peer);
+            let urgent = is_control(&item.entry);
+            inner.ready.entry(room).or_default().push(item, urgent);
+            inner.refresh(room, author, seq);
+            inner.quiet.remove(&room);
+            drop(inner);
+            self.handed.notify_one();
+            self.change();
+            return;
+        }
         if let Some((need, head)) = need {
             inner.needs.entry(room).or_default().insert(need, head);
             let wait = at.map_or(Wait::Need(need), |(a, s)| Wait::At(a, s));
@@ -2474,6 +2693,21 @@ impl Frontier {
         also: &mut Vec<(Digest32, u64)>,
     ) -> bool {
         let mut inner = lock(&self.inner);
+        if kept.1.access_generation != inner.access_generation.get(&room).copied().unwrap_or(0) {
+            let (peer, mut item) = kept;
+            drop(item.take_checked());
+            item.access_generation = inner.access_generation.get(&room).copied().unwrap_or(0);
+            inner.rest.remove(&(room, author, seq));
+            inner.admitting.insert((room, author, seq), peer);
+            let urgent = is_control(&item.entry);
+            inner.ready.entry(room).or_default().push(item, urgent);
+            inner.refresh(room, author, seq);
+            inner.quiet.remove(&room);
+            drop(inner);
+            self.handed.notify_one();
+            self.change();
+            return true;
+        }
         if !inner
             .controls
             .get(&(room, a))
@@ -2604,7 +2838,7 @@ impl Frontier {
         let mut inner = lock(&self.inner);
         for ((r, _), waiters) in &mut inner.waiting {
             if *r == room {
-                for (_, kept) in waiters.iter_mut() {
+                for kept in waiters.values_mut() {
                     if kept.as_ref().is_some_and(|(p, _)| *p == peer) {
                         *kept = None;
                     }
@@ -2629,7 +2863,7 @@ impl Frontier {
         let inner = &mut *guard;
         let mut any = false;
         for waiters in inner.waiting.values_mut() {
-            for (_, kept) in waiters.iter_mut() {
+            for kept in waiters.values_mut() {
                 if kept
                     .as_ref()
                     .is_some_and(|(_, ready)| only.is_none_or(|key| ready.charge.connection == key))
@@ -2739,7 +2973,7 @@ impl Frontier {
         }
         inner.views.remove(&room);
         if let Some(waiters) = inner.waiting.remove(&(room, Wait::Need(*need))) {
-            for ((author, seq), _) in &waiters {
+            for (author, seq) in waiters.keys() {
                 inner
                     .waits_for
                     .insert((room, *author, *seq), Wait::Need(rest));
@@ -2882,6 +3116,7 @@ pub(crate) enum LocalWait {
 pub(crate) struct News {
     have: u64,
     standing: Option<(u64, u64, bool, bool, bool)>,
+    access_generation: u64,
 }
 
 fn gone() -> Error {
@@ -3035,6 +3270,11 @@ impl Connection {
             have: self
                 .holdings
                 .version(self.room, self.peer, self.conn.serial()),
+            access_generation: lock(&self.frontier.inner)
+                .access_generation
+                .get(&self.room)
+                .copied()
+                .unwrap_or(0),
             standing: self.cell.current().map(|snapshot| {
                 let me = snapshot.me();
                 (
@@ -3094,6 +3334,7 @@ impl Connection {
         }
         let mut have = self.holdings.open(self.room, self.peer, &self.conn);
         let mut published = self.cell.next_publication();
+        let mut changed = self.frontier.changed.subscribe();
         let local = lock(&self.local).take();
         let room_local = matches!(local, Some(LocalWait::Room));
         let mut bytes = match local {
@@ -3103,6 +3344,7 @@ impl Connection {
         loop {
             have.borrow_and_update();
             published.borrow_and_update();
+            changed.borrow_and_update();
             let Some(at) = *lock(&self.parked) else {
                 return Ok(());
             };
@@ -3112,6 +3354,7 @@ impl Connection {
                     biased;
                     () = self.fence.retired() => return Err(gone()),
                     changed = have.changed() => changed.map_err(|_| gone())?,
+                    result = changed.changed() => result.map_err(|_| gone())?,
                     changed = published.changed() => {
                         changed.map_err(|_| gone())?;
                         local_edge = room_local;
@@ -3361,12 +3604,14 @@ async fn tell(c: &Connection) -> Result<()> {
     let mut told: BTreeMap<(Digest32, u64), AuthorHave> = BTreeMap::new();
     // The record and the peer's Have version last compared: neither changed, nothing to tell.
     let mut compared: Option<(Arc<HeldHistory>, u64)> = None;
+    #[cfg(feature = "authority-candidate")]
+    let mut told_access = None;
     loop {
         c.until_news().await?;
-        let before = c.news();
         published.borrow_and_update();
         frontier.borrow_and_update();
         let version = *peer_have.borrow_and_update();
+        let before = c.news();
         let snapshot = current(c, &cell)?;
         // A peer that is not a member is told only its own row. What it was told of other
         // authors while it was one went with its leave; it is told them afresh when it is a
@@ -3410,6 +3655,20 @@ async fn tell(c: &Connection) -> Result<()> {
             telling.reset();
             true
         };
+        // Reannounce just the peer's own current row, not the archive.
+        // This also wakes a peer refused while the service proof was stale.
+        #[cfg(feature = "authority-candidate")]
+        if snapshot.history().is_some() {
+            let renewed = compared.as_ref().is_none_or(|(_, at)| *at != version)
+                && lock(&c.holdings.peers)
+                    .get_mut(&(c.room, c.peer, c.conn.serial()))
+                    .is_some_and(|entry| std::mem::take(&mut entry.renew_service));
+            let prior = told_access.replace(before.access_generation);
+            if renewed || prior.is_some_and(|at| at != before.access_generation) {
+                told.retain(|(author, _), have| *author != c.peer || !have.is_newest_page());
+                compared = None;
+            }
+        }
         let held = snapshot
             .history()
             .filter(|now| {
@@ -3863,6 +4122,31 @@ async fn ask(c: &Connection) -> Result<()> {
             // A parked connection keeps no request marked: another connection may ask it.
             continued = None;
             drop(c.frontier.take_partial((c.room, c.peer, c.conn.serial())));
+            #[cfg(feature = "authority-candidate")]
+            {
+                // A history refusal waits for a new Have, but the very
+                // evidence that restores service travels separately. Keep
+                // the original wait alive (including its local release edge)
+                // while processing only the evidence stream's own news.
+                let resumed = c.until_news();
+                tokio::pin!(resumed);
+                loop {
+                    fence_news.borrow_and_update();
+                    if current(c, &cell)?.is_member(&c.peer) {
+                        match super::fence::turn(c, &mut fence).await {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(error) => fence.defer(c, &error).await,
+                        }
+                    }
+                    tokio::select! {
+                        biased;
+                        result=&mut resumed=>{result?;break;}
+                        changed=fence_news.changed()=>if changed.is_err(){return Ok(());},
+                        ()=fence.ready()=>{}
+                    }
+                }
+            }
         }
         c.until_news().await?;
         let before = c.news();
@@ -4272,12 +4556,17 @@ fn controls_first(
     author: Digest32,
     held: &PeerAuthor,
     asked: Option<&Runs>,
+    use_cut: bool,
 ) -> Option<Ask> {
     let (head, anchor) = under(held, row)?;
     let size = head.root.leaves;
-    let covered = row.controls_covered();
+    let cut = use_cut.then(|| row.adopted_through()).flatten();
+    let covered = cut.map_or_else(
+        || row.controls_covered(),
+        |cut| row.suffix_covered().unwrap_or(cut).max(cut),
+    );
     // Coverage through `size - 1` is what a post at `size` waits for.
-    let want = if row.walked_runs().is_empty() && covered + 1 < size {
+    let want = if (cut.is_some() || row.walked_runs().is_empty()) && covered + 1 < size {
         covers(&held.controls, covered + 1, size).then_some(RangeWant::Controls {
             lo: covered + 1,
             hi: size,
@@ -4288,7 +4577,7 @@ fn controls_first(
         // the short proof list strands the oldest controls of a sparse author.
         let controls = row.control_positions();
         let mut eligible = controls.iter().enumerate().filter_map(|(i, &seq)| {
-            if seq > size || owed.from(seq) != seq {
+            if seq > size || cut.is_some_and(|cut| seq <= cut) || owed.from(seq) != seq {
                 return None;
             }
             let (_, end) = run_of(&held.bodies, seq)?;
@@ -4532,6 +4821,7 @@ fn choose(
                         author,
                         held,
                         view.asked.get(&author),
+                        false,
                     )
                 });
                 if let Some(ask) = before {
@@ -4622,6 +4912,7 @@ fn choose(
                 author,
                 held,
                 view.asked.get(&author),
+                true,
             );
             if let Some(ask) = before.and_then(|ask| pass(prefer, ask)) {
                 return Some(ask);
@@ -4658,9 +4949,35 @@ fn choose(
                 }
                 seq = next;
             };
+            #[cfg(feature = "authority-candidate")]
+            if let Some(seq) = row.current_package.filter(|seq| {
+                *seq <= size
+                    && !row.held(*seq)
+                    && free(*seq) == *seq
+                    && run_of(&held.bodies, *seq).is_some()
+            }) {
+                let want = if row.owed_bodies().contains(seq) {
+                    RangeWant::Body { seq, offset: 0 }
+                } else {
+                    RangeWant::Entries { lo: seq, hi: seq }
+                };
+                if let Some(ask) = pass(
+                    prefer,
+                    Ask {
+                        author,
+                        head: Arc::clone(head),
+                        anchor: size,
+                        want,
+                        need: None,
+                    },
+                ) {
+                    return Some(ask);
+                }
+            }
             for (a, b) in row.owed_bodies().iter() {
                 for &(c_lo, c_hi) in &held.bodies {
-                    let (lo, hi) = (a.max(c_lo), b.min(c_hi).min(size));
+                    let first = row.adopted_through().map_or(1, |cut| cut.saturating_add(1));
+                    let (lo, hi) = (a.max(c_lo).max(first), b.min(c_hi).min(size));
                     if lo > hi {
                         continue;
                     }
@@ -4692,11 +5009,16 @@ fn choose(
             // This node's own missing prefix is walked oldest first: own recovery settles the
             // next contiguous own position before later sender generations
             // (`require_own_recovery_complete`).
-            let newest = !debt.oldest.contains(&author) && author != c.node;
+            let newest = author != c.node
+                && (row.adopted_through().is_some() || !debt.oldest.contains(&author));
             let Some((head, anchor)) = under(held, row) else {
                 continue;
             };
-            let mut debts: Vec<(u64, u64)> = row.window().into_iter().collect();
+            let mut debts: Vec<(u64, u64)> = if row.adopted_through().is_some() {
+                Vec::new()
+            } else {
+                row.window().into_iter().collect()
+            };
             if !row.conflict {
                 for owed in view
                     .archive
@@ -4712,6 +5034,9 @@ fn choose(
             debts.sort_unstable();
             if newest {
                 debts.reverse();
+            }
+            if row.adopted_through().is_some() {
+                debts.extend(row.window());
             }
             let owed = owed(&author, prefer);
             // As in controls_first, older body pages can outlive the proof listing.
@@ -5133,14 +5458,21 @@ async fn exchange<'a>(
     let handing = if handing.is_empty() {
         Vec::new()
     } else {
+        let snapshot = c.cell.current();
+        let history = snapshot.as_ref().and_then(|s| s.history());
         let ready = handing
             .into_iter()
             .map(|(head, entry, key_body)| Ready {
                 head,
+                scheduled_cut: history
+                    .and_then(|h| h.author(&entry.skeleton.author_id))
+                    .and_then(HeldAuthor::adopted_through)
+                    .unwrap_or(0),
                 entry: Arc::new(entry),
                 key_body,
                 charge: Arc::clone(&shared),
                 checked: None,
+                access_generation: 0,
             })
             .collect();
         c.frontier.hand(room, peer, ready)

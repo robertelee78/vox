@@ -16,6 +16,8 @@ mod member_fold;
 pub(crate) mod sender;
 mod sparse;
 mod view;
+#[cfg(feature = "authority-candidate")]
+pub(super) use view::RecipientCut;
 pub(in crate::node::channel) use view::{
     recipient_body_eligibility_at, ConsentFacts, SemanticState, SemanticWork, PAGE_ROWS, REFRESHING,
 };
@@ -282,7 +284,7 @@ pub(crate) fn fork_proof_lowers(
     Ok(current.is_none_or(|boundary| candidate < boundary))
 }
 
-fn removal_generation_key(room: &Digest32) -> String {
+pub(super) fn removal_generation_key(room: &Digest32) -> String {
     use std::fmt::Write as _;
     let mut key = String::with_capacity(88);
     key.push_str("room-removal-generation/");

@@ -11,9 +11,43 @@ use crate::governance::sender_statement::SealedSenderArtifact;
 use crate::log::history::{
     ConsistencyVerifier, ConsistentPrefix, HistoryStep, SignedHead, WorkBudget,
 };
+use crate::node::channel::current::Adoption;
 use crate::node::channel::governance::{candidate, sender::SenderEvidenceVerify};
 use crate::node::channel::{AuthorityDerivation, RoomLock};
 use crate::node::fence_post::Manifest;
+
+type CheckedControls = Vec<(
+    crate::log::history::EntryReference,
+    crate::log::history::SignedEntryKind,
+)>;
+
+struct AdoptionCandidate {
+    authority: VerifiedAuthority,
+    artifact: Artifact,
+    branches: Vec<ConsistentPrefix>,
+    manifests: Vec<(Subject, Digest32)>,
+    observed: Vec<(Subject, Digest32)>,
+}
+
+/// Verify stored evidence without installing a current-state witness.
+pub(in crate::node::actor) fn for_adoption(
+    local: Arc<PrivateServing>,
+    room: Arc<RoomLock>,
+    store: Arc<Store>,
+    evidence: Evidence,
+) -> Result<Adoption> {
+    let admission = Admission {
+        id: evidence.manifest.room,
+        epoch: evidence.manifest.epoch,
+        source: Source::Stored {
+            id: evidence.manifest.id(),
+        },
+        local,
+        room,
+        store,
+    };
+    admission.adoption(evidence)
+}
 
 pub(super) struct Admission {
     local: Arc<PrivateServing>,
@@ -67,6 +101,557 @@ impl Admission {
             },
         };
         admission.install(evidence)
+    }
+
+    fn select_adoption(
+        &self,
+        sender: Digest32,
+        recipient: Digest32,
+        creator: Digest32,
+    ) -> Result<AdoptionCandidate> {
+        let mut subjects = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .room
+                .blocking_lock()
+                .fence_summaries(&self.store, after, 64)?;
+            for hold in page.holds {
+                if let Subject::AuthorityFor {
+                    signer,
+                    recipient: target,
+                } = hold.manifest.subject
+                {
+                    if target == recipient {
+                        subjects.push((signer, hold.manifest.subject, hold.manifest.id()));
+                    }
+                }
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        let observed: Vec<_> = subjects
+            .iter()
+            .map(|(_, subject, id)| (*subject, *id))
+            .collect();
+        let mut conflicts = Conflicts::default();
+        let mut candidates = Vec::new();
+        for (signer, subject, expected) in subjects {
+            let Some(proof) = self.load(subject)? else {
+                continue;
+            };
+            if proof.manifest.id() != expected {
+                return Err(Error::Profile("Pending: authority evidence moved"));
+            }
+            let mut artifact = Artifact::from_wire(&proof.bytes)?;
+            let authority =
+                match artifact.verified_authority(self.id, self.now().get(), &mut conflicts) {
+                    Ok(authority) => authority,
+                    Err(Error::Profile(reason)) if reason.starts_with("Pending:") => {
+                        return Err(Error::Profile(reason));
+                    }
+                    Err(_) => continue,
+                };
+            if authority.statement().signer != signer || authority.statement().epoch != self.epoch {
+                continue;
+            }
+            if authority.membership(&recipient).is_none() || authority.membership(&sender).is_none()
+            {
+                return Err(Error::Profile("Pending: recipient-targeted authority lacks exact sender or recipient membership proof"));
+            }
+            let branches = artifact.verified_consistency(&authority)?;
+            candidates.push(AdoptionCandidate {
+                authority,
+                artifact,
+                branches,
+                manifests: vec![(subject, expected)],
+                observed: Vec::new(),
+            });
+        }
+        candidates
+            .retain(|candidate| !conflicts.suspended(&candidate.authority.statement().signer));
+        if candidates.is_empty() {
+            return Err(Error::Profile(
+                "Pending: exact sender and recipient authority proofs missing",
+            ));
+        }
+        let mut selected = 0;
+        for index in 1..candidates.len() {
+            match self.compare_adoption(&candidates[selected], &candidates[index])? {
+                std::cmp::Ordering::Less => selected = index,
+                std::cmp::Ordering::Equal
+                    if candidates[index].authority.statement().signer == creator
+                        && candidates[selected].authority.statement().signer != creator =>
+                {
+                    selected = index;
+                }
+                _ => {}
+            }
+        }
+        let mut chosen = candidates.swap_remove(selected);
+        for candidate in &candidates {
+            if self.compare_adoption(candidate, &chosen)? == std::cmp::Ordering::Greater {
+                return Err(Error::Profile(
+                    "Pending: no strongest compatible authority cut",
+                ));
+            }
+        }
+        chosen.observed = observed;
+        Ok(chosen)
+    }
+
+    fn adoption(&self, evidence: Evidence) -> Result<Adoption> {
+        use crate::governance::sender_statement::{AdministrativeEligibility, ConsentValue};
+
+        let _lease = self
+            .local
+            .secret_work
+            .try_read()
+            .map_err(|_| Error::AtRestLocked)?;
+        let manifest = &evidence.manifest;
+        let Subject::Sender { sender, recipient } = manifest.subject else {
+            return Err(refused());
+        };
+        if recipient != self.local.node || sender == recipient || manifest.owner != sender {
+            return Err(refused());
+        }
+        let (key, context, instance, binding, creator) = {
+            let room = self.room.blocking_lock();
+            self.check(&room, manifest)?;
+            if room
+                .fence_manifest(&self.store, manifest.subject)?
+                .as_ref()
+                .map(Manifest::id)
+                != Some(manifest.id())
+            {
+                return Err(refused());
+            }
+            (
+                room.history_author_key(&sender).ok_or_else(refused)?,
+                room.join_context()?,
+                room.history_instance(&self.store)?,
+                fence::binding(&room, &self.store)?,
+                room.genesis().creator_pubkey().fingerprint(),
+            )
+        };
+        evidence.check(&key)?;
+        let ring = self
+            .local
+            .evidence
+            .ring
+            .as_ref()
+            .ok_or(Error::AtRestLocked)?;
+        let original = SealedSenderArtifact::from_wire(&evidence.bytes)?
+            .open(
+                &ring.blocking_lock(),
+                &context,
+                sender,
+                recipient,
+                self.now().get(),
+            )?
+            .verify_originals(self.id, sender, recipient)?;
+        let statement = original.statement();
+        if !matches!(&statement.value.consent, ConsentValue::Grant { source, .. }
+            if statement.value.reset.as_ref().is_none_or(|reset| source.seq > reset.seq))
+            || statement.value.termination.is_some()
+        {
+            return Err(Error::Profile(
+                "Pending: sender has no current effective grant",
+            ));
+        }
+
+        let mut chosen = self.select_adoption(sender, recipient, creator)?;
+        let (endpoints, branches) = self.sender_endpoints(&chosen, &original)?;
+        let (sender_head, sender_suffix) = self.adoption_head(
+            &statement.head,
+            &original.artifact().evidence,
+            original.branches(),
+            true,
+        )?;
+        let mut heads = vec![(
+            statement.head.head.binding.author,
+            sender_head,
+            statement.head.head.root.controls,
+        )];
+        for boundary in &endpoints {
+            // A newer issuer endpoint supplied by this sender was proved
+            // against the chosen base above. Its original is in that envelope,
+            // not necessarily in the older administrative file.
+            let (artifact, receipts) = if chosen.artifact.heads.contains_key(&boundary.head.id()) {
+                (&chosen.artifact, chosen.branches.as_slice())
+            } else {
+                (&original.artifact().evidence, original.branches())
+            };
+            let (head, _) = self.adoption_head(boundary, artifact, receipts, false)?;
+            heads.push((
+                boundary.head.binding.author,
+                head,
+                boundary.head.root.controls,
+            ));
+        }
+        let verified =
+            original.verify_portable_authority_at(&chosen.authority, &endpoints, &branches)?;
+        if verified.administrative_eligibility() != AdministrativeEligibility::NotExcluded {
+            return Err(refused());
+        }
+        verified.require_grant_incarnation()?;
+        let mut controls = verified.verified_controls().to_vec();
+        for control in sender_suffix {
+            if !controls.iter().any(|held| held.0 == control.0) {
+                controls.push(control);
+            }
+        }
+        let valid_until = chosen.authority.valid_until();
+        let room = self.room.blocking_lock();
+        self.check(&room, manifest)?;
+        if room.history_instance(&self.store)? != instance
+            || fence::binding(&room, &self.store)? != binding
+            || room
+                .fence_manifest(&self.store, manifest.subject)?
+                .as_ref()
+                .map(Manifest::id)
+                != Some(manifest.id())
+        {
+            return Err(Error::Profile("Pending: sender evidence inputs moved"));
+        }
+        for (subject, id) in &chosen.manifests {
+            if room
+                .fence_manifest(&self.store, *subject)?
+                .as_ref()
+                .map(Manifest::id)
+                != Some(*id)
+            {
+                return Err(Error::Profile("Pending: authority evidence inputs moved"));
+            }
+        }
+        let mut observed = Vec::new();
+        let mut after = None;
+        loop {
+            let page = room.fence_summaries(&self.store, after, 64)?;
+            for hold in page.holds {
+                if matches!(hold.manifest.subject, Subject::AuthorityFor { recipient: target, .. } if target == recipient)
+                {
+                    observed.push((hold.manifest.subject, hold.manifest.id()));
+                }
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        if observed != chosen.observed {
+            return Err(Error::Profile("Pending: authority candidate set moved"));
+        }
+        for (author, expected, _) in &heads {
+            if room.history_author_frozen(author)
+                || room
+                    .history_head(&self.store, author)?
+                    .as_ref()
+                    .map(SignedHead::id)
+                    != *expected
+            {
+                return Err(Error::Profile("Pending: accepted evidence head moved"));
+            }
+        }
+        room.adoption_sender_originals(
+            &self.store,
+            &chosen.authority,
+            verified.statement(),
+            self.now(),
+        )?;
+        chosen.manifests.push((manifest.subject, manifest.id()));
+        let binding = room
+            .history_read(&self.store)?
+            .current_binding(&recipient, binding)?;
+        Ok(Adoption {
+            sender: verified,
+            authority: chosen.authority,
+            manifests: chosen.manifests,
+            controls,
+            valid_until,
+            heads,
+            binding,
+        })
+    }
+
+    /// Compare whole issuer sets, proving every changed branch. Incomparable
+    /// cuts are never spliced.
+    fn adoption_endpoints(candidate: &AdoptionCandidate) -> &[Boundary] {
+        if candidate.authority.statement().purpose == Purpose::Assembly {
+            &candidate.artifact.endpoints
+        } else {
+            &candidate.authority.statement().boundaries
+        }
+    }
+
+    fn compare_adoption(
+        &self,
+        left: &AdoptionCandidate,
+        right: &AdoptionCandidate,
+    ) -> Result<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+        let a = Self::adoption_endpoints(left);
+        let b = Self::adoption_endpoints(right);
+        let left_only = a
+            .iter()
+            .any(|old| !b.iter().any(|new| new.head.binding == old.head.binding));
+        let right_only = b
+            .iter()
+            .any(|new| !a.iter().any(|old| old.head.binding == new.head.binding));
+        if left_only && right_only {
+            return Err(Error::Profile(
+                "Pending: incomparable authority issuer sets",
+            ));
+        }
+        if (left_only || right_only) && left.authority.basis() != right.authority.basis() {
+            return Err(Error::Profile(
+                "Pending: different creator bases require ordinary comparison",
+            ));
+        }
+        let mut direction = if left_only {
+            Ordering::Greater
+        } else if right_only {
+            Ordering::Less
+        } else {
+            Ordering::Equal
+        };
+        for old in a {
+            let Some(new) = b.iter().find(|new| new.head.binding == old.head.binding) else {
+                continue;
+            };
+            if old == new {
+                continue;
+            }
+            let order = old.head.root.leaves.cmp(&new.head.root.leaves);
+            if order == Ordering::Equal || (direction != Ordering::Equal && direction != order) {
+                return Err(Error::Profile("Pending: incomparable authority branches"));
+            }
+            let (prefix, later, artifact) = if order == Ordering::Less {
+                (old, new, &right.artifact)
+            } else {
+                (new, old, &left.artifact)
+            };
+            let head = artifact.heads.get(&later.head.id()).ok_or_else(refused)?;
+            let receipts = if order == Ordering::Less {
+                &right.branches
+            } else {
+                &left.branches
+            };
+            if !Self::has_branch(receipts, prefix, head) {
+                self.branch(prefix, head)?;
+            }
+            direction = order;
+        }
+        Ok(direction)
+    }
+
+    /// Locally committed ordinary extensions need an exact branch and, when
+    /// controls moved, a complete independently verified harmless suffix.
+    fn has_branch(receipts: &[ConsistentPrefix], old: &Boundary, later: &SignedHead) -> bool {
+        receipts.iter().any(|receipt| {
+            receipt.binding() == old.head.binding
+                && receipt.prefix() == old.head.root
+                && receipt.head_id() == later.id()
+                && receipt.root() == later.root
+        })
+    }
+
+    /// The issuer can have posted (or consented to another reader) since the
+    /// last administrative publication. Extend only over exact original
+    /// branches whose entire intervening control set has no administrative effect.
+    fn sender_endpoints(
+        &self,
+        chosen: &AdoptionCandidate,
+        original: &crate::governance::sender_statement::OriginalSenderEvidence,
+    ) -> Result<(Vec<Boundary>, Vec<ConsistentPrefix>)> {
+        let mut endpoints = Self::adoption_endpoints(chosen).to_vec();
+        let mut branches = chosen.branches.clone();
+        for required in &original.statement().authority {
+            let target = endpoints
+                .iter_mut()
+                .find(|p| p.head.binding == required.head.binding)
+                .ok_or(Error::Profile("Pending: sender issuer boundary missing"))?;
+            if *target == *required {
+                continue;
+            }
+            if required.head.root.leaves > target.head.root.leaves {
+                let head = original
+                    .artifact()
+                    .evidence
+                    .heads
+                    .get(&required.head.id())
+                    .ok_or_else(refused)?;
+                if !Self::has_branch(original.branches(), target, head)
+                    && !self.both_accepted(target, head)?
+                {
+                    self.branch_with_sources(target, head, Some(&original.artifact().evidence))?;
+                }
+                if required.head.root.controls != target.head.root.controls
+                    && !original.covers_pair_suffix(target, required)
+                {
+                    self.adoption_suffix(target, head, false)?;
+                }
+                *target = *required;
+            } else {
+                let head = chosen
+                    .artifact
+                    .heads
+                    .get(&target.head.id())
+                    .ok_or_else(refused)?;
+                if !Self::has_branch(&branches, required, head)
+                    && !Self::has_branch(original.branches(), required, head)
+                {
+                    branches.push(self.branch_with_sources(
+                        required,
+                        head,
+                        Some(&chosen.artifact),
+                    )?);
+                }
+            }
+        }
+        Ok((endpoints, branches))
+    }
+
+    fn adoption_head(
+        &self,
+        boundary: &Boundary,
+        artifact: &Artifact,
+        receipts: &[ConsistentPrefix],
+        sender: bool,
+    ) -> Result<(Option<Digest32>, CheckedControls)> {
+        let current = {
+            let room = self.room.blocking_lock();
+            if room.history_author_frozen(&boundary.head.binding.author) {
+                return Err(refused());
+            }
+            room.history_head(&self.store, &boundary.head.binding.author)?
+        };
+        let Some(current) = current else {
+            return Ok((None, Vec::new()));
+        };
+        if current.target() == boundary.head {
+            return Ok((Some(current.id()), Vec::new()));
+        }
+        if current.root.leaves == boundary.head.root.leaves {
+            return Err(Error::Profile("Unusable: conflicting exact signed head"));
+        }
+        let controls = if current.root.leaves > boundary.head.root.leaves {
+            if !Self::has_branch(receipts, boundary, &current)
+                && !self.both_accepted(boundary, &current)?
+            {
+                self.branch_with_sources(boundary, &current, Some(artifact))?;
+            }
+            if current.root.controls != boundary.head.root.controls {
+                self.adoption_suffix(boundary, &current, sender)?
+            } else {
+                Vec::new()
+            }
+        } else {
+            let prefix = Boundary {
+                head: current.target(),
+                terminal: [0; 32],
+                acknowledged: [0; 32],
+            };
+            let later = artifact
+                .heads
+                .get(&boundary.head.id())
+                .ok_or_else(refused)?;
+            if !Self::has_branch(receipts, &prefix, later) {
+                self.branch_with_sources(&prefix, later, Some(artifact))?;
+            }
+            Vec::new()
+        };
+        Ok((Some(current.id()), controls))
+    }
+
+    fn adoption_suffix(
+        &self,
+        old: &Boundary,
+        current: &SignedHead,
+        sender: bool,
+    ) -> Result<
+        Vec<(
+            crate::log::history::EntryReference,
+            crate::log::history::SignedEntryKind,
+        )>,
+    > {
+        use crate::log::history::SignedEntryKind;
+        let from = old.head.root.leaves.checked_add(1).ok_or_else(refused)?;
+        let author = old.head.binding.author;
+        let room = self.room.blocking_lock();
+        let read = room.history_read(&self.store)?;
+        if read
+            .controls_covered_from(&author, from)?
+            .is_none_or(|end| end < current.root.leaves)
+        {
+            return Err(Error::Profile(
+                "Pending: ordinary control suffix coverage missing",
+            ));
+        }
+        let mut next = from;
+        let mut controls = Vec::new();
+        while let Some(seq) = read.history_next_control_from(&author, next)? {
+            if seq > current.root.leaves {
+                break;
+            }
+            let (_, header) =
+                read.history_validated_header(&author, seq)?
+                    .ok_or(Error::Profile(
+                        "Pending: verified suffix control header missing",
+                    ))?;
+            let kind = header
+                .skeleton
+                .v2
+                .as_ref()
+                .ok_or(Error::Profile(
+                    "Pending: suffix signed control kind missing",
+                ))?
+                .kind;
+            let administrative_effect = if kind == SignedEntryKind::Governance && !sender {
+                use crate::governance::entry::{GovBody, GovEntry};
+                let original = read
+                    .history_entry(&header.entry_hash())?
+                    .ok_or_else(refused)?;
+                !matches!(
+                    GovEntry::body_bound_to(&original)?,
+                    GovBody::ConsentGrant(_) | GovBody::ConsentRevocation(_)
+                )
+            } else {
+                kind == SignedEntryKind::Governance
+            };
+            if !kind.is_control()
+                || administrative_effect
+                || kind == SignedEntryKind::Termination
+                || (sender && kind == SignedEntryKind::KeyPackage)
+            {
+                return Err(Error::Profile(
+                    "Pending: relevant original control after signed cut",
+                ));
+            }
+            if !read.history_effect_finished(&header.entry_hash())? {
+                return Err(Error::Profile(
+                    "Pending: suffix control dependencies not settled",
+                ));
+            }
+            controls.push((
+                crate::log::history::EntryReference {
+                    author,
+                    seq,
+                    hash: header.entry_hash(),
+                },
+                kind,
+            ));
+            next = seq.checked_add(1).ok_or_else(refused)?;
+        }
+        if current.root.controls.checked_sub(old.head.root.controls) != Some(controls.len() as u64)
+        {
+            return Err(Error::Profile(
+                "Pending: suffix control coverage disagrees with signed heads",
+            ));
+        }
+        Ok(controls)
     }
 
     fn retired(&self) -> bool {
@@ -189,7 +774,7 @@ impl Admission {
         room.fence_promote_checked(&self.store, subject, id, binding, |batch| {
             if self.retired()
                 || !self.local.authority.current()
-                || history_stream::authorization_generation_in(
+                || history_stream::transfer_generation_in(
                     batch,
                     self.local.node,
                     self.id,
@@ -245,7 +830,7 @@ impl Admission {
             if previous.manifest.id() != old_id {
                 return Err(refused());
             }
-            let old = Artifact::from_wire(&previous.bytes)?;
+            let mut old = Artifact::from_wire(&previous.bytes)?;
             for statement in &old.statements {
                 let key = old
                     .keys
@@ -255,11 +840,21 @@ impl Admission {
                     return self.invalidate(subject, old_id);
                 }
             }
-            let old = &old.statements.last().ok_or_else(refused)?.statement;
-            if old.id()? == token.id() {
-                return Err(Error::Profile("same authority already retained"));
+            let old_statement_id = old.statements.last().ok_or_else(refused)?.statement.id()?;
+            if old_statement_id == token.id() {
+                let old_token = old.verified_authority(self.id, now, &mut conflicts)?;
+                if old_token
+                    .memberships
+                    .iter()
+                    .any(|(identity, answer)| token.membership(identity) != Some(answer))
+                {
+                    return Err(Error::Profile(
+                        "Pending: refreshed authority omits a retained membership answer",
+                    ));
+                }
             }
-            for earlier in &old.boundaries {
+            let old_statement = &old.statements.last().ok_or_else(refused)?.statement;
+            for earlier in &old_statement.boundaries {
                 let later = token
                     .statement()
                     .boundaries
@@ -272,7 +867,9 @@ impl Admission {
                         return Err(refused());
                     }
                     let head = artifact.heads.get(&later.head.id()).ok_or_else(refused)?;
-                    self.branch(earlier, head)?;
+                    if !self.both_accepted(earlier, head)? {
+                        self.branch_with_sources(earlier, head, Some(&artifact))?;
+                    }
                 }
             }
         }
@@ -458,20 +1055,55 @@ impl Admission {
         Ok(true)
     }
 
+    // Committed heads share the verified consistency chain. The local proof
+    // cache need not also retain every intermediate range of that chain.
+    fn both_accepted(&self, earlier: &Boundary, head: &SignedHead) -> Result<bool> {
+        let room = self.room.blocking_lock();
+        let read = room.history_read(&self.store)?;
+        Ok(earlier.head.binding == head.binding
+            && earlier.head.root.leaves < head.root.leaves
+            && read.history_head_accepted(&earlier.head.id(), head.binding)?
+            && read.history_head_accepted(&head.id(), head.binding)?
+            && !room.history_author_frozen(&head.binding.author))
+    }
+
     /// Verify an exact old prefix using only the ordinary indexed consistency
     /// path. A larger sequence number alone cannot displace a held generation.
     fn branch(&self, old: &Boundary, current: &SignedHead) -> Result<ConsistentPrefix> {
+        self.branch_with_sources(old, current, None)
+    }
+
+    fn branch_with_sources(
+        &self,
+        old: &Boundary,
+        current: &SignedHead,
+        sources: Option<&Artifact>,
+    ) -> Result<ConsistentPrefix> {
         let mut support = Artifact::default();
         let (key, proof) = {
             let room = self.room.blocking_lock();
             let key = room
                 .history_author_key(&old.head.binding.author)
                 .ok_or_else(refused)?;
-            let proof = candidate::original_consistency(
-                &room.history_read(&self.store)?,
+            let read = room.history_read(&self.store)?;
+            if let Some(receipt) = read.history_prefix_receipt(
+                &current.id(),
+                &old.head.binding.author,
+                old.head.root.leaves,
+            )? {
+                if receipt.prefix() == old.head.root
+                    && receipt.root() == current.root
+                    && receipt.binding() == old.head.binding
+                {
+                    return Ok(receipt);
+                }
+            }
+            let proof = candidate::consistency_with_sources(
+                &read,
                 old.head,
                 current,
                 &mut support,
+                sources,
             )?;
             (key, proof)
         };
@@ -547,7 +1179,11 @@ impl Admission {
                 .heads
                 .get(&statement.head.head.id())
                 .ok_or_else(refused)?;
-            self.branch(&earlier.head, head)?;
+            if !self.both_accepted(&earlier.head, head)?
+                && !Self::has_branch(original.branches(), &earlier.head, head)
+            {
+                self.branch_with_sources(&earlier.head, head, Some(&original.artifact().evidence))?;
+            }
         }
         let (settled, creator) = {
             let room = self.room.blocking_lock();
@@ -580,25 +1216,10 @@ impl Admission {
                 }
             }
         }
-        let mut authority = self.load_authority(creator, recipient)?;
-        if authority.membership(&sender).is_none() {
-            authority.merge_memberships(&self.load_authority(creator, sender)?)?;
-        }
-        original.verify_portable_authority(&authority)?;
-        Ok(Checked::Portable(authority))
-    }
-
-    fn load_authority(&self, signer: Digest32, recipient: Digest32) -> Result<VerifiedAuthority> {
-        let evidence = self
-            .load(Subject::AuthorityFor { signer, recipient })?
-            .ok_or(Error::Profile(
-                "Pending: missing exact room membership proof",
-            ))?;
-        Artifact::from_wire(&evidence.bytes)?.verified_authority(
-            self.id,
-            self.now().get(),
-            &mut Conflicts::default(),
-        )
+        let chosen = self.select_adoption(sender, recipient, creator)?;
+        let (endpoints, branches) = self.sender_endpoints(&chosen, &original)?;
+        original.verify_portable_authority_at(&chosen.authority, &endpoints, &branches)?;
+        Ok(Checked::Portable(chosen.authority))
     }
 }
 

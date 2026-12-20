@@ -412,6 +412,17 @@ impl Artifact {
         target: Digest32,
         index: &SelectionIndex,
     ) -> Result<Self> {
+        self.for_members_indexed(target, &[], index)
+    }
+
+    /// Include only independently requested current room members in addition
+    /// to the recipient and issuer dependencies.
+    pub(crate) fn for_members_indexed(
+        &self,
+        target: Digest32,
+        members: &[Digest32],
+        index: &SelectionIndex,
+    ) -> Result<Self> {
         let root = self
             .statements
             .first()
@@ -425,6 +436,7 @@ impl Artifact {
         }
         let mut identities = index.identities.clone();
         identities.insert(target);
+        identities.extend(members.iter().copied());
         let mut selected = index.fixed.clone();
         selected.extend(identities.iter().map(|identity| Subject {
             kind: FactKind::Membership,
@@ -1494,10 +1506,11 @@ impl Artifact {
             return Err(invalid("Pending: declared original fork proof missing"));
         }
         let id = candidate.statement.id()?;
-        Ok(VerifiedAuthority {
+        let mut verified = VerifiedAuthority {
             statement: candidate.statement,
             id,
             basis: id,
+            deadline: 0,
             memberships: self.memberships(root)?,
             lookups: self
                 .lookups
@@ -1513,7 +1526,21 @@ impl Artifact {
                     ))
                 })
                 .collect::<Result<_>>()?,
-        })
+        };
+        verified.deadline = verified
+            .lookups
+            .iter()
+            .filter_map(|((commitment, _), value)| match value {
+                Some(Value::Issuer {
+                    standing: true,
+                    expiry,
+                    ..
+                }) if *commitment == root && *expiry != 0 => Some(*expiry),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(0);
+        Ok(verified)
     }
 
     pub(super) fn memberships(&self, root: Digest32) -> Result<BTreeMap<Digest32, Membership>> {
@@ -1586,7 +1613,7 @@ impl Artifact {
         if conflicts.observe(&assembly, key)? {
             return Err(invalid("authority assembly signer suspended"));
         }
-        let memberships = super::authority_suffix::verify(self, &base, &assembly, now)?;
+        let (memberships, deadline) = super::authority_suffix::verify(self, &base, &assembly, now)?;
         let mut ids: Vec<_> = self.statements[..self.statements.len() - 1]
             .iter()
             .map(|statement| statement.statement.id())
@@ -1607,6 +1634,7 @@ impl Artifact {
             id: assembly.statement.id()?,
             basis: base.basis(),
             statement: assembly.statement,
+            deadline,
             memberships,
             lookups: base.lookups,
         })

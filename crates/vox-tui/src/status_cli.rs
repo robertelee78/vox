@@ -456,6 +456,12 @@ fn render(v: &Value) -> Result<String, AppError> {
             }
         }
         let _ = writeln!(o, " (latest shown; earlier gaps may remain)");
+        if r["older_messages_not_loaded"] == true {
+            let _ = writeln!(
+                o,
+                "    older messages not loaded; unread messages and asks may be unknown"
+            );
+        }
         let _ = writeln!(
             o,
             "    messages: {}; Session steps: {}",

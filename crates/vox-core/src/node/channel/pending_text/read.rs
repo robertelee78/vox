@@ -31,19 +31,27 @@ enum Selected {
     Mark {
         reader: Digest32,
         marks: BTreeSet<Digest32>,
+        current: CurrentReads,
     },
     Flush(Box<Flush>),
 }
 struct Flush {
     append: Option<PendingText>,
     read: Vec<Digest32>,
+    current: CurrentReads,
     next: Option<ReadMarkScan>,
     complete: Option<ReadMarkEligibility>,
     sent_ms: u64,
 }
 
+#[cfg(feature = "authority-candidate")]
+type CurrentReads = Vec<(Entry, crate::node::channel::current::Grant)>;
+#[cfg(not(feature = "authority-candidate"))]
+type CurrentReads = Vec<()>;
+
 type ReadSelection = (
     Vec<Digest32>,
+    CurrentReads,
     Option<ReadMarkScan>,
     Option<ReadMarkEligibility>,
 );
@@ -58,6 +66,7 @@ pub(crate) struct Completed {
 pub(super) struct ReadAppend {
     row: ReadRow,
     sent_ms: u64,
+    current: CurrentReads,
 }
 impl ReadAppend {
     #[allow(clippy::too_many_arguments)]
@@ -71,6 +80,7 @@ impl ReadAppend {
         id: u64,
         sender: &SenderChain,
     ) -> Result<()> {
+        recheck_current(batch, entries, sek, room, &self.current, self.sent_ms)?;
         self.row.entry_hash = entry.entry_hash();
         let row = &self.row;
         batch.put_segment(
@@ -167,6 +177,11 @@ impl ChannelState {
                     return Err(Error::Profile("read selection changed; refresh and retry"));
                 }
                 let facts = self.consent_facts()?;
+                #[cfg(feature = "authority-candidate")]
+                let current_read = self.entries.read(store, &self.sek, &self.channel_id)?;
+                let current = CurrentReads::new();
+                #[cfg(feature = "authority-candidate")]
+                let mut current = current;
                 let mut marks = BTreeSet::new();
                 for hash in shown {
                     if rendered.was_read(&hash, &me)? {
@@ -189,11 +204,23 @@ impl ChannelState {
                         continue;
                     }
                     if !facts.can_read(&me, &entry.skeleton.author_id) {
-                        return Err(Error::Profile("read selection changed; refresh and retry"));
+                        #[cfg(feature = "authority-candidate")]
+                        let allowed = current_body(&current_read, &entry, me, now, &mut current)?;
+                        #[cfg(not(feature = "authority-candidate"))]
+                        let allowed = false;
+                        if !allowed {
+                            return Err(Error::Profile(
+                                "read selection changed; refresh and retry",
+                            ));
+                        }
                     }
                     marks.insert(hash);
                 }
-                Selected::Mark { reader: me, marks }
+                Selected::Mark {
+                    reader: me,
+                    marks,
+                    current,
+                }
             }
             Work::Flush { interval_ms } => {
                 if self.poisoned.get() {
@@ -203,6 +230,7 @@ impl ChannelState {
                     Selected::Flush(Box::new(Flush {
                         append: None,
                         read: Vec::new(),
+                        current: CurrentReads::new(),
                         next: self.read_mark_scan,
                         complete: self.read_mark_complete,
                         sent_ms: now.get(),
@@ -218,8 +246,13 @@ impl ChannelState {
                     } else {
                         self.select_pending_read_page(store, me, now, interval_ms)?
                     };
-                    let (read, next, complete) = selection.unwrap_or_else(|| {
-                        (Vec::new(), self.read_mark_scan, self.read_mark_complete)
+                    let (read, current, next, complete) = selection.unwrap_or_else(|| {
+                        (
+                            Vec::new(),
+                            CurrentReads::new(),
+                            self.read_mark_scan,
+                            self.read_mark_complete,
+                        )
                     });
                     let append = if read.is_empty() {
                         None
@@ -249,6 +282,7 @@ impl ChannelState {
                     Selected::Flush(Box::new(Flush {
                         append,
                         read,
+                        current,
                         next,
                         complete,
                         sent_ms: now.get(),
@@ -286,6 +320,17 @@ impl ChannelState {
             return Ok(None);
         }
         let facts = self.consent_facts()?;
+        #[cfg(feature = "authority-candidate")]
+        let current_read = self.entries.read(store, &self.sek, &self.channel_id)?;
+        #[cfg(feature = "authority-candidate")]
+        let current_basis = match current_read.transaction() {
+            entry_store::Transaction::Snapshot(snapshot) => snapshot
+                .get_meta_prefix::<32>(&crate::node::channel::current::basis_key(&self.channel_id))?
+                .is_some(),
+            entry_store::Transaction::Batch(_) => false,
+        };
+        #[cfg(not(feature = "authority-candidate"))]
+        let current_basis = false;
         let eligibility = ReadMarkEligibility {
             reader: me,
             pending: rendered.pending_reads_root()?,
@@ -293,7 +338,10 @@ impl ChannelState {
             governance: self.governance_revision(now)?,
             retention: (self.effective_retention(), self.effective_step_retention()),
         };
-        if self.read_mark_scan.is_none() && self.read_mark_complete == Some(eligibility) {
+        if !current_basis
+            && self.read_mark_scan.is_none()
+            && self.read_mark_complete == Some(eligibility)
+        {
             return Ok(None);
         }
         let scan = match self.read_mark_scan {
@@ -304,11 +352,21 @@ impl ChannelState {
                     through,
                     started: eligibility,
                 },
-                None => return Ok(Some((Vec::new(), None, Some(eligibility)))),
+                None => {
+                    return Ok(Some((
+                        Vec::new(),
+                        CurrentReads::new(),
+                        None,
+                        Some(eligibility),
+                    )))
+                }
             },
         };
         let (page, more) = rendered.pending_reads_page(&me, scan.after)?;
         let mut read = Vec::new();
+        let current = CurrentReads::new();
+        #[cfg(feature = "authority-candidate")]
+        let mut current = current;
         let mut cursor = scan.after;
         let mut complete = !more;
         for hash in page {
@@ -332,9 +390,17 @@ impl ChannelState {
             ))?;
             if entry.skeleton.author_id == me
                 || self.held_expired(&entry, &retained, now.get(), &rendered)?
-                || !facts.can_read(&me, &entry.skeleton.author_id)
             {
                 continue;
+            }
+            if !facts.can_read(&me, &entry.skeleton.author_id) {
+                #[cfg(feature = "authority-candidate")]
+                let allowed = current_body(&current_read, &entry, me, now, &mut current)?;
+                #[cfg(not(feature = "authority-candidate"))]
+                let allowed = false;
+                if !allowed {
+                    continue;
+                }
             }
             read.push(hash);
         }
@@ -347,9 +413,65 @@ impl ChannelState {
             })
         };
         let finished =
-            (complete && read.is_empty() && scan.started == eligibility).then_some(eligibility);
-        Ok(Some((read, next, finished)))
+            (complete && read.is_empty() && !current_basis && scan.started == eligibility)
+                .then_some(eligibility);
+        Ok(Some((read, current, next, finished)))
     }
+}
+
+#[cfg(feature = "authority-candidate")]
+fn current_body(
+    read: &entry_store::Read<'_>,
+    entry: &Entry,
+    reader: Digest32,
+    now: crate::time::Ms,
+    selected: &mut CurrentReads,
+) -> Result<bool> {
+    let Some(grant) = read.current_body(entry, now)? else {
+        return Ok(false);
+    };
+    if grant.recipient != reader {
+        return Ok(false);
+    }
+    selected.push((entry.clone(), grant));
+    Ok(true)
+}
+
+/// Recheck the same live grant and the exact received body under the transaction that
+/// commits a mark or its signed receipt. A parked or deleted row cannot be acknowledged.
+fn recheck_current(
+    batch: &crate::node::store::Batch<'_>,
+    entries: &entry_store::EntryIndex,
+    sek: &Sek,
+    room: &Digest32,
+    selected: &CurrentReads,
+    selected_ms: u64,
+) -> Result<()> {
+    #[cfg(feature = "authority-candidate")]
+    if !selected.is_empty() {
+        let now = crate::time::Ms(selected_ms.max(crate::transport::quic::unix_now_ms()));
+        let view = entries.in_batch(batch, sek, room)?;
+        for (entry, grant) in selected {
+            if view.current_grant(&grant.sender, now)?.as_ref() != Some(grant) {
+                return Err(Error::Profile(governance::REFRESHING));
+            }
+            let matches = |held: Entry| {
+                held.entry_hash() == entry.entry_hash() && held.payload == entry.payload
+            };
+            if !view
+                .get_sparse_published(&entry.entry_hash())?
+                .is_some_and(matches)
+                && !view
+                    .get(&entry.skeleton.author_id, entry.skeleton.seq)?
+                    .is_some_and(matches)
+            {
+                return Err(Error::Profile(governance::REFRESHING));
+            }
+        }
+    }
+    #[cfg(not(feature = "authority-candidate"))]
+    let _ = (batch, entries, sek, room, selected, selected_ms);
+    Ok(())
 }
 
 impl Prepared {
@@ -357,11 +479,16 @@ impl Prepared {
         let mut marks_committed = false;
         let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Effect> {
             match &mut self.work {
-                Selected::Mark { reader, marks } => {
+                Selected::Mark {
+                    reader,
+                    marks,
+                    current,
+                } => {
                     if !marks.is_empty() {
                         let mut batch = store.batch()?;
                         let changed = self.sek.with(|sek| {
                             let entries = entry_store::EntryIndex::default();
+                            recheck_current(&batch, &entries, sek, &self.room, current, 0)?;
                             let mut index = entries.write(&mut batch, sek, &self.room)?;
                             let mut changed = false;
                             for hash in marks.iter() {
@@ -385,6 +512,7 @@ impl Prepared {
                             store,
                             signer,
                             std::mem::take(&mut flush.read),
+                            std::mem::take(&mut flush.current),
                             flush.sent_ms,
                         )?;
                     }
@@ -419,8 +547,24 @@ impl PendingText {
         store: &Store,
         signer: &dyn RootSigner,
         read: Vec<Digest32>,
+        current: CurrentReads,
         sent_ms: u64,
     ) -> Result<Digest32> {
+        #[cfg(feature = "authority-candidate")]
+        if !current.is_empty() {
+            self.sek.with(|sek| {
+                let input = self.entries.read(store, sek, &self.room)?;
+                let now = crate::time::Ms(sent_ms.max(crate::transport::quic::unix_now_ms()));
+                for (entry, grant) in &current {
+                    if input.current_body(entry, now)?.as_ref() != Some(grant) {
+                        return Err(Error::Profile(governance::REFRESHING));
+                    }
+                }
+                Ok(())
+            })?;
+            // The carrier is part of this read receipt, not a general control shortcut.
+            self.current_reply = true;
+        }
         let record = crate::node::content::ReadRecord::new(self.now_millis, read)?;
         let required = self.required(SignedEntryKind::Content)?;
         if self
@@ -451,6 +595,7 @@ impl PendingText {
                 read: record.read,
             },
             sent_ms,
+            current,
         });
         self.append(
             store,
@@ -467,6 +612,7 @@ impl PendingText {
             .last()
             .ok_or(Error::Profile("read receipt save did not complete"))?
             .entry_hash();
+        self.current_reply = false;
         self.cleanup(store)?;
         Ok(hash)
     }
@@ -491,7 +637,13 @@ impl Completed {
             .or_else(|| self.prepared.history_pin.take())
     }
     pub(crate) fn finish(mut self, channel: &mut ChannelState, store: &Store) -> Saved {
-        let failed = self.saved.result.as_ref().err().map(ToString::to_string);
+        let failed = self
+            .saved
+            .result
+            .as_ref()
+            .err()
+            .filter(|error| !governance::refreshing(error) || self.saved.appended)
+            .map(ToString::to_string);
         if let Some(append) = self.append.take() {
             let result = self.saved.result.map(|_| super::Saved::Governance(None));
             self.saved.result = channel

@@ -648,10 +648,121 @@ impl SenderArtifact {
             branches.push(complete.ok_or(pending("Pending: sender branch work incomplete"))?);
         }
         verify_value_sources(&mut self.evidence, &statement)?;
+        let mut controls = Vec::new();
+        let frontier = self
+            .evidence
+            .contexts
+            .get(&statement.head.head.root.frontier)
+            .ok_or(pending("Pending: sender frontier missing"))?
+            .coordinates
+            .iter()
+            .find(|coordinate| coordinate.author == sender)
+            .cloned();
+        let consent = match &statement.value.consent {
+            ConsentValue::Absent => None,
+            ConsentValue::Grant { source, .. } | ConsentValue::Denied { source } => Some(source),
+        };
+        for coordinate in [
+            consent,
+            statement.value.reset.as_ref(),
+            statement.value.withdrawal.as_ref(),
+            statement.value.presence.as_ref(),
+            statement.value.termination.as_ref(),
+            statement.sender_incarnation.presence.as_ref(),
+            statement.sender_incarnation.departure.as_ref(),
+            frontier.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let entry = check_source(
+                &mut self.evidence,
+                coordinate,
+                Some(statement.head.head.id()),
+                room,
+                statement.epoch,
+            )?;
+            let kind = entry
+                .skeleton
+                .v2
+                .as_ref()
+                .ok_or(invalid("sender control lacks signed kind"))?
+                .kind;
+            if !kind.is_control() {
+                return Err(invalid("sender frontier or value source is not a control"));
+            }
+            if !controls.iter().any(|(held, _)| held == coordinate) {
+                controls.push((coordinate.clone(), kind));
+            }
+        }
+        if let ConsentValue::Grant { source, .. } = &statement.value.consent {
+            if let Some(reset) = &statement.value.reset {
+                let preceding = self
+                    .evidence
+                    .sources
+                    .get(&source.hash)
+                    .and_then(|s| s.entry.skeleton.v2.as_ref())
+                    .and_then(|v| self.evidence.contexts.get(&v.pre_context))
+                    .and_then(|ctx| {
+                        ctx.coordinates
+                            .iter()
+                            .find(|at| at.author == sender && at.seq > reset.seq)
+                    })
+                    .cloned();
+                if let Some(at) =
+                    preceding.filter(|at| self.evidence.sources.contains_key(&at.hash))
+                {
+                    let entry = check_source(
+                        &mut self.evidence,
+                        &at,
+                        Some(statement.head.head.id()),
+                        room,
+                        statement.epoch,
+                    )?;
+                    if matches!(GovEntry::body_bound_to(&entry),Ok(GovBody::ConsentGrant(g)) if g.body.target_id!=recipient && g.body.author_id==sender && g.body.epoch==statement.epoch)
+                        && !controls.iter().any(|(held, _)| held == &at)
+                    {
+                        controls.push((at, SignedEntryKind::Governance));
+                    }
+                }
+            }
+            let hash = self
+                .evidence
+                .sources
+                .get(&source.hash)
+                .ok_or(invalid("sender grant original missing"))?
+                .entry
+                .skeleton
+                .prev_hash;
+            if source.seq > 1
+                && self.evidence.sources.get(&hash).is_some_and(|e| {
+                    e.entry.skeleton.v2.as_ref().is_some_and(|v| {
+                        v.kind == SignedEntryKind::KeyPackage && v.recipient == Some(recipient)
+                    })
+                })
+            {
+                let locator = EntryReference {
+                    author: sender,
+                    seq: source.seq - 1,
+                    hash,
+                };
+                check_source(
+                    &mut self.evidence,
+                    &locator,
+                    Some(statement.head.head.id()),
+                    room,
+                    statement.epoch,
+                )?;
+                if !controls.iter().any(|(held, _)| held == &locator) {
+                    controls.push((locator, SignedEntryKind::KeyPackage));
+                }
+            }
+        }
         let id = statement.id()?;
         Ok(OriginalSenderEvidence {
             artifact: self,
             branches,
+            controls,
             id,
         })
     }
@@ -857,6 +968,7 @@ fn verify_revocation(
 pub struct OriginalSenderEvidence {
     artifact: SenderArtifact,
     branches: Vec<ConsistentPrefix>,
+    controls: Vec<(EntryReference, SignedEntryKind)>,
     id: Digest32,
 }
 impl OriginalSenderEvidence {
@@ -867,6 +979,43 @@ impl OriginalSenderEvidence {
     /// Original carrier for a later independently authorized exact forward; never reconstructed.
     pub fn artifact(&self) -> &SenderArtifact {
         &self.artifact
+    }
+    /// After proving that `earlier` is a prefix, a sender who is also an
+    /// issuer can account for its own new pair register without requiring
+    /// this reader to have replayed that register first. Every counted act
+    /// was checked at this exact head by verify_value_sources. An unclassified
+    /// control (even one) leaves the ordinary suffix proof mandatory.
+    pub(crate) fn covers_pair_suffix(&self, earlier: &Boundary, later: &Boundary) -> bool {
+        let statement = self.statement();
+        if later != &statement.head
+            || earlier.head.binding != later.head.binding
+            || earlier.head.root.leaves >= later.head.root.leaves
+        {
+            return false;
+        }
+        let mut count = 0;
+        for (at, kind) in &self.controls {
+            if at.seq <= earlier.head.root.leaves {
+                continue;
+            }
+            let pair = statement.value.consent.source() == Some(at)
+                || statement.value.withdrawal.as_ref() == Some(at);
+            if !pair && *kind != SignedEntryKind::KeyPackage {
+                return false;
+            }
+            count += 1;
+        }
+        later
+            .head
+            .root
+            .controls
+            .checked_sub(earlier.head.root.controls)
+            == Some(count)
+    }
+
+    /// Original branch proofs verified while opening this exact artifact.
+    pub(crate) fn branches(&self) -> &[ConsistentPrefix] {
+        &self.branches
     }
     /// Cheap comparison only. No source loading or signature/inclusion verification occurs here.
     pub fn verify_authority(
@@ -900,12 +1049,37 @@ impl OriginalSenderEvidence {
         self,
         authority: &VerifiedAuthority,
     ) -> Result<VerifiedSenderStatement> {
+        self.verify_portable_authority_with_branches(authority, &[])
+    }
+
+    /// Compare with independently verified ordinary branch extensions as well as
+    /// the sender's original receipts. A receipt never establishes membership.
+    pub(crate) fn verify_portable_authority_with_branches(
+        self,
+        authority: &VerifiedAuthority,
+        local_branches: &[ConsistentPrefix],
+    ) -> Result<VerifiedSenderStatement> {
+        self.verify_portable_authority_at(
+            authority,
+            &authority.statement().boundaries,
+            local_branches,
+        )
+    }
+
+    /// Endpoints are admitted only by the caller's verified complete issuer
+    /// intervals; this also permits a since-revoked issuer's exact endpoint.
+    pub(crate) fn verify_portable_authority_at(
+        self,
+        authority: &VerifiedAuthority,
+        endpoints: &[Boundary],
+        local_branches: &[ConsistentPrefix],
+    ) -> Result<VerifiedSenderStatement> {
         if self.statement().room != authority.statement().room
             || self.statement().epoch != authority.statement().epoch
         {
             return Err(invalid("sender portable authority room/epoch"));
         }
-        self.compare_boundaries(&authority.statement().boundaries, &[])?;
+        self.compare_boundaries(endpoints, local_branches)?;
         let sender = authority
             .membership(&self.statement().sender)
             .ok_or(pending(
@@ -1021,6 +1195,61 @@ impl VerifiedSenderStatement {
     /// Preserve verified bytes for later serving under separate live authorization.
     pub fn artifact(&self) -> &SenderArtifact {
         self.originals.artifact()
+    }
+    /// Original sender-owned controls verified under this statement's exact head.
+    pub(crate) fn verified_controls(&self) -> &[(EntryReference, SignedEntryKind)] {
+        &self.originals.controls
+    }
+
+    /// A current grant must actually acknowledge the recipient's return and
+    /// readmission, not merely name the same incarnation in the outer statement.
+    pub(crate) fn require_grant_incarnation(&self) -> Result<()> {
+        let statement = self.statement();
+        let ConsentValue::Grant { source, .. } = &statement.value.consent else {
+            return Err(pending("Pending: current sender grant missing"));
+        };
+        let cuts = [
+            statement.recipient_incarnation.presence.as_ref(),
+            statement.recipient_incarnation.readmission.as_ref(),
+        ];
+        if cuts.iter().all(|cut| cut.is_none()) {
+            return Ok(());
+        }
+        let evidence = &self.originals.artifact.evidence;
+        let entry = &evidence
+            .sources
+            .get(&source.hash)
+            .ok_or(pending("Pending: original grant source missing"))?
+            .entry;
+        let pre = entry
+            .skeleton
+            .v2
+            .as_ref()
+            .ok_or(invalid("sender grant has no signed preceding context"))?
+            .pre_context;
+        let context = evidence
+            .contexts
+            .get(&pre)
+            .ok_or(pending("Pending: sender grant preceding context missing"))?;
+        if context.hash() != pre
+            || context.room != statement.room
+            || context.scope != LogScope::Public
+        {
+            return Err(invalid("sender grant preceding context binding"));
+        }
+        context.validate()?;
+        for cut in cuts.into_iter().flatten() {
+            if !context
+                .coordinates
+                .iter()
+                .any(|coordinate| coordinate == cut)
+            {
+                return Err(pending(
+                    "Pending: grant needs exact recipient incarnation ancestry",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

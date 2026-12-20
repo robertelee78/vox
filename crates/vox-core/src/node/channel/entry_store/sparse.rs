@@ -492,6 +492,43 @@ impl Write<'_, '_> {
         Source::Batch(self.batch).fence_after(self.sek, self.channel, key)
     }
 
+    pub(in crate::node::channel) fn fence_revision(&self) -> u64 {
+        self.directory.revision
+    }
+
+    pub(in crate::node::channel) fn change_access(
+        &mut self,
+        key: &str,
+        basis: &Digest32,
+        author: Digest32,
+    ) -> Result<()> {
+        self.batch.put_meta(key, basis)?;
+        self.batch.put_meta(
+            &crate::node::channel::current::service_key(self.channel),
+            basis,
+        )?;
+        self.batch.touch_history(self.channel, author, None);
+        Ok(())
+    }
+
+    // Batch::commit publishes this word and the sealed mutation together
+    // under Store::emission. A physical write poll never has to acquire a SEK.
+    pub(in crate::node::channel) fn current_service_changed(
+        &mut self,
+        change: &[u8],
+    ) -> Result<()> {
+        let key = crate::node::channel::current::service_key(self.channel);
+        if let Some(old) = self.batch.get_meta_prefix::<32>(&key)? {
+            let revision = crate::hash::sha256_concat(&[b"vox/current-service/v1", &old, change]);
+            self.batch.put_meta(&key, &revision)?;
+            self.batch.put_meta(
+                &crate::node::channel::current::basis_key(self.channel),
+                &revision,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn fence_guard<T>(&self, check: impl FnOnce(&Batch<'_>) -> Result<T>) -> Result<T> {
         check(self.batch)
     }
@@ -1208,6 +1245,98 @@ impl Directory {
 }
 
 impl View<'_, '_> {
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn fence_record(
+        &self,
+        key: &Key,
+        limit: usize,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.transaction
+            .source()
+            .fence_record(self.sek, self.channel, key, limit)
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(in crate::node::channel) fn current_parts(&self) -> (Transaction<'_, '_>, &Sek, &Digest32) {
+        (self.transaction, self.sek, self.channel)
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(in crate::node::channel) fn current_target(
+        &self,
+        author: &Digest32,
+    ) -> Result<Option<SignedHead>> {
+        let source = self.transaction.source();
+        let roots = self.directory.active.sparse;
+        let Some(state) =
+            source.sparse_author(self.sek, self.channel, roots, author, LogScope::Public)?
+        else {
+            return Ok(None);
+        };
+        if state.observed_conflict.is_some()
+            || source
+                .number(self.sek, self.channel, roots.terminations, &hashed(author))?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        if let Some(record) = source.number(
+            self.sek,
+            self.channel,
+            roots.objects,
+            &object_key(ObjectKind::Unresolved, &unresolved_key(author)),
+        )? {
+            let bytes = source.sparse_record(
+                self.sek,
+                self.channel,
+                record,
+                ObjectKind::Unresolved.limit(),
+            )?;
+            let unresolved = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| invalid("unresolved head owner"))?;
+            let Some(head) = source.sparse_head(self.sek, self.channel, roots, &unresolved)? else {
+                return Ok(None);
+            };
+            if head.binding.author != *author
+                || head.binding.scope != LogScope::Public
+                || !source.sparse_head_accepted(self.sek, self.channel, roots, &head)?
+            {
+                return Ok(None);
+            }
+        }
+        let Some(id) = state.committed else {
+            return Ok(None);
+        };
+        source.sparse_head(self.sek, self.channel, roots, &id)
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(in crate::node::channel) fn current_committed(
+        &self,
+        author: &Digest32,
+        id: &Digest32,
+    ) -> Result<bool> {
+        let source = self.transaction.source();
+        let roots = self.directory.active.sparse;
+        if source.find_value(self.sek, self.channel, roots.commitments, &hashed(id))?
+            != Some(Value::Present)
+        {
+            return Ok(false);
+        }
+        Ok(source
+            .sparse_head(self.sek, self.channel, roots, id)?
+            .is_some_and(|head| {
+                head.binding
+                    == TreeBinding {
+                        room: *self.channel,
+                        author: *author,
+                        scope: LogScope::Public,
+                    }
+            }))
+    }
+
     pub(crate) fn sparse_history_instance(&self) -> [u8; 16] {
         self.directory.history_instance
     }
@@ -1766,6 +1895,21 @@ impl Read<'_> {
         )
     }
 
+    /// A verified interval containing `lo`. This never fills or moves the
+    /// ordinary contiguous-from-one coverage receipt.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn controls_covered_from(&self, author: &Digest32, lo: u64) -> Result<Option<u64>> {
+        Ok(control_run(
+            &self.source(),
+            self.sek,
+            self.channel,
+            self.directory.active.sparse.control_intervals,
+            author,
+            lo,
+        )?
+        .and_then(|(_, start, end)| (start <= lo).then_some(end)))
+    }
+
     /// Position `seq` is a control of the author that verified coverage enumerated. One key.
     pub(crate) fn history_is_control(&self, author: &Digest32, seq: u64) -> Result<bool> {
         Ok(self
@@ -1777,6 +1921,34 @@ impl Read<'_> {
                 &position(author, seq),
             )?
             .is_some())
+    }
+
+    /// First indexed verified control at or after a position, without walking
+    /// the older archive. Coverage of the requested interval is checked separately.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn history_next_control_from(
+        &self,
+        author: &Digest32,
+        from: u64,
+    ) -> Result<Option<u64>> {
+        let Some((found, _)) = self.source().first(
+            self.sek,
+            self.channel,
+            self.directory.active.sparse.control_sources,
+            &position(author, from),
+            0,
+        )?
+        else {
+            return Ok(None);
+        };
+        if found[..32] != author[..] {
+            return Ok(None);
+        }
+        Ok(Some(u64::from_be_bytes(
+            found[32..40]
+                .try_into()
+                .map_err(|_| invalid("control source position"))?,
+        )))
     }
 
     /// The positions of the author's controls its verified coverage enumerated, ascending.
@@ -2529,6 +2701,8 @@ impl Write<'_, '_> {
             if prior.is_some_and(|seq| seq != entry.skeleton.seq) {
                 return Err(invalid("conflicting terminal source"));
             }
+            #[cfg(feature = "authority-candidate")]
+            self.current_service_changed(&entry.skeleton.author_id)?;
             roots.sparse.terminations = self.change_value(
                 roots.sparse.terminations,
                 hashed(&entry.skeleton.author_id),
@@ -2614,6 +2788,8 @@ impl Write<'_, '_> {
         head: &Digest32,
     ) -> Result<()> {
         self.require_sparse_idle()?;
+        #[cfg(feature = "authority-candidate")]
+        self.current_service_changed(head)?;
         let key = object_key(ObjectKind::Unresolved, &unresolved_key(author));
         let root = self.directory.active.sparse.objects;
         let prior = Source::Batch(self.batch).number(self.sek, self.channel, root, &key)?;
@@ -2882,6 +3058,10 @@ impl Write<'_, '_> {
         {
             return Err(invalid("sparse author bound"));
         }
+        #[cfg(feature = "authority-candidate")]
+        if state.observed_conflict.is_some() {
+            self.current_service_changed(&binding.author)?;
+        }
         let id = self.save_sparse_record(old, &state.bytes(), STATE_BYTES)?;
         self.directory.active.sparse.authors =
             self.change_value(root, key, Some(Value::Number(id)))?;
@@ -3063,6 +3243,10 @@ impl Write<'_, '_> {
             )?;
         }
         self.merge_observed_head(head, &mut state)?;
+        #[cfg(feature = "authority-candidate")]
+        if prior.controls != head.root.controls {
+            self.current_service_changed(&head.id())?;
+        }
         state.committed = Some(head.id());
         // The walk's floor is set once, by the author's first non-empty committed head: this
         // node's first window is the newest 128 positions, so a newcomer is never made to read

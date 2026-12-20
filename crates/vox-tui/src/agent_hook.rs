@@ -4193,6 +4193,12 @@ async fn drain(
             Ok(None) => {}
             Err(e) => eprintln!("vox agent hook: could not read joining notice: {e}"),
         }
+        if let Some(notice) = crate::room_cli::older_gap_notice(&mut client, channel_id).await {
+            unread.push(format!(
+                "Room {}: {notice}\n",
+                room_heading(&b32_encode(&channel_id), &name)
+            ));
+        }
         match read_room(&mut client, paths, channel_id, &name, input, me).await {
             Ok(d) => drains.push(d),
             Err(e) => {
