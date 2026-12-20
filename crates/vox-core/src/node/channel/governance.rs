@@ -12,6 +12,8 @@ mod facts;
 pub(super) mod fence;
 mod fold;
 mod member_fold;
+#[cfg(feature = "authority-candidate")]
+pub(crate) mod sender;
 mod sparse;
 mod view;
 pub(in crate::node::channel) use view::{

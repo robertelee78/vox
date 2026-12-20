@@ -687,6 +687,77 @@ impl ArtifactBuild {
     }
 }
 
+/// Reuse the existing exact inclusion construction for candidate sender evidence.
+/// The caller selects an already committed head; no source/effect cursor is changed.
+pub(super) fn original_source(
+    read: &Read<'_>,
+    entry: Entry,
+    head: &SignedHead,
+    artifact: &mut Artifact,
+) -> Result<()> {
+    if entry.skeleton.author_id != head.binding.author
+        || entry.skeleton.channel_id != head.binding.room
+        || entry.skeleton.seq > head.root.leaves
+    {
+        return Err(pending("Unusable: original sender source/head binding"));
+    }
+    let mut siblings = Vec::new();
+    for selected in inclusion_ranges(entry.skeleton.seq, head.root.leaves)? {
+        let value = range(read, head, selected, &mut artifact.contexts, &mut 0)?;
+        keep_context(read, &mut artifact.contexts, value.frontier)?;
+        siblings.push(value);
+    }
+    keep_context(read, &mut artifact.contexts, head.root.frontier)?;
+    if let Some(v2) = &entry.skeleton.v2 {
+        keep_context(read, &mut artifact.contexts, v2.pre_context)?;
+    }
+    artifact.heads.insert(head.id(), head.clone());
+    artifact.sources.insert(
+        entry.entry_hash(),
+        SourceEvidence {
+            inclusion: InclusionProof {
+                position: entry.skeleton.seq,
+                size: head.root.leaves,
+                siblings,
+            },
+            entry,
+            head: head.id(),
+        },
+    );
+    if artifact.sources.len() > MAX_ARTIFACT_OBJECTS
+        || artifact.contexts.len() > MAX_ARTIFACT_OBJECTS
+        || artifact.heads.len() > MAX_ARTIFACT_OBJECTS
+    {
+        return Err(Error::SizeLimitExceeded("sender original proof support"));
+    }
+    Ok(())
+}
+
+/// Read one bounded canonical consistency path from the existing indexed history.
+pub(super) fn original_consistency(
+    read: &Read<'_>,
+    old: crate::log::history::HeadTarget,
+    current: &SignedHead,
+    support: &mut Artifact,
+) -> Result<ConsistencyProof> {
+    if old.binding != current.binding || old.root.leaves > current.root.leaves {
+        return Err(pending(
+            "Unusable: sender administrative branches are incomparable",
+        ));
+    }
+    let mut nodes = Vec::new();
+    for selected in consistency_ranges(old.root.leaves, current.root.leaves)? {
+        let value = range(read, current, selected, &mut support.contexts, &mut 0)?;
+        keep_context(read, &mut support.contexts, value.frontier)?;
+        nodes.push(value);
+    }
+    Ok(ConsistencyProof {
+        from: old.root.leaves,
+        to: current.root.leaves,
+        nodes,
+    })
+}
+
 fn comparison_base(
     projection: &AuthorityProjection,
     artifact: &mut Artifact,

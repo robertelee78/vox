@@ -7297,7 +7297,7 @@ async fn found_frame(
     result
 }
 
-/// Only an authority file may cross ordinary request frames. Reuse the existing
+/// Only evidence files may cross ordinary request frames. Reuse the existing
 /// page/cursor exchange, as for an account opening. Reject other prefixes before
 /// requesting more bytes, and do not let an interrupted upload turn into a command.
 #[cfg(feature = "authority-candidate")]
@@ -7316,7 +7316,7 @@ async fn read_node_request(s: &mut UnixStream) -> Result<Option<Vec<u8>>> {
         || prefix.uint()? != T_ROOM_PAGE_REQ
         || prefix.bytes()?.len() != 32
         || prefix.array()? != 4
-        || prefix.uint()? != 7
+        || !matches!(prefix.uint()?, 7 | 8)
     {
         return Err(Error::MalformedIpc("unexpected paged request"));
     }
@@ -11151,7 +11151,8 @@ impl IpcClient {
                 let upload = matches!(
                     req,
                     Request::GovernancePage {
-                        query: crate::node::api::GovernanceQuery::Authority { .. },
+                        query: crate::node::api::GovernanceQuery::Authority { .. }
+                            | crate::node::api::GovernanceQuery::Sender { .. },
                         ..
                     }
                 );

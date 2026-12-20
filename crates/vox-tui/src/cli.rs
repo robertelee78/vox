@@ -548,6 +548,9 @@ enum RoomCmd {
     /// Export or compare signed room authority evidence without adopting it.
     #[cfg(feature = "authority-candidate")]
     Authority(AuthorityArgs),
+    /// Export to one recipient or check a sealed statement from one sender.
+    #[cfg(feature = "authority-candidate")]
+    Sender(EvidenceArgs),
     /// Collect a file offered in this room, verifying it against the announced
     /// SHA-256 before it is usable.
     ///
@@ -606,7 +609,7 @@ pub struct CreateRoomArgs {
 
 #[cfg(feature = "authority-candidate")]
 #[derive(Args, Debug, Clone)]
-pub(crate) struct AuthorityArgs {
+pub(crate) struct EvidenceArgs {
     #[command(flatten)]
     pub profile: NodeArgs,
     /// Export a new evidence file or verify an existing one.
@@ -614,10 +617,17 @@ pub(crate) struct AuthorityArgs {
     pub action: String,
     /// Room name or ID.
     pub room: String,
-    /// Full member fingerprint, including for an absence lookup.
+    /// Full fingerprint: lookup subject, sender export recipient, or expected sender.
     pub fingerprint: String,
     /// Evidence file. Export never replaces an existing file.
     pub file: PathBuf,
+}
+
+#[cfg(feature = "authority-candidate")]
+#[derive(Args, Debug, Clone)]
+pub(crate) struct AuthorityArgs {
+    #[command(flatten)]
+    pub evidence: EvidenceArgs,
     /// Creator evidence for a delegated export.
     #[arg(long, value_name = "FILE")]
     pub base: Option<PathBuf>,
@@ -2865,7 +2875,9 @@ pub fn run() -> ExitCode {
                 RoomCmd::Leave(a) | RoomCmd::End(a) => &a.profile,
                 RoomCmd::Admin(a) => &a.profile,
                 #[cfg(feature = "authority-candidate")]
-                RoomCmd::Authority(a) => &a.profile,
+                RoomCmd::Authority(a) => &a.evidence.profile,
+                #[cfg(feature = "authority-candidate")]
+                RoomCmd::Sender(a) => &a.profile,
             };
             let paths = match profile.paths() {
                 Ok(p) => p,
@@ -3074,6 +3086,8 @@ pub fn run() -> ExitCode {
                         RoomCmd::End(a) => crate::room_cli::end(&paths, &a.room).await,
                         #[cfg(feature = "authority-candidate")]
                         RoomCmd::Authority(a) => crate::room_cli::authority(&paths, a).await,
+                        #[cfg(feature = "authority-candidate")]
+                        RoomCmd::Sender(a) => crate::room_cli::sender(&paths, a).await,
                         RoomCmd::Admin(a) => {
                             crate::room_cli::admin(&paths, &a.action, &a.room, a.member.as_deref())
                                 .await

@@ -78,6 +78,14 @@ fn artifact(d: &mut Decoder<'_>) -> Result<Vec<u8>> {
 pub(super) fn put_query(e: &mut Encoder, q: &Query) {
     match q {
         #[cfg(feature = "authority-candidate")]
+        Query::Sender { peer, artifact } => {
+            e.array(4)
+                .uint(8)
+                .bytes(peer)
+                .uint(u64::from(artifact.is_some()))
+                .bytes(artifact.as_deref().unwrap_or_default());
+        }
+        #[cfg(feature = "authority-candidate")]
         Query::Authority {
             target,
             artifact,
@@ -151,6 +159,16 @@ pub(super) fn query(d: &mut Decoder<'_>) -> Result<Query> {
     let n = d.array()?;
     Ok(match (d.uint()?, n) {
         #[cfg(feature = "authority-candidate")]
+        (8, 4) => {
+            let peer = digest(d)?;
+            let artifact = match d.uint()? {
+                0 if d.bytes()?.is_empty() => None,
+                1 => Some(artifact(d)?),
+                _ => return Err(invalid()),
+            };
+            Query::Sender { peer, artifact }
+        }
+        #[cfg(feature = "authority-candidate")]
         (7, 4) => {
             let target = digest(d)?;
             let (artifact, base, prior) = match d.uint()? {
@@ -206,6 +224,16 @@ pub(super) fn query(d: &mut Decoder<'_>) -> Result<Query> {
 }
 pub(super) fn put_page(e: &mut Encoder, p: &Page) {
     match p {
+        #[cfg(feature = "authority-candidate")]
+        Page::Sender { artifact, summary } => {
+            e.array(3)
+                .uint(8)
+                .text(summary)
+                .array(usize::from(artifact.is_some()));
+            if let Some(file) = artifact {
+                e.bytes(file);
+            }
+        }
         #[cfg(feature = "authority-candidate")]
         Page::Authority {
             artifact,
@@ -322,6 +350,16 @@ pub(super) fn put_page(e: &mut Encoder, p: &Page) {
 pub(super) fn page(d: &mut Decoder<'_>) -> Result<Page> {
     let arity = d.array()?;
     Ok(match (d.uint()?, arity) {
+        #[cfg(feature = "authority-candidate")]
+        (8, 3) => {
+            let summary = d.text()?.to_owned();
+            let artifact = match d.array()? {
+                0 => None,
+                1 => Some(artifact(d)?),
+                _ => return Err(invalid()),
+            };
+            Page::Sender { artifact, summary }
+        }
         #[cfg(feature = "authority-candidate")]
         (7, 4) => {
             let portable = d.text()?.to_owned();

@@ -551,6 +551,14 @@ pub const AUTHORITY_ARTIFACT_MAX: usize = 16 * 1024 * 1024;
 /// reloading the selection. Authority queries refuse while their projection is refreshing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GovernanceQuery {
+    /// Inspect a recipient-sealed sender statement. No live permission changes.
+    #[cfg(feature = "authority-candidate")]
+    Sender {
+        /// Recipient during export; expected author when checking a file.
+        peer: Digest32,
+        /// Sealed statement to compare, or none to export.
+        artifact: Option<Vec<u8>>,
+    },
     /// Compare portable administrative evidence with the local fold, without adopting it.
     #[cfg(feature = "authority-candidate")]
     Authority {
@@ -619,6 +627,14 @@ pub enum GovernanceQuery {
 /// At most 64 inspected slots. Empty rows with a continuation are not exhaustion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GovernancePage {
+    /// Recipient-specific evidence, not an administrative grant or a key.
+    #[cfg(feature = "authority-candidate")]
+    Sender {
+        /// Sealed statement on export only.
+        artifact: Option<Vec<u8>>,
+        /// What the local check established, without secret data.
+        summary: String,
+    },
     /// Separate portable and local verdicts for a candidate authority lookup.
     #[cfg(feature = "authority-candidate")]
     Authority {

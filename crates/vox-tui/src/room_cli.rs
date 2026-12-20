@@ -7781,49 +7781,114 @@ pub async fn end(paths: &Paths, room: &str) -> Result<(), AppError> {
 }
 
 #[cfg(feature = "authority-candidate")]
-fn read_authority_file(path: &Path) -> Result<Vec<u8>, AppError> {
-    use vox_core::node::api::AUTHORITY_ARTIFACT_MAX;
+fn read_evidence_file(path: &Path) -> Result<Vec<u8>, AppError> {
+    read_bounded_evidence(path, vox_core::node::api::AUTHORITY_ARTIFACT_MAX)
+}
+
+#[cfg(feature = "authority-candidate")]
+fn read_bounded_evidence(path: &Path, limit: usize) -> Result<Vec<u8>, AppError> {
     let file = std::fs::File::open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > AUTHORITY_ARTIFACT_MAX as u64 {
-        return Err(AppError::Usage(
-            "expected a regular authority file of at most 16 MiB".into(),
-        ));
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return Err(AppError::Usage(format!(
+            "expected a regular evidence file of at most {limit} bytes"
+        )));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(AUTHORITY_ARTIFACT_MAX as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.len() > AUTHORITY_ARTIFACT_MAX {
-        return Err(AppError::Usage(
-            "authority file is empty or exceeds 16 MiB".into(),
-        ));
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(AppError::Usage(format!(
+            "evidence file is empty or exceeds {limit} bytes"
+        )));
     }
     Ok(bytes)
 }
 
 #[cfg(feature = "authority-candidate")]
+fn export_evidence(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut out = tempfile::NamedTempFile::new_in(parent)?;
+    out.write_all(bytes)?;
+    out.persist_noclobber(path).map_err(|e| e.error)?;
+    println!("Exported {} bytes to {}", bytes.len(), path.display());
+    Ok(())
+}
+
+#[cfg(feature = "authority-candidate")]
+pub(crate) async fn sender(paths: &Paths, args: &crate::cli::EvidenceArgs) -> Result<(), AppError> {
+    use vox_core::governance::sender_statement::MAX_SEALED_SENDER_BYTES;
+    use vox_core::node::api::{GovernancePage, GovernanceQuery};
+    let peer = b32_decode(&args.fingerprint, "full member fingerprint")?;
+    let export = args.action == "export";
+    let artifact = if export {
+        None
+    } else {
+        Some(read_bounded_evidence(&args.file, MAX_SEALED_SENDER_BYTES)?)
+    };
+    let mut client = attach(paths).await?;
+    let channel_id = room_of(&mut client, &args.room).await?;
+    match client
+        .request(&Request::GovernancePage {
+            channel_id,
+            query: GovernanceQuery::Sender { peer, artifact },
+        })
+        .await?
+    {
+        Frame::GovernancePage {
+            page: GovernancePage::Sender { artifact, summary },
+        } => {
+            match (export, artifact) {
+                (true, Some(bytes)) => export_evidence(&args.file, &bytes)?,
+                (false, None) => {}
+                _ => {
+                    return Err(AppError::Usage(
+                        "unexpected sender evidence response".into(),
+                    ))
+                }
+            }
+            println!("{summary}");
+            Ok(())
+        }
+        Frame::Error { reason } => Err(AppError::Usage(reason)),
+        other => Err(crate::client::unexpected(&other)),
+    }
+}
+
+#[cfg(feature = "authority-candidate")]
 pub(crate) async fn authority(
     paths: &Paths,
-    args: &crate::cli::AuthorityArgs,
+    command: &crate::cli::AuthorityArgs,
 ) -> Result<(), AppError> {
     use vox_core::node::api::{GovernancePage, GovernanceQuery};
+    let args = &command.evidence;
     let export = args.action == "export";
-    if !export && args.base.is_some() {
+    if !export && command.base.is_some() {
         return Err(AppError::Usage(
             "--base is for delegated export only".into(),
         ));
     }
-    if export && args.prior.is_some() {
+    if export && command.prior.is_some() {
         return Err(AppError::Usage("--prior is for verification only".into()));
     }
     let target = b32_decode(&args.fingerprint, "full member fingerprint")?;
     let artifact = if export {
         None
     } else {
-        Some(read_authority_file(&args.file)?)
+        Some(read_evidence_file(&args.file)?)
     };
-    let base = args.base.as_deref().map(read_authority_file).transpose()?;
-    let prior = args.prior.as_deref().map(read_authority_file).transpose()?;
+    let base = command
+        .base
+        .as_deref()
+        .map(read_evidence_file)
+        .transpose()?;
+    let prior = command
+        .prior
+        .as_deref()
+        .map(read_evidence_file)
+        .transpose()?;
     if let (Some(current), Some(previous)) = (&artifact, &prior) {
         if current.len() + previous.len() > vox_core::node::api::AUTHORITY_ARTIFACT_MAX {
             return Err(AppError::Usage(
@@ -7866,15 +7931,7 @@ pub(crate) async fn authority(
     }
     if export {
         let bytes = file.ok_or_else(|| AppError::Usage("no signed evidence returned".into()))?;
-        let parent = args
-            .file
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut out = tempfile::NamedTempFile::new_in(parent)?;
-        out.write_all(&bytes)?;
-        out.persist_noclobber(&args.file).map_err(|e| e.error)?;
-        println!("Exported {} bytes to {}", bytes.len(), args.file.display());
+        export_evidence(&args.file, &bytes)?;
     }
     Ok(())
 }
