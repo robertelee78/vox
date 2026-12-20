@@ -1,0 +1,177 @@
+//! Reconsider the exact sealed copies the node already holds. No connection to
+//! an offline signer is required. The publisher owns the shared archive credit.
+
+use super::*;
+use crate::node::channel::{AuthorityPublication, RoomLock};
+use std::sync::Mutex;
+
+struct Sweep {
+    serving: Arc<Serving>,
+    local: Arc<PrivateServing>,
+    room: Arc<RoomLock>,
+    store: Arc<Store>,
+    id: Digest32,
+    binding: Digest32,
+}
+
+impl Sweep {
+    fn check(&self, room: &ChannelState) -> Result<()> {
+        current(&self.local, &self.store)?;
+        let active = self
+            .serving
+            .room(&self.id)
+            .and_then(|entry| entry.channel.upgrade());
+        if !active.is_some_and(|active| Arc::ptr_eq(&active, &self.room))
+            || fence::binding(room, &self.store)? != self.binding
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
+    /// A removal retires only its own subjects; an unrelated trust edit requires
+    /// a new local admission, not another network download or a new signature.
+    fn revisit(&self, subject: Subject, id: Digest32) -> Result<bool> {
+        let evidence = {
+            let _lease = self
+                .local
+                .secret_work
+                .try_read()
+                .map_err(|_| Error::AtRestLocked)?;
+            let room = self.room.blocking_lock();
+            self.check(&room)?;
+            let Some(summary) = room.fence_summary(&self.store, subject)? else {
+                return Ok(false);
+            };
+            if summary.manifest.id() != id {
+                return Ok(false);
+            }
+            let now = Ms((self.local.evidence.clock)());
+            let recipient = match subject {
+                Subject::Authority(_) => return Ok(false),
+                Subject::AuthorityFor { recipient, .. } | Subject::Sender { recipient, .. } => {
+                    recipient
+                }
+            };
+            if !eligible(&room, &self.store, &subject.owner())?
+                || !eligible(&room, &self.store, &recipient)?
+            {
+                room.fence_retire(&self.store, subject, id)?;
+                return Ok(false);
+            }
+            if summary.binding == self.binding || subject.owner() == room.me() {
+                return Ok(false);
+            }
+            if let Subject::Sender { sender, .. } = subject {
+                if (recipient == room.me() && !self.local.evidence.reads(&sender))
+                    || (recipient != room.me() && !room.is_admin(&self.store, &room.me(), now)?)
+                {
+                    room.fence_retire(&self.store, subject, id)?;
+                    return Ok(false);
+                }
+            }
+            room.fence_load(&self.store, subject)?.ok_or_else(refused)?
+        };
+        verify::Admission::revalidate(
+            Arc::clone(&self.local),
+            Arc::clone(&self.room),
+            Arc::clone(&self.store),
+            evidence,
+        )?;
+        Ok(true)
+    }
+}
+
+pub(in crate::node::actor) async fn refresh(
+    serving: &Arc<Serving>,
+    shared: &Arc<RoomLock>,
+    store: &Arc<Store>,
+    cache: &Arc<Mutex<AuthorityPublication>>,
+) -> Result<()> {
+    let local = serving.private().ok_or(Error::AtRestLocked)?;
+    let (id, binding, stamp) = {
+        let room = shared.lock().await;
+        current(&local, store)?;
+        let binding = fence::binding(&room, store)?;
+        let mut input = crate::cbor::Encoder::new();
+        let members = room.members();
+        input.array(2).bytes(&binding).array(members.len());
+        for member in members {
+            input
+                .array(2)
+                .bytes(&member)
+                .uint(u64::from(room.history_author_frozen(&member)));
+        }
+        (
+            room.channel_id(),
+            binding,
+            crate::hash::sha256(&input.finish()),
+        )
+    };
+    if cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .refreshed
+        == Some(stamp)
+    {
+        return Ok(());
+    }
+    let sweep = Arc::new(Sweep {
+        serving: Arc::clone(serving),
+        local,
+        room: Arc::clone(shared),
+        store: Arc::clone(store),
+        id,
+        binding,
+    });
+    let mut after = None;
+    let mut complete = true;
+    let mut refreshed = false;
+    loop {
+        let worker = Arc::clone(&sweep);
+        let page = tokio::task::spawn_blocking(move || {
+            let _lease = worker
+                .local
+                .secret_work
+                .try_read()
+                .map_err(|_| Error::AtRestLocked)?;
+            let room = worker.room.blocking_lock();
+            worker.check(&room)?;
+            room.fence_summaries(&worker.store, after, 16)
+        })
+        .await
+        .map_err(|_| Error::Profile("room evidence inventory worker stopped"))??;
+        for hold in page.holds {
+            let worker = Arc::clone(&sweep);
+            let result = tokio::task::spawn_blocking(move || {
+                worker.revisit(hold.manifest.subject, hold.manifest.id())
+            })
+            .await
+            .map_err(|_| Error::Profile("room evidence revalidation worker stopped"))?;
+            match result {
+                Ok(changed) => refreshed |= changed,
+                // A missing dependency leaves this slot hidden under its old
+                // binding. Other independent subjects can still be revalidated.
+                Err(
+                    Error::Profile(_) | Error::StreamRefused(_) | Error::MalformedGovernance(_),
+                ) => complete = false,
+                Err(error) => return Err(error),
+            }
+        }
+        let Some(next) = page.next else {
+            break;
+        };
+        after = Some(next);
+        tokio::task::yield_now().await;
+    }
+    if complete {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refreshed = Some(stamp);
+    }
+    if refreshed {
+        fence::published(sweep.local.node, id);
+    }
+    Ok(())
+}

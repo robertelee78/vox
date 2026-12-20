@@ -19,10 +19,20 @@ pub(super) struct Admission {
     local: Arc<PrivateServing>,
     room: Arc<RoomLock>,
     store: Arc<Store>,
-    peer: Digest32,
     id: Digest32,
     epoch: u64,
-    fence: Arc<crate::transport::stream_transport::Fence>,
+    /// Only a previously committed generation can be rechecked without its donor.
+    source: Source,
+}
+
+enum Source {
+    Transfer {
+        peer: Digest32,
+        fence: Arc<crate::transport::stream_transport::Fence>,
+    },
+    Stored {
+        id: Digest32,
+    },
 }
 
 impl Admission {
@@ -31,11 +41,36 @@ impl Admission {
             local,
             room: Arc::clone(&c.shared),
             store: Arc::clone(&c.store),
-            peer: c.peer,
             id: c.room,
             epoch: c.epoch,
-            fence: Arc::clone(&c.fence),
+            source: Source::Transfer {
+                peer: c.peer,
+                fence: Arc::clone(&c.fence),
+            },
         }
+    }
+
+    pub(super) fn revalidate(
+        local: Arc<PrivateServing>,
+        room: Arc<RoomLock>,
+        store: Arc<Store>,
+        evidence: Evidence,
+    ) -> Result<()> {
+        let admission = Self {
+            local,
+            room,
+            store,
+            id: evidence.manifest.room,
+            epoch: evidence.manifest.epoch,
+            source: Source::Stored {
+                id: evidence.manifest.id(),
+            },
+        };
+        admission.install(evidence)
+    }
+
+    fn retired(&self) -> bool {
+        matches!(&self.source, Source::Transfer { fence, .. } if fence.is_retired())
     }
 
     fn now(&self) -> Ms {
@@ -44,7 +79,7 @@ impl Admission {
 
     fn check(&self, room: &ChannelState, manifest: &Manifest) -> Result<()> {
         current(&self.local, &self.store)?;
-        if self.fence.is_retired()
+        if self.retired()
             || self.id != manifest.room
             || self.epoch != manifest.epoch
             || room.channel_id() != self.id
@@ -52,16 +87,22 @@ impl Admission {
             || room.me() != self.local.node
             || room.ended(self.now().get()).is_some()
             || manifest.owner == room.me()
-            || !eligible(room, &self.store, &self.peer)?
             || !eligible(room, &self.store, &room.me())?
             || !eligible(room, &self.store, &manifest.owner)?
         {
             return Err(refused());
         }
+        if let Source::Transfer { peer, .. } = &self.source {
+            if !eligible(room, &self.store, peer)? {
+                return Err(refused());
+            }
+        }
+        let from_holder =
+            matches!(&self.source, Source::Transfer { peer, .. } if *peer != manifest.owner);
         let recipient = match manifest.subject {
             Subject::Authority(_) => return Err(refused()),
-            Subject::AuthorityFor { signer, recipient } => {
-                if recipient != room.me() && signer != self.peer {
+            Subject::AuthorityFor { recipient, .. } => {
+                if recipient != room.me() && from_holder {
                     return Err(refused());
                 }
                 recipient
@@ -71,9 +112,7 @@ impl Admission {
                     if !self.local.evidence.reads(&sender) {
                         return Err(refused());
                     }
-                } else if sender != self.peer
-                    || !room.is_admin(&self.store, &room.me(), self.now())?
-                {
+                } else if from_holder || !room.is_admin(&self.store, &room.me(), self.now())? {
                     return Err(refused());
                 }
                 recipient
@@ -110,16 +149,21 @@ impl Admission {
         evidence.check(&key)?;
         let Evidence { manifest, bytes } = evidence;
         let previous = prior.as_ref().map(Manifest::id);
-        if previous == Some(id) {
-            return Err(Error::Profile("room evidence already received"));
-        }
+        let compare = match &self.source {
+            Source::Stored { id: held } if *held == id && previous == Some(id) => None,
+            Source::Stored { .. } => return Err(refused()),
+            Source::Transfer { .. } if previous == Some(id) => {
+                return Err(Error::Profile("room evidence already received"))
+            }
+            Source::Transfer { .. } => previous,
+        };
         let proof = match subject {
             Subject::Authority(_) => return Err(refused()),
             Subject::AuthorityFor { signer, recipient } => {
-                self.authority(&bytes, signer, recipient, previous)?
+                self.authority(&bytes, signer, recipient, compare)?
             }
             Subject::Sender { sender, recipient } => {
-                self.sender(&bytes, sender, recipient, previous)?
+                self.sender(&bytes, sender, recipient, compare)?
             }
         };
         drop(bytes);
@@ -143,7 +187,7 @@ impl Admission {
             .try_acquire_publication()?
             .ok_or_else(refused)?;
         room.fence_promote_checked(&self.store, subject, id, binding, |batch| {
-            if self.fence.is_retired()
+            if self.retired()
                 || !self.local.authority.current()
                 || history_stream::authorization_generation_in(
                     batch,
@@ -161,7 +205,7 @@ impl Admission {
 
     fn load(&self, subject: Subject) -> Result<Option<Evidence>> {
         let room = self.room.blocking_lock();
-        if room.channel_id() != self.id || room.epoch() != self.epoch || self.fence.is_retired() {
+        if room.channel_id() != self.id || room.epoch() != self.epoch || self.retired() {
             return Err(refused());
         }
         room.fence_load(&self.store, subject)
@@ -364,7 +408,7 @@ impl Admission {
             .and_then(std::sync::Weak::upgrade);
         let mut work = AuthorityDerivation::new();
         loop {
-            if self.fence.is_retired() {
+            if self.retired() {
                 return Err(refused());
             }
             let room = self.room.blocking_lock();
@@ -516,7 +560,7 @@ impl Admission {
         if settled {
             let mut work = SenderEvidenceVerify::new(original);
             loop {
-                if self.fence.is_retired() {
+                if self.retired() {
                     return Err(refused());
                 }
                 let room = self.room.blocking_lock();

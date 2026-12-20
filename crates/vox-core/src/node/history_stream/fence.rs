@@ -2,7 +2,10 @@
 //! outstanding optional request belong to the authenticated connection, not to each room.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::Poll;
 
 use tokio::sync::watch;
 
@@ -13,11 +16,12 @@ use crate::node::channel::ChannelState;
 use crate::node::fence_post::{Manifest, Subject, MAX_BYTES};
 use crate::node::fencestream::{self, Answer, Ask, Query};
 use crate::node::history_budget::{BufferCharge, Job};
+use crate::node::status::SyncBook;
 use crate::node::store::Store;
 use crate::transport::quic::VoxConnection;
 
 const DISCOVER_SUBJECTS: usize = 8;
-type News = (u64, u64, u64); // Verified room generation, local publication, peer publication.
+type News = (u64, u64, u64); // Membership/credentials, local evidence, peer evidence.
 const COMPLETE_ENVELOPE: usize = 4 * MAX_BYTES;
 const _: () = assert!(
     COMPLETE_ENVELOPE + fencestream::ANSWER_ENVELOPE
@@ -32,11 +36,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct TransferStatus {
     pub(crate) support: Option<bool>,
     pub(crate) pending: bool,
+    pub(crate) failure: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TransferTotals {
     pub(crate) admitted: u64,
+    pub(crate) relayed_authorities: u64,
+    pub(crate) relayed_senders: u64,
+    pub(crate) discoveries: u64,
+    pub(crate) pages: u64,
+    /// Received page payload bytes; excludes framing and manifest metadata.
+    pub(crate) received_bytes: u64,
 }
 
 #[derive(Default)]
 struct RoomNews {
+    credentials: u64,
     local: u64,
     remote: u64,
     status: TransferStatus,
@@ -125,6 +141,21 @@ pub(crate) fn published(node: Digest32, room: Digest32) {
     }
 }
 
+/// A real membership/authority/credential transition, never an ordinary persisted post.
+/// This wakes local eligibility and pending verification without advertising a publication.
+pub(crate) fn changed(node: Digest32, room: Digest32) {
+    let links = lock(&LINKS);
+    for registered in links.values().filter(|registered| registered.node == node) {
+        let mut rooms = lock(&registered.link.rooms);
+        let Some(news) = rooms.get_mut(&room) else {
+            continue;
+        };
+        news.credentials = news.credentials.saturating_add(1);
+        drop(rooms);
+        registered.link.changed.send_replace(());
+    }
+}
+
 /// Admit the connection's first inbound probe only. Actor membership/room gates run first.
 pub(crate) fn probe_received(node: Digest32, conn: &Arc<VoxConnection>) -> bool {
     let link = link(node, conn);
@@ -187,6 +218,7 @@ pub(super) struct Asking {
     blocked: Option<News>,
     deferred: BTreeMap<Subject, News>,
     told: u64,
+    released: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
     pub(super) yielded: bool,
 }
 
@@ -204,6 +236,7 @@ impl Asking {
             blocked: None,
             deferred: BTreeMap::new(),
             told: 0,
+            released: None,
             yielded: false,
         }
     }
@@ -212,29 +245,80 @@ impl Asking {
         self.link.changed.subscribe()
     }
 
-    /// Local Pending is not a failed history connection. Retry only when one of its actual
-    /// inputs changes; repeated Hello/Have or a scheduler wake alone buys no attempt.
-    pub(super) fn defer(&mut self, c: &Connection) {
+    /// A busy local owner is retried only after its native release, never after a post or
+    /// scheduler wake. The subscription and busy test run under the same room mutex.
+    pub(super) async fn ready(&mut self) {
+        if let Some(released) = self.released.as_mut() {
+            released.await;
+            self.released = None;
+            return;
+        }
+        std::future::pending().await
+    }
+
+    /// Local Pending is not a failed history connection. Retry only when evidence or its
+    /// actual eligibility input changes; repeated Hello/Have buys no attempt.
+    pub(super) async fn defer(&mut self, c: &Connection, error: &Error) {
         self.replacement = None;
-        let (local, remote) = {
-            let mut rooms = lock(&self.link.rooms);
-            let news = rooms.entry(c.room).or_default();
-            (news.local.max(1), news.remote)
+        lock(&self.link.rooms)
+            .entry(c.room)
+            .or_default()
+            .status
+            .failure = match error {
+            Error::MalformedBundle("room evidence page does not match its manifest") => {
+                Some("page does not match its manifest")
+            }
+            Error::MalformedBundle(_) | Error::SizeLimitExceeded(_) => {
+                Some("invalid room evidence answer")
+            }
+            Error::SignatureInvalid => Some("room evidence signature is invalid"),
+            Error::PeerRefused(crate::wire::WireError::SessionBusy) => Some("provider is busy"),
+            Error::PeerRefused(_) | Error::StreamRefused(_) => {
+                Some("provider refused room evidence")
+            }
+            Error::Unreachable(_) => Some("provider unavailable"),
+            _ => None,
         };
-        if let Some(at) = c
-            .cell
-            .current()
-            .map(|snapshot| (snapshot.generation(), local, remote))
-        {
-            if let Some(subject) = self.active.take() {
-                self.deferred.insert(subject, at);
-            } else {
-                self.blocked = Some(at);
+        self.pending(c.room, true);
+        if matches!(
+            error,
+            Error::Profile("room publication is busy; retry this operation")
+        ) {
+            let room = tokio::select! {
+                biased;
+                () = c.fence.retired() => return,
+                room = c.shared.lock() => room,
+            };
+            let released = room.history_publication_wake();
+            // The durable index switch can outlive the foreground post. Wait
+            // for its owner as well. A held transfer already has an exact plan:
+            // retry that local step, not discovery and the entire download.
+            let busy = room.history_publication_busy(&c.store);
+            drop(room);
+            match busy {
+                Ok(true) => {
+                    self.released = Some(released);
+                    return;
+                }
+                Ok(false) => {
+                    // The owner released between the refusal and subscription.
+                    self.link.changed.send_replace(());
+                    return;
+                }
+                Err(_) => {} // Defer until real evidence or credential news.
             }
         }
-        self.pending(c.room, true);
-        // There may be another independent subject behind this one even when ordinary
-        // history is already idle. One local edge advances to it; a deferred look emits none.
+        let at = {
+            let mut rooms = lock(&self.link.rooms);
+            let news = rooms.entry(c.room).or_default();
+            (news.credentials, news.local.max(1), news.remote)
+        };
+        if let Some(subject) = self.active.take() {
+            self.deferred.insert(subject, at);
+        } else {
+            self.blocked = Some(at);
+        }
+        // Advance once to another independent subject even when ordinary history is idle.
         self.link.changed.send_replace(());
     }
 
@@ -361,6 +445,16 @@ async fn subjects(c: &Connection) -> Result<Vec<Subject>> {
 /// Exactly one probe, announcement, discovery, page answer, or completed-artifact admission.
 /// Refusal of this optional flow never parks, retries or changes ordinary history negotiation.
 pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
+    if let Some(released) = asking.released.as_mut() {
+        // Public work may remain runnable continuously. Observe the native edge here too,
+        // without waiting or treating public progress as permission to retry.
+        let ready =
+            std::future::poll_fn(|cx| Poll::Ready(released.as_mut().poll(cx).is_ready())).await;
+        if !ready {
+            return Ok(false);
+        }
+        asking.released = None;
+    }
     let link = Arc::clone(&asking.link);
     let Ok(mut state) = link.state.try_lock() else {
         return Ok(false);
@@ -390,11 +484,11 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         }
         return Ok(true);
     }
-    let (local, remote) = {
+    let (credentials, local, remote) = {
         let mut rooms = lock(&link.rooms);
         let news = rooms.entry(c.room).or_default();
         news.status.support = Some(true);
-        (news.local.max(1), news.remote)
+        (news.credentials, news.local.max(1), news.remote)
     };
     if asking.told < local {
         asking.told = local;
@@ -413,21 +507,17 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         }
         return Ok(true);
     }
-    let generation = c.cell.current().ok_or(Error::AtRestLocked)?.generation();
-    let at = (generation, local, remote);
+    let at = (credentials, local, remote);
     if asking.blocked == Some(at) {
         return Ok(false);
     }
     asking.blocked = None;
-    asking.deferred.retain(|_, deferred_at| *deferred_at == at);
-    if asking.pass != Some(at) {
-        let subjects = subjects(c).await?;
-        // New evidence news cannot repeatedly put a busy sender at the front. Finish this
-        // round-robin pass unless its subject set changed or the previous pass was quiet.
-        if subjects != asking.subjects || asking.next >= asking.subjects.len() {
-            asking.next = 0;
-        }
-        asking.subjects = subjects;
+    // Finish the old pass before acknowledging newer publications. Otherwise
+    // a late announcement for an already visited subject is silently lost.
+    if asking.pass != Some(at) && asking.active.is_none() && asking.next >= asking.subjects.len() {
+        asking.deferred.retain(|_, deferred_at| *deferred_at == at);
+        asking.subjects = subjects(c).await?;
+        asking.next = 0;
         asking.pass = Some(at);
     }
     if let Some(manifest) = asking.replacement.take() {
@@ -496,9 +586,23 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                 .await?;
             if let Some(evidence) = evidence {
                 crate::node::actor::fence_admission::admit(c, evidence).await?;
-                let mut rooms = lock(&link.rooms);
-                let status = &mut rooms.entry(c.room).or_default().status;
-                status.admitted = status.admitted.saturating_add(1);
+                SyncBook::with(&c.book, c.room, c.peer, |port| {
+                    let status = &mut port.evidence;
+                    status.admitted = status.admitted.saturating_add(1);
+                    if subject.owner() != c.peer {
+                        match subject {
+                            Subject::AuthorityFor { recipient, .. } if recipient == c.node => {
+                                status.relayed_authorities =
+                                    status.relayed_authorities.saturating_add(1);
+                            }
+                            Subject::Sender { recipient, .. } if recipient == c.node => {
+                                status.relayed_senders = status.relayed_senders.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                lock(&link.rooms).entry(c.room).or_default().status.failure = None;
             }
             asking.active = None;
             asking.pending(c.room, !asking.deferred.is_empty());
@@ -521,6 +625,13 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         let (_job, _charge) = charges(c, fencestream::ANSWER_ENVELOPE).await?;
         match received.decode(&ask)? {
             Answer::Pages { pages, .. } => {
+                SyncBook::with(&c.book, c.room, c.peer, |port| {
+                    let status = &mut port.evidence;
+                    status.pages = status.pages.saturating_add(pages.len() as u64);
+                    status.received_bytes = status
+                        .received_bytes
+                        .saturating_add(pages.iter().map(|page| page.len() as u64).sum::<u64>());
+                });
                 c.with_room(move |room, store, _| {
                     let current = binding(room, store)?;
                     if current != plan.binding {
@@ -534,6 +645,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                     Ok(())
                 })
                 .await?;
+                lock(&link.rooms).entry(c.room).or_default().status.failure = None;
             }
             Answer::Unavailable => {
                 // Keep durable progress but do not ask this target again without real news.
@@ -572,6 +684,9 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         },
     };
     let _changed = Changed(Arc::clone(&link));
+    SyncBook::with(&c.book, c.room, c.peer, |port| {
+        port.evidence.discoveries = port.evidence.discoveries.saturating_add(1);
+    });
     let received = fetch(c, &ask).await?;
     let (_job, _charge) = charges(c, fencestream::ANSWER_ENVELOPE).await?;
     let selected = match received.decode(&ask)? {

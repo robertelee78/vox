@@ -472,6 +472,10 @@ impl Read<'_> {
         self.source()
             .fence_record(self.sek, self.channel, key, limit)
     }
+
+    pub(crate) fn fence_after(&self, key: &[u8; 64]) -> Result<Option<(Key, Zeroizing<Vec<u8>>)>> {
+        self.source().fence_after(self.sek, self.channel, key)
+    }
 }
 
 #[cfg(feature = "authority-candidate")]

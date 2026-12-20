@@ -438,6 +438,9 @@ impl ArtifactBuild {
                 ));
             }
             let from = old.root.leaves;
+            if from.is_power_of_two() {
+                keep_context(read, &mut self.artifact.contexts, old.root.frontier)?;
+            }
             let mut nodes = Vec::new();
             for selected in consistency_ranges(from, head.root.leaves)? {
                 let value = range(read, &head, selected, &mut self.artifact.contexts, &mut 0)?;
@@ -839,6 +842,11 @@ pub(crate) fn original_consistency(
         return Err(pending(
             "Unusable: sender administrative branches are incomparable",
         ));
+    }
+    // At powers of two the ordinary verifier seeds both accumulators with
+    // the old root, not a proof node. Its context must travel with the path.
+    if old.root.leaves.is_power_of_two() && old.root.leaves < current.root.leaves {
+        keep_context(read, &mut support.contexts, old.root.frontier)?;
     }
     let mut nodes = Vec::new();
     for selected in consistency_ranges(old.root.leaves, current.root.leaves)? {

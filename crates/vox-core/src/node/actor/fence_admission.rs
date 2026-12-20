@@ -14,6 +14,8 @@ use crate::time::{Clock, Ms};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+mod refresh;
+pub(super) use refresh::refresh;
 mod verify;
 
 pub(super) struct Local {
@@ -51,30 +53,43 @@ impl Node {
     pub(super) fn schedule_changed_fences(&mut self, view: &NodeView) {
         let changed = {
             let last = self.view_tx.borrow();
+            let trust_changed = last.trusted != view.trusted;
             view.open_channels
                 .iter()
-                .filter(|room| {
-                    last.open_channels
+                .filter_map(|room| {
+                    let previous = last
+                        .open_channels
                         .iter()
-                        .find(|r| r.channel_id == room.channel_id)
-                        .is_none_or(|old| {
+                        .find(|r| r.channel_id == room.channel_id);
+                    let authorization = trust_changed
+                        || previous.is_none_or(|old| {
                             old.history_instance != room.history_instance
                                 || old.epoch != room.epoch
-                                || old.governance_revision != room.governance_revision
-                                || old.own_feed_through != room.own_feed_through
                                 || old.trust_reconciled_through != room.trust_reconciled_through
-                                || old.key_packages_pending != room.key_packages_pending
-                                || old.received_key_generations != room.received_key_generations
+                                || old.removal_generation != room.removal_generation
                                 || old.members != room.members
                                 || old.frozen != room.frozen
-                                || old.projection_failure != room.projection_failure
-                                || old.feed_coverage != room.feed_coverage
-                        })
+                                || old.member_consent != room.member_consent
+                                || old.consenting != room.consenting
+                                || old.withdrawn != room.withdrawn
+                        });
+                    let changed = authorization
+                        || previous.is_some_and(|old| {
+                            old.governance_revision != room.governance_revision
+                                || old.key_generations != room.key_generations
+                                || old.key_packages_pending && !room.key_packages_pending
+                                || old.received_key_generations != room.received_key_generations
+                                || old.projection_failure.is_some()
+                                    && room.projection_failure.is_none()
+                        });
+                    changed.then_some((room.channel_id, authorization))
                 })
-                .map(|room| room.channel_id)
                 .collect::<Vec<_>>()
         };
-        for room in changed {
+        for (room, authorization) in changed {
+            if let Some(identity) = view.identity.as_ref().filter(|_| authorization) {
+                fence::changed(identity.fingerprint, room);
+            }
             self.schedule_fence_publication(room);
         }
     }
@@ -84,8 +99,31 @@ impl Node {
         let mut unsupported = 0;
         let mut pending = 0;
         let mut admitted = 0u64;
+        let mut relayed_authorities = 0u64;
+        let mut relayed_senders = 0u64;
+        let mut discoveries = 0u64;
+        let mut pages = 0u64;
+        let mut bytes = 0u64;
+        let mut failure = None;
         if let Some(net) = &self.net {
             for peer in &room.members {
+                // A simultaneous dial can replace a connection immediately after
+                // admission. Count completed work for this peer, not its socket.
+                crate::node::status::SyncBook::with_existing(
+                    &self.sync_book,
+                    room.channel_id,
+                    *peer,
+                    |port| {
+                        let totals = port.evidence;
+                        admitted = admitted.saturating_add(totals.admitted);
+                        relayed_authorities =
+                            relayed_authorities.saturating_add(totals.relayed_authorities);
+                        relayed_senders = relayed_senders.saturating_add(totals.relayed_senders);
+                        discoveries = discoveries.saturating_add(totals.discoveries);
+                        pages = pages.saturating_add(totals.pages);
+                        bytes = bytes.saturating_add(totals.received_bytes);
+                    },
+                );
                 let Some(conn) = net.manager().existing(peer) else {
                     continue;
                 };
@@ -98,10 +136,15 @@ impl Node {
                     None => continue,
                 }
                 pending += usize::from(status.pending);
-                admitted = admitted.saturating_add(status.admitted);
+                failure = failure.or(status.failure);
             }
         }
-        format!("connected peers: {supported} supported, {unsupported} unsupported, {pending} with transfers pending; {admitted} artifacts received on these connections")
+        let mut report = format!("connected peers: {supported} supported, {unsupported} unsupported, {pending} with transfers pending; {admitted} artifacts received from current members since node start; via other holders: {relayed_authorities} authority proofs, {relayed_senders} sealed sender proofs; {discoveries} discovery requests, {pages} pages, {bytes} payload bytes");
+        if let Some(reason) = failure {
+            report.push_str("; evidence wait: ");
+            report.push_str(reason);
+        }
+        report
     }
 }
 
@@ -174,6 +217,7 @@ fn pages(
     id: Digest32,
     first: u32,
 ) -> Result<(Answer, Option<Arc<AtomicBool>>)> {
+    let binding = fence::binding(room, store)?;
     let mut slot = conn
         .fence_hold
         .lock()
@@ -182,12 +226,17 @@ fn pages(
         hold.manifest().id() != id
             || hold.manifest().subject != subject
             || hold.manifest().room != room.channel_id()
+            || (subject.owner() != room.me() && hold.binding() != binding)
     }) {
         *slot = room.fence_hold(store, subject, id)?;
     }
     let Some(hold) = slot.as_ref() else {
         return Ok((Answer::Unavailable, None));
     };
+    if subject.owner() != room.me() && hold.binding() != binding {
+        *slot = None;
+        return Ok((Answer::Unavailable, None));
+    }
     let start = first as usize;
     let count = hold.manifest().pages.len();
     if start >= count {

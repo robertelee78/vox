@@ -91,6 +91,8 @@ pub struct AuthorityProjection {
 /// never a database snapshot or a read lease on retired pages.
 #[derive(Default)]
 pub(crate) struct AuthorityPublication {
+    /// Last completed eligibility sweep of previously received transport slots.
+    pub(crate) refreshed: Option<Digest32>,
     input: Option<Digest32>,
     trees: [CurrentTree; 3],
     changes: CurrentChanges,

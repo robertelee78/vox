@@ -1565,6 +1565,8 @@ impl RoundReasons {
 /// One `(room, peer)`'s counters and exact current diagnostic facts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PortCounters {
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) evidence: crate::node::history_stream::fence::TransferTotals,
     /// Inbound sessions this node refused with `SessionBusy`.
     pub busy_refused: u64,
     /// Rounds that ended with every requested entry received: those this node asked (see

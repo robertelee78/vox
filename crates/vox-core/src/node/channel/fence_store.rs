@@ -335,6 +335,10 @@ pub(crate) struct HoldSummary {
     pub(crate) manifest: Manifest,
     pub(crate) binding: Digest32,
 }
+pub(crate) struct HoldPage {
+    pub(crate) holds: Vec<HoldSummary>,
+    pub(crate) next: Option<Digest32>,
+}
 #[derive(Default)]
 pub(crate) struct Pins(BTreeMap<(Digest32, Digest32), Weak<AtomicBool>>);
 impl Pins {
@@ -371,10 +375,14 @@ pub(crate) struct FenceHold {
     room: Digest32,
     subject: Subject,
     manifest: Manifest,
+    binding: Digest32,
 }
 impl FenceHold {
     pub(crate) fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+    pub(crate) fn binding(&self) -> Digest32 {
+        self.binding
     }
     pub(crate) fn validity(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.pin)
@@ -391,7 +399,7 @@ impl FenceHold {
             };
             if !slot
                 .exact(self.manifest.id(), false)
-                .is_some_and(|hold| hold.serve)
+                .is_some_and(|hold| hold.serve && hold.binding == self.binding)
                 || !self.pin.load(Ordering::Acquire)
             {
                 return Ok(None);
@@ -468,6 +476,44 @@ impl ChannelState {
             })
             .transpose()
     }
+    /// The cursor advances over every current subject slot, including hidden incoming,
+    /// retired-only and conflict slots. It never enumerates historical generation IDs.
+    pub(crate) fn fence_summaries(
+        &self,
+        store: &Store,
+        after: Option<Digest32>,
+        limit: usize,
+    ) -> Result<HoldPage> {
+        let read = self.entries.read(store, &self.sek, &self.channel_id)?;
+        let mut key = [0; 64];
+        key[0] = 1;
+        if let Some(after) = after {
+            key[1..33].copy_from_slice(&after);
+            key[63] = 1;
+        }
+        let mut holds = Vec::new();
+        let mut next = after;
+        for _ in 0..limit.clamp(1, 64) {
+            let Some((found, bytes)) = read.fence_after(&key)? else {
+                return Ok(HoldPage { holds, next: None });
+            };
+            let slot = Slot::parse(&bytes)?;
+            if let Some(hold) = slot.current.filter(|hold| hold.serve) {
+                holds.push(HoldSummary {
+                    manifest: manifest(&read, slot.subject, hold.id)?,
+                    binding: hold.binding,
+                });
+            }
+            next = Some(
+                found[1..33]
+                    .try_into()
+                    .map_err(|_| invalid("fence summary cursor"))?,
+            );
+            key = found;
+            key[63] = 1;
+        }
+        Ok(HoldPage { holds, next })
+    }
     pub(crate) fn fence_manifest(
         &self,
         store: &Store,
@@ -515,7 +561,17 @@ impl ChannelState {
         // Reparse canonical bounded bytes before copying any peer-supplied page count/length.
         let wire = proposed.to_wire();
         let proposed = Manifest::from_wire(&wire)?;
-        self.fence_begin_verified(store, &proposed, &wire, binding, now_ms)
+        match self.fence_begin_verified(store, &proposed, &wire, binding, now_ms) {
+            Err(Error::SizeLimitExceeded("room evidence storage credits")) => {
+                // The failed allocation committed nothing. Run only one ordinary cleanup
+                // quantum here, not a scan or retry loop under a native writer.
+                self.fence_maintenance(store, now_ms)?;
+                Err(pending(
+                    "room evidence storage credits await bounded reclamation",
+                ))
+            }
+            result => result,
+        }
     }
     fn fence_begin_verified(
         &self,
@@ -600,7 +656,7 @@ impl ChannelState {
         })
     }
     /// Select a signed replacement without ever displacing current usable evidence. None
-    /// means the previous hidden transfer awaits bounded reclamation; the existing scheduler
+    /// means retirement or exhausted credits await bounded reclamation; the existing scheduler
     /// retains the one proposed manifest and retries after a maintenance turn.
     pub(crate) fn fence_replace_incoming(
         &self,
@@ -669,8 +725,13 @@ impl ChannelState {
         if start {
             // Begin rereads the live root under its own writer. An intervening actor/peer
             // can only make it refuse, never overwrite that actor's incoming/current state.
-            self.fence_begin_verified(store, &proposed, &wire, binding, now_ms)
-                .map(Some)
+            match self.fence_begin_verified(store, &proposed, &wire, binding, now_ms) {
+                Ok(plan) => Ok(Some(plan)),
+                // Reuse the client's existing bounded maintenance continuation, including
+                // when credits belong to abandoned transfers of a different subject.
+                Err(Error::SizeLimitExceeded("room evidence storage credits")) => Ok(None),
+                Err(error) => Err(error),
+            }
         } else {
             Ok(ready)
         }
@@ -909,6 +970,54 @@ impl ChannelState {
         }
         Ok(())
     }
+    /// Temporary loss of a carrier or recipient retires this exact copy, not the owner's
+    /// assertion. A later independently checked copy may be staged again without a tombstone.
+    pub(crate) fn fence_retire(&self, store: &Store, subject: Subject, id: Digest32) -> Result<()> {
+        let changed = self.fence_write(store, |write, pins| {
+            let Some(mut slot) = Slot::load(write, subject)? else {
+                return Ok(false);
+            };
+            let mut stats = Stats::load(write)?;
+            let mut changed = false;
+            let mut found = false;
+            for hold in slot.current.iter_mut().chain(slot.retired.iter_mut()) {
+                if hold.id == id {
+                    changed |= hold.serve;
+                    hold.serve = false;
+                    found = true;
+                }
+            }
+            if slot.incoming.as_ref().is_some_and(|hold| hold.id == id) {
+                if slot.retired.is_some() {
+                    return Err(pending(
+                        "previous room evidence generation awaits reclamation",
+                    ));
+                }
+                let manifest = manifest(write, subject, id)?;
+                slot.retired = slot.incoming.take();
+                stats.incoming = stats
+                    .incoming
+                    .checked_sub(1)
+                    .ok_or(invalid("fence retirement incoming accounting"))?;
+                stats.incoming_bytes = stats
+                    .incoming_bytes
+                    .checked_sub(manifest.length)
+                    .ok_or(invalid("fence retirement byte accounting"))?;
+                found = true;
+            }
+            if found {
+                stats.after = reclaim_before(subject);
+                slot.save(write)?;
+                stats.save(write)?;
+            }
+            pins.invalidate(self.channel_id, id);
+            Ok(changed)
+        })?;
+        if changed {
+            self.publish_room_snapshot(store);
+        }
+        Ok(())
+    }
     pub(crate) fn fence_hold(
         &self,
         store: &Store,
@@ -923,15 +1032,16 @@ impl ChannelState {
         let Some(slot) = Slot::load(&read, subject)? else {
             return Ok(None);
         };
-        if !slot.exact(id, false).is_some_and(|hold| hold.serve) {
+        let Some(hold) = slot.exact(id, false).filter(|hold| hold.serve) else {
             return Ok(None);
-        }
+        };
         Ok(Some(FenceHold {
             pin: pins.acquire(self.channel_id, id)?,
             sek: self.sek.reader(),
             room: self.channel_id,
             subject,
             manifest: manifest(&read, subject, id)?,
+            binding: hold.binding,
         }))
     }
     /// Visit at most sixteen current subjects and delete at most four immutable pages.

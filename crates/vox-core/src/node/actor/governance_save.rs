@@ -722,6 +722,16 @@ impl Node {
                         }
                         if progress.ready && !progress.pending {
                             self.governance_work.settled.insert(room);
+                            #[cfg(feature = "authority-candidate")]
+                            if progress.changed {
+                                if let Some(profile) = &self.profile {
+                                    crate::node::history_stream::fence::changed(
+                                        profile.fingerprint(),
+                                        room,
+                                    );
+                                }
+                                self.schedule_fence_publication(room);
+                            }
                             if self.key_package_governance_wait.remove(&room) {
                                 self.key_package_rooms.entry(room).or_insert(false);
                             }

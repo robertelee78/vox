@@ -3894,12 +3894,7 @@ async fn ask(c: &Connection) -> Result<()> {
                     continue;
                 }
                 Ok(false) => {}
-                Err(error) => {
-                    fence.defer(c);
-                    crate::node::status::SyncBook::with(&c.book, c.room, c.peer, |status| {
-                        status.note_failure(format!("optional room evidence: {error}"));
-                    });
-                }
+                Err(error) => fence.defer(c, &error).await,
             }
         }
         // Private Sessions (ruling correction 2): one exchange of a saved private request owed
@@ -3982,6 +3977,12 @@ async fn ask(c: &Connection) -> Result<()> {
                         #[cfg(not(feature = "authority-candidate"))]
                         std::future::pending::<()>().await;
                     } => break,
+                    () = async {
+                        #[cfg(feature = "authority-candidate")]
+                        fence.ready().await;
+                        #[cfg(not(feature = "authority-candidate"))]
+                        std::future::pending::<()>().await;
+                    } => break,
                     changed = peer_have.changed() => match changed {
                         Ok(()) => break,
                         Err(_) => return Ok(()),
@@ -4003,12 +4004,7 @@ async fn ask(c: &Connection) -> Result<()> {
                                 && now.is_member(&c.peer)
                                 && now.history().map(Arc::as_ptr) == history.as_ref().map(Arc::as_ptr)
                         });
-                        #[cfg(feature = "authority-candidate")]
-                        let evidence_news = now.as_ref().map(|now| now.generation())
-                            != Some(snapshot.generation());
-                        #[cfg(not(feature = "authority-candidate"))]
-                        let evidence_news = false;
-                        if !same || private.undecided() || evidence_news {
+                        if !same || private.undecided() {
                             break;
                         }
                     }

@@ -4,7 +4,7 @@
 use super::authority_candidate::{current, refusal, Live};
 use super::*;
 use crate::governance::authority_artifact::Artifact;
-use crate::governance::authority_cut::{Conflicts, VerifiedAuthority};
+use crate::governance::authority_cut::{Boundary, Conflicts, VerifiedAuthority};
 use crate::governance::sender_statement::SealedSenderArtifact;
 use crate::hash::sha256_concat;
 use crate::identity::keyagreement::PrekeyBundlePublic;
@@ -20,6 +20,18 @@ const TURN_BYTES: usize = 1024 * 1024;
 const WORK_BYTES: usize = 4 * crate::node::fence_post::MAX_BYTES;
 const REFRESH_MS: u64 = 60_000;
 
+struct InspectedCut {
+    manifest: Digest32,
+    revision: Digest32,
+    created_ms: u64,
+    boundaries: Vec<Boundary>,
+    controls: u64,
+    max_controls: u64,
+    missing_authors: usize,
+    sampled_from_ms: u64,
+    sampled_to_ms: u64,
+}
+
 #[derive(Default)]
 struct Report {
     message: String,
@@ -29,6 +41,14 @@ struct Report {
     observed_by_author: BTreeMap<Digest32, u64>,
     published_by_author: BTreeMap<Digest32, u64>,
     controls_per_second: f64,
+    authority_held: Option<bool>,
+    cut: Option<InspectedCut>,
+    authority_signatures: u64,
+    sender_signatures: u64,
+    manifest_signatures: u64,
+    promotions: u64,
+    last_signed: Option<Digest32>,
+    last_promoted: Option<Digest32>,
 }
 
 #[derive(Default)]
@@ -221,10 +241,36 @@ impl Node {
             .max()
             .unwrap_or(0);
         let remaining = QUANTUM.saturating_sub(debt);
-        format!("{}; {}; {}; {debt} control changes observed since restart or publication, {remaining} until refresh; {:.2} controls/s; ordinary suffix verification remains available",
+        let cut = match &report.cut {
+            Some(cut) => format!(
+                "persisted authority manifest={} revision={} age={}ms; named-issuer post-cut controls={} max-per-author={}{}; sampled over {}ms, ending {}ms ago",
+                crate::node::link::b32_encode(&cut.manifest),
+                crate::node::link::b32_encode(&cut.revision),
+                self.now_ms().get().saturating_sub(cut.created_ms),
+                cut.controls,
+                cut.max_controls,
+                if cut.missing_authors == 0 { String::new() } else {
+                    format!(" (partial: {} author branch(es) unavailable)", cut.missing_authors)
+                },
+                cut.sampled_to_ms.saturating_sub(cut.sampled_from_ms),
+                self.now_ms().get().saturating_sub(cut.sampled_to_ms),
+            ),
+            None if report.authority_held == Some(true) => "signed administrative manifest held; its cut is not inspected".into(),
+            None if report.authority_held == Some(false) => "no available signed administrative base held".into(),
+            None => "signed administrative base availability not checked".into(),
+        };
+        let signed = report
+            .last_signed
+            .map_or_else(|| "none".into(), |id| crate::node::link::b32_encode(&id));
+        let promoted = report
+            .last_promoted
+            .map_or_else(|| "none".into(), |id| crate::node::link::b32_encode(&id));
+        format!("{}; {}; {}; {}; since room open: authority signatures={}, sender signatures={}, manifest signatures={}, new promotions={}, last-signed={}, last-promoted={}; {debt} controls sampled since restart or publication, {remaining} until refresh (not the persisted cut gap); {:.2} controls/s; ordinary suffix verification remains available",
             if report.message.is_empty() { "Pending: initial source/effect conversion" } else { &report.message },
             if state.running { "bounded publication work running behind live work" } else { "publication idle" },
-            age.map_or_else(|| "no publication recorded".into(), |age| format!("published {age} ms ago")), report.controls_per_second)
+            age.map_or_else(|| "no new publication recorded this open".into(), |age| format!("last new publication {age} ms ago")),
+            cut, report.authority_signatures, report.sender_signatures,
+            report.manifest_signatures, report.promotions, signed, promoted, report.controls_per_second)
     }
 }
 
@@ -451,6 +497,189 @@ impl Work {
         })
     }
 
+    /// Presence discovery reads only bounded exact manifest slots, not held files.
+    async fn administrative_manifest(
+        &self,
+        creator: Digest32,
+        members: &[Digest32],
+    ) -> std::result::Result<Option<Manifest>, String> {
+        let me = self.me;
+        let first = self
+            .turn(move |room, store, _| {
+                for subject in [
+                    Subject::Authority(me),
+                    Subject::Authority(creator),
+                    Subject::AuthorityFor {
+                        signer: creator,
+                        recipient: me,
+                    },
+                ] {
+                    if let Some(manifest) = room.fence_manifest(store, subject)? {
+                        return Ok(Some(manifest));
+                    }
+                }
+                Ok(None)
+            })
+            .await?;
+        if first.is_some() {
+            return Ok(first);
+        }
+        for members in members.chunks(16) {
+            let members = members.to_vec();
+            let found = self
+                .turn(move |room, store, _| {
+                    for signer in members {
+                        if let Some(manifest) = room.fence_manifest(
+                            store,
+                            Subject::AuthorityFor {
+                                signer,
+                                recipient: me,
+                            },
+                        )? {
+                            return Ok(Some(manifest));
+                        }
+                    }
+                    Ok(None)
+                })
+                .await?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Diagnostic inspection of one retained signed cut, once per changed manifest.
+    /// This does not establish authority, reverify a file, or affect permissions.
+    async fn observe_cut(&self, manifest: Option<&Manifest>) -> std::result::Result<(), String> {
+        let Some(manifest) = manifest else {
+            let mut report = self
+                .report
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            report.authority_held = Some(false);
+            report.cut = None;
+            return Ok(());
+        };
+        let id = manifest.id();
+        let cached = {
+            let mut report = self
+                .report
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            report.authority_held = Some(true);
+            report
+                .cut
+                .as_ref()
+                .filter(|cut| cut.manifest == id)
+                .map(|cut| cut.boundaries.clone())
+        };
+        let boundaries = match cached {
+            Some(boundaries) => boundaries,
+            None => {
+                let subject = manifest.subject;
+                let bytes = self
+                    .turn(move |room, store, _| {
+                        Ok(room
+                            .fence_load(store, subject)?
+                            .filter(|evidence| evidence.manifest.id() == id)
+                            .map(|evidence| evidence.bytes))
+                    })
+                    .await?
+                    .ok_or_else(|| {
+                        "Pending: authority generation changed during cut inspection".to_owned()
+                    })?;
+                let room = self.id;
+                let epoch = manifest.epoch;
+                let (job, charge) = self.admitted().await?;
+                tokio::task::spawn_blocking(move || {
+                    let (_job, _charge) = (job, charge);
+                    let artifact = Artifact::from_wire(&bytes)?;
+                    let statement = artifact.statements.last().ok_or(Error::Profile(
+                        "Pending: stored authority has no signed cut",
+                    ))?;
+                    if statement.statement.room != room || statement.statement.epoch != epoch {
+                        return Err(Error::Profile(
+                            "Unusable: stored authority cut belongs to another room or epoch",
+                        ));
+                    }
+                    Ok(statement.statement.boundaries.clone())
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(refusal)?
+            }
+        };
+        let sampled_from_ms = (self.clock)();
+        let mut sampled_to_ms = sampled_from_ms;
+        let mut controls = 0u64;
+        let mut max_controls = 0u64;
+        let mut missing_authors = 0usize;
+        for selected in boundaries.chunks(16) {
+            let selected = selected.to_vec();
+            let (part, max_part, missing, sampled) = self
+                .turn(move |room, store, now| {
+                    let read = room.history_read(store)?;
+                    let mut controls = 0u64;
+                    let mut max_controls = 0u64;
+                    let mut missing = 0usize;
+                    for boundary in selected {
+                        let current = read
+                            .sparse_author(
+                                &boundary.head.binding.author,
+                                crate::log::history::LogScope::Public,
+                            )?
+                            .and_then(|state| state.committed)
+                            .map(|head| read.history_head(&head))
+                            .transpose()?
+                            .flatten();
+                        let Some(current) = current.filter(|head| {
+                            head.binding == boundary.head.binding
+                                && head.root.leaves >= boundary.head.root.leaves
+                                && head.root.controls >= boundary.head.root.controls
+                        }) else {
+                            missing += 1;
+                            continue;
+                        };
+                        if current.id() != boundary.head.id()
+                            && !read.history_head_committed(
+                                &boundary.head.id(),
+                                boundary.head.binding,
+                            )?
+                        {
+                            missing += 1;
+                            continue;
+                        }
+                        let gap = current.root.controls - boundary.head.root.controls;
+                        controls = controls.saturating_add(gap);
+                        max_controls = max_controls.max(gap);
+                    }
+                    Ok((controls, max_controls, missing, now.get()))
+                })
+                .await?;
+            controls = controls.saturating_add(part);
+            max_controls = max_controls.max(max_part);
+            missing_authors += missing;
+            sampled_to_ms = sampled;
+            tokio::task::yield_now().await;
+        }
+        self.report
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .cut = Some(InspectedCut {
+            manifest: id,
+            revision: manifest.revision,
+            created_ms: manifest.created_ms,
+            boundaries,
+            controls,
+            max_controls,
+            missing_authors,
+            sampled_from_ms,
+            sampled_to_ms,
+        });
+        Ok(())
+    }
+
     async fn checked_artifact(
         &self,
         mut artifact: Artifact,
@@ -590,7 +819,7 @@ impl Work {
         let manifest = self
             .signing_turn(move |room, store, now| {
                 guard.check(&signed, room, store, now, &token)?;
-                Manifest::at_revision(
+                let manifest = Manifest::at_revision(
                     signed.id,
                     token.statement().epoch,
                     subject,
@@ -598,7 +827,14 @@ impl Work {
                     now.get(),
                     &data,
                     signed.signer.as_ref(),
-                )
+                )?;
+                let mut report = signed
+                    .report
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                report.manifest_signatures = report.manifest_signatures.saturating_add(1);
+                report.last_signed = Some(manifest.id());
+                Ok(manifest)
             })
             .await?;
         let id = manifest.id();
@@ -639,6 +875,8 @@ impl Work {
             .await?;
             tokio::task::yield_now().await;
         }
+        let published_cut = matches!(subject, Subject::Authority(_))
+            .then(|| authority.statement().boundaries.clone());
         let token = authority;
         let final_work = self.clone();
         let promoted = self
@@ -647,22 +885,41 @@ impl Work {
                     final_work.check_publication()?;
                     inputs.check(&final_work, room, store, now, &token)
                 })?;
-                Ok(())
+                Ok(now.get())
             })
             .await;
-        if let Err(error) = promoted {
-            let _ = self
-                .turn(move |room, store, _| room.fence_discard(store, subject, id))
-                .await;
-            return Err(error);
-        }
+        let promoted_ms = match promoted {
+            Ok(at) => at,
+            Err(error) => {
+                let _ = self
+                    .turn(move |room, store, _| room.fence_discard(store, subject, id))
+                    .await;
+                return Err(error);
+            }
+        };
         crate::node::history_stream::fence::published(self.me, self.id);
         let mut report = self
             .report
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        report.published_ms = Some(manifest.created_ms);
+        report.published_ms = Some(promoted_ms);
         report.published_by_author = report.observed_by_author.clone();
+        report.promotions = report.promotions.saturating_add(1);
+        report.last_promoted = Some(manifest.id());
+        if let Some(boundaries) = published_cut {
+            report.authority_held = Some(true);
+            report.cut = Some(InspectedCut {
+                manifest: manifest.id(),
+                revision: manifest.revision,
+                created_ms: manifest.created_ms,
+                boundaries,
+                controls: 0,
+                max_controls: 0,
+                missing_authors: 0,
+                sampled_from_ms: promoted_ms,
+                sampled_to_ms: promoted_ms,
+            });
+        }
         Ok(true)
     }
 
@@ -673,6 +930,14 @@ impl Work {
         let (job, capacity) = self.admitted().await?;
         self.capacity = Some(Arc::new(capacity));
         drop(job);
+        super::fence_admission::refresh(&self.serving, &self.room, &self.store, &self.cache)
+            .await
+            .map_err(refusal)?;
+        let promotions_before = self
+            .report
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .promotions;
         let me = self.me;
         let (epoch, creator, members, revision, counters, prior, can_authority) = self
             .turn(move |room, store, now| {
@@ -727,87 +992,106 @@ impl Work {
         let current_own = prior
             .as_ref()
             .is_some_and(|manifest| manifest.revision == revision && !refresh);
-        let mut unchanged = current_own || prior.is_none();
+        let mut sender_targets = BTreeMap::new();
+        let mut missing = Vec::new();
         let mut missing_authority_recipient = false;
-        if unchanged {
-            let selective = prior.as_ref().map(|manifest| {
+        let selective = prior
+            .as_ref()
+            .filter(|_| current_own && can_authority)
+            .map(|manifest| {
                 sha256_concat(&[
                     b"vox/authority-recipient-publication/v1",
                     &revision,
                     &manifest.digest,
                 ])
             });
-            for recipient in members
-                .iter()
-                .copied()
-                .filter(|recipient| *recipient != self.me)
-            {
-                if let Some(expected) = selective {
-                    let me = self.me;
-                    let present = self
-                        .turn(move |room, store, _| {
-                            Ok(room
-                                .fence_manifest(
-                                    store,
-                                    Subject::AuthorityFor {
-                                        signer: me,
-                                        recipient,
-                                    },
-                                )?
-                                .is_some_and(|manifest| manifest.revision == expected))
-                        })
-                        .await?;
-                    if !present {
-                        missing_authority_recipient = true;
-                        unchanged = false;
-                    }
-                }
-                let bundle = match self.bundle(epoch, recipient) {
-                    Ok(bundle) => bundle,
-                    Err(_) => {
-                        unchanged = false;
-                        continue;
-                    }
-                };
-                let prekey = sha256_concat(&[&bundle.signed_prekey.canonical_body()]);
+        for recipient in members
+            .iter()
+            .copied()
+            .filter(|recipient| *recipient != self.me)
+        {
+            if let Some(expected) = selective {
                 let me = self.me;
-                let trusted = self.trusted.contains(&recipient);
-                if !self
-                    .turn(move |room, store, now| {
-                        let inputs = room.sender_publication_revision(store, &recipient, now)?;
-                        let expected = sha256_concat(&[
-                            b"vox/sender-publication/v1",
-                            &inputs,
-                            &prekey,
-                            &[u8::from(trusted)],
-                        ]);
-                        let sender = room
+                let present = self
+                    .turn(move |room, store, _| {
+                        Ok(room
                             .fence_manifest(
                                 store,
-                                Subject::Sender {
-                                    sender: me,
+                                Subject::AuthorityFor {
+                                    signer: me,
                                     recipient,
                                 },
                             )?
-                            .is_some_and(|manifest| manifest.revision == expected);
-                        Ok(sender)
+                            .is_some_and(|manifest| manifest.revision == expected))
                     })
-                    .await?
-                {
-                    unchanged = false;
-                }
+                    .await?;
+                missing_authority_recipient |= !present;
             }
-            if unchanged && (prior.is_some() || members.len() > 1) {
-                if let Some(prior) = &prior {
-                    self.report
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .published_ms = Some(prior.created_ms);
+            let bundle = match self.bundle(epoch, recipient) {
+                Ok(bundle) => bundle,
+                Err(error) => {
+                    missing.push(refusal(error));
+                    continue;
                 }
-                self.report.lock().unwrap_or_else(|error| error.into_inner()).message =
-                    "Published evidence inputs are unchanged; no full generation or signing on open or unrelated activity".into();
-                return Ok(());
+            };
+            let prekey = sha256_concat(&[&bundle.signed_prekey.canonical_body()]);
+            let me = self.me;
+            let trusted = self.trusted.contains(&recipient);
+            let (expected, present) = self
+                .turn(move |room, store, now| {
+                    let inputs = room.sender_publication_revision(store, &recipient, now)?;
+                    let expected = sha256_concat(&[
+                        b"vox/sender-publication/v1",
+                        &inputs,
+                        &prekey,
+                        &[u8::from(trusted)],
+                    ]);
+                    let present = room
+                        .fence_manifest(
+                            store,
+                            Subject::Sender {
+                                sender: me,
+                                recipient,
+                            },
+                        )?
+                        .is_some_and(|manifest| manifest.revision == expected);
+                    Ok((expected, present))
+                })
+                .await?;
+            if !present {
+                sender_targets.insert(recipient, (bundle, prekey, expected));
             }
+        }
+        let held_manifest = if prior.is_none() {
+            self.administrative_manifest(creator, &members).await?
+        } else {
+            None
+        };
+        let administrative = prior.as_ref().or(held_manifest.as_ref());
+        self.observe_cut(administrative).await?;
+        let needs_authority = !current_own && can_authority;
+        if administrative.is_none() && (!needs_authority || self.me != creator) {
+            self.report.lock().unwrap_or_else(|error| error.into_inner()).message = format!(
+                "Pending: no signed administrative base is held; waiting for the creator or an eligible holder; {} recipient signed-prekey wait(s); no new generation signed",
+                missing.len(),
+            );
+            return Ok(());
+        }
+        if !needs_authority && !missing_authority_recipient && sender_targets.is_empty() {
+            let message = if let Some(reason) = missing.first() {
+                format!(
+                    "Waiting for {} recipient signed-prekey input(s): {reason}; other target revisions are unchanged; no new generation signed",
+                    missing.len(),
+                )
+            } else {
+                "Stored target revisions are unchanged; no new generation signed or published"
+                    .into()
+            };
+            self.report
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .message = message;
+            return Ok(());
         }
         let mut built = None;
         let mut authority_error = None;
@@ -913,7 +1197,14 @@ impl Work {
                     })
                     .await;
                 match artifact {
-                    Ok(artifact) => built = Some(artifact),
+                    Ok(artifact) => {
+                        let mut report = self
+                            .report
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        report.authority_signatures = report.authority_signatures.saturating_add(1);
+                        built = Some(artifact);
+                    }
                     Err(error) => authority_error = Some(error),
                 }
             } else {
@@ -942,19 +1233,26 @@ impl Work {
             )
             .await?;
         }
-        let full_digest = if current_own {
-            prior
-                .as_ref()
-                .map(|manifest| manifest.digest)
-                .ok_or_else(|| "Pending: complete authority generation unavailable".to_owned())?
+        let selection_source = if own {
+            let full_digest = if current_own {
+                prior
+                    .as_ref()
+                    .map(|manifest| manifest.digest)
+                    .ok_or_else(|| {
+                        "Pending: complete authority generation unavailable".to_owned()
+                    })?
+            } else {
+                sha256_concat(&[&artifact.to_wire().map_err(refusal)?])
+            };
+            let selective_revision = sha256_concat(&[
+                b"vox/authority-recipient-publication/v1",
+                &revision,
+                &full_digest,
+            ]);
+            Some((full_digest, selective_revision))
         } else {
-            sha256_concat(&[&artifact.to_wire().map_err(refusal)?])
+            None
         };
-        let selective_revision = sha256_concat(&[
-            b"vox/authority-recipient-publication/v1",
-            &revision,
-            &full_digest,
-        ]);
         // Adding a delivery target does not require another signed room cut. Derive
         // missing answers only from a tree reproducing the existing signed root.
         if own && missing_authority_recipient && !generated {
@@ -982,7 +1280,7 @@ impl Work {
             .map_err(refusal)?;
         }
         let artifact = Arc::new(artifact);
-        let selection = if own {
+        let selection = if own && (generated || missing_authority_recipient) {
             let indexed = Arc::clone(&artifact);
             let (job, charge) = self.admitted().await?;
             Some(Arc::new(
@@ -997,12 +1295,11 @@ impl Work {
         } else {
             None
         };
-        let mut missing = Vec::new();
         for recipient in members
             .into_iter()
             .filter(|recipient| *recipient != self.me)
         {
-            if own {
+            if let Some((full_digest, selective_revision)) = selection_source {
                 let subject = Subject::AuthorityFor {
                     signer: self.me,
                     recipient,
@@ -1044,40 +1341,14 @@ impl Work {
                     .await?;
                 }
             }
-            let bundle = match self.bundle(epoch, recipient) {
-                Ok(bundle) => bundle,
-                Err(error) => {
-                    missing.push(refusal(error));
-                    continue;
-                }
+            let Some((bundle, prekey_id, sender_revision)) = sender_targets.remove(&recipient)
+            else {
+                continue;
             };
-            let prekey_id = sha256_concat(&[&bundle.signed_prekey.canonical_body()]);
             let subject = Subject::Sender {
                 sender: self.me,
                 recipient,
             };
-            let trusted = self.trusted.contains(&recipient);
-            let sender_revision = self
-                .turn(move |room, store, now| {
-                    let inputs = room.sender_publication_revision(store, &recipient, now)?;
-                    Ok(sha256_concat(&[
-                        b"vox/sender-publication/v1",
-                        &inputs,
-                        &prekey_id,
-                        &[u8::from(trusted)],
-                    ]))
-                })
-                .await?;
-            if self
-                .turn(move |room, store, _| {
-                    Ok(room
-                        .fence_manifest(store, subject)?
-                        .is_some_and(|manifest| manifest.revision == sender_revision))
-                })
-                .await?
-            {
-                continue;
-            }
             let mut sender_authority = (*verified).clone();
             if sender_authority.membership(&recipient).is_none() {
                 let signer = sender_authority.statement().signer;
@@ -1164,7 +1435,14 @@ impl Work {
                     .await?;
                 build = step.0;
                 match step.1 {
-                    Ok(Some(artifact)) => break Ok(artifact),
+                    Ok(Some(artifact)) => {
+                        let mut report = self
+                            .report
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        report.sender_signatures = report.sender_signatures.saturating_add(1);
+                        break Ok(artifact);
+                    }
                     Ok(None) => tokio::task::yield_now().await,
                     Err(error) => break Err(refusal(error)),
                 }
@@ -1211,19 +1489,22 @@ impl Work {
             )
             .await?;
         }
-        let message = if let Some(error) = authority_error {
-            format!("{error}; sender publication uses independently verified held authority when available")
-        } else if let Some(error) = missing.first() {
-            format!("Published complete generations where supported; {} recipient input(s) pending: {error}", missing.len())
-        } else if own {
-            "Published administrative and recipient-sealed sender evidence is complete at its exact selected heads".into()
-        } else {
-            "Held independently verified administrative evidence; published own continuous sender registers where supported".into()
-        };
-        self.report
+        let mut report = self
+            .report
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .message = message;
+            .unwrap_or_else(|error| error.into_inner());
+        let promoted = report.promotions.saturating_sub(promotions_before);
+        report.message = if let Some(error) = authority_error {
+            format!("{error}; {promoted} new immutable generation(s) published")
+        } else if let Some(error) = missing.first() {
+            format!("{promoted} new immutable generation(s) published; {} recipient input(s) pending: {error}", missing.len())
+        } else if promoted == 0 {
+            "No new immutable generation published; retained evidence was not replaced".into()
+        } else {
+            format!(
+                "{promoted} new immutable generation(s) published at their exact selected heads"
+            )
+        };
         Ok(())
     }
 }
