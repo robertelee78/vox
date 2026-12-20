@@ -20,8 +20,8 @@ use crate::hash::{sha256_concat, Digest32};
 use crate::identity::composite::RootSigner;
 use crate::log::entry::Entry;
 use crate::log::history::{
-    ConsistencyVerifier, ConsistentPrefix, EntryReference, HistoryStep, LogScope, SignedHead,
-    WorkBudget,
+    ConsistencyVerifier, ConsistentPrefix, EntryReference, HeadTarget, HistoryStep, LogScope,
+    SignedHead, WorkBudget,
 };
 use crate::node::store::Store;
 use crate::time::Ms;
@@ -502,11 +502,25 @@ impl ChannelState {
                 boundary: observation,
             },
         };
+        // Only source owners and the two participants authenticate this recipient-specific
+        // carrier. Unrelated room authors and their forks/contexts are not its evidence.
         let evidence = Artifact {
             genesis: Some(self.genesis.clone()),
-            keys: projection.keys,
-            forks: projection.forks,
-            contexts: projection.contexts,
+            keys: [self.me(), recipient]
+                .into_iter()
+                .map(|author| {
+                    let key = self
+                        .authors
+                        .get(&author)
+                        .ok_or(pending("Pending: sender participant identity unavailable"))?;
+                    Ok((author, key.clone()))
+                })
+                .collect::<Result<_>>()?,
+            forks: projection
+                .forks
+                .into_iter()
+                .filter(|proof| proof.author_id == self.me() || proof.author_id == recipient)
+                .collect(),
             ..Artifact::default()
         };
         Ok(Plan {
@@ -683,6 +697,18 @@ impl ChannelState {
                 }));
             };
             let author = entry.skeleton.author_id;
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                plan.evidence.keys.entry(author)
+            {
+                slot.insert(
+                    self.authors
+                        .get(&author)
+                        .ok_or(pending(
+                            "Pending: original sender source identity unavailable",
+                        ))?
+                        .clone(),
+                );
+            }
             if let std::collections::btree_map::Entry::Vacant(slot) = plan.heads.entry(author) {
                 slot.insert(settled_head(&read, &author)?);
             }
@@ -726,6 +752,13 @@ impl ChannelState {
     }
 }
 
+fn branch_matches(receipt: &ConsistentPrefix, old: HeadTarget, current: HeadTarget) -> bool {
+    receipt.head_id() == current.id()
+        && receipt.binding() == old.binding
+        && receipt.prefix() == old.root
+        && receipt.root() == current.root
+}
+
 fn effective_grant(statement: &SenderStatement) -> bool {
     matches!(&statement.value.consent, ConsentValue::Grant { source, .. }
         if statement.value.reset.as_ref().is_none_or(|reset| source.seq > reset.seq))
@@ -739,6 +772,7 @@ pub(crate) struct SenderEvidenceVerify {
     derivation: AuthorityDerivation,
     projection: Option<AuthorityProjection>,
     stamp: Option<Digest32>,
+    sender_head: Option<SignedHead>,
     branch: usize,
     verifier: Option<ConsistencyVerifier>,
     support: Artifact,
@@ -751,6 +785,7 @@ impl SenderEvidenceVerify {
             derivation: AuthorityDerivation::new(),
             projection: None,
             stamp: None,
+            sender_head: None,
             branch: 0,
             verifier: None,
             support: Artifact::default(),
@@ -786,6 +821,7 @@ impl ChannelState {
                 return Ok(None);
             };
             work.stamp = Some(self.sender_input_stamp(store, &self.me(), now)?);
+            work.sender_head = Some(settled_head(&self.history_read(store)?, &statement.sender)?);
             work.projection = Some(projection);
             return Ok(None);
         }
@@ -799,56 +835,82 @@ impl ChannelState {
             .as_ref()
             .ok_or(invalid("sender authority projection missing"))?;
         let read = self.history_read(store)?;
-        if work.branch < statement.authority.len() {
-            let old = statement.authority[work.branch];
-            let current = projection
-                .authority
-                .boundaries
-                .iter()
-                .find(|current| current.head.binding == old.head.binding)
-                .ok_or(pending(
-                    "Pending: sender governing issuer boundary is unavailable",
-                ))?;
-            if *current == old {
+        let head = work
+            .sender_head
+            .as_ref()
+            .ok_or(invalid("sender comparison target missing"))?;
+        if settled_head(&read, &statement.sender)?.target() != head.target()
+            || !self.authority_projection_current(store, &projection.authority, now)?
+        {
+            return Err(pending(
+                "Pending: independently selected sender or authority head changed",
+            ));
+        }
+        // Administrative and sender extensions use the same exact-prefix proof. The
+        // sender can also be an issuer: neither role bypasses the later value comparison.
+        if work.branch <= statement.authority.len() {
+            let old = if work.branch < statement.authority.len() {
+                statement.authority[work.branch]
+            } else {
+                statement.head
+            };
+            let current = if work.branch < statement.authority.len() {
+                projection
+                    .authority
+                    .boundaries
+                    .iter()
+                    .find(|current| current.head.binding == old.head.binding)
+                    .ok_or(pending(
+                        "Pending: sender governing issuer boundary is unavailable",
+                    ))?
+                    .head
+            } else {
+                head.target()
+            };
+            if current == old.head
+                || work
+                    .branches
+                    .iter()
+                    .any(|receipt| branch_matches(receipt, old.head, current))
+            {
                 work.branch += 1;
                 return Ok(None);
             }
+            if current.root.leaves < old.head.root.leaves {
+                return Err(pending(
+                    "Pending: local sender or authority head has not reached the signed statement",
+                ));
+            }
+            if current.root.leaves == old.head.root.leaves {
+                return Err(pending(
+                    "Unusable: signed sender or authority heads conflict at the same boundary",
+                ));
+            }
             if work.verifier.is_none() {
-                if current.head.root.leaves <= old.head.root.leaves
-                    || !read.history_head_accepted(&old.head.id(), old.head.binding)?
-                {
-                    return Err(pending("Unusable: sender governing branch conflicts with independently accepted authority"));
-                }
                 if let Some(receipt) = read
                     .history_prefix_receipt(
-                        &current.head.id(),
+                        &current.id(),
                         &old.head.binding.author,
                         old.head.root.leaves,
                     )?
-                    .filter(|receipt| {
-                        receipt.prefix() == old.head.root && receipt.root() == current.head.root
-                    })
+                    .filter(|receipt| branch_matches(receipt, old.head, current))
                 {
                     work.branches.push(receipt);
                     work.branch += 1;
                     return Ok(None);
                 }
-                let signed = read.history_head(&current.head.id())?.ok_or(pending(
-                    "Pending: current governing original SignedHead missing",
+                let signed = read.history_head(&current.id())?.ok_or(pending(
+                    "Pending: current original branch SignedHead missing",
                 ))?;
                 let proof =
                     candidate::original_consistency(&read, old.head, &signed, &mut work.support)?;
                 let key = self
                     .authors
                     .get(&old.head.binding.author)
-                    .ok_or(pending("Pending: governing issuer identity unavailable"))?;
+                    .ok_or(pending("Pending: original branch identity unavailable"))?;
                 let verified = match signed.verify(key, &mut WorkBudget::default())? {
                     HistoryStep::Complete(head) => head,
-                    _ => {
-                        return Err(pending(
-                            "Pending: governing head signature credit unavailable",
-                        ))
-                    }
+                    _ => return Err(pending("Pending: branch head signature credit unavailable")),
                 };
                 work.verifier = Some(ConsistencyVerifier::new(verified, old.head.root, proof)?);
             }
@@ -870,18 +932,10 @@ impl ChannelState {
                     }
                     HistoryStep::Yielded => return Ok(None),
                     HistoryStep::MissingContext(_) => {
-                        return Err(pending(
-                            "Pending: original governing branch context unavailable",
-                        ));
+                        return Err(pending("Pending: original branch context unavailable"));
                     }
                 }
             }
-        }
-        let head = settled_head(&read, &statement.sender)?;
-        if head.target() != statement.head.head {
-            return Err(pending(
-                "Pending: sender evidence is stale or conflicts with the locally accepted head",
-            ));
         }
         let view = self.checked_governance(store, now.get())?;
         let mut sources = BTreeMap::new();
@@ -900,10 +954,19 @@ impl ChannelState {
             || local.withdrawal != statement.value.withdrawal
             || local.presence != statement.value.presence
             || local.termination != statement.value.termination
-            || local.incarnation != statement.sender_incarnation
+        {
+            return Err(pending(if head.target() == statement.head.head {
+                "Unusable: sender statement contradicts original facts at its signed head"
+            } else {
+                "Pending: sender effective recipient state changed after the signed statement"
+            }));
+        }
+        if local.incarnation != statement.sender_incarnation
             || recipient_incarnation != statement.recipient_incarnation
         {
-            return Err(pending("Unusable: sender statement contradicts independently settled original recipient facts"));
+            return Err(pending(
+                "Pending: sender statement has not reached the participants' current incarnations",
+            ));
         }
         if let Some(hash) = statement.value.presence.as_ref().map(|source| source.hash) {
             let entry = sources
@@ -925,9 +988,15 @@ impl ChannelState {
         if let Some((_, epoch, generation)) =
             view.latest_revocation(&statement.sender, &self.me())?
         {
-            if epoch == self.epoch && statement.value.generation < generation {
+            if epoch == self.epoch
+                && (statement.value.generation < generation
+                    || statement
+                        .value
+                        .entitlement
+                        .is_some_and(|floor| floor.0 < generation))
+            {
                 return Err(pending(
-                    "Unusable: sender generation rolls back a witnessed withdrawal",
+                    "Unusable: sender generation or entitlement rolls back a witnessed withdrawal",
                 ));
             }
         }
@@ -941,6 +1010,31 @@ impl ChannelState {
             || self.creator_end.is_some()
             || self.ended(now.get()).is_some()
             || view.authority_effect(super::fold::END, true)?.is_some();
+        if !denied {
+            let ConsentValue::Grant { source: grant, .. } = &statement.value.consent else {
+                return Err(invalid("effective sender grant source missing"));
+            };
+            for cut in [
+                statement.recipient_incarnation.presence.as_ref(),
+                statement.recipient_incarnation.readmission.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let original = sources
+                    .get(&cut.hash)
+                    .ok_or(invalid("recipient incarnation original missing"))?;
+                match view.causal_contains(&grant.hash, original)? {
+                    Some(true) => {}
+                    Some(false) => return Err(pending(
+                        "Pending: current sender grant does not follow the recipient's return/readmission",
+                    )),
+                    None => return Err(pending(
+                        "Pending: sender grant recipient-incarnation ancestry is incomplete",
+                    )),
+                }
+            }
+        }
         let generation = statement.value.generation;
         let at = u64::from(statement.value.iteration);
         if let Some((floor, floor_at)) = statement.value.entitlement {
@@ -954,6 +1048,13 @@ impl ChannelState {
                 "Pending: sender grant has no committed forward-only entitlement",
             ));
         }
+        let needs_cut = statement.recipient_incarnation.presence.is_some()
+            || statement.recipient_incarnation.readmission.is_some();
+        if needs_cut != statement.value.boundary.is_some() {
+            return Err(pending(
+                "Unusable: sender return/readmission observation boundary is missing or unbound",
+            ));
+        }
         if let (Some((floor, _)), Some((cut, _))) =
             (statement.value.entitlement, statement.value.boundary)
         {
@@ -963,6 +1064,25 @@ impl ChannelState {
                 ));
             }
         }
+        // A floor within the current generation is material to current eligibility:
+        // independently received key material must cover it. A retired release is not
+        // required to read this generation, and never establishes historical permission.
+        let current_floor_held = statement
+            .value
+            .entitlement
+            .is_some_and(|(floor, floor_at)| {
+                floor < generation
+                    || self
+                        .receivers
+                        .get(&(statement.sender, floor))
+                        .is_some_and(|chain| {
+                            chain.bound_to(&self.channel_id, self.epoch, &statement.sender, floor)
+                                && chain.history_iteration() <= u64::from(floor_at)
+                        })
+                        && !self
+                            .deleted_receivers
+                            .covers(&statement.sender, self.epoch, floor)
+            });
         let held = self
             .receivers
             .get(&(statement.sender, generation))
@@ -994,11 +1114,14 @@ impl ChannelState {
             &work.branches,
         )?;
         if denied {
-            return Ok(Some(format!("Denied: independently verified sender recipient state at the same signed head; generation {generation}, iteration {at}; no access or key installed")));
+            return Err(Error::Profile("Denied: independently verified sender state grants no current access; no key installed"));
+        }
+        if !current_floor_held {
+            return Err(pending("Pending: material sender entitlement has no matching authenticated current key release"));
         }
         if !held {
             return Err(pending("Pending: current sender consent is verified but the matching generation key is not held"));
         }
-        Ok(Some(format!("Established: current sender-owned Read grant and received key for generation {generation}, iteration {at}, at the same independently settled signed head; no key installed")))
+        Ok(Some(format!("Established: current sender-owned Read grant and received key for generation {generation}, iteration {at}, through a consistent independently settled sender head; historical entitlement not established; no key installed")))
     }
 }

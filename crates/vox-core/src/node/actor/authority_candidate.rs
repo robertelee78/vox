@@ -14,7 +14,9 @@ type Answer = std::result::Result<crate::node::channel::history::Reply, String>;
 fn refusal(error: crate::error::Error) -> String {
     match error {
         crate::error::Error::Profile(why)
-            if why.starts_with("Pending:") || why.starts_with("Unusable:") =>
+            if why.starts_with("Pending:")
+                || why.starts_with("Unusable:")
+                || why.starts_with("Denied:") =>
         {
             why.to_owned()
         }

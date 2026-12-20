@@ -7782,21 +7782,24 @@ pub async fn end(paths: &Paths, room: &str) -> Result<(), AppError> {
 
 #[cfg(feature = "authority-candidate")]
 fn read_evidence_file(path: &Path) -> Result<Vec<u8>, AppError> {
-    use vox_core::node::api::AUTHORITY_ARTIFACT_MAX;
+    read_bounded_evidence(path, vox_core::node::api::AUTHORITY_ARTIFACT_MAX)
+}
+
+#[cfg(feature = "authority-candidate")]
+fn read_bounded_evidence(path: &Path, limit: usize) -> Result<Vec<u8>, AppError> {
     let file = std::fs::File::open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > AUTHORITY_ARTIFACT_MAX as u64 {
-        return Err(AppError::Usage(
-            "expected a regular evidence file of at most 16 MiB".into(),
-        ));
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return Err(AppError::Usage(format!(
+            "expected a regular evidence file of at most {limit} bytes"
+        )));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(AUTHORITY_ARTIFACT_MAX as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.len() > AUTHORITY_ARTIFACT_MAX {
-        return Err(AppError::Usage(
-            "evidence file is empty or exceeds 16 MiB".into(),
-        ));
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(AppError::Usage(format!(
+            "evidence file is empty or exceeds {limit} bytes"
+        )));
     }
     Ok(bytes)
 }
@@ -7816,13 +7819,14 @@ fn export_evidence(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
 
 #[cfg(feature = "authority-candidate")]
 pub(crate) async fn sender(paths: &Paths, args: &crate::cli::EvidenceArgs) -> Result<(), AppError> {
+    use vox_core::governance::sender_statement::MAX_SEALED_SENDER_BYTES;
     use vox_core::node::api::{GovernancePage, GovernanceQuery};
     let peer = b32_decode(&args.fingerprint, "full member fingerprint")?;
     let export = args.action == "export";
     let artifact = if export {
         None
     } else {
-        Some(read_evidence_file(&args.file)?)
+        Some(read_bounded_evidence(&args.file, MAX_SEALED_SENDER_BYTES)?)
     };
     let mut client = attach(paths).await?;
     let channel_id = room_of(&mut client, &args.room).await?;

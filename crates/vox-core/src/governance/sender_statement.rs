@@ -28,9 +28,9 @@ use zeroize::Zeroizing;
 pub const MAX_SENDER_ARTIFACT_BYTES: usize = 1024 * 1024 - 16 * 1024;
 /// FP-4's total answer credit also bounds this candidate-only file.
 pub const MAX_SEALED_SENDER_BYTES: usize = 1024 * 1024;
-/// Current sources, not one row per historical consent act.
-pub const MAX_SENDER_SOURCES: usize = 256;
-const MAX_SIGNED_SENDER_BYTES: usize = 128 * 1024;
+/// One boundary per possible administrative issuer plus the bounded current sender sources.
+pub const MAX_SENDER_SOURCES: usize = MAX_CONTEXT_AUTHORS + 16;
+const MAX_SIGNED_SENDER_BYTES: usize = MAX_SENDER_ARTIFACT_BYTES;
 const MAX_INITIAL_BYTES: usize = 16 * 1024;
 
 fn invalid(why: &'static str) -> Error {
@@ -1024,14 +1024,59 @@ impl VerifiedSenderStatement {
     }
 }
 
+// The room and epoch already belong to the caller's trusted context. Carry only
+// the public values needed to reconstruct the library's exact InitialMessage;
+// never serialize its cleartext room identifier. No transcript or cryptographic
+// input changes: reconstruction precedes the ordinary Session::accept.
+fn encode_opening(initial: &InitialMessage) -> Vec<u8> {
+    let mut e = Encoder::new();
+    e.array(5)
+        .uint(u64::from(initial.suite_id))
+        .uint(initial.signed_prekey_id)
+        .bytes(&initial.ik_a)
+        .bytes(&initial.ek_a)
+        .bytes(&initial.kem_ct);
+    e.finish()
+}
+fn decode_opening(bytes: &[u8], ctx: &JoinContext) -> Result<InitialMessage> {
+    let mut d = Decoder::new(bytes);
+    if d.array()? != 5 {
+        return Err(invalid("sender public opening arity"));
+    }
+    let suite_id = u16::try_from(d.uint()?).map_err(|_| invalid("sender public opening suite"))?;
+    if suite_id != ctx.suite_id {
+        return Err(invalid("sender public opening context suite mismatch"));
+    }
+    let signed_prekey_id = d.uint()?;
+    let ik_a = digest(&mut d)?;
+    let ek_a = digest(&mut d)?;
+    let kem_ct = d
+        .bytes()?
+        .try_into()
+        .map_err(|_| invalid("sender public opening KEM ciphertext"))?;
+    d.finish()?;
+    Ok(InitialMessage {
+        suite_id,
+        channel_id: ctx.channel_id,
+        epoch: ctx.epoch,
+        ik_a,
+        ek_a,
+        signed_prekey_id,
+        one_time_prekey_id: None,
+        kem_ct,
+    })
+}
+
 /// A reusable offline envelope. It uses the existing signed-prekey PQXDH path;
 /// it never reserves, consumes, serializes or clones private prekey material.
+///
+/// The clear opening contains the suite, recipient signed-prekey identifier,
+/// initiator public identity-DH key, ephemeral public key and KEM ciphertext.
+/// These public values can be correlated with published bundles: this is not an
+/// unlinkability claim. Room, sender and recipient identifiers and every signed
+/// evidence object are inside the encrypted payload, never copied to its header.
 #[derive(Clone, Debug)]
 pub struct SealedSenderArtifact {
-    room: Digest32,
-    epoch: u64,
-    sender: Digest32,
-    recipient: Digest32,
     initial: Vec<u8>,
     sealed: Vec<u8>,
 }
@@ -1073,11 +1118,7 @@ impl SealedSenderArtifact {
         )?;
         let sealed = session.encrypt(&plaintext)?.to_wire();
         Ok(Self {
-            room: statement.room,
-            epoch: statement.epoch,
-            sender: statement.sender,
-            recipient: statement.recipient,
-            initial: initial.to_wire(),
+            initial: encode_opening(&initial),
             sealed,
         })
     }
@@ -1091,17 +1132,7 @@ impl SealedSenderArtifact {
         recipient: Digest32,
         now: u64,
     ) -> Result<SenderArtifact> {
-        if self.room != ctx.channel_id
-            || self.epoch != ctx.epoch
-            || self.sender != sender
-            || self.recipient != recipient
-        {
-            return Err(invalid("sender envelope expected identity/context"));
-        }
-        let initial = InitialMessage::from_wire(&self.initial)?;
-        if initial.one_time_prekey_id.is_some() {
-            return Err(invalid("sender reusable envelope names one-time prekey"));
-        }
+        let initial = decode_opening(&self.initial, ctx)?;
         let signed_prekey = ring
             .signed_prekey_for(initial.signed_prekey_id)
             .ok_or(pending(
@@ -1123,8 +1154,8 @@ impl SealedSenderArtifact {
         let plaintext = Zeroizing::new(session.decrypt(&Message::from_wire(&self.sealed)?, now)?);
         let artifact = SenderArtifact::from_wire(&plaintext)?;
         let statement = &artifact.signed.statement;
-        if statement.room != self.room
-            || statement.epoch != self.epoch
+        if statement.room != ctx.channel_id
+            || statement.epoch != ctx.epoch
             || statement.sender != sender
             || statement.recipient != recipient
         {
@@ -1141,21 +1172,14 @@ impl SealedSenderArtifact {
     /// Only recipient-bound ciphertext leaves a node.
     pub fn to_wire(&self) -> Result<Vec<u8>> {
         let mut e = Encoder::new();
-        e.array(7)
-            .uint(1)
-            .bytes(&self.room)
-            .uint(self.epoch)
-            .bytes(&self.sender)
-            .bytes(&self.recipient)
-            .bytes(&self.initial)
-            .bytes(&self.sealed);
+        e.array(3).uint(2).bytes(&self.initial).bytes(&self.sealed);
         let bytes = frame(StructTag::SealedSenderStatement, &e.finish());
         if bytes.len() > MAX_SEALED_SENDER_BYTES {
             return Err(Error::SizeLimitExceeded("sealed sender artifact"));
         }
         Ok(bytes)
     }
-    /// Fixed identity lengths, strict version, finite ciphertext before any allocation.
+    /// Strict version and finite public opening/ciphertext before any allocation.
     pub fn from_wire(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_SEALED_SENDER_BYTES {
             return Err(Error::SizeLimitExceeded("sealed sender artifact"));
@@ -1165,26 +1189,12 @@ impl SealedSenderArtifact {
             return Err(invalid("sealed sender tag"));
         }
         let mut d = Decoder::new(framed.body);
-        if d.array()? != 7 || d.uint()? != 1 {
+        if d.array()? != 3 || d.uint()? != 2 {
             return Err(invalid("sealed sender format"));
         }
-        let room = digest(&mut d)?;
-        let epoch = d.uint()?;
-        let sender = digest(&mut d)?;
-        let recipient = digest(&mut d)?;
         let initial = bounded(&mut d, MAX_INITIAL_BYTES)?.to_vec();
         let sealed = bounded(&mut d, MAX_SEALED_SENDER_BYTES)?.to_vec();
         d.finish()?;
-        if epoch != 0 || sender == recipient {
-            return Err(invalid("sealed sender identity/epoch"));
-        }
-        Ok(Self {
-            room,
-            epoch,
-            sender,
-            recipient,
-            initial,
-            sealed,
-        })
+        Ok(Self { initial, sealed })
     }
 }
