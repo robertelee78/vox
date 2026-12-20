@@ -621,6 +621,9 @@ pub(crate) struct AuthorityArgs {
     /// Creator evidence for a delegated export.
     #[arg(long, value_name = "FILE")]
     pub base: Option<PathBuf>,
+    /// Compare a previously observed signed statement during verification.
+    #[arg(long, value_name = "FILE", conflicts_with = "base")]
+    pub prior: Option<PathBuf>,
 }
 
 /// `vox room admin`

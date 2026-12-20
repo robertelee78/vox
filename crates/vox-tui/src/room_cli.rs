@@ -7813,6 +7813,9 @@ pub(crate) async fn authority(
             "--base is for delegated export only".into(),
         ));
     }
+    if export && args.prior.is_some() {
+        return Err(AppError::Usage("--prior is for verification only".into()));
+    }
     let target = b32_decode(&args.fingerprint, "full member fingerprint")?;
     let artifact = if export {
         None
@@ -7820,6 +7823,14 @@ pub(crate) async fn authority(
         Some(read_authority_file(&args.file)?)
     };
     let base = args.base.as_deref().map(read_authority_file).transpose()?;
+    let prior = args.prior.as_deref().map(read_authority_file).transpose()?;
+    if let (Some(current), Some(previous)) = (&artifact, &prior) {
+        if current.len() + previous.len() > vox_core::node::api::AUTHORITY_ARTIFACT_MAX {
+            return Err(AppError::Usage(
+                "combined authority files exceed 16 MiB".into(),
+            ));
+        }
+    }
     let mut client = attach(paths).await?;
     let channel_id = room_of(&mut client, &args.room).await?;
     let page = client
@@ -7829,6 +7840,7 @@ pub(crate) async fn authority(
                 target,
                 artifact,
                 base,
+                prior,
             },
         })
         .await?;

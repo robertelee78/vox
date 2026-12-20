@@ -39,6 +39,74 @@ fn boolean(d: &mut Decoder<'_>) -> Result<bool> {
     }
 }
 
+/// An original signed effective removal and its exact MP-6 observation cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    /// Original author, position and entry hash, not an issuer's replacement statement.
+    pub source: EntryReference,
+    /// Exact target tip in that original source's signed `seen`, if one was named.
+    pub witnessed: Option<EntryReference>,
+}
+
+/// A proved signed-administration answer, never a positive room-admission roster.
+/// Local fork exclusions are deliberately not represented here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Membership {
+    /// No signed removal or readmission cut was asserted for this exact subject.
+    Unrestricted,
+    /// Every currently effective uncovered removal, keyed by its original source hash.
+    Removed(std::collections::BTreeMap<Digest32, Removal>),
+    /// Exact creator readmission every newly delivered historical body must acknowledge.
+    Readmitted(EntryReference),
+}
+impl Membership {
+    /// A concise state name; unrestricted is not a claim of room membership or consent.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::Unrestricted => "keyed absence",
+            Self::Removed(_) => "removed",
+            Self::Readmitted(_) => "readmitted with signed body cut",
+        }
+    }
+
+    pub(crate) fn from_fact(
+        value: Option<Value>,
+        mut nested: impl FnMut(Digest32) -> Result<Vec<(FactKind, Digest32, Value)>>,
+    ) -> Result<Self> {
+        match value {
+            None => Ok(Self::Unrestricted),
+            Some(Value::Membership {
+                removed: false,
+                body_cut: Some(cut),
+                ..
+            }) => Ok(Self::Readmitted(cut)),
+            Some(Value::Membership {
+                removed: true,
+                removals,
+                ..
+            }) => {
+                let mut sources = std::collections::BTreeMap::new();
+                for (kind, key, value) in nested(removals)? {
+                    let Value::Removal { source, witnessed } = value else {
+                        return Err(invalid("membership removal set kind"));
+                    };
+                    if kind != FactKind::Removal || key != source.hash {
+                        return Err(invalid("membership removal set source"));
+                    }
+                    sources.insert(key, Removal { source, witnessed });
+                }
+                if sources.is_empty() {
+                    return Err(Error::Profile(
+                        "Pending: original effective removal support missing",
+                    ));
+                }
+                Ok(Self::Removed(sources))
+            }
+            _ => Err(invalid("membership answer kind/cut")),
+        }
+    }
+}
+
 /// All shortcut facts have a closed schema and refer to original signed decisions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {

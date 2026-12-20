@@ -224,6 +224,21 @@ impl FactTree {
     pub fn subjects(&self) -> impl Iterator<Item = Subject> + '_ {
         self.values.values().map(|(subject, _)| *subject)
     }
+    /// Borrow one locally constructed current value without constructing a proof.
+    /// This is not a remote absence verdict; verify a signed lookup for peer input.
+    pub fn get(&self, subject: Subject) -> Option<&[u8]> {
+        self.values
+            .get(&subject.key())
+            .map(|(_, value)| value.as_slice())
+    }
+
+    /// Borrow current values for an independently completed local projection.
+    pub fn entries(&self) -> impl Iterator<Item = (Subject, &[u8])> + '_ {
+        self.values
+            .values()
+            .map(|(subject, value)| (*subject, value.as_slice()))
+    }
+
     /// Prove one present value or exact absence, without enumerating other subjects.
     pub fn lookup(&self, subject: Subject) -> Lookup {
         let key = subject.key();

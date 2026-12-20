@@ -10,6 +10,7 @@ use crate::governance::authority_cut::{
     VerifiedAuthority,
 };
 use crate::governance::authority_tree::{FactKind, Subject};
+use crate::governance::authority_value::{Membership, Value};
 use crate::governance::entry::{GovBody, GovEntry};
 use crate::hash::Digest32;
 use crate::identity::composite::RootSigner;
@@ -186,7 +187,7 @@ impl ArtifactBuild {
                 "Pending: an admin needs a separately verified creator base",
             ))?;
             let mut artifact = Artifact::from_wire(bytes)?;
-            let verified = artifact.verified_base(channel.channel_id, &mut Conflicts::default())?;
+            let verified = comparison_base(&projection, &mut artifact, &mut Conflicts::default())?;
             artifact.ensure_lookup(
                 verified.statement().commitment,
                 Subject {
@@ -225,7 +226,7 @@ impl ArtifactBuild {
                     }
                 }
             }
-            for (root, tree) in &projection.nested {
+            for (root, tree) in projection.nested.iter() {
                 for subject in tree.subjects() {
                     artifact.lookups.push((*root, tree.lookup(subject)));
                 }
@@ -655,7 +656,7 @@ impl ArtifactBuild {
         if !channel.authority_projection_current(store, &self.authority, now)? {
             return Err(pending("Pending: authority changed before signing"));
         }
-        let conflicts = Conflicts::default();
+        let mut conflicts = Conflicts::default();
         if let Some(base) = &self.base {
             let receipts = self.artifact.verified_consistency(base)?;
             let relevant: Vec<_> = receipts
@@ -668,7 +669,7 @@ impl ArtifactBuild {
                 .collect();
             let extension = self
                 .authority
-                .extend(base, &relevant, &conflicts, now.get())?;
+                .extend(base, &relevant, &mut conflicts, now.get())?;
             let statement = extension.assembly(signer.fingerprint())?;
             self.artifact
                 .statements
@@ -685,19 +686,75 @@ impl ArtifactBuild {
     }
 }
 
+fn comparison_base(
+    projection: &AuthorityProjection,
+    artifact: &mut Artifact,
+    conflicts: &mut Conflicts,
+) -> Result<VerifiedAuthority> {
+    let mut base = artifact.verified_base(projection.authority.room, conflicts)?;
+    let root = base.statement().commitment;
+    artifact.ensure_lookups(root, projection.facts.subjects())?;
+    for (subject, bytes) in projection.facts.entries() {
+        let Value::Issuer { cutoffs, .. } = Value::from_wire(subject.kind, bytes)? else {
+            continue;
+        };
+        let Some(proof) = artifact.lookup(root, subject) else {
+            continue;
+        };
+        let Some(bytes) = proof.verify(subject, root)? else {
+            continue;
+        };
+        let Value::Issuer {
+            cutoffs: claimed, ..
+        } = Value::from_wire(subject.kind, bytes)?
+        else {
+            continue;
+        };
+        if let Some(tree) = projection.nested.get(&cutoffs) {
+            artifact.ensure_lookups(claimed, tree.subjects())?;
+        }
+    }
+    // ensure_lookups can only add absences: all present original values in this
+    // immutable file already passed verified_base. Do not re-run their signatures.
+    let mut owned = std::collections::BTreeSet::from([root]);
+    for value in base.lookups.values().flatten() {
+        owned.extend(value.nested_roots().into_iter().flatten());
+    }
+    for (commitment, proof) in &artifact.lookups {
+        let key = (*commitment, proof.subject());
+        if !owned.contains(commitment) || base.lookups.contains_key(&key) {
+            continue;
+        }
+        if proof.verify(proof.subject(), *commitment)?.is_some() {
+            return Err(pending(
+                "Pending: newly supplied original fact needs independent verification",
+            ));
+        }
+        base.lookups.insert(key, None);
+        if *commitment == root && proof.subject().kind == FactKind::Membership {
+            base.memberships
+                .insert(proof.subject().identity, Membership::Unrestricted);
+        }
+    }
+    Ok(base)
+}
+
 pub(crate) fn equivalence(
     projection: &AuthorityProjection,
     artifact: &mut Artifact,
+    target: Digest32,
     now: u64,
+    conflicts: &mut Conflicts,
 ) -> Result<String> {
-    let mut conflicts = Conflicts::default();
-    let base = artifact.verified_base(projection.authority.room, &mut conflicts)?;
+    let base = comparison_base(projection, artifact, conflicts)?;
     let receipts = artifact.verified_consistency(&base)?;
     let verdict = if let Some(candidate) = artifact
         .statements
         .last()
         .filter(|s| s.statement.purpose == crate::governance::authority_cut::Purpose::Assembly)
+        .cloned()
     {
+        let derived = artifact.verified_authority(projection.authority.room, now, conflicts)?;
         let receipts: Vec<_> = receipts
             .into_iter()
             .filter(|receipt| {
@@ -709,22 +766,21 @@ pub(crate) fn equivalence(
             .collect();
         projection
             .authority
-            .extend(&base, &receipts, &conflicts, now)?
-            .verify_assembly(candidate, &mut conflicts)?
+            .extend(&base, &receipts, conflicts, now)?
+            .verify_assembly(&candidate, derived, conflicts)?
     } else {
         projection.authority.equivalent(
             artifact
                 .statements
                 .first()
                 .ok_or(pending("Pending: creator statement missing"))?,
-            &mut conflicts,
+            conflicts,
             now,
         )?
     };
     Ok(match verdict {
         Verification::Established(_) => {
-            "Established: same original-source facts at identical independently settled heads"
-                .into()
+            format!("Established: same signed membership exclusion/cut for requested identity ({}) at independently settled heads", projection.authority.membership(target)?.description())
         }
         Verification::Pending(reason) => {
             format!("Pending: independent source comparison requires {reason:?}")

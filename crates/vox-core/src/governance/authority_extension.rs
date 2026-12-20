@@ -8,7 +8,7 @@ use super::authority_cut::{
     Verification, VerifiedAuthority,
 };
 use super::authority_tree::{FactKind, Lookup, Subject};
-use super::authority_value::Value;
+use super::authority_value::{Membership, Value};
 use super::entry::{GovBody, GovEntry};
 use crate::cbor::Encoder;
 use crate::error::{Error, Result};
@@ -305,7 +305,7 @@ impl IndependentAuthority {
         &self,
         base: &VerifiedAuthority,
         consistency: &[ConsistentPrefix],
-        conflicts: &Conflicts,
+        conflicts: &mut Conflicts,
         now: u64,
     ) -> Result<AuthorityExtension<'_>> {
         let root = base.statement();
@@ -351,6 +351,7 @@ impl IndependentAuthority {
         if !receipts.is_empty() {
             return Err(Error::MalformedGovernance("unrelated issuer branch proof"));
         }
+        self.check_prior_facts(base, conflicts, now)?;
         if root.boundaries == self.boundaries
             && root.fork_inputs == self.fork_inputs
             && (root.commitment != self.facts_root || root.facts_count != self.facts_count)
@@ -363,6 +364,158 @@ impl IndependentAuthority {
             current: self,
             base_id: base.id(),
         })
+    }
+}
+
+impl IndependentAuthority {
+    fn covered_by_base(
+        &self,
+        base: &VerifiedAuthority,
+        source: &crate::log::history::EntryReference,
+    ) -> bool {
+        // extend() already checked each exact old descriptor against the independently
+        // accepted current branch. These are normal-fold sources on that branch, not hints.
+        base.statement().boundaries.iter().any(|boundary| {
+            boundary.head.binding.author == source.author && source.seq <= boundary.head.root.leaves
+        })
+    }
+
+    /// A newer compatible target cannot hide a source the reader already knows belonged
+    /// to the older cut. Check facts, not just the transport's list of endpoints.
+    fn check_prior_facts(
+        &self,
+        base: &VerifiedAuthority,
+        conflicts: &mut Conflicts,
+        now: u64,
+    ) -> Result<()> {
+        let root = base.statement();
+        let expired = base.lookups.iter().any(|((commitment, _), value)| {
+            *commitment == root.commitment && matches!(value,
+                Some(Value::Issuer { expiry, standing: true, .. }) if *expiry != 0 && now >= *expiry)
+        });
+        for (subject, bytes) in self.facts.entries() {
+            let value = Value::from_wire(subject.kind, bytes)?;
+            if subject.kind == FactKind::Membership {
+                match self.membership(subject.identity)? {
+                    Membership::Removed(removals) => {
+                        for (hash, original) in removals {
+                            if !self.covered_by_base(base, &original.source) {
+                                continue;
+                            }
+                            let claimed = base
+                                .membership(&subject.identity)
+                                .ok_or(pending("Pending: older signed exclusion lookup missing"))?;
+                            if !matches!(claimed, Membership::Removed(sources) if sources.get(&hash) == Some(&original))
+                            {
+                                conflicts.contradict(root.signer);
+                                return Err(Error::MalformedGovernance("authority base omits an independently established prior removal"));
+                            }
+                        }
+                    }
+                    Membership::Readmitted(cut)
+                        if self.covered_by_base(base, &cut)
+                            && root.fork_inputs == self.fork_inputs =>
+                    {
+                        let claimed = base
+                            .membership(&subject.identity)
+                            .ok_or(pending("Pending: older signed body-cut lookup missing"))?;
+                        if *claimed != Membership::Readmitted(cut) {
+                            conflicts.contradict(root.signer);
+                            return Err(Error::MalformedGovernance(
+                                "authority base contradicts an original prior readmission cut",
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Value::Policy { source, .. } = &value {
+                if !expired
+                    && root.fork_inputs == self.fork_inputs
+                    && self.covered_by_base(base, source)
+                {
+                    let claimed = base
+                        .lookups
+                        .get(&(root.commitment, subject))
+                        .ok_or(pending("Pending: older signed policy lookup missing"))?;
+                    if claimed.as_ref() != Some(&value) {
+                        conflicts.contradict(root.signer);
+                        return Err(Error::MalformedGovernance(
+                            "authority base contradicts an original prior policy",
+                        ));
+                    }
+                }
+            } else if let Value::Issuer {
+                certificate,
+                cutoffs,
+                ..
+            } = value
+            {
+                if certificate
+                    .as_ref()
+                    .is_some_and(|source| self.covered_by_base(base, source))
+                {
+                    let claimed = base
+                        .lookups
+                        .get(&(root.commitment, subject))
+                        .ok_or(pending("Pending: older creator delegation lookup missing"))?;
+                    if !matches!(claimed, Some(Value::Issuer { .. })) {
+                        conflicts.contradict(root.signer);
+                        return Err(Error::MalformedGovernance(
+                            "authority base omits an original prior issuer",
+                        ));
+                    }
+                }
+                let Some(tree) = self.nested.get(&cutoffs) else {
+                    return Err(pending(
+                        "Pending: independent current issuer cutoff sources missing",
+                    ));
+                };
+                for (cutoff_subject, bytes) in tree.entries() {
+                    let cutoff = Value::from_wire(cutoff_subject.kind, bytes)?;
+                    let Value::Cutoff {
+                        source,
+                        restoration: None,
+                        ..
+                    } = &cutoff
+                    else {
+                        continue;
+                    };
+                    if expired || !self.covered_by_base(base, source) {
+                        continue;
+                    }
+                    let claimed = base
+                        .lookups
+                        .get(&(root.commitment, subject))
+                        .ok_or(pending("Pending: older signed issuer lookup missing"))?;
+                    let Some(Value::Issuer {
+                        cutoffs: claimed_root,
+                        ..
+                    }) = claimed
+                    else {
+                        conflicts.contradict(root.signer);
+                        return Err(Error::MalformedGovernance(
+                            "authority base omits a prior issuer exclusion",
+                        ));
+                    };
+                    if *claimed_root == cutoffs {
+                        continue;
+                    }
+                    let claimed_cutoff =
+                        base.lookups
+                            .get(&(*claimed_root, cutoff_subject))
+                            .ok_or(pending(
+                                "Pending: older original issuer cutoff lookup missing",
+                            ))?;
+                    if claimed_cutoff.as_ref() != Some(&cutoff) {
+                        conflicts.contradict(root.signer);
+                        return Err(Error::MalformedGovernance(
+                            "authority base contradicts an original issuer cutoff",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -396,6 +549,7 @@ impl AuthorityExtension<'_> {
     pub fn verify_assembly(
         &self,
         signed: &SignedStatement,
+        mut derived: VerifiedAuthority,
         conflicts: &mut Conflicts,
     ) -> Result<Verification> {
         let s = &signed.statement;
@@ -420,10 +574,16 @@ impl AuthorityExtension<'_> {
         if *s != self.assembly(s.signer)? {
             return Ok(Verification::Unusable);
         }
-        Ok(Verification::Established(Box::new(VerifiedAuthority {
-            statement: s.clone(),
-            id: s.id()?,
-            basis: self.current.id(),
-        })))
+        if derived.id() != s.id()? || derived.statement() != s {
+            return Ok(Verification::Unusable);
+        }
+        for (target, answer) in &derived.memberships {
+            if self.current.membership(*target)? != *answer {
+                conflicts.contradict(s.signer);
+                return Ok(Verification::Unusable);
+            }
+        }
+        derived.basis = self.current.id();
+        Ok(Verification::Established(Box::new(derived)))
     }
 }

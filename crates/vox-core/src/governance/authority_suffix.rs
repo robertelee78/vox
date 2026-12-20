@@ -7,7 +7,7 @@ use super::authority_extension::{
     appointed_interval, ordinary_interval, restored_interval, Restoration,
 };
 use super::authority_tree::{FactKind, FactTree, Subject};
-use super::authority_value::Value;
+use super::authority_value::{Membership, Removal, Value};
 use super::capability::{Capability, CapabilitySet};
 use super::entry::{GovBody, GovEntry};
 use super::evaluator::{authority_after_base, source_order};
@@ -71,8 +71,11 @@ struct Sources<'a> {
     eligible_certificates: BTreeSet<Digest32>,
     removals: BTreeMap<Digest32, Digest32>,
     readmissions: BTreeMap<Digest32, (Digest32, Vec<Digest32>)>,
+    baseline: BTreeMap<Digest32, Membership>,
+    validated_removals: BTreeMap<Digest32, Digest32>,
     root: Digest32,
     now: u64,
+    verified_contexts: BTreeSet<Digest32>,
 }
 impl Sources<'_> {
     fn entry(&self, hash: &Digest32) -> Result<&GovEntry> {
@@ -100,6 +103,11 @@ impl Sources<'_> {
             .as_ref()
             .ok_or(invalid("administrative source needs signed context"))?
             .pre_context;
+        if !self.verified_contexts.contains(&pre) {
+            return Err(pending(
+                "Pending: administrative causal context has not been branch-verified",
+            ));
+        }
         let context = self
             .artifact
             .contexts
@@ -235,6 +243,20 @@ impl Sources<'_> {
         ))
     }
     fn fold_membership(&mut self) -> Result<()> {
+        // As in the ordinary member fold, root exclusions are final before any
+        // delegated act: their concurrent hash/arrival order cannot qualify that act.
+        for entry in &self.entries {
+            if self.old.contains(&entry.entry_hash) {
+                continue;
+            }
+            if let GovBody::MemberRemoval(body) = &entry.body {
+                if body.issuer_id == self.root && body.epoch == 0 && body.target_id != self.root {
+                    self.removals.insert(entry.entry_hash, body.target_id);
+                    self.validated_removals
+                        .insert(entry.entry_hash, body.target_id);
+                }
+            }
+        }
         // Only new decisions are folded. Creator-owned base completeness has already
         // settled original pre-cut exclusions/readmissions, never local split state.
         for hash in source_order(&self.entries)? {
@@ -258,6 +280,7 @@ impl Sources<'_> {
                         };
                     if valid {
                         self.removals.insert(hash, body.target_id);
+                        self.validated_removals.insert(hash, body.target_id);
                     }
                 }
                 GovBody::MemberReadmission(body) => {
@@ -267,9 +290,8 @@ impl Sources<'_> {
                     }
                     let mut valid = true;
                     for removal in &body.removal_entry_hashes {
-                        let Some(target) = self.removals.get(removal) else {
-                            valid = false;
-                            break;
+                        let Some(target) = self.validated_removals.get(removal) else {
+                            return Err(pending("Pending: prior removal authorization needed for creator readmission"));
                         };
                         if *target != body.target_id
                             || !self.before(self.entry(removal)?, &entry)?
@@ -287,6 +309,138 @@ impl Sources<'_> {
             }
         }
         Ok(())
+    }
+
+    fn governing(&self) -> Result<BTreeSet<Digest32>> {
+        let mut latest = BTreeMap::new();
+        for entry in &self.entries {
+            let GovBody::AdminCert(cert) = &entry.body else {
+                continue;
+            };
+            if entry.author_id != self.root
+                || !self.eligible_certificates.contains(&entry.entry_hash)
+            {
+                continue;
+            }
+            let delegate = cert.body.delegate_id();
+            if latest
+                .get(&delegate)
+                .is_none_or(|prior: &&GovEntry| prior.seq < entry.seq)
+            {
+                latest.insert(delegate, entry);
+            }
+        }
+        let mut revoked = BTreeSet::new();
+        for entry in &self.entries {
+            let GovBody::AdminRevocation(body) = &entry.body else {
+                continue;
+            };
+            let authorized = self.settled_revocations.contains(&entry.entry_hash)
+                || body.body.issuer_id == self.root
+                || self
+                    .capabilities(body.body.issuer_id, Some(entry.entry_hash))?
+                    .grants(&Capability::Admin);
+            if !authorized {
+                continue;
+            }
+            let GovBody::AdminCert(named) = &self.entry(&body.body.revoked_delegation_hash)?.body
+            else {
+                return Err(invalid("issuer revocation names no original delegation"));
+            };
+            let delegate = named.body.delegate_id();
+            if let Some(certificate) = latest.get(&delegate) {
+                if !self.before(entry, certificate)? {
+                    revoked.insert(delegate);
+                }
+            }
+        }
+        Ok(std::iter::once(self.root)
+            .chain(
+                latest
+                    .keys()
+                    .copied()
+                    .filter(|issuer| !revoked.contains(issuer)),
+            )
+            .collect())
+    }
+
+    fn memberships(&self) -> Result<BTreeMap<Digest32, Membership>> {
+        let targets: BTreeSet<_> = self
+            .baseline
+            .keys()
+            .copied()
+            .chain(self.removals.values().copied())
+            .chain(self.readmissions.values().map(|(target, _)| *target))
+            .collect();
+        let mut answers = BTreeMap::new();
+        for target in targets {
+            let baseline = self.baseline.get(&target).ok_or(pending(
+                "Pending: base signed membership lookup needed for changed target",
+            ))?;
+            let mut cut = match baseline {
+                Membership::Readmitted(cut) => Some(cut.clone()),
+                _ => None,
+            };
+            let mut uncovered = BTreeMap::new();
+            for (hash, removed) in &self.removals {
+                if *removed != target {
+                    continue;
+                }
+                let mut first = None;
+                for (readmission, (subject, covered)) in &self.readmissions {
+                    if *subject != target || covered.binary_search(hash).is_err() {
+                        continue;
+                    }
+                    let entry = self.entry(readmission)?;
+                    if first.is_none_or(|prior: &GovEntry| prior.seq > entry.seq) {
+                        first = Some(entry);
+                    }
+                }
+                if let Some(first) = first {
+                    let next = EntryReference {
+                        author: first.author_id,
+                        seq: first.seq,
+                        hash: first.entry_hash,
+                    };
+                    if cut.as_ref().is_none_or(|prior| prior.seq < next.seq) {
+                        cut = Some(next);
+                    }
+                } else {
+                    let entry = self.entry(hash)?;
+                    let original = &self.artifact.sources[hash].entry;
+                    uncovered.insert(
+                        *hash,
+                        Removal {
+                            source: EntryReference {
+                                author: entry.author_id,
+                                seq: entry.seq,
+                                hash: *hash,
+                            },
+                            witnessed: original
+                                .skeleton
+                                .v2
+                                .as_ref()
+                                .and_then(|header| {
+                                    header
+                                        .seen
+                                        .iter()
+                                        .find(|coordinate| coordinate.author == target)
+                                })
+                                .cloned(),
+                        },
+                    );
+                }
+            }
+            let answer = if !uncovered.is_empty() {
+                Membership::Removed(uncovered)
+            } else if let Some(cut) = cut {
+                Membership::Readmitted(cut)
+            } else {
+                Membership::Unrestricted
+            };
+            answers.insert(target, answer);
+        }
+        Ok(answers)
     }
 }
 
@@ -324,7 +478,7 @@ pub(super) fn verify(
     base: &VerifiedAuthority,
     assembly: &SignedStatement,
     now: u64,
-) -> Result<()> {
+) -> Result<BTreeMap<Digest32, Membership>> {
     let creator = base.statement().signer;
     let root = base.statement().commitment;
     let receipts = artifact.verified_consistency(base)?;
@@ -405,7 +559,13 @@ pub(super) fn verify(
             "unsigned carrier introduced an unrelated issuer endpoint",
         ));
     }
-    for author in required {
+    let mut issuers = required.clone();
+    for ((commitment, subject), value) in &base.lookups {
+        if *commitment == root && subject.kind == FactKind::Issuer && value.is_some() {
+            issuers.insert(subject.identity);
+        }
+    }
+    for author in required.iter().copied() {
         let target = endpoints
             .iter()
             .find(|e| e.head.binding.author == author)
@@ -518,8 +678,27 @@ pub(super) fn verify(
             }
         }
     }
+    if assembly
+        .statement
+        .boundaries
+        .iter()
+        .any(|selected| !endpoints.iter().any(|endpoint| endpoint == selected))
+    {
+        return Err(invalid(
+            "assembly names an endpoint without its own verified ordinary evidence",
+        ));
+    }
+    let mut verified_contexts = BTreeSet::new();
     // Every current selected endpoint has its own exact SignedHead and terminal proof.
     for target in &endpoints {
+        if target.head.binding.room != base.statement().room
+            || target.head.binding.scope != crate::log::history::LogScope::Public
+            || target.head.tail_epoch != base.statement().epoch
+        {
+            return Err(invalid(
+                "ordinary issuer endpoint room/scope/epoch mismatch",
+            ));
+        }
         let terminal = artifact.source(&target.terminal)?;
         if terminal.head_id() != target.head.id()
             || terminal.header().entry().skeleton.seq != target.head.root.leaves
@@ -528,10 +707,21 @@ pub(super) fn verify(
                 "ordinary interval terminal differs from selected target",
             ));
         }
-        if !artifact.contexts.contains_key(&target.acknowledged)
-            || !artifact.contexts.contains_key(&target.head.root.frontier)
+        if terminal
+            .header()
+            .entry()
+            .skeleton
+            .v2
+            .as_ref()
+            .is_none_or(|header| header.pre_context != target.acknowledged)
         {
-            return Err(pending("Pending: interval endpoint context missing"));
+            return Err(invalid(
+                "ordinary issuer endpoint preceding context differs from its signed terminal",
+            ));
+        }
+        for hash in [target.acknowledged, target.head.root.frontier] {
+            artifact.verify_issuer_context(hash, base.statement(), &endpoints, &issuers)?;
+            verified_contexts.insert(hash);
         }
     }
     let mut old = BTreeSet::new();
@@ -539,6 +729,7 @@ pub(super) fn verify(
     let mut settled_revocations = BTreeSet::new();
     let mut eligible_certificates = BTreeSet::new();
     let mut removals = BTreeMap::new();
+    let mut validated_removals = BTreeMap::new();
     let mut roots = vec![root];
     let mut visited = BTreeSet::new();
     while let Some(commitment) = roots.pop() {
@@ -590,17 +781,25 @@ pub(super) fn verify(
                 }
             }
         }
-        if let Some(Value::Membership {
-            removed: true,
-            removals: set,
-            ..
-        }) = claim(artifact, root, FactKind::Membership, author)?
-        {
-            for (_, value) in nested(artifact, set)? {
-                if let Value::Removal { source, .. } = value {
-                    removals.insert(source.hash, author);
-                    old.insert(source.hash);
-                }
+        claim(artifact, root, FactKind::Membership, author)?;
+    }
+    let baseline = artifact.memberships(root)?;
+    for (target, answer) in &baseline {
+        if let Membership::Removed(sources) = answer {
+            for (hash, source) in sources {
+                removals.insert(*hash, *target);
+                validated_removals.insert(*hash, *target);
+                old.insert(source.source.hash);
+            }
+        }
+        if let Membership::Readmitted(cut) = answer {
+            let GovBody::MemberReadmission(body) =
+                GovEntry::body_bound_to(original(artifact, cut)?)?
+            else {
+                return Err(invalid("base body-cut source is not a creator readmission"));
+            };
+            for hash in body.removal_entry_hashes {
+                validated_removals.insert(hash, *target);
             }
         }
     }
@@ -610,12 +809,33 @@ pub(super) fn verify(
         .iter()
         .filter_map(
             |hash| match GovEntry::body_bound_to(&artifact.sources[hash].entry).ok()? {
-                GovBody::AdminRevocation(body) => Some(body.body.revoked_delegation_hash),
+                GovBody::AdminRevocation(body) => Some(vec![body.body.revoked_delegation_hash]),
+                GovBody::MemberReadmission(body) => Some(body.removal_entry_hashes),
                 _ => None,
             },
         )
         .collect();
-    needed.extend(dependencies);
+    needed.extend(dependencies.into_iter().flatten());
+    for hash in &needed {
+        let entry = artifact
+            .sources
+            .get(hash)
+            .ok_or(pending(
+                "Pending: original administrative dependency missing",
+            ))?
+            .entry
+            .clone();
+        artifact.source(hash)?;
+        if let Some(header) = &entry.skeleton.v2 {
+            artifact.verify_issuer_context(
+                header.pre_context,
+                base.statement(),
+                &endpoints,
+                &issuers,
+            )?;
+            verified_contexts.insert(header.pre_context);
+        }
+    }
     let source_entries: Vec<_> = needed
         .iter()
         .filter_map(|hash| artifact.sources.get(hash))
@@ -633,11 +853,16 @@ pub(super) fn verify(
             .as_ref()
             .ok_or(invalid("source lacks signed preceding context"))?
             .pre_context;
+        if !verified_contexts.contains(&pre) {
+            return Err(pending(
+                "Pending: source original context has no verified issuer branches",
+            ));
+        }
         let context = artifact
             .contexts
             .get(&pre)
             .ok_or(pending("Pending: source original context missing"))?;
-        let predecessors = source_entries
+        let predecessors: BTreeSet<_> = source_entries
             .iter()
             .filter(|(candidate, _)| {
                 candidate.skeleton.author_id == entry.skeleton.author_id
@@ -649,6 +874,14 @@ pub(super) fn verify(
             })
             .map(|(candidate, _)| candidate.entry_hash())
             .collect();
+        if !suffix.contains(&entry.entry_hash()) {
+            let above: BTreeSet<_> = predecessors.intersection(&suffix).copied().collect();
+            if !above.is_empty() {
+                return Err(invalid(
+                    "base original administrative source depends on an effect above the base cut",
+                ));
+            }
+        }
         entries.push(GovEntry {
             body: body.clone(),
             entry_hash: entry.entry_hash(),
@@ -675,10 +908,24 @@ pub(super) fn verify(
         eligible_certificates,
         removals,
         readmissions: BTreeMap::new(),
+        baseline,
+        validated_removals,
         root: creator,
         now,
+        verified_contexts,
     };
     state.fold_membership()?;
+    let declared: BTreeSet<_> = assembly
+        .statement
+        .boundaries
+        .iter()
+        .map(|boundary| boundary.head.binding.author)
+        .collect();
+    if declared != state.governing()? {
+        return Err(invalid(
+            "assembly omits or invents an independently established governing issuer",
+        ));
+    }
     let signer = assembly.statement.signer;
     if !state
         .capabilities(signer, None)?
@@ -697,5 +944,5 @@ pub(super) fn verify(
             ));
         }
     }
-    Ok(())
+    state.memberships()
 }

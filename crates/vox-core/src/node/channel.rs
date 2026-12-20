@@ -114,6 +114,7 @@ pub(crate) use attention::Attention;
 mod diagnostics;
 pub(crate) mod entry_store;
 pub(crate) mod governance;
+#[cfg(feature = "authority-candidate")]
 pub use governance::fence::{AuthorityDerivation, AuthorityProjection};
 pub(crate) mod history;
 pub(crate) mod key_package_queue;

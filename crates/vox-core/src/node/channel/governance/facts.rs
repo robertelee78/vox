@@ -250,16 +250,22 @@ pub(super) enum Table {
     RecipientCuts,
     /// Original effective signed removals only, keyed by target and source hash.
     /// Unlike CurrentRemoved this never contains a locally derived fork exclusion.
+    #[cfg(feature = "authority-candidate")]
     FenceRemovals,
     /// Current signed membership/body cut before union with local fork exclusions.
+    #[cfg(feature = "authority-candidate")]
     FenceMembershipCuts,
     /// Latest independently authorized revocation per delegate and revoking issuer.
     /// Generation-stamped source records avoid replaying each issuer's past revocations.
+    #[cfg(feature = "authority-candidate")]
     FenceRevocations,
 }
 
 const TABLES_BEFORE_FENCE_FACTS: usize = Table::RecipientCuts as usize + 1;
+#[cfg(feature = "authority-candidate")]
 const TABLES: usize = Table::FenceRevocations as usize + 1;
+#[cfg(not(feature = "authority-candidate"))]
+const TABLES: usize = TABLES_BEFORE_FENCE_FACTS;
 
 #[derive(Clone, Copy)]
 pub(super) enum Cursor {
@@ -534,17 +540,18 @@ impl Header {
         // never consumed without it: a crash before that seal begins the generation again at the
         // next open, and one after it leaves the generation unfolded for the driver to finish
         // once replay completes.
-        let authority_generation = if (initialized && stored < TABLES)
-            || (roots[Table::MemberRemovals as usize] != 0
-                && ((initialized && stored <= Table::RecipientCuts as usize)
-                    || (version != HEADER_VERSION && !super::no_reconcile_mutant())))
-        {
-            authority_generation
-                .checked_add(1)
-                .ok_or(invalid("governance authority generation exhausted"))?
-        } else {
-            authority_generation
-        };
+        let authority_generation =
+            if (cfg!(feature = "authority-candidate") && initialized && stored < TABLES)
+                || (roots[Table::MemberRemovals as usize] != 0
+                    && ((initialized && stored <= Table::RecipientCuts as usize)
+                        || (version != HEADER_VERSION && !super::no_reconcile_mutant())))
+            {
+                authority_generation
+                    .checked_add(1)
+                    .ok_or(invalid("governance authority generation exhausted"))?
+            } else {
+                authority_generation
+            };
         Ok(Self {
             next,
             roots,

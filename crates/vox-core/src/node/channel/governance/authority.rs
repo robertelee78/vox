@@ -61,18 +61,27 @@ impl Grant {
         self.admin || self.policy
     }
     pub(super) fn write(self, e: &mut Encoder) {
-        e.array(3)
+        self.encode(e, cfg!(feature = "authority-candidate"));
+    }
+    /// The visible grant did not change when an equivalent certificate replaced it.
+    pub(super) fn write_projection(self, e: &mut Encoder) {
+        self.encode(e, false);
+    }
+    fn encode(self, e: &mut Encoder, with_source: bool) {
+        e.array(if with_source { 3 } else { 2 })
             .uint(
                 u64::from(self.present)
                     | (u64::from(self.admin) << 1)
                     | (u64::from(self.policy) << 2),
             )
             .uint(self.expiry);
-        option(e, self.source);
+        if with_source {
+            option(e, self.source);
+        }
     }
     pub(super) fn read(d: &mut Decoder<'_>) -> Result<Self> {
         let arity = d.array()?;
-        if !matches!(arity, 2 | 3) {
+        if arity != 2 && !(cfg!(feature = "authority-candidate") && arity == 3) {
             return Err(invalid("governance grant arity"));
         }
         let bits = d.uint()?;
@@ -360,44 +369,40 @@ pub(super) fn save_revocation(
         .uint(generation)
         .uint(u64::from(authorized));
     let record = writer.save_record(old, &e.finish())?;
-    writer.put(Table::RevocationDecisions, key, Some(record))?;
-    if authorized {
-        let log = writer
-            .evidence_locator(hash)?
-            .ok_or(invalid("fence revocation source missing"))?;
-        let entry = writer.entry(log)?;
-        let GovBody::AdminRevocation(revocation) = GovEntry::body_bound_to(&entry)? else {
-            return Err(invalid("fence revocation original kind"));
-        };
-        let named_log = writer
-            .evidence_locator(&revocation.body.revoked_delegation_hash)?
-            .ok_or(invalid("fence revocation certificate missing"))?;
-        let GovBody::AdminCert(named) = GovEntry::body_bound_to(&writer.entry(named_log)?)? else {
-            return Err(invalid("fence revocation certificate kind"));
-        };
-        let mut index = hash_key(&named.body.delegate_id());
-        index[32..].copy_from_slice(&entry.skeleton.author_id);
-        let previous = writer.get(Table::FenceRevocations, &index)?;
-        let replaces = if let Some(previous) = previous {
-            let bytes = writer.record(previous)?;
-            let mut d = Decoder::new(&bytes);
-            if d.array()? != 3 || d.uint()? != 1 {
-                return Err(invalid("fence revocation index"));
-            }
-            let old_generation = d.uint()?;
-            let old_log = d.uint()?;
-            d.finish()?;
-            old_generation != generation
-                || writer.entry(old_log)?.skeleton.seq <= entry.skeleton.seq
-        } else {
-            true
-        };
-        if replaces {
-            let mut e = Encoder::new();
-            e.array(3).uint(1).uint(generation).uint(log);
-            let record = writer.save_record(previous, &e.finish())?;
-            writer.put(Table::FenceRevocations, index, Some(record))?;
+    writer.put(Table::RevocationDecisions, key, Some(record))
+}
+
+/// Only index an authorized original whose actual named certificate was resolved
+/// by the ordinary fold. Never make the existing revocation depend on an extra lookup.
+#[cfg(feature = "authority-candidate")]
+pub(super) fn index_revocation(
+    writer: &mut Write<'_, '_>,
+    generation: u64,
+    delegate: &Digest32,
+    entry: &crate::log::entry::Entry,
+    log: u64,
+) -> Result<()> {
+    let mut index = hash_key(delegate);
+    index[32..].copy_from_slice(&entry.skeleton.author_id);
+    let previous = writer.get(Table::FenceRevocations, &index)?;
+    let replaces = if let Some(previous) = previous {
+        let bytes = writer.record(previous)?;
+        let mut d = Decoder::new(&bytes);
+        if d.array()? != 3 || d.uint()? != 1 {
+            return Err(invalid("fence revocation index"));
         }
+        let old_generation = d.uint()?;
+        let old_log = d.uint()?;
+        d.finish()?;
+        old_generation != generation || writer.entry(old_log)?.skeleton.seq <= entry.skeleton.seq
+    } else {
+        true
+    };
+    if replaces {
+        let mut e = Encoder::new();
+        e.array(3).uint(1).uint(generation).uint(log);
+        let record = writer.save_record(previous, &e.finish())?;
+        writer.put(Table::FenceRevocations, index, Some(record))?;
     }
     Ok(())
 }

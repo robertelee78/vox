@@ -6,7 +6,7 @@ use super::authority_cut::{
     VerifiedAuthority,
 };
 use super::authority_tree::{FactKind, Lookup, Subject, MAX_LOOKUP_BYTES};
-use super::authority_value::Value;
+use super::authority_value::{Membership, Value};
 use super::entry::{GovBody, GovEntry};
 use super::genesis::Genesis;
 use crate::cbor::{Decoder, Encoder};
@@ -327,8 +327,24 @@ impl Artifact {
     /// Reconstruct a lookup only when the supplied current leaves reproduce the
     /// exact signed root. A partial set cannot manufacture an absence proof.
     pub fn ensure_lookup(&mut self, root: Digest32, subject: Subject) -> Result<()> {
-        if self.lookup(root, subject).is_some() {
+        self.ensure_lookups(root, std::iter::once(subject))
+    }
+
+    /// Derive several requested proofs from one complete signed-root reconstruction.
+    pub fn ensure_lookups(
+        &mut self,
+        root: Digest32,
+        subjects: impl IntoIterator<Item = Subject>,
+    ) -> Result<()> {
+        let missing: BTreeSet<_> = subjects
+            .into_iter()
+            .filter(|subject| self.lookup(root, *subject).is_none())
+            .collect();
+        if missing.is_empty() {
             return Ok(());
+        }
+        if missing.len() > MAX_ARTIFACT_OBJECTS.saturating_sub(self.lookups.len()) {
+            return Err(invalid("Pending: authority lookup proof budget exhausted"));
         }
         let mut tree = super::authority_tree::FactTree::new();
         for (commitment, proof) in &self.lookups {
@@ -343,7 +359,9 @@ impl Artifact {
                 "Pending: requested keyed proof unavailable in partial current tree",
             ));
         }
-        self.lookups.push((root, tree.lookup(subject)));
+        for subject in missing {
+            self.lookups.push((root, tree.lookup(subject)));
+        }
         Ok(())
     }
 
@@ -431,6 +449,59 @@ impl Artifact {
         Ok(())
     }
 
+    /// Verify the actual individually signed/included coordinate on the selected
+    /// issuer branch before any causal numeric comparison may use it.
+    pub(super) fn verify_issuer_context(
+        &mut self,
+        hash: Digest32,
+        base: &super::authority_cut::Statement,
+        selected: &[Boundary],
+        issuers: &BTreeSet<Digest32>,
+    ) -> Result<()> {
+        let context = self
+            .contexts
+            .get(&hash)
+            .ok_or(invalid("Pending: original issuer context missing"))?;
+        if context.hash() != hash
+            || context.room != base.room
+            || context.scope != crate::log::history::LogScope::Public
+        {
+            return Err(invalid("issuer context room/scope/hash mismatch"));
+        }
+        context.validate()?;
+        let coordinates: Vec<_> = context
+            .coordinates
+            .iter()
+            .filter(|coordinate| issuers.contains(&coordinate.author))
+            .cloned()
+            .collect();
+        for coordinate in coordinates {
+            if let Some(boundary) = selected
+                .iter()
+                .find(|boundary| boundary.head.binding.author == coordinate.author)
+            {
+                if coordinate.seq > boundary.head.root.leaves {
+                    return Err(invalid(
+                        "Pending: issuer context is above its selected endpoint",
+                    ));
+                }
+                let included = self.source(&coordinate.hash)?;
+                let entry = included.header().entry();
+                if entry.skeleton.author_id != coordinate.author
+                    || entry.skeleton.seq != coordinate.seq
+                {
+                    return Err(invalid(
+                        "issuer context coordinate differs from included original",
+                    ));
+                }
+                self.same_branch_through(&included, &boundary.head)?;
+            } else {
+                self.source_at_cut(base, &coordinate)?;
+            }
+        }
+        Ok(())
+    }
+
     fn source_at_cut(
         &mut self,
         statement: &super::authority_cut::Statement,
@@ -457,74 +528,93 @@ impl Artifact {
             kind: FactKind::Issuer,
             identity: coordinate.author,
         };
-        let Some(Value::Issuer { cutoffs, .. }) = self.value(statement.commitment, subject)? else {
-            return Err(invalid(
-                "Pending: original fact issuer has no creator-owned cutoff",
-            ));
-        };
-        let candidates: Vec<_> = self
-            .lookups
-            .iter()
-            .filter(|(root, _)| *root == cutoffs)
-            .map(|(_, proof)| proof.clone())
-            .collect();
-        for proof in candidates {
-            let Some(bytes) = proof.verify(proof.subject(), cutoffs)? else {
-                continue;
-            };
-            let Value::Cutoff {
-                removal: false,
-                source,
-                restoration: None,
-                ..
-            } = Value::from_wire(FactKind::Cutoff, bytes)?
-            else {
-                continue;
-            };
-            if source.author != statement.signer {
-                continue;
-            }
-            let cutoff = self
-                .sources
-                .get(&source.hash)
-                .ok_or(invalid("Pending: original creator cutoff missing"))?
-                .entry
-                .clone();
-            let pre = cutoff
-                .skeleton
-                .v2
-                .as_ref()
-                .ok_or(invalid("creator cutoff has no signed context"))?
-                .pre_context;
-            let context = self
-                .contexts
-                .get(&pre)
-                .ok_or(invalid("Pending: creator cutoff original context missing"))?;
-            let Some(witness) = context
-                .coordinates
+        if let Some(Value::Issuer { cutoffs, .. }) = self.value(statement.commitment, subject)? {
+            let candidates: Vec<_> = self
+                .lookups
                 .iter()
-                .find(|r| r.author == coordinate.author)
-                .cloned()
-            else {
-                continue;
-            };
-            if witness.seq < coordinate.seq {
-                continue;
+                .filter(|(root, _)| *root == cutoffs)
+                .map(|(_, proof)| proof.clone())
+                .collect();
+            let mut retired = false;
+            for proof in candidates {
+                let Some(bytes) = proof.verify(proof.subject(), cutoffs)? else {
+                    continue;
+                };
+                let Value::Cutoff {
+                    removal: false,
+                    source,
+                    certificate: Some(named),
+                    restoration: None,
+                } = Value::from_wire(FactKind::Cutoff, bytes)?
+                else {
+                    continue;
+                };
+                if source.author != statement.signer {
+                    continue;
+                }
+                let cutoff = self.source(&source.hash)?;
+                let root = statement
+                    .boundaries
+                    .iter()
+                    .find(|boundary| boundary.head.binding.author == statement.signer)
+                    .ok_or(invalid("Pending: creator cutoff boundary missing"))?;
+                self.same_branch_through(&cutoff, &root.head)?;
+                self.source(&named.hash)?;
+                let certificate = self.sources.get(&named.hash).ok_or(invalid(
+                    "Pending: original retired issuer certificate missing",
+                ))?;
+                let GovBody::AdminCert(certificate) = GovEntry::body_bound_to(&certificate.entry)?
+                else {
+                    return Err(invalid("retired issuer cutoff certificate kind"));
+                };
+                let act = &self.sources[&source.hash].entry;
+                let GovBody::AdminRevocation(revoked) = GovEntry::body_bound_to(act)? else {
+                    return Err(invalid("retired issuer cutoff original kind"));
+                };
+                if certificate.body.delegate_id() == coordinate.author
+                    && revoked.body.issuer_id == statement.signer
+                    && revoked.body.revoked_delegation_hash == named.hash
+                {
+                    retired = true;
+                    break;
+                }
             }
-            let witnessed = self.source(&witness.hash)?;
-            if witnessed.binding() == included.binding()
-                && witnessed.header().entry().skeleton.seq == witness.seq
-            {
-                let head = self
-                    .heads
-                    .get(&witnessed.head_id())
-                    .ok_or(invalid("Pending: creator cutoff branch SignedHead missing"))?
-                    .target();
-                self.same_branch_through(&included, &head)?;
-                return Ok(());
+            if !retired {
+                return Err(invalid("Pending: issuer has no independently established boundary or unrestored creator cutoff"));
             }
         }
-        Err(invalid("Pending: original source does not terminate at an independently witnessed creator cutoff"))
+        // The creator, not the retired issuer, covers omissions through this base.
+        // Its signature binds every named boundary's acknowledged frontier. Check
+        // the original coordinate against one of those exact branch witnesses.
+        let witnesses: Vec<_> = statement
+            .boundaries
+            .iter()
+            .flat_map(|boundary| [boundary.acknowledged, boundary.head.root.frontier])
+            .filter_map(|hash| self.contexts.get(&hash))
+            .flat_map(|context| context.coordinates.iter())
+            .filter(|witness| witness.author == coordinate.author && witness.seq >= coordinate.seq)
+            .cloned()
+            .collect();
+        for witness in witnesses {
+            let witnessed = self.source(&witness.hash)?;
+            if witnessed.binding() != included.binding()
+                || witnessed.header().entry().skeleton.seq != witness.seq
+            {
+                continue;
+            }
+            let head = self
+                .heads
+                .get(&witnessed.head_id())
+                .ok_or(invalid(
+                    "Pending: creator-acknowledged issuer branch missing",
+                ))?
+                .target();
+            self.same_branch_through(&included, &head)?;
+            return Ok(());
+        }
+        Err(invalid(
+            "Pending: original issuer coordinate has no exact creator-acknowledged branch witness",
+        ))
     }
 
     /// Reconstruct original branch receipts; a selector or serialized local receipt cannot
@@ -936,6 +1026,18 @@ impl Artifact {
         let base = PortableBase::authenticate(genesis, pinned_room, &candidate, conflicts)?;
         let root = candidate.statement.commitment;
         let boundaries = candidate.statement.boundaries.clone();
+        let mut issuers: BTreeSet<_> = boundaries
+            .iter()
+            .map(|boundary| boundary.head.binding.author)
+            .collect();
+        for (commitment, proof) in &self.lookups {
+            if *commitment == root
+                && proof.subject().kind == FactKind::Issuer
+                && proof.verify(proof.subject(), root)?.is_some()
+            {
+                issuers.insert(proof.subject().identity);
+            }
+        }
         for boundary in &boundaries {
             let included = self.source(&boundary.terminal)?;
             let head = self
@@ -964,49 +1066,18 @@ impl Artifact {
                     key,
                 },
             )?;
-            for coordinate in joined
-                .coordinates
-                .iter()
-                .chain(preceding.coordinates.iter())
-            {
-                // Only administrative issuers require administrative boundary closure. An
-                // ordinary sender coordinate continues to FP-3 and grants no authority here.
-                let issuer_subject = Subject {
-                    kind: FactKind::Issuer,
-                    identity: coordinate.author,
-                };
-                let issuer = self.value(root, issuer_subject)?;
-                let Some(Value::Issuer { cutoffs, .. }) = issuer else {
-                    continue;
-                };
-                if let Some(cover) = boundaries
-                    .iter()
-                    .find(|b| b.head.binding.author == coordinate.author)
-                {
-                    if coordinate.seq > cover.head.root.leaves {
-                        return Err(invalid("Pending: issuer closure above boundary"));
-                    }
-                    let original = self
-                        .sources
-                        .get(&coordinate.hash)
-                        .ok_or(invalid("Pending: branch coordinate proof missing"))?;
-                    if original.entry.skeleton.author_id != coordinate.author
-                        || original.entry.skeleton.seq != coordinate.seq
-                        || original.head != cover.head.id()
-                    {
-                        return Err(invalid("authority closure coordinate binding"));
-                    }
-                } else {
-                    let unrestored = self.lookups.iter().filter(|(r, _)| *r == cutoffs).any(|(_, proof)| {
-                        proof.verify(proof.subject(), cutoffs).ok().flatten().and_then(|bytes| Value::from_wire(FactKind::Cutoff, bytes).ok()).is_some_and(|value| matches!(value, Value::Cutoff { removal: false, restoration: None, source, .. } if source.author == candidate.statement.signer))
-                    });
-                    if !unrestored {
-                        return Err(invalid(
-                            "Pending: missing issuer boundary or unrestored creator cutoff",
-                        ));
-                    }
-                }
-            }
+            self.verify_issuer_context(
+                boundary.acknowledged,
+                &candidate.statement,
+                &boundaries,
+                &issuers,
+            )?;
+            self.verify_issuer_context(
+                boundary.head.root.frontier,
+                &candidate.statement,
+                &boundaries,
+                &issuers,
+            )?;
         }
         let mut visited = BTreeSet::new();
         let mut roots = vec![root];
@@ -1073,7 +1144,65 @@ impl Artifact {
         if witnessed_forks != candidate.statement.fork_inputs {
             return Err(invalid("Pending: declared original fork proof missing"));
         }
-        Ok(base.verified)
+        let id = candidate.statement.id()?;
+        Ok(VerifiedAuthority {
+            statement: candidate.statement,
+            id,
+            basis: id,
+            memberships: self.memberships(root)?,
+            lookups: self
+                .lookups
+                .iter()
+                .filter(|(commitment, _)| visited.contains(commitment))
+                .map(|(commitment, proof)| {
+                    Ok((
+                        (*commitment, proof.subject()),
+                        proof
+                            .verify(proof.subject(), *commitment)?
+                            .map(|bytes| Value::from_wire(proof.subject().kind, bytes))
+                            .transpose()?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    pub(super) fn memberships(&self, root: Digest32) -> Result<BTreeMap<Digest32, Membership>> {
+        let mut answers = BTreeMap::new();
+        for (commitment, proof) in &self.lookups {
+            if *commitment != root || proof.subject().kind != FactKind::Membership {
+                continue;
+            }
+            let value = proof
+                .verify(proof.subject(), root)?
+                .map(|bytes| Value::from_wire(FactKind::Membership, bytes))
+                .transpose()?;
+            let answer = Membership::from_fact(value, |root| {
+                let mut tree = super::authority_tree::FactTree::new();
+                let mut values = Vec::new();
+                for (commitment, proof) in &self.lookups {
+                    if *commitment != root {
+                        continue;
+                    }
+                    if let Some(bytes) = proof.verify(proof.subject(), root)? {
+                        tree.insert(proof.subject(), bytes.to_vec())?;
+                        values.push((
+                            proof.subject().kind,
+                            proof.subject().identity,
+                            Value::from_wire(proof.subject().kind, bytes)?,
+                        ));
+                    }
+                }
+                if tree.root() != root {
+                    return Err(invalid(
+                        "Pending: complete original membership sources missing",
+                    ));
+                }
+                Ok(values)
+            })?;
+            answers.insert(proof.subject().identity, answer);
+        }
+        Ok(answers)
     }
 
     /// Establish a complete portable authority boundary, including independently checked
@@ -1108,7 +1237,7 @@ impl Artifact {
         if conflicts.observe(&assembly, key)? {
             return Err(invalid("authority assembly signer suspended"));
         }
-        super::authority_suffix::verify(self, &base, &assembly, now)?;
+        let memberships = super::authority_suffix::verify(self, &base, &assembly, now)?;
         let mut ids: Vec<_> = self.statements[..self.statements.len() - 1]
             .iter()
             .map(|statement| statement.statement.id())
@@ -1129,6 +1258,8 @@ impl Artifact {
             id: assembly.statement.id()?,
             basis: base.basis(),
             statement: assembly.statement,
+            memberships,
+            lookups: base.lookups,
         })
     }
 
@@ -1142,30 +1273,23 @@ impl Artifact {
         now: u64,
         conflicts: &mut Conflicts,
     ) -> Result<String> {
-        self.verified_authority(pinned_room, now, conflicts)?;
-        let candidate = self
+        let root = self
             .statements
             .first()
             .ok_or(invalid("Pending: creator statement missing"))?
-            .clone();
-        let genesis = self
-            .genesis
-            .as_ref()
-            .ok_or(invalid("Pending: genesis missing"))?;
-        let base = PortableBase::authenticate(genesis, pinned_room, &candidate, conflicts)?;
-        let root = base.statement().commitment;
-        let subject = Subject {
-            kind: FactKind::Membership,
-            identity: target,
-        };
-        self.ensure_lookup(root, subject)?;
-        let present = base
-            .lookup(
-                subject,
-                self.lookup(root, subject)
-                    .ok_or(invalid("Pending: requested exclusion lookup missing"))?,
-            )?
-            .is_some();
-        Ok(format!("Established: creator-authenticated {} for requested identity; original-head evidence checked, not unseen-history equivalence", if present { "current value" } else { "keyed absence" }))
+            .statement
+            .commitment;
+        self.ensure_lookup(
+            root,
+            Subject {
+                kind: FactKind::Membership,
+                identity: target,
+            },
+        )?;
+        let verified = self.verified_authority(pinned_room, now, conflicts)?;
+        let answer = verified.membership(&target).ok_or(invalid(
+            "Pending: requested signed membership answer missing",
+        ))?;
+        Ok(format!("Established: {} for requested identity from the creator base and verified original changes; not unseen-history equivalence", answer.description()))
     }
 }

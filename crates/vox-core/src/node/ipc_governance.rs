@@ -82,21 +82,25 @@ pub(super) fn put_query(e: &mut Encoder, q: &Query) {
             target,
             artifact,
             base,
+            prior,
         } => {
             // Distinct modes: an empty verification file cannot become an export.
             e.array(4).uint(7).bytes(target);
-            match (artifact, base) {
-                (None, None) => {
+            match (artifact, base, prior) {
+                (None, None, None) => {
                     e.uint(0).bytes(&[]);
                 }
-                (Some(file), None) => {
+                (Some(file), None, None) => {
                     e.uint(1).bytes(file);
                 }
-                (None, Some(file)) => {
+                (None, Some(file), None) => {
                     e.uint(2).bytes(file);
                 }
-                (Some(_), Some(_)) => {
-                    e.uint(3).bytes(&[]);
+                (Some(file), None, Some(previous)) => {
+                    e.uint(3).array(2).bytes(file).bytes(previous);
+                }
+                _ => {
+                    e.uint(4).bytes(&[]);
                 }
             }
         }
@@ -149,16 +153,25 @@ pub(super) fn query(d: &mut Decoder<'_>) -> Result<Query> {
         #[cfg(feature = "authority-candidate")]
         (7, 4) => {
             let target = digest(d)?;
-            let (artifact, base) = match d.uint()? {
-                0 if d.bytes()?.is_empty() => (None, None),
-                1 => (Some(artifact(d)?), None),
-                2 => (None, Some(artifact(d)?)),
+            let (artifact, base, prior) = match d.uint()? {
+                0 if d.bytes()?.is_empty() => (None, None, None),
+                1 => (Some(artifact(d)?), None, None),
+                2 => (None, Some(artifact(d)?), None),
+                3 if d.array()? == 2 => {
+                    let file = artifact(d)?;
+                    let prior = artifact(d)?;
+                    if file.len() + prior.len() > crate::node::api::AUTHORITY_ARTIFACT_MAX {
+                        return Err(invalid());
+                    }
+                    (Some(file), None, Some(prior))
+                }
                 _ => return Err(invalid()),
             };
             Query::Authority {
                 target,
                 artifact,
                 base,
+                prior,
             }
         }
         (6, 2) => Query::Admin { target: digest(d)? },

@@ -354,6 +354,8 @@ pub struct VerifiedAuthority {
     pub(crate) statement: Statement,
     pub(crate) id: Digest32,
     pub(crate) basis: Digest32,
+    pub(crate) memberships: BTreeMap<Digest32, super::authority_value::Membership>,
+    pub(crate) lookups: BTreeMap<(Digest32, Subject), Option<Value>>,
 }
 impl VerifiedAuthority {
     /// Stable statement identity.
@@ -364,6 +366,12 @@ impl VerifiedAuthority {
     pub fn basis(&self) -> Digest32 {
         self.basis
     }
+    /// A separately proved signed exclusion/body cut for one subject. Missing proof is
+    /// `None`, never an unrestricted or positively admitted member.
+    pub fn membership(&self, target: &Digest32) -> Option<&super::authority_value::Membership> {
+        self.memberships.get(target)
+    }
+
     /// Exact admitted statement; no legacy cursor is advanced by this value.
     pub fn statement(&self) -> &Statement {
         &self.statement
@@ -453,7 +461,7 @@ pub struct BoundaryEvidence<'a> {
 /// Portable creator-base authority rooted in independently pinned genesis. Local source
 /// equivalence is intentionally not implied by this first-reader completeness trust.
 pub struct PortableBase {
-    pub(crate) verified: VerifiedAuthority,
+    statement: Statement,
     pub(crate) creator: CompositePublicKey,
 }
 impl PortableBase {
@@ -487,19 +495,14 @@ impl PortableBase {
         if conflicts.observe(candidate, creator)? {
             return Err(invalid("authority signer suspended"));
         }
-        let id = s.id()?;
         Ok(Self {
-            verified: VerifiedAuthority {
-                statement: s.clone(),
-                id,
-                basis: id,
-            },
+            statement: s.clone(),
             creator: creator.clone(),
         })
     }
     /// Borrow the authenticated owner assertion. This alone verifies no boundary or fact.
     pub fn statement(&self) -> &Statement {
-        &self.verified.statement
+        &self.statement
     }
     /// Verify one exact boundary's own signature, terminal inclusion and both contexts.
     pub fn boundary(&self, boundary: &Boundary, evidence: &BoundaryEvidence<'_>) -> Result<()> {
@@ -608,12 +611,42 @@ pub struct IndependentAuthority {
     pub(crate) basis: Digest32,
     pub(crate) valid_until: u64,
     pub(crate) fork_inputs: Vec<Digest32>,
+    pub(crate) facts: std::sync::Arc<super::authority_tree::FactTree>,
+    pub(crate) nested: std::sync::Arc<BTreeMap<Digest32, super::authority_tree::FactTree>>,
 }
 impl IndependentAuthority {
     /// Identity of independently committed source/effect inputs.
     pub fn id(&self) -> Digest32 {
         self.basis
     }
+    /// Read one signed-administration answer from the independently completed ordinary
+    /// fold. This does not include local fork exclusions and never grants admission.
+    pub fn membership(&self, target: Digest32) -> Result<super::authority_value::Membership> {
+        let subject = super::authority_tree::Subject {
+            kind: FactKind::Membership,
+            identity: target,
+        };
+        let value = self
+            .facts
+            .get(subject)
+            .map(|bytes| Value::from_wire(FactKind::Membership, bytes))
+            .transpose()?;
+        super::authority_value::Membership::from_fact(value, |root| {
+            let tree = self.nested.get(&root).ok_or(Error::Profile(
+                "Pending: signed membership source set unavailable",
+            ))?;
+            tree.entries()
+                .map(|(subject, bytes)| {
+                    Ok((
+                        subject.kind,
+                        subject.identity,
+                        Value::from_wire(subject.kind, bytes)?,
+                    ))
+                })
+                .collect()
+        })
+    }
+
     /// Derive a completed original-source-equivalent base, never an unverified assembly.
     pub fn statement(&self, signer: Digest32) -> Result<Statement> {
         if signer != self.creator || !self.issuers.get(&signer).is_some_and(|i| i.standing) {
@@ -672,6 +705,16 @@ impl IndependentAuthority {
             statement: s.clone(),
             id: s.id()?,
             basis: self.basis,
+            lookups: BTreeMap::new(),
+            memberships: candidate
+                .statement
+                .boundaries
+                .iter()
+                .map(|boundary| {
+                    let author = boundary.head.binding.author;
+                    self.membership(author).map(|answer| (author, answer))
+                })
+                .collect::<Result<_>>()?,
         })))
     }
 }

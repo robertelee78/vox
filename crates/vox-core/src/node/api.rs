@@ -560,6 +560,8 @@ pub enum GovernanceQuery {
         artifact: Option<Vec<u8>>,
         /// Creator evidence for a delegate export, never supplied on verification.
         base: Option<Vec<u8>>,
+        /// Previously observed evidence, for paired conflict verification only.
+        prior: Option<Vec<u8>>,
     },
     /// Check one identity against current authority, including the genesis creator.
     Admin {

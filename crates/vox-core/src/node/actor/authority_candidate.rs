@@ -52,6 +52,7 @@ impl Node {
         target: Digest32,
         artifact: Option<Vec<u8>>,
         base: Option<Vec<u8>>,
+        prior: Option<Vec<u8>>,
         reply: oneshot::Sender<Answer>,
     ) {
         let prepared = (|| {
@@ -101,6 +102,7 @@ impl Node {
                 target,
                 bytes: artifact,
                 base,
+                prior,
                 now,
                 live,
             })
@@ -147,6 +149,7 @@ struct Inputs {
     target: Digest32,
     bytes: Option<Vec<u8>>,
     base: Option<Vec<u8>>,
+    prior: Option<Vec<u8>>,
     now: crate::time::Ms,
     live: Live,
 }
@@ -159,29 +162,35 @@ async fn run(inputs: Inputs) -> std::result::Result<GovernancePage, String> {
         target,
         bytes,
         base,
+        prior,
         now,
         live,
     } = inputs;
     if let Some(bytes) = bytes {
         // No signer and no local settled projection is acquired before this portable verdict.
-        let (artifact, portable) =
-            tokio::task::spawn_blocking(move || match Artifact::from_wire(&bytes) {
-                Ok(mut artifact) => {
-                    let portable = match artifact.portable(
-                        channel_id,
-                        target,
-                        now.get(),
-                        &mut Conflicts::default(),
-                    ) {
-                        Ok(result) => result,
-                        Err(error) => refusal(error),
-                    };
-                    (Some(artifact), portable)
+        let (artifact, portable, mut conflicts) = tokio::task::spawn_blocking(move || {
+            let mut conflicts = Conflicts::default();
+            if let Some(prior) = prior {
+                let prior = Artifact::from_wire(&prior)
+                    .and_then(|mut prior| prior.verified_base(channel_id, &mut conflicts));
+                if let Err(error) = prior {
+                    return (None, refusal(error), conflicts);
                 }
-                Err(e) => (None, format!("Unusable: {e}")),
-            })
-            .await
-            .map_err(|e| format!("authority verification worker stopped: {e}"))?;
+            }
+            match Artifact::from_wire(&bytes) {
+                Ok(mut artifact) => {
+                    let portable =
+                        match artifact.portable(channel_id, target, now.get(), &mut conflicts) {
+                            Ok(result) => result,
+                            Err(error) => refusal(error),
+                        };
+                    (Some(artifact), portable, conflicts)
+                }
+                Err(e) => (None, format!("Unusable: {e}"), conflicts),
+            }
+        })
+        .await
+        .map_err(|e| format!("authority verification worker stopped: {e}"))?;
         let equivalence = if let Some(mut artifact) = artifact {
             match derive(
                 Arc::clone(&room),
@@ -193,7 +202,14 @@ async fn run(inputs: Inputs) -> std::result::Result<GovernancePage, String> {
             .await
             {
                 Ok(projection) => tokio::task::spawn_blocking(move || {
-                    equivalence(&projection, &mut artifact, now.get()).unwrap_or_else(refusal)
+                    equivalence(
+                        &projection,
+                        &mut artifact,
+                        target,
+                        now.get(),
+                        &mut conflicts,
+                    )
+                    .unwrap_or_else(refusal)
                 })
                 .await
                 .map_err(|e| format!("authority comparison worker stopped: {e}"))?,

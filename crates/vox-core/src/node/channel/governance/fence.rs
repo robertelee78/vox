@@ -68,9 +68,9 @@ pub struct AuthorityProjection {
     /// Original portable proofs; derived fork exclusions never become administrative leaves.
     pub forks: Vec<crate::log::dag::ForkProof>,
     /// Current administrative facts, not local trust or fork-derived exclusions.
-    pub facts: FactTree,
+    pub facts: std::sync::Arc<FactTree>,
     /// Current nested original-source sets addressed by their commitments.
-    pub nested: BTreeMap<Digest32, FactTree>,
+    pub nested: std::sync::Arc<BTreeMap<Digest32, FactTree>>,
     /// Necessary original signed source entries, never synthesized feed rows.
     pub sources: BTreeMap<Digest32, Entry>,
     /// Original own-signed exact selected heads.
@@ -286,7 +286,7 @@ impl ChannelState {
                         .map_err(|_| invalid("authority removal target"))?;
                     let entry = view.authority_facts().entry(log)?;
                     if !view.member_governance_applied(&entry.entry_hash())? {
-                        return Err(invalid("unsettled fence removal source"));
+                        return Err(Error::Profile("Pending: signed removal source has not settled at this authority generation"));
                     }
                     let witnessed = entry
                         .skeleton
@@ -657,6 +657,8 @@ impl ChannelState {
                         .collect();
                     fork_inputs.sort_unstable();
                     fork_inputs.dedup();
+                    let facts = std::sync::Arc::new(std::mem::take(&mut work.tree));
+                    let nested = std::sync::Arc::new(std::mem::take(&mut work.nested));
                     let authority = IndependentAuthority {
                         room: self.channel_id,
                         epoch: self.epoch,
@@ -664,18 +666,20 @@ impl ChannelState {
                         boundaries: std::mem::take(&mut work.boundaries),
                         endpoints: std::mem::take(&mut work.endpoints),
                         issuers,
-                        facts_root: work.tree.root(),
-                        facts_count: work.tree.len() as u64,
+                        facts_root: facts.root(),
+                        facts_count: facts.len() as u64,
                         basis: input,
                         valid_until: view.authority_facts().deadline(),
                         fork_inputs,
+                        facts: std::sync::Arc::clone(&facts),
+                        nested: std::sync::Arc::clone(&nested),
                     };
                     let projection = AuthorityProjection {
                         authority,
                         keys: self.authors.clone(),
                         forks: self.dag.fork_proofs().into_iter().cloned().collect(),
-                        facts: std::mem::take(&mut work.tree),
-                        nested: std::mem::take(&mut work.nested),
+                        facts,
+                        nested,
                         sources: std::mem::take(&mut work.sources),
                         heads: std::mem::take(&mut work.heads),
                         contexts: std::mem::take(&mut work.contexts),

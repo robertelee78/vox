@@ -88,7 +88,6 @@ pub mod authority_extension;
 #[cfg(feature = "authority-candidate")]
 mod authority_suffix;
 pub mod authority_tree;
-pub mod authority_use;
 pub mod authority_value;
 pub mod capability;
 pub mod cert;

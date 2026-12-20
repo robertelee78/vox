@@ -8,6 +8,7 @@ mod canonical;
 mod channel;
 mod context;
 mod facts;
+#[cfg(feature = "authority-candidate")]
 pub(super) mod fence;
 mod fold;
 mod member_fold;

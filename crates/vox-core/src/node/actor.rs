@@ -13533,10 +13533,13 @@ impl Node {
                         target,
                         artifact,
                         base,
+                        prior,
                     },
                 ) = query
                 {
-                    self.begin_authority_candidate(channel_id, target, artifact, base, reply);
+                    self.begin_authority_candidate(
+                        channel_id, target, artifact, base, prior, reply,
+                    );
                     return;
                 }
                 let mut agreement_debts = None;
