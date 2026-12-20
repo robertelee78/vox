@@ -100,7 +100,7 @@ fn admin_token(projection: &mut Digest32, target: &Digest32, grant: Grant, deny:
         return;
     }
     let mut e = Encoder::new();
-    grant.write(&mut e);
+    grant.write_projection(&mut e);
     e.uint(deny);
     xor_projection(
         projection,
@@ -649,6 +649,14 @@ fn authority_step(writer: &mut Write<'_, '_>, root: &Digest32, state: &mut State
                         !Scope(Some(named.entry_hash())).contains(writer, &entry)?;
                     if let Some(grant) = authorization.filter(|_| outside_named_past) {
                         state.note_deadline(grant);
+                        #[cfg(feature = "authority-candidate")]
+                        authority::index_revocation(
+                            writer,
+                            state.generation,
+                            &cert.body.delegate_id(),
+                            &entry,
+                            state.log,
+                        )?;
                         writer.put(
                             Table::NamedRevoked,
                             hash_key(&named.entry_hash()),
@@ -704,6 +712,14 @@ fn fork_authority_step(
             if let GovBody::AdminCert(cert) = GovEntry::body_bound_to(&named)? {
                 authorized = !Scope(Some(named.entry_hash())).contains(writer, &entry)?;
                 if authorized {
+                    #[cfg(feature = "authority-candidate")]
+                    authority::index_revocation(
+                        writer,
+                        state.generation,
+                        &cert.body.delegate_id(),
+                        &entry,
+                        log,
+                    )?;
                     writer.put(
                         Table::NamedRevoked,
                         hash_key(&named.entry_hash()),

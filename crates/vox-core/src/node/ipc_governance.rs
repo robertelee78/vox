@@ -66,8 +66,44 @@ fn count(d: &mut Decoder<'_>) -> Result<usize> {
         Ok(n)
     }
 }
+#[cfg(feature = "authority-candidate")]
+fn artifact(d: &mut Decoder<'_>) -> Result<Vec<u8>> {
+    let bytes = d.bytes()?;
+    if bytes.is_empty() || bytes.len() > crate::node::api::AUTHORITY_ARTIFACT_MAX {
+        return Err(invalid());
+    }
+    Ok(bytes.to_vec())
+}
+
 pub(super) fn put_query(e: &mut Encoder, q: &Query) {
     match q {
+        #[cfg(feature = "authority-candidate")]
+        Query::Authority {
+            target,
+            artifact,
+            base,
+            prior,
+        } => {
+            // Distinct modes: an empty verification file cannot become an export.
+            e.array(4).uint(7).bytes(target);
+            match (artifact, base, prior) {
+                (None, None, None) => {
+                    e.uint(0).bytes(&[]);
+                }
+                (Some(file), None, None) => {
+                    e.uint(1).bytes(file);
+                }
+                (None, Some(file), None) => {
+                    e.uint(2).bytes(file);
+                }
+                (Some(file), None, Some(previous)) => {
+                    e.uint(3).array(2).bytes(file).bytes(previous);
+                }
+                _ => {
+                    e.uint(4).bytes(&[]);
+                }
+            }
+        }
         Query::Admin { target } => {
             e.array(2).uint(6).bytes(target);
         }
@@ -114,6 +150,30 @@ pub(super) fn put_query(e: &mut Encoder, q: &Query) {
 pub(super) fn query(d: &mut Decoder<'_>) -> Result<Query> {
     let n = d.array()?;
     Ok(match (d.uint()?, n) {
+        #[cfg(feature = "authority-candidate")]
+        (7, 4) => {
+            let target = digest(d)?;
+            let (artifact, base, prior) = match d.uint()? {
+                0 if d.bytes()?.is_empty() => (None, None, None),
+                1 => (Some(artifact(d)?), None, None),
+                2 => (None, Some(artifact(d)?), None),
+                3 if d.array()? == 2 => {
+                    let file = artifact(d)?;
+                    let prior = artifact(d)?;
+                    if file.len() + prior.len() > crate::node::api::AUTHORITY_ARTIFACT_MAX {
+                        return Err(invalid());
+                    }
+                    (Some(file), None, Some(prior))
+                }
+                _ => return Err(invalid()),
+            };
+            Query::Authority {
+                target,
+                artifact,
+                base,
+                prior,
+            }
+        }
         (6, 2) => Query::Admin { target: digest(d)? },
         (4, 3) => Query::Service {
             host: digest(d)?,
@@ -146,6 +206,21 @@ pub(super) fn query(d: &mut Decoder<'_>) -> Result<Query> {
 }
 pub(super) fn put_page(e: &mut Encoder, p: &Page) {
     match p {
+        #[cfg(feature = "authority-candidate")]
+        Page::Authority {
+            artifact,
+            portable,
+            equivalence,
+        } => {
+            e.array(4)
+                .uint(7)
+                .text(portable)
+                .text(equivalence)
+                .array(usize::from(artifact.is_some()));
+            if let Some(file) = artifact {
+                e.bytes(file);
+            }
+        }
         Page::Admin {
             target,
             admin,
@@ -247,6 +322,21 @@ pub(super) fn put_page(e: &mut Encoder, p: &Page) {
 pub(super) fn page(d: &mut Decoder<'_>) -> Result<Page> {
     let arity = d.array()?;
     Ok(match (d.uint()?, arity) {
+        #[cfg(feature = "authority-candidate")]
+        (7, 4) => {
+            let portable = d.text()?.to_owned();
+            let equivalence = d.text()?.to_owned();
+            let artifact = match d.array()? {
+                0 => None,
+                1 => Some(artifact(d)?),
+                _ => return Err(invalid()),
+            };
+            Page::Authority {
+                artifact,
+                portable,
+                equivalence,
+            }
+        }
         (6, 5) => {
             let target = digest(d)?;
             let admin = match d.uint()? {

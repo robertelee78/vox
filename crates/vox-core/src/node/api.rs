@@ -542,11 +542,27 @@ pub struct HistoryPage {
     pub provisional: bool,
 }
 
+/// Maximum standalone administrative evidence file in a candidate build.
+#[cfg(feature = "authority-candidate")]
+pub const AUTHORITY_ARTIFACT_MAX: usize = 16 * 1024 * 1024;
+
 /// A bounded governance selection carried by the existing room-page transport.
 /// Continue a listing with its returned cursor and revision; a stale revision requires
 /// reloading the selection. Authority queries refuse while their projection is refreshing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GovernanceQuery {
+    /// Compare portable administrative evidence with the local fold, without adopting it.
+    #[cfg(feature = "authority-candidate")]
+    Authority {
+        /// Full subject identity; an absent subject is also a verifiable lookup.
+        target: Digest32,
+        /// File to verify, or none to export.
+        artifact: Option<Vec<u8>>,
+        /// Creator evidence for a delegate export, never supplied on verification.
+        base: Option<Vec<u8>>,
+        /// Previously observed evidence, for paired conflict verification only.
+        prior: Option<Vec<u8>>,
+    },
     /// Check one identity against current authority, including the genesis creator.
     Admin {
         /// Identity whose admin authority is requested.
@@ -603,6 +619,16 @@ pub enum GovernanceQuery {
 /// At most 64 inspected slots. Empty rows with a continuation are not exhaustion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GovernancePage {
+    /// Separate portable and local verdicts for a candidate authority lookup.
+    #[cfg(feature = "authority-candidate")]
+    Authority {
+        /// Signed evidence, returned only on successful export.
+        artifact: Option<Vec<u8>>,
+        /// Signature, boundary, authority and keyed lookup verdict.
+        portable: String,
+        /// Comparison with original acts in the node's settled projection.
+        equivalence: String,
+    },
     /// Current authority for one identity.
     Admin {
         /// Identity that was checked.

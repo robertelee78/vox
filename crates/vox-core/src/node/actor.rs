@@ -51,6 +51,8 @@ pub(crate) mod anchor_choices;
 mod computer;
 mod computer_removal;
 pub use computer::PolicySupersession;
+#[cfg(feature = "authority-candidate")]
+mod authority_candidate;
 mod consent_release;
 mod consent_save;
 mod construction_save;
@@ -13525,6 +13527,21 @@ impl Node {
                 query,
                 reply,
             } => {
+                #[cfg(feature = "authority-candidate")]
+                if let crate::node::channel::history::Query::Governance(
+                    crate::node::api::GovernanceQuery::Authority {
+                        target,
+                        artifact,
+                        base,
+                        prior,
+                    },
+                ) = query
+                {
+                    self.begin_authority_candidate(
+                        channel_id, target, artifact, base, prior, reply,
+                    );
+                    return;
+                }
                 let mut agreement_debts = None;
                 let result = match (self.channels.get(&channel_id), self.profile.as_ref()) {
                     (Some(shared), Some(profile)) => {

@@ -32,6 +32,8 @@ required-features = ["test-knobs"]
 # in CI. Run one with
 # `cargo test --release -p vox-tui --features optional-proofs --test <name> -- --ignored`.
 [features]
+# Read-only ADR-059 authority evidence tooling, not producer or consumer activation.
+authority-candidate = ["vox-core/authority-candidate"]
 optional-proofs = []
 heavy-proofs = ["optional-proofs"]
 # **Live-model proofs** (2026-10-02): a model's turn may run a shell, and an unsandboxed one sent

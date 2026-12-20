@@ -7780,6 +7780,105 @@ pub async fn end(paths: &Paths, room: &str) -> Result<(), AppError> {
     }
 }
 
+#[cfg(feature = "authority-candidate")]
+fn read_authority_file(path: &Path) -> Result<Vec<u8>, AppError> {
+    use vox_core::node::api::AUTHORITY_ARTIFACT_MAX;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > AUTHORITY_ARTIFACT_MAX as u64 {
+        return Err(AppError::Usage(
+            "expected a regular authority file of at most 16 MiB".into(),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(AUTHORITY_ARTIFACT_MAX as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > AUTHORITY_ARTIFACT_MAX {
+        return Err(AppError::Usage(
+            "authority file is empty or exceeds 16 MiB".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(feature = "authority-candidate")]
+pub(crate) async fn authority(
+    paths: &Paths,
+    args: &crate::cli::AuthorityArgs,
+) -> Result<(), AppError> {
+    use vox_core::node::api::{GovernancePage, GovernanceQuery};
+    let export = args.action == "export";
+    if !export && args.base.is_some() {
+        return Err(AppError::Usage(
+            "--base is for delegated export only".into(),
+        ));
+    }
+    if export && args.prior.is_some() {
+        return Err(AppError::Usage("--prior is for verification only".into()));
+    }
+    let target = b32_decode(&args.fingerprint, "full member fingerprint")?;
+    let artifact = if export {
+        None
+    } else {
+        Some(read_authority_file(&args.file)?)
+    };
+    let base = args.base.as_deref().map(read_authority_file).transpose()?;
+    let prior = args.prior.as_deref().map(read_authority_file).transpose()?;
+    if let (Some(current), Some(previous)) = (&artifact, &prior) {
+        if current.len() + previous.len() > vox_core::node::api::AUTHORITY_ARTIFACT_MAX {
+            return Err(AppError::Usage(
+                "combined authority files exceed 16 MiB".into(),
+            ));
+        }
+    }
+    let mut client = attach(paths).await?;
+    let channel_id = room_of(&mut client, &args.room).await?;
+    let page = client
+        .request(&Request::GovernancePage {
+            channel_id,
+            query: GovernanceQuery::Authority {
+                target,
+                artifact,
+                base,
+                prior,
+            },
+        })
+        .await?;
+    let (file, portable, equivalence) = match page {
+        Frame::GovernancePage {
+            page:
+                GovernancePage::Authority {
+                    artifact,
+                    portable,
+                    equivalence,
+                },
+        } => (artifact, portable, equivalence),
+        Frame::Error { reason } => return Err(AppError::Usage(reason)),
+        other => return Err(crate::client::unexpected(&other)),
+    };
+    println!("Portable: {portable}");
+    println!("Local source equivalence: {equivalence}");
+    let established = |s: &str| s.split([':', ' ']).next() == Some("Established");
+    if !established(&portable) || !established(&equivalence) {
+        return Err(AppError::Usage(
+            "room authority not established; nothing adopted".into(),
+        ));
+    }
+    if export {
+        let bytes = file.ok_or_else(|| AppError::Usage("no signed evidence returned".into()))?;
+        let parent = args
+            .file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut out = tempfile::NamedTempFile::new_in(parent)?;
+        out.write_all(&bytes)?;
+        out.persist_noclobber(&args.file).map_err(|e| e.error)?;
+        println!("Exported {} bytes to {}", bytes.len(), args.file.display());
+    }
+    Ok(())
+}
+
 /// `vox room admin add|remove|list` — a room's admins (V030-08).
 ///
 /// # Errors

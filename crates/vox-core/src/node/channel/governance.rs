@@ -2,10 +2,14 @@
 //! Causal work is persisted and bounded independently of the room's display order.
 
 mod authority;
+#[cfg(feature = "authority-candidate")]
+pub(crate) mod candidate;
 mod canonical;
 mod channel;
 mod context;
 mod facts;
+#[cfg(feature = "authority-candidate")]
+pub(super) mod fence;
 mod fold;
 mod member_fold;
 mod sparse;

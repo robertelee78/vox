@@ -561,6 +561,12 @@ struct Resolver<'a> {
     root_admin: Digest32,
     causality: &'a Causality<'a>,
     now_ms: u64,
+    /// Only the independently verified creator base may settle these original past
+    /// revocation decisions. Ordinary evaluation leaves this absent and is unchanged.
+    settled_revocations: Option<&'a BTreeSet<Digest32>>,
+    /// A named old certificate may identify a revocation target without becoming
+    /// a live grant again. Only current base sources and covered new appointments qualify.
+    eligible_certificates: Option<&'a BTreeSet<Digest32>>,
     /// Memo: entry hash → resolved authority+epoch over that entry's STRICT past.
     strict_before: BTreeMap<Digest32, Resolved>,
     /// Entries whose strict-past resolution is currently on the call stack. A
@@ -577,6 +583,8 @@ impl<'a> Resolver<'a> {
             root_admin,
             causality,
             now_ms,
+            settled_revocations: None,
+            eligible_certificates: None,
             strict_before: BTreeMap::new(),
             in_progress: BTreeSet::new(),
         }
@@ -636,7 +644,14 @@ impl<'a> Resolver<'a> {
             let GovBody::AdminRevocation(rb) = &e.body else {
                 continue;
             };
-            if !self.in_effect(e)? {
+            let settled = self
+                .settled_revocations
+                .is_some_and(|known| known.contains(&e.entry_hash));
+            if if settled {
+                rb.body.epoch != 0
+            } else {
+                !self.in_effect(e)?
+            } {
                 continue; // a stale/future-epoch revocation has no effect
             }
             // The named cert must be a delegation in scope; resolve its delegate.
@@ -651,13 +666,17 @@ impl<'a> Resolver<'a> {
             }) else {
                 continue;
             };
-            let before = self.strict_before(&e.entry_hash)?;
-            if before
-                .authority
-                .get(&rb.body.issuer_id)
-                .is_some_and(|c| c.grants(&Capability::Admin))
-            {
+            if settled {
                 authorized_revs.push((e, target));
+            } else {
+                let before = self.strict_before(&e.entry_hash)?;
+                if before
+                    .authority
+                    .get(&rb.body.issuer_id)
+                    .is_some_and(|c| c.grants(&Capability::Admin))
+                {
+                    authorized_revs.push((e, target));
+                }
             }
         }
 
@@ -680,6 +699,12 @@ impl<'a> Resolver<'a> {
             let GovBody::AdminCert(c) = &e.body else {
                 continue;
             };
+            if self
+                .eligible_certificates
+                .is_some_and(|eligible| !eligible.contains(&e.entry_hash))
+            {
+                continue;
+            }
             let unexpired = c.body.expiry_ms == 0 || c.body.expiry_ms > self.now_ms;
             let in_effect = self.in_effect(e)?;
             let before = self.strict_before(&e.entry_hash)?;
@@ -1150,6 +1175,41 @@ impl<'a> Causality<'a> {
     fn happens_after(&self, a: &Digest32, b: &Digest32) -> bool {
         self.ancestors.get(a).is_some_and(|anc| anc.contains(b))
     }
+}
+
+/// Reuse the ordinary strict-past resolver after a separately verified creator base.
+/// The caller has already authenticated original bodies, branches and the creator-owned
+/// keyed proofs naming `settled_revocations`; suffix decisions are never pre-settled.
+#[cfg(feature = "authority-candidate")]
+pub(crate) fn authority_after_base(
+    root: Digest32,
+    entries: &[GovEntry],
+    settled_revocations: &BTreeSet<Digest32>,
+    eligible_certificates: &BTreeSet<Digest32>,
+    now: u64,
+    strict_before: Option<Digest32>,
+) -> Result<BTreeMap<Digest32, CapabilitySet>> {
+    let references: Vec<_> = entries.iter().collect();
+    let causality = Causality::build(&references)?;
+    let mut resolver = Resolver::new(root, &causality, now);
+    resolver.settled_revocations = Some(settled_revocations);
+    resolver.eligible_certificates = Some(eligible_certificates);
+    Ok(match strict_before {
+        Some(hash) => resolver.strict_before(&hash)?,
+        None => resolver.head()?,
+    }
+    .authority)
+}
+
+/// Canonical strict-causal order shared with ordinary governance, never arrival order.
+#[cfg(feature = "authority-candidate")]
+pub(crate) fn source_order(entries: &[GovEntry]) -> Result<Vec<Digest32>> {
+    let references: Vec<_> = entries.iter().collect();
+    Ok(Causality::build(&references)?
+        .order
+        .iter()
+        .map(|entry| entry.entry_hash)
+        .collect())
 }
 
 /// Re-exported for callers building expiry-aware queries; the evaluator compares a

@@ -81,6 +81,14 @@
 //! and the evaluator is golden-vector-gated.
 
 pub mod anchors;
+#[cfg(feature = "authority-candidate")]
+pub mod authority_artifact;
+pub mod authority_cut;
+pub mod authority_extension;
+#[cfg(feature = "authority-candidate")]
+mod authority_suffix;
+pub mod authority_tree;
+pub mod authority_value;
 pub mod capability;
 pub mod cert;
 pub mod consent;
