@@ -525,8 +525,14 @@ impl ChannelState {
         if write.unchanged(segments) {
             return Ok(result);
         }
+        let before = write.fence_revision();
         write.seal()?;
-        batch.commit()?;
+        let after = write.fence_revision();
+        if let Some(resource) = self.history_read_resource() {
+            resource.commit_evidence(batch, before, after)?;
+        } else {
+            batch.commit()?;
+        }
         Ok(result)
     }
     pub(crate) fn fence_summary(

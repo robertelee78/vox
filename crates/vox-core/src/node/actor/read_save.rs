@@ -18,6 +18,7 @@ pub(super) fn expected_refusal(error: &Error) -> bool {
         error,
         Error::RoomNotSynced
             | Error::OwnHistoryBehind
+            | Error::StreamRefused(crate::node::api::HISTORY_REFRESHING)
             | Error::SizeLimitExceeded(_)
             | Error::Profile(
                 "read selection changed; refresh and retry"

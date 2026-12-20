@@ -469,6 +469,11 @@ pub async fn structured(
             "too many names for a bounded coordination read".into(),
         ));
     }
+    // A plain chat page has no operation groups to look up. Do not
+    // reacquire a newer arrival head while the next page is coming in.
+    if types.is_empty() && ops.is_empty() {
+        return Ok(rows);
+    }
     // Each next page follows the last row's arrival as a position, never its hash, which the
     // node refuses once it names a message that came back (ADR-053 MP-11).
     let instance = match ask(client, &Request::ArrivalHead { channel_id }).await? {

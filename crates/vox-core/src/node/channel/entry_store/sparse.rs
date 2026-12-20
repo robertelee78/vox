@@ -492,6 +492,10 @@ impl Write<'_, '_> {
         Source::Batch(self.batch).fence_after(self.sek, self.channel, key)
     }
 
+    pub(in crate::node::channel) fn fence_revision(&self) -> u64 {
+        self.directory.revision
+    }
+
     pub(in crate::node::channel) fn change_access(
         &mut self,
         key: &str,
