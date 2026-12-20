@@ -499,13 +499,14 @@ func drives(_ node: VoxNode, _ room: String, _ daemon: String) async throws {
             }
         }
         let reference = o["ref"] as? String ?? ""
+        let occurrence = o["occurrence"] as? String ?? ""
         let action: NodeDriveAction
         switch act {
         case "text": action = .text(text: o["text"] as? String ?? "")
         case "interrupt": action = .interrupt
-        case "approve": action = .approve(reference: reference)
-        case "reject": action = .reject(reference: reference, why: o["why"] as? String)
-        case "answer": action = .answer(reference: reference, answers: o["answers"] as? [String: String] ?? [:])
+        case "approve": action = .approve(reference: reference, occurrence: occurrence)
+        case "reject": action = .reject(reference: reference, occurrence: occurrence, why: o["why"] as? String)
+        case "answer": action = .answer(reference: reference, occurrence: occurrence, answers: o["answers"] as? [String: String] ?? [:])
         default:
             say("DROVE ERROR unknown act \(act)")
             continue

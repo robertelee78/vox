@@ -255,7 +255,7 @@ impl World {
         let deadline = Instant::now() + within;
         let waiting_commands: Vec<String> = requests
             .iter()
-            .map(|request| format!("--approve {request},"))
+            .map(|request| format!("--approve {request} "))
             .collect();
         loop {
             let (ok, plain, err) =
@@ -283,6 +283,29 @@ impl World {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    fn occurrence(&self, session: &str, reference: &str) -> String {
+        let (ok, out, err) = self.vox(
+            PERSON,
+            &["room", "session", &self.room, session, "--json"],
+            None,
+        );
+        assert!(
+            ok,
+            "PRODUCT: reading a displayed request failed: {out}{err}"
+        );
+        out.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .rfind(|row| {
+                matches!(row["kind"].as_str(), Some("approval" | "question"))
+                    && row["ref"] == reference
+            })
+            .and_then(|row| row["occurrence"].as_str().map(str::to_owned))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                panic!("PRODUCT: the displayed request {reference} has no occurrence: {out}")
+            })
     }
 
     /// `node` drives `session` with `args` (`--say …` and the like): (delivered, what it said).
@@ -686,7 +709,7 @@ fn a_codex_session_is_mirrored_and_driven() {
     );
     let waiting = w.read_until(S1, "approve or reject?", within);
     println!("[proof] (3) Session S1 while the approval waits:\n{waiting}");
-    let (ok, said) = w.drive(PERSON, S1, &["--approve", exec]);
+    let (ok, said) = w.drive(PERSON, S1, &["--approve", exec, &w.occurrence(S1, exec)]);
     println!("[proof] (3) person --approve: {said}");
     assert!(
         ok,
@@ -753,6 +776,7 @@ fn a_codex_session_is_mirrored_and_driven() {
         Some(1721),
     );
     w.read_until(S1, "What next for 1721?", within);
+    let question_occurrence = w.occurrence(S1, question);
     let overhead = json!({"jsonrpc": "2.0", "id": 1721,
         "result": {"answers": {"q": {"answers": [""]}}}})
     .to_string()
@@ -765,7 +789,11 @@ fn a_codex_session_is_mirrored_and_driven() {
         ("encoded limit plus one", format!("{fitting}x")),
     ] {
         let pair = format!("q={text}");
-        let (ok, said) = w.drive(PERSON, S1, &["--answer", question, &pair]);
+        let (ok, said) = w.drive(
+            PERSON,
+            S1,
+            &["--answer", question, &w.occurrence(S1, question), &pair],
+        );
         println!("[proof] #1721 {case}: {said}");
         assert!(
             !ok && said.contains("too large for Codex") && said.contains("still waiting"),
@@ -773,7 +801,11 @@ fn a_codex_session_is_mirrored_and_driven() {
         );
     }
     let pair = format!("q={fitting}");
-    let (ok, said) = w.drive(PERSON, S1, &["--answer", question, &pair]);
+    let (ok, said) = w.drive(
+        PERSON,
+        S1,
+        &["--answer", question, &w.occurrence(S1, question), &pair],
+    );
     assert!(ok, "PRODUCT: the same question must still accept an answer at the encoded 64 KiB limit; vox said: {said}");
     let received = app
         .received(within, |v| v["id"] == 1721)
@@ -792,6 +824,55 @@ fn a_codex_session_is_mirrored_and_driven() {
         json!({"threadId": S1, "requestId": 1721}),
         None,
     );
+    // FP-8: Codex may reuse an item's visible reference for a different question.
+    app.tell_subscribers(
+        S1,
+        "item/tool/requestUserInput",
+        json!({"threadId": S1, "turnId": turn, "itemId": question,
+            "questions": [{"id": "fresh", "header": "New question",
+                "question": "FP8 reused question?", "options": [], "isOther": true}]}),
+        Some(1723),
+    );
+    w.read_until(S1, "FP8 reused question?", within);
+    let fresh_occurrence = w.occurrence(S1, question);
+    // These additional decisions use the owner's own client so the transport's per-peer
+    // stream-rate budget remains available to the existing oversized-answer journey.
+    let (ok, said) = w.drive(
+        CODEX,
+        S1,
+        &[
+            "--answer",
+            question,
+            &question_occurrence,
+            "fresh=old answer",
+        ],
+    );
+    assert!(
+        !ok && said.contains("stale"),
+        "PRODUCT FP-8: an old Answer must not consume Codex's reused reference: {said}"
+    );
+    let (ok, said) = w.drive(
+        CODEX,
+        S1,
+        &["--answer", question, &fresh_occurrence, "fresh=new answer"],
+    );
+    assert!(
+        ok,
+        "PRODUCT FP-8: the fresh exact Codex occurrence must still be answerable: {said}"
+    );
+    let fresh = app
+        .received(within, |v| v["id"] == 1723)
+        .expect("CANNOT MEASURE: the native reply to reused Codex question 1723 did not arrive");
+    assert_eq!(fresh.pointer("/result/answers/fresh/answers/0"), Some(&json!("new answer")),
+        "PRODUCT FP-8: only the fresh displayed question's decision must reach the reused native reference: {fresh}");
+    app.tell_subscribers(
+        S1,
+        "serverRequest/resolved",
+        json!({"threadId": S1, "requestId": 1723}),
+        None,
+    );
+    println!("[proof] FP-8 Codex: a stale Answer to a reused reference refused; the fresh occurrence reached native request 1723");
+
     // A short approval can copy a large permissions object from Codex's own request.
     app.tell_subscribers(
         S1,
@@ -801,9 +882,25 @@ fn a_codex_session_is_mirrored_and_driven() {
         Some(1722),
     );
     w.read_until(S1, "permissions-1721", within);
-    let (ok, said) = w.drive(PERSON, S1, &["--approve", "permissions-1721"]);
+    let (ok, said) = w.drive(
+        PERSON,
+        S1,
+        &[
+            "--approve",
+            "permissions-1721",
+            &w.occurrence(S1, "permissions-1721"),
+        ],
+    );
     assert!(!ok && said.contains("too large for Codex"), "PRODUCT: a large encoded permissions reply must be refused before taking its waiter; vox said: {said}");
-    let (ok, said) = w.drive(PERSON, S1, &["--reject", "permissions-1721"]);
+    let (ok, said) = w.drive(
+        PERSON,
+        S1,
+        &[
+            "--reject",
+            "permissions-1721",
+            &w.occurrence(S1, "permissions-1721"),
+        ],
+    );
     assert!(ok, "PRODUCT: the same permissions request must still accept a fitting rejection; vox said: {said}");
     let rejected = app
         .received(within, |v| v["id"] == 1722)
@@ -846,7 +943,11 @@ fn a_codex_session_is_mirrored_and_driven() {
     for i in [63, 0] {
         let request = &capacity_requests[i];
         let rpc = 172100 + i as u64;
-        let (ok, said) = w.drive(PERSON, S1, &["--approve", request]);
+        let (ok, said) = w.drive(
+            PERSON,
+            S1,
+            &["--approve", request, &w.occurrence(S1, request)],
+        );
         assert!(
             ok,
             "PRODUCT: Codex capacity request {} must still be answerable with all 64 staged; \
@@ -1179,14 +1280,32 @@ fn an_opencode_session_is_mirrored_and_driven() {
         ("JSON escaping", "\"".repeat(33 << 10)),
         ("multibyte UTF-8", "界".repeat(23 << 10)),
     ] {
-        let (ok, said) = w.drive(PERSON, OC, &["--reject", permission, &reason]);
+        let (ok, said) = w.drive(
+            PERSON,
+            OC,
+            &[
+                "--reject",
+                permission,
+                &w.occurrence(OC, permission),
+                &reason,
+            ],
+        );
         println!("[proof] #1721 OpenCode {case}: {said}");
         assert!(
             !ok && said.contains("too large for OpenCode") && said.contains("still waiting"),
             "PRODUCT: {case} must be refused before taking the waiting OpenCode permission; vox said: {said}"
         );
     }
-    let (ok, said) = w.drive(PERSON, OC, &["--reject", permission, "not yet"]);
+    let (ok, said) = w.drive(
+        PERSON,
+        OC,
+        &[
+            "--reject",
+            permission,
+            &w.occurrence(OC, permission),
+            "not yet",
+        ],
+    );
     assert!(ok, "PRODUCT: the same OpenCode permission must still accept a fitting rejection; vox said: {said}");
     let calls = host.ask("calls 30 2", within)["calls"].clone();
     let replies: Vec<_> = calls
@@ -1227,7 +1346,11 @@ fn an_opencode_session_is_mirrored_and_driven() {
     // The host already recorded the interrupt and the fitting rejection above.
     for (answered, i) in [63, 0].into_iter().enumerate() {
         let request = &capacity_requests[i];
-        let (ok, said) = w.drive(PERSON, OC, &["--approve", request]);
+        let (ok, said) = w.drive(
+            PERSON,
+            OC,
+            &["--approve", request, &w.occurrence(OC, request)],
+        );
         assert!(
             ok,
             "PRODUCT: OpenCode capacity request {} must still be answerable with all 64 staged; \
@@ -1323,7 +1446,11 @@ fn an_opencode_session_is_mirrored_and_driven() {
         "APPARATUS (staging): the first typed control to finish while OpenCode held every \
          control must be the 33rd, refused for the 32 unanswered; it said: {said}"
     );
-    let (ok, said) = w.drive(PERSON, OC, &["--approve", queued]);
+    let (ok, said) = w.drive(
+        PERSON,
+        OC,
+        &["--approve", queued, &w.occurrence(OC, queued)],
+    );
     println!(
         "[proof] #1742 person --approve {queued} with every control held: {}",
         said.trim()
@@ -1393,7 +1520,11 @@ fn an_opencode_session_is_mirrored_and_driven() {
         "APPARATUS (staging): the first typed control to finish while OpenCode held every \
          control again must be the 33rd, refused for the 32 unanswered; it said: {said}"
     );
-    let (ok, said) = w.drive(PERSON, OC, &["--approve", expiring]);
+    let (ok, said) = w.drive(
+        PERSON,
+        OC,
+        &["--approve", expiring, &w.occurrence(OC, expiring)],
+    );
     assert!(
         ok && said.contains("handed to the session"),
         "PRODUCT: approving {expiring} while OpenCode's controls are full must be handed to the \
@@ -1424,7 +1555,11 @@ fn an_opencode_session_is_mirrored_and_driven() {
     host.event(json!({"type": "permission.asked", "data": {
         "sessionID": OC, "id": marker, "action": "bash", "resources": ["1742-marker"]}}));
     w.read_until(OC, marker, within);
-    let (ok, said) = w.drive(PERSON, OC, &["--approve", marker]);
+    let (ok, said) = w.drive(
+        PERSON,
+        OC,
+        &["--approve", marker, &w.occurrence(OC, marker)],
+    );
     assert!(
         ok && said.contains("handed to the session"),
         "PRODUCT: approving {marker} must be handed to the session; it said: {said}"

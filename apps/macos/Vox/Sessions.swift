@@ -264,11 +264,9 @@ struct SessionEntryRow: View {
     }
 
     var body: some View {
-        let reference = entry.request?.reference
         VStack(alignment: .leading, spacing: Space.s4 * scale) {
-            // The line and its request's answers are the request's own element, inside the row:
-            // the row is selected like a message (P14), the request as the one ⌥⌘Y and ⌥⌘N act
-            // on (P1), and neither takes the other's place.
+            // The outer timeline row owns the highlight and keyboard selection. Its exact
+            // request occurrence, when present, is the one ⌥⌘Y and ⌥⌘N may decide.
             VStack(alignment: .leading, spacing: Space.s4 * scale) {
                 if let presentation = entry.presentation {
                     HStack(alignment: .firstTextBaseline, spacing: Space.s8 * scale) {
@@ -306,8 +304,6 @@ struct SessionEntryRow: View {
                                 showsQuestionText: !(fullContent && !entry.details.isEmpty))
                 }
             }
-            // A request is selected by clicking it: what ⌥⌘Y and ⌥⌘N act on (P1).
-            .modifier(RequestSelection(model: model, reference: reference))
             // A file the session sent, once this node has a verified copy (ADR-029 DR-1, F-11).
             if let file = entry.file, let pulled = file.pulledPath {
                 HStack {
@@ -409,22 +405,6 @@ private struct SessionMediaView: View {
                 guard scope == model.sessionMediaScope else { return }
                 self.error = "Image unavailable: \(sentence(error))"
             }
-        }
-    }
-}
-
-/// A request's row marked while it is the one selected, and selected by a click (P1); any other
-/// row as it is.
-private struct RequestSelection: ViewModifier {
-    @ObservedObject var model: NodeModel
-    let reference: String?
-
-    func body(content: Content) -> some View {
-        if let reference {
-            content.selectable(model.selectedRequest == reference) { model.selectedRequest = reference }
-                .accessibilityIdentifier("request-row-\(reference)")
-        } else {
-            content
         }
     }
 }

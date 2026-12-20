@@ -3761,7 +3761,7 @@ final class FirstRunProof: XCTestCase {
     func testSessionsAreDrivenWhereTheyAreShown() throws {
         let env = ProcessInfo.processInfo.environment
         let selectedStep = env["VOX_PROOF_STEP"] ?? ""
-        guard selectedStep.isEmpty || selectedStep == "room-ask" || selectedStep == "omp-image" else {
+        guard selectedStep.isEmpty || selectedStep == "room-ask" || selectedStep == "omp-image" || selectedStep == "requests" else {
             throw Apparatus("unsupported Sessions journey step: \(selectedStep)")
         }
         if !selectedStep.isEmpty { print("SELECTED PROOF STEP: \(selectedStep)") }
@@ -4009,7 +4009,7 @@ final class FirstRunProof: XCTestCase {
         let asked = root.appendingPathComponent("asked")
         var pendingHookPid: String?
         defer { if let pendingHookPid { _ = stager.run(["/bin/kill", pendingHookPid], env: [:]) } }
-        if selectedStep.isEmpty {
+        if selectedStep.isEmpty || selectedStep == "requests" {
             for (session, words) in [(s1, "S1-WORDS"), (s2, "S2-WORDS")] {
                 try stager.write(Data(("{\"type\":\"custom-title\",\"customTitle\":\"" + words + "\"}\n").utf8), to: work + "/\(session).jsonl")
                 // A bounded hook says to try again on the next turn when the daemon is still
@@ -4851,7 +4851,7 @@ final class FirstRunProof: XCTestCase {
             }
         }
 
-        if selectedStep.isEmpty {
+        if selectedStep.isEmpty || selectedStep == "requests" {
             let s1Read = { self.run(vox, ["room", "session", "--node", "alice", "--json", room, s1], env: voxEnv).out }
             // P1: the room's mark leads to its Session; the waiting request is selected by a click.
             // Next Room That Needs You and its shortcut were removed by the decider (#766).
@@ -4913,6 +4913,167 @@ final class FirstRunProof: XCTestCase {
             XCTAssertTrue(answered.contains("\"allow\""),
                           "PRODUCT: ⌥⌘Y must approve the selected request: S1's hook must get allow; it printed \(answered.debugDescription)")
 
+
+            if selectedStep == "requests" {
+                // The same real hook apparatus is answered through all three native controls.
+                func stageRequest(_ reference: String, tool: String, input: [String: Any]) throws -> String {
+                    try hook(event(s1, "PreToolUse", ["tool_name": tool, "tool_input": input, "tool_use_id": reference]))
+                    let path = root.appendingPathComponent(reference).path
+                    try stager.write(Data(event(s1, "PermissionRequest", ["tool_name": tool,
+                        "tool_input": input, "permission_suggestions": []]).utf8), to: path + ".json")
+                    let started = stager.run(["/bin/sh", "-c",
+                        "cd \"$1\" || exit 1; \"$2\" agent hook --node claude-a --room \"$3\" < \"$4.json\" > \"$4.out\" 2>&1 & echo $!",
+                        "hook", work, vox, room, path], env: hookEnv)
+                    let pid = started.out.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard started.status == 0, Int32(pid) != nil else {
+                        throw Apparatus("the native request hook did not start: \(started.out)")
+                    }
+                    pendingHookPid = pid
+                    // Arrow navigation pins the held Session window. Ask for newest activity
+                    // through the real UI before expecting a newly staged request to appear.
+                    ui.typeKey("t", modifierFlags: [.command, .control])
+                    ui.typeKey(.end, modifierFlags: [])
+                    return path
+                }
+                func hookDecision(_ path: String) throws -> [String: Any] {
+                    let until = Date().addingTimeInterval(20)
+                    var output = ""
+                    repeat {
+                        output = stager.run(["/bin/cat", path + ".out"], env: [:]).out
+                        if let frame = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
+                           let specific = frame["hookSpecificOutput"] as? [String: Any],
+                           let decision = specific["decision"] as? [String: Any] { return decision }
+                        Thread.sleep(forTimeInterval: 0.25)
+                    } while Date() < until
+                    throw Product("the native decision did not reach its originating hook: \(output)")
+                }
+                func requestRow(_ reference: String) throws -> XCUIElement {
+                    guard present(ui, Key.id("request-approve-\(reference)"), timeout: 20,
+                        "the live request \(reference) must expose its approval control") else {
+                        throw Product("the live request \(reference) has no approval control")
+                    }
+                    guard let control = locate(ui, Key.id("request-approve-\(reference)")) else {
+                        throw Apparatus("the visible request \(reference) lost its approval control")
+                    }
+                    scrollTo(ui, control)
+                    let controlFrame = control.frame
+                    guard let row = ui.buttons.matching(NSPredicate(
+                        format: "identifier BEGINSWITH %@", "request-row-")).allElementsBoundByIndex.first(where: {
+                            $0.frame.contains(controlFrame)
+                        }) else {
+                        throw Apparatus("the visible request \(reference) has no enclosing timeline row")
+                    }
+                    // Bind the immutable row id, not its ordinal in a live XCUI collection.
+                    return ui.buttons.matching(identifier: row.identifier).firstMatch
+                }
+                func selectRequest(_ reference: String) throws -> XCUIElement {
+                    let row = try requestRow(reference)
+                    scrollTo(ui, row)
+                    let frame = row.frame
+                    let timeline = ui.scrollViews.matching(identifier: "timeline").firstMatch
+                    let visible = frame.intersection(timeline.frame).intersection(ui.windows.firstMatch.frame)
+                    // The right edge becomes the scroll bar once the transcript grows.
+                    // Use the left padding and the actual request control's hit eligibility:
+                    // a nested AX button need not expose its enclosing row as hittable.
+                    let point = CGPoint(x: visible.minX + 2, y: visible.midY)
+                    let control = ui.buttons.matching(identifier: "request-approve-\(reference)").firstMatch
+                    guard control.isHittable, timeline.exists, visible.width > 4, visible.height > 4,
+                          frame.contains(point), timeline.frame.contains(point),
+                          systemOverlayOver(point, targetHittable: control.isHittable) == nil else {
+                        keepTree(ui, "FP-8 request \(reference) has no exposed row padding")
+                        throw Apparatus("the request \(reference) has no visible row padding to select")
+                    }
+                    row.coordinate(withNormalizedOffset: .zero)
+                        .withOffset(CGVector(dx: point.x - frame.minX, dy: point.y - frame.minY)).click()
+                    XCTAssertTrue(row.isSelected,
+                        "PRODUCT FP-8: clicking request \(reference) must mark that exact row selected")
+                    return row
+                }
+
+                let arrowA = try stageRequest("toolu_FP8_ARROW_A", tool: "Bash",
+                    input: ["command": "touch FP8-ARROW-A", "description": "Keep A waiting"])
+                let arrowB = try stageRequest("toolu_FP8_ARROW_B", tool: "Bash",
+                    input: ["command": "touch FP8-ARROW-B", "description": "Approve B, not A"])
+                let rowA = try selectRequest("toolu_FP8_ARROW_A")
+                let rowB = try requestRow("toolu_FP8_ARROW_B")
+                guard rowA.identifier != rowB.identifier else {
+                    throw Apparatus("the two live A/B requests did not resolve to distinct visible rows")
+                }
+                print("[proof] FP-8 arrow targets: A \(rowA.identifier), B \(rowB.identifier)")
+                ui.typeKey(.downArrow, modifierFlags: [])
+                let movedToB = rowB.isSelected && !rowA.isSelected
+                if !movedToB { keepTree(ui, "FP-8 A-to-B arrow did not select B") }
+                XCTAssertTrue(movedToB,
+                    "PRODUCT FP-8: Down from A must move the visible selection to B")
+                ui.typeKey("y", modifierFlags: [.command, .option])
+                let arrowApproval = try hookDecision(arrowB)
+                XCTAssertEqual(arrowApproval["behavior"] as? String, "allow",
+                    "PRODUCT FP-8: after Down from A to B, Approve must reach B's live hook")
+                let untouchedA = stager.run(["/bin/cat", arrowA + ".out"], env: [:]).out
+                XCTAssertFalse(untouchedA.contains("behavior"),
+                    "PRODUCT FP-8: approving highlighted B must leave A's live hook unanswered: \(untouchedA)")
+                ui.typeKey(.upArrow, modifierFlags: [])
+                let movedToA = rowA.isSelected && !rowB.isSelected
+                if !movedToA { keepTree(ui, "FP-8 B-to-A arrow did not select A") }
+                XCTAssertTrue(movedToA,
+                    "PRODUCT FP-8: Up from B must move the visible selection back to A")
+                ui.typeKey("n", modifierFlags: [.command, .option])
+                let arrowRejection = try hookDecision(arrowA)
+                XCTAssertEqual(arrowRejection["behavior"] as? String, "deny",
+                    "PRODUCT FP-8: after Up from B to A, Reject must reach A's live hook")
+
+                // Retire a selected request, then reuse its visible reference. The old
+                // highlighted occurrence must never arm the replacement, even as rows refresh.
+                let staleReference = "toolu_FP8_REUSED"
+                _ = try stageRequest(staleReference, tool: "Bash",
+                    input: ["command": "touch FP8-OLD", "description": "The old occurrence"])
+                let staleRow = try selectRequest(staleReference)
+                try hook(event(s1, "Stop", ["stop_hook_active": false, "last_assistant_message": "old turn ended"]))
+                guard words(ui, Key.id("request-state-\(staleReference)"), timeout: 20,
+                    "the selected old request must show its expired disposition",
+                    until: { $0.contains("expired") }) != nil else { return }
+                try hook(event(s1, "UserPromptSubmit", ["prompt": "FP8 replacement turn", "prompt_id": "fp8-reused-turn"]))
+                let replacement = try stageRequest(staleReference, tool: "Bash",
+                    input: ["command": "touch FP8-NEW", "description": "The replacement occurrence"])
+                _ = try requestRow(staleReference)
+                XCTAssertTrue(staleRow.isSelected,
+                    "PRODUCT FP-8: a new request with the same reference must not move the old highlight")
+                ui.menuBars.menuBarItems["Room"].click()
+                let approveMenu = ui.menuItems["Approve Request"]
+                let rejectMenu = ui.menuItems["Reject Request"]
+                XCTAssertTrue(approveMenu.exists && !approveMenu.isEnabled
+                    && rejectMenu.exists && !rejectMenu.isEnabled,
+                    "PRODUCT FP-8: stale selected occurrences must leave both decision shortcuts disabled")
+                ui.typeKey(.escape, modifierFlags: [])
+                ui.typeKey("y", modifierFlags: [.command, .option])
+                let replacementBeforeSelection = stager.run(["/bin/cat", replacement + ".out"], env: [:]).out
+                XCTAssertFalse(replacementBeforeSelection.contains("behavior"),
+                    "PRODUCT FP-8: a stale selection must not answer the replacement occurrence: \(replacementBeforeSelection)")
+                _ = try selectRequest(staleReference)
+                ui.typeKey("y", modifierFlags: [.command, .option])
+                let freshDecision = try hookDecision(replacement)
+                XCTAssertEqual(freshDecision["behavior"] as? String, "allow",
+                    "PRODUCT FP-8: selecting the replacement's exact row must enable its own approval")
+                let reject = try stageRequest("toolu_FP8_R", tool: "Bash",
+                    input: ["command": "touch FP8-REJECT", "description": "Do not create this file"])
+                tap(ui, Key.id("request-reject-toolu_FP8_R"), "Reject the displayed exact approval")
+                let rejection = try hookDecision(reject)
+                XCTAssertEqual(rejection["behavior"] as? String, "deny",
+                    "PRODUCT FP-8: Reject must reach the displayed request's originating hook: \(rejection)")
+                let question = try stageRequest("toolu_FP8_Q", tool: "AskUserQuestion",
+                    input: ["questions": [["question": "FP8 Which colour?", "header": "Colour",
+                        "multiSelect": false, "options": [
+                            ["label": "Red", "description": "red"],
+                            ["label": "Blue", "description": "blue"]]]]])
+                tap(ui, Key.id("request-option-toolu_FP8_Q-2"), "Answer the displayed exact question Blue")
+                let answer = try hookDecision(question)
+                let updated = answer["updatedInput"] as? [String: Any]
+                let answers = updated?["answers"] as? [String: String]
+                XCTAssertEqual(answers?["FP8 Which colour?"], "Blue",
+                    "PRODUCT FP-8: Answer must reach the displayed question's originating hook: \(answer)")
+                print("[proof] FP-8 native requests: A→B Down/Approve reached B only; B→A Up/Reject reached A; stale reused-reference shortcuts stayed disabled until the replacement row was selected; native Reject and Answer reached their originating live hooks; other Sessions journeys NOT RUN")
+                return
+            }
 
             // D12: work's draft survives going to other and back.
             tap(ui, Key.id("session-general"), "General in work's Sessions")

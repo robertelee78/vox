@@ -1482,14 +1482,14 @@ pub struct SessionDriveArgs {
     /// Send a slash command, e.g. "/compact", "/clear", "/rename NAME"; OMP refuses it.
     #[arg(long, value_name = "COMMAND")]
     pub slash: Option<String>,
-    /// Approve the tool call waiting by its ref; OMP refuses this control.
-    #[arg(long, value_name = "REF")]
-    pub approve: Option<String>,
-    /// Reject the tool call waiting under REF, optionally saying why; OMP refuses this control.
-    #[arg(long, value_name = "REF", num_args = 1..=2)]
+    /// Approve the exact displayed request: REF OCCURRENCE; OMP refuses this control.
+    #[arg(long, value_names = ["REF", "OCCURRENCE"], num_args = 2)]
+    pub approve: Option<Vec<String>>,
+    /// Reject REF OCCURRENCE [WHY]; OMP refuses this control.
+    #[arg(long, value_names = ["REF", "OCCURRENCE", "WHY"], num_args = 2..=3)]
     pub reject: Option<Vec<String>>,
-    /// Answer the question waiting under REF with "QUESTION=ANSWER" pairs; OMP refuses this control.
-    #[arg(long, value_name = "REF", num_args = 2..)]
+    /// Answer REF OCCURRENCE with "QUESTION=ANSWER" pairs; OMP refuses this control.
+    #[arg(long, value_names = ["REF", "OCCURRENCE", "QUESTION=ANSWER"], num_args = 3..)]
     pub answer: Option<Vec<String>>,
     /// Send the session a file: it lands on its node, and the session is told
     /// where. Only its node is served it.
@@ -1512,16 +1512,20 @@ impl SessionDriveArgs {
             Action::Stop
         } else if let Some(t) = &self.slash {
             Action::Slash { text: t.clone() }
-        } else if let Some(r) = &self.approve {
-            Action::Approve { r#ref: r.clone() }
+        } else if let Some(v) = &self.approve {
+            Action::Approve {
+                r#ref: v[0].clone(),
+                occurrence: v[1].clone(),
+            }
         } else if let Some(v) = &self.reject {
             Action::Reject {
                 r#ref: v[0].clone(),
-                why: v.get(1).cloned(),
+                occurrence: v[1].clone(),
+                why: v.get(2).cloned(),
             }
         } else if let Some(v) = &self.answer {
             let mut answers = std::collections::BTreeMap::new();
-            for pair in &v[1..] {
+            for pair in &v[2..] {
                 let (q, a) = pair
                     .split_once('=')
                     .ok_or_else(|| format!("--answer takes QUESTION=ANSWER, not {pair:?}"))?;
@@ -1529,6 +1533,7 @@ impl SessionDriveArgs {
             }
             Action::Answer {
                 r#ref: v[0].clone(),
+                occurrence: v[1].clone(),
                 answers,
             }
         } else {

@@ -541,11 +541,24 @@ fn a_live_opencode_session_is_mirrored_and_driven() {
                  so a person cannot answer it from Vox: {json:?}"
             )
         });
+    let occurrence = json
+        .iter()
+        .find(|l| l["kind"] == "approval" && l["ref"] == reference)
+        .and_then(|l| l["occurrence"].as_str())
+        .unwrap_or_default();
     let (ok, said) = vox_as(
         &data,
         &cfg,
         PERSON,
-        &["room", "session", &room, &id, "--approve", &reference],
+        &[
+            "room",
+            "session",
+            &room,
+            &id,
+            "--approve",
+            &reference,
+            occurrence,
+        ],
         None,
     );
     println!("[proof] (4) {PERSON} --approve {reference}: {said}");
@@ -595,13 +608,13 @@ fn a_live_opencode_session_is_mirrored_and_driven() {
         .iter()
         .rev()
         .find(|l| l["kind"] == "approval" && l["waiting"] == true)
-        .and_then(|l| l["ref"].as_str())
+        .and_then(|l| Some((l["ref"].as_str()?, l["occurrence"].as_str()?)))
     {
         let _ = vox_as(
             &data,
             &cfg,
             PERSON,
-            &["room", "session", &room, &id, "--approve", r],
+            &["room", "session", &room, &id, "--approve", r.0, r.1],
             None,
         );
     }

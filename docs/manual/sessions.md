@@ -245,9 +245,16 @@ with the [shell-quoting rule](reference.md#commands-you-can-paste).
 
 - `--say` types the text as the operator and submits it. `--slash` sends a slash command.
   `--interrupt` is Esc. `--stop` is Ctrl-C.
-- `--approve` takes the waiting tool call's exact reference. `--reject` takes that reference and
-  your reason. `--answer` takes the waiting question's exact reference and the actual answer in
-  its displayed question/answer format. Whichever answer the harness takes first, from its terminal or from Vox, wins, and the other side is told.
+- `--approve REF OCCURRENCE` approves only the exact request you read.
+  `--reject REF OCCURRENCE [WHY]` rejects it; `--answer REF OCCURRENCE QUESTION=ANSWER`
+  answers it (one pair per question). Copy the complete command shown under the request;
+  JSON output exposes `ref` and `occurrence` separately. A reference alone is not sufficient.
+  A stale request or a reference reused for another question is refused, never retargeted.
+  Whichever answer the harness takes first, from its terminal or from Vox, wins.
+  Upgrade the owning computer first, then deciding clients together. Incompatible versions
+  refuse these three actions: update both sides or answer at the origin.
+  If an acknowledgement is lost, Vox checks that occurrence without sending the decision
+  again. If consumption cannot be established, inspect the origin before deciding again.
 - `--file` takes an existing file path; `--note` adds your message. The file lands in the
   Session's node's files directory.
 

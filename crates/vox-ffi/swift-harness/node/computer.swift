@@ -122,7 +122,7 @@ func computerCalls(_ node: VoxNode) async {
                 }
             case "approve-step":
                 let a = try await node.drive(
-                    room: w[1], node: w[2], sessionId: w[3], action: .approve(reference: w[4]))
+                    room: w[1], node: w[2], sessionId: w[3], action: .approve(reference: w[4], occurrence: w[5]))
                 value = ["ok": a.ok, "said": a.said]
             case "read-session":
                 let page = try await node.sessionRead(room: w[1], node: w[2], sessionId: w[3])

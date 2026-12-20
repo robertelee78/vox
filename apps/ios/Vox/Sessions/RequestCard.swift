@@ -64,13 +64,13 @@ struct RequestCard: View {
     private var approval: some View {
         VStack(alignment: .leading, spacing: Space.s8) {
             HStack(spacing: Space.s8) {
-                Button("Approve") { act(.approve(reference: reference)) }
+                Button("Approve") { act(.approve(reference: reference, occurrence: request.occurrence)) }
                     .buttonStyle(.voxPrimary)
                     .accessibilityLabel("Approve: \(about)")
                     .accessibilityIdentifier("request-approve-\(reference)")
                 Button("Reject") {
                     let reason = why.trimmingCharacters(in: .whitespacesAndNewlines)
-                    act(.reject(reference: reference, why: reason.isEmpty ? nil : reason))
+                    act(.reject(reference: reference, occurrence: request.occurrence, why: reason.isEmpty ? nil : reason))
                 }
                 .buttonStyle(VoxButtonStyle())
                 .accessibilityLabel("Reject: \(about)")
@@ -143,7 +143,7 @@ struct RequestCard: View {
 
     private func answer() {
         guard let answers else { return }
-        act(.answer(reference: reference, answers: answers))
+        act(.answer(reference: reference, occurrence: request.occurrence, answers: answers))
     }
 
     private func act(_ action: NodeDriveAction) {

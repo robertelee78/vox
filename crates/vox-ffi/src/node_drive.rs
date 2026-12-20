@@ -29,11 +29,15 @@ pub enum NodeDriveAction {
     Approve {
         /// The request's `ref`.
         reference: String,
+        /// Owner-minted occurrence copied from the displayed request.
+        occurrence: String,
     },
     /// Reject it, with the reason the model is given.
     Reject {
         /// The request's `ref`.
         reference: String,
+        /// Owner-minted occurrence copied from the displayed request.
+        occurrence: String,
         /// Why.
         why: Option<String>,
     },
@@ -41,6 +45,8 @@ pub enum NodeDriveAction {
     Answer {
         /// The request's `ref`.
         reference: String,
+        /// Owner-minted occurrence copied from the displayed request.
+        occurrence: String,
         /// Each question's answer; several choices joined with ", ".
         answers: HashMap<String, String>,
     },
@@ -68,13 +74,29 @@ impl VoxNode {
         let action = match action {
             NodeDriveAction::Text { text } => Action::Text { text },
             NodeDriveAction::Interrupt => Action::Interrupt,
-            NodeDriveAction::Approve { reference } => Action::Approve { r#ref: reference },
-            NodeDriveAction::Reject { reference, why } => Action::Reject {
+            NodeDriveAction::Approve {
+                reference,
+                occurrence,
+            } => Action::Approve {
                 r#ref: reference,
+                occurrence,
+            },
+            NodeDriveAction::Reject {
+                reference,
+                occurrence,
+                why,
+            } => Action::Reject {
+                r#ref: reference,
+                occurrence,
                 why,
             },
-            NodeDriveAction::Answer { reference, answers } => Action::Answer {
+            NodeDriveAction::Answer {
+                reference,
+                occurrence,
+                answers,
+            } => Action::Answer {
                 r#ref: reference,
+                occurrence,
                 answers: answers.into_iter().collect(),
             },
         };

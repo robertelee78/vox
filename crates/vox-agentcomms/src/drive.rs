@@ -18,13 +18,16 @@ pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 /// What a driver asks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
-    /// The protocol's version: 1.
+    /// Version 2 for request decisions; version 1 for other actions.
     pub v: u64,
     /// The harness's session id, whole.
     pub session: String,
     /// Unpredictable sender-generated identity of this operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+    /// Read the outcome of this exact decision without delivering it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reconcile: bool,
     /// The input.
     #[serde(flatten)]
     pub action: Action,
@@ -67,11 +70,17 @@ pub enum Action {
     Approve {
         /// The request's `ref`.
         r#ref: String,
+        /// Owner-minted identity of the request the person saw.
+        #[serde(default)]
+        occurrence: String,
     },
     /// Reject a tool call (DR-1.4), with the reason the model is given.
     Reject {
         /// The request's `ref`.
         r#ref: String,
+        /// Owner-minted identity of the request the person saw.
+        #[serde(default)]
+        occurrence: String,
         /// Why, for the model.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         why: Option<String>,
@@ -80,6 +89,9 @@ pub enum Action {
     Answer {
         /// The request's `ref`.
         r#ref: String,
+        /// Owner-minted identity of the request the person saw.
+        #[serde(default)]
+        occurrence: String,
         /// Each question's answer.
         answers: std::collections::BTreeMap<String, String>,
     },
@@ -101,6 +113,31 @@ pub enum Action {
 }
 
 impl Action {
+    /// Exact request scope; the room and owner are bound by the authenticated transport.
+    #[must_use]
+    pub fn request(&self) -> Option<(&str, &str, &str)> {
+        match self {
+            Self::Approve { r#ref, occurrence }
+            | Self::Reject {
+                r#ref, occurrence, ..
+            } => Some(("approval", r#ref, occurrence)),
+            Self::Answer {
+                r#ref, occurrence, ..
+            } => Some(("question", r#ref, occurrence)),
+            _ => None,
+        }
+    }
+
+    /// Only request decisions use the occurrence-bound contract.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        if self.request().is_some() {
+            2
+        } else {
+            1
+        }
+    }
+
     /// The action's name, as the Session's `drive` entry says it.
     #[must_use]
     pub fn name(&self) -> &'static str {
@@ -137,6 +174,10 @@ pub struct Answer {
 
 /// The session's node does not trust the driver with drive (DR-2).
 pub const NO_DRIVE: &str = "no-drive";
+
+/// No reference-only fallback is safe when either side lacks occurrence-bound decisions.
+pub const INCOMPATIBLE_DECISION: &str =
+    "Approvals and answers require compatible Vox versions: update the owning computer first and the deciding clients together, or answer at the origin";
 
 /// The receiver could not confirm its saved room pause state (for example a storage failure).
 /// This is distinct from a refusal which is known not to have changed it.

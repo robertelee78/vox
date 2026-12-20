@@ -460,9 +460,13 @@ final class NodeModel: ObservableObject {
     /// A Session's draft, by its destination (`room/node/session`).
     var sessionDrafts: [String: String] = [:]
 
-    /// The request selected in the Session on screen, by its reference: what Approve (⌥⌘Y) and
-    /// Reject (⌥⌘N) act on, and where ⌘J and a notification land (P1).
-    @Published var selectedRequest: String?
+    /// A notification may locate a reference; only a displayed occurrence may be decided.
+    struct SelectedRequest: Equatable {
+        let reference: String
+        let occurrence: String?
+    }
+    /// The exact request selected in the Session on screen (P1, FP-8).
+    @Published var selectedRequest: SelectedRequest?
     /// The requests waiting on this node already known, by `room/node/session/reference`: one
     /// that is new notifies, once per Session (P1). Taken in silence the first time, so opening
     /// Vox notifies nothing.
@@ -864,12 +868,15 @@ final class NodeModel: ObservableObject {
     @Published var sessionAttachAsked = 0
     /// Asks the room on screen to send its draft urgent (⌘↩).
     @Published var urgentAsked = 0
-    /// The message selected in the timeline, and the one the composer replies to (⌘R): the one
-    /// the keyboard is on.
-    @Published var selectedMessage: String?
+    /// The row the timeline keyboard is on; a request is armed only from this exact row.
+    @Published var selectedMessage: String? {
+        didSet { syncSelectedRequest() }
+    }
     /// Every message selected in the timeline, for ⌘C (v0.4.1): the one above, and those ⌘-click,
     /// ⇧-click, ⇧↑/⇧↓ or a drag across rows added.
-    @Published var selectedMessages: Set<String> = []
+    @Published var selectedMessages: Set<String> = [] {
+        didSet { syncSelectedRequest() }
+    }
     /// Where a ⇧-click or ⇧↑/⇧↓ range starts.
     var selectionAnchor: String?
     @Published var replyTo: RoomMessage?
@@ -4921,7 +4928,7 @@ extension NodeModel {
                 && epoch == nodeObservationEpoch && generation == roomReadGeneration
         }
         var references = Set(sessionEntries.compactMap { $0.request?.reference })
-        if let selected { references.insert(selected) }
+        if let selected { references.insert(selected.reference) }
         guard !references.isEmpty else {
             selectedEarlierRequest = nil
             return
@@ -4949,7 +4956,9 @@ extension NodeModel {
                 sessionWindowRevision = UUID()
             }
             selectedEarlierRequest = current.first { entry in
-                entry.request?.reference == selected && !sessionEntries.contains(where: { $0.id == entry.id })
+                entry.request?.reference == selected?.reference
+                    && (selected?.occurrence == nil || entry.request?.occurrence == selected?.occurrence)
+                    && !sessionEntries.contains(where: { $0.id == entry.id })
             }
         } catch {
             guard currentContext() else { return }
@@ -5056,31 +5065,51 @@ extension NodeModel {
         } while waitingScanDirty && !Task.isCancelled
     }
 
-    /// Open `room`, its Session `session` of `node`, and select its request `reference`, centred
-    /// (P1): where a notification and ⌘J land.
+    /// Navigate to a notification's reference without arming a decision. A reused reference
+    /// may locate a newer row; the person must select that displayed row before a shortcut.
     func openRequest(room: String, node: String, session: String, reference: String) async {
         await show(.room(room))
         showing = .session(node: node, id: session)
-        selectedRequest = reference
+        selectedMessage = nil
+        selectedMessages = []
+        selectedRequest = SelectedRequest(reference: reference, occurrence: nil)
         if let s = shownSession, s.canDrive { await refreshSessionRequests(room: room, session: s) }
+    }
+
+    /// Row movement and range/toggle changes must agree before a shortcut is armed.
+    private func syncSelectedRequest() {
+        selectedRequest = highlightedSessionEntry?.request.map {
+            SelectedRequest(reference: $0.reference, occurrence: $0.occurrence)
+        }
+    }
+
+    /// Resolve the sole highlighted row without rebuilding or sorting the timeline for menu state.
+    private var highlightedSessionEntry: FfiSessionEntry? {
+        guard showingSession, let row = selectedMessage, selectedMessages.count == 1,
+              selectedMessages.contains(row), row.hasPrefix("entry-") else { return nil }
+        let id = row.dropFirst("entry-".count)
+        if let entry = sessionEntries.first(where: { $0.id == id }) { return entry }
+        return selectedEarlierRequest.flatMap { $0.id == id ? $0 : nil }
     }
 
     /// The approval selected in the Session on screen, open and this node's to answer: what
     /// ⌥⌘Y and ⌥⌘N act on (P1). Questions are answered by their options, not these keys.
-    var selectedApproval: (session: FfiSession, room: String, reference: String)? {
-        guard let reference = selectedRequest, let s = shownSession, s.canDrive, s.open,
-              let room = roomOnScreen,
-              let r = (sessionEntries + [selectedEarlierRequest].compactMap { $0 })
-                .compactMap(\.request).first(where: { $0.reference == reference }),
+    var selectedApproval: (session: FfiSession, room: String, reference: String, occurrence: String)? {
+        guard let selected = selectedRequest, let occurrence = selected.occurrence,
+              let row = selectedMessage, selectedMessages.count == 1, selectedMessages.contains(row),
+              let entry = highlightedSessionEntry,
+              let r = entry.request,
+              r.reference == selected.reference, r.occurrence == occurrence,
+              let s = shownSession, s.canDrive, s.open, let room = roomOnScreen,
               r.state == nil, !r.isQuestion else { return nil }
-        return (s, room, reference)
+        return (s, room, r.reference, occurrence)
     }
 
     /// Approve (⌥⌘Y) or Reject (⌥⌘N) the selected approval, and say what came of it (P1).
     func answerSelected(approve: Bool) async {
         guard let a = selectedApproval else { return }
-        let action: DriveAction = approve ? .approve(reference: a.reference)
-            : .reject(reference: a.reference, why: nil)
+        let action: DriveAction = approve ? .approve(reference: a.reference, occurrence: a.occurrence)
+            : .reject(reference: a.reference, occurrence: a.occurrence, why: nil)
         // What came of it is this operation's outcome (P6): done, refused, or not known.
         let operation = approve ? "approve-request" : "reject-request"
         let attempt = begin(operation)

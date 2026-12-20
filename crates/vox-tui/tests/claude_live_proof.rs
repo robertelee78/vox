@@ -1196,7 +1196,7 @@ fn a_live_claude_session_is_followed_answered_and_interrupted_from_vox() {
     };
     println!("[proof] 1. the Session: {session}");
     let t0 = Instant::now();
-    let (approval_ref, followed) = loop {
+    let (approval_ref, approval_occurrence, followed) = loop {
         let (_, o, e) = session_read(&[&session, "--json"]);
         let lines: Vec<serde_json::Value> = o
             .lines()
@@ -1209,7 +1209,11 @@ fn a_live_claude_session_is_followed_answered_and_interrupted_from_vox() {
                 })
         });
         if let Some(p) = pending {
-            break (p["ref"].as_str().unwrap_or_default().to_owned(), o);
+            break (
+                p["ref"].as_str().unwrap_or_default().to_owned(),
+                p["occurrence"].as_str().unwrap_or_default().to_owned(),
+                o,
+            );
         }
         guard(&screen());
         assert!(
@@ -1232,7 +1236,8 @@ fn a_live_claude_session_is_followed_answered_and_interrupted_from_vox() {
     );
 
     // ---- 2. answered from the Session ----
-    let (ok, said, err) = session_read(&[&session, "--approve", &approval_ref]);
+    let (ok, said, err) =
+        session_read(&[&session, "--approve", &approval_ref, &approval_occurrence]);
     println!(
         "[proof] 2. --approve {approval_ref}: {}{}",
         said.trim(),

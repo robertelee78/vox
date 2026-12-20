@@ -1633,7 +1633,7 @@ fn a_computer(
         "PermissionRequest",
         serde_json::json!({ "tool_name": "Bash", "tool_input": deploy, "permission_suggestions": [] }),
     ));
-    let waiting_ref = until_shown(
+    let waiting_request = until_shown(
         watch,
         "the agent's step waiting, in the daemon's `vox room session`",
         || agent_session(d, room),
@@ -1641,12 +1641,15 @@ fn a_computer(
     )
     .iter()
     .find(|l| l["waiting"] == true)
-    .and_then(|l| l["ref"].as_str())
-    .unwrap_or_default()
-    .to_owned();
+    .cloned()
+    .expect("PRODUCT: the displayed pending request disappeared");
+    let waiting_ref = waiting_request["ref"].as_str().unwrap_or_default();
+    let waiting_occurrence = waiting_request["occurrence"].as_str().unwrap_or_default();
     // The agent's node refuses an answer until it has read the request's transcript to its end,
     // and says so: the program tries again, as a person would.
-    let approve = format!("approve-step {phone_room} {agent_fp} {AGENT_SESSION} {waiting_ref}");
+    let approve = format!(
+        "approve-step {phone_room} {agent_fp} {AGENT_SESSION} {waiting_ref} {waiting_occurrence}"
+    );
     let approved = until_shown(
         watch,
         "the agent's node taking the program's approval once it has read the request",
@@ -5745,7 +5748,8 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         &mut to_driver,
         &from_driver,
         &driver_seen,
-        &serde_json::json!({ "session": session, "act": "approve", "ref": waiting_ref }),
+        &serde_json::json!({ "session": session, "act": "approve", "ref": waiting_ref,
+            "occurrence": cli.iter().find(|l| l["waiting"] == true).map(|l| &l["occurrence"]) }),
     );
     eprintln!("approve {waiting_ref}: {approved:?}");
     assert!(
@@ -5826,6 +5830,23 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         }
         hook
     };
+    let request_occurrence = |reference: &str| {
+        let out = d
+            .command(&["room", "session", &room, session, "--json"])
+            .output()
+            .expect("APPARATUS: reading the exact request");
+        assert!(
+            out.status.success(),
+            "PRODUCT: reading a request failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|row| row["ref"] == reference && row["waiting"] == true)
+            .and_then(|row| row["occurrence"].as_str().map(str::to_owned))
+            .expect("PRODUCT: the displayed request has no occurrence")
+    };
     // (7) Reject, with the reason the model is given.
     let hook = request(
         "toolu_R",
@@ -5836,7 +5857,8 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         &mut to_driver,
         &from_driver,
         &driver_seen,
-        &serde_json::json!({ "session": session, "act": "reject", "ref": "toolu_R", "why": "not now" }),
+        &serde_json::json!({ "session": session, "act": "reject", "ref": "toolu_R",
+            "occurrence": request_occurrence("toolu_R"), "why": "not now" }),
     );
     eprintln!("reject toolu_R: {rejected:?}");
     assert!(
@@ -5869,7 +5891,7 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
         &from_driver,
         &driver_seen,
         &serde_json::json!({ "session": session, "act": "answer", "ref": "toolu_Q",
-            "answers": { "Which colour?": "Blue" } }),
+            "occurrence": request_occurrence("toolu_Q"), "answers": { "Which colour?": "Blue" } }),
     );
     eprintln!("answer toolu_Q: {answered:?}");
     assert!(

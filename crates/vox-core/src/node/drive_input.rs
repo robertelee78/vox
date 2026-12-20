@@ -119,7 +119,43 @@ pub async fn send(
     if request.operation.is_none() {
         request.operation = Some(operation_id().map_err(Unsent::Unreachable)?);
     }
-    send_checked(at, room, peer, &request, None).await
+    if request.action.request().is_some()
+        && (request.v != 2
+            || request
+                .action
+                .request()
+                .is_some_and(|(_, _, occurrence)| occurrence.is_empty()))
+    {
+        return Err(Unsent::Unreachable(
+            vox_agentcomms::drive::INCOMPATIBLE_DECISION.into(),
+        ));
+    }
+    let result = send_checked(at, room, peer, &request, None).await;
+    if request.action.request().is_some() {
+        match result {
+            Ok(mut answer) => {
+                if !answer.ok && answer.said.starts_with("drive protocol ") {
+                    answer.said = vox_agentcomms::drive::INCOMPATIBLE_DECISION.into();
+                }
+                return Ok(answer);
+            }
+            Err(Unsent::NoAnswer(_)) if !request.reconcile => {
+                // Read-only reconciliation, never a second delivery. A lost waiter, changed
+                // authority, or unavailable owner cannot establish consumption.
+                request.reconcile = true;
+                if let Ok(answer) = send_checked(at, room, peer, &request, None).await {
+                    if answer.ok {
+                        return Ok(answer);
+                    }
+                }
+                return Err(Unsent::NoAnswer(
+                    "consumption of this request occurrence is not established; inspect the origin before deciding again; Vox did not redeliver the decision".into(),
+                ));
+            }
+            other => return other,
+        }
+    }
+    result
 }
 
 /// Drive input bound to the caller's captured identity and saved room instance. Used for a

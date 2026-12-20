@@ -157,6 +157,7 @@ async fn request(
     selected: Option<(Digest32, [u8; 16])>,
 ) -> Result<PauseReport, Failure> {
     let request = vox_agentcomms::drive::Request {
+        reconcile: false,
         v: 1,
         session: String::new(),
         operation: None,

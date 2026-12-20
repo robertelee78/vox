@@ -1334,7 +1334,8 @@ private struct RoomTimelineView: View {
                                     && model.selectedMessage == item.id) {
                         clicked(item.id)
                     }
-                    .accessibilityIdentifier("entry-row-\(entry.id)")
+                    .accessibilityIdentifier(entry.request == nil
+                        ? "entry-row-\(entry.id)" : "request-row-\(entry.id)")
                     .reportsFrame(of: item.id)
                     .id(item.id)
             }
@@ -2081,8 +2082,8 @@ private struct RoomTimelineView: View {
         composing = true
     }
 
-    /// ↑/↓ on the timeline: the selection moves to the message before or after it, scrolled into
-    /// view; with none selected, ↑ takes the newest and ↓ the oldest.
+    /// ↑/↓ moves the highlighted timeline row and its exact request selection together,
+    /// scrolled into view; with none selected, ↑ takes the newest and ↓ the oldest.
     private func move(_ direction: MoveCommandDirection, _ scroller: ScrollViewProxy,
                       extending: Bool = false) -> Bool {
         // Every drawn row with an identity: a message, or a Session's entry or request (P14).
@@ -2137,8 +2138,10 @@ private struct RoomTimelineView: View {
         return true
     }
 
-    /// The messages in the timeline's order, oldest first.
-    private var messageIDs: [String] { model.timelineItems.compactMap { $0.message?.id } }
+    /// Selectable timeline rows, including Session requests, oldest first.
+    private var messageIDs: [String] {
+        model.timelineItems.filter { $0.message != nil || $0.entry != nil }.map(\.id)
+    }
 
     /// One message selected, alone: where a range starts.
     private func select(_ id: String) {
@@ -2192,11 +2195,14 @@ private struct RoomTimelineView: View {
         return true
     }
 
-    /// Scroll the request `reference`'s entry to the middle of the timeline, once it is drawn.
-    private func centre(_ reference: String?, _ scroller: ScrollViewProxy) {
-        guard let reference,
+    /// Centre the selected occurrence, or a notification's navigation-only reference.
+    private func centre(_ selected: NodeModel.SelectedRequest?, _ scroller: ScrollViewProxy) {
+        guard let selected,
               let entry = (model.sessionEntries + [model.selectedEarlierRequest].compactMap { $0 })
-                .first(where: { $0.request?.reference == reference }) else { return }
+                .first(where: {
+                    $0.request?.reference == selected.reference
+                        && (selected.occurrence == nil || $0.request?.occurrence == selected.occurrence)
+                }) else { return }
         withAnimation(Theme.motion(reduced: reduceMotion)) {
             scroller.scrollTo("entry-\(entry.id)", anchor: .center)
         }

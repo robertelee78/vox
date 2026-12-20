@@ -276,6 +276,7 @@ pub async fn show(
                     serde_json::json!({
                         "seq": l.seq, "kind": l.kind, "line": l.text, "ref": l.reference,
                         "waiting": l.waiting.is_some(),
+                        "occurrence": l.request.as_ref().map(|q| &q.occurrence),
                         "details": if details { Value::Object(d) } else { Value::Null },
                     })
                 );

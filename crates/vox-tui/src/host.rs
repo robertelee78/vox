@@ -3143,7 +3143,16 @@ impl Router {
             code: None,
             pause: None,
         };
-        if req.v != 1 {
+        if req.action.request().is_some()
+            && (req.v != 2
+                || req
+                    .action
+                    .request()
+                    .is_some_and(|(_, _, occurrence)| occurrence.is_empty()))
+        {
+            return refuse(vox_agentcomms::drive::INCOMPATIBLE_DECISION.into());
+        }
+        if req.v != req.action.version() || (req.reconcile && req.action.request().is_none()) {
             return refuse(format!(
                 "drive protocol {} is not one this vox speaks",
                 req.v
@@ -3385,10 +3394,19 @@ impl Router {
                 copy.insert("cmd".into(), serde_json::json!(crate::drive::slash(text).0));
                 copy.insert("text".into(), serde_json::json!(text));
             }
-            Action::Approve { r#ref }
-            | Action::Reject { r#ref, .. }
-            | Action::Answer { r#ref, .. } => {
+            Action::Approve { r#ref, occurrence }
+            | Action::Reject {
+                r#ref, occurrence, ..
+            }
+            | Action::Answer {
+                r#ref, occurrence, ..
+            } => {
                 copy.insert("ref".into(), serde_json::json!(r#ref));
+                copy.insert("occurrence".into(), serde_json::json!(occurrence));
+                copy.insert(
+                    "request_kind".into(),
+                    serde_json::json!(req.action.request().map(|r| r.0)),
+                );
             }
             Action::Interrupt | Action::Stop | Action::RoomPause { .. } => {}
             Action::File {
@@ -3407,11 +3425,15 @@ impl Router {
                 }
             }
         }
-        let bodies = vox_agentcomms::activity::split(
-            copy,
-            "text",
-            vox_core::node::content::MAX_TEXT_LEN - 512,
-        );
+        let bodies = if req.reconcile {
+            Vec::new()
+        } else {
+            vox_agentcomms::activity::split(
+                copy,
+                "text",
+                vox_core::node::content::MAX_TEXT_LEN - 512,
+            )
+        };
         if let Some((opening, instance)) = drive_opening {
             use vox_core::node::session_ingress::{DriveAdmission, OwnedAdmission};
             let drive = DriveAdmission {
@@ -3457,7 +3479,7 @@ impl Router {
                     }
                 }
             }
-        } else {
+        } else if !req.reconcile {
             sink.activity(node, &req.session, bodies, None).await;
         }
         let same_attachment = {
@@ -3619,6 +3641,17 @@ impl Router {
         } else {
             None
         };
+        // Session end/rebinding and request delivery share the lifecycle fence. Authority is
+        // rechecked below after any transcript wait, with no await before taking the waiter.
+        let _decision_lifecycle = if req.action.request().is_some() {
+            Some(
+                self.session_lifecycle(node, &req.session)
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
         let answer_current = |send: &mut dyn FnMut() -> crate::session_sink::Handed| {
             use crate::session_sink::Handed;
             // No await from this recheck to consuming the waiter. In particular a driver
@@ -3673,11 +3706,14 @@ impl Router {
         };
         let mut omp_uncertain = false;
         let outcome: Result<String, String> = match &req.action {
-            Action::Approve { r#ref } => handed(
+            Action::Approve { r#ref, occurrence } => handed(
                 sink.answer(
                     node,
                     &req.session,
                     r#ref,
+                    &info.channel_id,
+                    occurrence,
+                    req.reconcile,
                     (&by, &alias),
                     crate::session_sink::Given::Approve {
                         allow: true,
@@ -3687,11 +3723,18 @@ impl Router {
                 )
                 .await,
             ),
-            Action::Reject { r#ref, why } => handed(
+            Action::Reject {
+                r#ref,
+                occurrence,
+                why,
+            } => handed(
                 sink.answer(
                     node,
                     &req.session,
                     r#ref,
+                    &info.channel_id,
+                    occurrence,
+                    req.reconcile,
                     (&by, &alias),
                     crate::session_sink::Given::Approve {
                         allow: false,
@@ -3701,11 +3744,18 @@ impl Router {
                 )
                 .await,
             ),
-            Action::Answer { r#ref, answers } => handed(
+            Action::Answer {
+                r#ref,
+                occurrence,
+                answers,
+            } => handed(
                 sink.answer(
                     node,
                     &req.session,
                     r#ref,
+                    &info.channel_id,
+                    occurrence,
+                    req.reconcile,
                     (&by, &alias),
                     crate::session_sink::Given::Answer(answers.clone()),
                     &answer_current,
@@ -3757,6 +3807,17 @@ impl Router {
             }
             input => self.steer(node, &reg, input).await,
         };
+        drop(_decision_lifecycle);
+        if req.reconcile {
+            return Answer {
+                ok: outcome.is_ok(),
+                said: outcome.unwrap_or_else(|why| format!(
+                    "consumption of this request occurrence is not established ({why}); inspect the origin before deciding again"
+                )),
+                code: None,
+                pause: None,
+            };
+        }
         // Every drive's outcome, beside it (DR-6): what happened, or why it was not delivered.
         let mut result = serde_json::json!({
             "v": vox_agentcomms::activity::VERSION, "session": req.session,
@@ -3769,6 +3830,11 @@ impl Router {
         }
         if let Action::File { tag, .. } = &req.action {
             result["of"] = serde_json::json!(tag);
+        }
+        if let Some((kind, reference, occurrence)) = req.action.request() {
+            result["ref"] = serde_json::json!(reference);
+            result["occurrence"] = serde_json::json!(occurrence);
+            result["request_kind"] = serde_json::json!(kind);
         }
         let omp_text = reg.harness == "omp" && matches!(&req.action, Action::Text { .. });
         let uncertain = omp_text && omp_uncertain;

@@ -47,6 +47,11 @@ impl NotDelivered {
         match self {
             NotDelivered::Refused(why) => format!("not delivered to {label}: {why}"),
             NotDelivered::NotSent(why) => format!("not sent to {label}: {why}"),
+            NotDelivered::NoAnswer(why)
+                if why.starts_with("consumption of this request occurrence") =>
+            {
+                format!("{label}: {why}")
+            }
             NotDelivered::NoAnswer(_) => {
                 format!("no answer from {label}: it may or may not have been delivered")
             }
@@ -167,6 +172,7 @@ pub async fn send_file(
     .ok_or_else(|| NotDelivered::NotSent("the daemon did not serve it".into()))?;
     let tag = row.tag.clone();
     let request = Request {
+        reconcile: false,
         v: 1,
         session: session_id,
         operation: None,
@@ -266,7 +272,8 @@ async fn deliver(
     // Whether this node may drive it is the session's node's to say, from its own keyring
     // (DR-2): it is asked, never assumed.
     let request = Request {
-        v: 1,
+        reconcile: false,
+        v: action.version(),
         session: id,
         operation: None,
         action,

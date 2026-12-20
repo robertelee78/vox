@@ -258,12 +258,12 @@ struct RequestView: View {
 
     private var approval: some View {
         HStack(spacing: Space.s8 * scale) {
-            Button("Approve") { act(.approve(reference: request.reference)) }
+            Button("Approve") { act(.approve(reference: request.reference, occurrence: request.occurrence)) }
                 .accessibilityIdentifier("request-approve-\(request.reference)")
                 .accessibilityLabel(about.isEmpty ? "Approve" : "Approve: \(about)")
             Button("Reject") {
                 let reason = why.trimmingCharacters(in: .whitespacesAndNewlines)
-                act(.reject(reference: request.reference, why: reason.isEmpty ? nil : reason))
+                act(.reject(reference: request.reference, occurrence: request.occurrence, why: reason.isEmpty ? nil : reason))
             }
             .accessibilityIdentifier("request-reject-\(request.reference)")
             .accessibilityLabel(about.isEmpty ? "Reject" : "Reject: \(about)")
@@ -319,7 +319,7 @@ struct RequestView: View {
             guard let a = chosen[i] else { return }
             answers[q.text] = a
         }
-        act(.answer(reference: request.reference, answers: answers))
+        act(.answer(reference: request.reference, occurrence: request.occurrence, answers: answers))
     }
 
     private func act(_ action: DriveAction) {
