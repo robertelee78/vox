@@ -242,6 +242,8 @@ pub(crate) async fn serve(
             )
             .serving(snapshot)
             .recovering_under(recovery);
+            #[cfg(feature = "authority-candidate")]
+            let source=source.for_query(&asked.query);
             let mut io = transport::Transport::new(job);
             let answered = server::answer(
                 &source,

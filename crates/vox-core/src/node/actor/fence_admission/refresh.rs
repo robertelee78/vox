@@ -212,7 +212,10 @@ impl Sweep {
                 .map_err(|_| Error::AtRestLocked)?;
             let mut room = self.room.blocking_lock();
             self.check(&room)?;
-            if !self.local.evidence.reads(&author) || !eligible(&room, &self.store, &author)? {
+            if room.me() == room.genesis().creator_pubkey().fingerprint()
+                || !self.local.evidence.reads(&author)
+                || !eligible(&room, &self.store, &author)?
+            {
                 return Ok(false);
             }
             if room.current_read(&self.store, &author, now)?.is_some() {
@@ -235,6 +238,22 @@ impl Sweep {
                 && read.control_effects_complete(&head.id(), head.root.leaves)?
             {
                 return Ok(false);
+            }
+            // Keep an already functioning, fully caught-up participant on
+            // the ordinary path for a short extension. A first missing grant
+            // is not a previously working read path.
+            if let Some((held, _)) = read.history_held_through(&author) {
+                if head.root.leaves.saturating_sub(held)
+                    <= crate::log::history::MAX_PAGE_ENTRIES as u64
+                    && read.control_sources_complete(&head.id(), held)?
+                    && read.control_effects_complete(&head.id(), held)?
+                    && room.has_sender_key(&author)
+                    && room.may_read(&self.store, &author, &room.me())?
+                    && read.parked_before(&author)?.is_none()
+                    && read.service_deadline_active()?.is_none()
+                {
+                    return Ok(false);
+                }
             }
             room.fence_load(&self.store, subject)?.ok_or_else(refused)?
         };

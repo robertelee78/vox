@@ -200,15 +200,18 @@ impl Read<'_> {
             Err(e) => Err(e),
         }
     }
-    pub(crate) fn service_deadline(&self) -> Result<u64> {
+    pub(crate) fn service_deadline_active(&self) -> Result<Option<u64>> {
         let Some(bytes) = self.fence_record(&slot(7, self.channel()), MAX_RECORD)? else {
-            return Ok(0);
+            return Ok(None);
         };
         let mut d = Decoder::new(&bytes);
         if d.array()? != 9 || d.uint()? != 1 {
             return Err(invalid());
         }
-        Ok(d.uint()?)
+        Ok(Some(d.uint()?))
+    }
+    pub(crate) fn service_deadline(&self) -> Result<u64> {
+        Ok(self.service_deadline_active()?.unwrap_or_default())
     }
 
     pub(crate) fn current_service(
@@ -579,9 +582,13 @@ impl Witness {
     }
 }
 
-fn parked(input: &impl Records, author: &Digest32) -> Result<Option<u64>> {
+fn parked(input: &impl Access, author: &Digest32) -> Result<Option<u64>> {
     if let Some(w) = Witness::load(input, author)? {
-        return Ok(Some(w.first_live));
+        let latest = input.target(author)?.map_or(0, |h| h.root.leaves);
+        return Ok(Some(
+            w.first_live
+                .max(latest.saturating_sub(MAX_PAGE_ENTRIES as u64 - 1)),
+        ));
     }
     input
         .record(&slot(9, author), 8)?
@@ -977,16 +984,21 @@ impl ChannelState {
         while let Some((author, _)) = read.history_author_after(after)? {
             after = Some(author);
             if let Some(w) = Witness::load(&read, &author)? {
-                if !read.history_control_ready(&author, LogScope::Public)? {
-                    return Ok(false);
+                // A proven splitter can never complete the withheld branch.
+                // Its permanent ordinary exclusion supersedes the read shortcut.
+                if !self.dag.is_frozen(&author) {
+                    if !read.history_control_ready(&author, LogScope::Public)? {
+                        return Ok(false);
+                    }
+                    let Some(head) = read.target(&author)? else {
+                        return Ok(false);
+                    };
+                    if !read.control_sources_complete(&head.id(), head.root.leaves)? {
+                        return Ok(false);
+                    }
                 }
-                let Some(head) = read.target(&author)? else {
-                    return Ok(false);
-                };
-                if !read.control_sources_complete(&head.id(), head.root.leaves)? {
-                    return Ok(false);
-                }
-                settled.push((author, w));
+                let first = read.parked_before(&author)?.unwrap_or(w.first_live);
+                settled.push((author, w, first));
             }
         }
         drop(read);
@@ -998,7 +1010,7 @@ impl ChannelState {
                 }
                 Ok(())
             })?;
-            for (author, w) in &settled {
+            for (author, w, first) in &settled {
                 for (at, _) in &w.controls {
                     if at.author == *author {
                         write.fence_replace(slot(6, &at.hash), None)?;
@@ -1007,7 +1019,7 @@ impl ChannelState {
                 write.fence_replace(slot(5, author), None)?;
                 write.fence_replace(slot(4, author), None)?;
                 // A complete control walk does not settle missing bodies.
-                write.fence_replace(slot(9, author), Some(&w.first_live.to_be_bytes()))?;
+                write.fence_replace(slot(9, author), Some(&first.to_be_bytes()))?;
                 write.change_access(&key, &next, *author)?;
             }
             write.fence_replace(service, None)

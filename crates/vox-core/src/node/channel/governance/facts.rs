@@ -1569,9 +1569,12 @@ impl<'a, 'store> Write<'a, 'store> {
                     Some(log),
                 )?;
             }
-            if self.get(Table::Complete, &hash_key(&hash))?.is_some()
-                && self.get(Table::Pending, &hash_key(&hash))?.is_none()
-            {
+            // A current reader can already display a post whose ordinary
+            // prefix is incomplete. A verified fork is enough to retract
+            // that author's affected post; it never establishes eligibility.
+            let complete = self.get(Table::Complete, &hash_key(&hash))?.is_some()
+                && self.get(Table::Pending, &hash_key(&hash))?.is_none();
+            if complete || !self.fork_safe(&entry)? {
                 self.queue_eligibility(&hash, log)?;
             } else if self.get(Table::Pending, &hash_key(&hash))?.is_none() {
                 self.enqueue(&hash, log, super::is_control(&entry))?;

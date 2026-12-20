@@ -919,11 +919,12 @@ impl StatusReport {
                     q(&b32_encode(&w.author)), q(w.kind), w.range.0, w.range.1)
             }));
             #[cfg(feature = "authority-candidate")]
-            let evidence = format!("\"room_evidence\":{},\"older_messages_not_loaded\":{},", q(&format!("{}; {}", r.fence_progress, r.fence_transfers)),r.older_messages_not_loaded);
+            let evidence = format!("\"room_evidence\":{},", q(&format!("{}; {}", r.fence_progress, r.fence_transfers)));
             #[cfg(not(feature = "authority-candidate"))]
             let evidence = "";
             format!(
-                "{{{evidence}\"id\":{},\"name\":{},\"epoch\":{},\"last_sync_ms\":{},\"not_receiving\":{},\"retention\":{},\"step_retention\":{},\"key_generations\":{},\"received_key_generations\":{},\"key_packages_pending\":{},\"key_packages_waiting_on_authority\":{},\"trust_applying\":{},\"governance_revision\":{},\"render_backfill_pending\":{},\"frozen\":[{}],\"refused_below_checkpoint\":{},\"entries\":{},\"log_entries\":{},\"own_feed_through\":{},\"history_waits\":[{}],\"members\":[{}]}}",
+                "{{{evidence}\"older_messages_not_loaded\":{},\"id\":{},\"name\":{},\"epoch\":{},\"last_sync_ms\":{},\"not_receiving\":{},\"retention\":{},\"step_retention\":{},\"key_generations\":{},\"received_key_generations\":{},\"key_packages_pending\":{},\"key_packages_waiting_on_authority\":{},\"trust_applying\":{},\"governance_revision\":{},\"render_backfill_pending\":{},\"frozen\":[{}],\"refused_below_checkpoint\":{},\"entries\":{},\"log_entries\":{},\"own_feed_through\":{},\"history_waits\":[{}],\"members\":[{}]}}",
+                r.older_messages_not_loaded,
                 q(&b32_encode(&r.id)),
                 q(&r.name),
                 r.epoch,

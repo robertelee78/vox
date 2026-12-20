@@ -67,9 +67,23 @@ fn range(
         return Ok(value);
     }
     if selected.leaves == 1 {
-        let (source, entry) = read
-            .history_validated_header(&head.binding.author, selected.start)?
-            .ok_or(pending("Pending: original source inclusion leaf missing"))?;
+        let (source, entry) =
+            match read.history_validated_header(&head.binding.author, selected.start)? {
+                Some(source) => source,
+                None => {
+                    let included = match read.history_inclusion_receipt(
+                        &head.id(),
+                        &head.binding.author,
+                        selected.start,
+                    )? {
+                        Some(exact) => exact,
+                        None => read
+                            .history_included_header(&head.binding.author, selected.start)?
+                            .ok_or(pending("Pending: original source inclusion leaf missing"))?,
+                    };
+                    (included.head_id(), included.header().entry().clone())
+                }
+            };
         if source != head.id() && !read.history_head_committed(&source, head.binding)? {
             return Err(pending(
                 "Pending: original inclusion leaf branch unavailable",
@@ -87,9 +101,9 @@ fn range(
             _ => Err(pending("Pending: original inclusion leaf context missing")),
         };
     }
-    // A missing aligned block would require an archive walk. Only the right-edge
-    // partial subtree is reconstructed from already committed smaller blocks.
-    if selected.leaves.is_power_of_two() {
+    // Adjacent leaves of a just-advanced head can precede publication
+    // of their parent block. Rebuild only a bounded pair; never scan an archive.
+    if selected.leaves.is_power_of_two() && selected.leaves > 2 {
         return Err(pending("Pending: original source inclusion block missing"));
     }
     let left_size = split(selected.leaves)?;
@@ -838,6 +852,19 @@ pub(crate) fn original_consistency(
     current: &SignedHead,
     support: &mut Artifact,
 ) -> Result<ConsistencyProof> {
+    consistency_with_sources(read, old, current, support, None)
+}
+
+/// The new envelope can arrive before the ordinary verifier has stored its
+/// terminal leaves. Reuse its exact inclusion path as reconstruction input.
+/// The caller still verifies the entire consistency proof against both roots.
+pub(crate) fn consistency_with_sources(
+    read: &Read<'_>,
+    old: crate::log::history::HeadTarget,
+    current: &SignedHead,
+    support: &mut Artifact,
+    sources: Option<&Artifact>,
+) -> Result<ConsistencyProof> {
     if old.binding != current.binding || old.root.leaves > current.root.leaves {
         return Err(pending(
             "Unusable: sender administrative branches are incomparable",
@@ -848,9 +875,40 @@ pub(crate) fn original_consistency(
     if old.root.leaves.is_power_of_two() && old.root.leaves < current.root.leaves {
         keep_context(read, &mut support.contexts, old.root.frontier)?;
     }
+    let mut supplied = BTreeMap::new();
+    if let Some(artifact) = sources {
+        let id = current.id();
+        for source in artifact.sources.values().filter(|source| source.head == id) {
+            let seq = source.entry.skeleton.seq;
+            for (at, descriptor) in inclusion_ranges(seq, current.root.leaves)?
+                .into_iter()
+                .zip(&source.inclusion.siblings)
+            {
+                supplied.insert((at.start, at.leaves), *descriptor);
+            }
+            if let HistoryStep::Complete((leaf, context)) = leaf_descriptor(
+                current.binding,
+                &source.entry,
+                artifact,
+                &mut WorkBudget::default(),
+            )? {
+                support.contexts.insert(context.hash(), context);
+                supplied.insert((seq, 1), leaf);
+            }
+        }
+    }
     let mut nodes = Vec::new();
     for selected in consistency_ranges(old.root.leaves, current.root.leaves)? {
-        let value = range(read, current, selected, &mut support.contexts, &mut 0)?;
+        let value = match supplied.get(&(selected.start, selected.leaves)) {
+            Some(value) => *value,
+            None => range(read, current, selected, &mut support.contexts, &mut 0)?,
+        };
+        if let Some(ctx) = sources.and_then(|a| a.contexts.get(&value.frontier)) {
+            support
+                .contexts
+                .entry(value.frontier)
+                .or_insert_with(|| ctx.clone());
+        }
         keep_context(read, &mut support.contexts, value.frontier)?;
         nodes.push(value);
     }

@@ -1042,9 +1042,8 @@ impl ChannelState {
         Ok(())
     }
 
-    /// Scheduling revision for this recipient only. Content iteration and another
-    /// author's consent are not refresh triggers. All exact endpoints are rechecked
-    /// independently before a completed statement can be published.
+    /// Refresh the sender frontier when its controls change, including a grant
+    /// to somebody else. Ordinary posts do not change the control count.
     pub(crate) fn sender_publication_revision(
         &self,
         store: &Store,
@@ -1055,7 +1054,17 @@ impl ChannelState {
         let view = self.checked_governance(store, now.get())?;
         let facts = view.authority_facts();
         let mut e = Encoder::new();
-        e.array(13).uint(self.epoch).uint(self.sender.chain_id());
+        let read = self.history_read(store)?;
+        let own = read
+            .sparse_author(&self.me(), LogScope::Public)?
+            .and_then(|a| a.committed)
+            .map(|id| read.history_head(&id))
+            .transpose()?
+            .flatten();
+        e.array(14)
+            .uint(self.epoch)
+            .uint(self.sender.chain_id())
+            .uint(own.map_or(0, |head| head.root.controls));
         for (table, key) in [
             (Table::Consent, pair(&self.me(), recipient)),
             (Table::EverRevoked, pair(&self.me(), recipient)),

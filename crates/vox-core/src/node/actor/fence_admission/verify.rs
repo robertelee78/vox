@@ -276,8 +276,15 @@ impl Admission {
             statement.head.head.root.controls,
         )];
         for boundary in &endpoints {
-            let (head, _) =
-                self.adoption_head(boundary, &chosen.artifact, &chosen.branches, false)?;
+            // A newer issuer endpoint supplied by this sender was proved
+            // against the chosen base above. Its original is in that envelope,
+            // not necessarily in the older administrative file.
+            let (artifact, receipts) = if chosen.artifact.heads.contains_key(&boundary.head.id()) {
+                (&chosen.artifact, chosen.branches.as_slice())
+            } else {
+                (&original.artifact().evidence, original.branches())
+            };
+            let (head, _) = self.adoption_head(boundary, artifact, receipts, false)?;
             heads.push((
                 boundary.head.binding.author,
                 head,
@@ -476,8 +483,10 @@ impl Admission {
                     .heads
                     .get(&required.head.id())
                     .ok_or_else(refused)?;
-                if !Self::has_branch(original.branches(), target, head) {
-                    self.branch(target, head)?;
+                if !Self::has_branch(original.branches(), target, head)
+                    && !self.both_accepted(target, head)?
+                {
+                    self.branch_with_sources(target, head, Some(&original.artifact().evidence))?;
                 }
                 if required.head.root.controls != target.head.root.controls
                     && !original.covers_pair_suffix(target, required)
@@ -494,7 +503,11 @@ impl Admission {
                 if !Self::has_branch(&branches, required, head)
                     && !Self::has_branch(original.branches(), required, head)
                 {
-                    branches.push(self.branch(required, head)?);
+                    branches.push(self.branch_with_sources(
+                        required,
+                        head,
+                        Some(&chosen.artifact),
+                    )?);
                 }
             }
         }
@@ -525,8 +538,10 @@ impl Admission {
             return Err(Error::Profile("Unusable: conflicting exact signed head"));
         }
         let controls = if current.root.leaves > boundary.head.root.leaves {
-            if !Self::has_branch(receipts, boundary, &current) {
-                self.branch(boundary, &current)?;
+            if !Self::has_branch(receipts, boundary, &current)
+                && !self.both_accepted(boundary, &current)?
+            {
+                self.branch_with_sources(boundary, &current, Some(artifact))?;
             }
             if current.root.controls != boundary.head.root.controls {
                 self.adoption_suffix(boundary, &current, sender)?
@@ -544,7 +559,7 @@ impl Admission {
                 .get(&boundary.head.id())
                 .ok_or_else(refused)?;
             if !Self::has_branch(receipts, &prefix, later) {
-                self.branch(&prefix, later)?;
+                self.branch_with_sources(&prefix, later, Some(artifact))?;
             }
             Vec::new()
         };
@@ -852,7 +867,9 @@ impl Admission {
                         return Err(refused());
                     }
                     let head = artifact.heads.get(&later.head.id()).ok_or_else(refused)?;
-                    self.branch(earlier, head)?;
+                    if !self.both_accepted(earlier, head)? {
+                        self.branch_with_sources(earlier, head, Some(&artifact))?;
+                    }
                 }
             }
         }
@@ -1038,20 +1055,55 @@ impl Admission {
         Ok(true)
     }
 
+    // Committed heads share the verified consistency chain. The local proof
+    // cache need not also retain every intermediate range of that chain.
+    fn both_accepted(&self, earlier: &Boundary, head: &SignedHead) -> Result<bool> {
+        let room = self.room.blocking_lock();
+        let read = room.history_read(&self.store)?;
+        Ok(earlier.head.binding == head.binding
+            && earlier.head.root.leaves < head.root.leaves
+            && read.history_head_accepted(&earlier.head.id(), head.binding)?
+            && read.history_head_accepted(&head.id(), head.binding)?
+            && !room.history_author_frozen(&head.binding.author))
+    }
+
     /// Verify an exact old prefix using only the ordinary indexed consistency
     /// path. A larger sequence number alone cannot displace a held generation.
     fn branch(&self, old: &Boundary, current: &SignedHead) -> Result<ConsistentPrefix> {
+        self.branch_with_sources(old, current, None)
+    }
+
+    fn branch_with_sources(
+        &self,
+        old: &Boundary,
+        current: &SignedHead,
+        sources: Option<&Artifact>,
+    ) -> Result<ConsistentPrefix> {
         let mut support = Artifact::default();
         let (key, proof) = {
             let room = self.room.blocking_lock();
             let key = room
                 .history_author_key(&old.head.binding.author)
                 .ok_or_else(refused)?;
-            let proof = candidate::original_consistency(
-                &room.history_read(&self.store)?,
+            let read = room.history_read(&self.store)?;
+            if let Some(receipt) = read.history_prefix_receipt(
+                &current.id(),
+                &old.head.binding.author,
+                old.head.root.leaves,
+            )? {
+                if receipt.prefix() == old.head.root
+                    && receipt.root() == current.root
+                    && receipt.binding() == old.head.binding
+                {
+                    return Ok(receipt);
+                }
+            }
+            let proof = candidate::consistency_with_sources(
+                &read,
                 old.head,
                 current,
                 &mut support,
+                sources,
             )?;
             (key, proof)
         };
@@ -1127,15 +1179,10 @@ impl Admission {
                 .heads
                 .get(&statement.head.head.id())
                 .ok_or_else(refused)?;
-            let accepted = {
-                let room = self.room.blocking_lock();
-                let read = room.history_read(&self.store)?;
-                read.history_head_accepted(&earlier.head.head.id(), head.binding)?
-                    && read.history_head_accepted(&head.id(), head.binding)?
-                    && !room.history_author_frozen(&sender)
-            };
-            if !accepted && !Self::has_branch(original.branches(), &earlier.head, head) {
-                self.branch(&earlier.head, head)?;
+            if !self.both_accepted(&earlier.head, head)?
+                && !Self::has_branch(original.branches(), &earlier.head, head)
+            {
+                self.branch_with_sources(&earlier.head, head, Some(&original.artifact().evidence))?;
             }
         }
         let (settled, creator) = {

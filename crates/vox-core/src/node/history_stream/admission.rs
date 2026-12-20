@@ -836,6 +836,10 @@ pub(super) fn promote_head(
     if conflict {
         return Err(invalid("conflicting authenticated heads retained"));
     }
+    // An envelope may have arrived before the exact branch it needs. Wake
+    // only admissions actually awaiting a history proof, not every discovery.
+    #[cfg(feature = "authority-candidate")]
+    super::fence::branch_ready(room.me(), signed.binding.room);
     // Staging evidence for the ADR-053 P acts: which head of which author this node committed.
     #[cfg(feature = "test-knobs")]
     eprintln!(

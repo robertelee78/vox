@@ -4090,6 +4090,31 @@ async fn ask(c: &Connection) -> Result<()> {
             // A parked connection keeps no request marked: another connection may ask it.
             continued = None;
             drop(c.frontier.take_partial((c.room, c.peer, c.conn.serial())));
+            #[cfg(feature = "authority-candidate")]
+            {
+                // A history refusal waits for a new Have, but the very
+                // evidence that restores service travels separately. Keep
+                // the original wait alive (including its local release edge)
+                // while processing only the evidence stream's own news.
+                let resumed = c.until_news();
+                tokio::pin!(resumed);
+                loop {
+                    fence_news.borrow_and_update();
+                    if current(c, &cell)?.is_member(&c.peer) {
+                        match super::fence::turn(c, &mut fence).await {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(error) => fence.defer(c, &error).await,
+                        }
+                    }
+                    tokio::select! {
+                        biased;
+                        result=&mut resumed=>{result?;break;}
+                        changed=fence_news.changed()=>if changed.is_err(){return Ok(());},
+                        ()=fence.ready()=>{}
+                    }
+                }
+            }
         }
         c.until_news().await?;
         let before = c.news();

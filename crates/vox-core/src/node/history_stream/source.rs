@@ -99,6 +99,8 @@ pub(super) struct Source {
     current_basis: Arc<std::sync::Mutex<Option<Option<Digest32>>>>,
     #[cfg(feature = "authority-candidate")]
     current_deadline: Arc<std::sync::Mutex<Option<u64>>>,
+    #[cfg(feature = "authority-candidate")]
+    inventory_ack: bool,
     /// What admitted a returning author's own-history recovery on this answer
     /// (`Node::start_bounded_inbound`): `None` when nothing did. Held at every write
     /// ([`Self::still_admitted`]).
@@ -137,6 +139,8 @@ impl Source {
             current_basis: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(feature = "authority-candidate")]
             current_deadline: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "authority-candidate")]
+            inventory_ack: false,
             recovery: None,
         }
     }
@@ -197,18 +201,29 @@ impl Source {
         Ok(())
     }
 
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn for_query(mut self, query: &super::Query) -> Self {
+        // Have receives an inventory and answers only Hello/Done. It never
+        // returns a receipt, key, proof, or room data. Refusing the new head
+        // while waiting for that head's proof deadlocks both peers.
+        self.inventory_ack = matches!(query, super::Query::Have);
+        self
+    }
+
     /// The access a served read requires, decided on the room's published snapshot; the
     /// peer's applied removal is read in the store, as the room-locked check read it.
     fn snapshot_access(&self, snapshot: &RoomSnapshot) -> Result<()> {
         #[cfg(feature = "authority-candidate")]
-        self.bind_current_basis(&snapshot.room())?;
+        if !self.inventory_ack {
+            self.bind_current_basis(&snapshot.room())?;
+        }
         if !self.snapshot_admits(snapshot)
             || snapshot.peer_removal_applied(&self.store, &self.peer)?
         {
             return Err(Error::Unreachable("history room access changed"));
         }
         #[cfg(feature = "authority-candidate")]
-        {
+        if !self.inventory_ack {
             let (eligibility, deadline) = snapshot.with(|room| {
                 let read = room.history_read(&self.store)?;
                 Ok((
@@ -1199,7 +1214,7 @@ impl Source {
             return Err(Error::Unreachable("history room access changed"));
         }
         #[cfg(feature = "authority-candidate")]
-        {
+        if !self.inventory_ack {
             self.check_current_basis(&snapshot.room())?;
             self.check_current_deadline(now)?;
         }

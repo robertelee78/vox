@@ -1337,14 +1337,17 @@ pub(super) fn advance_eligibility(
         if writer.get(Table::EligibilityPending, &hash_key(&hash))? != Some(log) {
             return Err(Error::MalformedAtRest("eligibility queue binding"));
         }
-        let Some(serial) = writer.get(Table::Complete, &hash_key(&hash))? else {
-            writer.finish_eligibility(&hash, log)?;
-            return Ok(true);
-        };
         let entry = writer.entry(log)?;
         if entry.entry_hash() != hash {
             return Err(Error::MalformedAtRest("eligibility source binding"));
         }
+        let Some(serial) = writer.get(Table::Complete, &hash_key(&hash))? else {
+            if !writer.fork_safe(&entry)? {
+                decided.push((hash, false));
+            }
+            writer.finish_eligibility(&hash, log)?;
+            return Ok(true);
+        };
         (
             log,
             serial,
@@ -1356,6 +1359,9 @@ pub(super) fn advance_eligibility(
     if writer.get(Table::Pending, &hash_key(&hash))?.is_some()
         || writer.get(Table::Incomplete, &hash_key(&hash))?.is_some()
     {
+        if !writer.fork_safe(&writer.entry(log)?)? {
+            decided.push((hash, false));
+        }
         writer.finish_eligibility(&hash, log)?;
         writer.clear_cursor(Cursor::Eligibility)?;
         return Ok(true);
