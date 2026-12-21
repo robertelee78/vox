@@ -584,7 +584,7 @@ pub fn lines(rows: &[SessionRow], label: &str, names: &dyn Names) -> Vec<Line> {
                 }
             }
             // Drawn on its call's line.
-            "tool-done" | "omp-message-update" | "resolved" => continue,
+            "turn-start" | "tool-done" | "omp-message-update" | "resolved" => continue,
             "reply" => {
                 let text = if b.fields.get("omp").and_then(Value::as_bool) == Some(true) {
                     done.get(b.reference())

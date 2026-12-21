@@ -21,6 +21,9 @@ use crate::transport::framing::{read_frame, write_frame};
 use crate::transport::quic::VoxConnection;
 use crate::transport::streams::{open_typed, StreamKind};
 
+#[cfg(feature = "authority-candidate")]
+pub(crate) mod current;
+
 const DOMAIN: &[u8] = b"vox/private-session/v1";
 const COMPACT_DOMAIN: &[u8] = b"vox/private-session/v3";
 pub(crate) const MAX_RECORD: usize = 96 * 1024;
@@ -213,6 +216,14 @@ pub(crate) enum Query {
     LiveTail {
         through: Cursor,
     },
+    /// An origin's signed, recipient-specific current selection. It neither
+    /// advances the live cursor nor acknowledges an omitted archive interval.
+    #[cfg(feature = "authority-candidate")]
+    Current {
+        through: Cursor,
+        nonce: [u8; 16],
+        resume: Vec<u8>,
+    },
     ArchiveInventory {
         lo: u64,
         hi: u64,
@@ -226,7 +237,10 @@ pub(crate) enum Query {
 }
 impl Query {
     pub(crate) fn archive(&self) -> bool {
-        !matches!(self, Self::LiveTail { .. })
+        matches!(
+            self,
+            Self::ArchiveInventory { .. } | Self::ArchiveRecords { .. }
+        )
     }
     fn validate(&self) -> Result<()> {
         let interval = |lo: u64, hi: u64| {
@@ -237,6 +251,15 @@ impl Query {
             }
         };
         match self {
+            #[cfg(feature = "authority-candidate")]
+            Self::Current {
+                through, resume, ..
+            } => {
+                if through.after == 0 || resume.len() > current::MAX_TOKEN {
+                    return Err(Error::MalformedBundle("current Session request"));
+                }
+                Ok(())
+            }
             Self::LiveTail { through } => {
                 if through.after == 0 {
                     return Err(Error::MalformedBundle("private live anchor"));
@@ -269,6 +292,19 @@ impl Query {
     }
     fn put(&self, e: &mut Encoder) {
         match self {
+            #[cfg(feature = "authority-candidate")]
+            Self::Current {
+                through,
+                nonce,
+                resume,
+            } => {
+                e.array(5)
+                    .uint(4)
+                    .bytes(&through.incarnation)
+                    .uint(through.after)
+                    .bytes(nonce)
+                    .bytes(resume);
+            }
             Self::LiveTail { through } => {
                 e.array(3)
                     .uint(0)
@@ -291,6 +327,18 @@ impl Query {
                     incarnation: digest(d)?,
                     after: d.uint()?,
                 },
+            },
+            #[cfg(feature = "authority-candidate")]
+            (5, 4) => Self::Current {
+                through: Cursor {
+                    incarnation: digest(d)?,
+                    after: d.uint()?,
+                },
+                nonce: d
+                    .bytes()?
+                    .try_into()
+                    .map_err(|_| Error::MalformedBundle("current Session challenge"))?,
+                resume: d.bytes()?.to_vec(),
             },
             (4, 2) => Self::ArchiveInventory {
                 lo: d.uint()?,
@@ -329,6 +377,8 @@ pub(crate) struct Page {
     pub records: Vec<Vec<u8>>,
     pub positions: Vec<u64>,
     pub hints: Vec<Locator>,
+    #[cfg(feature = "authority-candidate")]
+    pub current: Option<current::View>,
     /// What the records it carries may not outlive, as the serving node reckoned it when it
     /// prepared the page (ADR-056 D-5): no byte of it is written once past it, and the peer's
     /// next ask prepares it again. `None` for a page with no records.
@@ -624,9 +674,16 @@ pub(crate) async fn answer(
     answer_held(&page).await;
     let _charge = page.charge;
     let mut e = Encoder::new();
-    e.array(6)
-        .uint(2)
-        .bytes(&page.cursor.incarnation)
+    #[cfg(feature = "authority-candidate")]
+    if let Some(view) = &page.current {
+        e.array(7).uint(3);
+        view.put(&mut e)?;
+    } else {
+        e.array(6).uint(2);
+    }
+    #[cfg(not(feature = "authority-candidate"))]
+    e.array(6).uint(2);
+    e.bytes(&page.cursor.incarnation)
         .uint(page.cursor.after)
         .uint(u64::from(page.more))
         .array(page.records.len());
@@ -667,7 +724,18 @@ pub(crate) async fn pull(conn: &VoxConnection, ask: &Ask) -> Result<Vec<u8>> {
 /// it and for its later room/store application.
 pub(crate) fn read_page(ask: Ask, bytes: &[u8], charge: BufferCharge) -> Result<Page> {
     let mut d = Decoder::new(bytes);
-    if d.array()? != 6 || d.uint()? != 2 {
+    let shape = (d.array()?, d.uint()?);
+    #[cfg(feature = "authority-candidate")]
+    let current = match (&ask.query, shape) {
+        (Query::Current { .. }, (7, 3)) => Some(current::View::read(&mut d)?),
+        (Query::Current { .. }, _) => {
+            return Err(Error::MalformedBundle("missing current Session view"))
+        }
+        (_, (6, 2)) => None,
+        _ => return Err(Error::MalformedBundle("private Session answer version")),
+    };
+    #[cfg(not(feature = "authority-candidate"))]
+    if shape != (6, 2) {
         return Err(Error::MalformedBundle("private Session answer version"));
     }
     let cursor = Cursor {
@@ -702,6 +770,22 @@ pub(crate) fn read_page(ask: Ask, bytes: &[u8], charge: BufferCharge) -> Result<
         return Err(Error::MalformedBundle("private history donor changed"));
     }
     match &ask.query {
+        #[cfg(feature = "authority-candidate")]
+        Query::Current {
+            through, resume, ..
+        } => {
+            let v = current
+                .as_ref()
+                .ok_or(Error::MalformedBundle("missing current Session view"))?;
+            if cursor != *through
+                || !hints.is_empty()
+                || more == v.next.is_empty()
+                || (more && *resume == v.next)
+                || positions.iter().any(|id| *id == 0 || *id > through.after)
+            {
+                return Err(Error::MalformedBundle("current Session page binding"));
+            }
+        }
         Query::LiveTail { through } => {
             // Either the anchored window (the cursor is the anchor asked for) or the donor's
             // no-result answer, which echoes the reader's own cursor and carries nothing.
@@ -753,6 +837,8 @@ pub(crate) fn read_page(ask: Ask, bytes: &[u8], charge: BufferCharge) -> Result<
     Ok(Page {
         revision: ask.revision,
         removal_generation: None,
+        #[cfg(feature = "authority-candidate")]
+        current,
         query: ask.query,
         cursor,
         more,

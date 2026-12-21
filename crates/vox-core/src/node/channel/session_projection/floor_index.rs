@@ -138,6 +138,37 @@ pub(in crate::node::channel) fn floor(
         .map(|bytes| boundary(&bytes))
         .transpose()
 }
+/// The self-generation locator must point to the exact same descriptor as its floor.
+#[cfg(feature = "authority-candidate")]
+pub(in crate::node::channel) fn self_indexed(
+    transaction: Transaction<'_, '_>,
+    sek: &Sek,
+    room: &Digest32,
+    key: &SessionFloorKey,
+) -> Result<bool> {
+    if key.0 != key.1 {
+        return Ok(false);
+    }
+    let self_key = generation_key(&key.0, (key.2, key.3));
+    let floor_key = floor_key(key);
+    let (floor, own) = match transaction {
+        Transaction::Snapshot(snapshot) => {
+            let Some(read) = Read::existing(snapshot, sek, room)? else {
+                return Ok(false);
+            };
+            (
+                read.find(Tree::Floors, &floor_key)?,
+                read.find(Tree::FloorSelf, &self_key)?,
+            )
+        }
+        Transaction::Batch(batch) => (
+            storage::find_in(batch, sek, room, Tree::Floors, &floor_key)?,
+            storage::find_in(batch, sek, room, Tree::FloorSelf, &self_key)?,
+        ),
+    };
+    Ok(floor.is_some() && floor == own)
+}
+
 /// Every retained floor `author` published for `recipient`, by (epoch, generation).
 pub(in crate::node::channel) fn floors_for(
     snapshot: &crate::node::store::Snapshot,
@@ -326,6 +357,70 @@ pub(in crate::node::channel) fn source_after(
         .map_err(|_| bad())?;
     Ok(Some((seq, hash)))
 }
+/// Exact source indexed for one authenticated author's sequence.
+#[cfg(feature = "authority-candidate")]
+pub(in crate::node::channel) fn source_at(
+    transaction: Transaction<'_, '_>,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    seq: u64,
+) -> Result<Option<Digest32>> {
+    let mut key = author_key(author);
+    key[32..40].copy_from_slice(&seq.to_be_bytes());
+    descriptor(transaction, sek, room, Tree::FloorSources, &key)?
+        .map(|bytes| bytes.as_slice().try_into().map_err(|_| bad()))
+        .transpose()
+}
+
+/// One positive current-generation floor source, never a completeness or historical coverage
+/// claim. Refuse a folded boundary that no longer equals the original at its stored sequence.
+#[cfg(feature = "authority-candidate")]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::node::channel) fn latest_source(
+    snapshot: &crate::node::store::Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    root: Digest32,
+    now: u64,
+    key: &SessionFloorKey,
+) -> Result<Option<crate::log::entry::Entry>> {
+    let tx = Transaction::Snapshot(snapshot);
+    if author(tx, sek, room, &key.0)?.announced != Some(key.3) {
+        return Ok(None);
+    }
+    let view = crate::node::channel::governance::View::pinned(snapshot, sek, room, root, now)?;
+    if !view.never_removed(&key.0)? || !view.never_removed(&key.1)? {
+        return Ok(None);
+    }
+    let Some(bytes) = descriptor(tx, sek, room, Tree::Floors, &floor_key(key))? else {
+        return Ok(None);
+    };
+    let (boundary, Some(seq)) = stored(&bytes)? else {
+        return Ok(None);
+    };
+    let Some(hash) = source_at(tx, sek, room, &key.0, seq)? else {
+        return Ok(None);
+    };
+    let Some(entry) = view.source(&hash)? else {
+        return Ok(None);
+    };
+    let Some(floor) = entry.payload.as_deref().and_then(Floor::read) else {
+        return Err(bad());
+    };
+    if entry.entry_hash() != hash
+        || entry.skeleton.author_id != key.0
+        || entry.skeleton.seq != seq
+        || (floor.author, floor.recipient, floor.epoch, floor.generation) != *key
+        || floor.room != *room
+        || floor.epoch != entry.skeleton.epoch
+        || (floor.membership, floor.iteration, floor.first_seq) != boundary
+    {
+        return Ok(None);
+    }
+    Ok(Some(entry))
+}
+
 /// The caller has authenticated and published the entry in this same Batch. Contiguous
 /// progress is independent of whether it contains a floor, so an absent lookup is meaningful.
 /// Fold one authenticated public entry's floor facts. Returns whether a floor or its signed

@@ -253,6 +253,12 @@ impl ChannelState {
             return Ok(Preparation::ControlImport);
         } else if !self.private_sessions.floor_replay_done {
             Work::FloorReplay
+        } else if cfg!(feature = "authority-candidate")
+            && self.private_sessions.pending_active
+            && !self.legacy_upgrade_pending()
+            && self.candidate_replay_ready(store, now)?
+        {
+            Work::Replay
         } else if !self.current_session_controls_ready(store)? {
             if self.legacy_private_controls_ready(store)? {
                 for author in self.authors.keys() {
@@ -297,6 +303,48 @@ impl ChannelState {
             finish_initial,
             work,
         )?))
+    }
+
+    // Look at the next unread record, not the room's other authors. Replay still verifies
+    // every record itself and leaves an unready record pending at its original cursor.
+    fn candidate_replay_ready(&self, store: &Store, now: crate::time::Ms) -> Result<bool> {
+        #[cfg(feature = "authority-candidate")]
+        {
+            let snapshot = store.snapshot()?;
+            let next = private_index::unread_after(
+                &snapshot,
+                &self.sek,
+                &self.channel_id,
+                self.private_sessions.pending_after,
+            )?;
+            let Some(id) = next.filter(|id| *id < self.private_sessions.pending_through) else {
+                return Ok(true);
+            };
+            let saved = self
+                .private_at_in(&snapshot, id)?
+                .ok_or(Error::MalformedAtRest("unread Session locator missing"))?;
+            let header = &saved.record.message.header;
+            if saved.row.is_some()
+                || !self
+                    .drive
+                    .receivers
+                    .contains_key(&(header.author_id, header.chain_id))
+            {
+                return Ok(true);
+            }
+            if self.current_session_control_ready(store, &header.author_id)? {
+                return Ok(true);
+            }
+            let read = self.entries.read(store, &self.sek, &self.channel_id)?;
+            Ok(read
+                .current_session_sources(&header.author_id, now)?
+                .is_some())
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            let _ = (store, now);
+            Ok(false)
+        }
     }
 
     /// Caller retains the exact received flow/trust/room/publication authority until install.
@@ -1398,32 +1446,54 @@ impl PendingUpgrade {
             return Ok(true);
         }
         let read = self.index.read(store, sek, &self.room)?;
-        if !control_ready(
+        let normal_ready = control_ready(
             &read,
             sek,
             &self.room,
             &header.author_id,
             self.heads.get(&header.author_id).copied().unwrap_or(0),
             self.controls_pending,
-        )? {
+        )?;
+        let key = (header.author_id, *recipient, header.epoch, header.chain_id);
+        #[cfg(feature = "authority-candidate")]
+        let exact = if !self.controls_pending
+            && *recipient == self.me
+            && floor_index::source_replay(read.transaction(), sek, &self.room)?.1
+            && read.current_session_generation(
+                &header.author_id,
+                recipient,
+                crate::time::Ms(self.now),
+            )? == Some((header.epoch, header.chain_id))
+        {
+            floor_index::floor(read.transaction(), sek, &self.room, &key)?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "authority-candidate"))]
+        let exact = None;
+        drop(read);
+        if !normal_ready && exact.is_none() {
             return Err(Error::StreamRefused(floor_index::REFRESHING));
         }
-        drop(read);
-        // Not decidable yet: `PREPARING` when only more bounded local steps remain, `REFRESHING`
-        // when a fact is missing (`floor_index::Step::decided`).
-        let Some((old, iteration, _)) = floor_index::authorized_floor_progress(
-            store,
-            sek,
-            &self.room,
-            self.root,
-            self.now,
-            &(header.author_id, *recipient, header.epoch, header.chain_id),
-            membership,
-            restored,
-            !self.read_only,
-        )?
-        .decided()?
-        else {
+        // The exact path proves just one generation, never a denied interval
+        // or historical continuity. Both paths check the receiver below.
+        let boundary = if exact.is_some() {
+            exact
+        } else {
+            floor_index::authorized_floor_progress(
+                store,
+                sek,
+                &self.room,
+                self.root,
+                self.now,
+                &key,
+                membership,
+                restored,
+                !self.read_only,
+            )?
+            .decided()?
+        };
+        let Some((old, iteration, _)) = boundary else {
             return Ok(false);
         };
         if old != membership || header.iteration < iteration {
@@ -1878,7 +1948,10 @@ impl ChannelState {
                 && !self.private_sessions.restoring
                 && self.private_sessions.legacy_work.is_none()
                 && self.private_sessions.legacy_pending.is_empty()
-                && self.current_session_controls_ready(store)?)
+                // Candidate replay checks each actual record in `receive` instead of
+                // waiting for unrelated authors before it can examine any record.
+                && (cfg!(feature = "authority-candidate")
+                    || self.current_session_controls_ready(store)?))
         })();
         self.prepare_private_component(store, owner, now, false, Work::ScheduleReplay { replay })
     }
@@ -2244,6 +2317,10 @@ impl ChannelState {
                 }
             }
             PrivateQuery::LiveTail { .. } => {
+                return Err(Error::Profile("private refetch query changed"))
+            }
+            #[cfg(feature = "authority-candidate")]
+            PrivateQuery::Current { .. } => {
                 return Err(Error::Profile("private refetch query changed"))
             }
         }

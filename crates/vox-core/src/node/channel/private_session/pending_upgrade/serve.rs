@@ -94,7 +94,13 @@ impl ChannelState {
         {
             return Err(Error::StreamRefused("private Session room unavailable"));
         }
-        self.index_session_floors(store)?;
+        #[cfg(feature = "authority-candidate")]
+        let archive = ask.query.archive();
+        #[cfg(not(feature = "authority-candidate"))]
+        let archive = true;
+        if archive {
+            self.index_session_floors(store)?;
+        }
         let serving = Serving {
             ask,
             peer,
@@ -119,9 +125,8 @@ impl ChannelState {
     }
 
     /// One quantum of discovery for `peer` (`Discovery`): the same room and peer preconditions
-    /// as a served page, then a bounded native step. Every author's Session controls being
-    /// current (`index_session_floors`) is checked by the step itself, off the room's lock, so
-    /// that an author not current is the fact the walk waits for (`Discovered::Waiting`). A
+    /// as a served page, then a bounded native step. Required Session controls are checked
+    /// off the room's lock. A missing fact waits for that author (`Discovered::Waiting`). A
     /// looking quantum (`write: false`) is only captured: no pending-write ownership, no history
     /// pin; nothing of it is installed. A writing quantum takes the room's pending-write
     /// ownership, which its caller releases before the next quantum.
@@ -290,17 +295,16 @@ impl PendingUpgrade {
         if self.removed.contains(&peer) || self.removed.contains(&self.me) {
             return Ok(Discovered::Exhausted);
         }
-        // Every author's Session controls current here (`index_session_floors`, the same
-        // predicate on the heads and flags captured with this step): an author whose controls
-        // are not is the fact this walk waits for. An admission or `Work::Controls`
-        // wakes it when they become current.
-        let read = self.index.read(store, sek, &self.room)?;
-        for (author, head) in &self.heads {
-            if !control_ready(&read, sek, &self.room, author, *head, self.controls_pending)? {
-                return Ok(Discovered::Waiting(before, *author));
+        // Current discovery checks each record's actual author below.
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            let read = self.index.read(store, sek, &self.room)?;
+            for (author, head) in &self.heads {
+                if !control_ready(&read, sek, &self.room, author, *head, self.controls_pending)? {
+                    return Ok(Discovered::Waiting(before, *author));
+                }
             }
         }
-        drop(read);
         let mut bytes = 0usize;
         // A writing quantum exists only for the one record whose step must write; the records
         // below it are looked at again by looking quanta.
@@ -408,6 +412,8 @@ impl PendingUpgrade {
             records: Vec::new(),
             positions: Vec::new(),
             hints: Vec::new(),
+            #[cfg(feature = "authority-candidate")]
+            current: None,
             expiring: None,
             charge,
         };
@@ -423,6 +429,88 @@ impl PendingUpgrade {
                 && self.permitted_to(store, sek, &saved.record, &peer)?)
         };
         match &page.query {
+            #[cfg(feature = "authority-candidate")]
+            PrivateQuery::Current {
+                through, resume, ..
+            } => {
+                use crate::node::channel::session_projection::current_view;
+                use crate::node::sessionstream::current::View;
+                let refused = || Error::StreamRefused("private Session room unavailable");
+                let membership = *self.memberships.get(&peer).ok_or_else(refused)?;
+                if !holder || through.incarnation != incarnation || through.after == 0 {
+                    return Err(refused());
+                }
+                let anchor = self
+                    .at_in(&snapshot, sek, through.after)?
+                    .ok_or_else(refused)?;
+                if !permitted(&anchor)? {
+                    return Err(refused());
+                }
+                let seen = if ask.cursor.incarnation == incarnation {
+                    ask.cursor.after
+                } else {
+                    0
+                };
+                let stamp = crate::hash::sha256_concat(&[
+                    b"vox/current-session-walk/v1",
+                    &self.room,
+                    &self.me,
+                    &peer,
+                    &self.epoch.to_be_bytes(),
+                    &membership.to_be_bytes(),
+                    &self.removal_generation.to_be_bytes(),
+                    &incarnation,
+                    &through.after.to_be_bytes(),
+                    &seen.to_be_bytes(),
+                    &private_index::permission_generation(store, &self.room)?.to_be_bytes(),
+                ]);
+                let walk = current_view::page(
+                    &snapshot,
+                    sek,
+                    &self.room,
+                    current_view::Resume::open(resume, sek, &stamp)?,
+                    seen,
+                    through.after,
+                )?;
+                page.cursor = through.clone();
+                page.more = walk.next.is_some();
+                let mut view = View::new(
+                    membership,
+                    walk.next
+                        .map(|x| x.seal(sek, &stamp))
+                        .transpose()?
+                        .unwrap_or_default(),
+                );
+                for id in walk.records {
+                    let Some(saved) = self.at_in(&snapshot, sek, id)? else {
+                        continue;
+                    };
+                    let h = &saved.record.message.header;
+                    if h.author_id != self.me
+                        || saved.record.legacy_entry().is_some()
+                        || !permitted(&saved)?
+                    {
+                        continue;
+                    }
+                    let hash = saved.record.hash();
+                    if private_index::find(&snapshot, sek, &self.room, &hash)? != Some(id) {
+                        return Err(Error::MalformedAtRest("current Session locator changed"));
+                    }
+                    let (_, floor, first) = floor_index::floor(
+                        Transaction::Snapshot(&snapshot),
+                        sek,
+                        &self.room,
+                        &(self.me, peer, h.epoch, h.chain_id),
+                    )?
+                    .filter(|(member, floor, _)| *member == membership && h.iteration >= *floor)
+                    .ok_or_else(refused)?;
+                    view.floors.push((floor, first));
+                    page.expiring = Some(self.expiring(&saved).join(page.expiring.take())?);
+                    page.positions.push(id);
+                    page.records.push(saved.record.wire());
+                }
+                page.current = Some(view);
+            }
             PrivateQuery::LiveTail { through } => {
                 let seen = if ask.cursor.incarnation == incarnation {
                     ask.cursor.after

@@ -1,0 +1,287 @@
+//! A local author's current Session selection. This is not an arrival-order
+//! fold over other authors. Only an original private append updates it, in
+//! the same transaction as the signed record. The entries are locators, not
+//! permissions; the private server opens and authorizes each selected record.
+use super::super::private_session::Stored;
+use super::activity_index::{self, member_key, Kind};
+use super::record::Key;
+use super::storage::{Read, Tree, Write};
+use crate::atrest::sek::Sek;
+use crate::error::{Error, Result};
+use crate::hash::Digest32;
+use crate::node::store::{Batch, Snapshot};
+use vox_agentcomms::envelope::{Envelope, SESSION, SESSION_END};
+
+const INDEX: Tree = Tree::CurrentByAuthor;
+// The first three runs are the directory. Read openings before requests,
+// and all pending occurrences before a sibling's potentially long turn.
+const OPEN: u8 = 1;
+const WAITING: u8 = 2;
+const TURN: u8 = 3;
+const METADATA: u8 = 4;
+const PART: u8 = 5;
+const DECIDED: u8 = 6;
+
+fn key(kind: u8, scope: &Digest32, position: u64) -> Key {
+    let mut k = [0; 64];
+    k[0] = kind;
+    k[1..33].copy_from_slice(scope);
+    k[33..41].copy_from_slice(&position.to_be_bytes());
+    k
+}
+
+pub(in crate::node::channel) fn authored(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    id: u64,
+    saved: &Stored,
+) -> Result<()> {
+    let row = saved
+        .row
+        .as_ref()
+        .ok_or(Error::Profile("missing authored Session row"))?;
+    let group = activity_index::group(&row.session_id, &row.author);
+    let mut index = Write::open(batch, sek, room)?;
+    if let Ok(env) = Envelope::parse(&row.body) {
+        match env.kind.as_str() {
+            SESSION => {
+                let part = serde_json::from_str::<serde_json::Value>(&row.body)
+                    .ok()
+                    .and_then(|v| v["part"][0].as_u64())
+                    .unwrap_or(1);
+                if part == 1 {
+                    index.set(INDEX, key(OPEN, &group, 0), Some(id))?;
+                }
+                index.set(INDEX, key(METADATA, &group, id), Some(id))?;
+                return index.seal();
+            }
+            SESSION_END => {
+                index.set(INDEX, key(OPEN, &group, 0), None)?;
+                index.set(INDEX, key(TURN, &group, 0), None)?;
+                index.set(INDEX, key(DECIDED, &[0; 32], id), Some(id))?;
+                return index.seal();
+            }
+            _ => {}
+        }
+    }
+    if serde_json::from_str::<serde_json::Value>(&row.body)
+        .is_ok_and(|v| v["kind"] == "turn-start" && v.get("part").is_none())
+    {
+        index.set(INDEX, key(TURN, &group, 0), Some(id))?;
+        return index.seal();
+    }
+    let Some(locator) = index.find(Tree::ActivityFacts, &activity_index::arrival_key(id))? else {
+        return Ok(());
+    };
+    let fact = activity_index::Fact::read(&index.descriptor(locator)?)?;
+    let Some(occurrence) = fact.association else {
+        return Ok(());
+    };
+    match fact.kind {
+        Kind::Approval | Kind::Question if fact.answerable => {
+            if fact.part.is_none_or(|(part, _)| part == 1) {
+                index.set(INDEX, key(WAITING, &occurrence, 0), Some(id))?;
+            }
+            index.set(INDEX, key(PART, &occurrence, id), Some(id))?;
+        }
+        Kind::Resolved => {
+            index.set(INDEX, key(WAITING, &occurrence, 0), None)?;
+            // A returning reader may have seen the request but missed its
+            // disposition. Select changes after the reader's actual cursor.
+            index.set(INDEX, key(DECIDED, &[0; 32], id), Some(id))?;
+        }
+        _ => return Ok(()),
+    }
+    index.seal()
+}
+
+pub(super) fn remove(index: &mut Write<'_, '_>, id: u64, saved: &Stored) -> Result<()> {
+    let Some(row) = &saved.row else { return Ok(()) };
+    let group = activity_index::group(&row.session_id, &row.author);
+    let mut clear = |k: Key| -> Result<()> {
+        if index.find(INDEX, &k)? == Some(id) {
+            index.set(INDEX, k, None)?;
+        }
+        Ok(())
+    };
+    if crate::node::sessions::is_record(&row.body) {
+        clear(key(OPEN, &group, 0))?;
+        clear(key(DECIDED, &[0; 32], id))?;
+        clear(key(METADATA, &group, id))?;
+    } else {
+        clear(key(TURN, &group, 0))?;
+        clear(key(DECIDED, &[0; 32], id))?;
+        if let Some(fact) = index.find(Tree::ActivityFacts, &activity_index::arrival_key(id))? {
+            let fact = activity_index::Fact::read(&index.descriptor(fact)?)?;
+            if let Some(occurrence) = fact.association {
+                for k in [key(WAITING, &occurrence, 0), key(PART, &occurrence, id)] {
+                    if index.find(INDEX, &k)? == Some(id) {
+                        index.set(INDEX, k, None)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sealed by the serving author before leaving this node. `row` is the
+/// directory position, `after` the position within that one selection.
+pub(in crate::node::channel) struct Resume {
+    pub row: Key,
+    pub after: u64,
+}
+
+// Only the origin can resume this walk. The cursor contains no room text
+// and discloses neither hidden group identities nor skipped record numbers.
+impl Resume {
+    pub fn seal(&self, sek: &Sek, binding: &Digest32) -> Result<Vec<u8>> {
+        use aes_gcm::{
+            aead::{Aead, Payload},
+            Aes256Gcm, KeyInit,
+        };
+        let key = sek.key_bytes()?;
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| Error::AtRestLocked)?;
+        let nonce = crate::identity::rng::random_array::<12>()?;
+        let mut plain = [0u8; 72];
+        plain[..64].copy_from_slice(&self.row);
+        plain[64..].copy_from_slice(&self.after.to_be_bytes());
+        let mut token = nonce.to_vec();
+        token.extend(
+            cipher
+                .encrypt(
+                    &nonce.into(),
+                    Payload {
+                        msg: &plain,
+                        aad: binding,
+                    },
+                )
+                .map_err(|_| Error::AtRestLocked)?,
+        );
+        Ok(token)
+    }
+    pub fn open(token: &[u8], sek: &Sek, binding: &Digest32) -> Result<Option<Self>> {
+        use aes_gcm::{
+            aead::{Aead, Payload},
+            Aes256Gcm, KeyInit,
+        };
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let invalid = || Error::StreamRefused("current Session selection changed");
+        if token.len() != 100 {
+            return Err(invalid());
+        }
+        let key = sek.key_bytes()?;
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| Error::AtRestLocked)?;
+        let nonce: [u8; 12] = token[..12].try_into().map_err(|_| invalid())?;
+        let plain = cipher
+            .decrypt(
+                &nonce.into(),
+                Payload {
+                    msg: &token[12..],
+                    aad: binding,
+                },
+            )
+            .map_err(|_| invalid())?;
+        Ok(Some(Self {
+            row: plain[..64].try_into().map_err(|_| invalid())?,
+            after: u64::from_be_bytes(plain[64..].try_into().map_err(|_| invalid())?),
+        }))
+    }
+}
+
+pub(in crate::node::channel) struct Selection {
+    pub records: Vec<u64>,
+    pub next: Option<Resume>,
+}
+
+pub(in crate::node::channel) fn page(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    resume: Option<Resume>,
+    seen: u64,
+    through: u64,
+) -> Result<Selection> {
+    let read = Read::open(snapshot, sek, room)?;
+    let mut records = Vec::new();
+    let mut cursor = resume.unwrap_or(Resume {
+        row: [0; 64],
+        after: 0,
+    });
+    // At most eight maximum-size original records fit alongside the signed view.
+    // Independently bound directory work on expired or empty selections.
+    for _ in 0..32 {
+        if records.len() == 8 {
+            break;
+        }
+        if cursor.row[0] == DECIDED {
+            if seen == 0 {
+                return Ok(Selection {
+                    records,
+                    next: None,
+                });
+            }
+            let after = key(DECIDED, &[0; 32], cursor.after.max(seen));
+            let Some((k, id)) = read.next(INDEX, Some(after))? else {
+                return Ok(Selection {
+                    records,
+                    next: None,
+                });
+            };
+            if k[0] != DECIDED || id > through {
+                return Ok(Selection {
+                    records,
+                    next: None,
+                });
+            }
+            records.push(id);
+            cursor.after = id;
+            continue;
+        }
+        if cursor.after == 0 {
+            let next = read.next(INDEX, Some(cursor.row))?;
+            let Some((k, id)) = next.filter(|(k, _)| k[0] <= TURN) else {
+                cursor.row = key(DECIDED, &[0; 32], 0);
+                continue;
+            };
+            cursor.row = k;
+            if id > through {
+                continue;
+            }
+            if k[0] == WAITING {
+                let fact = activity_index::fact(&read, id)?;
+                if read.find(INDEX, &key(OPEN, &fact.group(), 0))?.is_none() {
+                    continue;
+                }
+            }
+            records.push(id);
+            cursor.after = id;
+            continue;
+        }
+        let group = cursor.row[1..33]
+            .try_into()
+            .map_err(|_| Error::MalformedBundle("Session group"))?;
+        let (tree, after, scope) = match cursor.row[0] {
+            OPEN => (INDEX, key(METADATA, &group, cursor.after), 33),
+            WAITING => (INDEX, key(PART, &group, cursor.after), 33),
+            TURN => (Tree::ActivityRaw, member_key(&group, cursor.after), 32),
+            _ => return Err(Error::MalformedBundle("Session directory phase")),
+        };
+        if let Some((_, id)) = read
+            .next(tree, Some(after))?
+            .filter(|(k, id)| k[..scope] == after[..scope] && *id <= through)
+        {
+            cursor.after = id;
+            records.push(id);
+        } else {
+            cursor.after = 0;
+        }
+    }
+    Ok(Selection {
+        records,
+        next: Some(cursor),
+    })
+}

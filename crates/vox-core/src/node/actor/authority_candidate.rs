@@ -73,6 +73,7 @@ impl Node {
             let live = self.evidence_lifetime(id)?;
             current(&live, id)?;
             let trusted = reads(&live, &peer);
+            let drive_trusted = self.drive_holders().contains(&peer);
             if input.is_some() && !trusted {
                 return Err("Unusable: this node does not trust the requested sender".to_owned());
             }
@@ -94,6 +95,8 @@ impl Node {
                 id,
                 peer,
                 trusted,
+                drive_trusted,
+                incarnation: self.trust_incarnation,
                 ring,
                 bundle,
                 input,
@@ -188,6 +191,8 @@ struct SenderWork {
     me: Digest32,
     peer: Digest32,
     trusted: bool,
+    drive_trusted: bool,
+    incarnation: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
     store: Arc<Store>,
     signer: Arc<crate::atrest::vault::VaultRootSigner>,
     ring: Arc<tokio::sync::Mutex<PrekeyRing>>,
@@ -199,7 +204,15 @@ struct SenderWork {
 impl SenderWork {
     fn check(&self) -> std::result::Result<(), String> {
         current(&self.live, self.id)?;
-        if self.trusted != reads(&self.live, &self.peer) {
+        if self.trusted != reads(&self.live, &self.peer)
+            || self
+                .store
+                .get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                    crate::node::trust::TRUST_META_KEY,
+                )
+                .map_err(refusal)?
+                != self.incarnation
+        {
             return Err("Pending: local trust changed during sender inspection".into());
         }
         Ok(())
@@ -266,7 +279,7 @@ impl SenderWork {
                 tokio::task::yield_now().await;
             }
         } else {
-            let mut work = SenderEvidenceBuild::new(self.peer, self.trusted);
+            let mut work = SenderEvidenceBuild::new(self.peer, self.trusted, self.drive_trusted);
             for _ in 0..4096 {
                 let (next, next_work, result) = tokio::task::spawn_blocking(move || {
                     let result = self.turn(|room, now| {

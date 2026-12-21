@@ -157,6 +157,9 @@ pub(crate) struct HeldAuthor {
     adopted_through: Option<u64>,
     #[cfg(feature = "authority-candidate")]
     pub(crate) current_package: Option<u64>,
+    /// Scheduling hints only. Admission verifies the original and live witness again.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) session_sources: Vec<u64>,
     #[cfg(feature = "authority-candidate")]
     parked_before: Option<u64>,
     #[cfg(feature = "authority-candidate")]
@@ -589,7 +592,8 @@ impl ChannelState {
         row.floor = state.floor;
         #[cfg(feature = "authority-candidate")]
         {
-            (row.adopted_through, row.current_package) = read.current_window(&author)?;
+            (row.adopted_through, row.current_package) =
+                read.current_window(&author, &mut row.session_sources)?;
             row.parked_before = read.parked_before(&author)?;
             row.held_through = read.history_held_through(&author).map_or(0, |(seq, _)| seq);
             row.suffix_covered = match row.adopted_through.and_then(|cut| cut.checked_add(1)) {
@@ -606,6 +610,7 @@ impl ChannelState {
             {
                 row.parked_before = None;
                 row.adopted_through = None;
+                row.session_sources.clear();
                 row.suffix_covered = None;
             }
         }

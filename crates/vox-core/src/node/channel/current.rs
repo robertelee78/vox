@@ -10,7 +10,8 @@ use crate::error::{Error, Result};
 use crate::governance::authority_cut::VerifiedAuthority;
 use crate::governance::authority_value::Membership;
 use crate::governance::sender_statement::{
-    AdministrativeEligibility, ConsentValue, VerifiedSenderStatement,
+    AdministrativeEligibility, ConsentValue, SessionSources, VerifiedSenderStatement,
+    MAX_SESSION_SOURCES,
 };
 use crate::hash::{sha256_concat, Digest32};
 use crate::log::entry::Entry;
@@ -363,14 +364,15 @@ pub(crate) struct Witness {
     // before the same recipient's grant is reissued in the new generation.
     rotation: Option<EntryReference>,
     first_live: u64,
+    session: Option<SessionSources>,
 }
 
 impl Witness {
     fn encode(&self) -> Result<Vec<u8>> {
         let g = &self.grant;
         let mut e = Encoder::new();
-        e.array(21)
-            .uint(1)
+        e.array(22)
+            .uint(2)
             .bytes(&self.owner)
             .bytes(&self.instance)
             .bytes(&self.binding)
@@ -409,6 +411,15 @@ impl Witness {
         if let Some(rotation) = &self.rotation {
             rotation.encode(&mut e);
         }
+        e.array(usize::from(self.session.is_some()));
+        if let Some(session) = &self.session {
+            e.array(2);
+            session.support.encode(&mut e);
+            e.array(session.floors.len());
+            for floor in &session.floors {
+                floor.encode(&mut e);
+            }
+        }
         let bytes = e.finish();
         if bytes.len() > MAX_RECORD {
             return Err(Error::SizeLimitExceeded("current read witness"));
@@ -421,7 +432,9 @@ impl Witness {
             return Ok(None);
         };
         let mut d = Decoder::new(&bytes);
-        if d.array()? != 21 || d.uint()? != 1 {
+        let arity = d.array()?;
+        let version = d.uint()?;
+        if !matches!((arity, version), (21, 1) | (22, 2)) {
             return Err(invalid());
         }
         let owner = digest(&mut d)?;
@@ -480,9 +493,30 @@ impl Witness {
             1 => Some(EntryReference::decode(&mut d)?),
             _ => return Err(invalid()),
         };
+        let session = if version == 1 {
+            None
+        } else {
+            match d.array()? {
+                0 => None,
+                1 if d.array()? == 2 => {
+                    let support = EntryReference::decode(&mut d)?;
+                    let count = d.array()?;
+                    if count >= MAX_SESSION_SOURCES {
+                        return Err(invalid());
+                    }
+                    let mut floors = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        floors.push(EntryReference::decode(&mut d)?);
+                    }
+                    Some(SessionSources { support, floors })
+                }
+                _ => return Err(invalid()),
+            }
+        };
         d.finish()?;
         Ok(Some(Self {
             rotation,
+            session,
             grant: Grant {
                 sender: *author,
                 recipient,
@@ -691,6 +725,22 @@ impl View<'_, '_> {
     pub(crate) fn current_grant(&self, author: &Digest32, now: Ms) -> Result<Option<Grant>> {
         Ok(self.witness(author, now)?.map(|w| w.grant))
     }
+    pub(crate) fn current_session_sources(
+        &self,
+        author: &Digest32,
+        now: Ms,
+    ) -> Result<Option<(HeadTarget, Vec<EntryReference>)>> {
+        let Some(w) = self.witness(author, now)? else {
+            return Ok(None);
+        };
+        let Some(session) = &w.session else {
+            return Ok(None);
+        };
+        let refs = std::iter::once(session.support.clone())
+            .chain(session.floors.iter().cloned())
+            .collect();
+        Ok(Some((w.grant.head, refs)))
+    }
     pub(crate) fn parked_before(&self, author: &Digest32) -> Result<Option<u64>> {
         parked(self, author)
     }
@@ -700,13 +750,211 @@ impl Read<'_> {
     pub(crate) fn current_grant(&self, author: &Digest32, now: Ms) -> Result<Option<Grant>> {
         Ok(self.witness(author, now)?.map(|w| w.grant))
     }
+
+    /// Exact original controls, still requiring ordinary sparse admission and effect folding.
+    pub(crate) fn current_session_sources(
+        &self,
+        author: &Digest32,
+        now: Ms,
+    ) -> Result<Option<(HeadTarget, Vec<EntryReference>)>> {
+        let Some(w) = self.witness(author, now)? else {
+            return Ok(None);
+        };
+        let Some(session) = &w.session else {
+            return Ok(None);
+        };
+        let refs = std::iter::once(session.support.clone())
+            .chain(session.floors.iter().cloned())
+            .collect();
+        Ok(Some((w.grant.head, refs)))
+    }
+
+    /// Operation readiness only: individual floor authorization, continuity and Drive checks
+    /// remain the native private-session verifier's responsibility.
+    pub(crate) fn current_session_evidence(
+        &self,
+        author: &Digest32,
+        recipient: &Digest32,
+        now: Ms,
+    ) -> Result<bool> {
+        Ok(self
+            .current_session_generation(author, recipient, now)?
+            .is_some())
+    }
+
+    /// The only Drive generation the sparse Session shortcut may cover.
+    pub(crate) fn current_session_generation(
+        &self,
+        author: &Digest32,
+        recipient: &Digest32,
+        now: Ms,
+    ) -> Result<Option<(u64, u64)>> {
+        let Some(w) = self.witness(author, now)? else {
+            return Ok(None);
+        };
+        if w.grant.recipient != *recipient {
+            return Ok(None);
+        }
+        let Some(session) = &w.session else {
+            return Ok(None);
+        };
+        let tx = self.transaction();
+        let control = match tx {
+            Transaction::Snapshot(snapshot) => super::session_projection::private_index::control(
+                snapshot,
+                self.sek(),
+                self.channel(),
+                author,
+            )?,
+            Transaction::Batch(batch) => super::session_projection::private_index::control_in(
+                batch,
+                self.sek(),
+                self.channel(),
+                author,
+            )?,
+        };
+        if control.support != Some(session.support.hash) {
+            return Ok(None);
+        }
+        let view = match tx {
+            Transaction::Snapshot(snapshot) => {
+                governance::View::pinned(snapshot, self.sek(), self.channel(), w.owner, now.get())
+            }
+            Transaction::Batch(batch) => {
+                governance::View::in_batch(batch, self.sek(), self.channel(), w.owner, now.get())
+            }
+        };
+        let view = match view {
+            Ok(view) => view,
+            Err(error) if governance::refreshing(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // A latest-only inventory cannot prove restoration across older floors.
+        if !view.never_removed(author)? || !view.never_removed(recipient)? {
+            return Ok(None);
+        }
+        // The ordinary governance fold may still be behind on an unrelated
+        // parent. These originals were independently included under this
+        // author's signed head. Require their actual published sparse source
+        // on the same accepted branch, never just the folded floor number.
+        let original = |at: &EntryReference| -> Result<Option<Entry>> {
+            let Some((head, header)) = self.history_validated_header(author, at.seq)? else {
+                return Ok(None);
+            };
+            if header.entry_hash() != at.hash
+                || !self.history_head_committed(&head, w.grant.head.binding)?
+            {
+                return Ok(None);
+            }
+            self.history_entry(&at.hash)
+        };
+        let Some(support) = original(&session.support)? else {
+            return Ok(None);
+        };
+        if support.entry_hash() != session.support.hash
+            || support.skeleton.seq != session.support.seq
+            || support.skeleton.author_id != *author
+            || support.payload.as_deref()
+                != Some(super::private_session::support_body(self.channel(), author).as_slice())
+        {
+            return Ok(None);
+        }
+        let mut latest_self: Option<((u64, u64), Entry)> = None;
+        let mut latest_recipient: Option<((u64, u64), Entry)> = None;
+        for at in &session.floors {
+            if super::session_projection::floor_index::source_at(
+                tx,
+                self.sek(),
+                self.channel(),
+                author,
+                at.seq,
+            )? != Some(at.hash)
+            {
+                return Ok(None);
+            }
+            let Some(entry) = original(at)? else {
+                return Ok(None);
+            };
+            let Some(floor) = entry
+                .payload
+                .as_deref()
+                .and_then(super::session_floor::Floor::read)
+            else {
+                return Ok(None);
+            };
+            if entry.entry_hash() != at.hash
+                || entry.skeleton.author_id != *author
+                || entry.skeleton.seq != at.seq
+                || floor.room != *self.channel()
+                || floor.author != *author
+                || floor.epoch != w.grant.epoch
+            {
+                return Ok(None);
+            }
+            let key = (*author, floor.recipient, floor.epoch, floor.generation);
+            if super::session_projection::floor_index::floor(tx, self.sek(), self.channel(), &key)?
+                != Some((floor.membership, floor.iteration, floor.first_seq))
+            {
+                return Ok(None);
+            }
+            if floor.recipient == *author
+                && !super::session_projection::floor_index::self_indexed(
+                    tx,
+                    self.sek(),
+                    self.channel(),
+                    &key,
+                )?
+            {
+                return Ok(None);
+            }
+            let generation = (floor.epoch, floor.generation);
+            let selected = if floor.recipient == *author {
+                &mut latest_self
+            } else if floor.recipient == *recipient {
+                &mut latest_recipient
+            } else {
+                return Ok(None);
+            };
+            if selected.as_ref().is_none_or(|(old, _)| generation >= *old) {
+                *selected = Some((generation, entry));
+            }
+        }
+        let (Some((generation, own)), Some((target, recipient_floor))) =
+            (latest_self, latest_recipient)
+        else {
+            return Ok(None);
+        };
+        if generation != target {
+            return Ok(None);
+        }
+        for entry in [&own, &recipient_floor] {
+            // For two never-removed parties the strict-past membership
+            // decision is invariant. A negative original still wins.
+            if view.floor_recipient_eligibility(entry)?
+                == governance::ContentEligibility::Ineligible
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(generation))
+    }
+
     pub(crate) fn parked_before(&self, author: &Digest32) -> Result<Option<u64>> {
         parked(self, author)
     }
-    pub(super) fn current_window(&self, author: &Digest32) -> Result<(Option<u64>, Option<u64>)> {
+    pub(super) fn current_window(
+        &self,
+        author: &Digest32,
+        sources: &mut Vec<u64>,
+    ) -> Result<(Option<u64>, Option<u64>)> {
+        sources.clear();
         let Some(w) = self.witness(author, wall())? else {
             return Ok((None, None));
         };
+        if let Some(session) = &w.session {
+            sources.push(session.support.seq);
+            sources.extend(session.floors.iter().map(|at| at.seq));
+        }
         let package = w.controls.iter().find_map(|(at, kind)| {
             (*kind == SignedEntryKind::KeyPackage
                 && at.hash == w.grant.previous
@@ -816,6 +1064,8 @@ impl Read<'_> {
                 SignedEntryKind::Content
                     | SignedEntryKind::KeyPackage
                     | SignedEntryKind::ContextUpdate
+                    | SignedEntryKind::SessionFloor
+                    | SignedEntryKind::PrivateSupport
             )
         {
             return Ok(None);
@@ -828,6 +1078,24 @@ impl Read<'_> {
             || (v2.kind == SignedEntryKind::KeyPackage && v2.recipient != Some(g.recipient))
         {
             return Ok(None);
+        }
+        if matches!(
+            v2.kind,
+            SignedEntryKind::SessionFloor | SignedEntryKind::PrivateSupport
+        ) {
+            let exact = w.session.as_ref().is_some_and(|session| {
+                let at = EntryReference {
+                    author: s.author_id,
+                    seq: s.seq,
+                    hash: entry.entry_hash(),
+                };
+                match v2.kind {
+                    SignedEntryKind::PrivateSupport => session.support == at,
+                    SignedEntryKind::SessionFloor => session.floors.contains(&at),
+                    _ => false,
+                }
+            });
+            return Ok(exact.then_some(w));
         }
         let initial = v2.kind == SignedEntryKind::KeyPackage
             && s.seq.checked_add(1) == Some(g.grant.seq)
@@ -891,8 +1159,25 @@ impl Read<'_> {
             return Ok(false);
         };
         let header = parent.header();
-        if header.skeleton.author_id != w.grant.sender
-            || header.entry_hash() != entry.skeleton.prev_hash
+        if header.skeleton.author_id != w.grant.sender {
+            // A floor or key release may also name a different member's
+            // message as a parent. Only that member's own live witness can
+            // establish its prefix. The ordinary validator still checks
+            // inclusion, the parent link and every frontier coordinate.
+            let Some(other) = self.witness(&header.skeleton.author_id, wall())? else {
+                return Ok(false);
+            };
+            let anchor = &other.grant.head;
+            let prefix = parent.prefix();
+            return Ok(header.skeleton.epoch == other.grant.epoch
+                && prefix.leaves == header.skeleton.seq
+                && self.history_head_committed(&parent.head_id(), anchor.binding)?
+                && (prefix == anchor.root
+                    || (prefix.leaves > anchor.root.leaves
+                        && prefix.controls == anchor.root.controls
+                        && prefix.frontier == anchor.root.frontier)));
+        }
+        if header.entry_hash() != entry.skeleton.prev_hash
             || header.skeleton.seq.checked_add(1) != Some(entry.skeleton.seq)
         {
             return Ok(false);
@@ -902,6 +1187,14 @@ impl Read<'_> {
             || !self.history_head_committed(&parent.head_id(), w.grant.head.binding)?
         {
             return Ok(false);
+        }
+        if entry.skeleton.v2.as_ref().is_some_and(|v| {
+            matches!(
+                v.kind,
+                SignedEntryKind::SessionFloor | SignedEntryKind::PrivateSupport
+            )
+        }) {
+            return Ok(prefix.leaves < w.grant.head.root.leaves);
         }
         if entry.entry_hash() == w.grant.previous
             && entry.skeleton.seq.checked_add(1) == Some(w.grant.grant.seq)
@@ -1238,6 +1531,7 @@ impl ChannelState {
             .max(rotation.as_ref().map_or(source.seq, |at| at.seq));
         let witness = Witness {
             rotation,
+            session: s.value.session.clone(),
             grant,
             owner,
             expires: proof.valid_until,

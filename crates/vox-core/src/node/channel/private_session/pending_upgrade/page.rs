@@ -70,19 +70,38 @@ impl PageFlow {
         }
         let page = page?;
         channel.require_governance_ready(store, crate::time::Ms(now))?;
+        #[cfg(feature = "authority-candidate")]
+        let selected = matches!(page.query, PrivateQuery::Current { .. });
+        #[cfg(not(feature = "authority-candidate"))]
+        let selected = false;
         if channel.poisoned.get()
             || !channel.private_peer_current(store, &peer)?
             || page.revision != revision
-            || !matches!(page.query, PrivateQuery::LiveTail { .. })
+            || (!selected && !matches!(page.query, PrivateQuery::LiveTail { .. }))
         {
             return Err(Error::StreamRefused(
                 "private live request or authority changed",
             ));
         }
+        #[cfg(feature = "authority-candidate")]
+        if selected {
+            let key = channel
+                .authors
+                .get(&peer)
+                .ok_or(Error::StreamRefused("unknown Session author"))?;
+            page.verify_current(
+                &channel.channel_id,
+                channel.epoch,
+                key,
+                channel.me(),
+                channel.admission(&channel.me()).0,
+            )?;
+        }
         let previous = channel.private_recovery_after(&peer, page.cursor.incarnation);
-        let gap =
-            page.more || page.cursor.after.saturating_sub(previous) > page.records.len() as u64;
-        if page.records.is_empty() && page.cursor.after > previous {
+        let gap = !selected
+            && (page.more
+                || page.cursor.after.saturating_sub(previous) > page.records.len() as u64);
+        if !selected && page.records.is_empty() && page.cursor.after > previous {
             let mut restored = !channel
                 .validated_member_removals(store, &channel.me(), crate::time::Ms(now))?
                 .is_empty();
@@ -191,6 +210,12 @@ impl PageFlow {
                 Stage::Inventory(0)
             }
             PrivateQuery::ArchiveRecords { .. } => Stage::Preview(0),
+            #[cfg(feature = "authority-candidate")]
+            PrivateQuery::Current { .. } => {
+                return Err(Error::StreamRefused(
+                    "current Session view is not an archive quantum",
+                ))
+            }
             PrivateQuery::LiveTail { .. } => {
                 return Err(Error::StreamRefused(
                     "live delivery is not an archive quantum",
@@ -343,6 +368,11 @@ impl PageFlow {
         loop {
             match self.stage {
                 Stage::Authenticate(i) if i == self.page.records.len() => {
+                    #[cfg(feature = "authority-candidate")]
+                    if self.page.current.is_some() {
+                        self.stage = Stage::Cached(0);
+                        continue;
+                    }
                     if self.automatic.is_none() {
                         channel
                             .private_sessions
@@ -358,6 +388,13 @@ impl PageFlow {
                         .map(PagePreparation::Work);
                 }
                 Stage::Cached(i) if i == self.page.records.len() => {
+                    #[cfg(feature = "authority-candidate")]
+                    if self.page.current.is_some() {
+                        // A sparse selection never commits the donor's cursor
+                        // or discharges its independent history demand.
+                        self.stage = Stage::Done(self.blocked.is_empty() && self.unknown.is_none());
+                        continue;
+                    }
                     self.stage = if self.automatic.is_some() {
                         Stage::AutoCursor
                     } else {

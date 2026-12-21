@@ -14,7 +14,7 @@ use crate::governance::authority_value::Membership;
 use crate::governance::entry::{GovBody, GovEntry};
 use crate::governance::sender_statement::{
     ConsentValue, MembershipIncarnation, OriginalSenderEvidence, SenderArtifact, SenderStatement,
-    SenderValue, SignedSenderStatement,
+    SenderValue, SessionSources, SignedSenderStatement,
 };
 use crate::hash::{sha256_concat, Digest32};
 use crate::identity::composite::RootSigner;
@@ -53,7 +53,14 @@ fn iteration(value: u64) -> Result<u32> {
 }
 fn keep(sources: &mut BTreeMap<Digest32, Entry>, entry: Entry) -> EntryReference {
     let coordinate = reference(&entry);
-    sources.entry(coordinate.hash).or_insert(entry);
+    sources
+        .entry(coordinate.hash)
+        .and_modify(|held| {
+            if held.payload.is_none() && entry.payload.is_some() {
+                *held = entry.clone();
+            }
+        })
+        .or_insert(entry);
     coordinate
 }
 fn source(view: &View<'_>, table: Table, key: &[u8; 64]) -> Result<Option<Entry>> {
@@ -306,7 +313,7 @@ impl ChannelState {
         self.require_legacy_current(store)?;
         let view = self.checked_governance(store, now.get())?;
         let mut e = Encoder::new();
-        e.array(23)
+        e.array(25)
             .uint(self.epoch)
             .uint(view.authority_generation())
             .uint(view.authority_facts().deadline());
@@ -347,6 +354,21 @@ impl ChannelState {
             }
         }
         e.uint(u64::from(self.forward_migrated));
+        let snapshot = store.snapshot()?;
+        let floor = super::super::session_projection::floor_index::author(
+            super::super::entry_store::Transaction::Snapshot(&snapshot),
+            &self.sek,
+            &self.channel_id,
+            &self.me(),
+        )?;
+        let control = super::super::session_projection::private_index::control(
+            &snapshot,
+            &self.sek,
+            &self.channel_id,
+            &self.me(),
+        )?;
+        e.uint(floor.revision)
+            .bytes(control.support.as_ref().map_or(&[][..], |hash| &hash[..]));
         match self.creator_end {
             Some(at) => {
                 e.array(1).uint(at);
@@ -409,22 +431,25 @@ struct Plan {
     sources: BTreeMap<Digest32, Entry>,
     heads: BTreeMap<Digest32, SignedHead>,
     boundary_next: usize,
+    session_selected: bool,
 }
 
 /// Request-owned bounded producer continuation. It never carries a Store snapshot or key.
 pub(crate) struct SenderEvidenceBuild {
     recipient: Digest32,
     read_trusted: bool,
+    drive_trusted: bool,
     derivation: AuthorityDerivation,
     authority: Option<VerifiedAuthority>,
     projection: Option<AuthorityProjection>,
     plan: Option<Plan>,
 }
 impl SenderEvidenceBuild {
-    pub(crate) fn new(recipient: Digest32, read_trusted: bool) -> Self {
+    pub(crate) fn new(recipient: Digest32, read_trusted: bool, drive_trusted: bool) -> Self {
         Self {
             recipient,
             read_trusted,
+            drive_trusted,
             derivation: AuthorityDerivation::new(),
             authority: None,
             projection: None,
@@ -436,11 +461,12 @@ impl SenderEvidenceBuild {
     pub(crate) fn from_projection(
         recipient: Digest32,
         read_trusted: bool,
+        drive_trusted: bool,
         projection: AuthorityProjection,
     ) -> Self {
         Self {
             projection: Some(projection),
-            ..Self::new(recipient, read_trusted)
+            ..Self::new(recipient, read_trusted, drive_trusted)
         }
     }
 
@@ -449,11 +475,12 @@ impl SenderEvidenceBuild {
     pub(crate) fn from_verified(
         recipient: Digest32,
         read_trusted: bool,
+        drive_trusted: bool,
         authority: VerifiedAuthority,
     ) -> Self {
         Self {
             authority: Some(authority),
-            ..Self::new(recipient, read_trusted)
+            ..Self::new(recipient, read_trusted, drive_trusted)
         }
     }
 }
@@ -771,6 +798,7 @@ impl ChannelState {
                 iteration: iteration(self.sender.next_iteration())?,
                 entitlement,
                 boundary: observation,
+                session: None,
             },
         };
         // Only source owners and the two participants authenticate this recipient-specific
@@ -801,6 +829,7 @@ impl ChannelState {
             sources,
             heads,
             boundary_next: 0,
+            session_selected: false,
         })
     }
 
@@ -942,6 +971,68 @@ impl ChannelState {
             && self.creator_end.is_none()
             && self.ended(now.get()).is_none()
             && view.authority_effect(super::fold::END, true)?.is_none();
+        if work.drive_trusted && work.read_trusted && active && !plan.session_selected {
+            plan.session_selected = true;
+            let snapshot = store.snapshot()?;
+            let control = super::super::session_projection::private_index::control(
+                &snapshot,
+                &self.sek,
+                &self.channel_id,
+                &self.me(),
+            )?;
+            let Some(support) = control.support else {
+                return Ok(None);
+            };
+            let view = super::View::pinned(
+                &snapshot,
+                &self.sek,
+                &self.channel_id,
+                self.genesis().creator_pubkey().fingerprint(),
+                now.get(),
+            )?;
+            let Some(entry) = view.source(&support)? else {
+                return Ok(None);
+            };
+            if entry.payload.as_deref()
+                != Some(
+                    super::super::private_session::support_body(&self.channel_id, &self.me())
+                        .as_slice(),
+                )
+            {
+                return Err(invalid("sender Session support binding"));
+            }
+            let Some(chain) = self.drive.chain.as_ref() else {
+                return Ok(None);
+            };
+            let root = self.genesis().creator_pubkey().fingerprint();
+            let mut floors = Vec::with_capacity(2);
+            for recipient in [self.me(), work.recipient] {
+                let key = (self.me(), recipient, self.epoch, chain.chain_id());
+                let Some(floor) = super::super::session_projection::floor_index::latest_source(
+                    &snapshot,
+                    &self.sek,
+                    &self.channel_id,
+                    root,
+                    now.get(),
+                    &key,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if floor.skeleton.seq > plan.statement.head.head.root.leaves {
+                    return Err(pending("Pending: Session floor is newer than sender head"));
+                }
+                floors.push(floor);
+            }
+            let support = keep(&mut plan.sources, entry);
+            let mut floors: Vec<_> = floors
+                .into_iter()
+                .map(|entry| keep(&mut plan.sources, entry))
+                .collect();
+            floors.sort_by_key(|at| at.seq);
+            plan.statement.value.session = Some(SessionSources { support, floors });
+            return Ok(None);
+        }
         if active {
             if !work.read_trusted {
                 return Err(pending(
@@ -1084,7 +1175,7 @@ impl ChannelState {
             .map(|id| read.history_head(&id))
             .transpose()?
             .flatten();
-        e.array(14)
+        e.array(16)
             .uint(self.epoch)
             .uint(self.sender.chain_id())
             .uint(own.map_or(0, |head| head.root.controls));
@@ -1110,6 +1201,21 @@ impl ChannelState {
         }
         e.uint(self.trust_reconciled_generation)
             .uint(u64::from(self.forward_migrated));
+        let snapshot = store.snapshot()?;
+        let floor = super::super::session_projection::floor_index::author(
+            super::super::entry_store::Transaction::Snapshot(&snapshot),
+            &self.sek,
+            &self.channel_id,
+            &self.me(),
+        )?;
+        let control = super::super::session_projection::private_index::control(
+            &snapshot,
+            &self.sek,
+            &self.channel_id,
+            &self.me(),
+        )?;
+        e.uint(floor.revision)
+            .bytes(control.support.as_ref().map_or(&[][..], |hash| &hash[..]));
         Ok(sha256_concat(&[
             b"vox/sender-publication-inputs/v1",
             &e.finish(),

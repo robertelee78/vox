@@ -900,6 +900,8 @@ pub(in crate::node::channel) fn remove(
     saved: &Stored,
 ) -> Result<()> {
     let mut index = Write::open(batch, sek, room)?;
+    #[cfg(feature = "authority-candidate")]
+    super::current_view::remove(&mut index, id, saved)?;
     super::activity_index::remove(&mut index, id)?;
     index.header.activity_generation =
         index

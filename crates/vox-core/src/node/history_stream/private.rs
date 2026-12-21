@@ -72,6 +72,10 @@ pub(super) struct Asking {
     archive_last: bool,
     /// Whether this room's automatic archive work was parked at the last look.
     parked: bool,
+    // One origin's selection per connection. Never use this continuation
+    // as the receiver's history cursor or a grant to another donor.
+    #[cfg(feature = "authority-candidate")]
+    selection: Option<(Cursor, u64, Vec<u8>)>,
     /// A private exchange just ran: the public plan has the next turn.
     pub(super) yielded: bool,
 }
@@ -114,7 +118,11 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
         return archive_or_idle(c, state, owed).await;
     }
     // Keep automatic archive refetch parked rather than comparing unrelated clocks.
-    let (peer, prefer_live, told) = (c.peer, parked || !state.live_last, tip);
+    #[cfg(feature = "authority-candidate")]
+    let candidate = super::fence::negotiated(c.conn.serial());
+    #[cfg(not(feature = "authority-candidate"))]
+    let candidate = false;
+    let (peer, prefer_live, told) = (c.peer, candidate || parked || !state.live_last, tip);
     let chosen = locked(c, move |room, store| {
         room.select_private_ask(
             store,
@@ -137,7 +145,46 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
             return archive_or_idle(c, state, owed).await;
         }
     };
+    #[cfg(feature = "authority-candidate")]
+    let ask = {
+        let mut ask = ask;
+        if let sessionstream::Query::LiveTail { through } = &ask.query {
+            let seen = if ask.cursor.incarnation == through.incarnation {
+                ask.cursor.after
+            } else {
+                0
+            };
+            if candidate
+                && ((parked && seen == 0)
+                    || through.after.saturating_sub(seen) > sessionstream::PAGE_RECORDS as u64)
+            {
+                let resume = state.selection.as_ref().filter(|(anchor, rev, _)| {
+                    anchor.incarnation == through.incarnation
+                        && anchor.after > seen
+                        && *rev == ask.revision
+                });
+                if resume.is_none_or(|(_, _, token)| !token.is_empty())
+                    && locked(c, move |room, _| Ok(room.holds_drive_key(&peer))).await?
+                {
+                    ask.query = sessionstream::Query::Current {
+                        through: resume.map_or(through, |(anchor, _, _)| anchor).clone(),
+                        nonce: crate::identity::rng::random_array()?,
+                        resume: resume
+                            .map(|(_, _, token)| token.clone())
+                            .unwrap_or_default(),
+                    };
+                }
+            }
+        }
+        ask
+    };
     let automatic = ask.query.archive();
+    #[cfg(feature = "authority-candidate")]
+    let parked = parked
+        || state
+            .selection
+            .as_ref()
+            .is_some_and(|(_, revision, _)| *revision == ask.revision);
     if parked && automatic {
         state.quiet = Some(at);
         state.undecided = published;
@@ -162,12 +209,22 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
             Err(error) if automatic => (Err(again(&error)), Some(error)),
             Err(error) => return Err(error),
         };
+    #[cfg(feature = "authority-candidate")]
+    let selection = page.as_ref().ok().and_then(|p| {
+        p.current
+            .as_ref()
+            .map(|view| (p.cursor.clone(), revision, view.next.clone()))
+    });
     let delivered = deliver(c, revision, page, job, charge, None).await;
     if let Some(error) = refused {
         return Err(error);
     }
     match delivered {
         Ok(Delivered::Live(LivePageResult::Complete(true))) => {
+            #[cfg(feature = "authority-candidate")]
+            if let Some(selection) = selection {
+                state.selection = Some(selection);
+            }
             c.answered(RoundReason::Hint, true);
             // The exchange advanced this node's pull: what was quiet before it is not now.
             state.quiet = None;

@@ -324,6 +324,8 @@ impl OmpMirror {
             next_id: 1,
             failed: false,
             ended: false,
+            #[cfg(feature = "authority-candidate")]
+            turn_active: false,
             stop_reported,
         };
         let endpoint = endpoint.to_owned();
@@ -486,6 +488,8 @@ struct Follow {
     failed: bool,
     stop_reported: Arc<std::sync::atomic::AtomicBool>,
     ended: bool,
+    #[cfg(feature = "authority-candidate")]
+    turn_active: bool,
 }
 
 /// Whether a connect to a registration's socket failed because nothing listens there: the file
@@ -1686,10 +1690,19 @@ impl Follow {
             }
             "turn-start" => {
                 crate::wake::record_omp_state(&self.paths, &self.registration, true);
+                #[cfg(feature = "authority-candidate")]
+                if !self.turn_active {
+                    self.post(self.envelope("turn-start", None), "").await;
+                    self.turn_active = true;
+                }
                 self.ended = false;
             }
             "turn-end" => {
                 crate::wake::record_omp_state(&self.paths, &self.registration, false);
+                #[cfg(feature = "authority-candidate")]
+                {
+                    self.turn_active = false;
+                }
                 if !self.ended {
                     // A turn end belongs to the snapshot epoch that observed it, so a later
                     // rewind or reset hides it with the rest of that branch's activity.

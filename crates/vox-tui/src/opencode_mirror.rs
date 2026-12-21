@@ -127,6 +127,8 @@ impl OpenCodeMirror {
             tools: BTreeMap::new(),
             asks: BTreeMap::new(),
             ended: false,
+            #[cfg(feature = "authority-candidate")]
+            turn_active: false,
             failed: false,
             title: None,
             next_id: 1,
@@ -233,6 +235,8 @@ struct Follow {
     /// Whether the last thing posted was a turn's end: OpenCode reports a session idle more than
     /// once around an abort, and one turn ends once.
     ended: bool,
+    #[cfg(feature = "authority-candidate")]
+    turn_active: bool,
     /// An explicit producer failure ends this observation rather than guessing missing roles.
     failed: bool,
     /// The session's title as last said: OpenCode 2.x says a rename only in
@@ -735,6 +739,14 @@ impl Follow {
                 if text.trim().is_empty() {
                     return;
                 }
+                // Delivery may precede the busy event. A queued input alone
+                // does not mean that the running turn has changed.
+                #[cfg(feature = "authority-candidate")]
+                if !self.turn_active && ev["type"] == "session.inbox.delivered" {
+                    self.post(split(self.envelope(&sid, "turn-start", None), ""))
+                        .await;
+                    self.turn_active = true;
+                }
                 let mut e = self.envelope(&sid, "user", None);
                 e.insert("text".into(), json!(text));
                 let id = d.get("inboxID").and_then(Value::as_str).unwrap_or_default();
@@ -864,6 +876,10 @@ impl Follow {
                 self.tool_settled(&sid, id, &tool, ok, d).await;
             }
             "session.idle" if sid == self.session => {
+                #[cfg(feature = "authority-candidate")]
+                {
+                    self.turn_active = false;
+                }
                 self.flush_replies().await;
                 if !self.ended {
                     self.post(split(self.envelope(&sid, "turn-end", None), ""))
@@ -872,7 +888,19 @@ impl Follow {
                 }
             }
             "session.status" if sid == self.session => {
+                #[cfg(feature = "authority-candidate")]
+                if d.pointer("/status/type").and_then(Value::as_str) == Some("busy")
+                    && !self.turn_active
+                {
+                    self.post(split(self.envelope(&sid, "turn-start", None), ""))
+                        .await;
+                    self.turn_active = true;
+                }
                 if d.pointer("/status/type").and_then(Value::as_str) == Some("idle") {
+                    #[cfg(feature = "authority-candidate")]
+                    {
+                        self.turn_active = false;
+                    }
                     self.flush_replies().await;
                     if !self.ended {
                         self.post(split(self.envelope(&sid, "turn-end", None), ""))

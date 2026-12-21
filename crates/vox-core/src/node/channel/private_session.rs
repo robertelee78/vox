@@ -1077,7 +1077,24 @@ impl ChannelState {
 
     pub(super) fn supports_private(&mut self, store: &Store, peer: &Digest32) -> Result<bool> {
         if !self.current_session_control_ready(store, peer)? {
-            return Err(Error::StreamRefused(CONTROL_REFRESHING));
+            #[cfg(feature = "authority-candidate")]
+            let current =
+                if self.private_sessions.controls_import || self.private_sessions.restoring {
+                    false
+                } else {
+                    let read = self.entries.read(store, &self.sek, &self.channel_id)?;
+                    floor_index::source_replay(read.transaction(), &self.sek, &self.channel_id)?.1
+                        && read.current_session_evidence(
+                            peer,
+                            &self.me(),
+                            crate::time::Ms(self.now_hint),
+                        )?
+                };
+            #[cfg(not(feature = "authority-candidate"))]
+            let current = false;
+            if !current {
+                return Err(Error::StreamRefused(CONTROL_REFRESHING));
+            }
         }
         Ok(
             private_index::control(&store.snapshot()?, &self.sek, &self.channel_id, peer)?

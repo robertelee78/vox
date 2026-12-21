@@ -1247,6 +1247,10 @@ impl PendingSession {
         batch.put_segment(&self.room, SegmentKind::PrivateSession, id, &segment)?;
         batch.put_segment(&self.room, SegmentKind::KeyMaterial, SEG_DRIVE, &drive)?;
         private_index::put(&mut batch, sek, &self.room, id, &saved)?;
+        #[cfg(feature = "authority-candidate")]
+        super::super::session_projection::current_view::authored(
+            &mut batch, sek, &self.room, id, &saved,
+        )?;
         if let Some(completion) = completion {
             completion.queue(&mut batch)?;
         }

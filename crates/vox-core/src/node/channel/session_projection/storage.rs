@@ -89,9 +89,11 @@ pub(super) enum Tree {
     MetadataOpenings,
     ChronOpenings,
     ChronOpenSessions,
+    #[cfg(feature = "authority-candidate")]
+    CurrentByAuthor,
 }
 
-const TREES: usize = 47;
+const TREES: usize = 47 + cfg!(feature = "authority-candidate") as usize;
 
 impl Tree {
     fn index(self) -> usize {
@@ -143,6 +145,8 @@ impl Tree {
             Self::MetadataOpenings => 44,
             Self::ChronOpenings => 45,
             Self::ChronOpenSessions => 46,
+            #[cfg(feature = "authority-candidate")]
+            Self::CurrentByAuthor => 47,
         }
     }
 }
@@ -272,10 +276,11 @@ impl Header {
         // These are append-only derived roots within the current development format. Keep
         // every original locator; startup streams the absent private/control facts.
         if next == 0
-            || !matches!(
-                stored_trees,
-                26 | 29 | 30 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | TREES
-            )
+            || (stored_trees != TREES
+                && !matches!(
+                    stored_trees,
+                    26 | 29 | 30 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 47
+                ))
         {
             return Err(invalid("Session index header roots"));
         }
@@ -1020,6 +1025,8 @@ impl<'a, 's> Write<'a, 's> {
             Tree::MetadataOpenings,
             Tree::ChronOpenings,
             Tree::ChronOpenSessions,
+            #[cfg(feature = "authority-candidate")]
+            Tree::CurrentByAuthor,
         ];
         self.working = true;
         for _ in 0..limit {

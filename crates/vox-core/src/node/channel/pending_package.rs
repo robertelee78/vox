@@ -377,10 +377,23 @@ impl ChannelState {
         ) {
             return Ok(None);
         }
-        self.entries
-            .read(store, &self.sek, &self.channel_id)?
-            .current_body(entry, crate::time::Ms(self.now_hint))
-            .map(|grant| grant.map(Box::new))
+        let read = self.history_read(store)?;
+        let now = crate::time::Ms(self.now_hint);
+        let Some(grant) = read.current_body(entry, now)? else {
+            return Ok(None);
+        };
+        // The one-time opening cannot distinguish Drive from chat in
+        // advance. Wait for an advertised floor before spending the key of
+        // a package that follows that floor. Never gate the initial chat key.
+        if entry.skeleton.seq > grant.grant.seq
+            && read
+                .current_session_sources(&grant.sender, now)?
+                .is_some_and(|(_, refs)| refs.iter().all(|at| at.seq < entry.skeleton.seq))
+            && !read.current_session_evidence(&grant.sender, &grant.recipient, now)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(grant)))
     }
 
     pub(crate) fn prepare_pending_package(
@@ -786,8 +799,36 @@ impl ChannelState {
             #[cfg(feature = "authority-candidate")]
             if let Some(grant) = &current {
                 let body = &skdm.body;
-                if drive
-                    || body.channel_id != self.channel_id
+                if drive {
+                    // A chat grant cannot authorize a Session key. A logged
+                    // Drive release needs the author's own signed current
+                    // Session floors for this exact recipient and generation.
+                    let read = self.history_read(store)?;
+                    let generation = read.current_session_generation(
+                        &grant.sender,
+                        &grant.recipient,
+                        crate::time::Ms(self.now_hint),
+                    )?;
+                    let floor = session_projection::floor_index::floor(
+                        read.transaction(),
+                        &self.sek,
+                        &self.channel_id,
+                        &(grant.sender, grant.recipient, body.epoch, body.chain_id),
+                    )?;
+                    if !current_after_grant
+                        || grant.recipient != self.me()
+                        || body.author_id != grant.sender
+                        || body.epoch != grant.epoch
+                        || generation != Some((body.epoch, body.chain_id))
+                        || !floor.is_some_and(|(m, iteration, _)| {
+                            m == self.admission(&self.me()).0 && body.iteration >= iteration
+                        })
+                    {
+                        return Err(Error::StreamRefused(
+                            "Drive package differs from current Session floor",
+                        ));
+                    }
+                } else if body.channel_id != self.channel_id
                     || body.epoch != grant.epoch
                     || body.author_id != grant.sender
                     || grant.recipient != self.me()
@@ -1442,6 +1483,24 @@ impl Prepared {
                         if let Some(grant) = selected.current.as_deref() {
                             let index = entry_store::EntryIndex::default();
                             let view = index.in_batch(&batch, sek, &pending.room)?;
+                            if receipt.drive {
+                                let body = &selected.skdm.body;
+                                let key =
+                                    (grant.sender, grant.recipient, body.epoch, body.chain_id);
+                                if !session_projection::floor_index::floor(
+                                    entry_store::Transaction::Batch(&batch),
+                                    sek,
+                                    &pending.room,
+                                    &key,
+                                )?
+                                .is_some_and(
+                                    |(m, iteration, _)| {
+                                        m == pending.membership && body.iteration >= iteration
+                                    },
+                                ) {
+                                    return Err(Error::Profile(governance::REFRESHING));
+                                }
+                            }
                             if view.current_grant(&grant.sender, now)?.as_ref() != Some(grant)
                                 || (!selected.current_after_grant
                                     && crate::governance::membership::skdm_ref(&selected.skdm)
