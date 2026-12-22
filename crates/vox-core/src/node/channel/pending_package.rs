@@ -379,6 +379,11 @@ impl ChannelState {
         }
         let read = self.history_read(store)?;
         let now = crate::time::Ms(self.now_hint);
+        // This shortcut must not make a complete ordinary verifier wait for
+        // optional Session evidence. Its original key admission remains valid.
+        if self.ordinary_session_control_ready_in(&read, &entry.skeleton.author_id)? {
+            return Ok(None);
+        }
         let Some(grant) = read.current_body(entry, now)? else {
             return Ok(None);
         };

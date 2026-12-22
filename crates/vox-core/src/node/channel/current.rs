@@ -1124,7 +1124,13 @@ impl Read<'_> {
         let rotating = v2.kind == SignedEntryKind::Content
             && s.seq < g.grant.seq
             && w.rotation.as_ref().is_some_and(|cut| s.seq > cut.seq);
-        if !initial && ((!rotating && s.seq <= g.grant.seq) || s.seq < w.first_live) {
+        let session_package = v2.kind == SignedEntryKind::KeyPackage
+            && w.session_package.as_ref().is_some_and(|at| {
+                at.author == s.author_id && at.seq == s.seq && at.hash == entry.entry_hash()
+            });
+        if !initial
+            && ((!rotating && s.seq <= g.grant.seq) || (!session_package && s.seq < w.first_live))
+        {
             return Ok(None);
         }
         let Some(pre) = self.history_context(&v2.pre_context)? else {

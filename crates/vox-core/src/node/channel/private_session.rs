@@ -968,20 +968,29 @@ impl ChannelState {
             && self.current_session_control_ready(store, author)?)
     }
 
-    pub(super) fn current_session_control_ready_in(
+    pub(super) fn ordinary_session_control_ready_in(
         &self,
         read: &entry_store::Read<'_>,
         author: &Digest32,
     ) -> Result<bool> {
-        let pending = self.private_sessions.controls_import || self.private_sessions.restoring;
-        if pending_upgrade::control_ready(
+        pending_upgrade::control_ready(
             read,
             &self.sek,
             &self.channel_id,
             author,
             self.dag.verified_head(author),
-            pending,
-        )? {
+            self.private_sessions.controls_import || self.private_sessions.restoring,
+        )
+    }
+
+    pub(super) fn current_session_control_ready_in(
+        &self,
+        read: &entry_store::Read<'_>,
+        author: &Digest32,
+    ) -> Result<bool> {
+        #[cfg(feature = "authority-candidate")]
+        let pending = self.private_sessions.controls_import || self.private_sessions.restoring;
+        if self.ordinary_session_control_ready_in(read, author)? {
             return Ok(true);
         }
         // Readiness for this reader's current generation is not a complete

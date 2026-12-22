@@ -76,6 +76,10 @@ pub(super) struct Asking {
     // as the receiver's history cursor or a grant to another donor.
     #[cfg(feature = "authority-candidate")]
     selection: Option<(Cursor, u64, Vec<u8>)>,
+    /// A refused current selection falls back to the ordinary tail at this
+    /// exact anchor/revision; public publications alone do not retry it.
+    #[cfg(feature = "authority-candidate")]
+    current_refused: Option<(Cursor, u64)>,
     /// A private exchange just ran: the public plan has the next turn.
     pub(super) yielded: bool,
 }
@@ -155,6 +159,12 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
                 0
             };
             if candidate
+                && !state
+                    .current_refused
+                    .as_ref()
+                    .is_some_and(|(anchor, revision)| {
+                        anchor == through && *revision == ask.revision
+                    })
                 && ((parked && seen == 0)
                     || through.after.saturating_sub(seen) > sessionstream::PAGE_RECORDS as u64)
             {
@@ -208,9 +218,12 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
             #[cfg(feature = "authority-candidate")]
             {
                 state.selection = None;
+                if let sessionstream::Query::Current { through, .. } = &ask.query {
+                    state.current_refused = Some((through.clone(), revision));
+                }
             }
-            state.quiet = Some(at);
-            state.undecided = published;
+            state.quiet = None;
+            state.undecided = None;
             crate::node::status::SyncBook::with(&c.book, c.room, c.peer, |status| {
                 status.note_failure(error.to_string());
             });

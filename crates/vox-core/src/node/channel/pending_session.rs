@@ -1169,6 +1169,149 @@ impl PendingSession {
             self.begin_drive(store, sek)?;
         }
         self.ensure_floors(store, sek, signer)?;
+        #[cfg(feature = "authority-candidate")]
+        if !crate::node::sessions::is_record(&content.body)
+            && !crate::node::drive::is_key_changed(&content.session_id)
+        {
+            self.refresh_current_opening(store, sek, signer, &content.session_id)?;
+        }
+        self.append_record(
+            store,
+            sek,
+            signer,
+            content,
+            completion,
+            (attention_after, None),
+        )
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn refresh_current_opening(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        signer: &dyn RootSigner,
+        session: &str,
+    ) -> Result<()> {
+        use super::super::session_projection::current_view;
+        use vox_agentcomms::envelope::{Envelope, SESSION};
+
+        let snapshot = store.snapshot()?;
+        let room = self.room;
+        let Some(opening) = current_view::opening(&snapshot, sek, &room, &self.me, session)? else {
+            return Ok(());
+        };
+        let first = opening.record(opening.id)?;
+        let current = self
+            .drive
+            .chain
+            .as_ref()
+            .ok_or(Error::Profile("drive key missing"))?;
+        let header = &first.record.message.header;
+        if (header.epoch, header.chain_id) == (current.epoch(), current.chain_id())
+            || self.expired(store, sek, &first)?
+        {
+            return Ok(());
+        }
+        let row = first
+            .row
+            .as_ref()
+            .ok_or(Error::MalformedAtRest("current Session opening unreadable"))?;
+        let envelope = Envelope::parse(&row.body)
+            .map_err(|_| Error::MalformedAtRest("current Session opening envelope"))?;
+        let bundle = envelope.data["session_parts"].as_str();
+        let count = if bundle.is_some() {
+            serde_json::from_str::<serde_json::Value>(&row.body)
+                .ok()
+                .and_then(|v| v["part"][1].as_u64())
+                .filter(|count| *count != 0)
+                .ok_or(Error::MalformedAtRest("current Session opening parts"))?
+        } else {
+            1
+        };
+        // Validate the whole selected bundle before writing any copy. Work and
+        // resident memory depend on this metadata alone, never Session history.
+        let mut id = opening.id;
+        for number in 1..=count {
+            let saved = opening.record(id)?;
+            let row = saved.row.as_ref().ok_or(Error::MalformedAtRest(
+                "current Session metadata unreadable",
+            ))?;
+            let env = Envelope::parse(&row.body)
+                .map_err(|_| Error::MalformedAtRest("current Session metadata envelope"))?;
+            if row.author != self.me
+                || row.session_id != session
+                || saved.record.message.header.author_id != self.me
+                || env.kind != SESSION
+                || env.data["session_parts"].as_str() != bundle
+                || bundle.is_some()
+                    && !serde_json::from_str::<serde_json::Value>(&row.body).is_ok_and(|v| {
+                        v["part"].as_array().is_some_and(|part| {
+                            part.len() == 2
+                                && part[0].as_u64() == Some(number)
+                                && part[1].as_u64() == Some(count)
+                        })
+                    })
+            {
+                return Err(Error::MalformedAtRest("current Session metadata binding"));
+            }
+            if self.expired(store, sek, &saved)? {
+                return Ok(());
+            }
+            if number < count {
+                id = opening
+                    .next(id)?
+                    .ok_or(Error::StreamRefused(floor_index::REFRESHING))?;
+            }
+        }
+        let mut id = opening.id;
+        let mut replacement = opening.id;
+        for number in 1..=count {
+            let saved = opening.record(id)?;
+            let row = saved.row.ok_or(Error::MalformedAtRest(
+                "current Session metadata unreadable",
+            ))?;
+            let content = crate::node::content::SessionEntry::new(
+                row.created_millis,
+                &row.session_id,
+                &row.body,
+            )?;
+            let selected = if number == count {
+                replacement
+            } else {
+                opening.id
+            };
+            let hash = self.append_record(
+                store,
+                sek,
+                signer,
+                content,
+                None,
+                (saved.attention_after, (count != 1).then_some(selected)),
+            )?;
+            if number == 1 && count != 1 {
+                replacement = private_index::find(&store.snapshot()?, sek, &self.room, &hash)?
+                    .ok_or(Error::MalformedAtRest("current Session copy missing"))?;
+            }
+            if number < count {
+                id = opening.next(id)?.ok_or(Error::MalformedAtRest(
+                    "current Session metadata part missing",
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_record(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        signer: &dyn RootSigner,
+        content: crate::node::content::SessionEntry,
+        completion: Option<&Completion>,
+        (attention_after, current_opening): (Option<AttentionOpening>, Option<u64>),
+    ) -> Result<Digest32> {
+        governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
         let boundary =
             if attention_after.is_none() && crate::node::sessions::is_record(&content.body) {
                 Some(self.boundary(store, sek)?)
@@ -1249,8 +1392,15 @@ impl PendingSession {
         private_index::put(&mut batch, sek, &self.room, id, &saved)?;
         #[cfg(feature = "authority-candidate")]
         super::super::session_projection::current_view::authored(
-            &mut batch, sek, &self.room, id, &saved,
+            &mut batch,
+            sek,
+            &self.room,
+            id,
+            &saved,
+            current_opening,
         )?;
+        #[cfg(not(feature = "authority-candidate"))]
+        let _ = current_opening;
         if let Some(completion) = completion {
             completion.queue(&mut batch)?;
         }

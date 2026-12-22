@@ -7,6 +7,7 @@ use super::activity_index::{self, member_key, Kind};
 use super::record::Key;
 use super::storage::{Read, Tree, Write};
 use crate::atrest::sek::Sek;
+use crate::atrest::store::{open_segment, SegmentKind};
 use crate::error::{Error, Result};
 use crate::hash::Digest32;
 use crate::node::store::{Batch, Snapshot};
@@ -30,12 +31,75 @@ fn key(kind: u8, scope: &Digest32, position: u64) -> Key {
     k
 }
 
+/// A point-selected active opening and its exact metadata successors. Holding this
+/// snapshot keeps a multi-part copy independent of the new records it appends.
+pub(in crate::node::channel) struct Opening<'a> {
+    read: Read<'a>,
+    snapshot: &'a Snapshot,
+    sek: &'a Sek,
+    room: &'a Digest32,
+    group: Digest32,
+    pub id: u64,
+}
+
+impl Opening<'_> {
+    pub fn record(&self, id: u64) -> Result<Stored> {
+        let segment = self
+            .snapshot
+            .get_segment_bounded(
+                self.room,
+                SegmentKind::PrivateSession,
+                id,
+                2 * crate::node::sessionstream::MAX_RECORD,
+            )?
+            .ok_or(Error::MalformedAtRest("current Session opening missing"))?;
+        Stored::read(&open_segment(
+            self.sek,
+            SegmentKind::PrivateSession,
+            id,
+            &segment,
+        )?)
+    }
+
+    pub fn next(&self, after: u64) -> Result<Option<u64>> {
+        let after = key(METADATA, &self.group, after);
+        Ok(self
+            .read
+            .next(INDEX, Some(after))?
+            .filter(|(k, _)| k[..33] == after[..33])
+            .map(|(_, id)| id))
+    }
+}
+
+pub(in crate::node::channel) fn opening<'a>(
+    snapshot: &'a Snapshot,
+    sek: &'a Sek,
+    room: &'a Digest32,
+    author: &Digest32,
+    session: &str,
+) -> Result<Option<Opening<'a>>> {
+    let read = Read::open(snapshot, sek, room)?;
+    let group = activity_index::group(session, author);
+    let Some(id) = read.find(INDEX, &key(OPEN, &group, 0))? else {
+        return Ok(None);
+    };
+    Ok(Some(Opening {
+        read,
+        snapshot,
+        sek,
+        room,
+        group,
+        id,
+    }))
+}
+
 pub(in crate::node::channel) fn authored(
     batch: &mut Batch<'_>,
     sek: &Sek,
     room: &Digest32,
     id: u64,
     saved: &Stored,
+    current_opening: Option<u64>,
 ) -> Result<()> {
     let row = saved
         .row
@@ -50,8 +114,10 @@ pub(in crate::node::channel) fn authored(
                     .ok()
                     .and_then(|v| v["part"][0].as_u64())
                     .unwrap_or(1);
-                if part == 1 {
-                    index.set(INDEX, key(OPEN, &group, 0), Some(id))?;
+                // A refresh keeps the complete old opening selected until its
+                // last part commits, then publishes its new first part atomically.
+                if let Some(opening) = current_opening.or_else(|| (part == 1).then_some(id)) {
+                    index.set(INDEX, key(OPEN, &group, 0), Some(opening))?;
                 }
                 index.set(INDEX, key(METADATA, &group, id), Some(id))?;
                 return index.seal();
