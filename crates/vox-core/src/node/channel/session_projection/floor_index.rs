@@ -391,8 +391,9 @@ pub(in crate::node::channel) fn source_at(
         .transpose()
 }
 
-/// One positive current-generation floor source, never a completeness or historical coverage
-/// claim. Refuse a folded boundary that no longer equals the original at its stored sequence.
+/// One positive current-generation floor source, never historical coverage.
+/// None means the settled state cannot use this shortcut; missing or still
+/// refreshing inputs return Pending instead of a false permanent absence.
 #[cfg(feature = "authority-candidate")]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::node::channel) fn latest_source(
@@ -404,24 +405,28 @@ pub(in crate::node::channel) fn latest_source(
     key: &SessionFloorKey,
 ) -> Result<Option<crate::log::entry::Entry>> {
     let tx = Transaction::Snapshot(snapshot);
+    use crate::node::channel::governance::ContentEligibility::{Eligible, Ineligible, Refreshing};
+    let pending = || Error::Profile("Pending: current Session floor original not ready");
     if author(tx, sek, room, &key.0)?.announced != Some(key.3) {
-        return Ok(None);
+        return Err(pending());
     }
     let view = crate::node::channel::governance::View::pinned(snapshot, sek, room, root, now)?;
-    if !view.never_removed(&key.0)? || !view.never_removed(&key.1)? {
-        return Ok(None);
+    match view.session_floor_eligibility(&key.0, &key.1)? {
+        Eligible => {}
+        Ineligible => return Ok(None),
+        Refreshing => return Err(pending()),
     }
     let Some(bytes) = descriptor(tx, sek, room, Tree::Floors, &floor_key(key))? else {
-        return Ok(None);
+        return Err(pending());
     };
     let (boundary, Some(seq)) = stored(&bytes)? else {
-        return Ok(None);
+        return Err(pending());
     };
     let Some(hash) = source_at(tx, sek, room, &key.0, seq)? else {
-        return Ok(None);
+        return Err(pending());
     };
     let Some(entry) = view.source(&hash)? else {
-        return Ok(None);
+        return Err(pending());
     };
     let Some(floor) = entry.payload.as_deref().and_then(Floor::read) else {
         return Err(bad());

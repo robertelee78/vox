@@ -764,7 +764,7 @@ impl ChannelState {
                 Ok(())
             } else if refreshing.contains(node) {
                 #[cfg(feature = "authority-candidate")]
-                if view.read_index().parked_before(node)?.is_some()
+                if view.read_index().has_current_witness(node)?
                     && view
                         .read_index()
                         .current_session_sources(node, super::super::current::wall())?
@@ -1194,12 +1194,6 @@ impl ChannelState {
                 let mut drivable: std::collections::BTreeSet<Digest32> =
                     authors.iter().copied().collect();
                 for author in &refreshing {
-                    #[cfg(feature = "authority-candidate")]
-                    if view.read_index().parked_before(author)?.is_some() {
-                        // A stale cut cannot keep a visible approval enabled.
-                        // Retain its metadata without claiming current Drive.
-                        continue;
-                    }
                     if self.drive_kept_in(view, author)?.unwrap_or(true) {
                         drivable.insert(*author);
                     }

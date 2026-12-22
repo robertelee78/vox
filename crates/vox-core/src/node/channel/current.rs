@@ -805,6 +805,12 @@ impl Read<'_> {
         Ok(Some((w.grant.head, refs)))
     }
 
+    /// A retained witness, including one awaiting a fresh compatible proof.
+    /// The separate archive parked marker survives retirement and is not access state.
+    pub(crate) fn has_current_witness(&self, author: &Digest32) -> Result<bool> {
+        Ok(Witness::load(self, author)?.is_some())
+    }
+
     /// Operation readiness only: individual floor authorization, continuity and Drive checks
     /// remain the native private-session verifier's responsibility.
     pub(crate) fn current_session_evidence(

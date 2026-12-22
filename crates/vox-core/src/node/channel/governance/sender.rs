@@ -1022,7 +1022,11 @@ impl ChannelState {
                     &key,
                 )?
                 else {
-                    return Err(pending("Pending: current Session floor original not ready"));
+                    // A settled removal/readmission or superseded boundary
+                    // permanently rules out this latest-only Session proof.
+                    // The ordinary Read statement must still be published.
+                    plan.session_selected = true;
+                    return Ok(None);
                 };
                 if floor.skeleton.seq > plan.statement.head.head.root.leaves {
                     return Err(pending("Pending: Session floor is newer than sender head"));
