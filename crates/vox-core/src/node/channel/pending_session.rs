@@ -662,7 +662,7 @@ impl PendingSession {
                 controls.require_trust_withdrawn(store, signer)?;
             }
         }
-        if let SessionWrite::Package { package, .. } = write {
+        if let SessionWrite::Package { package, mark, .. } = write {
             let controls = self
                 .controls
                 .as_mut()
@@ -683,6 +683,7 @@ impl PendingSession {
                 SignedEntryKind::KeyPackage,
                 crate::time::Ms(self.now),
                 &extra,
+                mark.is_none(),
             )?;
             return Ok(SessionSaved::Package { package });
         }

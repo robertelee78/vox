@@ -3066,7 +3066,7 @@ pub async fn sessions(paths: &Paths, room: &str, json: bool) -> Result<(), AppEr
     let mut notes = Vec::new();
     for member in &refreshing {
         notes.push(format!(
-            "fetching {}'s Sessions now",
+            "waiting for verified Session access from {}",
             crate::ident::name_of(member)
         ));
     }

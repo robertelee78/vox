@@ -763,6 +763,15 @@ impl ChannelState {
             if authors.contains(node) {
                 Ok(())
             } else if refreshing.contains(node) {
+                #[cfg(feature = "authority-candidate")]
+                if view.read_index().parked_before(node)?.is_some() {
+                    // A cut cannot establish this author's changed permission
+                    // history yet. It is not bounded local projection work:
+                    // fail closed now instead of the IPC's 30-second retry.
+                    return Err(Failure::Request(
+                        "Session access is waiting for verified permission history; answer at the originating computer",
+                    ));
+                }
                 Err(Failure::Request(REFRESHING))
             } else {
                 Err(Failure::Request(CANNOT_READ))
@@ -1180,6 +1189,12 @@ impl ChannelState {
                 let mut drivable: std::collections::BTreeSet<Digest32> =
                     authors.iter().copied().collect();
                 for author in &refreshing {
+                    #[cfg(feature = "authority-candidate")]
+                    if view.read_index().parked_before(author)?.is_some() {
+                        // A stale cut cannot keep a visible approval enabled.
+                        // Retain its metadata without claiming current Drive.
+                        continue;
+                    }
                     if self.drive_kept_in(view, author)?.unwrap_or(true) {
                         drivable.insert(*author);
                     }

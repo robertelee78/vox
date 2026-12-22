@@ -168,10 +168,13 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
                 && ((parked && seen == 0)
                     || through.after.saturating_sub(seen) > sessionstream::PAGE_RECORDS as u64)
             {
-                let resume = state.selection.as_ref().filter(|(anchor, rev, _)| {
+                let resume = state.selection.as_ref().filter(|(anchor, rev, token)| {
                     anchor.incarnation == through.incarnation
                         && anchor.after > seen
                         && *rev == ask.revision
+                        // Pin an unfinished walk, not an already completed
+                        // selection. A new tip must select fresh dispositions.
+                        && (!token.is_empty() || anchor == through)
                 });
                 if resume.is_none_or(|(_, _, token)| !token.is_empty())
                     && locked(c, move |room, _| Ok(room.holds_drive_key(&peer))).await?

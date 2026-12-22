@@ -10,6 +10,8 @@ use crate::atrest::sek::Sek;
 use crate::atrest::store::{open_segment, SegmentKind};
 use crate::error::{Error, Result};
 use crate::hash::Digest32;
+use crate::log::entry::Entry;
+use crate::log::history::SignedEntryKind;
 use crate::node::store::{Batch, Snapshot};
 use vox_agentcomms::envelope::{Envelope, SESSION, SESSION_END};
 
@@ -22,6 +24,8 @@ const TURN: u8 = 3;
 const METADATA: u8 = 4;
 const PART: u8 = 5;
 const DECIDED: u8 = 6;
+// Point-only locators sit beyond the page walk's terminal DECIDED run.
+const PACKAGE: u8 = 7;
 
 fn key(kind: u8, scope: &Digest32, position: u64) -> Key {
     let mut k = [0; 64];
@@ -29,6 +33,38 @@ fn key(kind: u8, scope: &Digest32, position: u64) -> Key {
     k[1..33].copy_from_slice(scope);
     k[33..41].copy_from_slice(&position.to_be_bytes());
     k
+}
+
+/// Called only for an original native Drive KeyPackage in its public append batch.
+pub(in crate::node::channel) fn released_package(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    entry: &Entry,
+) -> Result<()> {
+    let recipient = entry
+        .skeleton
+        .v2
+        .as_ref()
+        .filter(|header| header.kind == SignedEntryKind::KeyPackage)
+        .and_then(|header| header.recipient)
+        .ok_or(Error::MalformedAtRest("current Drive package header"))?;
+    let mut index = Write::open(batch, sek, room)?;
+    index.set(INDEX, key(PACKAGE, &recipient, 0), Some(entry.skeleton.seq))?;
+    index.seal()
+}
+
+/// Select the original release without walking public or private history.
+pub(in crate::node::channel) fn package(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    recipient: &Digest32,
+) -> Result<Option<u64>> {
+    let Some(read) = Read::existing(snapshot, sek, room)? else {
+        return Ok(None);
+    };
+    read.find(INDEX, &key(PACKAGE, recipient, 0))
 }
 
 /// A point-selected active opening and its exact metadata successors. Holding this

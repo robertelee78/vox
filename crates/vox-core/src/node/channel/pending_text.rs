@@ -840,7 +840,7 @@ impl PendingText {
         signed_kind: SignedEntryKind,
         now: crate::time::Ms,
     ) -> Result<Digest32> {
-        self.append_control_owned_with(store, signer, payload, kind, signed_kind, now, &[])
+        self.append_control_owned_with(store, signer, payload, kind, signed_kind, now, &[], false)
     }
 
     /// The caller's key-material rows share the exact signed control's durable transaction.
@@ -854,9 +854,20 @@ impl PendingText {
         signed_kind: SignedEntryKind,
         now: crate::time::Ms,
         extra: &[(u64, Option<SealedSegment>)],
+        drive_package: bool,
     ) -> Result<Digest32> {
         self.now_millis = now.get();
-        self.append(store, signer, payload, kind, signed_kind, None, extra, None)?;
+        self.append_with_package(
+            store,
+            signer,
+            payload,
+            kind,
+            signed_kind,
+            None,
+            extra,
+            None,
+            drive_package,
+        )?;
         let hash = self
             .committed
             .last()
@@ -1038,10 +1049,38 @@ impl PendingText {
         payload: Vec<u8>,
         kind: EntryKind,
         signed_kind: SignedEntryKind,
-        mut rendered: Option<Rendered>,
+        rendered: Option<Rendered>,
         extra: &[(u64, Option<SealedSegment>)],
         boundary: Option<&recovery::AppendBoundary>,
     ) -> Result<()> {
+        self.append_with_package(
+            store,
+            signer,
+            payload,
+            kind,
+            signed_kind,
+            rendered,
+            extra,
+            boundary,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_with_package(
+        &mut self,
+        store: &Store,
+        signer: &dyn RootSigner,
+        payload: Vec<u8>,
+        kind: EntryKind,
+        signed_kind: SignedEntryKind,
+        mut rendered: Option<Rendered>,
+        extra: &[(u64, Option<SealedSegment>)],
+        boundary: Option<&recovery::AppendBoundary>,
+        drive_package: bool,
+    ) -> Result<()> {
+        #[cfg(not(feature = "authority-candidate"))]
+        let _ = drive_package;
         let releases_key = matches!(
             signed_kind,
             SignedEntryKind::Content | SignedEntryKind::KeyPackage
@@ -1252,6 +1291,12 @@ impl PendingText {
             session_projection::private_index::observe_public(
                 &mut batch, sek, &self.room, &entry, self.epoch,
             )?;
+            #[cfg(feature = "authority-candidate")]
+            if drive_package && self.sparse {
+                session_projection::current_view::released_package(
+                    &mut batch, sek, &self.room, &entry,
+                )?;
+            }
             let late = self
                 .entries
                 .read(store, sek, &self.room)?

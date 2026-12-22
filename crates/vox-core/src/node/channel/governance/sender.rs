@@ -1064,17 +1064,39 @@ impl ChannelState {
             let mut package: Option<Entry> = None;
             for source in floors.iter().chain(std::iter::once(&entry)) {
                 if let Some(original) = predecessor(source)? {
-                    if original.skeleton.v2.as_ref().is_some_and(|v| {
-                        v.kind == SignedEntryKind::KeyPackage && v.recipient == Some(work.recipient)
-                    }) && package
-                        .as_ref()
-                        .is_none_or(|old| old.skeleton.seq < original.skeleton.seq)
-                    {
-                        package = Some(original.clone());
-                    }
                     keep(&mut plan.sources, original);
                 }
             }
+            // Release order need not match floor order when several holders
+            // receive keys. Use the atomic native Drive-only point locator,
+            // never search backward through package or message history.
+            if let Some(seq) = super::super::session_projection::current_view::package(
+                &snapshot,
+                &self.sek,
+                &self.channel_id,
+                &work.recipient,
+            )?
+            .filter(|seq| {
+                self.drive.delivered.get(&work.recipient) == Some(&chain.chain_id())
+                    && matches!(&plan.statement.value.consent,
+                        ConsentValue::Grant{source,..} if *seq > source.seq)
+            }) {
+                if let Some(header) = read.history_position_header(&self.me(), seq)? {
+                    if header.skeleton.epoch == self.epoch
+                        && seq <= plan.statement.head.head.root.leaves
+                        && header.skeleton.v2.as_ref().is_some_and(|v| {
+                            v.kind == SignedEntryKind::KeyPackage
+                                && v.recipient == Some(work.recipient)
+                        })
+                    {
+                        let mut header = header;
+                        header.payload = None;
+                        keep(&mut plan.sources, header.clone());
+                        package = Some(header);
+                    }
+                }
+            }
+            let release = package.as_ref().map(reference);
             if let Some(package) = package {
                 if let Some(original) = predecessor(&package)? {
                     keep(&mut plan.sources, original);
@@ -1086,7 +1108,11 @@ impl ChannelState {
                 .map(|entry| keep(&mut plan.sources, entry))
                 .collect();
             floors.sort_by_key(|at| at.seq);
-            plan.statement.value.session = Some(SessionSources { support, floors });
+            plan.statement.value.session = Some(SessionSources {
+                support,
+                floors,
+                package: release,
+            });
             return Ok(None);
         }
         if active {

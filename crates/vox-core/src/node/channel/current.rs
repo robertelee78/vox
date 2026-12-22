@@ -414,11 +414,15 @@ impl Witness {
         }
         e.array(usize::from(self.session.is_some()));
         if let Some(session) = &self.session {
-            e.array(2);
+            e.array(3);
             session.support.encode(&mut e);
             e.array(session.floors.len());
             for floor in &session.floors {
                 floor.encode(&mut e);
+            }
+            e.array(usize::from(session.package.is_some()));
+            if let Some(package) = &session.package {
+                package.encode(&mut e);
             }
         }
         e.array(usize::from(self.session_package.is_some()));
@@ -503,7 +507,11 @@ impl Witness {
         } else {
             match d.array()? {
                 0 => None,
-                1 if d.array()? == 2 => {
+                1 => {
+                    let arity = d.array()?;
+                    if arity != 2 && arity != 3 {
+                        return Err(invalid());
+                    }
                     let support = EntryReference::decode(&mut d)?;
                     let count = d.array()?;
                     if count >= MAX_SESSION_SOURCES {
@@ -513,7 +521,20 @@ impl Witness {
                     for _ in 0..count {
                         floors.push(EntryReference::decode(&mut d)?);
                     }
-                    Some(SessionSources { support, floors })
+                    let package = if arity == 3 {
+                        match d.array()? {
+                            0 => None,
+                            1 => Some(EntryReference::decode(&mut d)?),
+                            _ => return Err(invalid()),
+                        }
+                    } else {
+                        None
+                    };
+                    Some(SessionSources {
+                        support,
+                        floors,
+                        package,
+                    })
                 }
                 _ => return Err(invalid()),
             }
@@ -1562,26 +1583,11 @@ impl ChannelState {
             .leaves
             .saturating_sub(MAX_PAGE_ENTRIES as u64 - 1)
             .max(rotation.as_ref().map_or(source.seq, |at| at.seq));
-        let session_package = s.value.session.as_ref().and_then(|_| {
-            proof
-                .controls
-                .iter()
-                .filter_map(|(at, kind)| {
-                    (*kind == SignedEntryKind::KeyPackage
-                        && at.author == author
-                        && at.seq > source.seq
-                        && artifact.sources.get(&at.hash).is_some_and(|original| {
-                            original
-                                .entry
-                                .skeleton
-                                .v2
-                                .as_ref()
-                                .is_some_and(|v| v.recipient == Some(s.recipient))
-                        }))
-                    .then_some(at.clone())
-                })
-                .max_by_key(|at| at.seq)
-        });
+        let session_package = s
+            .value
+            .session
+            .as_ref()
+            .and_then(|session| session.package.clone());
         let witness = Witness {
             rotation,
             session: s.value.session.clone(),

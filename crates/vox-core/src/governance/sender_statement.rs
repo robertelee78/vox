@@ -180,6 +180,8 @@ pub struct SessionSources {
     pub support: EntryReference,
     /// Original sender and recipient floor statements, in signed feed order.
     pub floors: Vec<EntryReference>,
+    /// Exact original Drive key transport to this recipient, not key material.
+    pub package: Option<EntryReference>,
 }
 
 /// All sender-owned conclusions are authenticated directly, not hidden in an assembly digest.
@@ -227,12 +229,13 @@ impl SenderValue {
         }
         e.array(usize::from(self.session.is_some()));
         if let Some(session) = &self.session {
-            e.array(2);
+            e.array(3);
             session.support.encode(e);
             e.array(session.floors.len());
             for floor in &session.floors {
                 floor.encode(e);
             }
+            coordinate(e, &session.package);
         }
     }
     fn decode(d: &mut Decoder<'_>) -> Result<Self> {
@@ -250,7 +253,11 @@ impl SenderValue {
         let boundary = read_key_boundary(d)?;
         let session = match d.array()? {
             0 => None,
-            1 if d.array()? == 2 => {
+            1 => {
+                let arity = d.array()?;
+                if arity != 2 && arity != 3 {
+                    return Err(invalid("sender Session sources arity"));
+                }
                 let support = EntryReference::decode(d)?;
                 let count = d.array()?;
                 if count >= MAX_SESSION_SOURCES {
@@ -260,7 +267,16 @@ impl SenderValue {
                 for _ in 0..count {
                     floors.push(EntryReference::decode(d)?);
                 }
-                Some(SessionSources { support, floors })
+                let package = if arity == 3 {
+                    read_coordinate(d)?
+                } else {
+                    None
+                };
+                Some(SessionSources {
+                    support,
+                    floors,
+                    package,
+                })
             }
             _ => return Err(invalid("sender Session sources arity")),
         };
@@ -363,7 +379,10 @@ impl SenderStatement {
                 return Err(invalid("sender current Session floor count"));
             }
             let mut previous = 0;
-            for source in std::iter::once(&session.support).chain(&session.floors) {
+            for source in std::iter::once(&session.support)
+                .chain(&session.floors)
+                .chain(&session.package)
+            {
                 source.validate()?;
                 if source.author != self.sender || source.seq > self.head.head.root.leaves {
                     return Err(invalid("sender Session source owner/boundary"));
@@ -778,25 +797,38 @@ impl SenderArtifact {
                 }
                 d.finish()?;
                 controls.push((at.clone(), kind));
-                if let Some((previous, kind, original)) =
+                if let Some((previous, kind, _)) =
                     session_context_source(&mut self.evidence, &statement, &entry)?
                 {
-                    if kind == SignedEntryKind::KeyPackage
-                        && original
-                            .skeleton
-                            .v2
-                            .as_ref()
-                            .is_some_and(|v| v.recipient == Some(recipient))
-                        && package
-                            .as_ref()
-                            .is_none_or(|old| old.skeleton.seq < original.skeleton.seq)
-                    {
-                        package = Some(original);
-                    }
                     if !controls.iter().any(|(held, _)| held == &previous) {
                         controls.push((previous, kind));
                     }
                 }
+            }
+            if let Some(at) = &session.package {
+                let original = check_source(
+                    &mut self.evidence,
+                    at,
+                    Some(statement.head.head.id()),
+                    room,
+                    statement.epoch,
+                )?;
+                let grant = statement
+                    .value
+                    .consent
+                    .source()
+                    .ok_or(invalid("sender Session package without grant"))?;
+                if at.seq <= grant.seq
+                    || original.skeleton.v2.as_ref().is_none_or(|v| {
+                        v.kind != SignedEntryKind::KeyPackage || v.recipient != Some(recipient)
+                    })
+                {
+                    return Err(invalid("sender Session package recipient/kind"));
+                }
+                if !controls.iter().any(|(held, _)| held == at) {
+                    controls.push((at.clone(), SignedEntryKind::KeyPackage));
+                }
+                package = Some(original);
             }
             // One additional context-only original for the package to this
             // recipient. No recursion and no authority for installing it.
