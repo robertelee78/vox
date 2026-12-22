@@ -138,6 +138,24 @@ pub(in crate::node::channel) fn floor(
         .map(|bytes| boundary(&bytes))
         .transpose()
 }
+/// Exact original behind a retained generation's local floor. It is not a
+/// current-entitlement assertion; callers still check its committed branch.
+#[cfg(feature = "authority-candidate")]
+pub(in crate::node::channel) fn original_floor(
+    transaction: Transaction<'_, '_>,
+    sek: &Sek,
+    room: &Digest32,
+    key: &SessionFloorKey,
+) -> Result<Option<(SessionFloorBoundary, u64, Digest32)>> {
+    let Some(bytes) = descriptor(transaction, sek, room, Tree::Floors, &floor_key(key))? else {
+        return Ok(None);
+    };
+    let (boundary, Some(seq)) = stored(&bytes)? else {
+        return Ok(None);
+    };
+    Ok(source_at(transaction, sek, room, &key.0, seq)?.map(|hash| (boundary, seq, hash)))
+}
+
 /// The self-generation locator must point to the exact same descriptor as its floor.
 #[cfg(feature = "authority-candidate")]
 pub(in crate::node::channel) fn self_indexed(

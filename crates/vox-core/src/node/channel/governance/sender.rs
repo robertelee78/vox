@@ -972,7 +972,13 @@ impl ChannelState {
             && self.ended(now.get()).is_none()
             && view.authority_effect(super::fold::END, true)?.is_none();
         if work.drive_trusted && work.read_trusted && active && !plan.session_selected {
-            plan.session_selected = true;
+            // No Session has existed here yet: absence is known locally.
+            // Otherwise incomplete support/floor inputs are pending, never
+            // a signed absence that conflicts when those inputs arrive.
+            let Some(chain) = self.drive.chain.as_ref() else {
+                plan.session_selected = true;
+                return Ok(None);
+            };
             let snapshot = store.snapshot()?;
             let control = super::super::session_projection::private_index::control(
                 &snapshot,
@@ -981,7 +987,7 @@ impl ChannelState {
                 &self.me(),
             )?;
             let Some(support) = control.support else {
-                return Ok(None);
+                return Err(pending("Pending: current Session support not indexed"));
             };
             let view = super::View::pinned(
                 &snapshot,
@@ -991,7 +997,9 @@ impl ChannelState {
                 now.get(),
             )?;
             let Some(entry) = view.source(&support)? else {
-                return Ok(None);
+                return Err(pending(
+                    "Pending: current Session support original not ready",
+                ));
             };
             if entry.payload.as_deref()
                 != Some(
@@ -1001,9 +1009,6 @@ impl ChannelState {
             {
                 return Err(invalid("sender Session support binding"));
             }
-            let Some(chain) = self.drive.chain.as_ref() else {
-                return Ok(None);
-            };
             let root = self.genesis().creator_pubkey().fingerprint();
             let mut floors = Vec::with_capacity(2);
             for recipient in [self.me(), work.recipient] {
@@ -1017,7 +1022,7 @@ impl ChannelState {
                     &key,
                 )?
                 else {
-                    return Ok(None);
+                    return Err(pending("Pending: current Session floor original not ready"));
                 };
                 if floor.skeleton.seq > plan.statement.head.head.root.leaves {
                     return Err(pending("Pending: Session floor is newer than sender head"));
@@ -1070,14 +1075,14 @@ impl ChannelState {
             // Release order need not match floor order when several holders
             // receive keys. Use the atomic native Drive-only point locator,
             // never search backward through package or message history.
-            if let Some(seq) = super::super::session_projection::current_view::package(
+            if let Some((seq, _)) = super::super::session_projection::current_view::package(
                 &snapshot,
                 &self.sek,
                 &self.channel_id,
                 &work.recipient,
             )?
-            .filter(|seq| {
-                self.drive.delivered.get(&work.recipient) == Some(&chain.chain_id())
+            .filter(|(seq, generation)| {
+                *generation == chain.chain_id()
                     && matches!(&plan.statement.value.consent,
                         ConsentValue::Grant{source,..} if *seq > source.seq)
             }) {
@@ -1113,6 +1118,7 @@ impl ChannelState {
                 floors,
                 package: release,
             });
+            plan.session_selected = true;
             return Ok(None);
         }
         if active {

@@ -26,6 +26,66 @@ const PART: u8 = 5;
 const DECIDED: u8 = 6;
 // Point-only locators sit beyond the page walk's terminal DECIDED run.
 const PACKAGE: u8 = 7;
+const RETAINED_FLOOR: u8 = 8;
+
+fn retained_floor_key(key: &crate::node::drive::SessionFloorKey) -> Key {
+    let scope = crate::hash::sha256_concat(&[
+        b"vox/current-retained-floor/v1",
+        &key.0,
+        &key.1,
+        &key.2.to_be_bytes(),
+        &key.3.to_be_bytes(),
+    ]);
+    self::key(RETAINED_FLOOR, &scope, 0)
+}
+
+/// A local operation receipt, never an entitlement or a key. Its binding
+/// includes the live witness's control frontier and the actual retained key.
+pub(in crate::node::channel) fn remember_floor(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    key: &crate::node::drive::SessionFloorKey,
+    binding: &Digest32,
+) -> Result<()> {
+    let key = retained_floor_key(key);
+    let mut index = Write::open(batch, sek, room)?;
+    if let Some(id) = index.find(INDEX, &key)? {
+        if index.descriptor(id)?.as_slice() == binding {
+            return Ok(());
+        }
+        index.replace_descriptor(id, binding)?;
+    } else {
+        let id = index.put_descriptor(binding)?;
+        index.set(INDEX, key, Some(id))?;
+    }
+    index.seal()
+}
+
+pub(in crate::node::channel) fn remembers_floor(
+    transaction: super::super::entry_store::Transaction<'_, '_>,
+    sek: &Sek,
+    room: &Digest32,
+    key: &crate::node::drive::SessionFloorKey,
+    binding: &Digest32,
+) -> Result<bool> {
+    use super::super::entry_store::Transaction;
+    let key = retained_floor_key(key);
+    let bytes = match transaction {
+        Transaction::Snapshot(snapshot) => {
+            let Some(read) = Read::existing(snapshot, sek, room)? else {
+                return Ok(false);
+            };
+            read.find(INDEX, &key)?
+                .map(|id| read.descriptor(id))
+                .transpose()?
+        }
+        Transaction::Batch(batch) => super::storage::find_in(batch, sek, room, INDEX, &key)?
+            .map(|id| super::storage::descriptor_in(batch, sek, room, id))
+            .transpose()?,
+    };
+    Ok(bytes.is_some_and(|bytes| bytes.as_slice() == binding))
+}
 
 fn key(kind: u8, scope: &Digest32, position: u64) -> Key {
     let mut k = [0; 64];
@@ -41,6 +101,7 @@ pub(in crate::node::channel) fn released_package(
     sek: &Sek,
     room: &Digest32,
     entry: &Entry,
+    generation: u64,
 ) -> Result<()> {
     let recipient = entry
         .skeleton
@@ -50,7 +111,15 @@ pub(in crate::node::channel) fn released_package(
         .and_then(|header| header.recipient)
         .ok_or(Error::MalformedAtRest("current Drive package header"))?;
     let mut index = Write::open(batch, sek, room)?;
-    index.set(INDEX, key(PACKAGE, &recipient, 0), Some(entry.skeleton.seq))?;
+    let key = key(PACKAGE, &recipient, 0);
+    let mut encoded = crate::cbor::Encoder::new();
+    encoded.array(2).uint(entry.skeleton.seq).uint(generation);
+    if let Some(id) = index.find(INDEX, &key)? {
+        index.replace_descriptor(id, &encoded.finish())?;
+    } else {
+        let id = index.put_descriptor(&encoded.finish())?;
+        index.set(INDEX, key, Some(id))?;
+    }
     index.seal()
 }
 
@@ -60,11 +129,21 @@ pub(in crate::node::channel) fn package(
     sek: &Sek,
     room: &Digest32,
     recipient: &Digest32,
-) -> Result<Option<u64>> {
+) -> Result<Option<(u64, u64)>> {
     let Some(read) = Read::existing(snapshot, sek, room)? else {
         return Ok(None);
     };
-    read.find(INDEX, &key(PACKAGE, recipient, 0))
+    let Some(id) = read.find(INDEX, &key(PACKAGE, recipient, 0))? else {
+        return Ok(None);
+    };
+    let bytes = read.descriptor(id)?;
+    let mut d = crate::cbor::Decoder::new(&bytes);
+    if d.array()? != 2 {
+        return Err(Error::MalformedAtRest("current Drive package locator"));
+    }
+    let value = (d.uint()?, d.uint()?);
+    d.finish()?;
+    Ok(Some(value))
 }
 
 /// A point-selected active opening and its exact metadata successors. Holding this

@@ -1244,6 +1244,7 @@ impl Node {
                         SessionWrite::Package {
                             package,
                             removal_generation,
+                            generation,
                             mark: None,
                         },
                         continuation,

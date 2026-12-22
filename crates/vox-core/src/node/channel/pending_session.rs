@@ -28,6 +28,7 @@ pub(crate) enum SessionWrite {
     Package {
         package: crate::node::keypackage::KeyPackage,
         removal_generation: u64,
+        generation: u64,
         /// The room-key generation it carries and that release's `skdm_ref`: its posted mark
         /// ([`crate::node::channel::posted_release`]) is written in this append's own batch
         /// (`ChannelState::posted`). `None` for a Drive key.
@@ -662,7 +663,13 @@ impl PendingSession {
                 controls.require_trust_withdrawn(store, signer)?;
             }
         }
-        if let SessionWrite::Package { package, mark, .. } = write {
+        if let SessionWrite::Package {
+            package,
+            mark,
+            generation,
+            ..
+        } = write
+        {
             let controls = self
                 .controls
                 .as_mut()
@@ -683,7 +690,7 @@ impl PendingSession {
                 SignedEntryKind::KeyPackage,
                 crate::time::Ms(self.now),
                 &extra,
-                mark.is_none(),
+                mark.is_none().then_some(generation),
             )?;
             return Ok(SessionSaved::Package { package });
         }

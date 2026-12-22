@@ -38,7 +38,7 @@ enum Work {
     Check {
         wire: Vec<u8>,
         preview: bool,
-        current: bool,
+        current_floor: Option<(u64, u64)>,
     },
     Cached {
         hash: Digest32,
@@ -710,7 +710,7 @@ impl PendingUpgrade {
                     Work::Check {
                         wire,
                         preview: want_preview,
-                        current,
+                        current_floor,
                     } => {
                         let record = Record::read(&wire)?;
                         let author = record.message.header.author_id;
@@ -768,14 +768,27 @@ impl PendingUpgrade {
                             };
                             drop(view);
                             drop(snapshot);
-                            let allowed = match self.permitted(store, sek, &record) {
+                            let permitted = self.permitted(store, sek, &record);
+                            #[cfg(feature = "authority-candidate")]
+                            let permitted =
+                                if let (Err(error), Some(floor)) = (&permitted, current_floor) {
+                                    if ChannelState::authorization_refreshing(error) {
+                                        self.remember_current_floor(
+                                            store, sek, &record, floor, &check,
+                                        )?;
+                                        self.permitted(store, sek, &record)
+                                    } else {
+                                        permitted
+                                    }
+                                } else {
+                                    permitted
+                                };
+                            let allowed = match permitted {
                                 Ok(allowed) => allowed,
-                                // A signed current selection is not an archive
-                                // receipt. An older generation this reader
-                                // cannot prove remains undisclosed; continue
-                                // toward another Session's current request.
+                                // Unproved records stay undisclosed; they do not
+                                // pin another Session's signed current selection.
                                 Err(error)
-                                    if current
+                                    if current_floor.is_some()
                                         && ChannelState::authorization_refreshing(&error) =>
                                 {
                                     false
@@ -1422,6 +1435,66 @@ impl PendingUpgrade {
             iteration.is_none_or(|iteration| chain.can_open_iteration(iteration))
         }))
     }
+    #[cfg(feature = "authority-candidate")]
+    fn remember_current_floor(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        record: &Record,
+        signed_floor: (u64, u64),
+        check: &impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
+    ) -> Result<()> {
+        use super::super::session_projection::current_view;
+        let h = &record.message.header;
+        let Some(receiver) = self.drive.receivers.get(&(h.author_id, h.chain_id)) else {
+            return Ok(());
+        };
+        let membership = self.memberships.get(&self.me).copied().unwrap_or(0);
+        let read = self.index.read(store, sek, &self.room)?;
+        let Some((boundary, binding)) = read.current_session_floor_binding(
+            h,
+            &self.me,
+            membership,
+            receiver.history_release_binding().1,
+            crate::time::Ms(self.now),
+        )?
+        else {
+            return Ok(());
+        };
+        let key = (h.author_id, self.me, h.epoch, h.chain_id);
+        if signed_floor != (boundary.1, boundary.2)
+            || current_view::remembers_floor(read.transaction(), sek, &self.room, &key, &binding)?
+        {
+            return Ok(());
+        }
+        drop(read);
+        // Keep the native generation-continuity decision. A current view
+        // cannot bridge a denied range merely because a key remains stored.
+        let range = floor_index::continuity_progress(
+            store,
+            sek,
+            &self.room,
+            &h.author_id,
+            &self.me,
+            membership,
+        )?;
+        let range = match range.decided() {
+            Ok(range) => range,
+            Err(error) if floor_index::refreshing(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !range.is_some_and(|(lo, hi)| lo <= (h.epoch, h.chain_id) && (h.epoch, h.chain_id) <= hi)
+        {
+            return Ok(());
+        }
+        let mut batch = store.batch()?;
+        batch.derived();
+        check(&batch)?;
+        governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
+        current_view::remember_floor(&mut batch, sek, &self.room, &key, &binding)?;
+        batch.commit()
+    }
+
     fn permitted(&self, store: &Store, sek: &Sek, record: &Record) -> Result<bool> {
         self.permitted_to(store, sek, record, &self.me)
     }
@@ -1474,13 +1547,29 @@ impl PendingUpgrade {
         let exact = if !self.controls_pending
             && *recipient == self.me
             && floor_index::source_replay(read.transaction(), sek, &self.room)?.1
-            && read.current_session_generation(
+        {
+            if read.current_session_generation(
                 &header.author_id,
                 recipient,
                 crate::time::Ms(self.now),
             )? == Some((header.epoch, header.chain_id))
-        {
-            floor_index::floor(read.transaction(), sek, &self.room, &key)?
+            {
+                floor_index::floor(read.transaction(), sek, &self.room, &key)?
+            } else if let Some(receiver) = self
+                .drive
+                .receivers
+                .get(&(header.author_id, header.chain_id))
+            {
+                read.current_retained_session_floor(
+                    header,
+                    recipient,
+                    membership,
+                    receiver.history_release_binding().1,
+                    crate::time::Ms(self.now),
+                )?
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1978,7 +2067,7 @@ impl ChannelState {
         store: &Arc<Store>,
         owner: Arc<()>,
         wire: Vec<u8>,
-        (preview, current): (bool, bool),
+        (preview, current_floor): (bool, Option<(u64, u64)>),
         now: crate::time::Ms,
     ) -> Result<Box<PendingUpgrade>> {
         self.require_governance_ready(store, now)?;
@@ -1996,7 +2085,7 @@ impl ChannelState {
             Work::Check {
                 wire,
                 preview,
-                current,
+                current_floor,
             },
         )
     }

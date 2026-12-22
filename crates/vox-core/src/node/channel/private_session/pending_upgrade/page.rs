@@ -308,14 +308,19 @@ impl PageFlow {
         })
     }
 
-    fn selected(&self) -> bool {
+    fn selected_floor(&self, index: usize) -> Option<(u64, u64)> {
         #[cfg(feature = "authority-candidate")]
         {
-            self.page.current.is_some()
+            self.page
+                .current
+                .as_ref()
+                .and_then(|view| view.floors.get(index))
+                .copied()
         }
         #[cfg(not(feature = "authority-candidate"))]
         {
-            false
+            let _ = index;
+            None
         }
     }
 
@@ -399,7 +404,7 @@ impl PageFlow {
                             store,
                             owner,
                             wire,
-                            (false, self.selected()),
+                            (false, self.selected_floor(i)),
                             now,
                         )
                         .map(PagePreparation::Work);
@@ -481,7 +486,7 @@ impl PageFlow {
                             store,
                             owner,
                             wire,
-                            (true, self.selected()),
+                            (true, self.selected_floor(i)),
                             now,
                         )
                         .map(PagePreparation::Work);

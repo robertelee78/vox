@@ -840,7 +840,7 @@ impl PendingText {
         signed_kind: SignedEntryKind,
         now: crate::time::Ms,
     ) -> Result<Digest32> {
-        self.append_control_owned_with(store, signer, payload, kind, signed_kind, now, &[], false)
+        self.append_control_owned_with(store, signer, payload, kind, signed_kind, now, &[], None)
     }
 
     /// The caller's key-material rows share the exact signed control's durable transaction.
@@ -854,7 +854,7 @@ impl PendingText {
         signed_kind: SignedEntryKind,
         now: crate::time::Ms,
         extra: &[(u64, Option<SealedSegment>)],
-        drive_package: bool,
+        drive_package: Option<u64>,
     ) -> Result<Digest32> {
         self.now_millis = now.get();
         self.append_with_package(
@@ -1062,7 +1062,7 @@ impl PendingText {
             rendered,
             extra,
             boundary,
-            false,
+            None,
         )
     }
 
@@ -1077,7 +1077,7 @@ impl PendingText {
         mut rendered: Option<Rendered>,
         extra: &[(u64, Option<SealedSegment>)],
         boundary: Option<&recovery::AppendBoundary>,
-        drive_package: bool,
+        drive_package: Option<u64>,
     ) -> Result<()> {
         #[cfg(not(feature = "authority-candidate"))]
         let _ = drive_package;
@@ -1292,9 +1292,9 @@ impl PendingText {
                 &mut batch, sek, &self.room, &entry, self.epoch,
             )?;
             #[cfg(feature = "authority-candidate")]
-            if drive_package && self.sparse {
+            if let Some(generation) = drive_package.filter(|_| self.sparse) {
                 session_projection::current_view::released_package(
-                    &mut batch, sek, &self.room, &entry,
+                    &mut batch, sek, &self.room, &entry, generation,
                 )?;
             }
             let late = self

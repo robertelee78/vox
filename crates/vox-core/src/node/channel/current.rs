@@ -818,6 +818,105 @@ impl Read<'_> {
             .is_some())
     }
 
+    /// Revalidate one previously held generation against its original floor
+    /// and this reader's live current access. A signed Current page can record
+    /// this binding, but cannot supply a missing receiver or an inferred floor.
+    pub(crate) fn current_session_floor_binding(
+        &self,
+        header: &crate::group::message::MessageHeader,
+        recipient: &Digest32,
+        membership: u64,
+        release: Digest32,
+        now: Ms,
+    ) -> Result<Option<(crate::node::drive::SessionFloorBoundary, Digest32)>> {
+        if !self.current_session_evidence(&header.author_id, recipient, now)? {
+            return Ok(None);
+        }
+        let Some(w) = self.witness(&header.author_id, now)? else {
+            return Ok(None);
+        };
+        let key = (header.author_id, *recipient, header.epoch, header.chain_id);
+        let Some((boundary, seq, hash)) = super::session_projection::floor_index::original_floor(
+            self.transaction(),
+            self.sek(),
+            self.channel(),
+            &key,
+        )?
+        else {
+            return Ok(None);
+        };
+        if seq > w.grant.head.root.leaves
+            || boundary.0 != membership
+            || header.iteration < boundary.1
+        {
+            return Ok(None);
+        }
+        let Some((head, original)) = self.history_validated_header(&header.author_id, seq)? else {
+            return Ok(None);
+        };
+        if original.entry_hash() != hash
+            || original.skeleton.author_id != header.author_id
+            || original.skeleton.seq != seq
+            || original.skeleton.epoch != header.epoch
+            || original.skeleton.v2.as_ref().is_none_or(|v| {
+                v.kind != SignedEntryKind::SessionFloor || v.scope != LogScope::Public
+            })
+            || !self.history_head_committed(&head, w.grant.head.binding)?
+        {
+            return Ok(None);
+        }
+        let Some(original) = self.history_entry(&hash)? else {
+            return Ok(None);
+        };
+        let Some(floor) = original
+            .payload
+            .as_deref()
+            .and_then(super::session_floor::Floor::read)
+        else {
+            return Ok(None);
+        };
+        if (floor.author, floor.recipient, floor.epoch, floor.generation) != key
+            || floor.room != *self.channel()
+            || (floor.membership, floor.iteration, floor.first_seq) != boundary
+        {
+            return Ok(None);
+        }
+        let binding = sha256_concat(&[
+            b"vox/current-retained-floor-receipt/v1",
+            self.channel(),
+            &w.grant.head.root.frontier,
+            &w.grant.grant.hash,
+            &hash,
+            &release,
+            &membership.to_be_bytes(),
+        ]);
+        Ok(Some((boundary, binding)))
+    }
+
+    pub(crate) fn current_retained_session_floor(
+        &self,
+        header: &crate::group::message::MessageHeader,
+        recipient: &Digest32,
+        membership: u64,
+        release: Digest32,
+        now: Ms,
+    ) -> Result<Option<crate::node::drive::SessionFloorBoundary>> {
+        let Some((boundary, binding)) =
+            self.current_session_floor_binding(header, recipient, membership, release, now)?
+        else {
+            return Ok(None);
+        };
+        let key = (header.author_id, *recipient, header.epoch, header.chain_id);
+        Ok(super::session_projection::current_view::remembers_floor(
+            self.transaction(),
+            self.sek(),
+            self.channel(),
+            &key,
+            &binding,
+        )?
+        .then_some(boundary))
+    }
+
     /// The only Drive generation the sparse Session shortcut may cover.
     pub(crate) fn current_session_generation(
         &self,

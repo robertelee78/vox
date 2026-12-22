@@ -3065,10 +3065,14 @@ pub async fn sessions(paths: &Paths, room: &str, json: bool) -> Result<(), AppEr
     // object per Session and a script still never reads an omission as absence.
     let mut notes = Vec::new();
     for member in &refreshing {
-        notes.push(format!(
-            "waiting for verified Session access from {}",
-            crate::ident::name_of(member)
-        ));
+        notes.push(if cfg!(feature = "authority-candidate") {
+            format!(
+                "waiting for verified Session access from {}",
+                crate::ident::name_of(member)
+            )
+        } else {
+            format!("fetching {}'s Sessions now", crate::ident::name_of(member))
+        });
     }
     if provisional {
         notes.push(
