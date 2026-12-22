@@ -169,25 +169,32 @@ impl Resume {
         if token.is_empty() {
             return Ok(None);
         }
-        let invalid = || Error::StreamRefused("current Session selection changed");
-        if token.len() != 100 {
-            return Err(invalid());
-        }
         let key = sek.key_bytes()?;
         let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| Error::AtRestLocked)?;
-        let nonce: [u8; 12] = token[..12].try_into().map_err(|_| invalid())?;
-        let plain = cipher
-            .decrypt(
-                &nonce.into(),
-                Payload {
-                    msg: &token[12..],
-                    aad: binding,
-                },
-            )
-            .map_err(|_| invalid())?;
+        if token.len() != 100 {
+            // A caller-held token under an older stamp is just a stale cursor:
+            // walk the current directory again instead of refusing the exchange.
+            return Ok(None);
+        }
+        let nonce: [u8; 12] = token[..12].try_into().map_err(|_| Error::AtRestLocked)?;
+        let Ok(plain) = cipher.decrypt(
+            &nonce.into(),
+            Payload {
+                msg: &token[12..],
+                aad: binding,
+            },
+        ) else {
+            return Ok(None);
+        };
         Ok(Some(Self {
-            row: plain[..64].try_into().map_err(|_| invalid())?,
-            after: u64::from_be_bytes(plain[64..].try_into().map_err(|_| invalid())?),
+            row: plain[..64]
+                .try_into()
+                .map_err(|_| Error::MalformedAtRest("current Session resume row"))?,
+            after: u64::from_be_bytes(
+                plain[64..]
+                    .try_into()
+                    .map_err(|_| Error::MalformedAtRest("current Session resume position"))?,
+            ),
         }))
     }
 }

@@ -973,14 +973,25 @@ impl ChannelState {
         read: &entry_store::Read<'_>,
         author: &Digest32,
     ) -> Result<bool> {
-        pending_upgrade::control_ready(
+        let pending = self.private_sessions.controls_import || self.private_sessions.restoring;
+        if pending_upgrade::control_ready(
             read,
             &self.sek,
             &self.channel_id,
             author,
             self.dag.verified_head(author),
-            self.private_sessions.controls_import || self.private_sessions.restoring,
-        )
+            pending,
+        )? {
+            return Ok(true);
+        }
+        // Readiness for this reader's current generation is not a complete
+        // historical control prefix. Every actual record still checks its
+        // original floor, generation, recipient membership and retained key.
+        #[cfg(feature = "authority-candidate")]
+        if !pending {
+            return read.current_session_evidence(author, &self.me(), super::current::wall());
+        }
+        Ok(false)
     }
 
     pub(super) fn current_session_controls_ready(&self, store: &Store) -> Result<bool> {

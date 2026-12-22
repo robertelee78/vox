@@ -383,12 +383,11 @@ impl ChannelState {
             return Ok(None);
         };
         // The one-time opening cannot distinguish Drive from chat in
-        // advance. Wait for an advertised floor before spending the key of
-        // a package that follows that floor. Never gate the initial chat key.
+        // advance. An advertised Session must be ready before opening a
+        // later package, including one preceding its floor. The initial
+        // chat key remains independent of Session readiness.
         if entry.skeleton.seq > grant.grant.seq
-            && read
-                .current_session_sources(&grant.sender, now)?
-                .is_some_and(|(_, refs)| refs.iter().all(|at| at.seq < entry.skeleton.seq))
+            && read.current_session_sources(&grant.sender, now)?.is_some()
             && !read.current_session_evidence(&grant.sender, &grant.recipient, now)?
         {
             return Ok(None);

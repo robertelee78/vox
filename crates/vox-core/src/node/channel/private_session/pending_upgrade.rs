@@ -38,6 +38,7 @@ enum Work {
     Check {
         wire: Vec<u8>,
         preview: bool,
+        current: bool,
     },
     Cached {
         hash: Digest32,
@@ -709,6 +710,7 @@ impl PendingUpgrade {
                     Work::Check {
                         wire,
                         preview: want_preview,
+                        current,
                     } => {
                         let record = Record::read(&wire)?;
                         let author = record.message.header.author_id;
@@ -766,7 +768,20 @@ impl PendingUpgrade {
                             };
                             drop(view);
                             drop(snapshot);
-                            let allowed = self.permitted(store, sek, &record)?;
+                            let allowed = match self.permitted(store, sek, &record) {
+                                Ok(allowed) => allowed,
+                                // A signed current selection is not an archive
+                                // receipt. An older generation this reader
+                                // cannot prove remains undisclosed; continue
+                                // toward another Session's current request.
+                                Err(error)
+                                    if current
+                                        && ChannelState::authorization_refreshing(&error) =>
+                                {
+                                    false
+                                }
+                                Err(error) => return Err(error),
+                            };
                             if want_preview {
                                 preview = Some(if !allowed {
                                     None
@@ -1963,7 +1978,7 @@ impl ChannelState {
         store: &Arc<Store>,
         owner: Arc<()>,
         wire: Vec<u8>,
-        preview: bool,
+        (preview, current): (bool, bool),
         now: crate::time::Ms,
     ) -> Result<Box<PendingUpgrade>> {
         self.require_governance_ready(store, now)?;
@@ -1973,7 +1988,17 @@ impl ChannelState {
         if wire.len() > crate::node::sessionstream::MAX_RECORD {
             return Err(Error::SizeLimitExceeded("private Session record"));
         }
-        self.prepare_private_component(store, owner, now, false, Work::Check { wire, preview })
+        self.prepare_private_component(
+            store,
+            owner,
+            now,
+            false,
+            Work::Check {
+                wire,
+                preview,
+                current,
+            },
+        )
     }
 
     pub(crate) fn prepare_pending_private_cached(

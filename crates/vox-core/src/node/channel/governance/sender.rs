@@ -1024,6 +1024,62 @@ impl ChannelState {
                 }
                 floors.push(floor);
             }
+            // Context-only originals, not historical floor or key authority.
+            // Bound the work to each selected source plus the one package to
+            // this recipient. Never recursively walk preceding generations.
+            let read = self.history_read(store)?;
+            let predecessor = |source: &Entry| -> Result<Option<Entry>> {
+                let Some(v2) = &source.skeleton.v2 else {
+                    return Ok(None);
+                };
+                let Some(context) = read.history_context(&v2.pre_context)? else {
+                    return Ok(None);
+                };
+                let Some(previous) = context
+                    .coordinates
+                    .iter()
+                    .find(|at| at.author == self.me() && at.seq < source.skeleton.seq)
+                else {
+                    return Ok(None);
+                };
+                Ok(view
+                    .source(&previous.hash)?
+                    .filter(|original| {
+                        original.skeleton.v2.as_ref().is_some_and(|v| {
+                            matches!(
+                                v.kind,
+                                SignedEntryKind::SessionFloor
+                                    | SignedEntryKind::PrivateSupport
+                                    | SignedEntryKind::KeyPackage
+                            )
+                        })
+                    })
+                    .map(|mut original| {
+                        // A context-only proof carries its signed header, never
+                        // a foreign package body or historical private material.
+                        original.payload = None;
+                        original
+                    }))
+            };
+            let mut package: Option<Entry> = None;
+            for source in floors.iter().chain(std::iter::once(&entry)) {
+                if let Some(original) = predecessor(source)? {
+                    if original.skeleton.v2.as_ref().is_some_and(|v| {
+                        v.kind == SignedEntryKind::KeyPackage && v.recipient == Some(work.recipient)
+                    }) && package
+                        .as_ref()
+                        .is_none_or(|old| old.skeleton.seq < original.skeleton.seq)
+                    {
+                        package = Some(original.clone());
+                    }
+                    keep(&mut plan.sources, original);
+                }
+            }
+            if let Some(package) = package {
+                if let Some(original) = predecessor(&package)? {
+                    keep(&mut plan.sources, original);
+                }
+            }
             let support = keep(&mut plan.sources, entry);
             let mut floors: Vec<_> = floors
                 .into_iter()

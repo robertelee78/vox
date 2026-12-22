@@ -308,6 +308,17 @@ impl PageFlow {
         })
     }
 
+    fn selected(&self) -> bool {
+        #[cfg(feature = "authority-candidate")]
+        {
+            self.page.current.is_some()
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            false
+        }
+    }
+
     fn projection_overflows(&self, channel: &ChannelState, hash: &Digest32) -> bool {
         let held = channel.private_sessions.demands.get(&self.peer);
         let held_mark = |hash: &Digest32| {
@@ -384,15 +395,24 @@ impl PageFlow {
                 Stage::Authenticate(i) => {
                     let wire = std::mem::take(&mut self.page.records[i]);
                     return channel
-                        .prepare_pending_private_check(store, owner, wire, false, now)
+                        .prepare_pending_private_check(
+                            store,
+                            owner,
+                            wire,
+                            (false, self.selected()),
+                            now,
+                        )
                         .map(PagePreparation::Work);
                 }
                 Stage::Cached(i) if i == self.page.records.len() => {
                     #[cfg(feature = "authority-candidate")]
                     if self.page.current.is_some() {
                         // A sparse selection never commits the donor's cursor
-                        // or discharges its independent history demand.
-                        self.stage = Stage::Done(self.blocked.is_empty() && self.unknown.is_none());
+                        // or discharges its independent history demand. A
+                        // record this reader cannot open (an older Drive
+                        // generation) or authenticate must not pin the signed
+                        // continuation: keep walking to the current request.
+                        self.stage = Stage::Done(true);
                         continue;
                     }
                     self.stage = if self.automatic.is_some() {
@@ -457,7 +477,13 @@ impl PageFlow {
                 Stage::Preview(i) => {
                     let wire = std::mem::take(&mut self.page.records[i]);
                     return channel
-                        .prepare_pending_private_check(store, owner, wire, true, now)
+                        .prepare_pending_private_check(
+                            store,
+                            owner,
+                            wire,
+                            (true, self.selected()),
+                            now,
+                        )
                         .map(PagePreparation::Work);
                 }
                 Stage::Apply(i) => {

@@ -714,6 +714,7 @@ impl SenderArtifact {
         verify_value_sources(&mut self.evidence, &statement)?;
         let mut controls = Vec::new();
         if let Some(session) = &statement.value.session {
+            let mut package: Option<crate::log::entry::Entry> = None;
             for (at, kind) in std::iter::once((&session.support, SignedEntryKind::PrivateSupport))
                 .chain(
                     session
@@ -777,6 +778,36 @@ impl SenderArtifact {
                 }
                 d.finish()?;
                 controls.push((at.clone(), kind));
+                if let Some((previous, kind, original)) =
+                    session_context_source(&mut self.evidence, &statement, &entry)?
+                {
+                    if kind == SignedEntryKind::KeyPackage
+                        && original
+                            .skeleton
+                            .v2
+                            .as_ref()
+                            .is_some_and(|v| v.recipient == Some(recipient))
+                        && package
+                            .as_ref()
+                            .is_none_or(|old| old.skeleton.seq < original.skeleton.seq)
+                    {
+                        package = Some(original);
+                    }
+                    if !controls.iter().any(|(held, _)| held == &previous) {
+                        controls.push((previous, kind));
+                    }
+                }
+            }
+            // One additional context-only original for the package to this
+            // recipient. No recursion and no authority for installing it.
+            if let Some(package) = package {
+                if let Some((previous, kind, _)) =
+                    session_context_source(&mut self.evidence, &statement, &package)?
+                {
+                    if !controls.iter().any(|(held, _)| held == &previous) {
+                        controls.push((previous, kind));
+                    }
+                }
             }
         }
         let frontier = self
@@ -991,6 +1022,63 @@ fn check_source(
     }
     Ok(entry)
 }
+/// Optional classification of an exact own predecessor. Missing evidence
+/// leaves ordinary verification in place; it cannot invalidate the chat grant.
+fn session_context_source(
+    evidence: &mut Artifact,
+    statement: &SenderStatement,
+    entry: &crate::log::entry::Entry,
+) -> Result<Option<(EntryReference, SignedEntryKind, crate::log::entry::Entry)>> {
+    let Some(v2) = &entry.skeleton.v2 else {
+        return Ok(None);
+    };
+    let Some(context) = evidence.contexts.get(&v2.pre_context) else {
+        return Ok(None);
+    };
+    if context.hash() != v2.pre_context
+        || context.room != statement.room
+        || context.scope != LogScope::Public
+    {
+        return Err(invalid("sender Session preceding context binding"));
+    }
+    let Some(previous) = context
+        .coordinates
+        .iter()
+        .find(|at| at.author == statement.sender && at.seq < entry.skeleton.seq)
+        .filter(|at| evidence.sources.contains_key(&at.hash))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let original = check_source(
+        evidence,
+        &previous,
+        Some(statement.head.head.id()),
+        statement.room,
+        statement.epoch,
+    )?;
+    // Signed kind establishes only that this source is not administrative
+    // authority or Read consent. Installation and historical access still need
+    // their native original floor, recipient and continuity checks.
+    let Some(kind) = original
+        .skeleton
+        .v2
+        .as_ref()
+        .map(|v| v.kind)
+        .filter(|kind| {
+            matches!(
+                kind,
+                SignedEntryKind::SessionFloor
+                    | SignedEntryKind::PrivateSupport
+                    | SignedEntryKind::KeyPackage
+            )
+        })
+    else {
+        return Ok(None);
+    };
+    Ok(Some((previous, kind, original)))
+}
+
 fn original(
     evidence: &mut Artifact,
     statement: &SenderStatement,

@@ -365,14 +365,15 @@ pub(crate) struct Witness {
     rotation: Option<EntryReference>,
     first_live: u64,
     session: Option<SessionSources>,
+    session_package: Option<EntryReference>,
 }
 
 impl Witness {
     fn encode(&self) -> Result<Vec<u8>> {
         let g = &self.grant;
         let mut e = Encoder::new();
-        e.array(22)
-            .uint(2)
+        e.array(23)
+            .uint(3)
             .bytes(&self.owner)
             .bytes(&self.instance)
             .bytes(&self.binding)
@@ -420,6 +421,10 @@ impl Witness {
                 floor.encode(&mut e);
             }
         }
+        e.array(usize::from(self.session_package.is_some()));
+        if let Some(package) = &self.session_package {
+            package.encode(&mut e);
+        }
         let bytes = e.finish();
         if bytes.len() > MAX_RECORD {
             return Err(Error::SizeLimitExceeded("current read witness"));
@@ -434,7 +439,7 @@ impl Witness {
         let mut d = Decoder::new(&bytes);
         let arity = d.array()?;
         let version = d.uint()?;
-        if !matches!((arity, version), (21, 1) | (22, 2)) {
+        if !matches!((arity, version), (21, 1) | (22, 2) | (23, 3)) {
             return Err(invalid());
         }
         let owner = digest(&mut d)?;
@@ -513,10 +518,20 @@ impl Witness {
                 _ => return Err(invalid()),
             }
         };
+        let session_package = if version < 3 {
+            None
+        } else {
+            match d.array()? {
+                0 => None,
+                1 => Some(EntryReference::decode(&mut d)?),
+                _ => return Err(invalid()),
+            }
+        };
         d.finish()?;
         Ok(Some(Self {
             rotation,
             session,
+            session_package,
             grant: Grant {
                 sender: *author,
                 recipient,
@@ -954,6 +969,12 @@ impl Read<'_> {
         if let Some(session) = &w.session {
             sources.push(session.support.seq);
             sources.extend(session.floors.iter().map(|at| at.seq));
+            // A Drive release can precede its current floors, below the
+            // parked archive window. These exact context-only package
+            // locators are scheduling hints, not key authority. The planner
+            // also requires this peer's recipient-filtered body listing;
+            // native admission and installation still check the recipient.
+            sources.extend(w.session_package.as_ref().map(|at| at.seq));
         }
         let package = w.controls.iter().find_map(|(at, kind)| {
             (*kind == SignedEntryKind::KeyPackage
@@ -1192,7 +1213,13 @@ impl Read<'_> {
             matches!(
                 v.kind,
                 SignedEntryKind::SessionFloor | SignedEntryKind::PrivateSupport
-            )
+            ) || (v.kind == SignedEntryKind::KeyPackage
+                && v.recipient == Some(w.grant.recipient)
+                && w.session_package.as_ref().is_some_and(|at| {
+                    at.author == entry.skeleton.author_id
+                        && at.seq == entry.skeleton.seq
+                        && at.hash == entry.entry_hash()
+                }))
         }) {
             return Ok(prefix.leaves < w.grant.head.root.leaves);
         }
@@ -1529,9 +1556,30 @@ impl ChannelState {
             .leaves
             .saturating_sub(MAX_PAGE_ENTRIES as u64 - 1)
             .max(rotation.as_ref().map_or(source.seq, |at| at.seq));
+        let session_package = s.value.session.as_ref().and_then(|_| {
+            proof
+                .controls
+                .iter()
+                .filter_map(|(at, kind)| {
+                    (*kind == SignedEntryKind::KeyPackage
+                        && at.author == author
+                        && at.seq > source.seq
+                        && artifact.sources.get(&at.hash).is_some_and(|original| {
+                            original
+                                .entry
+                                .skeleton
+                                .v2
+                                .as_ref()
+                                .is_some_and(|v| v.recipient == Some(s.recipient))
+                        }))
+                    .then_some(at.clone())
+                })
+                .max_by_key(|at| at.seq)
+        });
         let witness = Witness {
             rotation,
             session: s.value.session.clone(),
+            session_package,
             grant,
             owner,
             expires: proof.valid_until,

@@ -196,7 +196,26 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
     let revision = ask.revision;
     // The peer's answer arrives in this connection's own memory; shared admission (a job and
     // the page's capacity) is taken only for the local work that follows (Amendment 3).
+    #[cfg(feature = "authority-candidate")]
+    let current = matches!(ask.query, sessionstream::Query::Current { .. });
+    #[cfg(not(feature = "authority-candidate"))]
+    let current = false;
     let fetched = match fetch(c, &ask).await {
+        // A current selection is opportunistic. A refusal (stale token on a
+        // racing permission change, or the origin unable to answer now) must
+        // yield to the public plan, not park ordinary chat until reconnect.
+        Err(error) if current && matches!(error, Error::PeerRefused(_)) => {
+            #[cfg(feature = "authority-candidate")]
+            {
+                state.selection = None;
+            }
+            state.quiet = Some(at);
+            state.undecided = published;
+            crate::node::status::SyncBook::with(&c.book, c.room, c.peer, |status| {
+                status.note_failure(error.to_string());
+            });
+            return Ok(true);
+        }
         Err(error) if !automatic => return Err(error),
         fetched => fetched,
     };
