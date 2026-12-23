@@ -1051,24 +1051,37 @@ impl ChannelState {
                 else {
                     return Ok(None);
                 };
-                Ok(view
-                    .source(&previous.hash)?
-                    .filter(|original| {
-                        original.skeleton.v2.as_ref().is_some_and(|v| {
-                            matches!(
-                                v.kind,
-                                SignedEntryKind::SessionFloor
-                                    | SignedEntryKind::PrivateSupport
-                                    | SignedEntryKind::KeyPackage
-                            )
-                        })
-                    })
-                    .map(|mut original| {
-                        // A context-only proof carries its signed header, never
-                        // a foreign package body or historical private material.
-                        original.payload = None;
-                        original
-                    }))
+                let Some(mut original) = view.source(&previous.hash)? else {
+                    return Ok(None);
+                };
+                if v2.kind == SignedEntryKind::PrivateSupport
+                    && matches!(
+                        crate::governance::entry::GovEntry::body_bound_to(&original),
+                        Ok(crate::governance::entry::GovBody::ConsentGrant(grant))
+                            if grant.body.author_id == self.me()
+                                && grant.body.target_id != work.recipient
+                                && grant.body.epoch == self.epoch
+                    )
+                {
+                    // The exact support predecessor may grant another peer.
+                    // Carry its public body so the verifier can prove that
+                    // it grants no authority to this statement's recipient.
+                    return Ok(Some(original));
+                }
+                if original.skeleton.v2.as_ref().is_none_or(|v| {
+                    !matches!(
+                        v.kind,
+                        SignedEntryKind::SessionFloor
+                            | SignedEntryKind::PrivateSupport
+                            | SignedEntryKind::KeyPackage
+                    )
+                }) {
+                    return Ok(None);
+                }
+                // Other context-only originals carry headers, never foreign
+                // package bodies or historical private material.
+                original.payload = None;
+                Ok(Some(original))
             };
             let mut package: Option<Entry> = None;
             for source in floors.iter().chain(std::iter::once(&entry)) {

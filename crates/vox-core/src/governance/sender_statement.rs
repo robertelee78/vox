@@ -1089,6 +1089,19 @@ fn session_context_source(
         statement.room,
         statement.epoch,
     )?;
+    if v2.kind == SignedEntryKind::PrivateSupport
+        && matches!(
+            GovEntry::body_bound_to(&original),
+            Ok(GovBody::ConsentGrant(grant))
+                if grant.body.author_id == statement.sender
+                    && grant.body.target_id != statement.recipient
+                    && grant.body.epoch == statement.epoch
+        )
+    {
+        // This exact public predecessor grants someone else, not this
+        // recipient. Classify its coordinate only; fold no consent effects.
+        return Ok(Some((previous, SignedEntryKind::Governance, original)));
+    }
     // Signed kind establishes only that this source is not administrative
     // authority or Read consent. Installation and historical access still need
     // their native original floor, recipient and continuity checks.
