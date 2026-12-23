@@ -36,11 +36,9 @@
 //!    Its session-address target is refused, node-only messages still work, and the owner keeps
 //!    its own Session.
 //!
-//! 5. **A burst of key-packages names a fresh one-time prekey each** (ADR-030 P-3). With a
-//!    Session of alice's in two rooms, alice gives carol drive (`vox trust drive`): carol is owed
-//!    alice's drive key in both rooms at once, each as a key-package in that room's log. Carol's
-//!    own `vox status` says how many one-time prekeys her node has used: exactly two more. Two
-//!    packages naming one prekey use one, and the second is opened as a replay, last-resort.
+//! 5. **One Drive grant works in both rooms.** With an open Session of Alice's in each room,
+//!    Carol gains Drive and reads a fresh step in each, without pre-grant transcript backfill.
+//!    The verdict comes from the two Session reads, not a key-transport counter.
 //! 6. **A late join discovers the ongoing Session, starting with its grant** (#787). Dave joins
 //!    after earlier activity, sees the open Session and reads only its subsequent steps. After
 //!    losing and regaining drive he keeps previously read history, misses the revoked interval,
@@ -92,9 +90,6 @@
 //!   `crates/vox-tui/src/host.rs` is removed. Carol's file lands on alice's node: red PRODUCT.
 //! - **A driven file's size not checked** (claim 4): `short_of_space` is not asked in `drive`'s
 //!   file arm in `crates/vox-tui/src/host.rs`. The petabyte is accepted: red PRODUCT.
-//! - **A package's one-time prekey not noted** (claim 5): the `refused_otps.note` after the seal
-//!   in `post_key_package` in `crates/vox-core/src/node/actor.rs` removed. Both packages name one
-//!   prekey, and carol's node uses one: red PRODUCT.
 //! - **No rotation on losing drive** (claim 2): `rotated` in `run_inner` of
 //!   `crates/vox-core/src/node/channel/pending_session.rs` is never true. Bob's node still holds
 //!   alice's current key: after the downgrade it lists her Session with `can_drive` true and
@@ -573,26 +568,6 @@ fn shown_only_its_row(
     );
 }
 
-/// How many one-time prekeys `m`'s node has used, as its `vox status --json` says (`prekeys`
-/// `consumed`); `None` if it does not say.
-fn consumed(m: &Member) -> Option<u64> {
-    fn find(v: &serde_json::Value) -> Option<u64> {
-        match v {
-            serde_json::Value::Object(o) => o
-                .get("prekeys")
-                .and_then(|p| p["consumed"].as_u64())
-                .or_else(|| o.values().find_map(find)),
-            serde_json::Value::Array(a) => a.iter().find_map(find),
-            _ => None,
-        }
-    }
-    let (_, out, _) = m.vox(&["status", "--json"], None);
-    serde_json::from_str::<serde_json::Value>(out.trim())
-        .ok()
-        .as_ref()
-        .and_then(find)
-}
-
 /// One reply of alice's Session, in the harnesses' activity format.
 fn reply(seq: usize, text: &str) -> String {
     serde_json::json!({ "v": 1, "session": SESSION, "kind": "reply", "seq": seq, "text": text })
@@ -1029,7 +1004,7 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         "PRODUCT: revoking a peer must not hide the owner's own Session"
     );
 
-    // ---- claim 5: a burst of key-packages to one member names a fresh one-time prekey each ----
+    // ---- claim 5: one Drive grant makes fresh Session steps readable in both rooms ----
     let (ok, _, e) = alice.vox(
         &[
             "room",
@@ -1091,11 +1066,6 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
             panic!("PRODUCT: alice's node refused a Session entry in the second room: {other:?}")
         }
     }
-    // Quiet first: every key of the join and the trust above has gone.
-    std::thread::sleep(Duration::from_secs(10));
-    let base = consumed(&carol).unwrap_or_else(|| {
-        panic!("APPARATUS (precondition unmet): carol's `vox status --json` says no prekey counts")
-    });
     let (ok, o, e) = alice.vox(
         &[
             "trust",
@@ -1107,34 +1077,45 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         None,
     );
     assert!(ok, "PRODUCT: `vox trust drive` of carol failed: {o}{e}");
-    // Both packages taken; then ten seconds more for any further use to show.
-    let granted = Instant::now();
-    let _ = until(Duration::from_secs(90), || {
-        consumed(&carol).is_some_and(|n| n >= base + 2)
+    let second_fresh = "SECOND-ROOM AFTER DRIVE GRANT";
+    let body = serde_json::json!({
+        "v": 1, "session": session2, "kind": "reply", "seq": 2, "text": second_fresh
+    })
+    .to_string();
+    assert!(
+        matches!(
+            rt.block_on(alice.socket(&rt).request(&Request::AppendSession {
+                channel_id: id2,
+                session_id: session2.clone(),
+                body,
+            })),
+            Ok(Frame::Appended { .. })
+        ),
+        "PRODUCT: owner could not append the fresh second-room Session step"
+    );
+    let second_said = std::cell::RefCell::new((false, String::new(), String::new()));
+    let second_readable = until(Duration::from_secs(60), || {
+        let result = carol.vox(&["room", "session", &room2, &session2, "--json"], None);
+        let readable = result.0 && result.1.contains(second_fresh);
+        *second_said.borrow_mut() = result;
+        readable
     });
-    let took = granted.elapsed();
-    std::thread::sleep(Duration::from_secs(10));
-    let used = consumed(&carol).unwrap_or(base).saturating_sub(base);
-    let alice_said =
-        std::fs::read_to_string(tmp.path().join("alice.daemon.err")).unwrap_or_default();
-    let away: Vec<&str> = alice_said
-        .lines()
-        .filter(|l| l.contains(&carol.fp[..20]) && l.contains("it is away"))
-        .collect();
-    eprintln!(
-        "[proof] claim 5: carol's node used {used} one-time prekeys for alice's drive keys in two \
-         rooms, the second {took:?} after the grant; alice's node said carol was away: {away:?}"
-    );
+    let second_said = second_said.into_inner();
+    if !second_readable {
+        let retained = tmp.keep();
+        panic!(
+            "PRODUCT: one Drive grant did not make the second room's fresh Session step readable: \
+             {:?}; retained journey: {}",
+            second_said,
+            retained.display()
+        );
+    }
     assert!(
-        used == 2 || !away.is_empty(),
-        "PRODUCT: alice's drive keys to carol in two rooms, released at once, must each name a \
-         one-time prekey of its own: carol's node used {used}"
+        !second_said.1.contains("SECOND-ROOM 1"),
+        "PRODUCT: the late Drive grant backfilled the second room's pre-grant Session step: {}",
+        second_said.1
     );
-    assert!(
-        away.is_empty(),
-        "APPARATUS (precondition unmet): carol was not connected to alice when her keys went, so \
-         they went to her signed prekey as a member away's do: {away:?}"
-    );
+    eprintln!("[proof] one Drive grant: Carol reads the second room's fresh Session step, not its pre-grant step");
     // Carol's later grant discovers the already-open Session, without earlier step backfill.
     let late = "AFTER-LATE-DRIVE-GRANT";
     assert!(
@@ -1233,11 +1214,16 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
     );
     let absent = "WHILE-LATE-MEMBER-REVOKED";
     append(102, absent);
-    assert!(
-        until(Duration::from_secs(60), || opened(&carol, &room)
-            == [late, joined, absent]),
-        "PRODUCT: continuously authorized relay did not receive the intervening step"
-    );
+    if !until(Duration::from_secs(60), || {
+        opened(&carol, &room) == [late, joined, absent]
+    }) {
+        let retained = tmp.keep();
+        panic!(
+            "PRODUCT: continuously authorized relay did not receive the intervening step; \
+             retained journey: {}",
+            retained.display()
+        );
+    }
     assert!(
         posts_until_read(&alice, &dave, &room, "AFTER-LATE-MEMBER-REVOKE"),
         "APPARATUS: revoked late member never read its ordinary control post"

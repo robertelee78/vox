@@ -953,6 +953,46 @@ impl Node {
         }
     }
 
+    /// Missing floor proof on a Drive lifecycle refresh is not a finished release.
+    /// Keep the same existing chain at Query; a room commit rechecks it.
+    pub(in crate::node::actor) fn park_refreshed_session_drive(
+        &mut self,
+        room: Digest32,
+        instance: SharedChannel,
+        attachment: u64,
+        lifetime: Arc<maintenance_save::Lifetime>,
+        guard: Option<computer::ComputerPolicyGuard>,
+        reply: ActorReply,
+    ) {
+        if self.parked_private_drives.get(&room).is_some_and(|parked| {
+            parked.drive_active
+                || !parked.upgrades.is_empty()
+                || parked
+                    .releases
+                    .iter()
+                    .flatten()
+                    .any(|release| !release.ready.is_empty())
+        }) {
+            // The queued chain rereads the durable owed mark. Preserve its
+            // busy-owner handoff instead of replacing it with this wait.
+            if let Some(reply) = reply {
+                let _ = reply.send(Outcome::Done);
+            }
+            return;
+        }
+        let authority = lifetime.authority.clone();
+        let continuation = Continuation {
+            instance,
+            attachment,
+            lifetime: Some(lifetime),
+            after: After::Drive {
+                stage: DriveStage::Query,
+                guard,
+            },
+        };
+        self.park_private_drive(room, authority, continuation, reply, DriveWait::Native);
+    }
+
     fn park_private_drive(
         &mut self,
         room: Digest32,
@@ -1308,6 +1348,16 @@ impl Node {
                         .iter()
                         .any(|item| item.guard.is_none() && item.reply.is_none()))
             {
+                // A local room change is the wake for a refreshed Drive
+                // parked without its own publication or busy-owner waiter.
+                let unwoken = parked.drive_active
+                    && matches!(parked.prerequisite, DriveWait::Native)
+                    && parked.busy_owner.is_none()
+                    && parked.room_wait.is_none();
+                drop(lifetime);
+                if unwoken {
+                    self.resume_parked_private_drive(room).await;
+                }
                 return true;
             }
             parked.upgrades.push(UpgradeObligation {

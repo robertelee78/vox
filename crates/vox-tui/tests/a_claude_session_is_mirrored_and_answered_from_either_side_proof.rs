@@ -124,6 +124,18 @@ struct World {
     cfg: PathBuf,
 }
 
+impl Drop for World {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let retained = self.root.with_extension("failed");
+            match std::fs::rename(&self.root, &retained) {
+                Ok(()) => eprintln!("[proof] failed journey retained at {}", retained.display()),
+                Err(error) => eprintln!("[proof] could not retain failed journey: {error}"),
+            }
+        }
+    }
+}
+
 impl World {
     fn command(&self, node: &str, args: &[&str]) -> Command {
         let mut c = Command::new(VOX);
