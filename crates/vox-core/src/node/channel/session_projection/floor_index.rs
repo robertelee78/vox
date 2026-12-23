@@ -1064,20 +1064,6 @@ impl Continuity {
         e.finish()
     }
 }
-/// At most 64 self-generations are examined. A pending result is neither permission nor a
-/// denial: callers retain their work/donor cursor and retry. The completed range is inclusive;
-/// a later grant may read its own generation at its exact floor, but never generations before it.
-pub(in crate::node::channel) fn continuity_step(
-    store: &Store,
-    sek: &Sek,
-    room: &Digest32,
-    author: &Digest32,
-    recipient: &Digest32,
-    membership: u64,
-) -> Result<Option<Option<(Generation, Generation)>>> {
-    continuity_progress(store, sek, room, author, recipient, membership).map(Step::done)
-}
-
 /// [`continuity_progress`] that only looks, in a store snapshot (no store writer): the range
 /// if its preparation is complete under the author's current floor revision and `membership`,
 /// else `Unfinished` (a write step prepares more).
@@ -1108,8 +1094,9 @@ pub(in crate::node::channel) fn continuity_prepared(
     })
 }
 
-/// [`continuity_step`] as a `Step`: it reads only facts already indexed here, so a step that
-/// did not finish saved its progress and is always `Unfinished`, never `Missing`.
+/// Examine at most 64 self-generations from already indexed facts. An unfinished step saved
+/// local progress, never `Missing`: retain its continuation. The completed range is inclusive;
+/// a later grant may read its own generation at its exact floor, never generations before it.
 pub(in crate::node::channel) fn continuity_progress(
     store: &Store,
     sek: &Sek,

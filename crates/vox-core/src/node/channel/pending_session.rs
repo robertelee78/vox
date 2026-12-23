@@ -1523,7 +1523,7 @@ impl PendingSession {
         drop(view);
         drop(snapshot);
         let membership = self.memberships.get(peer).copied().unwrap_or(0);
-        let Some((old, iteration, _)) = floor_index::authorized_floor_step(
+        let Some((old, iteration, _)) = floor_index::authorized_floor_progress(
             store,
             sek,
             &self.room,
@@ -1532,17 +1532,24 @@ impl PendingSession {
             &(h.author_id, *peer, h.epoch, h.chain_id),
             membership,
             restored,
+            true,
         )?
-        .ok_or(Error::StreamRefused(floor_index::REFRESHING))?
+        .decided()?
         else {
             return Ok(false);
         };
         if old != membership || h.iteration < iteration {
             return Ok(false);
         }
-        let range =
-            floor_index::continuity_step(store, sek, &self.room, &h.author_id, peer, membership)?
-                .ok_or(Error::StreamRefused(floor_index::REFRESHING))?;
+        let range = floor_index::continuity_progress(
+            store,
+            sek,
+            &self.room,
+            &h.author_id,
+            peer,
+            membership,
+        )?
+        .decided()?;
         Ok(range.is_some_and(|(lower, upper)| {
             lower <= (h.epoch, h.chain_id) && (h.epoch, h.chain_id) <= upper
         }))
@@ -1755,9 +1762,16 @@ impl PendingSession {
             Ok(())
         })();
         if progress.as_ref().is_err_and(floor_index::refreshing) {
+            let preparing = progress.as_ref().is_err_and(floor_index::preparing);
             self.refresh = Some(work);
             self.refresh_changed = true;
-            return Ok(SessionRefresh::Waiting("its Session index being refreshed"));
+            // A committed native floor quantum still owes local work. Keep
+            // the existing Drive continuation; only missing input must wait.
+            return Ok(if preparing {
+                SessionRefresh::Progressed
+            } else {
+                SessionRefresh::Waiting("its Session index being refreshed")
+            });
         }
         progress?;
         #[cfg(feature = "test-knobs")]

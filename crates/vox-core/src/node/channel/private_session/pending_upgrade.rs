@@ -241,7 +241,7 @@ impl CompletedUpgrade {
 }
 
 impl ChannelState {
-    /// Read-only prerequisite selection. In particular no continuity_step or Store::batch here.
+    /// Read-only prerequisite selection. In particular no continuity_progress or Store::batch here.
     pub(crate) fn prepare_pending_private_upgrade(
         &mut self,
         store: &Arc<Store>,
