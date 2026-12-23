@@ -729,9 +729,8 @@ impl PendingUpgrade {
         check: impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
     ) -> CompletedUpgrade {
         let sek = self.sek.clone();
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                sek.with(|sek| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sek.with(|sek| {
                 if let Some(input) = self.drive_input.take() {
                     self.drive = DriveState::from_state(&input)?;
                 }
@@ -1215,11 +1214,11 @@ impl PendingUpgrade {
                     session_rendered: self.news.len(),
                 })
             })
-            }))
-            .unwrap_or_else(|_| {
-                self.receive_persisting = true;
-                Err(Error::Profile("private upgrade worker stopped"))
-            });
+        }))
+        .unwrap_or_else(|_| {
+            self.receive_persisting = true;
+            Err(Error::Profile("private upgrade worker stopped"))
+        });
         CompletedUpgrade {
             pending: self,
             result,
