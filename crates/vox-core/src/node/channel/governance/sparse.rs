@@ -954,15 +954,14 @@ impl SparseValidation {
                 // checked by the identical call in the context phase below. Without current
                 // witnesses a published parent's already-validated frontier can rely on the
                 // later endpoint's complete source prefix. A current witness discharges only
-                // its exact coordinate, so it cannot establish that earlier endpoint. A
-                // coordinate naming a proved splitter (rule F3) is checked here whatever its
-                // parent, for its deferral.
+                // its exact coordinate; an earlier endpoint still needs its exact inclusion
+                // on that same committed chain. A coordinate naming a proved splitter (rule
+                // F3) is checked here whatever its parent, for its deferral.
                 let same = pre
                     .coordinates
                     .binary_search_by_key(&earlier.author, |coordinate| coordinate.author)
                     .is_ok_and(|at| pre.coordinates[at].seq == earlier.seq);
-                // A current witness for the later coordinate does not cover an earlier
-                // coordinate merely because both appear in the same published prefix.
+                // Numeric order alone never establishes the earlier endpoint.
                 if (!same
                     && (!matches!(parent, SparseParent::Published { .. })
                         || cfg!(feature = "authority-candidate")))
@@ -971,15 +970,33 @@ impl SparseValidation {
                     if !budget.take_control_lookup() {
                         return Ok(SparseValidationStep::Yielded);
                     }
-                    match validate_control_coordinate(input, entry, &pre, earlier)? {
-                        Some(
-                            SparseValidationStep::Mismatch(reference)
-                            | SparseValidationStep::MissingControl(reference),
-                        ) if splits.reaching(&reference.author, reference.seq).is_some() => {
-                            defer(&mut self.deferred, &reference, false);
+                    #[cfg(feature = "authority-candidate")]
+                    let continuous = if splits.reaching(&earlier.author, earlier.seq).is_none() {
+                        match pre
+                            .coordinates
+                            .binary_search_by_key(&earlier.author, |coordinate| coordinate.author)
+                        {
+                            Ok(at) => {
+                                input.current_continuity(entry, earlier, &pre.coordinates[at])?
+                            }
+                            Err(_) => false,
                         }
-                        Some(pending) => return Ok(pending),
-                        None => {}
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "authority-candidate"))]
+                    let continuous = false;
+                    if !continuous {
+                        match validate_control_coordinate(input, entry, &pre, earlier)? {
+                            Some(
+                                SparseValidationStep::Mismatch(reference)
+                                | SparseValidationStep::MissingControl(reference),
+                            ) if splits.reaching(&reference.author, reference.seq).is_some() => {
+                                defer(&mut self.deferred, &reference, false);
+                            }
+                            Some(pending) => return Ok(pending),
+                            None => {}
+                        }
                     }
                 }
                 self.parent_coordinate += 1;

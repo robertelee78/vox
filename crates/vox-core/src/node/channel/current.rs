@@ -2527,6 +2527,44 @@ impl Read<'_> {
         Ok(prefix.leaves >= w.grant.grant.seq && prefix.frontier == w.grant.head.root.frontier)
     }
 
+    /// Continuity of a dominated parent coordinate, not its authority or
+    /// effects. The later endpoint is exact in this operation's live witness.
+    pub(crate) fn current_continuity(
+        &self,
+        entry: &Entry,
+        earlier: &EntryReference,
+        later: &EntryReference,
+    ) -> Result<bool> {
+        let Some(w) = self.operation(entry, wall())? else {
+            return Ok(false);
+        };
+        if earlier.author != w.grant.sender
+            || later.author != earlier.author
+            || earlier.seq >= later.seq
+            || later.seq > w.grant.head.root.leaves
+            || !w.controls.iter().any(|(at, kind)| {
+                at == later && kind.is_control() && *kind != SignedEntryKind::Termination
+            })
+        {
+            return Ok(false);
+        }
+        let Some(included) = self.history_included_header(&earlier.author, earlier.seq)? else {
+            return Ok(false);
+        };
+        let header = included.header().entry();
+        Ok(header.entry_hash() == earlier.hash
+            && header.skeleton.channel_id == *self.channel()
+            && header.skeleton.author_id == earlier.author
+            && header.skeleton.seq == earlier.seq
+            && header.skeleton.epoch == w.grant.epoch
+            && header.skeleton.v2.as_ref().is_some_and(|v| {
+                v.scope == LogScope::Public
+                    && v.kind.is_control()
+                    && v.kind != SignedEntryKind::Termination
+            })
+            && self.history_head_committed(&included.head_id(), w.grant.head.binding)?)
+    }
+
     pub(crate) fn current_dependency(
         &self,
         entry: &Entry,
