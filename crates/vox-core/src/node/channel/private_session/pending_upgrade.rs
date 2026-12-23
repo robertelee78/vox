@@ -841,15 +841,23 @@ impl PendingUpgrade {
                                     super::super::current::session_recovery_generation(&bytes)?;
                                 let read = self.index.read(store, sek, &self.room)?;
                                 let exact = read.current_session_authorized_floor(
-                                    &(author, self.me, self.epoch, generation), membership, now,
+                                    &(author, self.me, self.epoch, generation),
+                                    membership,
+                                    now,
                                 )?;
                                 drop(read);
                                 let authorized = match exact {
                                     Some(floor) => floor_index::Step::Done(Some(floor)),
                                     None => floor_index::authorized_floor_progress(
-                                        store, sek, &self.room, self.root, self.now,
+                                        store,
+                                        sek,
+                                        &self.room,
+                                        self.root,
+                                        self.now,
                                         &(author, self.me, self.epoch, generation),
-                                        membership, true, true,
+                                        membership,
+                                        true,
+                                        true,
                                     )?,
                                 };
                                 match authorized {
