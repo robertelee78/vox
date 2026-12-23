@@ -49,6 +49,8 @@ pub(crate) struct PendingReceived {
     /// [`ChannelState::superseded`]: its governance effect is not flushed alone.
     superseded: bool,
     refill_recipient: bool,
+    #[cfg(feature = "authority-candidate")]
+    session_source: bool,
     /// A body-less signed message's "not received yet" row: `(created, expires, removal
     /// generation)` decided at preparation (ADR-008 LS-33).
     owed: Option<(u64, u64, u64)>,
@@ -305,7 +307,7 @@ impl ChannelState {
         body: &governance::TypedSparseBody,
         now: crate::time::Ms,
         historical: bool,
-        key_body: Option<crate::node::history_stream::KeyBodyNeed>,
+        (key_body, session_source): (Option<crate::node::history_stream::KeyBodyNeed>, bool),
     ) -> Result<PendingReceived> {
         if self.poisoned.get() {
             return Err(self.save_failure());
@@ -334,6 +336,30 @@ impl ChannelState {
             .ok_or(Error::MalformedBundle("history refill is legacy"))?
             .kind;
         let hash = entry.entry_hash();
+        #[cfg(feature = "authority-candidate")]
+        if session_source {
+            let witnessed = input
+                .current_session_sources(&entry.skeleton.author_id, now)?
+                .is_some_and(|(_, refs)| {
+                    refs.iter().any(|at| {
+                        at.author == entry.skeleton.author_id
+                            && at.seq == entry.skeleton.seq
+                            && at.hash == hash
+                    })
+                });
+            if !witnessed
+                || !matches!(
+                    kind,
+                    SignedEntryKind::SessionFloor | SignedEntryKind::PrivateSupport
+                )
+            {
+                return Err(Error::StreamRefused(
+                    crate::node::history_stream::AUTHORIZATION_CHANGED,
+                ));
+            }
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        let _ = session_source;
         let log = input
             .log_id(&hash)?
             .ok_or(Error::MalformedAtRest("history refill locator missing"))?;
@@ -358,6 +384,10 @@ impl ChannelState {
             self.received_context(store, HistoryEffectCursor::new(hash), work, now.get())?;
         pending.refill_recipient =
             kind == SignedEntryKind::KeyPackage && key_package_for(entry, &self.me());
+        #[cfg(feature = "authority-candidate")]
+        {
+            pending.session_source = session_source;
+        }
         if settled
             && kind == SignedEntryKind::Content
             && matches!(pending.work, Work::Refill { .. })
@@ -435,6 +465,8 @@ impl ChannelState {
             late,
             superseded,
             refill_recipient: false,
+            #[cfg(feature = "authority-candidate")]
+            session_source: false,
             owed: None,
             maintenance_now: crate::time::Ms(self.now_hint),
         })
@@ -697,6 +729,29 @@ impl PendingReceived {
                     batch.note_received_author(author)?;
                 }
                 check_binding(&batch)?;
+                #[cfg(feature = "authority-candidate")]
+                if self.session_source {
+                    let view = self
+                        .index
+                        .view(Transaction::Batch(&batch), sek, &self.room)?;
+                    let valid = view
+                        .current_session_sources(
+                            &author,
+                            crate::time::Ms(crate::transport::quic::unix_now_ms()),
+                        )?
+                        .is_some_and(|(_, refs)| {
+                            refs.iter().any(|at| {
+                                at.author == author
+                                    && at.seq == entry.skeleton.seq
+                                    && at.hash == hash
+                            })
+                        });
+                    if !valid {
+                        return Err(Error::StreamRefused(
+                            crate::node::history_stream::AUTHORIZATION_CHANGED,
+                        ));
+                    }
+                }
                 if let Some(content) = &self.content {
                     content.check_generation(&batch, sek, &self.room)?;
                 }
@@ -766,6 +821,18 @@ impl PendingReceived {
                         })?;
                     }
                     index.seal()?;
+                    #[cfg(feature = "authority-candidate")]
+                    if self.session_source {
+                        announced = session_projection::private_index::observe_public(
+                            &mut batch, sek, &self.room, entry, self.epoch,
+                        )?
+                        .map(|generation| (author, generation));
+                        if kind == SignedEntryKind::SessionFloor {
+                            governance::queue_floor_eligibility_in(
+                                &mut batch, sek, &self.room, entry, log,
+                            )?;
+                        }
+                    }
                 } else {
                     if publish_before_effect {
                         let mut index = self.index.write(&mut batch, sek, &self.room)?;

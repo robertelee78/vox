@@ -57,7 +57,12 @@ struct SessionScreen: View {
         return ([own, s.shortId, s.open ? "open" : "ended"].compactMap { $0 }).joined(separator: " · ")
     }
 
-    private var drives: Bool { session?.open == true && session?.canDrive == true }
+    private var drives: Bool {
+        // A missing current proof is not a withdrawal. Keep the Session
+        // visible and retry its read, but do not offer answers while it waits.
+        session?.open == true && session?.canDrive == true
+            && failure?.contains("Session access is waiting for verified permission history") != true
+    }
 
     var body: some View {
         VStack(spacing: 0) {

@@ -29,7 +29,9 @@ pub const MAX_SENDER_ARTIFACT_BYTES: usize = 1024 * 1024 - 16 * 1024;
 /// FP-4's total answer credit also bounds this candidate-only file.
 pub const MAX_SEALED_SENDER_BYTES: usize = 1024 * 1024;
 /// One boundary per possible administrative issuer plus the bounded current sender sources.
-pub const MAX_SENDER_SOURCES: usize = MAX_CONTEXT_AUTHORS + 16;
+pub const MAX_SENDER_SOURCES: usize = MAX_CONTEXT_AUTHORS + 16 + MAX_SESSION_SOURCES;
+/// Maximum recipient-specific Session control originals in one sealed sender answer.
+pub const MAX_SESSION_SOURCES: usize = 64;
 const MAX_SIGNED_SENDER_BYTES: usize = MAX_SENDER_ARTIFACT_BYTES;
 const MAX_INITIAL_BYTES: usize = 16 * 1024;
 
@@ -170,6 +172,18 @@ impl ConsentValue {
     }
 }
 
+/// Original current-generation Session controls for this recipient.
+/// These locators prove neither historical completeness nor Drive permission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSources {
+    /// Original signed declaration of private Session support.
+    pub support: EntryReference,
+    /// Original sender and recipient floor statements, in signed feed order.
+    pub floors: Vec<EntryReference>,
+    /// Exact original Drive key transport to this recipient, not key material.
+    pub package: Option<EntryReference>,
+}
+
 /// All sender-owned conclusions are authenticated directly, not hidden in an assembly digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SenderValue {
@@ -191,10 +205,12 @@ pub struct SenderValue {
     pub entitlement: Option<(u64, u32)>,
     /// Sender-observed maximum return/removal cut for this recipient incarnation.
     pub boundary: Option<(u64, u32)>,
+    /// Original current Session controls for this recipient, when available.
+    pub session: Option<SessionSources>,
 }
 impl SenderValue {
     fn encode(&self, e: &mut Encoder) {
-        e.array(9);
+        e.array(10);
         self.consent.encode(e);
         for value in [
             &self.reset,
@@ -211,9 +227,19 @@ impl SenderValue {
                 e.array(2).uint(generation).uint(u64::from(iteration));
             }
         }
+        e.array(usize::from(self.session.is_some()));
+        if let Some(session) = &self.session {
+            e.array(3);
+            session.support.encode(e);
+            e.array(session.floors.len());
+            for floor in &session.floors {
+                floor.encode(e);
+            }
+            coordinate(e, &session.package);
+        }
     }
     fn decode(d: &mut Decoder<'_>) -> Result<Self> {
-        if d.array()? != 9 {
+        if d.array()? != 10 {
             return Err(invalid("sender value arity"));
         }
         let consent = ConsentValue::decode(d)?;
@@ -225,6 +251,35 @@ impl SenderValue {
         let current_iteration = iteration(d)?;
         let entitlement = read_key_boundary(d)?;
         let boundary = read_key_boundary(d)?;
+        let session = match d.array()? {
+            0 => None,
+            1 => {
+                let arity = d.array()?;
+                if arity != 2 && arity != 3 {
+                    return Err(invalid("sender Session sources arity"));
+                }
+                let support = EntryReference::decode(d)?;
+                let count = d.array()?;
+                if count >= MAX_SESSION_SOURCES {
+                    return Err(Error::SizeLimitExceeded("sender Session sources"));
+                }
+                let mut floors = Vec::with_capacity(count);
+                for _ in 0..count {
+                    floors.push(EntryReference::decode(d)?);
+                }
+                let package = if arity == 3 {
+                    read_coordinate(d)?
+                } else {
+                    None
+                };
+                Some(SessionSources {
+                    support,
+                    floors,
+                    package,
+                })
+            }
+            _ => return Err(invalid("sender Session sources arity")),
+        };
         Ok(Self {
             consent,
             reset,
@@ -235,6 +290,7 @@ impl SenderValue {
             iteration: current_iteration,
             entitlement,
             boundary,
+            session,
         })
     }
 }
@@ -316,6 +372,27 @@ impl SenderStatement {
             source.validate()?;
             if source.author != self.sender || source.seq > self.head.head.root.leaves {
                 return Err(invalid("sender value source owner/boundary"));
+            }
+        }
+        if let Some(session) = &self.value.session {
+            if session.floors.len() != 2 {
+                return Err(invalid("sender current Session floor count"));
+            }
+            let mut previous = 0;
+            for source in std::iter::once(&session.support)
+                .chain(&session.floors)
+                .chain(&session.package)
+            {
+                source.validate()?;
+                if source.author != self.sender || source.seq > self.head.head.root.leaves {
+                    return Err(invalid("sender Session source owner/boundary"));
+                }
+            }
+            for source in &session.floors {
+                if source.seq <= previous {
+                    return Err(invalid("sender Session source order"));
+                }
+                previous = source.seq;
             }
         }
         if !matches!(self.value.consent, ConsentValue::Grant { .. })
@@ -558,11 +635,17 @@ impl SenderArtifact {
         {
             return Err(Error::SizeLimitExceeded("sender proof objects"));
         }
-        // A sender file must never smuggle a key package, raw SKDM, private support,
-        // chat body or unrelated privileged plaintext as an original source body.
-        for source in self.evidence.sources.values() {
+        // Only explicitly signed Session control locators may carry non-governance bodies.
+        // In particular no key package, chat body or unrelated private plaintext belongs here.
+        for (hash, source) in &self.evidence.sources {
             if source.entry.payload.is_some() {
-                GovEntry::body_bound_to(&source.entry)?;
+                let session = self.signed.statement.value.session.as_ref();
+                let listed = session.is_some_and(|s| {
+                    s.support.hash == *hash || s.floors.iter().any(|f| f.hash == *hash)
+                });
+                if !listed {
+                    GovEntry::body_bound_to(&source.entry)?;
+                }
             }
         }
         Ok(())
@@ -649,6 +732,116 @@ impl SenderArtifact {
         }
         verify_value_sources(&mut self.evidence, &statement)?;
         let mut controls = Vec::new();
+        if let Some(session) = &statement.value.session {
+            let mut package: Option<crate::log::entry::Entry> = None;
+            for (at, kind) in std::iter::once((&session.support, SignedEntryKind::PrivateSupport))
+                .chain(
+                    session
+                        .floors
+                        .iter()
+                        .map(|at| (at, SignedEntryKind::SessionFloor)),
+                )
+            {
+                let entry = check_source(
+                    &mut self.evidence,
+                    at,
+                    Some(statement.head.head.id()),
+                    room,
+                    statement.epoch,
+                )?;
+                if entry.skeleton.v2.as_ref().is_none_or(|v| v.kind != kind) {
+                    return Err(invalid("sender Session original kind"));
+                }
+                let payload = entry
+                    .payload
+                    .as_deref()
+                    .ok_or(invalid("sender Session body"))?;
+                let body = payload
+                    .strip_prefix(crate::group::wire::GROUP_MSG_SIGN_DOMAIN.as_bytes())
+                    .ok_or(invalid("sender Session domain"))?;
+                let mut d = Decoder::new(body);
+                match kind {
+                    SignedEntryKind::PrivateSupport => {
+                        if d.array()? != 3
+                            || d.text()? != "vox/private-session-stream/v1"
+                            || d.bytes()? != room
+                            || d.bytes()? != sender
+                        {
+                            return Err(invalid("sender Session support binding"));
+                        }
+                    }
+                    SignedEntryKind::SessionFloor => {
+                        if d.array()? != 9
+                            || d.text()? != "vox/session-floor/v1"
+                            || d.bytes()? != room
+                            || d.bytes()? != sender
+                        {
+                            return Err(invalid("sender Session floor binding"));
+                        }
+                        let target = digest(&mut d)?;
+                        if target != sender && target != recipient {
+                            return Err(invalid("sender Session floor recipient"));
+                        }
+                        if d.uint()? != statement.epoch {
+                            return Err(invalid("sender Session floor epoch"));
+                        }
+                        d.uint()?;
+                        d.uint()?;
+                        let first = d.uint()?;
+                        d.uint()?;
+                        if first > at.seq.saturating_add(1) {
+                            return Err(invalid("sender Session floor position"));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                d.finish()?;
+                controls.push((at.clone(), kind));
+                if let Some((previous, kind, _)) =
+                    session_context_source(&mut self.evidence, &statement, &entry)?
+                {
+                    if !controls.iter().any(|(held, _)| held == &previous) {
+                        controls.push((previous, kind));
+                    }
+                }
+            }
+            if let Some(at) = &session.package {
+                let original = check_source(
+                    &mut self.evidence,
+                    at,
+                    Some(statement.head.head.id()),
+                    room,
+                    statement.epoch,
+                )?;
+                let grant = statement
+                    .value
+                    .consent
+                    .source()
+                    .ok_or(invalid("sender Session package without grant"))?;
+                if at.seq <= grant.seq
+                    || original.skeleton.v2.as_ref().is_none_or(|v| {
+                        v.kind != SignedEntryKind::KeyPackage || v.recipient != Some(recipient)
+                    })
+                {
+                    return Err(invalid("sender Session package recipient/kind"));
+                }
+                if !controls.iter().any(|(held, _)| held == at) {
+                    controls.push((at.clone(), SignedEntryKind::KeyPackage));
+                }
+                package = Some(original);
+            }
+            // One additional context-only original for the package to this
+            // recipient. No recursion and no authority for installing it.
+            if let Some(package) = package {
+                if let Some((previous, kind, _)) =
+                    session_context_source(&mut self.evidence, &statement, &package)?
+                {
+                    if !controls.iter().any(|(held, _)| held == &previous) {
+                        controls.push((previous, kind));
+                    }
+                }
+            }
+        }
         let frontier = self
             .evidence
             .contexts
@@ -861,6 +1054,76 @@ fn check_source(
     }
     Ok(entry)
 }
+/// Optional classification of an exact own predecessor. Missing evidence
+/// leaves ordinary verification in place; it cannot invalidate the chat grant.
+fn session_context_source(
+    evidence: &mut Artifact,
+    statement: &SenderStatement,
+    entry: &crate::log::entry::Entry,
+) -> Result<Option<(EntryReference, SignedEntryKind, crate::log::entry::Entry)>> {
+    let Some(v2) = &entry.skeleton.v2 else {
+        return Ok(None);
+    };
+    let Some(context) = evidence.contexts.get(&v2.pre_context) else {
+        return Ok(None);
+    };
+    if context.hash() != v2.pre_context
+        || context.room != statement.room
+        || context.scope != LogScope::Public
+    {
+        return Err(invalid("sender Session preceding context binding"));
+    }
+    let Some(previous) = context
+        .coordinates
+        .iter()
+        .find(|at| at.author == statement.sender && at.seq < entry.skeleton.seq)
+        .filter(|at| evidence.sources.contains_key(&at.hash))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let original = check_source(
+        evidence,
+        &previous,
+        Some(statement.head.head.id()),
+        statement.room,
+        statement.epoch,
+    )?;
+    if v2.kind == SignedEntryKind::PrivateSupport
+        && matches!(
+            GovEntry::body_bound_to(&original),
+            Ok(GovBody::ConsentGrant(grant))
+                if grant.body.author_id == statement.sender
+                    && grant.body.target_id != statement.recipient
+                    && grant.body.epoch == statement.epoch
+        )
+    {
+        // This exact public predecessor grants someone else, not this
+        // recipient. Classify its coordinate only; fold no consent effects.
+        return Ok(Some((previous, SignedEntryKind::Governance, original)));
+    }
+    // Signed kind establishes only that this source is not administrative
+    // authority or Read consent. Installation and historical access still need
+    // their native original floor, recipient and continuity checks.
+    let Some(kind) = original
+        .skeleton
+        .v2
+        .as_ref()
+        .map(|v| v.kind)
+        .filter(|kind| {
+            matches!(
+                kind,
+                SignedEntryKind::SessionFloor
+                    | SignedEntryKind::PrivateSupport
+                    | SignedEntryKind::KeyPackage
+            )
+        })
+    else {
+        return Ok(None);
+    };
+    Ok(Some((previous, kind, original)))
+}
+
 fn original(
     evidence: &mut Artifact,
     statement: &SenderStatement,

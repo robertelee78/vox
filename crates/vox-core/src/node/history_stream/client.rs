@@ -924,6 +924,10 @@ impl Receiver {
                 && need.hash == record.entry.entry_hash()
         });
         let effect = self.effect_inputs(now);
+        #[cfg(feature = "authority-candidate")]
+        let session_source = self.held.as_ref().is_some_and(|held| held.session_source);
+        #[cfg(not(feature = "authority-candidate"))]
+        let session_source = false;
         self.source
             .write_owned(
                 &job,
@@ -960,7 +964,7 @@ impl Receiver {
                                 &body,
                                 effect.now,
                                 effect.historical,
-                                key_body,
+                                (key_body, session_source),
                             )
                         },
                         Some(&record.entry),

@@ -1065,15 +1065,27 @@ impl Conn {
                 .await;
             }
             "turn/started" => {
-                t.turn = p
+                let turn = p
                     .pointer("/turn/id")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if t.turn.as_ref().is_some_and(|id| id.len() > MAX_ID_BYTES) {
+                if turn.as_ref().is_some_and(|id| id.len() > MAX_ID_BYTES) {
                     self.failed = Some("Codex supplied an oversized turn ID".into());
                     return;
                 }
+                #[cfg(feature = "authority-candidate")]
+                let new_turn = turn.is_some() && turn != t.turn;
+                t.turn = turn;
                 t.status = "active".into();
+                #[cfg(feature = "authority-candidate")]
+                if new_turn {
+                    self.post(
+                        &node,
+                        &thread,
+                        split(envelope(&thread, "turn-start", None), ""),
+                    )
+                    .await;
+                }
             }
             "turn/completed" => {
                 t.turn = None;

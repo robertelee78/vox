@@ -968,7 +968,7 @@ impl ChannelState {
             && self.current_session_control_ready(store, author)?)
     }
 
-    pub(super) fn current_session_control_ready_in(
+    pub(super) fn ordinary_session_control_ready_in(
         &self,
         read: &entry_store::Read<'_>,
         author: &Digest32,
@@ -981,6 +981,26 @@ impl ChannelState {
             self.dag.verified_head(author),
             self.private_sessions.controls_import || self.private_sessions.restoring,
         )
+    }
+
+    pub(super) fn current_session_control_ready_in(
+        &self,
+        read: &entry_store::Read<'_>,
+        author: &Digest32,
+    ) -> Result<bool> {
+        #[cfg(feature = "authority-candidate")]
+        let pending = self.private_sessions.controls_import || self.private_sessions.restoring;
+        if self.ordinary_session_control_ready_in(read, author)? {
+            return Ok(true);
+        }
+        // Readiness for this reader's current generation is not a complete
+        // historical control prefix. Every actual record still checks its
+        // original floor, generation, recipient membership and retained key.
+        #[cfg(feature = "authority-candidate")]
+        if !pending {
+            return read.current_session_evidence(author, &self.me(), super::current::wall());
+        }
+        Ok(false)
     }
 
     pub(super) fn current_session_controls_ready(&self, store: &Store) -> Result<bool> {
@@ -1077,7 +1097,24 @@ impl ChannelState {
 
     pub(super) fn supports_private(&mut self, store: &Store, peer: &Digest32) -> Result<bool> {
         if !self.current_session_control_ready(store, peer)? {
-            return Err(Error::StreamRefused(CONTROL_REFRESHING));
+            #[cfg(feature = "authority-candidate")]
+            let current =
+                if self.private_sessions.controls_import || self.private_sessions.restoring {
+                    false
+                } else {
+                    let read = self.entries.read(store, &self.sek, &self.channel_id)?;
+                    floor_index::source_replay(read.transaction(), &self.sek, &self.channel_id)?.1
+                        && read.current_session_evidence(
+                            peer,
+                            &self.me(),
+                            crate::time::Ms(self.now_hint),
+                        )?
+                };
+            #[cfg(not(feature = "authority-candidate"))]
+            let current = false;
+            if !current {
+                return Err(Error::StreamRefused(CONTROL_REFRESHING));
+            }
         }
         Ok(
             private_index::control(&store.snapshot()?, &self.sek, &self.channel_id, peer)?

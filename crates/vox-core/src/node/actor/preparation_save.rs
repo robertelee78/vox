@@ -286,6 +286,8 @@ impl Node {
                             package_save::Work::Attempt {
                                 locator: (pending.author, pending.log_id),
                                 skdm: None,
+                                #[cfg(feature = "authority-candidate")]
+                                failure: None,
                             },
                             maintenance_save::Continuation::Packages(
                                 package_save::Continuation::preparation(continuation),
@@ -306,13 +308,21 @@ impl Node {
                     context,
                 }))
             }
-            Ok(Saved::Packages(package_save::Saved::Opened { locator, skdm }))
-                if continuation.stage == Stage::Packages =>
-            {
+            Ok(Saved::Packages(package_save::Saved::Opened {
+                locator,
+                skdm,
+                #[cfg(feature = "authority-candidate")]
+                failure,
+            })) if continuation.stage == Stage::Packages => {
                 continuation.lifetime = Some(lifetime);
                 Box::pin(self.begin_pending_maintenance(
                     room,
-                    Work::Packages(package_save::Work::Attempt { locator, skdm }),
+                    Work::Packages(package_save::Work::Attempt {
+                        locator,
+                        skdm,
+                        #[cfg(feature = "authority-candidate")]
+                        failure,
+                    }),
                     maintenance_save::Continuation::Packages(
                         package_save::Continuation::preparation(continuation),
                     ),

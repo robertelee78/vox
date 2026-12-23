@@ -24,6 +24,8 @@ mod activity_index;
 mod activity_query;
 mod activity_state;
 mod build;
+#[cfg(feature = "authority-candidate")]
+pub(in crate::node::channel) mod current_view;
 mod files;
 pub(in crate::node::channel) mod locality;
 mod metadata;

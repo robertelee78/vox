@@ -141,6 +141,7 @@ impl Node {
                         .clone()
                         .ok_or("Pending: local signed prekeys unavailable")?,
                     incarnation: self.trust_incarnation,
+                    drive_holders: self.drive_holders(),
                     clock: Arc::clone(&self.clock),
                     trusted: self
                         .view_tx
@@ -301,6 +302,7 @@ struct Work {
     incarnation: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
     clock: Clock,
     trusted: BTreeSet<Digest32>,
+    drive_holders: BTreeSet<Digest32>,
     report: Arc<std::sync::Mutex<Report>>,
     cache: Arc<std::sync::Mutex<AuthorityPublication>>,
     capacity: Option<Arc<BufferCharge>>,
@@ -1068,6 +1070,7 @@ impl Work {
             let prekey = sha256_concat(&[&bundle.signed_prekey.canonical_body()]);
             let me = self.me;
             let trusted = self.trusted.contains(&recipient);
+            let drive = self.drive_holders.contains(&recipient);
             let (expected, present) = self
                 .turn(move |room, store, now| {
                     let inputs = room.sender_publication_revision(store, &recipient, now)?;
@@ -1075,7 +1078,7 @@ impl Work {
                         b"vox/sender-publication/v1",
                         &inputs,
                         &prekey,
-                        &[u8::from(trusted)],
+                        &[u8::from(trusted), u8::from(drive)],
                     ]);
                     let present = room
                         .fence_manifest(
@@ -1433,6 +1436,7 @@ impl Work {
                 SenderEvidenceBuild::from_verified(
                     recipient,
                     self.trusted.contains(&recipient),
+                    self.drive_holders.contains(&recipient),
                     sender_authority,
                 )
             } else {
@@ -1462,6 +1466,7 @@ impl Work {
                 SenderEvidenceBuild::from_projection(
                     recipient,
                     self.trusted.contains(&recipient),
+                    self.drive_holders.contains(&recipient),
                     projection,
                 )
             };

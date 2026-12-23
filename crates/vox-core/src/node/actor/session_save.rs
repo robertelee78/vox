@@ -1244,6 +1244,7 @@ impl Node {
                         SessionWrite::Package {
                             package,
                             removal_generation,
+                            generation,
                             mark: None,
                         },
                         continuation,
@@ -1335,6 +1336,13 @@ impl Node {
                         room, instance, attachment, lifetime, chain, reply,
                     )
                     .await;
+                } else if matches!(refresh, SessionRefresh::Waiting(_)) {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Outcome::Done);
+                    }
+                    self.park_refreshed_session_drive(
+                        room, instance, attachment, lifetime, guard, None,
+                    );
                 } else if let Some(reply) = reply {
                     let _ = reply.send(Outcome::Done);
                 }

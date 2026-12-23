@@ -28,6 +28,8 @@ pub(crate) struct PrivateServing {
     clock: crate::time::MillisClock,
     #[cfg(feature = "authority-candidate")]
     pub(super) evidence: super::fence_admission::Local,
+    #[cfg(feature = "authority-candidate")]
+    signer: std::sync::Weak<crate::atrest::vault::VaultRootSigner>,
 }
 
 impl Node {
@@ -49,6 +51,13 @@ impl Node {
                     clock: Arc::clone(&self.millis_clock),
                     #[cfg(feature = "authority-candidate")]
                     evidence: super::fence_admission::Local::new(self),
+                    #[cfg(feature = "authority-candidate")]
+                    signer: self
+                        .profile
+                        .as_ref()
+                        .and_then(|p| p.signer_arc().ok())
+                        .map(|s| Arc::downgrade(&s))
+                        .unwrap_or_default(),
                 })
             });
         self.serving.set_private(private);
@@ -365,6 +374,8 @@ async fn native(
     );
     let clock = Arc::clone(&private.clock);
     let worker = Arc::clone(&store);
+    #[cfg(feature = "authority-candidate")]
+    let room_id = room;
     let ran = tokio::task::spawn_blocking(move || -> crate::error::Result<Ran> {
         let (_lease, _publication, _charge, _job) = (lease, publication, charge, job);
         let store = worker;
@@ -445,7 +456,22 @@ async fn native(
         let saved = room.finish_pending_private_upgrade(completed);
         room.release_pending_text(&owner, false);
         drop(room);
-        Ok(Ran::Saved(saved?, Arc::clone(&store), nonce))
+        let saved = saved?;
+        #[cfg(feature = "authority-candidate")]
+        let mut saved = saved;
+        #[cfg(feature = "authority-candidate")]
+        if let Some(page) = saved.page.as_mut().filter(|p| p.current.is_some()) {
+            store.with_publication_fence(|| {
+                current()?;
+                let signer = private.signer.upgrade().ok_or(Error::AtRestLocked)?;
+                let locks = crate::node::pending_lock::PendingLocks::load(&store, signer.as_ref())?;
+                if locks.for_room(&room_id).next().is_some() {
+                    return Err(Error::StreamRefused("current Session publication paused"));
+                }
+                page.sign_current(&room_id, epoch, peer, signer.as_ref())
+            })?;
+        }
+        Ok(Ran::Saved(saved, Arc::clone(&store), nonce))
     })
     .await
     .map_err(|_| Error::StreamRefused("private disk worker stopped"))??;

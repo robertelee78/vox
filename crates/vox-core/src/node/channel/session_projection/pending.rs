@@ -333,6 +333,10 @@ impl ChannelState {
     /// left, or a count behind the Session groups. It is taken a bounded step at a time,
     /// with no traffic needed (ADR-056 D-3.1).
     pub(crate) fn session_upkeep_owed(&self, store: &Store) -> Result<bool> {
+        #[cfg(feature = "authority-candidate")]
+        if self.current_session_recovery_owed(store)? {
+            return Ok(true);
+        }
         let snapshot = store.snapshot()?;
         let Some(read) = super::storage::Read::existing(&snapshot, &self.sek, &self.channel_id)?
         else {

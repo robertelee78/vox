@@ -124,6 +124,18 @@ struct World {
     cfg: PathBuf,
 }
 
+impl Drop for World {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let retained = self.root.with_extension("failed");
+            match std::fs::rename(&self.root, &retained) {
+                Ok(()) => eprintln!("[proof] failed journey retained at {}", retained.display()),
+                Err(error) => eprintln!("[proof] could not retain failed journey: {error}"),
+            }
+        }
+    }
+}
+
 impl World {
     fn command(&self, node: &str, args: &[&str]) -> Command {
         let mut c = Command::new(VOX);
@@ -1221,13 +1233,14 @@ fn event(w: &World, session: &str, name: &str, extra: serde_json::Value) -> serd
 fn session_listed(w: &World, room: &str, session: &str) {
     let t0 = Instant::now();
     loop {
-        let (_, out, _) = w.vox(PERSON, &["room", "sessions", room, "--json"], None);
+        let (ok, out, err) = w.vox(PERSON, &["room", "sessions", room, "--json"], None);
         if out.contains(session) {
             return;
         }
         assert!(
             t0.elapsed() < Duration::from_secs(60),
-            "APPARATUS (staging): within 60 s, {PERSON} never saw Session {session} listed: {out}"
+            "APPARATUS (staging): within 60 s, {PERSON} never saw Session {session} listed in \
+             room {room}; `vox room sessions --json` succeeded: {ok}; stdout: {out:?}; stderr: {err:?}"
         );
         std::thread::sleep(Duration::from_millis(300));
     }

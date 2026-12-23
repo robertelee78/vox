@@ -1109,6 +1109,28 @@ impl<'a> View<'a> {
         Ok(self.facts.current_ready()? && self.facts.settled() && !self.removal_row(target)?)
     }
 
+    /// Distinguish an unavailable fold from a settled, permanently
+    /// unsupported latest-only Session shortcut.
+    #[cfg(feature = "authority-candidate")]
+    pub(in crate::node::channel) fn session_floor_eligibility(
+        &self,
+        author: &Digest32,
+        recipient: &Digest32,
+    ) -> Result<super::ContentEligibility> {
+        use super::ContentEligibility::{Eligible, Ineligible, Refreshing};
+
+        if !self.facts.current_ready()? || !self.facts.settled() {
+            return Ok(Refreshing);
+        }
+        Ok(
+            if self.removal_row(author)? || self.removal_row(recipient)? {
+                Ineligible
+            } else {
+                Eligible
+            },
+        )
+    }
+
     /// The once-removed recipient's projected history-body cut (#1171). A target with no
     /// authenticated removal row needs no room-wide readiness: its ordinary history stays
     /// whole. Once any removal row exists, only a current-generation projected row decides;

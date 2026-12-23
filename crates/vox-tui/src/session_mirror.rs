@@ -113,6 +113,10 @@ impl Event {
         match self.name.as_str() {
             "UserPromptSubmit" => {
                 if let Some(p) = self.str("prompt").filter(|p| !p.trim().is_empty()) {
+                    #[cfg(feature = "authority-candidate")]
+                    if self.agent_id().is_none() {
+                        out.extend(split(self.envelope(session, "turn-start", now_ms), ""));
+                    }
                     let mut m = self.envelope(session, "user", now_ms);
                     m.insert("text".into(), json!(p));
                     out.extend(split(m, "text"));

@@ -996,6 +996,8 @@ pub(crate) struct Ready {
     /// The live package body debt an explicit Body answer fills: admitted only by the typed
     /// refill, which checks this debt again in its own transaction.
     pub(crate) key_body: Option<super::KeyBodyNeed>,
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) session_source: bool,
     charge: Arc<Charge>,
     /// What its last admission operation checked before it stopped (JoinDesign S1), kept with
     /// it across a wait under its own charge: the copies of this entry share it, and the one
@@ -4919,6 +4921,36 @@ fn choose(
             }
         }
     }
+    // A current page can need an older generation's floor population. Ask
+    // only authenticated control coverage, after the ordinary live suffix;
+    // this does not make any historical content/body position owed.
+    #[cfg(feature = "authority-candidate")]
+    for prefer in [true, false] {
+        for (author, held, row) in rows() {
+            let Some((lo, hi, covered)) = row.session_controls else {
+                continue;
+            };
+            let Some((head, anchor)) = under(held, row) else {
+                continue;
+            };
+            let first = lo.max(covered.saturating_add(1));
+            let end = hi.min(head.root.leaves);
+            if first <= end && covers(&held.controls, first, end) {
+                if let Some(ask) = pass(
+                    prefer,
+                    Ask {
+                        author,
+                        head,
+                        anchor,
+                        want: RangeWant::Controls { lo: first, hi: end },
+                        need: None,
+                    },
+                ) {
+                    return Some(ask);
+                }
+            }
+        }
+    }
     // 2b. The package bodies this node owes (`HeldAuthor::owed_bodies`, its durable body
     // debts), whatever its walk completed: each asked explicitly, `Body{seq, 0}`, under this
     // node's committed head when the peer serves under it and its Have pages list the body. The
@@ -4949,6 +4981,28 @@ fn choose(
                 }
                 seq = next;
             };
+            // One donor comparison, no room lock or disk read per scheduling
+            // turn. Fetch the exact original even below the live window.
+            #[cfg(feature = "authority-candidate")]
+            for &seq in &row.session_sources {
+                if seq <= size
+                    && !row.held(seq)
+                    && free(seq) == seq
+                    && run_of(&held.bodies, seq).is_some()
+                {
+                    return Some(Ask {
+                        author,
+                        head: Arc::clone(head),
+                        anchor: size,
+                        want: if row.owed_bodies().contains(seq) {
+                            RangeWant::Body { seq, offset: 0 }
+                        } else {
+                            RangeWant::Entries { lo: seq, hi: seq }
+                        },
+                        need: None,
+                    });
+                }
+            }
             #[cfg(feature = "authority-candidate")]
             if let Some(seq) = row.current_package.filter(|seq| {
                 *seq <= size
@@ -5222,7 +5276,7 @@ async fn exchange<'a>(
     // given back before the next request is written.
     let job = c.job().await?;
     let frontier = Arc::clone(&c.frontier);
-    let (checked, walked_now, hand_head, covered, debt) = c
+    let (checked, walked_now, hand_head, covered, debt, session_sources) = c
         .with_room(move |room, store, pin| {
             let committed = std::sync::atomic::AtomicBool::new(false);
             let observed = std::sync::atomic::AtomicBool::new(false);
@@ -5249,6 +5303,18 @@ async fn exchange<'a>(
             }
             // Positions admission already completed are not handed over again.
             let read = room.history_read(store)?;
+            #[cfg(feature = "authority-candidate")]
+            let session_sources: BTreeSet<_> = read
+                .current_session_sources(
+                    &author,
+                    crate::time::Ms(crate::transport::quic::unix_now_ms()),
+                )?
+                .into_iter()
+                .flat_map(|(_, refs)| refs)
+                .map(|at| (at.seq, at.hash))
+                .collect();
+            #[cfg(not(feature = "authority-candidate"))]
+            let session_sources: BTreeSet<(u64, Digest32)> = BTreeSet::new();
             let mut walked_now = BTreeSet::new();
             for entry in &checked.entries {
                 let seq = entry.skeleton.seq;
@@ -5321,7 +5387,14 @@ async fn exchange<'a>(
                 store.touch_history(room_id, author, stale);
                 room.publish_room_snapshot(store);
             }
-            Ok((checked, walked_now, hand_head, covered, debt))
+            Ok((
+                checked,
+                walked_now,
+                hand_head,
+                covered,
+                debt,
+                session_sources,
+            ))
         })
         .await
         .map_err(|error| match error {
@@ -5376,14 +5449,22 @@ async fn exchange<'a>(
             break;
         };
         if let Some(need) = debt.filter(|need| need.seq == entry.skeleton.seq) {
-            handing.push((head, entry, Some(need)));
+            handing.push((head, entry, Some(need), false));
             continue;
         }
         // A package body asked explicitly goes only to the typed refill of its debt.
         if matches!(want, RangeWant::Body { .. }) && is_package(&entry) && entry.payload.is_some() {
             continue;
         }
-        if walked_now.contains(&entry.skeleton.seq) {
+        let session_source = entry.payload.is_some()
+            && session_sources.contains(&(entry.skeleton.seq, entry.entry_hash()))
+            && entry.skeleton.v2.as_ref().is_some_and(|v| {
+                matches!(
+                    v.kind,
+                    SignedEntryKind::SessionFloor | SignedEntryKind::PrivateSupport
+                )
+            });
+        if walked_now.contains(&entry.skeleton.seq) && !session_source {
             continue;
         }
         let header_only_role = entry.skeleton.v2.as_ref().is_some_and(|v2| {
@@ -5413,7 +5494,7 @@ async fn exchange<'a>(
             || header_only_role
             || body_not_held
         {
-            handing.push((head, entry, None));
+            handing.push((head, entry, None, session_source));
         }
     }
     // Every position need whose receipt this answer brought is met at once, whatever ask
@@ -5454,7 +5535,9 @@ async fn exchange<'a>(
     // answer brought the asked package body for its live debt (checked above), and another
     // admission already owns that position (an earlier valid copy queued for its refill): the
     // work is under way elsewhere, and its busy position keeps the plan from choosing it again.
-    let offered = handing.iter().any(|(_, _, key_body)| key_body.is_some());
+    let offered = handing
+        .iter()
+        .any(|(_, _, key_body, session_source)| key_body.is_some() || *session_source);
     let handing = if handing.is_empty() {
         Vec::new()
     } else {
@@ -5462,7 +5545,7 @@ async fn exchange<'a>(
         let history = snapshot.as_ref().and_then(|s| s.history());
         let ready = handing
             .into_iter()
-            .map(|(head, entry, key_body)| Ready {
+            .map(|(head, entry, key_body, session_source)| Ready {
                 head,
                 scheduled_cut: history
                     .and_then(|h| h.author(&entry.skeleton.author_id))
@@ -5470,6 +5553,15 @@ async fn exchange<'a>(
                     .unwrap_or(0),
                 entry: Arc::new(entry),
                 key_body,
+                #[cfg(feature = "authority-candidate")]
+                session_source,
+                #[cfg(not(feature = "authority-candidate"))]
+                // Keep the tuple shape shared without adding a non-candidate field.
+                charge: {
+                    let _ = session_source;
+                    Arc::clone(&shared)
+                },
+                #[cfg(feature = "authority-candidate")]
                 charge: Arc::clone(&shared),
                 checked: None,
                 access_generation: 0,

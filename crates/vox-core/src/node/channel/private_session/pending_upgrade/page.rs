@@ -19,6 +19,8 @@ pub(crate) enum PageResult {
 
 #[derive(Clone, Copy)]
 enum Stage {
+    #[cfg(feature = "authority-candidate")]
+    CurrentSources,
     Authenticate(usize),
     Cached(usize),
     Behind(usize),
@@ -51,6 +53,8 @@ pub(crate) struct PageFlow {
     resolved: Vec<Digest32>,
     wanted: Option<BTreeSet<Digest32>>,
     unknown: Option<(u64, u64)>,
+    #[cfg(feature = "authority-candidate")]
+    source_unavailable: Vec<u64>,
 }
 
 impl PageFlow {
@@ -70,19 +74,57 @@ impl PageFlow {
         }
         let page = page?;
         channel.require_governance_ready(store, crate::time::Ms(now))?;
+        #[cfg(feature = "authority-candidate")]
+        let selected = matches!(page.query, PrivateQuery::Current { .. });
+        #[cfg(not(feature = "authority-candidate"))]
+        let selected = false;
         if channel.poisoned.get()
             || !channel.private_peer_current(store, &peer)?
             || page.revision != revision
-            || !matches!(page.query, PrivateQuery::LiveTail { .. })
+            || (!selected && !matches!(page.query, PrivateQuery::LiveTail { .. }))
         {
             return Err(Error::StreamRefused(
                 "private live request or authority changed",
             ));
         }
+        #[cfg(feature = "authority-candidate")]
+        if selected {
+            let key = channel
+                .authors
+                .get(&peer)
+                .ok_or(Error::StreamRefused("unknown Session author"))?;
+            page.verify_current(
+                &channel.channel_id,
+                channel.epoch,
+                key,
+                channel.me(),
+                channel.admission(&channel.me()).0,
+            )?;
+        }
+        #[cfg(feature = "authority-candidate")]
+        let recovering = if selected {
+            let view = page
+                .current
+                .as_ref()
+                .ok_or(Error::Profile("current Session view missing"))?;
+            if view.sources.is_empty() || view.head.is_none() {
+                false
+            } else {
+                channel
+                    .history_read(store)?
+                    .current_session_generation(&peer, &channel.me(), crate::time::Ms(now))?
+                    .is_some_and(|(_, latest)| {
+                        view.sources.iter().any(|source| source.generation < latest)
+                    })
+            }
+        } else {
+            false
+        };
         let previous = channel.private_recovery_after(&peer, page.cursor.incarnation);
-        let gap =
-            page.more || page.cursor.after.saturating_sub(previous) > page.records.len() as u64;
-        if page.records.is_empty() && page.cursor.after > previous {
+        let gap = !selected
+            && (page.more
+                || page.cursor.after.saturating_sub(previous) > page.records.len() as u64);
+        if !selected && page.records.is_empty() && page.cursor.after > previous {
             let mut restored = !channel
                 .validated_member_removals(store, &channel.me(), crate::time::Ms(now))?
                 .is_empty();
@@ -151,7 +193,16 @@ impl PageFlow {
             authority,
             headers: Vec::with_capacity(page.records.len()),
             page,
-            stage: Stage::Authenticate(0),
+            stage: {
+                #[cfg(feature = "authority-candidate")]
+                if recovering {
+                    Stage::CurrentSources
+                } else {
+                    Stage::Authenticate(0)
+                }
+                #[cfg(not(feature = "authority-candidate"))]
+                Stage::Authenticate(0)
+            },
             preview: None,
             archive: None,
             missing: Vec::new(),
@@ -163,6 +214,8 @@ impl PageFlow {
             wanted: None,
             resolved: Vec::new(),
             unknown: None,
+            #[cfg(feature = "authority-candidate")]
+            source_unavailable: Vec::new(),
         })
     }
 
@@ -191,6 +244,12 @@ impl PageFlow {
                 Stage::Inventory(0)
             }
             PrivateQuery::ArchiveRecords { .. } => Stage::Preview(0),
+            #[cfg(feature = "authority-candidate")]
+            PrivateQuery::Current { .. } => {
+                return Err(Error::StreamRefused(
+                    "current Session view is not an archive quantum",
+                ))
+            }
             PrivateQuery::LiveTail { .. } => {
                 return Err(Error::StreamRefused(
                     "live delivery is not an archive quantum",
@@ -215,6 +274,8 @@ impl PageFlow {
             resolved: Vec::new(),
             wanted: None,
             unknown: None,
+            #[cfg(feature = "authority-candidate")]
+            source_unavailable: Vec::new(),
         })
     }
 
@@ -280,7 +341,25 @@ impl PageFlow {
             resolved: Vec::new(),
             wanted,
             unknown: None,
+            #[cfg(feature = "authority-candidate")]
+            source_unavailable: Vec::new(),
         })
+    }
+
+    fn selected_floor(&self, index: usize) -> Option<(u64, u64)> {
+        #[cfg(feature = "authority-candidate")]
+        {
+            self.page
+                .current
+                .as_ref()
+                .and_then(|view| view.floors.get(index))
+                .copied()
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            let _ = index;
+            None
+        }
     }
 
     fn projection_overflows(&self, channel: &ChannelState, hash: &Digest32) -> bool {
@@ -342,7 +421,29 @@ impl PageFlow {
         }
         loop {
             match self.stage {
+                #[cfg(feature = "authority-candidate")]
+                Stage::CurrentSources => {
+                    return channel
+                        .prepare_pending_current_sources(
+                            store,
+                            owner,
+                            self.peer,
+                            self.page
+                                .current
+                                .as_ref()
+                                .ok_or(Error::Profile("current Session view missing"))?,
+                            self.authority,
+                            &self.source_unavailable,
+                            now,
+                        )
+                        .map(PagePreparation::Work);
+                }
                 Stage::Authenticate(i) if i == self.page.records.len() => {
+                    #[cfg(feature = "authority-candidate")]
+                    if self.page.current.is_some() {
+                        self.stage = Stage::Cached(0);
+                        continue;
+                    }
                     if self.automatic.is_none() {
                         channel
                             .private_sessions
@@ -354,10 +455,26 @@ impl PageFlow {
                 Stage::Authenticate(i) => {
                     let wire = std::mem::take(&mut self.page.records[i]);
                     return channel
-                        .prepare_pending_private_check(store, owner, wire, false, now)
+                        .prepare_pending_private_check(
+                            store,
+                            owner,
+                            wire,
+                            (false, self.selected_floor(i)),
+                            now,
+                        )
                         .map(PagePreparation::Work);
                 }
                 Stage::Cached(i) if i == self.page.records.len() => {
+                    #[cfg(feature = "authority-candidate")]
+                    if self.page.current.is_some() {
+                        // A sparse selection never commits the donor's cursor
+                        // or discharges its independent history demand. A
+                        // record this reader cannot open (an older Drive
+                        // generation) or authenticate must not pin the signed
+                        // continuation: keep walking to the current request.
+                        self.stage = Stage::Done(true);
+                        continue;
+                    }
                     self.stage = if self.automatic.is_some() {
                         Stage::AutoCursor
                     } else {
@@ -420,7 +537,13 @@ impl PageFlow {
                 Stage::Preview(i) => {
                     let wire = std::mem::take(&mut self.page.records[i]);
                     return channel
-                        .prepare_pending_private_check(store, owner, wire, true, now)
+                        .prepare_pending_private_check(
+                            store,
+                            owner,
+                            wire,
+                            (true, self.selected_floor(i)),
+                            now,
+                        )
                         .map(PagePreparation::Work);
                 }
                 Stage::Apply(i) => {
@@ -665,6 +788,28 @@ impl PageFlow {
     /// terminates the flow instead; no cursor or recovery-plan success can be synthesized.
     pub(crate) fn accept(&mut self, mut saved: Saved) -> Result<()> {
         self.stage = match self.stage {
+            #[cfg(feature = "authority-candidate")]
+            Stage::CurrentSources => {
+                if !saved.current_sources {
+                    return Err(Error::Profile("current Session sources receipt missing"));
+                }
+                if let Some(generation) = saved.current_source_unavailable {
+                    if !self.source_unavailable.contains(&generation) {
+                        self.source_unavailable.push(generation);
+                    }
+                    if self.page.current.as_ref().is_some_and(|view| {
+                        view.sources
+                            .iter()
+                            .any(|source| !self.source_unavailable.contains(&source.generation))
+                    }) {
+                        Stage::CurrentSources
+                    } else {
+                        Stage::Authenticate(0)
+                    }
+                } else {
+                    Stage::Authenticate(0)
+                }
+            }
             Stage::Authenticate(i) => {
                 self.page.records[i] = saved
                     .checked_wire

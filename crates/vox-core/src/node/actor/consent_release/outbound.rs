@@ -359,6 +359,7 @@ impl Node {
                     Work::Session(SessionWrite::Package {
                         package,
                         removal_generation,
+                        generation,
                         mark: Some((generation, posted_as)),
                     }),
                     maintenance_save::Continuation::Consent(continuation),

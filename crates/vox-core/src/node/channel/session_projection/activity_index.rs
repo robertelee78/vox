@@ -165,7 +165,8 @@ impl Fact {
         );
         // Length prefixes keep unlike (session, kind, ref) tuples distinct. No
         // member-written kind/reference string is copied into a descriptor.
-        let part_group = object.map(|_| {
+        // A signed turn boundary is an index position, never a visible step.
+        let part_group = object.filter(|_| kind != "turn-start").map(|_| {
             if let Some(association) = association {
                 return sha256_concat(&[
                     b"vox/session-activity/request-parts/v1",
