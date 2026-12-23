@@ -736,6 +736,7 @@ enum After {
     Drive {
         ensure: bool,
         guard: Option<computer::ComputerPolicyGuard>,
+        turns: u8,
     },
     SealPackage {
         posted_as: (Digest32, Digest32, Digest32),
@@ -779,7 +780,15 @@ impl SessionContinuation {
         ensure: bool,
         guard: Option<computer::ComputerPolicyGuard>,
     ) -> Self {
-        Self::new(instance, attachment, After::Drive { ensure, guard })
+        Self::new(
+            instance,
+            attachment,
+            After::Drive {
+                ensure,
+                guard,
+                turns: 0,
+            },
+        )
     }
 
     /// The generic owner calls this BEFORE attempting publication/secret admission.
@@ -1293,7 +1302,11 @@ impl Node {
                 Box::pin(self.begin_owned_private_drive(room, true, None, None, None)).await;
             }
             (
-                After::Drive { ensure, guard },
+                After::Drive {
+                    ensure,
+                    mut guard,
+                    turns,
+                },
                 SessionSaved::Drive {
                     refresh,
                     releases,
@@ -1305,11 +1318,41 @@ impl Node {
                 }
                 self.say_session_news(&room).await;
                 if refresh == SessionRefresh::Progressed {
+                    let turns = turns.saturating_add(1);
+                    let yield_reader = lifetime.exclusive.is_none()
+                        && (turns >= 64
+                            || self.governance_work.due.contains(&room)
+                            || (!self.governance_work.deadlines.contains_key(&room)
+                                && self
+                                    .governance_work
+                                    .trust_waiting
+                                    .get(&room)
+                                    .is_some_and(Option::is_some))
+                            || self.room_write_waiting(&room)
+                            || self
+                                .computer
+                                .as_ref()
+                                .is_some_and(|computer| computer.publication_writer_pending())
+                            || self.parked_consents.contains(&room)
+                            || self.parked_keys.keys().any(|(held, _)| *held == room)
+                            || self.settle_parked.contains(&room));
+                    let mut reply = reply;
+                    if yield_reader
+                        && self.park_progressed_session_drive(
+                            room, &instance, attachment, &lifetime, &mut guard, &mut reply,
+                        )
+                    {
+                        return;
+                    }
                     let continuation = SessionContinuation {
                         instance,
                         attachment,
                         lifetime: Some(lifetime),
-                        after: After::Drive { ensure, guard },
+                        after: After::Drive {
+                            ensure,
+                            guard,
+                            turns,
+                        },
                     };
                     self.continue_owned_session(
                         room,
@@ -1534,6 +1577,7 @@ impl Node {
             after: After::Drive {
                 ensure,
                 guard: chain.guard,
+                turns: 0,
             },
         };
         self.continue_owned_session(room, SessionWrite::Drive { ensure }, continuation, reply)

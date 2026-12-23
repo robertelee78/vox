@@ -68,9 +68,9 @@ pub(crate) struct Revision {
 }
 
 impl Revision {
-    /// The authors whose Session control effects are not yet current here, sorted. Their
-    /// Sessions are not in this answer; each is named so the caller can say it is fetching
-    /// them now (ADR-036 H-1), never dropped silently.
+    /// The authors whose Session control effects are not yet current here, sorted. Metadata
+    /// may show their last decided state, without a request summary; each is named so the
+    /// caller can say it is fetching their current state (ADR-036 H-1).
     pub fn refreshing(&self) -> &[Digest32] {
         &self.refreshing
     }
@@ -1158,6 +1158,15 @@ impl ChannelState {
                 if let Some(previous) = &previous {
                     check(previous)?;
                 }
+                // Keep the last decided metadata while an author's controls refresh.
+                // This does not authorize its contents, summaries or decisions.
+                let mut drivable: std::collections::BTreeSet<Digest32> =
+                    authors.iter().copied().collect();
+                for author in &refreshing {
+                    if self.drive_kept_in(view, author)?.unwrap_or(true) {
+                        drivable.insert(*author);
+                    }
+                }
                 // Every member's Sessions are listed, those this node cannot open among
                 // them: a member without drive sees a Session's entry and is offered no
                 // driving action on it (ADR-029 CL-3), and `can_drive` says which. Listing
@@ -1169,7 +1178,7 @@ impl ChannelState {
                     .keys()
                     .copied()
                     .filter(|member| {
-                        !self.has_left(member) && (!open_only || authors.contains(member))
+                        !self.has_left(member) && (!open_only || drivable.contains(member))
                     })
                     .collect();
                 let mut cursor = match after {
@@ -1188,16 +1197,6 @@ impl ChannelState {
                         id
                     }
                 };
-                // An author whose newer controls have not arrived is shown as last decided:
-                // a member who keeps drive is not shown losing it for that moment. This node
-                // holds a key of each such author, so one it cannot decide yet stays drivable.
-                let mut drivable: std::collections::BTreeSet<Digest32> =
-                    authors.iter().copied().collect();
-                for author in &refreshing {
-                    if self.drive_kept_in(view, author)?.unwrap_or(true) {
-                        drivable.insert(*author);
-                    }
-                }
                 let mut rows = Vec::new();
                 let mut bytes = 0u64;
                 let mut candidate =

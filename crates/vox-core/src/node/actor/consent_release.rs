@@ -43,6 +43,12 @@ struct Owed {
 #[derive(Default)]
 pub(super) struct ParkedConsents(std::collections::BTreeMap<Digest32, Vec<Cursor>>);
 
+impl ParkedConsents {
+    pub(super) fn contains(&self, room: &Digest32) -> bool {
+        self.0.contains_key(room)
+    }
+}
+
 /// `VOX_TEST_HOLD_REGRANT_FILE=<path>` (proofs only): while the file names a member, no consent
 /// is issued to it, online or through the log, so two of this node's rotations can happen with
 /// no re-grant between them; `<path>.engaged` is written each time one is held.

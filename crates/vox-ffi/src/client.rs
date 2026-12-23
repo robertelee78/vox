@@ -1178,8 +1178,8 @@ pub struct FfiSessionsPage {
     /// The page came from a Session fold behind the room's inputs, or not yet run: it shows what
     /// the node holds so far, and a later page may show more.
     pub provisional: bool,
-    /// The members (fingerprints) whose Sessions this page could not answer for yet: their
-    /// Session control effects are still refreshing on this node (ADR-037 R4).
+    /// Members (fingerprints) whose current Session state is still refreshing (ADR-037 R4).
+    /// Their metadata may show the last decided state, without pending-request counts.
     pub refreshing: Vec<String>,
 }
 

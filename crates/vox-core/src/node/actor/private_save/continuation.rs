@@ -953,6 +953,95 @@ impl Node {
         }
     }
 
+    /// A successful bounded refresh may yield its reader lease without completing the
+    /// original Drive. Query re-reads HasOpen after the gap under fresh admission.
+    pub(in crate::node::actor) fn park_progressed_session_drive(
+        &mut self,
+        room: Digest32,
+        instance: &SharedChannel,
+        attachment: u64,
+        lifetime: &Arc<maintenance_save::Lifetime>,
+        guard: &mut Option<computer::ComputerPolicyGuard>,
+        reply: &mut ActorReply,
+    ) -> bool {
+        let Some((prerequisite, released)) = self.private_publication_wait(instance) else {
+            return false;
+        };
+        let ready_release = self.parked_private_drives.get(&room).is_some_and(|parked| {
+            parked.busy_owner.is_some()
+                && parked
+                    .releases
+                    .iter()
+                    .flatten()
+                    .any(|release| !release.ready.is_empty())
+        });
+        if ready_release {
+            // Only the native owner's handoff runs ready release recipients. Do not
+            // replace it with a RoomReady event, which resumes only the private stage.
+            let owner = self
+                .parked_private_drives
+                .get(&room)
+                .and_then(|parked| parked.busy_owner.clone());
+            self.park_private_drive(
+                room,
+                lifetime.authority.clone(),
+                Continuation {
+                    instance: Arc::clone(instance),
+                    attachment,
+                    lifetime: None,
+                    after: After::Drive {
+                        stage: DriveStage::Query,
+                        guard: guard.take(),
+                    },
+                },
+                reply.take(),
+                DriveWait::Native,
+            );
+            if let Some(parked) = self.parked_private_drives.get_mut(&room) {
+                parked.busy_owner = owner;
+            }
+            return true;
+        }
+        self.park_private_drive(
+            room,
+            lifetime.authority.clone(),
+            Continuation {
+                instance: Arc::clone(instance),
+                attachment,
+                lifetime: None,
+                after: After::Drive {
+                    stage: DriveStage::Query,
+                    guard: guard.take(),
+                },
+            },
+            reply.take(),
+            prerequisite,
+        );
+        let Some(parked) = self.parked_private_drives.get_mut(&room) else {
+            return false;
+        };
+        // The completing save's epilogue gives owed governance and other parked
+        // writers their turn before this asynchronous wake can re-admit the Drive.
+        parked.busy_owner = None;
+        if parked.room_wait.is_none() {
+            let token = self.next_token;
+            self.next_token += 1;
+            let tx = self.net_tx.clone();
+            let task = self.spawn_join_housekeeping(async move {
+                released.await;
+                let _ = tx
+                    .send(NetEvent::PrivateDriveRoomReady { room, token })
+                    .await;
+            });
+            if let Some(parked) = self.parked_private_drives.get_mut(&room) {
+                parked.room_wait = Some(RoomWake { token, task });
+            } else {
+                task.abort();
+            }
+        }
+        true
+    }
+
     /// Missing floor proof on a Drive lifecycle refresh is not a finished release.
     /// Keep the same existing chain at Query; a room commit rechecks it.
     pub(in crate::node::actor) fn park_refreshed_session_drive(
