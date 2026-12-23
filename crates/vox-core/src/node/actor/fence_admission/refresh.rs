@@ -303,7 +303,14 @@ impl Sweep {
             let retired = if room.history_publication_busy(&worker.store)? {
                 false
             } else {
+                let parked = match room.park_settled_bodies(&worker.store) {
+                    Ok(parked) => parked,
+                    // Body scheduling must not prevent an independent adoption.
+                    Err(Error::Profile(_)) => false,
+                    Err(error) => return Err(error),
+                };
                 room.retire_settled_access(&worker.store, Ms((worker.local.evidence.clock)()))?
+                    || parked
             };
             Ok::<_, Error>((room.members(), retired))
         })

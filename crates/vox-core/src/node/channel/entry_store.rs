@@ -1525,6 +1525,68 @@ impl Read<'_> {
     pub(crate) fn transaction(&self) -> Transaction<'_, '_> {
         Transaction::Snapshot(&self.snapshot)
     }
+    /// The own-feed scan sees visible provisional entries before active ones. Only overlays
+    /// of this author within the captured feed can invalidate a cached public-body bound.
+    pub(crate) fn public_generation_bound(
+        &self,
+        author: &Digest32,
+        through: u64,
+    ) -> Result<Option<Option<(u64, u64)>>> {
+        if through == 0 {
+            return Ok(None);
+        }
+        if !self.directory.provisional_hidden
+            && (self.directory.legacy_provisional.is_none() || self.directory.provisional_attached)
+        {
+            if let Some((_, value)) = self.source().first(
+                self.sek,
+                self.channel,
+                self.directory.provisional.sequence,
+                &position(author, 1),
+                0,
+            )? {
+                let at = value.locator()?;
+                if at.author == *author && at.seq <= through {
+                    return Ok(None);
+                }
+            }
+        }
+        // This descriptor and the exact active/provisional roots are from the same snapshot,
+        // begun no earlier than the caller's captured own-feed head.
+        let fact = super::session_projection::private_index::control(
+            &self.snapshot,
+            self.sek,
+            self.channel,
+            author,
+        )?;
+        Ok((fact.public_observed_through >= through).then_some(fact.public_generation))
+    }
+
+    /// Baseline only authenticated published bodies, never the provisional overlay.
+    pub(crate) fn public_generation_entry(
+        &self,
+        author: &Digest32,
+        seq: u64,
+    ) -> Result<Option<Entry>> {
+        self.source()
+            .find(
+                self.sek,
+                self.channel,
+                self.directory.active.sequence,
+                &position(author, seq),
+            )?
+            .map(|at| {
+                indexed_entry(
+                    &self.source(),
+                    self.sek,
+                    self.channel,
+                    self.directory.active,
+                    SegmentKind::LogDb,
+                    at,
+                )
+            })
+            .transpose()
+    }
     fn source(&self) -> Source<'_> {
         Source::Cached(&self.snapshot, self.cache)
     }
@@ -2062,6 +2124,13 @@ impl<'s> Write<'_, 's> {
         {
             self.directory.active = self.index_package(self.directory.active, entry, log)?;
         }
+        super::session_projection::private_index::observe_public_generation(
+            self.batch,
+            self.sek,
+            self.channel,
+            entry,
+            true,
+        )?;
         self.note_checkpoint_refill(entry)?;
         // A refill settles recovery atomically with its durable wire. Rewriting a body as
         // a skeleton for local retention deliberately does not create recovery work.
@@ -2596,6 +2665,15 @@ impl Write<'_, '_> {
                 // witness's effects and root switch commit together.
                 p.work = self.missing_in_roots(p.work, &entry, true)?;
             }
+            // The suffix is authenticated, but these roots are not published yet. A maximum
+            // can safely overestimate abandoned work; coverage cannot advance until switch.
+            super::session_projection::private_index::observe_public_generation(
+                self.batch,
+                self.sek,
+                self.channel,
+                &entry,
+                false,
+            )?;
             self.enqueue_fact(entry.entry_hash())?;
             p.after_log = log
                 .checked_add(1)
@@ -2709,6 +2787,14 @@ impl Write<'_, '_> {
         }
         let result = (p.through - p.from + 1, p.after_log);
         let (from, author, through) = (p.from, p.author, p.through);
+        super::session_projection::private_index::publish_public_generation(
+            self.batch,
+            self.sek,
+            self.channel,
+            &author,
+            from,
+            through,
+        )?;
         self.directory.active = p.work;
         self.directory.phase = Phase::Switched;
         for seq in from..=through {

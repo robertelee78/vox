@@ -49,8 +49,8 @@ use crate::atrest::store::{
 use crate::error::{Error, Result};
 use crate::hash::Digest32;
 
-/// The newest on-disk schema this build writes; version 1 remains readable.
-pub const SCHEMA_VERSION: u32 = 2;
+/// The newest on-disk schema this build writes; versions 1 and 2 remain readable.
+pub const SCHEMA_VERSION: u32 = 3;
 
 type SegmentKey = (Digest32, u8, u64);
 const SEGMENTS: TableDefinition<SegmentKey, &[u8]> = TableDefinition::new("segments");
@@ -1403,7 +1403,7 @@ impl Store {
                 }
                 Some(bytes) => {
                     let found = u32::from_be_bytes(bytes);
-                    if !matches!(found, 1 | SCHEMA_VERSION) {
+                    if !matches!(found, 1 | 2 | SCHEMA_VERSION) {
                         return Err(Error::Storage {
                             op: "schema check",
                             detail: format!(
@@ -1437,13 +1437,13 @@ impl Store {
             detail: "schema version is not 4 bytes".into(),
         })?;
         let found = u32::from_be_bytes(bytes);
-        if !matches!(found, 1 | SCHEMA_VERSION) {
+        if !matches!(found, 1 | 2 | SCHEMA_VERSION) {
             return Err(Error::Storage {
                 op: "schema check",
                 detail: format!("on-disk schema {found}, this build reads {SCHEMA_VERSION}"),
             });
         }
-        if found == SCHEMA_VERSION {
+        if found >= 2 {
             txn.open_table(SMALL_SEGMENTS)
                 .map_err(storage("open small segments"))?;
         }
@@ -2622,8 +2622,23 @@ impl Batch<'_> {
     }
 
     fn small_schema(&mut self) -> Result<()> {
-        if self.small_schema_checked {
-            return Ok(());
+        if !self.small_schema_checked {
+            self.require_schema(2)?;
+            self.small_schema_checked = true;
+        }
+        Ok(())
+    }
+
+    /// Raise the existing rollback barrier in the transaction introducing a newer artifact.
+    /// An unrelated small-row write still needs only schema 2 and never lowers schema 3.
+    pub(crate) fn require_schema(&mut self, minimum: u32) -> Result<()> {
+        if minimum > SCHEMA_VERSION {
+            return Err(Error::MalformedAtRest("unsupported schema requirement"));
+        }
+        if minimum >= 2 {
+            self.txn
+                .open_table(SMALL_SEGMENTS)
+                .map_err(storage("open small segments"))?;
         }
         let changed = {
             let mut meta = self.txn.open_table(META).map_err(storage("open meta"))?;
@@ -2634,10 +2649,10 @@ impl Batch<'_> {
                 .value()
                 .try_into()
                 .map_err(|_| Error::MalformedAtRest("schema marker size"))?;
-            if u32::from_be_bytes(version) == SCHEMA_VERSION {
+            if u32::from_be_bytes(version) >= minimum {
                 false
             } else {
-                meta.insert(META_SCHEMA, SCHEMA_VERSION.to_be_bytes().as_slice())
+                meta.insert(META_SCHEMA, minimum.to_be_bytes().as_slice())
                     .map_err(storage("write schema"))?;
                 true
             }
@@ -2645,7 +2660,6 @@ impl Batch<'_> {
         if changed {
             self.ruled();
         }
-        self.small_schema_checked = true;
         Ok(())
     }
 

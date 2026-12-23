@@ -115,14 +115,22 @@ pub(crate) struct Attempt {
     pub(crate) drive: bool,
     pub(crate) fresh: bool,
     pub(crate) package_pending: bool,
-    pub(crate) floor_wait: Option<(u64, u64, u64, u64)>,
+    floor_wait: Option<(u64, u64, u64, u64)>,
     floor_baseline: Option<(u64, u64, u64, u64)>,
     floor_resolved: bool,
+    /// Aggregate durable catalog obligation after acknowledgement, not this selection's baseline.
+    floor_pending: bool,
     /// R1: an ordinary room key this node deleted; it installs nothing.
     tombstoned: bool,
     /// The acknowledgement probe of a node that came back: answered taken only for a release
     /// already tombstoned or covered, installing nothing.
     probe: bool,
+}
+
+impl Attempt {
+    pub(crate) fn waits_on_floor(&self) -> bool {
+        self.floor_pending
+    }
 }
 
 pub(crate) enum Saved {
@@ -1031,6 +1039,7 @@ impl ChannelState {
                 floor_wait,
                 floor_baseline: floor_wait,
                 floor_resolved: recovery_excluded,
+                floor_pending: false,
                 tombstoned,
                 probe,
             },
@@ -1441,6 +1450,7 @@ impl Prepared {
                                 receipt.floor_resolved,
                             )?;
                             receipt.package_pending = queue.pending();
+                            receipt.floor_pending = queue.has_floor_wait();
                             delta = Delta::Queue(queue);
                         }
                         Ok(Saved::Attempted(receipt))

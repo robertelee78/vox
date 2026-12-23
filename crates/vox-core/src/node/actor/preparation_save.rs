@@ -33,6 +33,7 @@ pub(super) enum Stage {
     CatchImport,
     CatchExpiry,
     CatchProjection,
+    CatchPublicGeneration,
 }
 
 pub(super) struct State {
@@ -206,7 +207,11 @@ impl Continuation {
     pub(super) fn is_preparation(&self) -> bool {
         !matches!(
             self.stage,
-            Stage::CatchUpgrade | Stage::CatchImport | Stage::CatchExpiry | Stage::CatchProjection
+            Stage::CatchUpgrade
+                | Stage::CatchImport
+                | Stage::CatchExpiry
+                | Stage::CatchProjection
+                | Stage::CatchPublicGeneration
         )
     }
     fn attached(&self, node: &Node, room: &Digest32) -> bool {
@@ -354,6 +359,23 @@ impl Node {
         };
         continuation.lifetime = Some(lifetime);
         let next = match (continuation.stage, saved) {
+            (
+                Stage::CatchPublicGeneration,
+                Saved::Private(private_save::Saved::PublicGeneration(advance)),
+            ) => {
+                let advanced = advance != SessionAdvance::Waiting;
+                continuation.advanced |= advanced;
+                if !advanced || continuation.remaining <= 1 || self.room_write_waiting(&room) {
+                    self.session_control_check_at
+                        .catch_up_ended(room, continuation.advanced);
+                    return;
+                }
+                continuation.remaining -= 1;
+                // This is optional derived work, not a foreground prerequisite. Release its
+                // original publication owner before admitting the next bounded quantum.
+                continuation.lifetime = None;
+                Work::Private(private_save::Work::PublicGeneration)
+            }
             (Stage::CatchUpgrade, Saved::Private(private_save::Saved::UpgradeComplete)) => {
                 continuation.advanced = true;
                 let Ok(channel) = continuation.instance.try_lock() else {
@@ -561,12 +583,20 @@ impl Node {
             // Upkeep a view owes (ADR-056 D-3.1) is taken here too, so it ends without traffic.
             let lagging = matches!(channel.session_controls_lagging(&store), Ok(true))
                 || matches!(channel.session_upkeep_owed(&store), Ok(true));
+            let public_generation = !lagging
+                && !channel.needs_session_upgrade()
+                && matches!(channel.session_view_behind(&store), Ok(false))
+                && matches!(channel.own_public_generation_owed(&store), Ok(true));
             drop(channel);
-            if !lagging {
+            if !lagging && !public_generation {
                 self.session_control_check_at.current(room, now);
                 continue;
             }
-            let began = self.spawn_session_projection_catch_up(&room, None).await;
+            let began = if public_generation {
+                self.spawn_public_generation_upkeep(&room).await
+            } else {
+                self.spawn_session_projection_catch_up(&room, None).await
+            };
             self.session_control_check_at.began(room, now);
             if began {
                 return;
@@ -611,14 +641,21 @@ impl Node {
         };
         // An upgrade the room owes is taken by the catch-up driver, and a governance turn by
         // its sweep, before any projection; the end of that turn gives the step again.
-        let owed = !channel.is_poisoned()
+        let ready = !channel.is_poisoned()
             && !channel.needs_session_upgrade()
             && channel
                 .require_governance_ready(&store, self.now_ms())
-                .is_ok()
+                .is_ok();
+        let owed = ready
             && (matches!(channel.session_view_behind(&store), Ok(true))
                 || matches!(channel.session_upkeep_owed(&store), Ok(true)));
+        let public_generation =
+            ready && !owed && matches!(channel.own_public_generation_owed(&store), Ok(true));
         drop(channel);
+        if public_generation {
+            self.spawn_public_generation_upkeep(&room).await;
+            return;
+        }
         if !owed {
             return;
         }
@@ -630,6 +667,29 @@ impl Node {
             None,
         )
         .await;
+    }
+
+    /// Only the idle tick and post-write upkeep driver call this entry. Foreground Session
+    /// queries and Drive prerequisites retain their required-upgrade/projection path.
+    async fn spawn_public_generation_upkeep(&mut self, room: &Digest32) -> bool {
+        if self.pending_posts.contains_key(room)
+            || self.store_save_pending()
+            || self.room_write_waiting(room)
+        {
+            return false;
+        }
+        let Some(instance) = self.channels.get(room).cloned() else {
+            return false;
+        };
+        let continuation =
+            Continuation::new(instance, self.delivery_epoch, Stage::CatchPublicGeneration);
+        self.begin_pending_maintenance(
+            *room,
+            Work::Private(private_save::Work::PublicGeneration),
+            maintenance_save::Continuation::Preparation(continuation),
+            None,
+        )
+        .await
     }
 
     /// Whether `room`'s Session view owes a catch-up: an upgrade, a fold behind its inputs, a
@@ -1233,8 +1293,10 @@ fn stage_wait(stage: Stage) -> &'static str {
         Stage::Trust => "narrowing its trust",
         Stage::Remember => "remembering it for restart",
         Stage::Ready => "publication",
-        Stage::CatchUpgrade | Stage::CatchImport | Stage::CatchExpiry | Stage::CatchProjection => {
-            "refreshing its Session view"
-        }
+        Stage::CatchUpgrade
+        | Stage::CatchImport
+        | Stage::CatchExpiry
+        | Stage::CatchProjection
+        | Stage::CatchPublicGeneration => "refreshing its Session view",
     }
 }

@@ -379,8 +379,13 @@ impl Queue {
         self.authors.contains_key(author)
     }
 
+    pub(super) fn has_floor_wait(&self) -> bool {
+        !self.floor_wait.is_empty() || !self.floor_overflow.is_empty()
+    }
+
     /// Selection does not acknowledge work. Effects are durable before this call; a crash
     /// between their commit and this checkpoint merely retries an idempotent installation.
+    /// `accepted` means the offered release is covered, not merely that a key was accepted.
     pub(super) fn attempted(
         &mut self,
         store: &Store,

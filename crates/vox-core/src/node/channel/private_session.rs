@@ -886,6 +886,23 @@ impl ChannelState {
         )?)
     }
 
+    /// Independent derived upkeep, never an authoring/readiness or permission prerequisite.
+    /// Old descriptors remain on the exact scan until the bounded own-public baseline ends.
+    pub(crate) fn own_public_generation_owed(&self, store: &Store) -> Result<bool> {
+        if self.poisoned.get() || self.has_left(&self.me()) {
+            return Ok(false);
+        }
+        let Some(feed) = self.dag.feed(&self.me()).filter(|feed| !feed.is_empty()) else {
+            return Ok(false);
+        };
+        let snapshot = store.snapshot()?;
+        Ok(
+            private_index::control(&snapshot, &self.sek, &self.channel_id, &self.me())?
+                .public_observed_through
+                < feed.max_seq(),
+        )
+    }
+
     /// A ready sealed observation is a denial boundary, never a grant. Missing evidence is
     /// meaningful only after the published feed has been inspected through its current head.
     pub(super) fn legacy_drive_generation(

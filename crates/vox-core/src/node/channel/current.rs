@@ -2662,6 +2662,67 @@ impl ChannelState {
         Ok(false)
     }
 
+    /// Complete ordinary control proof does not require downloading older bodies.
+    /// Keep the same scheduling-only floor used after a current witness retires.
+    pub(crate) fn park_settled_bodies(&mut self, store: &Store) -> Result<bool> {
+        let Some(snapshot) = self.room_snapshot.current() else {
+            return Ok(false);
+        };
+        let Some(history) = snapshot.history() else {
+            return Ok(false);
+        };
+        let read = self.history_read(store)?;
+        let mut parked = Vec::new();
+        for author in self.authors.keys() {
+            // Own authoring/recovery must retain its complete original prefix.
+            if *author == self.me() || self.dag.is_frozen(author) {
+                continue;
+            }
+            let Some(row) = history.author(author) else {
+                continue;
+            };
+            let Some((from, to)) = row.window() else {
+                continue;
+            };
+            let Some(head) = read.target(author)? else {
+                continue;
+            };
+            if row
+                .committed
+                .as_ref()
+                .is_none_or(|held| held.id() != head.id())
+            {
+                continue;
+            }
+            let first = head.root.leaves.saturating_sub(MAX_PAGE_ENTRIES as u64 - 1);
+            if from >= first
+                || to.min(first - 1).saturating_sub(from).saturating_add(1)
+                    <= MAX_PAGE_ENTRIES as u64
+                || read.parked_before(author)?.is_some_and(|old| old >= first)
+                || Witness::load(&read, author)?.is_some()
+                || !read.control_sources_complete(&head.id(), head.root.leaves)?
+                || !read.control_effects_complete(&head.id(), head.root.leaves)?
+            {
+                continue;
+            }
+            parked.push((*author, first));
+        }
+        if parked.is_empty() {
+            return Ok(false);
+        }
+        drop(read);
+        self.fence_write(store, |write, _| {
+            for (author, first) in &parked {
+                write.fence_replace(slot(9, author), Some(&first.to_be_bytes()))?;
+                write.fence_author_changed(*author);
+            }
+            Ok(())
+        })?;
+        self.entries.committed();
+        self.publish_room_snapshot(store);
+        Ok(true)
+    }
+
     pub(crate) fn retire_settled_access(&mut self, store: &Store, now: Ms) -> Result<bool> {
         let key = basis_key(&self.channel_id);
         let Some(basis) = store.get_meta_prefix::<32>(&key)? else {

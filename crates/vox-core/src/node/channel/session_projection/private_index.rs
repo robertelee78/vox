@@ -531,11 +531,19 @@ pub(in crate::node::channel) struct Control {
     pub generation: Option<u64>,
     pub support: Option<Digest32>,
     pub through: u64,
+    /// Conservative maximum over authenticated, held public Drive bodies, independent of
+    /// private records and the legacy remote-generation denial fact.
+    pub public_generation: Option<(u64, u64)>,
+    /// Positions inspected for that bound. Late body acquisition merges in the same batch.
+    /// Zero on an old descriptor is unknown, not a negative generation observation.
+    pub public_observed_through: u64,
 }
 impl Control {
     fn read(bytes: &[u8]) -> Result<Self> {
         let mut d = crate::cbor::Decoder::new(bytes);
-        if d.array()? != 4 || d.uint()? != 1 {
+        let len = d.array()?;
+        let version = d.uint()?;
+        if !matches!((version, len), (1, 4) | (2, 6)) {
             return Err(Error::MalformedAtRest("Session control fact"));
         }
         let generation = match d.array()? {
@@ -551,23 +559,47 @@ impl Control {
             ),
         };
         let through = d.uint()?;
+        let (public_generation, public_observed_through) = if version == 2 {
+            let bound = match d.array()? {
+                0 => None,
+                2 => Some((d.uint()?, d.uint()?)),
+                _ => return Err(Error::MalformedAtRest("public Drive generation bound")),
+            };
+            (bound, d.uint()?)
+        } else {
+            (None, 0)
+        };
         d.finish()?;
         Ok(Self {
             generation,
             support,
             through,
+            public_generation,
+            public_observed_through,
         })
     }
     fn bytes(self) -> Vec<u8> {
         let mut e = Encoder::new();
-        e.array(4)
-            .uint(1)
+        let observed = self.public_generation.is_some() || self.public_observed_through != 0;
+        e.array(if observed { 6 } else { 4 })
+            .uint(if observed { 2 } else { 1 })
             .array(usize::from(self.generation.is_some()));
         if let Some(generation) = self.generation {
             e.uint(generation);
         }
         e.bytes(self.support.as_ref().map_or(&[][..], |h| &h[..]))
             .uint(self.through);
+        if observed {
+            e.array(if self.public_generation.is_some() {
+                2
+            } else {
+                0
+            });
+            if let Some((generation, iteration)) = self.public_generation {
+                e.uint(generation).uint(iteration);
+            }
+            e.uint(self.public_observed_through);
+        }
         e.finish()
     }
 }
@@ -622,10 +654,20 @@ fn merge_control(index: &mut Write<'_, '_>, author: &Digest32, seen: Control) ->
         generation: old.generation.into_iter().chain(seen.generation).max(),
         support: old.support.or(seen.support),
         through: old.through.max(seen.through),
+        public_generation: old
+            .public_generation
+            .into_iter()
+            .chain(seen.public_generation)
+            .max(),
+        public_observed_through: old
+            .public_observed_through
+            .max(seen.public_observed_through),
     };
     if old.generation == merged.generation
         && old.support == merged.support
         && old.through == merged.through
+        && old.public_generation == merged.public_generation
+        && old.public_observed_through == merged.public_observed_through
     {
         return Ok(());
     }
@@ -651,6 +693,84 @@ pub(in crate::node::channel) fn observe_control(
     index.seal()
 }
 
+/// The caller authenticated the outer entry. Match the original own-feed scan's public-body
+/// predicate, not the narrower remote denial fact. An unpublished promotion may raise only
+/// the conservative bound; its prefix moves with the later atomic root publication.
+pub(in crate::node::channel) fn observe_public_generation(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    entry: &crate::log::entry::Entry,
+    published: bool,
+) -> Result<()> {
+    if entry.skeleton.channel_id != *room {
+        return Err(Error::MalformedAtRest(
+            "public Drive observation room binding",
+        ));
+    }
+    let author = entry.skeleton.author_id;
+    let old = control_in(batch, sek, room, &author)?;
+    let public_generation = entry
+        .payload
+        .as_deref()
+        .and_then(|body| crate::group::message::GroupMessage::from_wire(body).ok())
+        .filter(|message| message.header.channel_id == crate::node::drive::drive_channel(room))
+        .map(|message| (message.header.chain_id, message.header.iteration));
+    let through =
+        if published && old.public_observed_through.checked_add(1) == Some(entry.skeleton.seq) {
+            entry.skeleton.seq
+        } else {
+            0
+        };
+    if public_generation.is_none_or(|bound| old.public_generation.is_some_and(|old| old >= bound))
+        && through <= old.public_observed_through
+    {
+        return Ok(());
+    }
+    // Older writers do not observe ordinary refills. They must refuse this profile before
+    // any write, rather than silently leaving a completed bound stale after rollback.
+    batch.require_schema(3)?;
+    observe_control(
+        batch,
+        sek,
+        room,
+        &author,
+        Control {
+            public_generation,
+            public_observed_through: through,
+            ..Control::default()
+        },
+    )
+}
+
+/// All authenticated promotion bodies raised the conservative maximum before this switch.
+/// Only an already-covered adjacent prefix can advance; a legacy gap remains baseline work.
+pub(in crate::node::channel) fn publish_public_generation(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    from: u64,
+    through: u64,
+) -> Result<()> {
+    let old = control_in(batch, sek, room, author)?;
+    if from == 0 || old.public_observed_through < from - 1 || old.public_observed_through >= through
+    {
+        return Ok(());
+    }
+    batch.require_schema(3)?;
+    observe_control(
+        batch,
+        sek,
+        room,
+        author,
+        Control {
+            public_observed_through: through,
+            ..Control::default()
+        },
+    )
+}
+
 /// Caller has authenticated this exact entry and publishes it in the same Batch. This helper
 /// must never run on an unpublished promotion chunk. Bodyless gaps are caught up separately.
 /// Returns the author's announced drive-key generation when this entry's floor raised it.
@@ -664,6 +784,7 @@ pub(in crate::node::channel) fn observe_public(
     if entry.skeleton.channel_id != *room {
         return Err(Error::MalformedAtRest("Session control room binding"));
     }
+    observe_public_generation(batch, sek, room, entry, true)?;
     let author = entry.skeleton.author_id;
     let mut index = Write::open(batch, sek, room)?;
     let old = index

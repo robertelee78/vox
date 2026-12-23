@@ -723,14 +723,25 @@ impl Node {
                         if progress.ready && !progress.pending {
                             self.governance_work.settled.insert(room);
                             #[cfg(feature = "authority-candidate")]
-                            if progress.changed {
-                                if let Some(profile) = &self.profile {
-                                    crate::node::history_stream::fence::changed(
-                                        profile.fingerprint(),
-                                        room,
-                                    );
+                            {
+                                if progress.changed {
+                                    if let Some(profile) = &self.profile {
+                                        crate::node::history_stream::fence::changed(
+                                            profile.fingerprint(),
+                                            room,
+                                        );
+                                    }
                                 }
-                                self.schedule_fence_publication(room);
+                                // Also a job whose sender input met this fold unfinished:
+                                // the wait is consumed whether or not the display changed.
+                                let waited = self.fence_fold_settled(&room);
+                                #[cfg(feature = "test-knobs")]
+                                if waited && !progress.changed {
+                                    eprintln!("vox: evidence publication resumed after an unchanged permission fold");
+                                }
+                                if waited || progress.changed {
+                                    self.schedule_fence_publication(room);
+                                }
                             }
                             if self.key_package_governance_wait.remove(&room) {
                                 self.key_package_rooms.entry(room).or_insert(false);

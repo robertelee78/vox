@@ -1184,6 +1184,7 @@ pub(in crate::node::channel) fn first_sequence(
     generation: u64,
     iteration: u64,
     head: u64,
+    absent_through: Option<u64>,
     mut entry_at: impl FnMut(u64) -> Result<crate::log::entry::Entry>,
 ) -> Result<Option<Option<u64>>> {
     let mut key = generation_key(author, (epoch, generation));
@@ -1214,6 +1215,32 @@ pub(in crate::node::channel) fn first_sequence(
     if found.is_some() {
         return Ok(Some(found));
     }
+    if let Some(through) = absent_through {
+        after = after.max(through.min(head));
+    }
+    // A lower iteration's predicate contains this one's. Its first match or completed
+    // negative search supplies a same-generation lower bound without another feed walk.
+    let snapshot = store.snapshot()?;
+    if let Some(index) = super::storage::Read::existing(&snapshot, sek, room)? {
+        if let Some((prior_key, id)) = index.previous(Tree::FloorFirst, Some(key))? {
+            if prior_key[..48] == key[..48] {
+                let bytes = index.descriptor(id)?;
+                let mut d = Decoder::new(&bytes);
+                if d.array()? != 3 || d.uint()? != 1 {
+                    return Err(bad());
+                }
+                let prior_after = d.uint()?;
+                let lower = match d.array()? {
+                    0 => prior_after,
+                    1 => d.uint()?.checked_sub(1).ok_or_else(bad)?,
+                    _ => return Err(bad()),
+                };
+                d.finish()?;
+                after = after.max(lower.min(head));
+            }
+        }
+    }
+    drop(snapshot);
     let mut bytes = 0usize;
     for _ in 0..64 {
         if after >= head {

@@ -767,7 +767,15 @@ impl PendingSession {
                     self.drive.change_unsaid = None;
                     self.persist_drive(store, sek)?;
                 }
-                self.ensure_floors(store, sek, signer)?;
+                if !self.ensure_floors(store, sek, signer)? {
+                    // The owed marks and the search cursor are durable. The next turn comes
+                    // at once and releases nothing until every floor original is published.
+                    return Ok(SessionSaved::Drive {
+                        refresh: SessionRefresh::Progressed,
+                        releases: Vec::new(),
+                        key_changed: None,
+                    });
+                }
                 let owed = self.drive.take_owed(&self.members, &self.holders);
                 if !owed.is_empty() {
                     self.persist_drive(store, sek)?;
@@ -823,6 +831,12 @@ impl PendingSession {
         let mut used = self.used;
         let read = self.entries.read(store, sek, &self.room)?;
         if let Some(feed) = &self.own_feed {
+            if let Some(bound) = read.public_generation_bound(&self.me, feed.max_seq())? {
+                return Ok(used
+                    .into_iter()
+                    .chain(bound.map(|(generation, _)| generation))
+                    .max());
+            }
             for entry in feed.iter(&read) {
                 let entry = entry?;
                 if let Some(message) = entry
@@ -1048,10 +1062,12 @@ impl PendingSession {
         Ok(())
     }
 
-    fn ensure_floors(&mut self, store: &Store, sek: &Sek, signer: &dyn RootSigner) -> Result<()> {
+    /// Whether every owed floor is published. False only when the bounded own-feed search for
+    /// a floor's first sequence advanced its durable cursor and has more to walk.
+    fn ensure_floors(&mut self, store: &Store, sek: &Sek, signer: &dyn RootSigner) -> Result<bool> {
         self.correct_floors(store, sek, signer)?;
         let Some(generation) = self.drive.chain.as_ref().map(SenderChain::chain_id) else {
-            return Ok(());
+            return Ok(true);
         };
         let snapshot = store.snapshot()?;
         for peer in self
@@ -1114,7 +1130,16 @@ impl PendingSession {
                 .as_mut()
                 .ok_or(Error::Profile("Session floor owner missing"))?;
             let head = controls.control_head(&self.me);
-            let first_seq = floor_index::first_sequence(
+            let read = self.entries.read(store, sek, &self.room)?;
+            let absent_through = if let Some(feed) = &self.own_feed {
+                read.public_generation_bound(&self.me, feed.max_seq())?
+                    .filter(|bound| bound.is_none_or(|bound| (generation, iteration) > bound))
+                    .map(|_| feed.max_seq().min(head))
+            } else {
+                None
+            };
+            drop(read);
+            let Some(first_seq) = floor_index::first_sequence(
                 store,
                 sek,
                 &self.room,
@@ -1123,6 +1148,7 @@ impl PendingSession {
                 generation,
                 iteration,
                 head,
+                absent_through,
                 |seq| {
                     self.entries
                         .read(store, sek, &self.room)?
@@ -1130,9 +1156,10 @@ impl PendingSession {
                         .ok_or(Error::MalformedAtRest("Session floor feed entry missing"))
                 },
             )?
-            .ok_or(Error::StreamRefused(floor_index::REFRESHING))?
-            .map(Ok)
-            .unwrap_or_else(|| {
+            else {
+                return Ok(false);
+            };
+            let first_seq = first_seq.map(Ok).unwrap_or_else(|| {
                 head.checked_add(2)
                     .ok_or(Error::MalformedAtRest("feed sequence exhausted"))
             })?;
@@ -1155,7 +1182,7 @@ impl PendingSession {
                 crate::time::Ms(self.now),
             )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn boundary(&self, store: &Store, sek: &Sek) -> Result<crate::node::api::HistoryCursor> {
@@ -1189,7 +1216,9 @@ impl PendingSession {
         {
             self.begin_drive(store, sek)?;
         }
-        self.ensure_floors(store, sek, signer)?;
+        if !self.ensure_floors(store, sek, signer)? {
+            return Err(Error::StreamRefused(floor_index::REFRESHING));
+        }
         #[cfg(feature = "authority-candidate")]
         if !crate::node::sessions::is_record(&content.body)
             && !crate::node::drive::is_key_changed(&content.session_id)

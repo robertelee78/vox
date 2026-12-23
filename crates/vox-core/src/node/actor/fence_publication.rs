@@ -60,6 +60,11 @@ struct Room {
     report: Arc<std::sync::Mutex<Report>>,
     cache: Arc<std::sync::Mutex<AuthorityPublication>>,
     instance: Option<std::sync::Weak<crate::node::channel::RoomLock>>,
+    /// Set by the running job: a sender-input capture was refused while the room's
+    /// governance fold was owed, read in the same room turn as the refusal.
+    fold_owed: Arc<std::sync::atomic::AtomicBool>,
+    /// Such a job finished before that fold settled: its settle publishes once more.
+    after_fold: bool,
 }
 
 #[derive(Default)]
@@ -105,6 +110,7 @@ impl Node {
                 {
                     state.cache = Arc::default();
                     state.report = Arc::default();
+                    state.after_fold = false;
                 }
                 state.instance = Some(Arc::downgrade(shared));
             }
@@ -152,6 +158,7 @@ impl Node {
                         .collect(),
                     report: Arc::clone(&self.fence_publication.rooms[&id].report),
                     cache: Arc::clone(&self.fence_publication.rooms[&id].cache),
+                    fold_owed: Arc::clone(&self.fence_publication.rooms[&id].fold_owed),
                     capacity: None,
                     blocked: Arc::default(),
                 })
@@ -172,6 +179,9 @@ impl Node {
                 }
             };
             state.running = true;
+            state
+                .fold_owed
+                .store(false, std::sync::atomic::Ordering::Release);
             state.generation = next;
             let generation = state.generation;
             let tx = self.net_tx.clone();
@@ -210,6 +220,9 @@ impl Node {
             return;
         }
         state.running = false;
+        let fold_owed = state
+            .fold_owed
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
         if let Err(why) = result {
             state
                 .report
@@ -217,8 +230,44 @@ impl Node {
                 .unwrap_or_else(|error| error.into_inner())
                 .message = why;
         }
+        if fold_owed {
+            // The settle may already have come, with no wait to consume: read the fold now.
+            // Still owed, or its room busy, it is given a turn and its settle publishes; read
+            // current, one rerun follows, which cannot meet this fold owed again.
+            let now = self.now_ms();
+            let owed = match (
+                self.profile.as_ref(),
+                self.channels.get(&room).map(|shared| shared.try_lock()),
+            ) {
+                (Some(profile), Some(Ok(channel))) => {
+                    channel.governance_revision(now).is_err()
+                        || channel
+                            .governance_fold_owed(profile.store())
+                            .unwrap_or(true)
+                }
+                _ => true,
+            };
+            if owed {
+                self.governance_work.wake_room(room);
+            }
+            if let Some(state) = self.fence_publication.rooms.get_mut(&room) {
+                if owed {
+                    state.after_fold = true;
+                } else {
+                    state.dirty = true;
+                }
+            }
+        }
         // A change during the job is one follow-on job, never one job per event.
         self.drive_fence_publication();
+    }
+
+    /// The room's governance fold settled: whether a publication waited for it.
+    pub(super) fn fence_fold_settled(&mut self, room: &Digest32) -> bool {
+        self.fence_publication
+            .rooms
+            .get_mut(room)
+            .is_some_and(|state| std::mem::take(&mut state.after_fold))
     }
 
     pub(super) fn fence_authority_cache(
@@ -305,6 +354,7 @@ struct Work {
     drive_holders: BTreeSet<Digest32>,
     report: Arc<std::sync::Mutex<Report>>,
     cache: Arc<std::sync::Mutex<AuthorityPublication>>,
+    fold_owed: Arc<std::sync::atomic::AtomicBool>,
     capacity: Option<Arc<BufferCharge>>,
     blocked: Arc<std::sync::OnceLock<Release>>,
 }
@@ -1476,10 +1526,16 @@ impl Work {
                     .signing_turn(move |room, store, now| {
                         let result =
                             room.advance_sender_evidence(store, &mut build, signer.as_ref(), now);
-                        Ok((build, result))
+                        // The same room turn as a refused capture: what its fold still owed.
+                        let fold_owed = result.is_err() && room.governance_fold_owed(store)?;
+                        Ok((build, result, fold_owed))
                     })
                     .await?;
                 build = step.0;
+                if step.2 {
+                    self.fold_owed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 match step.1 {
                     Ok(Some(artifact)) => {
                         let mut report = self

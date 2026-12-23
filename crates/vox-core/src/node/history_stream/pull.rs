@@ -1000,6 +1000,10 @@ pub(crate) struct Ready {
     pub(crate) key_body: Option<super::KeyBodyNeed>,
     #[cfg(feature = "authority-candidate")]
     pub(crate) session_source: bool,
+    /// Exact current-package scheduling hint, never an admission or key authority.
+    /// May outlive its witness; native admission always revalidates authorization.
+    #[cfg(feature = "authority-candidate")]
+    current_support: bool,
     charge: Arc<Charge>,
     /// What its last admission operation checked before it stopped (JoinDesign S1), kept with
     /// it across a wait under its own charge: the copies of this entry share it, and the one
@@ -1079,6 +1083,17 @@ impl CheckedRoom {
 pub(super) type AssemblyWake = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 impl Ready {
+    fn current_support(&self) -> bool {
+        #[cfg(feature = "authority-candidate")]
+        {
+            self.current_support
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            false
+        }
+    }
+
     /// Keeps what admission checked with this entry, with its charge.
     pub(super) fn keep_checked(&mut self, kept: KeptChecked) {
         self.checked = Some(Arc::new(StdMutex::new(Some(kept))));
@@ -1195,8 +1210,10 @@ impl ReadyClass {
 
 /// A room's ready set, taken by the room's ONE admission one entry at a time (`take`), from
 /// two classes. Urgent: a control entry ([`is_control`]), or a position an admission waiter
-/// waits for (`Wait::At`), for as long as one does. Ordinary: everything else that is
-/// runnable; a post known to lack a control of its own author below it is not here but waits
+/// waits for (`Wait::At`), for as long as one does. The exact current-support package uses
+/// ordinary scheduling even when it is a control or has a waiter: native admission still
+/// checks its current witness. Ordinary also holds everything else that is runnable;
+/// a post known to lack a control of its own author below it is not here but waits
 /// for it ([`FrontierInner::queue`]). When both hold an entry, takes alternate: one urgent,
 /// then one ordinary; when ordinary holds none, urgent takes go on. Within a class, every
 /// author that holds an entry of it gets one taken before any author gets a second; an entry
@@ -1219,11 +1236,48 @@ struct ReadySet {
 
 impl ReadySet {
     fn push(&mut self, item: Ready, urgent: bool) {
-        if urgent {
+        if urgent && !item.current_support() {
             self.urgent.push(item);
         } else {
             self.ordinary.push(item);
         }
+    }
+
+    /// An already held package must not await its author's historical controls merely
+    /// because it arrived before the current witness. Move only the exact published
+    /// package hint; ordinary newest/oldest rotation and native validation still apply.
+    #[cfg(feature = "authority-candidate")]
+    fn current_support(&mut self, history: &HeldHistory) -> bool {
+        let mut changed = false;
+        let mut at = 0;
+        while let Some(&(author, _)) = self.urgent.turn.get(at) {
+            let package = history
+                .author(&author)
+                .and_then(|row| row.current_package)
+                .filter(|seq| {
+                    self.urgent
+                        .authors
+                        .get(&author)
+                        .and_then(|entries| entries.get(seq))
+                        .is_some_and(|item| is_package(&item.entry) && item.entry.payload.is_some())
+                });
+            if let Some(seq) = package {
+                if let Some(mut item) = self.urgent.remove(author, seq) {
+                    item.current_support = true;
+                    self.ordinary.push(item);
+                    changed = true;
+                }
+            }
+            if self
+                .urgent
+                .turn
+                .get(at)
+                .is_some_and(|(next, _)| *next == author)
+            {
+                at += 1;
+            }
+        }
+        changed
     }
 
     fn take(&mut self) -> Option<Ready> {
@@ -1237,8 +1291,19 @@ impl ReadySet {
         Some(item)
     }
 
-    /// A waiter now waits for `(author, seq)`: if it is ready as ordinary, it becomes urgent.
+    /// A waiter promotes ordinary work unless it is the exact current-support package,
+    /// whose newest/oldest turn must not fall behind the historical control prefix again.
     fn promote(&mut self, author: Digest32, seq: u64) {
+        #[cfg(feature = "authority-candidate")]
+        if self
+            .ordinary
+            .authors
+            .get(&author)
+            .and_then(|entries| entries.get(&seq))
+            .is_some_and(Ready::current_support)
+        {
+            return;
+        }
         if let Some(item) = self.ordinary.remove(author, seq) {
             self.urgent.push(item);
         }
@@ -1595,7 +1660,8 @@ impl FrontierInner {
 
     /// An entry goes into the room's ready set in its class, classified here, at handover:
     /// urgent when its checked header is a control or an admission waiter waits for exactly
-    /// its position (`Wait::At`); ordinary otherwise. A post (signed kind Content) is not
+    /// its position (`Wait::At`); ordinary otherwise, including exact current-support packages.
+    /// A post (signed kind Content) is not
     /// runnable while a control of its own author below it is held here unadmitted: admission
     /// requires its predecessor's whole control prefix (`admission::preflight`), so it waits,
     /// with its kept copy, for the highest such control's position (`Wait::At`), and takes no
@@ -2050,6 +2116,22 @@ impl Frontier {
         drop(inner);
         self.handed.notify_one();
         self.change();
+    }
+
+    /// Reclassify existing ownership at a published snapshot boundary too: an exact
+    /// package already held by admission is not fetched again just to change its class.
+    #[cfg(feature = "authority-candidate")]
+    fn current_support(&self, room: Digest32, history: &HeldHistory) {
+        let mut inner = lock(&self.inner);
+        let changed = inner
+            .ready
+            .get_mut(&room)
+            .is_some_and(|ready| ready.current_support(history));
+        if changed {
+            inner.quiet.remove(&room);
+            drop(inner);
+            self.handed.notify_one();
+        }
     }
 
     /// Mark `ask` as the one live request of connection `key` (room, peer, serial), replacing
@@ -4237,6 +4319,10 @@ async fn ask(c: &Connection) -> Result<()> {
             }
         }
         let history = snapshot.history().cloned().filter(|_| member);
+        #[cfg(feature = "authority-candidate")]
+        if let Some(history) = history.as_ref() {
+            c.frontier.current_support(c.room, history);
+        }
         // A receipt owed by the peer's Have: its role-complete head of this node's feed, above
         // what this node noted it holds (ADR-028 R-6, and a leave's departure), asked once.
         if member && continued.is_none() {
@@ -5608,26 +5694,30 @@ async fn exchange<'a>(
         let history = snapshot.as_ref().and_then(|s| s.history());
         let ready = handing
             .into_iter()
-            .map(|(head, entry, key_body, session_source)| Ready {
-                head,
-                scheduled_cut: history
-                    .and_then(|h| h.author(&entry.skeleton.author_id))
-                    .and_then(HeldAuthor::adopted_through)
-                    .unwrap_or(0),
-                entry: Arc::new(entry),
-                key_body,
-                #[cfg(feature = "authority-candidate")]
-                session_source,
-                #[cfg(not(feature = "authority-candidate"))]
-                // Keep the tuple shape shared without adding a non-candidate field.
-                charge: {
-                    let _ = session_source;
-                    Arc::clone(&shared)
-                },
-                #[cfg(feature = "authority-candidate")]
-                charge: Arc::clone(&shared),
-                checked: None,
-                access_generation: 0,
+            .map(|(head, entry, key_body, session_source)| {
+                let row = history.and_then(|h| h.author(&entry.skeleton.author_id));
+                Ready {
+                    head,
+                    scheduled_cut: row.and_then(HeldAuthor::adopted_through).unwrap_or(0),
+                    #[cfg(feature = "authority-candidate")]
+                    current_support: is_package(&entry)
+                        && entry.payload.is_some()
+                        && row.and_then(|row| row.current_package) == Some(entry.skeleton.seq),
+                    entry: Arc::new(entry),
+                    key_body,
+                    #[cfg(feature = "authority-candidate")]
+                    session_source,
+                    #[cfg(not(feature = "authority-candidate"))]
+                    // Keep the tuple shape shared without adding a non-candidate field.
+                    charge: {
+                        let _ = session_source;
+                        Arc::clone(&shared)
+                    },
+                    #[cfg(feature = "authority-candidate")]
+                    charge: Arc::clone(&shared),
+                    checked: None,
+                    access_generation: 0,
+                }
             })
             .collect();
         c.frontier.hand(room, peer, ready)

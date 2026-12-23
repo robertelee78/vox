@@ -74,6 +74,46 @@ fn source(view: &View<'_>, table: Table, key: &[u8; 64]) -> Result<Option<Entry>
     Ok(Some(entry))
 }
 
+/// One exact context predecessor may grant somebody else without changing this
+/// recipient's register. Keep its original body, never an untyped header or prefix.
+fn preceding_other_grant(
+    view: &View<'_>,
+    read: &super::super::entry_store::Read<'_>,
+    anchor: &Entry,
+    reset: &EntryReference,
+    recipient: Digest32,
+) -> Result<Option<Entry>> {
+    let Some(v2) = &anchor.skeleton.v2 else {
+        return Ok(None);
+    };
+    let Some(context) = read.history_context(&v2.pre_context)? else {
+        return Ok(None);
+    };
+    if context.hash() != v2.pre_context
+        || context.room != anchor.skeleton.channel_id
+        || context.scope != LogScope::Public
+    {
+        return Err(invalid("sender preceding grant context binding"));
+    }
+    let Some(tip) = context.coordinates.iter().find(|at| {
+        at.author == anchor.skeleton.author_id && at.seq > reset.seq && at.seq < anchor.skeleton.seq
+    }) else {
+        return Ok(None);
+    };
+    let Some(entry) = view.source(&tip.hash)? else {
+        return Ok(None);
+    };
+    if &reference(&entry) != tip {
+        return Err(invalid("sender preceding grant coordinate binding"));
+    }
+    let body = GovEntry::body_bound_to(&entry);
+    let accepted = matches!(&body, Ok(GovBody::ConsentGrant(grant))
+        if grant.body.author_id == anchor.skeleton.author_id
+            && grant.body.epoch == anchor.skeleton.epoch
+            && grant.body.target_id != recipient);
+    Ok(accepted.then_some(entry))
+}
+
 /// A checked current feed endpoint, never an inventory or advertised head. Checking
 /// its prefix is O(1); only the named sender/recipient and administrative issuers matter.
 fn settled_head(
@@ -675,34 +715,31 @@ impl ChannelState {
         // When consent followed a package, carry its signed locator so a
         // reader can ask for that one delivery outside its live window.
         if let ConsentValue::Grant { source, .. } = &own.consent {
-            // Reissuing grants can interleave with posts. Carry the exact
-            // preceding grant to another member if it is the control the
-            // reissue acknowledges, not that member's key package.
+            // Preserve the grant's own support, and close the initial package's
+            // separate context under the same typed other-recipient grant rule.
+            let grant = sources
+                .get(&source.hash)
+                .ok_or(invalid("original grant missing"))?;
+            let package_hash = grant.skeleton.prev_hash;
             if let Some(reset) = &own.reset {
-                let grant = sources
-                    .get(&source.hash)
-                    .ok_or(invalid("original grant missing"))?;
-                if let Some(v2) = grant.skeleton.v2.as_ref() {
-                    if let Some(tip) = read.history_context(&v2.pre_context)?.and_then(|context| {
-                        context
-                            .coordinates
-                            .into_iter()
-                            .find(|r| r.author == self.me() && r.seq > reset.seq)
-                    }) {
-                        if let Some(entry) = view.source(&tip.hash)? {
-                            if matches!(GovEntry::body_bound_to(&entry),Ok(GovBody::ConsentGrant(g)) if g.body.target_id!=recipient)
-                            {
-                                keep(&mut sources, entry);
-                            }
-                        }
-                    }
+                if let Some(entry) = preceding_other_grant(&view, &read, grant, reset, recipient)? {
+                    keep(&mut sources, entry);
                 }
             }
             if let Some(seq) = source.seq.checked_sub(1).filter(|seq| *seq != 0) {
                 if let Some(header) = read.history_position_header(&self.me(), seq)? {
-                    if header.skeleton.v2.as_ref().is_some_and(|v| {
-                        v.kind == SignedEntryKind::KeyPackage && v.recipient == Some(recipient)
-                    }) {
+                    if header.entry_hash() == package_hash
+                        && header.skeleton.v2.as_ref().is_some_and(|v| {
+                            v.kind == SignedEntryKind::KeyPackage && v.recipient == Some(recipient)
+                        })
+                    {
+                        if let Some(reset) = &own.reset {
+                            if let Some(entry) =
+                                preceding_other_grant(&view, &read, &header, reset, recipient)?
+                            {
+                                keep(&mut sources, entry);
+                            }
+                        }
                         sources.entry(header.entry_hash()).or_insert(header);
                     }
                 }
@@ -1263,6 +1300,8 @@ impl ChannelState {
 
     /// Refresh the sender frontier when its controls change, including a grant
     /// to somebody else. Ordinary posts do not change the control count.
+    /// The domain also identifies the original support closure: a retained answer
+    /// without the initial package's context support is repackaged once.
     pub(crate) fn sender_publication_revision(
         &self,
         store: &Store,
@@ -1322,7 +1361,7 @@ impl ChannelState {
         e.uint(floor.revision)
             .bytes(control.support.as_ref().map_or(&[][..], |hash| &hash[..]));
         Ok(sha256_concat(&[
-            b"vox/sender-publication-inputs/v1",
+            b"vox/sender-publication-inputs/v2",
             &e.finish(),
         ]))
     }

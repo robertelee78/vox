@@ -569,9 +569,9 @@ impl Node {
                         .await;
                     }
                     After::Logged { .. } => {
-                        if attempt.floor_wait.is_some() {
-                            // A later governance fold can change floor authority even
-                            // without another package publication.
+                        if attempt.waits_on_floor() {
+                            // An unresolved selection can become usable after a fold,
+                            // even without another package publication.
                             self.key_package_governance_wait.insert(room);
                         }
                         if attempt.package_pending {

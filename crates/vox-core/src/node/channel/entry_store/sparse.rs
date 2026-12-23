@@ -529,6 +529,10 @@ impl Write<'_, '_> {
         Ok(())
     }
 
+    pub(in crate::node::channel) fn fence_author_changed(&mut self, author: Digest32) {
+        self.batch.touch_history(self.channel, author, None);
+    }
+
     pub(crate) fn fence_guard<T>(&self, check: impl FnOnce(&Batch<'_>) -> Result<T>) -> Result<T> {
         check(self.batch)
     }

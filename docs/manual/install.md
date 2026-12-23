@@ -150,6 +150,10 @@ data. Vox can still finish a rollback that was already committed before an inter
 unfinished daemon handoff also refuses a new rollback; run `vox update` to repair the current
 installation first. Do not open the retained older binary directly on the current data.
 
+Vox v0.5.4 is to upgrade local data to store format 3. Binaries that support only formats 1 and
+2 will refuse an upgraded profile. Keep a pre-update backup if you need to run that older Vox
+again; otherwise keep using a version that supports format 3.
+
 ## Run Vox in a container
 
 Vox runs in a container such as Podman or Docker under two conditions.

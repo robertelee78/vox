@@ -12,6 +12,7 @@ pub(super) enum Work {
     Upgrade {
         finish_initial: bool,
     },
+    PublicGeneration,
     LegacyMigration,
     Import,
     Expiry,
@@ -44,6 +45,8 @@ pub(super) enum Saved {
     Upgrade(Box<Native>),
     UpgradeComplete,
     UpgradeWaiting(pending_upgrade::UpgradeWait),
+    PublicGeneration(SessionAdvance),
+    PublicGenerationComplete,
     Migration,
     MigrationSkipped,
     ControlImport,
@@ -61,6 +64,7 @@ pub(super) enum Saved {
 
 pub(super) enum NativeKind {
     Upgrade,
+    PublicGeneration,
     Migration,
     Admission,
     AutoFailure,
@@ -191,6 +195,16 @@ impl Work {
                         ready(Saved::UpgradeWaiting(reason))
                     }
                     pending_upgrade::Preparation::Complete => ready(Saved::UpgradeComplete),
+                }
+            }
+            Self::PublicGeneration => {
+                match channel.prepare_pending_public_generation(store, owner, now)? {
+                    Some(pending) => Some(Prepared::Native {
+                        pending,
+                        kind: NativeKind::PublicGeneration,
+                        boundary: None,
+                    }),
+                    None => ready(Saved::PublicGenerationComplete),
                 }
             }
             Self::LegacyMigration => {
@@ -397,7 +411,11 @@ impl Completed {
     pub(super) fn finish(self, channel: &mut ChannelState, store: &Store) -> Result<Saved> {
         match self {
             Self::Native { completed, kind } => {
-                let saved = channel.finish_pending_private_upgrade(*completed)?;
+                let saved = if matches!(&kind, NativeKind::PublicGeneration) {
+                    channel.finish_pending_public_generation(*completed)?
+                } else {
+                    channel.finish_pending_private_upgrade(*completed)?
+                };
                 #[cfg(feature = "authority-candidate")]
                 if saved.current_sources_changed {
                     channel.publish_room_snapshot(store);
@@ -431,6 +449,7 @@ impl Completed {
 fn native_saved(saved: Native, kind: NativeKind) -> Result<Saved> {
     match kind {
         NativeKind::Upgrade => Ok(Saved::Upgrade(Box::new(saved))),
+        NativeKind::PublicGeneration => Ok(Saved::PublicGeneration(saved.advance)),
         NativeKind::Migration => Ok(Saved::Migration),
         NativeKind::Admission => saved
             .admitted

@@ -890,32 +890,23 @@ impl SenderArtifact {
         }
         if let ConsentValue::Grant { source, .. } = &statement.value.consent {
             if let Some(reset) = &statement.value.reset {
-                let preceding = self
+                let context = self
                     .evidence
                     .sources
                     .get(&source.hash)
                     .and_then(|s| s.entry.skeleton.v2.as_ref())
-                    .and_then(|v| self.evidence.contexts.get(&v.pre_context))
-                    .and_then(|ctx| {
-                        ctx.coordinates
-                            .iter()
-                            .find(|at| at.author == sender && at.seq > reset.seq)
-                    })
-                    .cloned();
-                if let Some(at) =
-                    preceding.filter(|at| self.evidence.sources.contains_key(&at.hash))
-                {
-                    let entry = check_source(
+                    .map(|v| v.pre_context);
+                if let Some(context) = context {
+                    if let Some(at) = preceding_other_grant(
                         &mut self.evidence,
-                        &at,
-                        Some(statement.head.head.id()),
-                        room,
-                        statement.epoch,
-                    )?;
-                    if matches!(GovEntry::body_bound_to(&entry),Ok(GovBody::ConsentGrant(g)) if g.body.target_id!=recipient && g.body.author_id==sender && g.body.epoch==statement.epoch)
-                        && !controls.iter().any(|(held, _)| held == &at)
-                    {
-                        controls.push((at, SignedEntryKind::Governance));
+                        &statement,
+                        context,
+                        source.seq,
+                        reset,
+                    )? {
+                        if !controls.iter().any(|(held, _)| held == &at) {
+                            controls.push((at, SignedEntryKind::Governance));
+                        }
                     }
                 }
             }
@@ -939,13 +930,28 @@ impl SenderArtifact {
                     seq: source.seq - 1,
                     hash,
                 };
-                check_source(
+                let package = check_source(
                     &mut self.evidence,
                     &locator,
                     Some(statement.head.head.id()),
                     room,
                     statement.epoch,
                 )?;
+                if let (Some(reset), Some(v2)) =
+                    (&statement.value.reset, package.skeleton.v2.as_ref())
+                {
+                    if let Some(at) = preceding_other_grant(
+                        &mut self.evidence,
+                        &statement,
+                        v2.pre_context,
+                        locator.seq,
+                        reset,
+                    )? {
+                        if !controls.iter().any(|(held, _)| held == &at) {
+                            controls.push((at, SignedEntryKind::Governance));
+                        }
+                    }
+                }
                 if !controls.iter().any(|(held, _)| held == &locator) {
                     controls.push((locator, SignedEntryKind::KeyPackage));
                 }
@@ -1054,6 +1060,46 @@ fn check_source(
     }
     Ok(entry)
 }
+/// The same bounded typed support rule applies at the grant and its exact initial
+/// package. Missing originals grant no coordinate and leave ordinary checks pending.
+fn preceding_other_grant(
+    evidence: &mut Artifact,
+    statement: &SenderStatement,
+    context: Digest32,
+    before: u64,
+    reset: &EntryReference,
+) -> Result<Option<EntryReference>> {
+    let Some(pre) = evidence.contexts.get(&context) else {
+        return Ok(None);
+    };
+    if pre.hash() != context || pre.room != statement.room || pre.scope != LogScope::Public {
+        return Err(invalid("sender preceding grant context binding"));
+    }
+    let preceding = pre
+        .coordinates
+        .iter()
+        .find(|at| at.author == statement.sender && at.seq > reset.seq && at.seq < before)
+        .filter(|at| evidence.sources.contains_key(&at.hash))
+        .cloned();
+    let Some(at) = preceding else {
+        return Ok(None);
+    };
+    let entry = check_source(
+        evidence,
+        &at,
+        Some(statement.head.head.id()),
+        statement.room,
+        statement.epoch,
+    )?;
+    Ok(
+        matches!(GovEntry::body_bound_to(&entry), Ok(GovBody::ConsentGrant(grant))
+        if grant.body.author_id == statement.sender
+            && grant.body.epoch == statement.epoch
+            && grant.body.target_id != statement.recipient)
+        .then_some(at),
+    )
+}
+
 /// Optional classification of an exact own predecessor. Missing evidence
 /// leaves ordinary verification in place; it cannot invalidate the chat grant.
 fn session_context_source(

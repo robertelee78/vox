@@ -25,6 +25,9 @@ pub(crate) enum Preparation {
 enum Work {
     Restore,
     Controls,
+    PublicGeneration {
+        through: u64,
+    },
     FloorReplay,
     Legacy,
     Replay,
@@ -339,11 +342,10 @@ impl ChannelState {
             // removed, so other work on the room (a policy change among it) is not held behind
             // it. Reads still wait for the removal (`private_expiry_ready`).
             let held = crate::node::channel::pending_retention::removal_held();
-            return Ok(if held || self.private_expiry_ready(store, now.get())? {
-                Preparation::Complete
-            } else {
-                Preparation::PrivateExpiry
-            });
+            if !held && !self.private_expiry_ready(store, now.get())? {
+                return Ok(Preparation::PrivateExpiry);
+            }
+            return Ok(Preparation::Complete);
         };
         Ok(Preparation::Work(self.prepare_private_component(
             store,
@@ -352,6 +354,28 @@ impl ChannelState {
             finish_initial,
             work,
         )?))
+    }
+
+    /// Optional derived upkeep only. Required upgrade preparation deliberately ignores this
+    /// baseline: foreground Drive/projection work uses the exact scan until coverage exists.
+    pub(crate) fn prepare_pending_public_generation(
+        &mut self,
+        store: &Arc<Store>,
+        owner: Arc<()>,
+        now: crate::time::Ms,
+    ) -> Result<Option<Box<PendingUpgrade>>> {
+        if self.private_sessions.upgrading
+            || !self.private_policy_ready(store, now.get())?
+            || !self.own_public_generation_owed(store)?
+        {
+            return Ok(None);
+        }
+        let through = self
+            .dag
+            .feed(&self.me())
+            .map_or(0, crate::log::feed::Feed::max_seq);
+        self.prepare_private_component(store, owner, now, false, Work::PublicGeneration { through })
+            .map(Some)
     }
 
     // Look at the next unread record, not the room's other authors. Replay still verifies
@@ -515,6 +539,7 @@ impl ChannelState {
                 &work,
                 Work::Restore
                     | Work::Controls
+                    | Work::PublicGeneration { .. }
                     | Work::FloorReplay
                     | Work::Legacy
                     | Work::ScheduleReplay {
@@ -545,6 +570,7 @@ impl ChannelState {
                 &work,
                 Work::Restore
                     | Work::Controls
+                    | Work::PublicGeneration { .. }
                     | Work::FloorReplay
                     | Work::Legacy
                     | Work::Replay
@@ -588,6 +614,33 @@ impl ChannelState {
             #[cfg(feature = "authority-candidate")]
             current_sources_unavailable: None,
         }))
+    }
+
+    /// Public-bound upkeep changes only its sealed descriptor. It must not reinstall captured
+    /// legacy cursors, private wait state, receiver state or readiness from an optional slice.
+    pub(crate) fn finish_pending_public_generation(
+        &mut self,
+        completed: CompletedUpgrade,
+    ) -> Result<Saved> {
+        if completed
+            .pending
+            .owner
+            .as_ref()
+            .is_some_and(|owner| completed.can_install(self, owner))
+        {
+            if let Err(error) = &completed.result {
+                if !matches!(error, Error::StreamRefused(reason)
+                    if *reason == TRUST_CHANGED
+                        || *reason == crate::node::history_stream::AUTHORIZATION_CHANGED)
+                {
+                    self.private_save_failed(error);
+                }
+            }
+            if let Some(owner) = &completed.pending.owner {
+                self.release_pending_text(owner, false);
+            }
+        }
+        completed.result
     }
 
     pub(crate) fn finish_pending_private_upgrade(
@@ -749,6 +802,9 @@ impl PendingUpgrade {
                 let (advance, received) = match work {
                     Work::Restore => (self.restore(store, sek)?, None),
                     Work::Controls => (self.controls(store, sek)?, None),
+                    Work::PublicGeneration { through } => {
+                        (self.public_generation(store, sek, through)?, None)
+                    }
                     Work::FloorReplay => (self.floor_sources(store, sek)?, None),
                     Work::Legacy => (self.legacy(store, sek, &check)?, None),
                     Work::Replay => (self.replay(store, sek)?, None),
@@ -1370,6 +1426,55 @@ impl PendingUpgrade {
             batch.commit()?;
         }
         Ok(SessionAdvance::Advanced)
+    }
+
+    fn public_generation(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        through: u64,
+    ) -> Result<SessionAdvance> {
+        // One pinned active-body view and one derived transaction per bounded quantum.
+        // Each iteration reads its real in-batch cursor; a crash loses the whole slice,
+        // never leaves skipped positions or a prefix ahead of its observed bodies.
+        let read = self.index.read(store, sek, &self.room)?;
+        let mut batch = store.batch()?;
+        batch.derived();
+        let mut bytes = 0usize;
+        let mut advanced = false;
+        for _ in 0..WORK_ROWS {
+            let fact = private_index::control_in(&batch, sek, &self.room, &self.me)?;
+            if fact.public_observed_through >= through {
+                break;
+            }
+            let seq = fact
+                .public_observed_through
+                .checked_add(1)
+                .ok_or(Error::MalformedAtRest("public Drive observation exhausted"))?;
+            let Some(entry) = read.public_generation_entry(&self.me, seq)? else {
+                self.wait = Some(UpgradeWait::ControlEntry {
+                    author: self.me,
+                    seq,
+                });
+                break;
+            };
+            let size = entry.payload.as_ref().map_or(0, Vec::len);
+            if bytes != 0 && bytes.saturating_add(size) > WORK_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            private_index::observe_public_generation(&mut batch, sek, &self.room, &entry, true)?;
+            advanced = true;
+        }
+        drop(read);
+        if advanced {
+            batch.commit()?;
+        }
+        Ok(if !advanced && self.wait.is_some() {
+            SessionAdvance::Waiting
+        } else {
+            SessionAdvance::Advanced
+        })
     }
 
     /// The bounded control catch-up. An author whose control frontier it completes, and whose
