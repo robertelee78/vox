@@ -412,22 +412,10 @@ async fn subjects(c: &Connection) -> Result<Vec<Subject>> {
     c.with_room(move |room, store, _| {
         let me = room.me();
         let members = room.members();
-        let mut own = BTreeSet::new();
+        let creator = room.genesis().creator_pubkey().fingerprint();
         let mut carried = BTreeSet::new();
-        for member in &members {
-            own.insert(Subject::AuthorityFor {
-                signer: *member,
-                recipient: me,
-            });
-            if *member != me {
-                own.insert(Subject::Sender {
-                    sender: *member,
-                    recipient: me,
-                });
-            }
-        }
         let private_carrier = crate::node::actor::fence_admission::carrier(room, store)?;
-        for recipient in members {
+        for recipient in members.iter().copied() {
             if recipient != me {
                 // Administrative evidence is public to current members. A non-admin may
                 // carry the exact recipient-scoped proof without becoming its signer.
@@ -443,10 +431,45 @@ async fn subjects(c: &Connection) -> Result<Vec<Subject>> {
                 }
             }
         }
-        // Finish this reader's bounded subjects before carrying other recipients'
-        // evidence. Each pass still visits the complete carrier set before restarting.
-        let mut result = Vec::with_capacity(own.len() + carried.len());
-        result.extend(own);
+        // Establish the creator's base and this peer's own evidence first. Other
+        // senders still follow all remaining authorities; the complete carrier set follows.
+        let mut result = Vec::with_capacity(members.len() * 2 + carried.len());
+        if members.contains(&creator) {
+            result.push(Subject::AuthorityFor {
+                signer: creator,
+                recipient: me,
+            });
+        }
+        if members.contains(&peer) {
+            if peer != creator {
+                result.push(Subject::AuthorityFor {
+                    signer: peer,
+                    recipient: me,
+                });
+            }
+            if peer != me {
+                result.push(Subject::Sender {
+                    sender: peer,
+                    recipient: me,
+                });
+            }
+        }
+        for member in &members {
+            if *member != creator && *member != peer {
+                result.push(Subject::AuthorityFor {
+                    signer: *member,
+                    recipient: me,
+                });
+            }
+        }
+        for member in &members {
+            if *member != peer && *member != me {
+                result.push(Subject::Sender {
+                    sender: *member,
+                    recipient: me,
+                });
+            }
+        }
         result.extend(carried);
         Ok(result)
     })

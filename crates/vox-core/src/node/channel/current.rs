@@ -2522,9 +2522,14 @@ impl Read<'_> {
                 at == tip && kind.is_control() && at.seq > w.grant.head.root.leaves
             }));
         }
-        // The parent and grant are both authenticated on the selected branch.
-        // Earlier content is never admitted merely because it is below a cut.
-        Ok(prefix.leaves >= w.grant.grant.seq && prefix.frontier == w.grant.head.root.frontier)
+        // The applicable grant and exact parent are on the accepted branch. Content
+        // may carry that parent's exact frontier before the selected head; every
+        // context coordinate and the body's generation are still checked separately.
+        Ok(prefix.leaves >= w.grant.grant.seq
+            && (prefix.frontier == w.grant.head.root.frontier
+                || entry.skeleton.v2.as_ref().is_some_and(|v| {
+                    v.kind == SignedEntryKind::Content && v.pre_context == prefix.frontier
+                })))
     }
 
     /// Continuity of a dominated parent coordinate, not its authority or
