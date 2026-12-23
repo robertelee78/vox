@@ -1951,6 +1951,44 @@ impl Read<'_> {
         )))
     }
 
+    /// Authenticated enumeration header only, not an admitted source or body.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn history_control_header(
+        &self,
+        author: &Digest32,
+        seq: u64,
+    ) -> Result<Option<Entry>> {
+        let source = self.source();
+        let Some(id) = source.number(
+            self.sek,
+            self.channel,
+            self.directory.active.sparse.control_sources,
+            &position(author, seq),
+        )?
+        else {
+            return Ok(None);
+        };
+        let entry = Entry::from_wire(&source.sparse_record(
+            self.sek,
+            self.channel,
+            id,
+            MAX_HEADER_BYTES,
+        )?)?;
+        if entry.skeleton.channel_id != *self.channel
+            || entry.skeleton.author_id != *author
+            || entry.skeleton.seq != seq
+            || entry.payload.is_some()
+            || entry
+                .skeleton
+                .v2
+                .as_ref()
+                .is_none_or(|v| v.scope != LogScope::Public || !v.kind.is_control())
+        {
+            return Err(invalid("control enumeration header"));
+        }
+        Ok(Some(entry))
+    }
+
     /// The positions of the author's controls its verified coverage enumerated, ascending.
     /// Keys only.
     pub(crate) fn history_control_positions(&self, author: &Digest32) -> Result<Vec<u64>> {

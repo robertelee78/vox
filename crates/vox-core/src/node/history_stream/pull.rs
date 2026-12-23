@@ -4921,6 +4921,36 @@ fn choose(
             }
         }
     }
+    // A current page can need an older generation's floor population. Ask
+    // only authenticated control coverage, after the ordinary live suffix;
+    // this does not make any historical content/body position owed.
+    #[cfg(feature = "authority-candidate")]
+    for prefer in [true, false] {
+        for (author, held, row) in rows() {
+            let Some((lo, hi, covered)) = row.session_controls else {
+                continue;
+            };
+            let Some((head, anchor)) = under(held, row) else {
+                continue;
+            };
+            let first = lo.max(covered.saturating_add(1));
+            let end = hi.min(head.root.leaves);
+            if first <= end && covers(&held.controls, first, end) {
+                if let Some(ask) = pass(
+                    prefer,
+                    Ask {
+                        author,
+                        head,
+                        anchor,
+                        want: RangeWant::Controls { lo: first, hi: end },
+                        need: None,
+                    },
+                ) {
+                    return Some(ask);
+                }
+            }
+        }
+    }
     // 2b. The package bodies this node owes (`HeldAuthor::owed_bodies`, its durable body
     // debts), whatever its walk completed: each asked explicitly, `Body{seq, 0}`, under this
     // node's committed head when the peer serves under it and its Have pages list the body. The
@@ -4964,7 +4994,11 @@ fn choose(
                         author,
                         head: Arc::clone(head),
                         anchor: size,
-                        want: RangeWant::Entries { lo: seq, hi: seq },
+                        want: if row.owed_bodies().contains(seq) {
+                            RangeWant::Body { seq, offset: 0 }
+                        } else {
+                            RangeWant::Entries { lo: seq, hi: seq }
+                        },
                         need: None,
                     });
                 }

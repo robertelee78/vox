@@ -457,7 +457,7 @@ impl Completed {
             Self::Trust(done) => done.finish(channel).map(Saved::Trust),
             Self::Private(done) => done.finish(channel, store).map(Saved::Private),
             Self::Governance(done) => done.finish(channel, store).map(Saved::Governance),
-            Self::Packages(done) => done.finish(channel).map(Saved::Packages),
+            Self::Packages(done) => done.finish(channel, store).map(Saved::Packages),
             Self::Recovery(done) => done.finish(channel, store).map(Saved::Recovery),
             Self::Leave(done) => done.finish(channel, store).map(Saved::Leave),
             Self::Read(done) => Ok(Saved::Read(done.finish(channel, store))),
@@ -1206,10 +1206,19 @@ impl Node {
         }
         let result = match returned {
             Ok(mut completed) if installable => {
+                #[cfg(feature = "authority-candidate")]
+                let current_sources_changed = matches!(&completed, Completed::Private(done) if done.current_sources_changed());
                 let pin = completed.take_history_pin();
                 let receipt = completed.finish(&mut channel, &pending.store);
                 held = receipt.held;
                 let publication = channel.publish_history_read(Arc::clone(&pending.store));
+                #[cfg(feature = "authority-candidate")]
+                if current_sources_changed && receipt.result.is_ok() && publication.is_ok() {
+                    // The native commit changed exact operation coordinates.
+                    // Reconsider old admission waits under that new basis;
+                    // no need, role, source or effect is declared complete.
+                    self.history_frontier.current_access_changed(room);
+                }
                 if publication.is_err() {
                     if let Some(pin) = pin {
                         self.failed_post_reads.insert(

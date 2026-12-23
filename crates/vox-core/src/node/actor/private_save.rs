@@ -370,6 +370,12 @@ impl Prepared {
 }
 
 impl Completed {
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn current_sources_changed(&self) -> bool {
+        matches!(self, Self::Native { completed, .. }
+            if completed.result.as_ref().is_ok_and(|saved| saved.current_sources_changed))
+    }
+
     pub(super) fn can_install(&self, channel: &ChannelState, owner: &Arc<()>) -> bool {
         match self {
             Self::Native { completed, .. } => completed.can_install(channel, owner),
@@ -391,7 +397,12 @@ impl Completed {
     pub(super) fn finish(self, channel: &mut ChannelState, store: &Store) -> Result<Saved> {
         match self {
             Self::Native { completed, kind } => {
-                native_saved(channel.finish_pending_private_upgrade(*completed)?, kind)
+                let saved = channel.finish_pending_private_upgrade(*completed)?;
+                #[cfg(feature = "authority-candidate")]
+                if saved.current_sources_changed {
+                    channel.publish_room_snapshot(store);
+                }
+                native_saved(saved, kind)
             }
             Self::Import(completed) => channel
                 .finish_pending_control_import(completed)

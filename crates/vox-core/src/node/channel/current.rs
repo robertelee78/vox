@@ -24,6 +24,120 @@ use crate::time::Ms;
 
 const MAX_RECORD: usize = 256 * 1024;
 
+use crate::node::sessionstream::current::GenerationSources;
+
+/// A single bounded native-transport operation, not entitlement. Its cursor
+/// crosses only authenticated control enumeration and individually admitted
+/// floor originals. Query nonces deliberately do not reset this work.
+struct SessionRecovery {
+    grant: Digest32,
+    floor: (u64, u32),
+    membership: u64,
+    head: HeadTarget,
+    source: GenerationSources,
+    lower_generation: u64,
+    lower: u64,
+    checked: u64,
+    pending: Option<EntryReference>,
+    ready: bool,
+    unavailable: bool,
+}
+impl SessionRecovery {
+    fn bytes(&self) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.array(10)
+            .uint(1)
+            .bytes(&self.grant)
+            .array(2)
+            .uint(self.floor.0)
+            .uint(u64::from(self.floor.1))
+            .uint(self.membership);
+        self.head.encode(&mut e);
+        self.source.put(&mut e);
+        e.uint(self.checked);
+        e.array(usize::from(self.pending.is_some()));
+        if let Some(at) = &self.pending {
+            at.encode(&mut e);
+        }
+        e.uint(u64::from(self.ready) | (u64::from(self.unavailable) << 1));
+        e.array(2).uint(self.lower_generation).uint(self.lower);
+        e.finish()
+    }
+    fn read(bytes: &[u8]) -> Result<Self> {
+        let mut d = Decoder::new(bytes);
+        if d.array()? != 10 || d.uint()? != 1 {
+            return Err(invalid());
+        }
+        let grant = digest(&mut d)?;
+        if d.array()? != 2 {
+            return Err(invalid());
+        }
+        let floor = (d.uint()?, u32::try_from(d.uint()?).map_err(|_| invalid())?);
+        let membership = d.uint()?;
+        let head = HeadTarget::decode(&mut d)?;
+        let source = GenerationSources::read(&mut d)?;
+        let checked = d.uint()?;
+        let pending = match d.array()? {
+            0 => None,
+            1 => Some(EntryReference::decode(&mut d)?),
+            _ => return Err(invalid()),
+        };
+        let (ready, unavailable) = match d.uint()? {
+            0 => (false, false),
+            1 => (true, false),
+            2 => (false, true),
+            3 => (true, true),
+            _ => return Err(invalid()),
+        };
+        if d.array()? != 2 {
+            return Err(invalid());
+        }
+        let lower_generation = d.uint()?;
+        let lower = d.uint()?;
+        if source.first == 0
+            || lower == 0
+            || lower > source.first.min(source.own.seq)
+            || lower_generation > source.generation
+        {
+            return Err(invalid());
+        }
+        d.finish()?;
+        Ok(Self {
+            grant,
+            floor,
+            membership,
+            head,
+            source,
+            lower_generation,
+            lower,
+            checked,
+            pending,
+            ready,
+            unavailable,
+        })
+    }
+    fn load(input: &impl Access, w: &Witness) -> Result<Option<Self>> {
+        let Some(bytes) = input.record(&slot(10, &w.grant.sender), MAX_RECORD)? else {
+            return Ok(None);
+        };
+        let work = Self::read(&bytes)?;
+        if work.grant != w.grant.grant.hash
+            || work.floor != w.grant.floor
+            || work.head.binding != w.grant.head.binding
+            || work.head.tail_epoch != w.grant.epoch
+            || !input.committed(&w.grant.sender, &work.head.id())?
+        {
+            return Ok(None);
+        }
+        Ok(Some(work))
+    }
+    fn floors(&self) -> impl Iterator<Item = EntryReference> + '_ {
+        [self.source.own.clone(), self.source.recipient.clone()]
+            .into_iter()
+            .chain(self.pending.clone())
+    }
+}
+
 /// The verification worker returns the exact storage inputs it compared. No
 /// network-supplied slot or sequence number alone can construct this receipt.
 pub(crate) struct Adoption {
@@ -57,6 +171,35 @@ fn invalid() -> Error {
 fn digest(d: &mut Decoder<'_>) -> Result<Digest32> {
     d.bytes()?.try_into().map_err(|_| invalid())
 }
+pub(super) fn session_recovery_ready(bytes: &[u8]) -> Result<bool> {
+    let work = SessionRecovery::read(bytes)?;
+    Ok(work.ready && !work.unavailable)
+}
+
+pub(super) fn session_recovery_unavailable(bytes: &[u8]) -> Result<bool> {
+    Ok(SessionRecovery::read(bytes)?.unavailable)
+}
+
+pub(super) fn session_recovery_generation(bytes: &[u8]) -> Result<u64> {
+    Ok(SessionRecovery::read(bytes)?.source.generation)
+}
+
+pub(super) fn unsupported_session_recovery(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut work = SessionRecovery::read(bytes)?;
+    work.unavailable = true;
+    Ok(work.bytes())
+}
+
+pub(super) fn defer_session_recovery(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut work = SessionRecovery::read(bytes)?;
+    work.ready = false;
+    Ok(work.bytes())
+}
+
+pub(super) fn session_recovery_slot(author: &Digest32) -> [u8; 64] {
+    slot(10, author)
+}
+
 fn slot(kind: u8, author: &Digest32) -> [u8; 64] {
     let mut key = [0; 64];
     key[0] = kind;
@@ -772,9 +915,12 @@ impl View<'_, '_> {
         let Some(session) = &w.session else {
             return Ok(None);
         };
-        let refs = std::iter::once(session.support.clone())
+        let mut refs: Vec<_> = std::iter::once(session.support.clone())
             .chain(session.floors.iter().cloned())
             .collect();
+        if let Some(work) = SessionRecovery::load(self, &w)?.filter(|work| !work.unavailable) {
+            refs.extend(work.floors());
+        }
         Ok(Some((w.grant.head, refs)))
     }
     pub(crate) fn parked_before(&self, author: &Digest32) -> Result<Option<u64>> {
@@ -799,9 +945,12 @@ impl Read<'_> {
         let Some(session) = &w.session else {
             return Ok(None);
         };
-        let refs = std::iter::once(session.support.clone())
+        let mut refs: Vec<_> = std::iter::once(session.support.clone())
             .chain(session.floors.iter().cloned())
             .collect();
+        if let Some(work) = SessionRecovery::load(self, &w)?.filter(|work| !work.unavailable) {
+            refs.extend(work.floors());
+        }
         Ok(Some((w.grant.head, refs)))
     }
 
@@ -824,6 +973,903 @@ impl Read<'_> {
             .is_some())
     }
 
+    fn current_original_floor(
+        &self,
+        w: &Witness,
+        key: &crate::node::drive::SessionFloorKey,
+    ) -> Result<Option<(crate::node::drive::SessionFloorBoundary, u64, Digest32)>> {
+        let Some((boundary, seq, hash)) = super::session_projection::floor_index::original_floor(
+            self.transaction(),
+            self.sek(),
+            self.channel(),
+            key,
+        )?
+        else {
+            return Ok(None);
+        };
+        if key.0 == key.1
+            && !super::session_projection::floor_index::self_indexed(
+                self.transaction(),
+                self.sek(),
+                self.channel(),
+                key,
+            )?
+        {
+            return Ok(None);
+        }
+        let Some((head, header)) = self.history_validated_header(&key.0, seq)? else {
+            return Ok(None);
+        };
+        if header.entry_hash() != hash
+            || header.skeleton.epoch != key.2
+            || header.skeleton.v2.as_ref().is_none_or(|v| {
+                v.scope != LogScope::Public || v.kind != SignedEntryKind::SessionFloor
+            })
+            || seq > w.grant.head.root.leaves
+            || !self.history_head_committed(&head, w.grant.head.binding)?
+        {
+            return Ok(None);
+        }
+        let Some(entry) = self.history_entry(&hash)? else {
+            return Ok(None);
+        };
+        let Some(floor) = entry
+            .payload
+            .as_deref()
+            .and_then(super::session_floor::Floor::read)
+        else {
+            return Ok(None);
+        };
+        Ok((floor.room == *self.channel()
+            && (floor.author, floor.recipient, floor.epoch, floor.generation) == *key
+            && (floor.membership, floor.iteration, floor.first_seq) == boundary)
+            .then_some((boundary, seq, hash)))
+    }
+
+    /// Authorize one exact original floor for a never-removed pair. This is
+    /// the same invariant used for the latest Session originals, applied to
+    /// a named historical generation rather than a global governance-source
+    /// scan. It proves neither generation completeness nor continuity.
+    pub(crate) fn current_session_authorized_floor(
+        &self,
+        key: &crate::node::drive::SessionFloorKey,
+        membership: u64,
+        now: Ms,
+    ) -> Result<Option<crate::node::drive::SessionFloorBoundary>> {
+        let Some((epoch, latest)) = self.current_session_generation(&key.0, &key.1, now)? else {
+            return Ok(None);
+        };
+        if key.2 != epoch || key.3 > latest {
+            return Ok(None);
+        }
+        let Some(w) = self.witness(&key.0, now)? else {
+            return Ok(None);
+        };
+        let own_key = (key.0, key.0, key.2, key.3);
+        let Some((_, _, own_hash)) = self.current_original_floor(&w, &own_key)? else {
+            return Ok(None);
+        };
+        let Some((boundary, _, hash)) = self.current_original_floor(&w, key)? else {
+            return Ok(None);
+        };
+        if boundary.0 != membership {
+            return Ok(None);
+        }
+        let view = match self.transaction() {
+            Transaction::Snapshot(snapshot) => {
+                governance::View::pinned(snapshot, self.sek(), self.channel(), w.owner, now.get())?
+            }
+            Transaction::Batch(batch) => {
+                governance::View::in_batch(batch, self.sek(), self.channel(), w.owner, now.get())?
+            }
+        };
+        if !view.never_removed(&key.0)? || !view.never_removed(&key.1)? {
+            return Ok(None);
+        }
+        for hash in [own_hash, hash] {
+            let Some(entry) = self.history_entry(&hash)? else {
+                return Ok(None);
+            };
+            // A negative original always wins. For a never-removed pair
+            // strict-past membership is invariant even while an unrelated
+            // governance source is still incomplete.
+            if view.floor_recipient_eligibility(&entry)?
+                == governance::ContentEligibility::Ineligible
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(boundary))
+    }
+
+    /// Native continuity cannot infer an absent middle generation from a sparse
+    /// FloorSelf subset. A small fully materialized numeric range is cheap;
+    /// otherwise only the completed no-omission control operation qualifies it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn current_session_continuity_complete(
+        &self,
+        author: &Digest32,
+        recipient: &Digest32,
+        epoch: u64,
+        generation: u64,
+        membership: u64,
+        now: Ms,
+    ) -> Result<bool> {
+        let Some(latest) = self.current_session_generation(author, recipient, now)? else {
+            return Ok(false);
+        };
+        if latest == (epoch, generation) {
+            return Ok(true);
+        }
+        if epoch != latest.0 || generation > latest.1 {
+            return Ok(false);
+        }
+        let Some(w) = self.witness(author, now)? else {
+            return Ok(false);
+        };
+        if latest.1 - generation < 64 {
+            let mut complete = true;
+            for at in generation..=latest.1 {
+                let own = self.current_original_floor(&w, &(*author, *author, epoch, at))?;
+                let target = self.current_original_floor(&w, &(*author, *recipient, epoch, at))?;
+                match (own, target) {
+                    (Some(((_, _, start), _, _)), Some(((m, from, first), _, _)))
+                        if m == membership
+                            && (at == generation || (from == 0 && first <= start)) => {}
+                    _ => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                return Ok(true);
+            }
+        }
+        Ok(SessionRecovery::load(self, &w)?.is_some_and(|work| {
+            work.ready
+                && work.membership == membership
+                && work.lower_generation <= generation
+                && generation <= latest.1
+                && work.head.root.controls == w.grant.head.root.controls
+                && work.head.root.frontier == w.grant.head.root.frontier
+        }))
+    }
+
+    pub(crate) fn current_session_recovery_range(
+        &self,
+        author: &Digest32,
+        now: Ms,
+    ) -> Result<Option<(u64, u64)>> {
+        let Some(w) = self.witness(author, now)? else {
+            return Ok(None);
+        };
+        Ok(SessionRecovery::load(self, &w)?
+            .filter(|work| !work.ready && !work.unavailable)
+            .map(|work| (work.lower, work.head.root.leaves)))
+    }
+
+    /// A ready-to-run local continuation; missing network originals leave the
+    /// maintenance owner free. History/source publication supplies the wake.
+    pub(crate) fn current_session_recovery_step(
+        &self,
+        store: &Store,
+        author: &Digest32,
+        now: Ms,
+    ) -> Result<Option<(HeadTarget, GenerationSources, u64)>> {
+        if self.fence_record(&slot(10, author), MAX_RECORD)?.is_none() {
+            return Ok(None);
+        }
+        let Some(w) = self.witness(author, now)? else {
+            return Ok(None);
+        };
+        let Some(work) = SessionRecovery::load(self, &w)?.filter(|work| !work.unavailable) else {
+            return Ok(None);
+        };
+        if work.ready {
+            let Some(_) = self.current_session_authorized_floor(
+                &(
+                    *author,
+                    w.grant.recipient,
+                    w.grant.epoch,
+                    work.source.generation,
+                ),
+                work.membership,
+                now,
+            )?
+            else {
+                // Missing exact authority is network/basis work, not a
+                // runnable local quantum and never an unsupported verdict.
+                return Ok(None);
+            };
+            let continuity = super::session_projection::floor_index::continuity_prepared(
+                store,
+                self.sek(),
+                self.channel(),
+                author,
+                &w.grant.recipient,
+                work.membership,
+            )?;
+            if matches!(
+                continuity,
+                super::session_projection::floor_index::Step::Done(_)
+            ) {
+                let unsupported = match work.source.package.as_ref() {
+                    Some(package) => match self
+                        .history_entry(&package.hash)?
+                        .filter(|entry| entry.payload.is_some())
+                    {
+                        Some(entry) => self.current_floor_unsupported(&entry, &w, &work)?,
+                        None => false,
+                    },
+                    None => false,
+                };
+                if !unsupported {
+                    return Ok(None);
+                }
+            }
+        }
+        if self
+            .controls_covered_from(author, work.lower)?
+            .is_none_or(|end| end < work.head.root.leaves)
+        {
+            return Ok(None);
+        }
+        if let Some(pending) = &work.pending {
+            if super::session_projection::floor_index::source_at(
+                self.transaction(),
+                self.sek(),
+                self.channel(),
+                author,
+                pending.seq,
+            )? != Some(pending.hash)
+            {
+                let Some(entry) = self
+                    .history_entry(&pending.hash)?
+                    .filter(|entry| entry.payload.is_some())
+                else {
+                    return Ok(None);
+                };
+                if !self.current_floor_unsupported(&entry, &w, &work)? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some((work.head, work.source, work.membership)))
+    }
+
+    pub(crate) fn current_session_recovery_generation(
+        &self,
+        author: &Digest32,
+        now: Ms,
+    ) -> Result<Option<u64>> {
+        let Some(w) = self.witness(author, now)? else {
+            return Ok(None);
+        };
+        Ok(SessionRecovery::load(self, &w)?.map(|work| work.source.generation))
+    }
+
+    /// A local inability to use the shortcut, not a policy exclusion. Leave
+    /// the ordinary key wait dormant so new native facts can retry it.
+    pub(crate) fn current_session_recovery_unsupported(
+        &self,
+        entry: &Entry,
+        now: Ms,
+    ) -> Result<bool> {
+        let Some(w) = self.witness(&entry.skeleton.author_id, now)? else {
+            return Ok(false);
+        };
+        Ok(SessionRecovery::load(self, &w)?.is_some_and(|work| {
+            work.unavailable
+                && work
+                    .source
+                    .package
+                    .as_ref()
+                    .is_some_and(|at| at.seq == entry.skeleton.seq && at.hash == entry.entry_hash())
+        }))
+    }
+
+    pub(crate) fn current_session_recovery_excluded(
+        &self,
+        store: &Store,
+        entry: &Entry,
+        now: Ms,
+    ) -> Result<bool> {
+        let Some(w) = self.witness(&entry.skeleton.author_id, now)? else {
+            return Ok(false);
+        };
+        let Some(work) =
+            SessionRecovery::load(self, &w)?.filter(|work| {
+                work.ready
+                    && !work.unavailable
+                    && work.source.package.as_ref().is_some_and(|at| {
+                        at.seq == entry.skeleton.seq && at.hash == entry.entry_hash()
+                    })
+            })
+        else {
+            return Ok(false);
+        };
+        if !self.current_session_continuity_complete(
+            &w.grant.sender,
+            &w.grant.recipient,
+            w.grant.epoch,
+            work.source.generation,
+            work.membership,
+            now,
+        )? {
+            return Ok(false);
+        }
+        Ok(
+            matches!(super::session_projection::floor_index::continuity_prepared(
+            store, self.sek(), self.channel(), &w.grant.sender, &w.grant.recipient,
+            work.membership,
+        )?, super::session_projection::floor_index::Step::Done(range)
+            if !range.is_some_and(|(lo, hi)|
+                lo <= (w.grant.epoch, work.source.generation)
+                    && (w.grant.epoch, work.source.generation) <= hi)),
+        )
+    }
+
+    pub(crate) fn current_session_recovery_blocked(
+        &self,
+        store: &Store,
+        entry: &Entry,
+        now: Ms,
+    ) -> Result<bool> {
+        let Some(w) = self.witness(&entry.skeleton.author_id, now)? else {
+            return Ok(false);
+        };
+        let Some(work) = SessionRecovery::load(self, &w)?.filter(|work| {
+            work.source
+                .package
+                .as_ref()
+                .is_some_and(|at| at.seq == entry.skeleton.seq && at.hash == entry.entry_hash())
+        }) else {
+            return Ok(false);
+        };
+        if work.unavailable
+            || !work.ready
+            || !self.current_session_continuity_complete(
+                &w.grant.sender,
+                &w.grant.recipient,
+                w.grant.epoch,
+                work.source.generation,
+                work.membership,
+                now,
+            )?
+        {
+            return Ok(true);
+        }
+        if self
+            .current_session_authorized_floor(
+                &(
+                    w.grant.sender,
+                    w.grant.recipient,
+                    w.grant.epoch,
+                    work.source.generation,
+                ),
+                work.membership,
+                now,
+            )?
+            .is_none()
+        {
+            return Ok(true);
+        }
+        // Do not spend a one-time opening on an unknown or excluded native
+        // continuity range. The source operation prepares this off-lock.
+        let range = match super::session_projection::floor_index::continuity_prepared(
+            store,
+            self.sek(),
+            self.channel(),
+            &w.grant.sender,
+            &w.grant.recipient,
+            work.membership,
+        )?
+        .decided()
+        {
+            Ok(range) => range,
+            Err(error) if super::session_projection::floor_index::refreshing(&error) => {
+                return Ok(true)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(!range.is_some_and(|(lo, hi)| {
+            lo <= (w.grant.epoch, work.source.generation)
+                && (w.grant.epoch, work.source.generation) <= hi
+        }))
+    }
+
+    pub(crate) fn current_session_recovery_target(
+        &self,
+        entry: &Entry,
+        now: Ms,
+    ) -> Result<Option<(u64, u64)>> {
+        let Some(w) = self.witness(&entry.skeleton.author_id, now)? else {
+            return Ok(None);
+        };
+        Ok(SessionRecovery::load(self, &w)?
+            .filter(|work| {
+                work.source
+                    .package
+                    .as_ref()
+                    .is_some_and(|at| at.seq == entry.skeleton.seq && at.hash == entry.entry_hash())
+            })
+            .map(|work| (w.grant.epoch, work.source.generation)))
+    }
+
+    /// The historical grant-bound exception is Drive-only. The opened body
+    /// and native receiver still have to match this complete binding.
+    pub(crate) fn current_session_recovery_expected(
+        &self,
+        entry: &Entry,
+        now: Ms,
+    ) -> Result<Option<(u64, u64, u64)>> {
+        let Some(w) = self.witness(&entry.skeleton.author_id, now)? else {
+            return Ok(None);
+        };
+        let Some(work) =
+            SessionRecovery::load(self, &w)?.filter(|work| {
+                work.ready
+                    && !work.unavailable
+                    && work.source.package.as_ref().is_some_and(|at| {
+                        at.seq == entry.skeleton.seq && at.hash == entry.entry_hash()
+                    })
+            })
+        else {
+            return Ok(None);
+        };
+        if entry.skeleton.epoch != w.grant.epoch
+            || entry.skeleton.seq > w.grant.head.root.leaves
+            || entry.skeleton.v2.as_ref().is_none_or(|v| {
+                v.scope != LogScope::Public
+                    || v.kind != SignedEntryKind::KeyPackage
+                    || v.recipient != Some(w.grant.recipient)
+            })
+            || !self.current_session_continuity_complete(
+                &w.grant.sender,
+                &w.grant.recipient,
+                w.grant.epoch,
+                work.source.generation,
+                work.membership,
+                now,
+            )?
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            w.grant.epoch,
+            work.source.generation,
+            work.membership,
+        )))
+    }
+
+    /// In-memory result binding for one actual native opening. It carries no
+    /// key and becomes stale if this exact operation or live grant changes.
+    pub(crate) fn current_session_recovery_opening(
+        &self,
+        store: &Store,
+        entry: &Entry,
+        now: Ms,
+    ) -> Result<Option<Digest32>> {
+        if self
+            .current_session_recovery_expected(entry, now)?
+            .is_none()
+            || self.current_session_recovery_blocked(store, entry, now)?
+        {
+            return Ok(None);
+        }
+        let Some(w) = self.witness(&entry.skeleton.author_id, now)? else {
+            return Ok(None);
+        };
+        let Some(work) = SessionRecovery::load(self, &w)? else {
+            return Ok(None);
+        };
+        Ok(Some(sha256_concat(&[
+            b"vox/current-native-open-result/v1",
+            &w.grant.basis,
+            &work.bytes(),
+            &entry.entry_hash(),
+        ])))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn current_session_recovery_failed(
+        &self,
+        store: &Store,
+        entry: &Entry,
+        opening: Digest32,
+        now: Ms,
+    ) -> Result<Option<(Grant, Vec<u8>, Vec<u8>)>> {
+        if self.current_session_recovery_opening(store, entry, now)? != Some(opening) {
+            return Ok(None);
+        }
+        let Some(w) = self.witness(&entry.skeleton.author_id, now)? else {
+            return Ok(None);
+        };
+        let Some(mut work) = SessionRecovery::load(self, &w)? else {
+            return Ok(None);
+        };
+        let old = work.bytes();
+        work.unavailable = true;
+        Ok(Some((w.grant, old, work.bytes())))
+    }
+
+    /// Exact release locator only. The native installer separately checks its
+    /// recipient, body generation, original floor, membership and continuity.
+    pub(crate) fn current_session_recovery_package(
+        &self,
+        entry: &Entry,
+        generation: u64,
+        membership: u64,
+        now: Ms,
+    ) -> Result<bool> {
+        Ok(self
+            .current_session_recovery_expected(entry, now)?
+            .is_some_and(|(_, selected, member)| selected == generation && member == membership))
+    }
+
+    /// A held original with a known, authenticated control that neither the
+    /// ordinary verifier nor this cut can discharge is unsupported here. A
+    /// missing body, context or header is still ordinary network work.
+    fn current_floor_unsupported(
+        &self,
+        entry: &Entry,
+        w: &Witness,
+        work: &SessionRecovery,
+    ) -> Result<bool> {
+        let Some(header) = entry.skeleton.v2.as_ref() else {
+            return Ok(false);
+        };
+        let Some(context) = self.history_context(&header.pre_context)? else {
+            return Ok(false);
+        };
+        for at in &context.coordinates {
+            if self.current_coordinate(at)? {
+                continue;
+            }
+            if at.author == w.grant.sender
+                && at.seq >= work.lower
+                && at.seq <= work.head.root.leaves
+                && self
+                    .history_control_header(&at.author, at.seq)?
+                    .is_some_and(|header| header.entry_hash() == at.hash)
+            {
+                return Ok(true);
+            }
+            // A foreign author with no cut may simply be midway through
+            // ordinary source/effect publication. That is never terminal.
+            if at.author != w.grant.sender {
+                let Some(other) = self.witness(&at.author, wall())? else {
+                    continue;
+                };
+                if self.control_sources_complete(&other.grant.head.id(), at.seq)?
+                    && self.control_effects_complete(&other.grant.head.id(), at.seq)?
+                {
+                    continue;
+                }
+            }
+            if let Some((head, header)) = self.history_validated_header(&at.author, at.seq)? {
+                let binding = crate::log::history::TreeBinding {
+                    room: *self.channel(),
+                    author: at.author,
+                    scope: LogScope::Public,
+                };
+                if header.entry_hash() == at.hash
+                    && header
+                        .skeleton
+                        .v2
+                        .as_ref()
+                        .is_some_and(|v| v.kind.is_control())
+                    && self.history_head_committed(&head, binding)?
+                {
+                    return Ok(true);
+                }
+            }
+            if let Some(included) = self.history_included_header(&at.author, at.seq)? {
+                let binding = included.binding();
+                if binding.room == *self.channel()
+                    && binding.scope == LogScope::Public
+                    && self.history_head_committed(&included.head_id(), binding)?
+                    && included.header().entry().entry_hash() == at.hash
+                    && included
+                        .header()
+                        .entry()
+                        .skeleton
+                        .v2
+                        .as_ref()
+                        .is_some_and(|v| v.kind.is_control())
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// One native quantum. Returning locators never publishes a floor effect or
+    /// advances any ordinary source/effect/receipt prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_current_session_recovery(
+        &self,
+        author: Digest32,
+        membership: u64,
+        page_head: HeadTarget,
+        sources: &[GenerationSources],
+        missing: &[u64],
+        unavailable: &[u64],
+        now: Ms,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(w) = self.witness(&author, now)? else {
+            return Ok(None);
+        };
+        if page_head.binding != w.grant.head.binding
+            || page_head.tail_epoch != w.grant.epoch
+            || !self.history_head_committed(&page_head.id(), page_head.binding)?
+            || sources.len() > crate::node::sessionstream::PAGE_RECORDS
+            || sources.iter().any(|source| {
+                source.first == 0
+                    || [&source.own, &source.recipient]
+                        .into_iter()
+                        .chain(source.package.as_ref())
+                        .any(|at| {
+                            at.author != author || at.seq == 0 || at.seq > page_head.root.leaves
+                        })
+            })
+        {
+            return Ok(None);
+        }
+        // The statement can name an authenticated prefix without that exact
+        // head having its own local commitment row. Persist the independently
+        // committed endpoint, never invent a commitment for that prefix.
+        // Equal control count AND frontier restrict this to a content-only
+        // extension; the witness still supplies all permission boundaries.
+        let Some(endpoint) = self.target(&author)? else {
+            return Ok(None);
+        };
+        let endpoint = endpoint.target();
+        if endpoint.binding != w.grant.head.binding
+            || endpoint.tail_epoch != w.grant.epoch
+            || endpoint.root.leaves < w.grant.head.root.leaves
+            || endpoint.root.leaves < page_head.root.leaves
+            || endpoint.root.controls != w.grant.head.root.controls
+            || endpoint.root.frontier != w.grant.head.root.frontier
+            || !self.history_head_committed(&endpoint.id(), endpoint.binding)?
+        {
+            return Ok(None);
+        }
+        let Some(latest) = self.current_session_generation(&author, &w.grant.recipient, now)?
+        else {
+            return Ok(None);
+        };
+        let old = SessionRecovery::load(self, &w)?.filter(|work| work.membership == membership);
+        let mut selected = None;
+        for source in sources {
+            if old
+                .as_ref()
+                .is_some_and(|work| work.unavailable && work.source == *source)
+            {
+                continue;
+            }
+            if source.generation < latest.1
+                && !unavailable.contains(&source.generation)
+                && (missing.contains(&source.generation)
+                    || !self.current_session_continuity_complete(
+                        &author,
+                        &w.grant.recipient,
+                        w.grant.epoch,
+                        source.generation,
+                        membership,
+                        now,
+                    )?)
+            {
+                selected = Some(source);
+                break;
+            }
+        }
+        // A later current page must not overwrite an earlier key still owed.
+        let mut work = match old {
+            Some(work)
+                if !work.unavailable
+                    && (!work.ready
+                        || (missing.contains(&work.source.generation)
+                            && !unavailable.contains(&work.source.generation))
+                        || selected
+                            .is_some_and(|source| source.generation == work.source.generation)) =>
+            {
+                work
+            }
+            previous => {
+                let Some(source) = selected else {
+                    return Ok(None);
+                };
+                let floor_start = source.first.min(source.own.seq).min(source.recipient.seq);
+                let lower = source
+                    .package
+                    .as_ref()
+                    .map_or(floor_start, |package| floor_start.min(package.seq));
+                let mut next = SessionRecovery {
+                    grant: w.grant.grant.hash,
+                    floor: w.grant.floor,
+                    membership,
+                    head: endpoint,
+                    source: source.clone(),
+                    lower_generation: source.generation,
+                    lower,
+                    checked: lower.saturating_sub(1),
+                    pending: None,
+                    ready: false,
+                    unavailable: false,
+                };
+                if let Some(previous) = previous.filter(|previous| {
+                    previous.ready
+                        && previous.lower <= lower
+                        && previous.head.root.controls == next.head.root.controls
+                        && previous.head.root.frontier == next.head.root.frontier
+                }) {
+                    // Changing the needed package does not discard an already
+                    // proved superset of this generation's floor population.
+                    next.lower_generation = previous.lower_generation;
+                    next.lower = previous.lower;
+                    next.checked = previous.checked;
+                    next.ready = true;
+                }
+                next
+            }
+        };
+        // Same accepted branch: retain completed work, extend only the new
+        // control suffix. A fresh ask nonce or refreshed proof is not a reset.
+        if endpoint.root.leaves > work.head.root.leaves {
+            work.head = endpoint;
+            work.ready = false;
+        }
+        let lo = work.lower;
+        let hi = work.head.root.leaves;
+        if self
+            .controls_covered_from(&author, lo)?
+            .is_none_or(|end| end < hi)
+        {
+            return Ok(Some(work.bytes()));
+        }
+        for _ in 0..64 {
+            let next = self.history_next_control_from(&author, work.checked.saturating_add(1))?;
+            let Some(seq) = next.filter(|seq| *seq <= hi) else {
+                work.checked = hi;
+                work.pending = None;
+                work.ready = true;
+                break;
+            };
+            let header = self
+                .history_control_header(&author, seq)?
+                .ok_or_else(invalid)?;
+            if header
+                .skeleton
+                .v2
+                .as_ref()
+                .is_some_and(|v| v.kind == SignedEntryKind::SessionFloor)
+            {
+                let at = EntryReference {
+                    author,
+                    seq,
+                    hash: header.entry_hash(),
+                };
+                let original = self.history_validated_header(&author, seq)?;
+                let entry = self.history_entry(&at.hash)?;
+                let indexed = super::session_projection::floor_index::source_at(
+                    self.transaction(),
+                    self.sek(),
+                    self.channel(),
+                    &author,
+                    seq,
+                )?;
+                let branch = match &original {
+                    Some((head, _)) => self.history_head_committed(head, w.grant.head.binding)?,
+                    None => false,
+                };
+                if indexed != Some(at.hash) {
+                    work.unavailable = match entry.as_ref().filter(|entry| entry.payload.is_some())
+                    {
+                        Some(entry) => self.current_floor_unsupported(entry, &w, &work)?,
+                        None => false,
+                    };
+                    work.pending = (!work.unavailable).then_some(at);
+                    work.ready = false;
+                    break;
+                }
+                if !branch
+                    || original
+                        .as_ref()
+                        .is_none_or(|(_, entry)| entry.entry_hash() != at.hash)
+                    || entry.as_ref().is_none_or(|entry| {
+                        entry
+                            .payload
+                            .as_deref()
+                            .and_then(super::session_floor::Floor::read)
+                            .is_none()
+                    })
+                {
+                    // An indexed but unsupported original is a decided local
+                    // inability to use this shortcut, not more runnable work.
+                    work.unavailable = true;
+                    work.ready = false;
+                    work.pending = None;
+                    break;
+                }
+            }
+            work.pending = None;
+            work.checked = seq;
+        }
+        if work.ready {
+            let own = self.current_original_floor(
+                &w,
+                &(author, author, w.grant.epoch, work.source.generation),
+            )?;
+            let target = self.current_original_floor(
+                &w,
+                &(
+                    author,
+                    w.grant.recipient,
+                    w.grant.epoch,
+                    work.source.generation,
+                ),
+            )?;
+            let missing = if own.is_none() {
+                Some(work.source.own.clone())
+            } else if target.is_none() {
+                Some(work.source.recipient.clone())
+            } else {
+                None
+            };
+            if let Some(at) = missing {
+                work.unavailable = super::session_projection::floor_index::source_at(
+                    self.transaction(),
+                    self.sek(),
+                    self.channel(),
+                    &author,
+                    at.seq,
+                )? == Some(at.hash);
+                work.pending = (!work.unavailable).then_some(at);
+                // A new package target does not revoke a previously proved
+                // population below it; target entitlement remains separate.
+                if !work.unavailable {
+                    work.ready = false;
+                }
+            } else {
+                work.unavailable = own
+                    .is_none_or(|((_, _, first), _, _)| first != work.source.first)
+                    || target.is_none_or(|((member, _, _), _, _)| member != membership);
+            }
+            if work.unavailable && work.lower_generation == work.source.generation {
+                // This was the lower-bound witness itself, not a later
+                // package target inside an independently proved superset.
+                work.ready = false;
+            }
+        }
+        if work.ready {
+            if let Some(package) = &work.source.package {
+                if let Some(entry) = self
+                    .history_entry(&package.hash)?
+                    .filter(|entry| entry.payload.is_some())
+                {
+                    work.unavailable |= self.current_floor_unsupported(&entry, &w, &work)?;
+                }
+            } else if missing.contains(&work.source.generation) {
+                work.unavailable = true;
+            }
+        }
+        Ok(Some(work.bytes()))
+    }
+
+    pub(crate) fn current_session_recovery_hint(&self, entry: &Entry, w: &Witness) -> Result<bool> {
+        let Some(work) = SessionRecovery::load(self, w)?.filter(|work| !work.unavailable) else {
+            return Ok(false);
+        };
+        let hash = entry.entry_hash();
+        let selected = work.floors().chain(work.source.package.clone()).any(|at| {
+            at.author == entry.skeleton.author_id && at.seq == entry.skeleton.seq && at.hash == hash
+        });
+        Ok(selected)
+    }
+
     /// Revalidate one previously held generation against its original floor
     /// and this reader's live current access. A signed Current page can record
     /// this binding, but cannot supply a missing receiver or an inferred floor.
@@ -835,56 +1881,27 @@ impl Read<'_> {
         release: Digest32,
         now: Ms,
     ) -> Result<Option<(crate::node::drive::SessionFloorBoundary, Digest32)>> {
-        if !self.current_session_evidence(&header.author_id, recipient, now)? {
+        if !self.current_session_continuity_complete(
+            &header.author_id,
+            recipient,
+            header.epoch,
+            header.chain_id,
+            membership,
+            now,
+        )? {
             return Ok(None);
         }
         let Some(w) = self.witness(&header.author_id, now)? else {
             return Ok(None);
         };
         let key = (header.author_id, *recipient, header.epoch, header.chain_id);
-        let Some((boundary, seq, hash)) = super::session_projection::floor_index::original_floor(
-            self.transaction(),
-            self.sek(),
-            self.channel(),
-            &key,
-        )?
-        else {
+        let Some(boundary) = self.current_session_authorized_floor(&key, membership, now)? else {
             return Ok(None);
         };
-        if seq > w.grant.head.root.leaves
-            || boundary.0 != membership
-            || header.iteration < boundary.1
-        {
-            return Ok(None);
-        }
-        let Some((head, original)) = self.history_validated_header(&header.author_id, seq)? else {
+        let Some((_, _, hash)) = self.current_original_floor(&w, &key)? else {
             return Ok(None);
         };
-        if original.entry_hash() != hash
-            || original.skeleton.author_id != header.author_id
-            || original.skeleton.seq != seq
-            || original.skeleton.epoch != header.epoch
-            || original.skeleton.v2.as_ref().is_none_or(|v| {
-                v.kind != SignedEntryKind::SessionFloor || v.scope != LogScope::Public
-            })
-            || !self.history_head_committed(&head, w.grant.head.binding)?
-        {
-            return Ok(None);
-        }
-        let Some(original) = self.history_entry(&hash)? else {
-            return Ok(None);
-        };
-        let Some(floor) = original
-            .payload
-            .as_deref()
-            .and_then(super::session_floor::Floor::read)
-        else {
-            return Ok(None);
-        };
-        if (floor.author, floor.recipient, floor.epoch, floor.generation) != key
-            || floor.room != *self.channel()
-            || (floor.membership, floor.iteration, floor.first_seq) != boundary
-        {
+        if header.iteration < boundary.1 {
             return Ok(None);
         }
         let binding = sha256_concat(&[
@@ -1101,6 +2118,10 @@ impl Read<'_> {
             // also requires this peer's recipient-filtered body listing;
             // native admission and installation still check the recipient.
             sources.extend(w.session_package.as_ref().map(|at| at.seq));
+            if let Some(work) = SessionRecovery::load(self, &w)?.filter(|work| !work.unavailable) {
+                sources.extend(work.floors().map(|at| at.seq));
+                sources.extend(work.source.package.as_ref().map(|at| at.seq));
+            }
         }
         let package = w.controls.iter().find_map(|(at, kind)| {
             (*kind == SignedEntryKind::KeyPackage
@@ -1134,9 +2155,109 @@ impl Read<'_> {
         let Some(w) = self.witness(&coordinate.author, wall())? else {
             return Ok(false);
         };
-        Ok(w.controls.iter().any(|(at, kind)| {
+        if w.controls.iter().any(|(at, kind)| {
             at == coordinate && kind.is_control() && *kind != SignedEntryKind::Termination
-        }))
+        }) {
+            return Ok(true);
+        }
+        let Some(work) = SessionRecovery::load(self, &w)?.filter(|work| !work.unavailable) else {
+            return Ok(false);
+        };
+        // At most one own predecessor per exact signed original, just as
+        // in the bounded sender statement. Never follow a predecessor's
+        // context recursively or classify administrative authority here.
+        let mut predecessor = false;
+        if coordinate.seq < work.lower {
+            for source in [&work.source.own, &work.source.recipient]
+                .into_iter()
+                .chain(work.source.package.as_ref())
+            {
+                if coordinate.seq >= source.seq || source.seq > work.head.root.leaves {
+                    continue;
+                }
+                let Some(included) = self.history_included_header(&source.author, source.seq)?
+                else {
+                    continue;
+                };
+                let entry = included.header().entry();
+                let Some(header) = entry.skeleton.v2.as_ref() else {
+                    continue;
+                };
+                let package = work.source.package.as_ref() == Some(source);
+                if entry.entry_hash() != source.hash
+                    || entry.skeleton.epoch != w.grant.epoch
+                    || header.scope != LogScope::Public
+                    || header.kind
+                        != if package {
+                            SignedEntryKind::KeyPackage
+                        } else {
+                            SignedEntryKind::SessionFloor
+                        }
+                    || header.recipient != package.then_some(w.grant.recipient)
+                    || !self.history_head_committed(&included.head_id(), w.grant.head.binding)?
+                {
+                    continue;
+                }
+                let Some(context) = self.history_context(&header.pre_context)? else {
+                    continue;
+                };
+                if context.hash() == header.pre_context
+                    && context.room == *self.channel()
+                    && context.scope == LogScope::Public
+                    && context
+                        .coordinates
+                        .iter()
+                        .find(|at| at.author == source.author)
+                        == Some(coordinate)
+                {
+                    predecessor = true;
+                    break;
+                }
+            }
+        }
+        // No other coordinate outside the operation's exact interval is
+        // classified; bodies and governing controls remain ordinary work.
+        if (!predecessor && coordinate.seq < work.lower) || coordinate.seq > work.head.root.leaves {
+            return Ok(false);
+        }
+        let included = self.history_included_header(&coordinate.author, coordinate.seq)?;
+        if let Some(included) = included {
+            if self.history_head_committed(&included.head_id(), w.grant.head.binding)? {
+                let entry = included.header().entry();
+                if entry.entry_hash() == coordinate.hash
+                    && entry.skeleton.v2.as_ref().is_some_and(|v| {
+                        matches!(
+                            v.kind,
+                            SignedEntryKind::SessionFloor
+                                | SignedEntryKind::PrivateSupport
+                                | SignedEntryKind::KeyPackage
+                        )
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        if predecessor
+            || self
+                .controls_covered_from(&coordinate.author, coordinate.seq)?
+                .is_none()
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .history_control_header(&coordinate.author, coordinate.seq)?
+            .is_some_and(|entry| {
+                entry.entry_hash() == coordinate.hash
+                    && entry.skeleton.v2.as_ref().is_some_and(|v| {
+                        matches!(
+                            v.kind,
+                            SignedEntryKind::SessionFloor
+                                | SignedEntryKind::PrivateSupport
+                                | SignedEntryKind::KeyPackage
+                        )
+                    })
+            }))
     }
 
     pub(crate) fn current_reference(&self, hash: &Digest32) -> Result<Option<EntryReference>> {
@@ -1230,18 +2351,19 @@ impl Read<'_> {
             v2.kind,
             SignedEntryKind::SessionFloor | SignedEntryKind::PrivateSupport
         ) {
-            let exact = w.session.as_ref().is_some_and(|session| {
-                let at = EntryReference {
-                    author: s.author_id,
-                    seq: s.seq,
-                    hash: entry.entry_hash(),
-                };
-                match v2.kind {
-                    SignedEntryKind::PrivateSupport => session.support == at,
-                    SignedEntryKind::SessionFloor => session.floors.contains(&at),
-                    _ => false,
-                }
-            });
+            let exact = self.current_session_recovery_hint(entry, &w)?
+                || w.session.as_ref().is_some_and(|session| {
+                    let at = EntryReference {
+                        author: s.author_id,
+                        seq: s.seq,
+                        hash: entry.entry_hash(),
+                    };
+                    match v2.kind {
+                        SignedEntryKind::PrivateSupport => session.support == at,
+                        SignedEntryKind::SessionFloor => session.floors.contains(&at),
+                        _ => false,
+                    }
+                });
             return Ok(exact.then_some(w));
         }
         let initial = v2.kind == SignedEntryKind::KeyPackage
@@ -1250,12 +2372,18 @@ impl Read<'_> {
         let rotating = v2.kind == SignedEntryKind::Content
             && s.seq < g.grant.seq
             && w.rotation.as_ref().is_some_and(|cut| s.seq > cut.seq);
+        let recovery_package = v2.kind == SignedEntryKind::KeyPackage
+            && self
+                .current_session_recovery_expected(entry, now)?
+                .is_some();
         let session_package = v2.kind == SignedEntryKind::KeyPackage
-            && w.session_package.as_ref().is_some_and(|at| {
-                at.author == s.author_id && at.seq == s.seq && at.hash == entry.entry_hash()
-            });
+            && (recovery_package
+                || w.session_package.as_ref().is_some_and(|at| {
+                    at.author == s.author_id && at.seq == s.seq && at.hash == entry.entry_hash()
+                }));
         if !initial
-            && ((!rotating && s.seq <= g.grant.seq) || (!session_package && s.seq < w.first_live))
+            && ((!rotating && !recovery_package && s.seq <= g.grant.seq)
+                || (!session_package && s.seq < w.first_live))
         {
             return Ok(None);
         }
@@ -1265,7 +2393,7 @@ impl Read<'_> {
         if pre.room != s.channel_id || pre.scope != v2.scope || pre.hash() != v2.pre_context {
             return Err(invalid());
         }
-        if !initial {
+        if !initial && !recovery_package {
             let Some(own) = pre.coordinates.iter().find(|r| r.author == g.sender) else {
                 return Ok(None);
             };
@@ -1341,17 +2469,19 @@ impl Read<'_> {
         {
             return Ok(false);
         }
+        let recovery_hint = self.current_session_recovery_hint(entry, &w)?;
         if entry.skeleton.v2.as_ref().is_some_and(|v| {
             matches!(
                 v.kind,
                 SignedEntryKind::SessionFloor | SignedEntryKind::PrivateSupport
             ) || (v.kind == SignedEntryKind::KeyPackage
                 && v.recipient == Some(w.grant.recipient)
-                && w.session_package.as_ref().is_some_and(|at| {
-                    at.author == entry.skeleton.author_id
-                        && at.seq == entry.skeleton.seq
-                        && at.hash == entry.entry_hash()
-                }))
+                && (recovery_hint
+                    || w.session_package.as_ref().is_some_and(|at| {
+                        at.author == entry.skeleton.author_id
+                            && at.seq == entry.skeleton.seq
+                            && at.hash == entry.entry_hash()
+                    })))
         }) {
             return Ok(prefix.leaves < w.grant.head.root.leaves);
         }
@@ -1454,6 +2584,19 @@ pub(super) fn wall() -> Ms {
 }
 
 impl ChannelState {
+    pub(crate) fn current_session_recovery_owed(&self, store: &Store) -> Result<bool> {
+        let read = self.history_read(store)?;
+        for author in self.authors.keys() {
+            if read
+                .current_session_recovery_step(store, author, wall())?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn retire_settled_access(&mut self, store: &Store, now: Ms) -> Result<bool> {
         let key = basis_key(&self.channel_id);
         let Some(basis) = store.get_meta_prefix::<32>(&key)? else {

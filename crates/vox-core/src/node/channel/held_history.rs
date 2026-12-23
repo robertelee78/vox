@@ -160,6 +160,9 @@ pub(crate) struct HeldAuthor {
     /// Scheduling hints only. Admission verifies the original and live witness again.
     #[cfg(feature = "authority-candidate")]
     pub(crate) session_sources: Vec<u64>,
+    /// Separate control-only operation; never widens the body/archive window.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) session_controls: Option<(u64, u64, u64)>,
     #[cfg(feature = "authority-candidate")]
     parked_before: Option<u64>,
     #[cfg(feature = "authority-candidate")]
@@ -595,6 +598,13 @@ impl ChannelState {
             (row.adopted_through, row.current_package) =
                 read.current_window(&author, &mut row.session_sources)?;
             row.parked_before = read.parked_before(&author)?;
+            row.session_controls = read
+                .current_session_recovery_range(&author, super::current::wall())?
+                .map(|(lo, hi)| {
+                    read.controls_covered_from(&author, lo)
+                        .map(|covered| (lo, hi, covered.unwrap_or(lo.saturating_sub(1))))
+                })
+                .transpose()?;
             row.held_through = read.history_held_through(&author).map_or(0, |(seq, _)| seq);
             row.suffix_covered = match row.adopted_through.and_then(|cut| cut.checked_add(1)) {
                 Some(first) => read.controls_covered_from(&author, first)?,
@@ -611,6 +621,7 @@ impl ChannelState {
                 row.parked_before = None;
                 row.adopted_through = None;
                 row.session_sources.clear();
+                row.session_controls = None;
                 row.suffix_covered = None;
             }
         }

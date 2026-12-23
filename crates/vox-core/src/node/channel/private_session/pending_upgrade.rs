@@ -35,6 +35,15 @@ enum Work {
         wire: Vec<u8>,
         authority: Option<TrustNonce>,
     },
+    #[cfg(feature = "authority-candidate")]
+    CurrentSources {
+        author: Digest32,
+        membership: u64,
+        head: crate::log::history::HeadTarget,
+        sources: Vec<crate::node::sessionstream::current::GenerationSources>,
+        authority: TrustNonce,
+        restart_unavailable: bool,
+    },
     Check {
         wire: Vec<u8>,
         preview: bool,
@@ -158,6 +167,12 @@ pub(crate) struct PendingUpgrade {
     incarnation: Option<Digest32>,
     wait: Option<UpgradeWait>,
     gap_changed: bool,
+    #[cfg(feature = "authority-candidate")]
+    current_sources_changed: bool,
+    #[cfg(feature = "authority-candidate")]
+    current_sources_restart: bool,
+    #[cfg(feature = "authority-candidate")]
+    current_sources_unavailable: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -176,6 +191,12 @@ pub(crate) struct Saved {
     pub(crate) session_rendered: usize,
     pub(crate) preview: Option<Option<SessionRow>>,
     pub(crate) checked_wire: Option<Vec<u8>>,
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) current_sources: bool,
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) current_sources_changed: bool,
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) current_source_unavailable: Option<u64>,
     checked_record: Option<CheckedRecord>,
     checked_invalid: bool,
     checked_unknown: bool,
@@ -248,6 +269,33 @@ impl ChannelState {
             &self.channel_id,
         )?
         .1;
+        #[cfg(feature = "authority-candidate")]
+        if self.private_sessions.floor_replay_done {
+            let read = self.history_read(store)?;
+            for author in self.authors.keys() {
+                if let Some((head, source, membership)) =
+                    read.current_session_recovery_step(store, author, now)?
+                {
+                    let authority = store.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                        crate::node::trust::TRUST_META_KEY,
+                    )?;
+                    return Ok(Preparation::Work(self.prepare_private_component(
+                        store,
+                        owner,
+                        now,
+                        finish_initial,
+                        Work::CurrentSources {
+                            author: *author,
+                            membership,
+                            head,
+                            sources: vec![source],
+                            authority,
+                            restart_unavailable: true,
+                        },
+                    )?));
+                }
+            }
+        }
         let work = if self.private_sessions.restoring {
             Work::Restore
         } else if self.private_sessions.controls_import {
@@ -533,6 +581,12 @@ impl ChannelState {
             incarnation: None,
             wait: None,
             gap_changed: false,
+            #[cfg(feature = "authority-candidate")]
+            current_sources_changed: false,
+            #[cfg(feature = "authority-candidate")]
+            current_sources_restart: false,
+            #[cfg(feature = "authority-candidate")]
+            current_sources_unavailable: None,
         }))
     }
 
@@ -613,6 +667,16 @@ impl ChannelState {
         if let Some(incarnation) = pending.incarnation {
             self.private_sessions.incarnation = Some(incarnation);
         }
+        #[cfg(feature = "authority-candidate")]
+        if pending.current_sources_unavailable.is_some() {
+            self.set_aside.push(
+                "An older Session generation cannot be recovered from the available original controls.".into(),
+            );
+        }
+        #[cfg(feature = "authority-candidate")]
+        if pending.current_sources_restart {
+            self.reset_private_pulls();
+        }
         self.publish_private_tip();
         for (hash, error) in pending.invalid {
             if !self.private_sessions.invalid_noted {
@@ -665,8 +729,9 @@ impl PendingUpgrade {
         check: impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
     ) -> CompletedUpgrade {
         let sek = self.sek.clone();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            sek.with(|sek| {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sek.with(|sek| {
                 if let Some(input) = self.drive_input.take() {
                     self.drive = DriveState::from_state(&input)?;
                 }
@@ -706,6 +771,186 @@ impl PendingUpgrade {
                     Work::Receive { wire, authority } => {
                         let hash = self.receive(store, sek, &wire, authority)?;
                         (SessionAdvance::Advanced, Some(hash))
+                    }
+                    #[cfg(feature = "authority-candidate")]
+                    Work::CurrentSources {
+                        author,
+                        membership,
+                        head,
+                        sources,
+                        authority,
+                        restart_unavailable,
+                    } => {
+                        let read = self.index.read(store, sek, &self.room)?;
+                        let now = crate::time::Ms(self.now);
+                        let grant = read.current_grant(&author, now)?;
+                        let mut missing: Vec<_> = sources
+                            .iter()
+                            .filter(|source| {
+                                !self
+                                    .drive
+                                    .receivers
+                                    .contains_key(&(author, source.generation))
+                            })
+                            .map(|source| source.generation)
+                            .collect();
+                        if let Some(generation) =
+                            read.current_session_recovery_generation(&author, now)?
+                        {
+                            if !self.drive.receivers.contains_key(&(author, generation))
+                                && !missing.contains(&generation)
+                            {
+                                missing.push(generation);
+                            }
+                        }
+                        let mut unavailable = Vec::new();
+                        if let floor_index::Step::Done(range) = floor_index::continuity_prepared(
+                            store, sek, &self.room, &author, &self.me, membership,
+                        )? {
+                            for generation in &missing {
+                                if read.current_session_continuity_complete(
+                                    &author,
+                                    &self.me,
+                                    self.epoch,
+                                    *generation,
+                                    membership,
+                                    now,
+                                )? && !range.is_some_and(|(lo, hi)| {
+                                    lo <= (self.epoch, *generation)
+                                        && (self.epoch, *generation) <= hi
+                                }) {
+                                    unavailable.push(*generation);
+                                }
+                            }
+                        }
+                        let mut preparation_advanced = false;
+                        if let Some(mut bytes) = read.prepare_current_session_recovery(
+                            author,
+                            membership,
+                            head,
+                            &sources,
+                            &missing,
+                            &unavailable,
+                            now,
+                        )? {
+                            let key = super::super::current::session_recovery_slot(&author);
+                            let old = read.fence_record(&key, 256 * 1024)?;
+                            drop(read);
+                            if super::super::current::session_recovery_ready(&bytes)? {
+                                let generation =
+                                    super::super::current::session_recovery_generation(&bytes)?;
+                                let read = self.index.read(store, sek, &self.room)?;
+                                let exact = read.current_session_authorized_floor(
+                                    &(author, self.me, self.epoch, generation), membership, now,
+                                )?;
+                                drop(read);
+                                let authorized = match exact {
+                                    Some(floor) => floor_index::Step::Done(Some(floor)),
+                                    None => floor_index::authorized_floor_progress(
+                                        store, sek, &self.room, self.root, self.now,
+                                        &(author, self.me, self.epoch, generation),
+                                        membership, true, true,
+                                    )?,
+                                };
+                                match authorized {
+                                    floor_index::Step::Done(Some(_)) => {}
+                                    floor_index::Step::Done(None) => {
+                                        bytes =
+                                            super::super::current::unsupported_session_recovery(
+                                                &bytes,
+                                            )?;
+                                    }
+                                    floor_index::Step::Unfinished => {
+                                        bytes =
+                                            super::super::current::defer_session_recovery(&bytes)?;
+                                        preparation_advanced = true;
+                                    }
+                                    // Missing native facts or a changed basis are not
+                                    // a denial. Retain the complete population; the
+                                    // exact authority gate keeps keys/records blocked.
+                                    floor_index::Step::Missing => {}
+                                }
+                                match floor_index::continuity_progress(
+                                    store, sek, &self.room, &author, &self.me, membership,
+                                )? {
+                                    floor_index::Step::Done(_) => {}
+                                    floor_index::Step::Unfinished => {
+                                        bytes =
+                                            super::super::current::defer_session_recovery(&bytes)?;
+                                        preparation_advanced = true;
+                                    }
+                                    // Missing native facts or a changed basis are not
+                                    // a denial. Retain the complete population; the
+                                    // exact authority gate keeps keys/records blocked.
+                                    floor_index::Step::Missing => {}
+                                }
+                            }
+                            let changed = old.as_deref().is_none_or(|old| old != bytes.as_slice());
+                            let completed = super::super::current::session_recovery_ready(&bytes)?
+                                && !old
+                                    .as_deref()
+                                    .map(|bytes| {
+                                        super::super::current::session_recovery_ready(bytes)
+                                    })
+                                    .transpose()?
+                                    .unwrap_or(false);
+                            let target_generation =
+                                super::super::current::session_recovery_generation(&bytes)?;
+                            let unavailable = super::super::current::session_recovery_unavailable(
+                                &bytes,
+                            )? && !old
+                                .as_deref()
+                                .map(|bytes| -> Result<bool> {
+                                    Ok(super::super::current::session_recovery_unavailable(bytes)?
+                                        && super::super::current::session_recovery_generation(
+                                            bytes,
+                                        )? == target_generation)
+                                })
+                                .transpose()?
+                                .unwrap_or(false);
+                            if changed {
+                                let mut batch = store.batch()?;
+                                batch.derived();
+                                check(&batch)?;
+                                governance::check_removal_generation_in(
+                                    &batch,
+                                    sek,
+                                    &self.room,
+                                    self.removal_generation,
+                                )?;
+                                if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                                    crate::node::trust::TRUST_META_KEY,
+                                )? != authority
+                                    || self
+                                        .index
+                                        .view(Transaction::Batch(&batch), sek, &self.room)?
+                                        .current_grant(&author, now)?
+                                        != grant
+                                {
+                                    return Err(Error::StreamRefused(TRUST_CHANGED));
+                                }
+                                let mut write = self.index.write(&mut batch, sek, &self.room)?;
+                                write.fence_replace(key, Some(&bytes))?;
+                                write.seal()?;
+                                batch.touch_history(&self.room, author, None);
+                                batch.commit()?;
+                                self.index.committed();
+                                self.entries_changed = true;
+                                self.current_sources_changed = true;
+                                self.current_sources_restart = (unavailable && restart_unavailable)
+                                    || (completed && missing.is_empty());
+                                self.current_sources_unavailable =
+                                    unavailable.then_some(target_generation);
+                            }
+                        }
+                        (
+                            if self.current_sources_changed || preparation_advanced {
+                                SessionAdvance::Advanced
+                            } else {
+                                SessionAdvance::Waiting
+                            },
+                            None,
+                        )
                     }
                     Work::Check {
                         wire,
@@ -943,6 +1188,12 @@ impl PendingUpgrade {
                     received,
                     preview,
                     checked_wire,
+                    #[cfg(feature = "authority-candidate")]
+                    current_sources: true,
+                    #[cfg(feature = "authority-candidate")]
+                    current_sources_changed: self.current_sources_changed,
+                    #[cfg(feature = "authority-candidate")]
+                    current_source_unavailable: self.current_sources_unavailable,
                     checked_record,
                     checked_invalid,
                     checked_unknown,
@@ -956,11 +1207,11 @@ impl PendingUpgrade {
                     session_rendered: self.news.len(),
                 })
             })
-        }))
-        .unwrap_or_else(|_| {
-            self.receive_persisting = true;
-            Err(Error::Profile("private upgrade worker stopped"))
-        });
+            }))
+            .unwrap_or_else(|_| {
+                self.receive_persisting = true;
+                Err(Error::Profile("private upgrade worker stopped"))
+            });
         CompletedUpgrade {
             pending: self,
             result,
@@ -2058,6 +2309,43 @@ impl ChannelState {
                     || self.current_session_controls_ready(store)?))
         })();
         self.prepare_private_component(store, owner, now, false, Work::ScheduleReplay { replay })
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_pending_current_sources(
+        &mut self,
+        store: &Arc<Store>,
+        owner: Arc<()>,
+        author: Digest32,
+        view: &crate::node::sessionstream::current::View,
+        authority: TrustNonce,
+        unavailable: &[u64],
+        now: crate::time::Ms,
+    ) -> Result<Box<PendingUpgrade>> {
+        self.prepare_private_component(
+            store,
+            owner,
+            now,
+            false,
+            Work::CurrentSources {
+                author,
+                membership: view.membership,
+                head: view
+                    .head
+                    .as_deref()
+                    .copied()
+                    .ok_or(Error::StreamRefused("current Session source head missing"))?,
+                sources: view
+                    .sources
+                    .iter()
+                    .filter(|source| !unavailable.contains(&source.generation))
+                    .cloned()
+                    .collect(),
+                authority,
+                restart_unavailable: false,
+            },
+        )
     }
 
     /// Use authorize-only for every live page record before applying its first record;

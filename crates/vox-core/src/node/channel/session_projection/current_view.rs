@@ -27,6 +27,7 @@ const DECIDED: u8 = 6;
 // Point-only locators sit beyond the page walk's terminal DECIDED run.
 const PACKAGE: u8 = 7;
 const RETAINED_FLOOR: u8 = 8;
+const GENERATION_PACKAGE: u8 = 9;
 
 fn retained_floor_key(key: &crate::node::drive::SessionFloorKey) -> Key {
     let scope = crate::hash::sha256_concat(&[
@@ -114,11 +115,20 @@ pub(in crate::node::channel) fn released_package(
     let key = key(PACKAGE, &recipient, 0);
     let mut encoded = crate::cbor::Encoder::new();
     encoded.array(2).uint(entry.skeleton.seq).uint(generation);
+    let encoded = encoded.finish();
     if let Some(id) = index.find(INDEX, &key)? {
-        index.replace_descriptor(id, &encoded.finish())?;
+        index.replace_descriptor(id, &encoded)?;
     } else {
-        let id = index.put_descriptor(&encoded.finish())?;
+        let id = index.put_descriptor(&encoded)?;
         index.set(INDEX, key, Some(id))?;
+    }
+    // Keep the latest release above, and the original release for each Drive
+    // generation. A later unrelated holder's withdrawal must not erase the
+    // only native transport an offline, continuously entitled reader can open.
+    let generation_key = self::key(GENERATION_PACKAGE, &recipient, generation);
+    if index.find(INDEX, &generation_key)?.is_none() {
+        let id = index.put_descriptor(&encoded)?;
+        index.set(INDEX, generation_key, Some(id))?;
     }
     index.seal()
 }
@@ -144,6 +154,33 @@ pub(in crate::node::channel) fn package(
     let value = (d.uint()?, d.uint()?);
     d.finish()?;
     Ok(Some(value))
+}
+
+/// Exact-generation lookup; absence is not permission to synthesize a release.
+pub(in crate::node::channel) fn generation_package(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    recipient: &Digest32,
+    generation: u64,
+) -> Result<Option<u64>> {
+    let Some(read) = Read::existing(snapshot, sek, room)? else {
+        return Ok(None);
+    };
+    let Some(id) = read.find(INDEX, &key(GENERATION_PACKAGE, recipient, generation))? else {
+        return Ok(None);
+    };
+    let bytes = read.descriptor(id)?;
+    let mut d = crate::cbor::Decoder::new(&bytes);
+    if d.array()? != 2 {
+        return Err(Error::MalformedAtRest("current Drive package locator"));
+    }
+    let seq = d.uint()?;
+    if d.uint()? != generation {
+        return Err(Error::MalformedAtRest("current Drive package generation"));
+    }
+    d.finish()?;
+    Ok(Some(seq))
 }
 
 /// A point-selected active opening and its exact metadata successors. Holding this

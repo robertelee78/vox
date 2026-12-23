@@ -7,6 +7,23 @@ use crate::node::prekeys::OneTimeReservation;
 pub(crate) use super::key_package_queue::{Pending as PendingPackage, Progress};
 pub(crate) type SessionSlot = Arc<std::sync::Mutex<Option<crate::pairwise::session::Session>>>;
 
+const EXCLUDED_SESSION_GENERATION: &str =
+    "private Session generation is outside current Drive continuity";
+
+#[cfg(feature = "authority-candidate")]
+fn terminal_open_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Cbor(_)
+            | Error::UnknownStructTag(_)
+            | Error::UnsupportedVersion { .. }
+            | Error::MalformedBundle(_)
+            | Error::InvalidKeyEncoding { .. }
+            | Error::InvalidSignatureEncoding
+            | Error::SizeLimitExceeded(_)
+    )
+}
+
 /// `VOX_MUTANT_MP10_KEYS=<boundary>` (ADR-053 MP-10, proofs only): switch one key boundary off
 /// at its own line so its act can show it is the only thing in the way. Says so once.
 #[cfg(feature = "test-knobs")]
@@ -77,6 +94,8 @@ pub(crate) enum Work {
     Attempt {
         locator: (Digest32, u64),
         skdm: Option<Box<Skdm>>,
+        #[cfg(feature = "authority-candidate")]
+        failure: Option<Digest32>,
     },
     Accept {
         skdm: Box<Skdm>,
@@ -114,6 +133,8 @@ pub(crate) enum Saved {
     Opened {
         locator: (Digest32, u64),
         skdm: Option<Box<Skdm>>,
+        #[cfg(feature = "authority-candidate")]
+        failure: Option<Digest32>,
     },
     Responded(
         std::result::Result<
@@ -167,6 +188,8 @@ enum Native {
         eligible: bool,
         #[cfg(feature = "authority-candidate")]
         current: Option<Box<super::current::Grant>>,
+        #[cfg(feature = "authority-candidate")]
+        recovery: Option<Digest32>,
     },
     Respond {
         initial: Box<crate::pairwise::InitialMessage>,
@@ -203,6 +226,8 @@ enum Native {
         receipt: Attempt,
         selected: Result<Option<Receiver>>,
         debt: Option<Ledger>,
+        #[cfg(feature = "authority-candidate")]
+        failure: Option<Digest32>,
     },
     Acknowledge {
         receipt: Attempt,
@@ -224,10 +249,14 @@ struct Receiver {
     current: Option<Box<super::current::Grant>>,
     #[cfg(feature = "authority-candidate")]
     current_after_grant: bool,
+    #[cfg(feature = "authority-candidate")]
+    current_recovered_drive: bool,
 }
 
 enum Delta {
     None,
+    #[cfg(feature = "authority-candidate")]
+    SessionUnavailable,
     Queue(key_package_queue::Queue),
     Receiver {
         slot: (Digest32, u64),
@@ -387,6 +416,9 @@ impl ChannelState {
         let Some(grant) = read.current_body(entry, now)? else {
             return Ok(None);
         };
+        if read.current_session_recovery_blocked(store, entry, now)? {
+            return Ok(None);
+        }
         // The one-time opening cannot distinguish Drive from chat in
         // advance. An advertised Session must be ready before opening a
         // later package, including one preceding its floor. The initial
@@ -499,54 +531,81 @@ impl ChannelState {
                 // it is never opened, so no prekey is spent on it and nothing installs.
                 #[cfg(feature = "authority-candidate")]
                 let mut current = None;
-                let eligible = if !pending.package.opens() {
-                    false
-                } else if self.own_history_behind() {
-                    // R4: while this node does not know whether it left, the package waits in
-                    // the log unopened. Opening spends its one-time prekey, and install would
-                    // wait and drop the opened key; install checks again. A Drive key cannot be
-                    // told apart before opening, so it waits with the rest.
-                    return Err(Error::Profile(governance::REFRESHING));
-                } else if key_boundary_off("package-open") {
-                    true
-                } else if self.is_member_removed(store, &pending.author)? {
-                    false
-                } else {
-                    match self.content_eligibility(store, &entry)? {
-                        governance::ContentEligibility::Eligible => {
-                            match self.recipient_body_eligibility(store, &self.me(), &entry)? {
-                                governance::ContentEligibility::Eligible => true,
-                                governance::ContentEligibility::Ineligible => false,
-                                governance::ContentEligibility::Refreshing => {
-                                    #[cfg(feature = "authority-candidate")]
-                                    {
-                                        current = self.current_package(store, &entry)?;
-                                        if current.is_some() {
-                                            true
-                                        } else {
-                                            return Err(Error::Profile(governance::REFRESHING));
+                #[cfg(feature = "authority-candidate")]
+                let recovery_excluded = self
+                    .history_read(store)?
+                    .current_session_recovery_excluded(
+                        store,
+                        &entry,
+                        crate::time::Ms(self.now_hint),
+                    )?;
+                #[cfg(not(feature = "authority-candidate"))]
+                let recovery_excluded = false;
+                #[cfg(feature = "authority-candidate")]
+                let recovery_unsupported = self
+                    .history_read(store)?
+                    .current_session_recovery_unsupported(&entry, crate::time::Ms(self.now_hint))?;
+                #[cfg(not(feature = "authority-candidate"))]
+                let recovery_unsupported = false;
+                let eligible =
+                    if recovery_excluded || recovery_unsupported || !pending.package.opens() {
+                        false
+                    } else if self.own_history_behind() {
+                        // R4: while this node does not know whether it left, the package waits in
+                        // the log unopened. Opening spends its one-time prekey, and install would
+                        // wait and drop the opened key; install checks again. A Drive key cannot be
+                        // told apart before opening, so it waits with the rest.
+                        return Err(Error::Profile(governance::REFRESHING));
+                    } else if key_boundary_off("package-open") {
+                        true
+                    } else if self.is_member_removed(store, &pending.author)? {
+                        false
+                    } else {
+                        match self.content_eligibility(store, &entry)? {
+                            governance::ContentEligibility::Eligible => {
+                                match self.recipient_body_eligibility(store, &self.me(), &entry)? {
+                                    governance::ContentEligibility::Eligible => true,
+                                    governance::ContentEligibility::Ineligible => false,
+                                    governance::ContentEligibility::Refreshing => {
+                                        #[cfg(feature = "authority-candidate")]
+                                        {
+                                            current = self.current_package(store, &entry)?;
+                                            if current.is_some() {
+                                                true
+                                            } else {
+                                                return Err(Error::Profile(governance::REFRESHING));
+                                            }
                                         }
+                                        #[cfg(not(feature = "authority-candidate"))]
+                                        return Err(Error::Profile(governance::REFRESHING));
                                     }
-                                    #[cfg(not(feature = "authority-candidate"))]
-                                    return Err(Error::Profile(governance::REFRESHING));
                                 }
                             }
-                        }
-                        governance::ContentEligibility::Ineligible => false,
-                        governance::ContentEligibility::Refreshing => {
-                            #[cfg(feature = "authority-candidate")]
-                            {
-                                current = self.current_package(store, &entry)?;
-                                if current.is_some() {
-                                    true
-                                } else {
-                                    return Err(Error::Profile(governance::REFRESHING));
+                            governance::ContentEligibility::Ineligible => false,
+                            governance::ContentEligibility::Refreshing => {
+                                #[cfg(feature = "authority-candidate")]
+                                {
+                                    current = self.current_package(store, &entry)?;
+                                    if current.is_some() {
+                                        true
+                                    } else {
+                                        return Err(Error::Profile(governance::REFRESHING));
+                                    }
                                 }
+                                #[cfg(not(feature = "authority-candidate"))]
+                                return Err(Error::Profile(governance::REFRESHING));
                             }
-                            #[cfg(not(feature = "authority-candidate"))]
-                            return Err(Error::Profile(governance::REFRESHING));
                         }
-                    }
+                    };
+                #[cfg(feature = "authority-candidate")]
+                let recovery = if eligible {
+                    self.history_read(store)?.current_session_recovery_opening(
+                        store,
+                        &entry,
+                        crate::time::Ms(self.now_hint),
+                    )?
+                } else {
+                    None
                 };
                 Native::Open {
                     pending,
@@ -556,6 +615,8 @@ impl ChannelState {
                     eligible,
                     #[cfg(feature = "authority-candidate")]
                     current,
+                    #[cfg(feature = "authority-candidate")]
+                    recovery,
                 }
             }
             Work::Respond {
@@ -615,8 +676,17 @@ impl ChannelState {
                 sealed,
                 key,
             },
-            Work::Attempt { locator, skdm } => self.package_install(store, Some(locator), skdm)?,
-            Work::Accept { skdm } => self.package_install(store, None, Some(skdm))?,
+            Work::Attempt {
+                locator,
+                skdm,
+                #[cfg(feature = "authority-candidate")]
+                failure,
+            } => {
+                #[cfg(not(feature = "authority-candidate"))]
+                let failure = None;
+                self.package_install(store, Some(locator), skdm, failure)?
+            }
+            Work::Accept { skdm } => self.package_install(store, None, Some(skdm), None)?,
             Work::Acknowledge(receipt) => {
                 let queue = receipt.locator.map(|_| self.key_packages.clone());
                 Native::Acknowledge { receipt, queue }
@@ -653,7 +723,32 @@ impl ChannelState {
         store: &Store,
         locator: Option<(Digest32, u64)>,
         skdm: Option<Box<Skdm>>,
+        _failure: Option<Digest32>,
     ) -> Result<Native> {
+        #[cfg(feature = "authority-candidate")]
+        let recovery_excluded = if skdm.is_none() {
+            if let Some((author, log)) = locator {
+                let sealed = store
+                    .get_segment(&self.channel_id, SegmentKind::LogDb, log)?
+                    .ok_or(Error::MalformedAtRest("key-package catalog body missing"))?;
+                let wire = open_segment(&self.sek, SegmentKind::LogDb, log, &sealed)?;
+                let entry = Entry::from_wire(&wire)?;
+                entry.skeleton.author_id == author
+                    && self
+                        .history_read(store)?
+                        .current_session_recovery_excluded(
+                            store,
+                            &entry,
+                            crate::time::Ms(self.now_hint),
+                        )?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(feature = "authority-candidate"))]
+        let recovery_excluded = false;
         let author = skdm.as_ref().map(|skdm| skdm.body.author_id);
         let drive = skdm
             .as_ref()
@@ -700,6 +795,8 @@ impl ChannelState {
             let mut current = None;
             #[cfg(feature = "authority-candidate")]
             let mut current_after_grant = false;
+            #[cfg(feature = "authority-candidate")]
+            let mut current_recovered_drive = false;
             if !key_boundary_off("package-open")
                 && self.is_member_removed(store, &skdm.body.author_id)?
             {
@@ -798,6 +895,29 @@ impl ChannelState {
                 #[cfg(feature = "authority-candidate")]
                 if let Some(grant) = &current {
                     current_after_grant = entry.skeleton.seq > grant.grant.seq;
+                    let read = self.history_read(store)?;
+                    if let Some((epoch, generation)) = read
+                        .current_session_recovery_target(&entry, crate::time::Ms(self.now_hint))?
+                    {
+                        if !drive || (skdm.body.epoch, skdm.body.chain_id) != (epoch, generation) {
+                            return Err(Error::StreamRefused(
+                                "recovered package is not the original Drive generation",
+                            ));
+                        }
+                    }
+                    if drive {
+                        let read = self.history_read(store)?;
+                        let now = crate::time::Ms(self.now_hint);
+                        if read.current_session_recovery_blocked(store, &entry, now)? {
+                            return Err(Error::Profile(governance::REFRESHING));
+                        }
+                        current_recovered_drive = read.current_session_recovery_package(
+                            &entry,
+                            skdm.body.chain_id,
+                            self.admission(&self.me()).0,
+                            now,
+                        )?;
+                    }
                 }
             }
             #[cfg(feature = "authority-candidate")]
@@ -813,17 +933,23 @@ impl ChannelState {
                         &grant.recipient,
                         crate::time::Ms(self.now_hint),
                     )?;
+                    current_recovered_drive &= generation != Some((body.epoch, body.chain_id));
                     let floor = session_projection::floor_index::floor(
                         read.transaction(),
                         &self.sek,
                         &self.channel_id,
                         &(grant.sender, grant.recipient, body.epoch, body.chain_id),
                     )?;
-                    if !current_after_grant
+                    // The original Drive release can predate a Read grant
+                    // reissued for an unrelated room-key rotation. Only the
+                    // exact recovered release has independent historical
+                    // floor/continuity proof; today's grant alone does not.
+                    if (!current_after_grant && !current_recovered_drive)
                         || grant.recipient != self.me()
                         || body.author_id != grant.sender
                         || body.epoch != grant.epoch
-                        || generation != Some((body.epoch, body.chain_id))
+                        || (generation != Some((body.epoch, body.chain_id))
+                            && !current_recovered_drive)
                         || !floor.is_some_and(|(m, iteration, _)| {
                             m == self.admission(&self.me()).0 && body.iteration >= iteration
                         })
@@ -876,6 +1002,8 @@ impl ChannelState {
                 current,
                 #[cfg(feature = "authority-candidate")]
                 current_after_grant,
+                #[cfg(feature = "authority-candidate")]
+                current_recovered_drive,
             }))
         })();
         let selected = match selected {
@@ -894,19 +1022,22 @@ impl ChannelState {
             receipt: Attempt {
                 locator,
                 accepted: None,
-                refusal: None,
+                refusal: recovery_excluded
+                    .then_some(Error::StreamRefused(EXCLUDED_SESSION_GENERATION)),
                 author,
                 drive,
                 fresh,
                 package_pending: self.key_packages.pending(),
                 floor_wait,
                 floor_baseline: floor_wait,
-                floor_resolved: false,
+                floor_resolved: recovery_excluded,
                 tombstoned,
                 probe,
             },
             selected,
             debt,
+            #[cfg(feature = "authority-candidate")]
+            failure: _failure,
         })
     }
 
@@ -942,14 +1073,42 @@ impl ChannelState {
         }
     }
 
-    pub(crate) fn finish_pending_package(&mut self, mut completed: Completed) -> Result<Saved> {
+    pub(crate) fn finish_pending_package(
+        &mut self,
+        store: &Store,
+        mut completed: Completed,
+    ) -> Result<Saved> {
+        #[cfg(not(feature = "authority-candidate"))]
+        let _ = store;
         if !completed.can_install(self, &completed.pending.owner) {
             return completed.result;
         }
         if completed.committed {
             self.entries.committed();
         }
+        if let Ok(Saved::Installed(attempt)) = &completed.result {
+            if attempt.floor_resolved
+                && matches!(
+                    attempt.refusal,
+                    Some(Error::StreamRefused(EXCLUDED_SESSION_GENERATION))
+                )
+            {
+                self.set_aside.push(
+                    "An older Session generation is unavailable under current Drive access.".into(),
+                );
+                self.reset_private_pulls();
+            }
+        }
         match completed.delta {
+            #[cfg(feature = "authority-candidate")]
+            Delta::SessionUnavailable => {
+                self.set_aside.push(
+                    "An older Session generation's original key package could not be opened."
+                        .into(),
+                );
+                self.reset_private_pulls();
+                self.publish_room_snapshot(store);
+            }
             Delta::Queue(queue) => self.key_packages = queue,
             Delta::Receiver {
                 slot,
@@ -1078,6 +1237,8 @@ impl Prepared {
                         eligible,
                         #[cfg(feature = "authority-candidate")]
                         current,
+                        #[cfg(feature = "authority-candidate")]
+                        recovery,
                     } => {
                         #[cfg(feature = "authority-candidate")]
                         if let Some(grant) = current.as_deref() {
@@ -1089,6 +1250,8 @@ impl Prepared {
                         }
                         poison = true;
                         let locator = (pending.author, pending.log_id);
+                        #[cfg(feature = "authority-candidate")]
+                        let mut failure = None;
                         let skdm = if !eligible {
                             None
                         } else {
@@ -1102,19 +1265,45 @@ impl Prepared {
                                         signer,
                                         now.get(),
                                     )? {
-                                        Ok(mut session) => pending
-                                            .package
-                                            .open(&mut session, now.get())
-                                            .ok()
-                                            .filter(|skdm| trusted.contains(&skdm.body.author_id))
-                                            .map(Box::new),
+                                        Ok(mut session) => {
+                                            match pending.package.open(&mut session, now.get()) {
+                                                Ok(skdm) => trusted
+                                                    .contains(&skdm.body.author_id)
+                                                    .then(|| Box::new(skdm)),
+                                                Err(_error) => {
+                                                    // A fresh one-shot session has no consumed
+                                                    // message state: authentication failure for
+                                                    // these fixed original bytes is terminal.
+                                                    #[cfg(feature = "authority-candidate")]
+                                                    if terminal_open_error(&_error)
+                                                        || matches!(_error, Error::SignatureInvalid)
+                                                    {
+                                                        failure = recovery;
+                                                    }
+                                                    None
+                                                }
+                                            }
+                                        }
+                                        // A missing prekey, declined hello or changing local
+                                        // state is not evidence that this original is terminal.
                                         Err(_) => None,
                                     }
                                 }
-                                Err(_) => None,
+                                Err(_error) => {
+                                    #[cfg(feature = "authority-candidate")]
+                                    if terminal_open_error(&_error) {
+                                        failure = recovery;
+                                    }
+                                    None
+                                }
                             }
                         };
-                        Ok(Saved::Opened { locator, skdm })
+                        Ok(Saved::Opened {
+                            locator,
+                            skdm,
+                            #[cfg(feature = "authority-candidate")]
+                            failure,
+                        })
                     }
                     Native::Respond {
                         initial,
@@ -1260,6 +1449,8 @@ impl Prepared {
                         mut receipt,
                         selected,
                         debt,
+                        #[cfg(feature = "authority-candidate")]
+                        failure,
                     } => {
                         let selected = match selected {
                             Ok(selected) => selected,
@@ -1279,6 +1470,52 @@ impl Prepared {
                             }
                         };
                         let Some(selected) = selected else {
+                            #[cfg(feature = "authority-candidate")]
+                            if let (Some(opening), Some((author, log))) = (failure, receipt.locator)
+                            {
+                                let sealed = store
+                                    .get_segment(&pending.room, SegmentKind::LogDb, log)?
+                                    .ok_or(Error::MalformedAtRest(
+                                        "key-package catalog body missing",
+                                    ))?;
+                                let wire = open_segment(sek, SegmentKind::LogDb, log, &sealed)?;
+                                let entry = Entry::from_wire(&wire)?;
+                                let index = entry_store::EntryIndex::default();
+                                let read = index.read(store, sek, &pending.room)?;
+                                if let Some((grant, old, next)) = read
+                                    .current_session_recovery_failed(store, &entry, opening, now)?
+                                {
+                                    drop(read);
+                                    let key = super::current::session_recovery_slot(&author);
+                                    let mut batch = store.batch()?;
+                                    batch.derived();
+                                    if let Some(generation) = pending.removal_generation {
+                                        governance::check_removal_generation_in(
+                                            &batch,
+                                            sek,
+                                            &pending.room,
+                                            generation,
+                                        )?;
+                                    }
+                                    let view = index.in_batch(&batch, sek, &pending.room)?;
+                                    if view.current_grant(&author, now)?.as_ref() != Some(&grant)
+                                        || view
+                                            .fence_record(&key, 256 * 1024)?
+                                            .as_deref()
+                                            .is_none_or(|bytes| bytes.as_slice() != old.as_slice())
+                                    {
+                                        return Err(Error::Profile(governance::REFRESHING));
+                                    }
+                                    drop(view);
+                                    let mut write = index.write(&mut batch, sek, &pending.room)?;
+                                    write.fence_replace(key, Some(&next))?;
+                                    write.seal()?;
+                                    batch.touch_history(&pending.room, author, None);
+                                    batch.commit()?;
+                                    committed = true;
+                                    delta = Delta::SessionUnavailable;
+                                }
+                            }
                             receipt.floor_wait = receipt.floor_baseline;
                             return Ok(Saved::Installed(receipt));
                         };
@@ -1289,6 +1526,52 @@ impl Prepared {
                             if read.current_grant(&grant.sender, now)?.as_ref() != Some(grant) {
                                 return Err(Error::Profile(governance::REFRESHING));
                             }
+                        }
+                        #[cfg(feature = "authority-candidate")]
+                        let mut recovered_floor = None;
+                        #[cfg(feature = "authority-candidate")]
+                        if receipt.drive && selected.current_recovered_drive {
+                            let body = &selected.skdm.body;
+                            let key = (body.author_id, pending.me, body.epoch, body.chain_id);
+                            let index = entry_store::EntryIndex::default();
+                            let read = index.read(store, sek, &pending.room)?;
+                            let floor = read
+                                .current_session_authorized_floor(&key, pending.membership, now)?
+                                .ok_or(Error::Profile(governance::REFRESHING))?;
+                            drop(read);
+                            let range = session_projection::floor_index::continuity_progress(
+                                store,
+                                sek,
+                                &pending.room,
+                                &body.author_id,
+                                &pending.me,
+                                pending.membership,
+                            )?
+                            .decided()?;
+                            let index = entry_store::EntryIndex::default();
+                            let read = index.read(store, sek, &pending.room)?;
+                            if !read.current_session_continuity_complete(
+                                &body.author_id,
+                                &pending.me,
+                                body.epoch,
+                                body.chain_id,
+                                pending.membership,
+                                now,
+                            )? {
+                                return Err(Error::Profile(governance::REFRESHING));
+                            }
+                            if floor.0 != pending.membership
+                                || body.iteration < floor.1
+                                || !range.is_some_and(|(lo, hi)| {
+                                    lo <= (body.epoch, body.chain_id)
+                                        && (body.epoch, body.chain_id) <= hi
+                                })
+                            {
+                                return Err(Error::StreamRefused(
+                                    "Drive package lacks complete original generation authority",
+                                ));
+                            }
+                            recovered_floor = Some(floor);
                         }
                         let mut restored_drive = false;
                         if receipt.drive
@@ -1491,22 +1774,23 @@ impl Prepared {
                                 let body = &selected.skdm.body;
                                 let key =
                                     (grant.sender, grant.recipient, body.epoch, body.chain_id);
-                                if !session_projection::floor_index::floor(
+                                let floor = session_projection::floor_index::floor(
                                     entry_store::Transaction::Batch(&batch),
                                     sek,
                                     &pending.room,
                                     &key,
-                                )?
-                                .is_some_and(
-                                    |(m, iteration, _)| {
-                                        m == pending.membership && body.iteration >= iteration
-                                    },
-                                ) {
+                                )?;
+                                if !floor.is_some_and(|(m, iteration, _)| {
+                                    m == pending.membership && body.iteration >= iteration
+                                }) || (selected.current_recovered_drive
+                                    && floor != recovered_floor)
+                                {
                                     return Err(Error::Profile(governance::REFRESHING));
                                 }
                             }
                             if view.current_grant(&grant.sender, now)?.as_ref() != Some(grant)
-                                || (!selected.current_after_grant
+                                || (!(selected.current_after_grant
+                                    || receipt.drive && selected.current_recovered_drive)
                                     && crate::governance::membership::skdm_ref(&selected.skdm)
                                         != grant.skdm_ref)
                             {

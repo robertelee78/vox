@@ -1,6 +1,8 @@
 //! Private serving uses the same compact permission view as receive/replay. Continuity and
 //! the first donor incarnation save run on the native owner, never under the room lock.
 use super::*;
+#[cfg(feature = "authority-candidate")]
+use crate::log::history::SignedEntryKind;
 use crate::node::history_budget::BufferCharge;
 use crate::node::sessionstream::{MAX_PAGE, MAX_RECORD, PAGE_OVERHEAD, PAGE_RECORDS};
 
@@ -481,6 +483,14 @@ impl PendingUpgrade {
                         .transpose()?
                         .unwrap_or_default(),
                 );
+                let read = self.index.read(store, sek, &self.room)?;
+                let own_head = read
+                    .sparse_author(&self.me, crate::log::history::LogScope::Public)?
+                    .and_then(|state| state.committed)
+                    .map(|id| read.history_head(&id))
+                    .transpose()?
+                    .flatten();
+                view.head = own_head.as_ref().map(|head| Box::new(head.target()));
                 for id in walk.records {
                     let Some(saved) = self.at_in(&snapshot, sek, id)? else {
                         continue;
@@ -504,11 +514,74 @@ impl PendingUpgrade {
                     )?
                     .filter(|(member, floor, _)| *member == membership && h.iteration >= *floor)
                     .ok_or_else(refused)?;
+                    if !view
+                        .sources
+                        .iter()
+                        .any(|source| source.generation == h.chain_id)
+                    {
+                        use crate::log::history::EntryReference;
+                        use crate::node::sessionstream::current::GenerationSources;
+                        let original = |recipient| -> Result<Option<(u64, EntryReference)>> {
+                            Ok(floor_index::original_floor(
+                                Transaction::Snapshot(&snapshot),
+                                sek,
+                                &self.room,
+                                &(self.me, recipient, h.epoch, h.chain_id),
+                            )?
+                            .map(|((_, _, first), seq, hash)| {
+                                (
+                                    first,
+                                    EntryReference {
+                                        author: self.me,
+                                        seq,
+                                        hash,
+                                    },
+                                )
+                            }))
+                        };
+                        // Optional recovery locators must not turn an already
+                        // servable native record into a whole-page refusal.
+                        if let (Some((first, own)), Some((_, recipient))) =
+                            (original(self.me)?, original(peer)?)
+                        {
+                            let package = current_view::generation_package(
+                                &snapshot, sek, &self.room, &peer, h.chain_id,
+                            )?
+                            .or(current_view::package(
+                                &snapshot, sek, &self.room, &peer,
+                            )?
+                            .filter(|(_, generation)| *generation == h.chain_id)
+                            .map(|(seq, _)| seq));
+                            let package = package
+                                .map(|seq| read.history_position_header(&self.me, seq))
+                                .transpose()?
+                                .flatten()
+                                .filter(|entry| {
+                                    entry.skeleton.epoch == h.epoch
+                                        && entry.skeleton.v2.as_ref().is_some_and(|v| {
+                                            v.kind == SignedEntryKind::KeyPackage
+                                                && v.recipient == Some(peer)
+                                        })
+                                });
+                            view.sources.push(GenerationSources {
+                                generation: h.chain_id,
+                                first,
+                                own,
+                                recipient,
+                                package: package.map(|entry| EntryReference {
+                                    author: self.me,
+                                    seq: entry.skeleton.seq,
+                                    hash: entry.entry_hash(),
+                                }),
+                            });
+                        }
+                    }
                     view.floors.push((floor, first));
                     page.expiring = Some(self.expiring(&saved).join(page.expiring.take())?);
                     page.positions.push(id);
                     page.records.push(saved.record.wire());
                 }
+                view.sources.sort_by_key(|source| source.generation);
                 page.current = Some(view);
             }
             PrivateQuery::LiveTail { through } => {

@@ -45,8 +45,12 @@ impl Completed {
     ) -> Option<crate::node::channel::history::PendingHistoryRead> {
         self.0.take_history_pin()
     }
-    pub(super) fn finish(self, channel: &mut ChannelState) -> crate::error::Result<Saved> {
-        channel.finish_pending_package(self.0)
+    pub(super) fn finish(
+        self,
+        channel: &mut ChannelState,
+        store: &Store,
+    ) -> crate::error::Result<Saved> {
+        channel.finish_pending_package(store, self.0)
     }
     pub(super) fn into_result(self) -> crate::error::Result<Saved> {
         self.0.into_result()
@@ -449,13 +453,28 @@ impl Node {
                         CommonWork::Packages(Work::Attempt {
                             locator: (pending.author, pending.log_id),
                             skdm: None,
+                            #[cfg(feature = "authority-candidate")]
+                            failure: None,
                         })
                     }
                 }
             }
-            (Stage::Open, CommonSaved::Packages(Saved::Opened { locator, skdm })) => {
+            (
+                Stage::Open,
+                CommonSaved::Packages(Saved::Opened {
+                    locator,
+                    skdm,
+                    #[cfg(feature = "authority-candidate")]
+                    failure,
+                }),
+            ) => {
                 continuation.stage = Stage::Install;
-                CommonWork::Packages(Work::Attempt { locator, skdm })
+                CommonWork::Packages(Work::Attempt {
+                    locator,
+                    skdm,
+                    #[cfg(feature = "authority-candidate")]
+                    failure,
+                })
             }
             (Stage::Install, CommonSaved::Packages(Saved::Installed(attempt))) => {
                 if attempt
