@@ -413,6 +413,7 @@ impl Sink {
         session: &str,
         bodies: Vec<String>,
     ) -> SessionAdmission {
+        let bodies = native_resolutions(bodies);
         let lifecycle = (self.lifecycle_of)(node, session).lock_owned().await;
         self.post_with_effects(node, session, bodies, None, None, Some(lifecycle))
             .await
@@ -860,6 +861,7 @@ impl Sink {
         if turn_end {
             bodies.extend(self.expired_entries(node, session));
         }
+        let bodies = native_resolutions(bodies);
         self.post_with_effects(node, session, bodies, None, expected, lifecycle)
             .await
             .admission
@@ -1850,6 +1852,38 @@ fn by_whom(ask: &Ask, outcome: &str, answers: Option<&Value>, said: &str) -> Opt
         _ => false,
     };
     took.then(|| by.clone())
+}
+
+/// Native non-source resolutions use the same bounded activity parts as hook text.
+/// Source batches own their exact body counts/cursors and are never normalized here.
+/// Keep the original admission bound: splitting cannot admit an oversized native item.
+fn native_resolutions(bodies: Vec<String>) -> Vec<String> {
+    use vox_core::node::{content::MAX_TEXT_LEN, session_ingress::MAX_BATCH_BYTES};
+    if !bodies.iter().any(|body| body.len() > MAX_TEXT_LEN - 512)
+        || bodies.iter().any(|body| {
+            body.len() > MAX_BATCH_BYTES
+                || serde_json::from_str::<Value>(body)
+                    .is_ok_and(|value| value.get("_vox_source").is_some())
+        })
+    {
+        return bodies;
+    }
+    let mut normalized = Vec::with_capacity(bodies.len());
+    for body in bodies {
+        if body.len() > MAX_TEXT_LEN - 512 {
+            if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(&body) {
+                if fields.get("kind").and_then(Value::as_str) == Some("resolved")
+                    && !fields.contains_key("part")
+                    && fields.get("answers").is_some_and(Value::is_object)
+                {
+                    normalized.extend(crate::session_mirror::split(fields, "answers"));
+                    continue;
+                }
+            }
+        }
+        normalized.push(body);
+    }
+    normalized
 }
 
 /// The `resolved` entry.

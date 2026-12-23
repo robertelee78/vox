@@ -1787,6 +1787,43 @@ impl ChannelState {
         })
     }
 
+    /// Reuse the native current cursor and authority even after the live tail has
+    /// caught up. The reconciliation anchor never becomes that cursor.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn private_reconcile_ask(
+        &self,
+        store: &Store,
+        peer: Digest32,
+        through: Cursor,
+    ) -> Result<Option<Ask>> {
+        if self.poisoned.get()
+            || !self.private_policy_ready(store, self.now_hint)?
+            || !self.private_peer_current(store, &peer)?
+            || !self.holds_drive_key(&peer)
+        {
+            return Ok(None);
+        }
+        let view = self
+            .entries
+            .render_view(store, &self.sek, &self.channel_id)?;
+        let (known, refreshing) = self.drive_from_known_view(&view)?;
+        if !known.contains(&peer) || refreshing.contains(&peer) {
+            return Ok(None);
+        }
+        Ok(Some(Ask {
+            revision: self.private_sessions.revision,
+            room: self.channel_id,
+            epoch: self.epoch,
+            cursor: self
+                .private_sessions
+                .cursors
+                .get(&peer)
+                .cloned()
+                .unwrap_or_default(),
+            query: PrivateQuery::LiveTail { through },
+        }))
+    }
+
     /// Stable generation scope for explicit private history. Ratchet iteration advances do
     /// not change it; a durable receiver generation or membership change does.
     pub(crate) fn private_history_scope(

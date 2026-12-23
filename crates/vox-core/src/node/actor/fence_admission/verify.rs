@@ -752,8 +752,32 @@ impl Admission {
             }
         };
         drop(bytes);
-        let room = self.room.blocking_lock();
-        self.check(&room, &manifest)?;
+        // Verification may overlap a native append. Preserve its checked result
+        // until that append releases, instead of losing the artifact and paying
+        // verification again. Pending-write owners never await history bytes;
+        // do not wait for a durable history publication while holding this credit.
+        let room = loop {
+            let room = self.room.blocking_lock();
+            if room.key_wiped() {
+                return Err(Error::AtRestLocked);
+            }
+            self.check(&room, &manifest)?;
+            if !room.post_pending() {
+                break room;
+            }
+            let released = room.history_publication_wake();
+            drop(room);
+            tokio::runtime::Handle::current().block_on(async {
+                match &self.source {
+                    Source::Transfer { fence, .. } => tokio::select! {
+                        biased;
+                        () = fence.retired() => {},
+                        () = released => {},
+                    },
+                    Source::Stored { .. } => released.await,
+                }
+            });
+        };
         if room
             .fence_manifest(&self.store, subject)?
             .as_ref()

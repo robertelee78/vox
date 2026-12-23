@@ -432,9 +432,7 @@ impl PendingUpgrade {
         };
         match &page.query {
             #[cfg(feature = "authority-candidate")]
-            PrivateQuery::Current {
-                through, resume, ..
-            } => {
+            PrivateQuery::Current { through, .. } | PrivateQuery::Reconcile { through, .. } => {
                 use crate::node::channel::session_projection::current_view;
                 use crate::node::sessionstream::current::View;
                 let refused = || Error::StreamRefused("private Session room unavailable");
@@ -466,23 +464,81 @@ impl PendingUpgrade {
                     &seen.to_be_bytes(),
                     &private_index::permission_generation(store, &self.room)?.to_be_bytes(),
                 ]);
-                let walk = current_view::page(
-                    &snapshot,
-                    sek,
-                    &self.room,
-                    current_view::Resume::open(resume, sek, &stamp)?,
-                    seen,
-                    through.after,
-                )?;
+                let (records, next) = match &page.query {
+                    PrivateQuery::Current { resume, .. } => {
+                        let walk = current_view::page(
+                            &snapshot,
+                            sek,
+                            &self.room,
+                            current_view::Resume::open(resume, sek, &stamp)?,
+                            seen,
+                            through.after,
+                        )?;
+                        (
+                            walk.records,
+                            walk.next
+                                .map(|x| x.seal(sek, &stamp))
+                                .transpose()?
+                                .unwrap_or_default(),
+                        )
+                    }
+                    PrivateQuery::Reconcile { originals, .. } => {
+                        // One original leaves the existing eight-record envelope for a
+                        // complete multipart resolution, never a truncated disposition.
+                        if originals.len() > crate::node::sessionstream::current::RECONCILE_HINTS {
+                            return Err(Error::StreamRefused(
+                                "Session reconciliation batch too large",
+                            ));
+                        }
+                        let mut records = Vec::with_capacity(originals.len());
+                        for hash in originals.iter() {
+                            let Some(id) = private_index::find(&snapshot, sek, &self.room, hash)?
+                            else {
+                                continue;
+                            };
+                            if id > through.after {
+                                continue;
+                            }
+                            let Some(original) = self.at_in(&snapshot, sek, id)? else {
+                                continue;
+                            };
+                            if original.record.hash() != *hash
+                                || original.record.message.header.author_id != self.me
+                                || original.record.legacy_entry().is_some()
+                                || !permitted(&original)?
+                            {
+                                continue;
+                            }
+                            if let Some(selected) = current_view::disposition(
+                                &snapshot, sek, &self.room, &self.me, id, &original,
+                            )? {
+                                let mut complete = true;
+                                for &id in &selected {
+                                    let Some(saved) = self.at_in(&snapshot, sek, id)? else {
+                                        complete = false;
+                                        break;
+                                    };
+                                    if id > through.after
+                                        || saved.record.message.header.author_id != self.me
+                                        || saved.record.legacy_entry().is_some()
+                                        || !permitted(&saved)?
+                                    {
+                                        complete = false;
+                                        break;
+                                    }
+                                }
+                                if complete {
+                                    records.extend(selected);
+                                }
+                            }
+                        }
+                        (records, Vec::new())
+                    }
+                    _ => return Err(Error::Profile("current Session query changed")),
+                };
                 page.cursor = through.clone();
-                page.more = walk.next.is_some();
-                let mut view = View::new(
-                    membership,
-                    walk.next
-                        .map(|x| x.seal(sek, &stamp))
-                        .transpose()?
-                        .unwrap_or_default(),
-                );
+                page.more = !next.is_empty();
+                let mut view = View::new(membership, next);
                 let read = self.index.read(store, sek, &self.room)?;
                 let own_head = read
                     .sparse_author(&self.me, crate::log::history::LogScope::Public)?
@@ -491,7 +547,7 @@ impl PendingUpgrade {
                     .transpose()?
                     .flatten();
                 view.head = own_head.as_ref().map(|head| Box::new(head.target()));
-                for id in walk.records {
+                for id in records {
                     let Some(saved) = self.at_in(&snapshot, sek, id)? else {
                         continue;
                     };

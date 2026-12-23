@@ -2729,7 +2729,7 @@ impl ChannelState {
                 return Err(Error::Profile("private refetch query changed"))
             }
             #[cfg(feature = "authority-candidate")]
-            PrivateQuery::Current { .. } => {
+            PrivateQuery::Current { .. } | PrivateQuery::Reconcile { .. } => {
                 return Err(Error::Profile("private refetch query changed"))
             }
         }

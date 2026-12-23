@@ -373,6 +373,10 @@ async fn native(
         private.authority.clone(),
     );
     let clock = Arc::clone(&private.clock);
+    #[cfg(feature = "authority-candidate")]
+    let reconcile_publication: Released = Box::pin(async move {
+        let _ = next.changed().await;
+    });
     let worker = Arc::clone(&store);
     #[cfg(feature = "authority-candidate")]
     let room_id = room;
@@ -395,6 +399,8 @@ async fn native(
         };
         current()?;
         let owner = Arc::new(());
+        #[cfg(feature = "authority-candidate")]
+        let mut reconcile_wait = None;
         let pending = {
             let mut room = shared.blocking_lock();
             room.observe_retention_now(&store, clock())?;
@@ -419,6 +425,14 @@ async fn native(
                 // preparation below reserves under, so that reservation is never refused busy.
                 if room.authored_save_waits() || room.history_publication_busy(&store)? {
                     return Ok(Ran::Held(released, work.into_ask()));
+                }
+                #[cfg(feature = "authority-candidate")]
+                if let Native::Page { ask, .. } = &work {
+                    if matches!(ask.query, sessionstream::Query::Reconcile { .. }) {
+                        // Subscribe before the exact native-original permission and dirty
+                        // group checks. Only this new query retains a bounded ask copy.
+                        reconcile_wait = Some((reconcile_publication, ask.clone()));
+                    }
                 }
                 match work {
                     Native::Page { ask, page_charge } => room.prepare_pending_private_page(
@@ -452,10 +466,22 @@ async fn native(
             // It changed nothing: nothing to install and no ownership to release.
             return Ok(Ran::Saved(completed.result?, Arc::clone(&store), nonce));
         }
+        #[cfg(feature = "authority-candidate")]
+        let reconciliation_preparing = reconcile_wait.is_some()
+            && completed
+                .result
+                .as_ref()
+                .is_err_and(ChannelState::authorization_refreshing);
         let mut room = shared.blocking_lock();
         let saved = room.finish_pending_private_upgrade(completed);
         room.release_pending_text(&owner, false);
         drop(room);
+        #[cfg(feature = "authority-candidate")]
+        if reconciliation_preparing {
+            if let Some((released, ask)) = reconcile_wait {
+                return Ok(Ran::Held(released, Some(ask)));
+            }
+        }
         let saved = saved?;
         #[cfg(feature = "authority-candidate")]
         let mut saved = saved;

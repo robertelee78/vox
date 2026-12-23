@@ -224,6 +224,14 @@ pub(crate) enum Query {
         nonce: [u8; 16],
         resume: Vec<u8>,
     },
+    /// Reconcile retained, reader-known native originals at this origin's anchor.
+    /// Silence is not a disposition. Only actual signed resolutions/ends are returned.
+    #[cfg(feature = "authority-candidate")]
+    Reconcile {
+        through: Cursor,
+        nonce: [u8; 16],
+        originals: Box<[Digest32]>,
+    },
     ArchiveInventory {
         lo: u64,
         hi: u64,
@@ -242,6 +250,10 @@ impl Query {
             Self::ArchiveInventory { .. } | Self::ArchiveRecords { .. }
         )
     }
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn selected(&self) -> bool {
+        matches!(self, Self::Current { .. } | Self::Reconcile { .. })
+    }
     fn validate(&self) -> Result<()> {
         let interval = |lo: u64, hi: u64| {
             if lo == 0 || lo > hi || hi - lo >= PAGE_RECORDS as u64 {
@@ -257,6 +269,19 @@ impl Query {
             } => {
                 if through.after == 0 || resume.len() > current::MAX_TOKEN {
                     return Err(Error::MalformedBundle("current Session request"));
+                }
+                Ok(())
+            }
+            #[cfg(feature = "authority-candidate")]
+            Self::Reconcile {
+                through, originals, ..
+            } => {
+                if through.after == 0
+                    || originals.is_empty()
+                    || originals.len() > current::RECONCILE_HINTS
+                    || originals.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(Error::MalformedBundle("Session reconciliation request"));
                 }
                 Ok(())
             }
@@ -305,6 +330,22 @@ impl Query {
                     .bytes(nonce)
                     .bytes(resume);
             }
+            #[cfg(feature = "authority-candidate")]
+            Self::Reconcile {
+                through,
+                nonce,
+                originals,
+            } => {
+                e.array(5)
+                    .uint(5)
+                    .bytes(&through.incarnation)
+                    .uint(through.after)
+                    .bytes(nonce)
+                    .array(originals.len());
+                for hash in originals.iter() {
+                    e.bytes(hash);
+                }
+            }
             Self::LiveTail { through } => {
                 e.array(3)
                     .uint(0)
@@ -340,6 +381,30 @@ impl Query {
                     .map_err(|_| Error::MalformedBundle("current Session challenge"))?,
                 resume: d.bytes()?.to_vec(),
             },
+            #[cfg(feature = "authority-candidate")]
+            (5, 5) => {
+                let through = Cursor {
+                    incarnation: digest(d)?,
+                    after: d.uint()?,
+                };
+                let nonce = d
+                    .bytes()?
+                    .try_into()
+                    .map_err(|_| Error::MalformedBundle("Session reconciliation challenge"))?;
+                let count = d.array()?;
+                if count == 0 || count > current::RECONCILE_HINTS {
+                    return Err(Error::SizeLimitExceeded("Session reconciliation hints"));
+                }
+                let mut originals = Vec::with_capacity(count);
+                for _ in 0..count {
+                    originals.push(digest(d)?);
+                }
+                Self::Reconcile {
+                    through,
+                    nonce,
+                    originals: originals.into_boxed_slice(),
+                }
+            }
             (4, 2) => Self::ArchiveInventory {
                 lo: d.uint()?,
                 hi: d.uint()?,
@@ -357,6 +422,7 @@ impl Query {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Ask {
     /// Local grant revision; never sent to another node.
     pub revision: u64,
@@ -727,8 +793,8 @@ pub(crate) fn read_page(ask: Ask, bytes: &[u8], charge: BufferCharge) -> Result<
     let shape = (d.array()?, d.uint()?);
     #[cfg(feature = "authority-candidate")]
     let current = match (&ask.query, shape) {
-        (Query::Current { .. }, (7, 3)) => Some(current::View::read(&mut d)?),
-        (Query::Current { .. }, _) => {
+        (query, (7, 3)) if query.selected() => Some(current::View::read(&mut d)?),
+        (query, _) if query.selected() => {
             return Err(Error::MalformedBundle("missing current Session view"))
         }
         (_, (6, 2)) => None,
@@ -784,6 +850,23 @@ pub(crate) fn read_page(ask: Ask, bytes: &[u8], charge: BufferCharge) -> Result<
                 || positions.iter().any(|id| *id == 0 || *id > through.after)
             {
                 return Err(Error::MalformedBundle("current Session page binding"));
+            }
+        }
+        #[cfg(feature = "authority-candidate")]
+        Query::Reconcile { through, .. } => {
+            let view = current.as_ref().ok_or(Error::MalformedBundle(
+                "missing Session reconciliation view",
+            ))?;
+            if cursor != *through
+                || more
+                || !view.next.is_empty()
+                || !hints.is_empty()
+                || records.len() > current::RECONCILE_RECORDS
+                || positions.iter().any(|id| *id == 0 || *id > through.after)
+            {
+                return Err(Error::MalformedBundle(
+                    "Session reconciliation page binding",
+                ));
             }
         }
         Query::LiveTail { through } => {

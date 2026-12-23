@@ -303,6 +303,9 @@ fn value_text(v: &Value) -> String {
 /// What a request's outcome reads, from the reader's side (DR-4): "approved here", "answered in
 /// the terminal: rejected", "answered in Vox by ann: blue", "expired: …".
 fn outcome_words(resolved: &Body, names: &dyn Names) -> String {
+    if resolved.fields.get("incomplete").and_then(Value::as_bool) == Some(true) {
+        return "outcome unavailable: incomplete resolution".to_owned();
+    }
     let outcome = resolved.str("outcome");
     let what = match outcome {
         "unobserved" => {

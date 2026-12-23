@@ -4,6 +4,8 @@
 use super::*;
 
 pub(crate) const MAX_TOKEN: usize = 128;
+pub(crate) const RECONCILE_RECORDS: usize = 8;
+pub(crate) const RECONCILE_HINTS: usize = 1;
 const DOMAIN_VIEW: &[u8] = b"vox/private-session/current/v2";
 
 /// Locators only: all originals still travel through native sparse admission.
@@ -135,7 +137,7 @@ impl Page {
         recipient: Digest32,
     ) -> Result<Vec<u8>> {
         let view = self.current.as_ref().ok_or_else(invalid)?;
-        if !matches!(self.query, Query::Current { .. })
+        if !self.query.selected()
             || self.positions.len() != self.records.len()
             || self.records.len() != view.floors.len()
         {

@@ -55,6 +55,9 @@ pub(crate) struct PrivatePage {
 pub(crate) type PrivateSink =
     Arc<dyn Fn(PrivatePage) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+#[cfg(feature = "authority-candidate")]
+type ReconcileCursor = (Option<[u8; 64]>, Option<[u8; 64]>, Option<Digest32>);
+
 /// One connection's private asking.
 #[derive(Default)]
 pub(super) struct Asking {
@@ -80,6 +83,14 @@ pub(super) struct Asking {
     /// exact anchor/revision; public publications alone do not retry it.
     #[cfg(feature = "authority-candidate")]
     current_refused: Option<(Cursor, u64)>,
+    /// Looking progress over this reader's live originals, once per terminal
+    /// Current anchor/revision. No hashes, unknown writes or archive debt are queued.
+    #[cfg(feature = "authority-candidate")]
+    reconciliation: Option<(Cursor, u64, Option<ReconcileCursor>)>,
+    /// Alternate bounded reconciliation with ordinary private delivery. A newer
+    /// tip does not restart an unfinished live-original walk.
+    #[cfg(feature = "authority-candidate")]
+    reconcile_turn: bool,
     /// A private exchange just ran: the public plan has the next turn.
     pub(super) yielded: bool,
 }
@@ -114,11 +125,40 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
         state.parked = parked;
         state.quiet = None;
     }
+    #[cfg(feature = "authority-candidate")]
+    if let Some((anchor, revision, Some(_))) = state.reconciliation.as_ref() {
+        let (anchor, revision) = (anchor.clone(), *revision);
+        let same_incarnation =
+            at.0.as_ref()
+                .is_none_or(|(tip, _)| tip.incarnation == anchor.incarnation);
+        let peer = c.peer;
+        let stale = if same_incarnation {
+            locked(c, move |room, store| {
+                room.private_reconcile_ask(store, peer, anchor)
+            })
+            .await?
+            .is_some_and(|ask| ask.revision != revision)
+        } else {
+            true
+        };
+        if stale {
+            state.reconciliation = None;
+            state.reconcile_turn = false;
+        }
+    }
     let republished = state
         .undecided
         .as_ref()
         .is_some_and(|was| !published.as_ref().is_some_and(|now| Arc::ptr_eq(was, now)));
-    if state.quiet.as_ref() == Some(&at) && !republished {
+    #[cfg(feature = "authority-candidate")]
+    let reconcile_pending = state
+        .reconciliation
+        .as_ref()
+        .is_some_and(|(_, _, cursor)| cursor.is_some())
+        && (state.undecided.is_none() || republished);
+    #[cfg(not(feature = "authority-candidate"))]
+    let reconcile_pending = false;
+    if state.quiet.as_ref() == Some(&at) && !republished && !reconcile_pending {
         return archive_or_idle(c, state, owed).await;
     }
     // Keep automatic archive refetch parked rather than comparing unrelated clocks.
@@ -136,6 +176,45 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
         )
     })
     .await?;
+    #[cfg(feature = "authority-candidate")]
+    let mut synthetic_reconcile = false;
+    #[cfg(feature = "authority-candidate")]
+    let chosen = if candidate
+        && reconcile_pending
+        && match &chosen {
+            PrivateAsk::Nothing => true,
+            PrivateAsk::Ask(ask) => {
+                ask.query.archive()
+                    && (parked
+                        || state
+                            .selection
+                            .as_ref()
+                            .is_some_and(|(_, revision, _)| *revision == ask.revision))
+            }
+            PrivateAsk::Undecided => false,
+        } {
+        synthetic_reconcile = true;
+        // No ordinary private work competes: automatic archive work below the
+        // accepted Current cut is parked. Explicit user debt already ran above.
+        // The public plan had its normal turn between these bounded exchanges.
+        state.reconcile_turn = true;
+        let through = at.0.as_ref().map(|(anchor, _)| anchor.clone()).or_else(|| {
+            state
+                .reconciliation
+                .as_ref()
+                .map(|(anchor, _, _)| anchor.clone())
+        });
+        match through {
+            Some(through) => locked(c, move |room, store| {
+                room.private_reconcile_ask(store, peer, through)
+            })
+            .await?
+            .map_or(PrivateAsk::Nothing, PrivateAsk::Ask),
+            None => PrivateAsk::Nothing,
+        }
+    } else {
+        chosen
+    };
     let ask = match chosen {
         PrivateAsk::Ask(ask) => ask,
         PrivateAsk::Nothing => {
@@ -150,8 +229,11 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
         }
     };
     #[cfg(feature = "authority-candidate")]
+    let mut reconciliation_wait = false;
+    #[cfg(feature = "authority-candidate")]
     let ask = {
         let mut ask = ask;
+        let mut reconciliation_query = None;
         if let sessionstream::Query::LiveTail { through } = &ask.query {
             let seen = if ask.cursor.incarnation == through.incarnation {
                 ask.cursor.after
@@ -160,9 +242,8 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
             };
             let wants_current = (parked && seen == 0)
                 || through.after.saturating_sub(seen) > sessionstream::PAGE_RECORDS as u64;
-            let origin = candidate
-                && wants_current
-                && locked(c, move |room, _| Ok(room.holds_drive_key(&peer))).await?;
+            let origin =
+                candidate && locked(c, move |room, _| Ok(room.holds_drive_key(&peer))).await?;
             if candidate && parked && wants_current && !origin {
                 // A relay's arrival cursor cannot select the author's
                 // current turn. Keep its old automatic tail parked; explicit
@@ -170,6 +251,74 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
                 state.quiet = Some(at);
                 state.undecided = published;
                 return archive_or_idle(c, state, owed).await;
+            }
+            if origin
+                && state.reconcile_turn
+                && state
+                    .selection
+                    .as_ref()
+                    .is_some_and(|(anchor, revision, token)| {
+                        anchor.incarnation == through.incarnation
+                            && anchor.after <= through.after
+                            && *revision == ask.revision
+                            && token.is_empty()
+                    })
+            {
+                let terminal = state
+                    .selection
+                    .as_ref()
+                    .map(|(anchor, revision, _)| (anchor.clone(), *revision));
+                if let Some((selected, selected_revision)) = terminal {
+                    if state
+                        .reconciliation
+                        .as_ref()
+                        .is_none_or(|(round, revision, cursor)| {
+                            round.incarnation != selected.incarnation
+                                || *revision != selected_revision
+                                || (cursor.is_none() && *round != selected)
+                        })
+                    {
+                        // Bind one round to an actual completed Current selection.
+                        // A LiveTail tip alone can never restart the active roster walk.
+                        state.reconciliation =
+                            Some((selected, selected_revision, Some((None, None, None))));
+                    }
+                }
+                let looking = state
+                    .reconciliation
+                    .as_ref()
+                    .and_then(|(_, _, cursor)| *cursor);
+                if let Some(cursor) = looking {
+                    let hints = locked(c, move |room, store| {
+                        room.private_reconcile_hints(store, &peer, cursor)
+                    })
+                    .await?;
+                    if let Some((originals, next)) = hints {
+                        // An unfinished walk keeps its exact source coordinates even when
+                        // the writer advances through. Unknown answers change no facts.
+                        if let Some((_, _, cursor)) = state.reconciliation.as_mut() {
+                            *cursor = next;
+                        }
+                        state.reconcile_turn = false;
+                        if originals.is_empty() {
+                            if next.is_some() {
+                                state.reconcile_turn = true;
+                                state.quiet = None;
+                                return Ok(true);
+                            }
+                        } else {
+                            reconciliation_query = Some(sessionstream::Query::Reconcile {
+                                through: through.clone(),
+                                nonce: crate::identity::rng::random_array()?,
+                                originals: originals.into_boxed_slice(),
+                            });
+                        }
+                    } else {
+                        // Keep the looking coordinates and wait for this reader's actual
+                        // projection publication, but do not hold independent live traffic.
+                        reconciliation_wait = true;
+                    }
+                }
             }
             if candidate
                 && !state
@@ -188,7 +337,10 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
                         // selection. A new tip must select fresh dispositions.
                         && (!token.is_empty() || anchor == through)
                 });
-                if resume.is_none_or(|(_, _, token)| !token.is_empty()) && origin {
+                if resume.is_none_or(|(_, _, token)| !token.is_empty())
+                    && origin
+                    && reconciliation_query.is_none()
+                {
                     ask.query = sessionstream::Query::Current {
                         through: resume.map_or(through, |(anchor, _, _)| anchor).clone(),
                         nonce: crate::identity::rng::random_array()?,
@@ -198,6 +350,20 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
                     };
                 }
             }
+        }
+        if let Some(query) = reconciliation_query {
+            ask.query = query;
+        }
+        if synthetic_reconcile && !matches!(ask.query, sessionstream::Query::Reconcile { .. }) {
+            // This native cursor snapshot is only a carrier for Reconcile. Never
+            // turn a stale, empty or preparing round into synthetic live traffic.
+            state.quiet = Some(at);
+            state.undecided = if reconciliation_wait {
+                published.clone()
+            } else {
+                None
+            };
+            return archive_or_idle(c, state, owed).await;
         }
         ask
     };
@@ -213,14 +379,27 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
         state.undecided = published;
         return archive_or_idle(c, state, owed).await;
     }
-    state.undecided = None;
+    #[cfg(feature = "authority-candidate")]
+    {
+        state.undecided = if reconciliation_wait {
+            published.clone()
+        } else {
+            None
+        };
+    }
+    #[cfg(not(feature = "authority-candidate"))]
+    {
+        state.undecided = None;
+    }
     state.archive_last = false;
     state.live_last = !automatic;
     let revision = ask.revision;
     // The peer's answer arrives in this connection's own memory; shared admission (a job and
     // the page's capacity) is taken only for the local work that follows (Amendment 3).
     #[cfg(feature = "authority-candidate")]
-    let current = matches!(ask.query, sessionstream::Query::Current { .. });
+    let current = ask.query.selected();
+    #[cfg(feature = "authority-candidate")]
+    let reconciliation = matches!(ask.query, sessionstream::Query::Reconcile { .. });
     #[cfg(not(feature = "authority-candidate"))]
     let current = false;
     let fetched = match fetch(c, &ask).await {
@@ -230,8 +409,8 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
         Err(error) if current && matches!(error, Error::PeerRefused(_)) => {
             #[cfg(feature = "authority-candidate")]
             {
-                state.selection = None;
                 if let sessionstream::Query::Current { through, .. } = &ask.query {
+                    state.selection = None;
                     state.current_refused = Some((through.clone(), revision));
                 }
             }
@@ -256,6 +435,9 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
         };
     #[cfg(feature = "authority-candidate")]
     let selection = page.as_ref().ok().and_then(|p| {
+        if !matches!(p.query, sessionstream::Query::Current { .. }) {
+            return None;
+        }
         p.current
             .as_ref()
             .map(|view| (p.cursor.clone(), revision, view.next.clone()))
@@ -270,11 +452,19 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
             if let Some(selection) = selection {
                 state.selection = Some(selection);
             }
+            #[cfg(feature = "authority-candidate")]
+            if !reconciliation {
+                state.reconcile_turn = true;
+            }
             c.answered(RoundReason::Hint, true);
             // The exchange advanced this node's pull: what was quiet before it is not now.
             state.quiet = None;
         }
         Ok(_) => {
+            #[cfg(feature = "authority-candidate")]
+            if !reconciliation {
+                state.reconcile_turn = true;
+            }
             c.answered(RoundReason::Hint, false);
             state.quiet = Some(at);
         }

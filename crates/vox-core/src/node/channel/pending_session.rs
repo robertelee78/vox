@@ -724,6 +724,19 @@ impl PendingSession {
             self.persist_removal_rotation(store, sek)?;
             return Ok(SessionSaved::RemovalRotated);
         }
+        #[cfg(feature = "authority-candidate")]
+        if matches!(
+            &write,
+            SessionWrite::Drive { .. } | SessionWrite::Refresh { .. }
+        ) {
+            super::super::session_projection::current_view::bootstrap(
+                store,
+                sek,
+                &self.room,
+                &self.me,
+                |saved| self.expired(store, sek, saved).map(|expired| !expired),
+            )?;
+        }
         let lost = self.drive.lost(&self.holders);
         let rotated = !lost.is_empty() && self.drive.chain.is_some();
         if rotated {

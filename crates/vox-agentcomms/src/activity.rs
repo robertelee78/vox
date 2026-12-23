@@ -54,10 +54,19 @@ fn escaped_len(c: char) -> usize {
 /// `m` as entries of at most `max` bytes each: one when it fits, else parts that cut the string
 /// field `big` and carry `part: [i, n]`.
 #[must_use]
-pub fn split(m: Map<String, Value>, big: &str, max: usize) -> Vec<String> {
+pub fn split(mut m: Map<String, Value>, big: &str, max: usize) -> Vec<String> {
     let whole = Value::Object(m.clone()).to_string();
     if whole.len() <= max {
         return vec![whole];
+    }
+    // A question's native resolution owns an object, not a lossy one-line copy.
+    // Only its oversized multipart representation encodes that object as text;
+    // join restores the original value after every signed part is present.
+    if big == "answers" && m.get("kind").and_then(Value::as_str) == Some("resolved") {
+        if let Some(answers) = m.get(big).filter(|value| value.is_object()) {
+            let answers = answers.to_string();
+            m.insert(big.into(), Value::String(answers));
+        }
     }
     let Some(text) = m.get(big).and_then(Value::as_str).map(str::to_owned) else {
         // Nothing to cut: the fields other than `big` are bounded (a summary is one line), so
@@ -106,6 +115,7 @@ pub fn big_field(kind: &str) -> &'static str {
     match kind {
         "tool" | "approval" => "input",
         "tool-done" => "output",
+        "resolved" => "answers",
         _ => "text",
     }
 }
@@ -226,6 +236,22 @@ pub fn join<'a, A: Ord + Clone + 'a>(
     }
     for (_, (at, _, _)) in open {
         mark_incomplete(&mut out[at]);
+    }
+    for entry in &mut out {
+        if entry.kind() != "resolved"
+            || entry.part().is_none()
+            || entry.fields.get("incomplete").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        if let Some(Value::String(answers)) = entry.fields.get("answers") {
+            match serde_json::from_str::<Value>(answers) {
+                Ok(value @ Value::Object(_)) => {
+                    entry.fields.insert("answers".into(), value);
+                }
+                _ => mark_incomplete(entry),
+            }
+        }
     }
     out
 }

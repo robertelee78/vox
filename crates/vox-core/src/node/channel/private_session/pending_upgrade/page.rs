@@ -75,7 +75,7 @@ impl PageFlow {
         let page = page?;
         channel.require_governance_ready(store, crate::time::Ms(now))?;
         #[cfg(feature = "authority-candidate")]
-        let selected = matches!(page.query, PrivateQuery::Current { .. });
+        let selected = page.query.selected();
         #[cfg(not(feature = "authority-candidate"))]
         let selected = false;
         if channel.poisoned.get()
@@ -245,7 +245,7 @@ impl PageFlow {
             }
             PrivateQuery::ArchiveRecords { .. } => Stage::Preview(0),
             #[cfg(feature = "authority-candidate")]
-            PrivateQuery::Current { .. } => {
+            PrivateQuery::Current { .. } | PrivateQuery::Reconcile { .. } => {
                 return Err(Error::StreamRefused(
                     "current Session view is not an archive quantum",
                 ))

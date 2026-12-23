@@ -1,10 +1,13 @@
 //! A local author's current Session selection. This is not an arrival-order
-//! fold over other authors. Only an original private append updates it, in
-//! the same transaction as the signed record. The entries are locators, not
-//! permissions; the private server opens and authorizes each selected record.
+//! fold over other authors. Original appends update it with the signed record;
+//! the author's native Drive preparation also selects retained active inputs.
+//! The entries are locators, not permissions; the private server opens and
+//! authorizes each selected record.
 use super::super::private_session::Stored;
+use super::super::ChannelState;
 use super::activity_index::{self, member_key, Kind};
-use super::record::Key;
+use super::activity_state::ActivityTree;
+use super::record::{Descriptor, Key, Part, Source};
 use super::storage::{Read, Tree, Write};
 use crate::atrest::sek::Sek;
 use crate::atrest::store::{open_segment, SegmentKind};
@@ -12,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::hash::Digest32;
 use crate::log::entry::Entry;
 use crate::log::history::SignedEntryKind;
-use crate::node::store::{Batch, Snapshot};
+use crate::node::store::{Batch, Snapshot, Store};
 use vox_agentcomms::envelope::{Envelope, SESSION, SESSION_END};
 
 const INDEX: Tree = Tree::CurrentByAuthor;
@@ -183,6 +186,567 @@ pub(in crate::node::channel) fn generation_package(
     Ok(Some(seq))
 }
 
+/// Select only the already-published local author's active metadata and unresolved
+/// occurrences. The old native writer did not maintain CurrentByAuthor. Its existing
+/// live indexes supply exact signed locators without opening ended Sessions or walking
+/// activity history. This neither reauthors records nor supplies keys or permissions.
+pub(in crate::node::channel) fn bootstrap(
+    store: &Store,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    retained: impl Fn(&Stored) -> Result<bool>,
+) -> Result<()> {
+    let snapshot = store.snapshot()?;
+    let Some(read) = Read::existing(&snapshot, sek, room)? else {
+        return Ok(());
+    };
+    if !read.header.ready
+        || !read.header.locality
+        || !read.header.activity.caught_up()
+        || !read.activity_authored()
+        || read.next(Tree::MetadataDirty, None)?.is_some()
+    {
+        return Ok(());
+    }
+    let Some(root) = read.find(Tree::ChronOpenSessions, &activity_index::hash_key(author))? else {
+        return Ok(());
+    };
+    // Original appends maintain these locators from now on. An unchanged active
+    // view needs no writer and no private-body reads, including on repeated Drive
+    // preparation after restart. The repair below publishes all additions atomically.
+    if !bootstrap_needed(&read, root, author)? {
+        return Ok(());
+    }
+    let mut batch = store.batch()?;
+    batch.derived();
+    let mut index = Write::open(&mut batch, sek, room)?;
+    let mut changed = false;
+    let mut after = None;
+    while let Some((position, id)) = read.nested_next(root, after)? {
+        after = Some(position);
+        let bytes = read.descriptor(id)?;
+        let mut d = crate::cbor::Decoder::new(&bytes);
+        let row = Descriptor::read(&mut d)?;
+        d.finish()?;
+        if row.node != *author || row.position.key() != position || row.ended.is_some() {
+            return Err(Error::MalformedAtRest("current Session bootstrap opening"));
+        }
+        if !row.opening.position.private {
+            continue;
+        }
+        let group = activity_index::group(&row.id, author);
+        let first = record(&snapshot, sek, room, row.opening.id)?;
+        if !source_matches(&first, row.opening, &row.id) || !retained(&first)? {
+            continue;
+        }
+        let opening_key = key(OPEN, &group, 0);
+        if index.find(INDEX, &opening_key)?.is_none() {
+            index.set(INDEX, opening_key, Some(row.opening.id))?;
+            changed = true;
+        }
+        // Each field can select a different original metadata bundle. Follow only its
+        // exact part directory, never all metadata events of this active Session.
+        for source in std::iter::once(row.opening).chain(
+            [row.name, row.harness, row.cwd]
+                .into_iter()
+                .flatten()
+                .map(|field| field.envelope.first),
+        ) {
+            if !source.position.private
+                || index
+                    .find(INDEX, &key(METADATA, &group, source.id))?
+                    .is_some()
+            {
+                continue;
+            }
+            let saved = record(&snapshot, sek, room, source.id)?;
+            if !source_matches(&saved, source, &row.id) || !retained(&saved)? {
+                continue;
+            }
+            let body = &saved
+                .row
+                .as_ref()
+                .ok_or(Error::MalformedAtRest("current Session bootstrap metadata"))?
+                .body;
+            if !Envelope::parse(body).is_ok_and(|env| env.kind == SESSION) {
+                continue;
+            }
+            index.set(INDEX, key(METADATA, &group, source.id), Some(source.id))?;
+            changed = true;
+            let mut part_after = None;
+            while let Some((position, id)) = read.next(
+                Tree::Parts,
+                part_after.or_else(|| Some(Part::key(&source.position.hash, 0))),
+            )? {
+                if position[..32] != source.position.hash {
+                    break;
+                }
+                part_after = Some(position);
+                let bytes = read.descriptor(id)?;
+                let mut d = crate::cbor::Decoder::new(&bytes);
+                let part = Part::read(&mut d)?;
+                d.finish()?;
+                if position != Part::key(&source.position.hash, part.offset) {
+                    return Err(Error::MalformedAtRest("current Session bootstrap part"));
+                }
+                let saved = record(&snapshot, sek, room, part.source.id)?;
+                if source_matches(&saved, part.source, &row.id) && retained(&saved)? {
+                    index.set(
+                        INDEX,
+                        key(METADATA, &group, part.source.id),
+                        Some(part.source.id),
+                    )?;
+                }
+            }
+        }
+        let mut pending_after = Some(activity_index::hash_key(&group));
+        while let Some((position, _)) =
+            read.activity_next(ActivityTree::RawPending, pending_after)?
+        {
+            if position[..32] != group {
+                break;
+            }
+            pending_after = Some(position);
+            let mut global = position;
+            global[..32].fill(0);
+            let id = read
+                .find(Tree::ActivityCreated, &global)?
+                .ok_or(Error::MalformedAtRest("current Session bootstrap pending"))?;
+            let fact = activity_index::fact(&read, id)?;
+            if fact.group() != group {
+                return Err(Error::MalformedAtRest(
+                    "current Session bootstrap occurrence",
+                ));
+            }
+            let Some(occurrence) = fact.association.filter(|_| {
+                matches!(fact.kind, Kind::Approval | Kind::Question) && fact.answerable
+            }) else {
+                continue;
+            };
+            if index.find(INDEX, &key(PART, &occurrence, id))?.is_some() {
+                continue;
+            }
+            let saved = record(&snapshot, sek, room, id)?;
+            if saved.record.hash() != fact.hash || !retained(&saved)? {
+                continue;
+            }
+            if fact.part.is_none_or(|(number, _)| number == 1) {
+                index.set(INDEX, key(WAITING, &occurrence, 0), Some(id))?;
+            }
+            index.set(INDEX, key(PART, &occurrence, id), Some(id))?;
+            changed = true;
+        }
+    }
+    if changed {
+        index.seal()?;
+        batch.commit()?;
+    }
+    Ok(())
+}
+
+fn bootstrap_needed(read: &Read<'_>, root: u64, author: &Digest32) -> Result<bool> {
+    let mut after = None;
+    while let Some((position, id)) = read.nested_next(root, after)? {
+        after = Some(position);
+        let bytes = read.descriptor(id)?;
+        let mut d = crate::cbor::Decoder::new(&bytes);
+        let row = Descriptor::read(&mut d)?;
+        d.finish()?;
+        if row.node != *author || row.position.key() != position || row.ended.is_some() {
+            return Err(Error::MalformedAtRest("current Session bootstrap opening"));
+        }
+        if !row.opening.position.private {
+            continue;
+        }
+        let group = activity_index::group(&row.id, author);
+        if read.find(INDEX, &key(OPEN, &group, 0))?.is_none() {
+            return Ok(true);
+        }
+        for source in std::iter::once(row.opening).chain(
+            [row.name, row.harness, row.cwd]
+                .into_iter()
+                .flatten()
+                .map(|field| field.envelope.first),
+        ) {
+            if source.position.private
+                && read
+                    .find(INDEX, &key(METADATA, &group, source.id))?
+                    .is_none()
+            {
+                return Ok(true);
+            }
+        }
+        let mut pending_after = Some(activity_index::hash_key(&group));
+        while let Some((position, _)) =
+            read.activity_next(ActivityTree::RawPending, pending_after)?
+        {
+            if position[..32] != group {
+                break;
+            }
+            pending_after = Some(position);
+            let mut global = position;
+            global[..32].fill(0);
+            let id = read
+                .find(Tree::ActivityCreated, &global)?
+                .ok_or(Error::MalformedAtRest("current Session bootstrap pending"))?;
+            let fact = activity_index::fact(read, id)?;
+            if fact.group() != group {
+                return Err(Error::MalformedAtRest(
+                    "current Session bootstrap occurrence",
+                ));
+            }
+            if let Some(occurrence) = fact
+                .association
+                .filter(|_| matches!(fact.kind, Kind::Approval | Kind::Question) && fact.answerable)
+            {
+                if read.find(INDEX, &key(PART, &occurrence, id))?.is_none() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn source_matches(saved: &Stored, source: Source, session: &str) -> bool {
+    saved.record.hash() == source.position.hash
+        && saved.record.message.header.author_id == source.author
+        && saved.record.legacy_entry().is_none()
+        && saved.row.as_ref().is_some_and(|row| {
+            row.entry_hash == source.position.hash
+                && row.author == source.author
+                && row.created_millis == source.position.created
+                && row.session_id == session
+        })
+}
+
+fn record(snapshot: &Snapshot, sek: &Sek, room: &Digest32, id: u64) -> Result<Stored> {
+    let segment = snapshot
+        .get_segment_bounded(
+            room,
+            SegmentKind::PrivateSession,
+            id,
+            2 * crate::node::sessionstream::MAX_RECORD,
+        )?
+        .ok_or(Error::MalformedAtRest("current Session opening missing"))?;
+    Stored::read(&open_segment(
+        sek,
+        SegmentKind::PrivateSession,
+        id,
+        &segment,
+    )?)
+}
+
+// Connection-local progress only: active-opening position, pending position within
+// that opening's group, and that group. Never serialized or used as a history cursor.
+type HintCursor = (Option<Key>, Option<Key>, Option<Digest32>);
+
+impl ChannelState {
+    /// Reader-known originals only. One hint leaves room for every bounded native
+    /// resolution part; no history-sized list or attempted-hash set is held.
+    pub(crate) fn private_reconcile_hints(
+        &self,
+        store: &Store,
+        author: &Digest32,
+        cursor: HintCursor,
+    ) -> Result<Option<(Vec<Digest32>, Option<HintCursor>)>> {
+        let view = self
+            .entries
+            .render_view(store, &self.sek, &self.channel_id)?;
+        let (known, refreshing) = self.drive_from_known_view(&view)?;
+        if !known.contains(author) || refreshing.contains(author) || self.has_left(author) {
+            return Ok(None);
+        }
+        let Some(read) = Read::existing(view.snapshot(), &self.sek, &self.channel_id)? else {
+            return Ok(None);
+        };
+        if !read.header.ready
+            || !read.header.locality
+            || !read.header.activity.caught_up()
+            || !read.activity_authored()
+            || read.next(Tree::MetadataDirty, None)?.is_some()
+        {
+            return Ok(None);
+        }
+        let root = read
+            .find(Tree::ChronOpenSessions, &activity_index::hash_key(author))?
+            .unwrap_or(0);
+        let mut cursor = cursor;
+        let mut hashes = Vec::with_capacity(crate::node::sessionstream::current::RECONCILE_HINTS);
+        // One looking quantum remains bounded even when expiry has retired inputs
+        // whose ordinary projection cleanup has not removed their live locators yet.
+        for _ in 0..32 {
+            if hashes.len() == crate::node::sessionstream::current::RECONCILE_HINTS {
+                hashes.sort_unstable();
+                hashes.dedup();
+                return Ok(Some((hashes, Some(cursor))));
+            }
+            if let Some(group) = cursor.2 {
+                let next = read.activity_next(
+                    ActivityTree::RawPending,
+                    cursor.1.or_else(|| Some(activity_index::hash_key(&group))),
+                )?;
+                if let Some((position, _)) = next.filter(|(position, _)| position[..32] == group) {
+                    cursor.1 = Some(position);
+                    let mut global = position;
+                    global[..32].fill(0);
+                    let Some(id) = read.find(Tree::ActivityCreated, &global)? else {
+                        continue;
+                    };
+                    let Some(fact) = activity_index::fact_if(&read, id)? else {
+                        continue;
+                    };
+                    if fact.author != *author
+                        || fact.group() != group
+                        || !fact.answerable
+                        || !matches!(fact.kind, Kind::Approval | Kind::Question)
+                        || fact.association.is_none()
+                        || fact.part.is_some_and(|(number, _)| number != 1)
+                    {
+                        continue;
+                    }
+                    let saved = record(view.snapshot(), &self.sek, &self.channel_id, id)?;
+                    if saved.record.hash() == fact.hash
+                        && saved.record.message.header.author_id == *author
+                        && saved.record.legacy_entry().is_none()
+                        && !super::super::private_session::expired(
+                            &saved,
+                            self.now_hint,
+                            self.expiry(),
+                            &super::super::entry_store::fence_snapshot(
+                                view.snapshot(),
+                                &self.sek,
+                                &self.channel_id,
+                            ),
+                        )?
+                    {
+                        hashes.push(fact.hash);
+                    }
+                    continue;
+                }
+                cursor.2 = None;
+                cursor.1 = None;
+            }
+            let Some((position, id)) = read.nested_next(root, cursor.0)? else {
+                hashes.sort_unstable();
+                hashes.dedup();
+                return Ok(Some((hashes, None)));
+            };
+            cursor.0 = Some(position);
+            let bytes = read.descriptor(id)?;
+            let mut d = crate::cbor::Decoder::new(&bytes);
+            let row = Descriptor::read(&mut d)?;
+            d.finish()?;
+            if row.node != *author || row.position.key() != position || row.ended.is_some() {
+                return Err(Error::MalformedAtRest("Session reconciliation opening"));
+            }
+            if !row.opening.position.private
+                || super::private_index::find(
+                    view.snapshot(),
+                    &self.sek,
+                    &self.channel_id,
+                    &row.opening.position.hash,
+                )? != Some(row.opening.id)
+            {
+                continue;
+            }
+            let saved = record(view.snapshot(), &self.sek, &self.channel_id, row.opening.id)?;
+            if saved.record.legacy_entry().is_some() {
+                continue;
+            }
+            if !source_matches(&saved, row.opening, &row.id) {
+                return Err(Error::MalformedAtRest("Session reconciliation original"));
+            }
+            if super::super::private_session::expired(
+                &saved,
+                self.now_hint,
+                self.expiry(),
+                &super::super::entry_store::fence_snapshot(
+                    view.snapshot(),
+                    &self.sek,
+                    &self.channel_id,
+                ),
+            )? {
+                continue;
+            }
+            cursor.2 = Some(activity_index::group(&row.id, author));
+            hashes.push(row.opening.position.hash);
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        Ok(Some((hashes, Some(cursor))))
+    }
+}
+
+/// Point-select one actual disposition of an already checked, permitted local
+/// original. Unknown, still waiting and retired inputs say
+/// nothing; they never manufacture a resolution or permission.
+pub(in crate::node::channel) fn disposition(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    id: u64,
+    original: &Stored,
+) -> Result<Option<Vec<u64>>> {
+    let Some(read) = Read::existing(snapshot, sek, room)? else {
+        return Err(Error::StreamRefused(super::floor_index::PREPARING));
+    };
+    if !read.header.ready || !read.activity_authored() {
+        return Err(Error::StreamRefused(super::floor_index::PREPARING));
+    }
+    let Some(row) = original.row.as_ref() else {
+        return Ok(None);
+    };
+    let hash = original.record.hash();
+    if row.author != *author || row.entry_hash != hash {
+        return Ok(None);
+    }
+    if Envelope::parse(&row.body).is_ok_and(|env| env.kind == SESSION) {
+        if read
+            .find(
+                Tree::MetadataDirty,
+                &super::locality::group(author, &row.session_id),
+            )?
+            .is_some()
+        {
+            // The caller has already authorized this exact native original.
+            // Wait on the native projection publication, never sign absence.
+            return Err(Error::StreamRefused(super::floor_index::PREPARING));
+        }
+        // An ordinary key refresh can retain the original opening while publishing
+        // an identical logical copy. Resolve only that exact native lifecycle body,
+        // never the current group (which may now be a different reopened Session).
+        let opening_hash = match read.find(Tree::OpeningHash, &activity_index::hash_key(&hash))? {
+            Some(_) => hash,
+            None => {
+                let Some(id) = super::private_index::matching_lifecycle(
+                    snapshot,
+                    sek,
+                    room,
+                    author,
+                    row.created_millis,
+                    &row.body,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let copy = record(snapshot, sek, room, id)?;
+                let Some(copy_row) = copy.row.as_ref() else {
+                    return Ok(None);
+                };
+                if copy.record.legacy_entry().is_some()
+                    || copy.record.message.header.author_id != *author
+                    || copy_row.author != *author
+                    || copy_row.session_id != row.session_id
+                    || copy_row.created_millis != row.created_millis
+                    || copy_row.body != row.body
+                {
+                    return Ok(None);
+                }
+                copy.record.hash()
+            }
+        };
+        let Some(id) = read.find(Tree::OpeningHash, &activity_index::hash_key(&opening_hash))?
+        else {
+            return Ok(None);
+        };
+        let bytes = read.descriptor(id)?;
+        let mut d = crate::cbor::Decoder::new(&bytes);
+        let opening = Descriptor::read(&mut d)?;
+        d.finish()?;
+        let Some(ended) = opening.ended else {
+            return Ok(None);
+        };
+        if opening.node != *author
+            || opening.id != row.session_id
+            || opening.opening.position.hash != opening_hash
+            || !ended.position.private
+            || ended.author != *author
+            || super::private_index::find(snapshot, sek, room, &ended.position.hash)?
+                != Some(ended.id)
+        {
+            return Ok(None);
+        }
+        let saved = record(snapshot, sek, room, ended.id)?;
+        return Ok((source_matches(&saved, ended, &row.session_id)
+            && saved.row.as_ref().is_some_and(|row| {
+                Envelope::parse(&row.body).is_ok_and(|env| env.kind == SESSION_END)
+            }))
+        .then(|| vec![ended.id]));
+    }
+    let Some(fact) = activity_index::fact_if(&read, id)? else {
+        return Ok(None);
+    };
+    let Some(occurrence) = fact.association.filter(|_| {
+        fact.author == *author
+            && fact.hash == hash
+            && fact.session == row.session_id
+            && matches!(fact.kind, Kind::Approval | Kind::Question)
+    }) else {
+        return Ok(None);
+    };
+    let scope = super::activity_fold::authored_reference(&fact, &occurrence);
+    let mut before = Some(activity_index::ordered_key(&scope, &[255; 32]));
+    let mut parts = Vec::new();
+    let mut total = None;
+    let mut expected = None;
+    for _ in 0..crate::node::sessionstream::current::RECONCILE_RECORDS {
+        let Some((position, _)) = read.activity_previous(ActivityTree::Outcomes, before)? else {
+            return Ok(None);
+        };
+        if position[..32] != scope {
+            return Ok(None);
+        }
+        before = Some(position);
+        let mut global = position;
+        global[..32].fill(0);
+        let Some(id) = read.find(Tree::ActivityCreated, &global)? else {
+            return Ok(None);
+        };
+        let Some(outcome) = activity_index::fact_if(&read, id)? else {
+            return Ok(None);
+        };
+        if outcome.author != *author
+            || outcome.session != row.session_id
+            || outcome.association != Some(occurrence)
+            || outcome.kind != Kind::Resolved
+            || super::private_index::find(snapshot, sek, room, &outcome.hash)? != Some(id)
+        {
+            return Ok(None);
+        }
+        match outcome.part {
+            None if parts.is_empty() => return Ok(Some(vec![id])),
+            Some((number, count)) => {
+                if count == 0
+                    || count > crate::node::sessionstream::current::RECONCILE_RECORDS as u64
+                    || number == 0
+                    || number > count
+                    || total.is_some_and(|total| total != count)
+                    || expected.is_some_and(|expected| expected != number)
+                {
+                    return Ok(None);
+                }
+                if parts.is_empty() && number != count {
+                    // A later append may never arrive. Silence changes no state
+                    // and cannot hold this origin's other private activity.
+                    return Ok(None);
+                }
+                total = Some(count);
+                expected = Some(number.saturating_sub(1));
+                parts.push(id);
+                if number == 1 {
+                    parts.reverse();
+                    return Ok(Some(parts));
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 /// A point-selected active opening and its exact metadata successors. Holding this
 /// snapshot keeps a multi-part copy independent of the new records it appends.
 pub(in crate::node::channel) struct Opening<'a> {
@@ -196,21 +760,7 @@ pub(in crate::node::channel) struct Opening<'a> {
 
 impl Opening<'_> {
     pub fn record(&self, id: u64) -> Result<Stored> {
-        let segment = self
-            .snapshot
-            .get_segment_bounded(
-                self.room,
-                SegmentKind::PrivateSession,
-                id,
-                2 * crate::node::sessionstream::MAX_RECORD,
-            )?
-            .ok_or(Error::MalformedAtRest("current Session opening missing"))?;
-        Stored::read(&open_segment(
-            self.sek,
-            SegmentKind::PrivateSession,
-            id,
-            &segment,
-        )?)
+        record(self.snapshot, self.sek, self.room, id)
     }
 
     pub fn next(&self, after: u64) -> Result<Option<u64>> {
