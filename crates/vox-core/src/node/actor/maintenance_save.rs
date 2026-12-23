@@ -1204,21 +1204,15 @@ impl Node {
         if let Ok(completed) = &returned {
             completed.mark_package_receipts(&mut pending.continuation);
         }
+        #[cfg(feature = "authority-candidate")]
+        let current_sources_changed = returned.as_ref().is_ok_and(|completed|
+            matches!(completed, Completed::Private(done) if done.current_sources_changed()));
         let result = match returned {
             Ok(mut completed) if installable => {
-                #[cfg(feature = "authority-candidate")]
-                let current_sources_changed = matches!(&completed, Completed::Private(done) if done.current_sources_changed());
                 let pin = completed.take_history_pin();
                 let receipt = completed.finish(&mut channel, &pending.store);
                 held = receipt.held;
                 let publication = channel.publish_history_read(Arc::clone(&pending.store));
-                #[cfg(feature = "authority-candidate")]
-                if current_sources_changed && receipt.result.is_ok() && publication.is_ok() {
-                    // The native commit changed exact operation coordinates.
-                    // Reconsider old admission waits under that new basis;
-                    // no need, role, source or effect is declared complete.
-                    self.history_frontier.current_access_changed(room);
-                }
                 if publication.is_err() {
                     if let Some(pin) = pin {
                         self.failed_post_reads.insert(
@@ -1252,6 +1246,13 @@ impl Node {
                 Err(error)
             }
         };
+        #[cfg(feature = "authority-candidate")]
+        if current_sources_changed {
+            // The actual native commit happened even if attachment changed
+            // before install or publication failed. Reconsidering reads the
+            // committed basis; it grants no permission and completes no debt.
+            self.history_frontier.current_access_changed(room);
+        }
         // Permission news (every teller decides again what it tells) where an input of what this
         // node may serve a peer can have changed: a legacy projection that advanced (legacy
         // content eligibility; not told apart cheaply) and an administrative removal that

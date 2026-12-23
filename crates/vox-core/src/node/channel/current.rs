@@ -1702,6 +1702,7 @@ impl Read<'_> {
                 };
                 if let Some(previous) = previous.filter(|previous| {
                     previous.ready
+                        && previous.lower_generation <= source.generation
                         && previous.lower <= lower
                         && previous.head.root.controls == next.head.root.controls
                         && previous.head.root.frontier == next.head.root.frontier
@@ -2584,6 +2585,32 @@ pub(super) fn wall() -> Ms {
 }
 
 impl ChannelState {
+    /// Discovery may use one verified remote author without claiming that
+    /// the room's other Session control frontiers are complete.
+    pub(crate) fn current_session_bootstrap_ready(
+        &self,
+        store: &Store,
+        missing: Digest32,
+        now: Ms,
+    ) -> Result<bool> {
+        let me = self.me();
+        if missing == me {
+            return Ok(false);
+        }
+        let read = self.history_read(store)?;
+        let mut previous = None;
+        for (author, _) in self.drive.receivers.keys() {
+            if *author == me || *author == missing || previous == Some(author) {
+                continue;
+            }
+            previous = Some(author);
+            if read.current_session_evidence(author, &me, now)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn current_session_recovery_owed(&self, store: &Store) -> Result<bool> {
         let read = self.history_read(store)?;
         for author in self.authors.keys() {

@@ -803,7 +803,16 @@ impl Node {
             DriveWait::Upgrade(pending_upgrade::UpgradeWait::ControlFrontier {
                 author,
                 through,
-            }) => channel.private_control_frontier_ready(&store, &author, through),
+            }) => {
+                let ready = channel.private_control_frontier_ready(&store, &author, through)?;
+                #[cfg(feature = "authority-candidate")]
+                if !ready
+                    && channel.current_session_bootstrap_ready(&store, author, self.now_ms())?
+                {
+                    return Ok(true);
+                }
+                Ok(ready)
+            }
             DriveWait::Support => self
                 .support_recipients_checked(&room, &channel, &store)
                 .map(|(ready, _)| ready),
@@ -1908,8 +1917,31 @@ impl Node {
                 DriveStage::Upgrade,
                 maintenance_save::Saved::Private(Saved::UpgradeWaiting(reason)),
             ) => {
-                prerequisite = DriveWait::Upgrade(reason);
-                None
+                #[cfg(feature = "authority-candidate")]
+                let ready =
+                    if let pending_upgrade::UpgradeWait::ControlFrontier { author, .. } = reason {
+                        let now = self.now_ms();
+                        let channel = continuation.instance.lock().await;
+                        channel.current_session_bootstrap_ready(&lifetime.store, author, now)
+                    } else {
+                        Ok(false)
+                    };
+                #[cfg(not(feature = "authority-candidate"))]
+                let ready: crate::error::Result<bool> = Ok(false);
+                match ready {
+                    Ok(true) => Some((
+                        DriveStage::Sessions,
+                        maintenance_save::Work::Projection(ProjectionWork::Sessions),
+                    )),
+                    Ok(false) => {
+                        prerequisite = DriveWait::Upgrade(reason);
+                        None
+                    }
+                    Err(error) => {
+                        self.reject_owned_private(room, error, continuation, reply);
+                        return;
+                    }
+                }
             }
             // The chain waits for the Session view's openings only. The activity index and the
             // waiting count took at most one bounded step in that turn and are kept by their
