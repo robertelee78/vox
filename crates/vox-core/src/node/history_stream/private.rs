@@ -158,6 +158,19 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
             } else {
                 0
             };
+            let wants_current = (parked && seen == 0)
+                || through.after.saturating_sub(seen) > sessionstream::PAGE_RECORDS as u64;
+            let origin = candidate
+                && wants_current
+                && locked(c, move |room, _| Ok(room.holds_drive_key(&peer))).await?;
+            if candidate && parked && wants_current && !origin {
+                // A relay's arrival cursor cannot select the author's
+                // current turn. Keep its old automatic tail parked; explicit
+                // history still uses this same donor and its original bounds.
+                state.quiet = Some(at);
+                state.undecided = published;
+                return archive_or_idle(c, state, owed).await;
+            }
             if candidate
                 && !state
                     .current_refused
@@ -165,8 +178,7 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
                     .is_some_and(|(anchor, revision)| {
                         anchor == through && *revision == ask.revision
                     })
-                && ((parked && seen == 0)
-                    || through.after.saturating_sub(seen) > sessionstream::PAGE_RECORDS as u64)
+                && wants_current
             {
                 let resume = state.selection.as_ref().filter(|(anchor, rev, token)| {
                     anchor.incarnation == through.incarnation
@@ -176,9 +188,7 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
                         // selection. A new tip must select fresh dispositions.
                         && (!token.is_empty() || anchor == through)
                 });
-                if resume.is_none_or(|(_, _, token)| !token.is_empty())
-                    && locked(c, move |room, _| Ok(room.holds_drive_key(&peer))).await?
-                {
+                if resume.is_none_or(|(_, _, token)| !token.is_empty()) && origin {
                     ask.query = sessionstream::Query::Current {
                         through: resume.map_or(through, |(anchor, _, _)| anchor).clone(),
                         nonce: crate::identity::rng::random_array()?,
