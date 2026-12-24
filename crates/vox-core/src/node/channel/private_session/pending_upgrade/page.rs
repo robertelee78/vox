@@ -58,6 +58,94 @@ pub(crate) struct PageFlow {
 }
 
 impl PageFlow {
+    pub(crate) fn preparing(error: &Error) -> bool {
+        floor_index::preparing(error)
+    }
+
+    fn preparing_record_hash(&self, index: usize) -> Option<Digest32> {
+        match &self.archive {
+            Some((_, plan)) => plan.positions.get(index).map(|position| position.hash),
+            None => self
+                .headers
+                .get(index)
+                .and_then(|header| *header)
+                .map(|h| h.hash),
+        }
+    }
+
+    /// Recover only this stage's input after a native permission quantum saved local
+    /// progress. No receipt or cursor advances; a consumed Apply preview is prepared again.
+    pub(crate) fn resume_preparing(&mut self, completed: &mut CompletedUpgrade) -> Result<bool> {
+        if !completed.result.as_ref().is_err_and(Self::preparing) {
+            return Ok(false);
+        }
+        let mismatch = || Error::Profile("private preparation does not match its page stage");
+        match std::mem::replace(&mut completed.pending.work, Work::Controls) {
+            Work::Check {
+                wire,
+                preview,
+                current_floor,
+            } => {
+                let i = match self.stage {
+                    Stage::Authenticate(i) if !preview => i,
+                    Stage::Preview(i) if preview => i,
+                    _ => return Err(mismatch()),
+                };
+                if current_floor != self.selected_floor(i)
+                    || !self.page.records.get(i).is_some_and(Vec::is_empty)
+                    || (preview
+                        && self.preparing_record_hash(i).is_none_or(|hash| {
+                            Record::read(&wire).map_or(true, |record| record.hash() != hash)
+                        }))
+                {
+                    return Err(mismatch());
+                }
+                self.page.records[i] = wire;
+            }
+            Work::Receive { wire, authority } => {
+                let Stage::Apply(i) = self.stage else {
+                    return Err(mismatch());
+                };
+                if authority != Some(self.authority)
+                    || !self.page.records.get(i).is_some_and(Vec::is_empty)
+                    || self.preparing_record_hash(i).is_none_or(|hash| {
+                        Record::read(&wire).map_or(true, |record| record.hash() != hash)
+                    })
+                {
+                    return Err(mismatch());
+                }
+                self.page.records[i] = wire;
+                // Apply consumed its disposable preview before the native step. Permission
+                // preparation precedes receive/decryption, so obtain a fresh preview again.
+                self.stage = Stage::Preview(i);
+            }
+            Work::Cached { hash, .. } => {
+                let expected = match self.stage {
+                    Stage::Cached(i) => self
+                        .headers
+                        .get(i)
+                        .and_then(|header| *header)
+                        .map(|h| h.hash),
+                    Stage::Inventory(i) => self.page.hints.get(i).map(|hint| hint.hash),
+                    Stage::Retained(i) => self
+                        .archive
+                        .as_ref()
+                        .and_then(|(_, plan)| plan.positions.get(i))
+                        .map(|position| position.hash),
+                    _ => return Err(mismatch()),
+                };
+                if expected != Some(hash) {
+                    return Err(mismatch());
+                }
+            }
+            work => {
+                completed.pending.work = work;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn live(
         channel: &mut ChannelState,
         store: &Store,

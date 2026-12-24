@@ -410,11 +410,29 @@ impl Completed {
     }
     pub(super) fn finish(self, channel: &mut ChannelState, store: &Store) -> Result<Saved> {
         match self {
-            Self::Native { completed, kind } => {
-                let saved = if matches!(&kind, NativeKind::PublicGeneration) {
-                    channel.finish_pending_public_generation(*completed)?
+            Self::Native {
+                mut completed,
+                mut kind,
+            } => {
+                let preparing = match &mut kind {
+                    NativeKind::Flow(flow) => flow.resume_preparing(&mut completed),
+                    _ => Ok(false),
+                };
+                let installed = if matches!(&kind, NativeKind::PublicGeneration) {
+                    channel.finish_pending_public_generation(*completed)
                 } else {
-                    channel.finish_pending_private_upgrade(*completed)?
+                    channel.finish_pending_private_upgrade(*completed)
+                };
+                let saved = match installed {
+                    Err(error) if pending_upgrade::PageFlow::preparing(&error) => {
+                        if preparing? {
+                            if let NativeKind::Flow(flow) = kind {
+                                return Ok(Saved::Flow(flow));
+                            }
+                        }
+                        return Err(error);
+                    }
+                    installed => installed?,
                 };
                 #[cfg(feature = "authority-candidate")]
                 if saved.current_sources_changed {

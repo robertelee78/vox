@@ -782,8 +782,9 @@ impl PendingUpgrade {
         check: impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
     ) -> CompletedUpgrade {
         let sek = self.sek.clone();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            sek.with(|sek| {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sek.with(|sek| {
                 if let Some(input) = self.drive_input.take() {
                     self.drive = DriveState::from_state(&input)?;
                 }
@@ -824,7 +825,15 @@ impl PendingUpgrade {
                         )
                     }
                     Work::Receive { wire, authority } => {
-                        let hash = self.receive(store, sek, &wire, authority)?;
+                        let hash = match self.receive(store, sek, &wire, authority) {
+                            Ok(hash) => hash,
+                            Err(error) => {
+                                if floor_index::preparing(&error) {
+                                    self.work = Work::Receive { wire, authority };
+                                }
+                                return Err(error);
+                            }
+                        };
                         (SessionAdvance::Advanced, Some(hash))
                     }
                     #[cfg(feature = "authority-candidate")]
@@ -1020,6 +1029,7 @@ impl PendingUpgrade {
                         preview: want_preview,
                         current_floor,
                     } => {
+                        let checked = (|| -> Result<()> {
                         let record = Record::read(&wire)?;
                         let author = record.message.header.author_id;
                         checked_unknown = !self.authors.contains_key(&author);
@@ -1093,6 +1103,7 @@ impl PendingUpgrade {
                                 };
                             let allowed = match permitted {
                                 Ok(allowed) => allowed,
+                                Err(error) if floor_index::preparing(&error) => return Err(error),
                                 // Unproved records stay undisclosed; they do not
                                 // pin another Session's signed current selection.
                                 Err(error)
@@ -1130,12 +1141,25 @@ impl PendingUpgrade {
                                 });
                             }
                         }
+                        Ok(())
+                        })();
+                        if let Err(error) = checked {
+                            if floor_index::preparing(&error) {
+                                self.work = Work::Check {
+                                    wire,
+                                    preview: want_preview,
+                                    current_floor,
+                                };
+                            }
+                            return Err(error);
+                        }
                         checked_wire = Some(wire);
                         (SessionAdvance::Waiting, None)
                     }
                     Work::Cached { hash, at } => {
+                        let checked = (|| -> Result<bool> {
                         let snapshot = store.snapshot()?;
-                        cached = Some(
+                        Ok(
                             match private_index::find(&snapshot, sek, &self.room, &hash)? {
                                 Some(id) => match self.at_in(&snapshot, sek, id)? {
                                     Some(saved) => {
@@ -1154,7 +1178,17 @@ impl PendingUpgrade {
                                 },
                                 None => false,
                             },
-                        );
+                        )
+                        })();
+                        cached = Some(match checked {
+                            Ok(cached) => cached,
+                            Err(error) => {
+                                if floor_index::preparing(&error) {
+                                    self.work = Work::Cached { hash, at };
+                                }
+                                return Err(error);
+                            }
+                        });
                         (SessionAdvance::Waiting, None)
                     }
                     Work::Serve(serving) => {
@@ -1270,11 +1304,11 @@ impl PendingUpgrade {
                     session_rendered: self.news.len(),
                 })
             })
-        }))
-        .unwrap_or_else(|_| {
-            self.receive_persisting = true;
-            Err(Error::Profile("private upgrade worker stopped"))
-        });
+            }))
+            .unwrap_or_else(|_| {
+                self.receive_persisting = true;
+                Err(Error::Profile("private upgrade worker stopped"))
+            });
         CompletedUpgrade {
             pending: self,
             result,

@@ -9,6 +9,7 @@
 //! never taken.
 
 use super::*;
+use crate::node::channel::pending_upgrade::CompletedUpgrade;
 use crate::node::history_budget::{BufferCharge, Job, Lane};
 use crate::node::history_stream::private::PrivateSink;
 use crate::node::history_stream::Serving;
@@ -188,6 +189,12 @@ async fn page(
                 ask = back.ok_or(Error::Profile("held private page lost its ask"))?;
                 released.await;
             }
+            Ran::Progressed(back) => {
+                // native() has relinquished its job, buffers, leases and room owner.
+                // Re-enter with fresh admission and every native permission check.
+                ask = back;
+                tokio::task::yield_now().await;
+            }
         }
     }
 }
@@ -246,6 +253,11 @@ pub(crate) async fn discover(
     let (mut saved, nonce) = match ran {
         Ran::Saved(saved, _, nonce) => (saved, nonce),
         Ran::Held(released, _) => return Ok(Quantum::Held(released)),
+        Ran::Progressed(_) => {
+            return Err(Error::Profile(
+                "private discovery returned a page continuation",
+            ));
+        }
     };
     use crate::node::channel::pending_upgrade::Discovered;
     Ok(
@@ -304,6 +316,8 @@ enum Ran {
         Option<[u8; crate::atrest::sek::NONCE_LEN]>,
     ),
     Held(Released, Option<Ask>),
+    /// A page's bounded local preparation saved progress; no external fact is missing.
+    Progressed(Ask),
 }
 
 /// The native private step for `peer` in `room`, with every serve check: the room's last
@@ -462,22 +476,26 @@ async fn native(
                 completed.result = Err(error);
             }
         }
+        let preparing = completed.take_preparing_serve_ask();
         if looks {
             // It changed nothing: nothing to install and no ownership to release.
             return Ok(Ran::Saved(completed.result?, Arc::clone(&store), nonce));
         }
-        #[cfg(feature = "authority-candidate")]
-        let reconciliation_preparing = reconcile_wait.is_some()
-            && completed
-                .result
-                .as_ref()
-                .is_err_and(ChannelState::authorization_refreshing);
         let mut room = shared.blocking_lock();
         let saved = room.finish_pending_private_upgrade(completed);
         room.release_pending_text(&owner, false);
         drop(room);
+        if let Some(ask) =
+            preparing.filter(|_| saved.as_ref().is_err_and(CompletedUpgrade::serve_preparing))
+        {
+            // Returning drops the old admission and any Reconcile wait/ask copy.
+            return Ok(Ran::Progressed(ask));
+        }
         #[cfg(feature = "authority-candidate")]
-        if reconciliation_preparing {
+        if saved
+            .as_ref()
+            .is_err_and(ChannelState::authorization_refreshing)
+        {
             if let Some((released, ask)) = reconcile_wait {
                 return Ok(Ran::Held(released, Some(ask)));
             }
