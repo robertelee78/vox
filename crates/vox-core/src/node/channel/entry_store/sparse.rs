@@ -4095,6 +4095,9 @@ impl Write<'_, '_> {
                 .insert(*author, state.clone());
             advanced += 1;
         }
+        if advanced != 0 {
+            self.batch.touch_history(self.channel, *author, None);
+        }
         Ok(ContiguousAdvance {
             state: (advanced != 0).then_some(state.clone()),
             // This is deliberately conservative: an exact full page schedules one bounded
