@@ -1126,6 +1126,9 @@ pub fn read(
                     })
                     .map(|r| (r.session_id.as_str(), r.author))
                     .collect();
+                if found.iter().any(|(id, _)| *id == typed) {
+                    found.retain(|(id, _)| *id == typed);
+                }
                 found.sort_unstable();
                 found.dedup();
                 let [(id, node)] = found.as_slice() else {

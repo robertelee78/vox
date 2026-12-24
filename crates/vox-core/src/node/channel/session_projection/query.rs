@@ -198,6 +198,12 @@ pub(crate) enum Query {
         node: Digest32,
         id: String,
     },
+    /// Select a whole id without walking other Sessions. Every listed member participates
+    /// in ambiguity; only the unique readable member's metadata may be returned.
+    SelectExact {
+        node: Option<Digest32>,
+        id: String,
+    },
     /// One exact opening, including its end, for bounded receipt retention.
     Opening {
         node: Digest32,
@@ -808,6 +814,11 @@ impl ChannelState {
                     older: false,
                     revision,
                 }),
+                Query::SelectExact { .. } => Ok(Reply::Page {
+                    rows: Vec::new(),
+                    more: false,
+                    revision,
+                }),
                 Query::Page {
                     revision: previous, ..
                 } => {
@@ -1245,6 +1256,41 @@ impl ChannelState {
                     return Err(Failure::Request(CHANGED));
                 }
                 Ok(Reply::Valid)
+            }
+            Query::SelectExact { node, id } => {
+                let mut selected = None;
+                for member in self.authors.keys().filter(|member| {
+                    !self.has_left(member) && node.is_none_or(|node| node == **member)
+                }) {
+                    let group =
+                        sha256_concat(&[b"vox/session-projection/id/v1", member, id.as_bytes()]);
+                    let Some(row_id) = read.find(Tree::Groups, &hash_key(&group))? else {
+                        continue;
+                    };
+                    let Some(row) = live_descriptor(&read, row_id)? else {
+                        continue;
+                    };
+                    if row.node != *member || row.id != id {
+                        return Err(Error::MalformedAtRest("Session selection binding").into());
+                    }
+                    if selected.is_some() {
+                        return Err(Failure::Request(crate::node::sessions::EXACT_ID_AMBIGUOUS));
+                    }
+                    selected = Some(row);
+                }
+                if let Some(row) = &selected {
+                    readable(&row.node)?;
+                }
+                // A miss may still be a prefix or name. Preserve the page's uncertainty
+                // instead of proving absence before that existing search has run.
+                Ok(Reply::Page {
+                    rows: selected
+                        .map(|row| Row::new(row, true))
+                        .into_iter()
+                        .collect(),
+                    more: false,
+                    revision,
+                })
             }
             Query::Exact { node, id } => {
                 readable(&node)?;
