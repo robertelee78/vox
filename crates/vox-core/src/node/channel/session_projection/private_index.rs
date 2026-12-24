@@ -227,6 +227,7 @@ pub(in crate::node::channel) fn matching_lifecycle(
     }
 }
 
+#[cfg(not(feature = "authority-candidate"))]
 pub(in crate::node::channel) fn candidate_after(
     snapshot: &Snapshot,
     sek: &Sek,

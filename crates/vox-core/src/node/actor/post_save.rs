@@ -193,6 +193,15 @@ pub(super) enum Pending {
 }
 
 impl Pending {
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn instance(&self) -> Option<&SharedChannel> {
+        match self {
+            Self::Append(pending) => Some(&pending.instance),
+            Self::Maintenance(pending) => Some(pending.instance()),
+            Self::Metadata(_) => None,
+        }
+    }
+
     pub(super) fn owner(&self) -> std::sync::Weak<()> {
         match self {
             Self::Append(pending) => Arc::downgrade(&pending.owner),
@@ -1104,6 +1113,8 @@ impl Node {
                 Err(fault)
             }
         };
+        #[cfg(feature = "authority-candidate")]
+        channel.note_publication_complete();
         drop(channel);
         let _ = pending.task.await;
         match result {

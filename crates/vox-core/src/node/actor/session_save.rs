@@ -733,6 +733,14 @@ struct DriveChain {
 enum After {
     Append(String),
     Ingress(String),
+    #[cfg(feature = "authority-candidate")]
+    ReconcileEnd {
+        epoch: u64,
+        peer: Digest32,
+        selector: crate::node::channel::pending_session::EndSelector,
+        nonce: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
+        reply: oneshot::Sender<private_serve::EndReply>,
+    },
     Drive {
         ensure: bool,
         guard: Option<computer::ComputerPolicyGuard>,
@@ -900,6 +908,79 @@ impl Node {
             ring,
             reservation,
         })
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(super) async fn begin_owned_end_refresh(
+        &mut self,
+        request: private_serve::EndRequest,
+        reply: oneshot::Sender<private_serve::EndReply>,
+    ) {
+        use private_serve::EndReply;
+        let Some(instance) = self.channels.get(&request.room).cloned() else {
+            let _ = reply.send(EndReply::Refused);
+            return;
+        };
+        if !request
+            .instance
+            .upgrade()
+            .is_some_and(|served| Arc::ptr_eq(&served, &instance))
+        {
+            let _ = reply.send(EndReply::Refused);
+            return;
+        }
+        {
+            let channel = instance.lock().await;
+            if channel.epoch() != request.epoch {
+                let _ = reply.send(EndReply::Refused);
+                return;
+            }
+            if let Some(pending) = self.pending_posts.get(&request.room) {
+                let same_instance = pending
+                    .instance()
+                    .is_some_and(|saved| Arc::ptr_eq(saved, &instance));
+                let live_owner = pending.owner().upgrade().is_some();
+                let _ = reply.send(if same_instance && live_owner {
+                    EndReply::Busy
+                } else {
+                    EndReply::Refused
+                });
+                return;
+            }
+        }
+        let Some((_, guard)) = self.current_private_context() else {
+            let _ = reply.send(EndReply::Refused);
+            return;
+        };
+        let nonce = guard.nonce;
+        if nonce != self.trust_incarnation {
+            let _ = reply.send(EndReply::Refused);
+            return;
+        }
+        drop(guard);
+        let continuation = SessionContinuation::new(
+            instance,
+            self.delivery_epoch,
+            After::ReconcileEnd {
+                epoch: request.epoch,
+                peer: request.peer,
+                selector: request.selector,
+                nonce,
+                reply,
+            },
+        );
+        self.begin_pending_maintenance(
+            request.room,
+            maintenance_save::Work::DirectSession(SessionWrite::ReconcileEnd {
+                epoch: request.epoch,
+                peer: request.peer,
+                selector: request.selector,
+                nonce,
+            }),
+            maintenance_save::Continuation::Session(continuation),
+            None,
+        )
+        .await;
     }
 
     /// Command dispatch routes here with the original reply/admission, not through an async
@@ -1167,6 +1248,27 @@ impl Node {
                 ));
             }
         }
+        #[cfg(feature = "authority-candidate")]
+        if matches!(&continuation.after, After::ReconcileEnd { .. }) {
+            let busy = matches!(
+                &error,
+                Error::Profile("room publication is busy; retry this operation")
+            ) && continuation.attached(self, &room)
+                && self.pending_posts.get(&room).is_some_and(|pending| {
+                    pending.owner().upgrade().is_some()
+                        && pending
+                            .instance()
+                            .is_some_and(|saved| Arc::ptr_eq(saved, &continuation.instance))
+                });
+            let After::ReconcileEnd { reply, .. } = continuation.after else {
+                unreachable!()
+            };
+            let _ = reply.send(if busy {
+                private_serve::EndReply::Busy
+            } else {
+                private_serve::EndReply::Refused
+            });
+        }
         if let Some(reply) = reply {
             let _ = reply.send(Outcome::Failed(fault));
         }
@@ -1281,6 +1383,71 @@ impl Node {
         } = continuation;
         let ingress = matches!(&after, After::Ingress(_));
         match (after, saved) {
+            #[cfg(feature = "authority-candidate")]
+            (
+                After::ReconcileEnd {
+                    epoch,
+                    peer,
+                    selector,
+                    nonce,
+                    reply: endpoint_reply,
+                },
+                SessionSaved::Refreshed(SessionRefresh::Progressed),
+            ) => {
+                // The same selector and reply survive bounded floor preparation;
+                // re-admit without retaining the old publication/secret owner.
+                drop(lifetime);
+                self.continue_owned_session(
+                    room,
+                    SessionWrite::ReconcileEnd {
+                        epoch,
+                        peer,
+                        selector,
+                        nonce,
+                    },
+                    SessionContinuation::new(
+                        instance,
+                        attachment,
+                        After::ReconcileEnd {
+                            epoch,
+                            peer,
+                            selector,
+                            nonce,
+                            reply: endpoint_reply,
+                        },
+                    ),
+                    None,
+                )
+                .await;
+            }
+            #[cfg(feature = "authority-candidate")]
+            (
+                After::ReconcileEnd {
+                    reply: endpoint_reply,
+                    ..
+                },
+                SessionSaved::EndRefused,
+            ) => {
+                let _ = endpoint_reply.send(private_serve::EndReply::Refused);
+            }
+            #[cfg(feature = "authority-candidate")]
+            (
+                After::ReconcileEnd {
+                    reply: endpoint_reply,
+                    ..
+                },
+                SessionSaved::EndRefreshed { changed },
+            ) => {
+                if changed {
+                    self.note_local_append(&room);
+                    self.say_session_news(&room).await;
+                }
+                let _ = endpoint_reply.send(private_serve::EndReply::Done);
+                drop(lifetime);
+                if changed {
+                    Box::pin(self.begin_owned_private_drive(room, true, None, None, None)).await;
+                }
+            }
             (After::Append(session), SessionSaved::Appended(hash))
             | (After::Ingress(session), SessionSaved::Appended(hash)) => {
                 self.note_local_append(&room);

@@ -982,6 +982,24 @@ impl Node {
                 }
                 (Stage::Import, Saved::Consent(consent_save::Effect::ControlImport))
                 | (Stage::Expiry, Saved::Retention(_)) => prepared.save.stage = Stage::Upgrade,
+                #[cfg(feature = "authority-candidate")]
+                (
+                    Stage::Refresh,
+                    Saved::Projection(ProjectionProgress::Sessions { advanced, upkeep }),
+                ) => {
+                    if !advanced
+                        && !upkeep
+                        && (channel.session_view_behind(&store)?
+                            || channel.session_upkeep_owed(&store)?)
+                    {
+                        prepared.wait_on("its current Session view to refresh", now.get());
+                        prepared.save.lifetime = None;
+                        return Ok(false);
+                    }
+                    prepared.progressed("preparing its current Session view", now.get());
+                    prepared.legacy_cleanup_due = Some(std::time::Instant::now());
+                    return Ok(false);
+                }
                 (Stage::Refresh, Saved::Session(SessionSaved::Refreshed(refresh))) => match refresh
                 {
                     SessionRefresh::Complete => {
@@ -1232,7 +1250,16 @@ impl Node {
                 })),
                 Stage::Import => Some(Work::Consent(consent_save::Work::ControlImport)),
                 Stage::Expiry => Some(Work::Retention(Step::PrivateExpiry)),
-                Stage::Refresh => Some(Work::Session(SessionWrite::Refresh { owed: Vec::new() })),
+                Stage::Refresh => {
+                    #[cfg(feature = "authority-candidate")]
+                    if channel.session_view_behind(&store)?
+                        || channel.session_upkeep_owed(&store)?
+                    {
+                        prepared.save.request = Some(Work::Projection(ProjectionWork::Sessions));
+                        return Ok(false);
+                    }
+                    Some(Work::Session(SessionWrite::Refresh { owed: Vec::new() }))
+                }
                 Stage::Retention(step) => Some(Work::Retention(step)),
                 Stage::Backfill => Some(Work::Governance(governance_save::Work::Backfill)),
                 Stage::Views => Some(Work::Projection(ProjectionWork::RoomViews)),

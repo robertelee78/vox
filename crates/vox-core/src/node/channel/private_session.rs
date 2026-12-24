@@ -26,6 +26,106 @@ const PROJECTION_UNAVAILABLE: Digest32 = [0; 32];
 
 type TrustNonce = Option<[u8; crate::atrest::sek::NONCE_LEN]>;
 
+/// Native context for one END-only, reader-known opening. This is not a read capability.
+#[cfg(feature = "authority-candidate")]
+pub(super) struct EndGrantContext<'a> {
+    pub room: &'a Digest32,
+    pub author: &'a Digest32,
+    pub recipient: &'a Digest32,
+    pub root: Digest32,
+    pub now: u64,
+    pub removal_generation: u64,
+    pub verified: Option<u64>,
+    pub controls_pending: bool,
+    pub step: bool,
+    pub membership: Option<u64>,
+    pub eligible: bool,
+    pub expiry: crate::node::retention::Expiry,
+}
+
+/// A signed grant covered this exact native opening at its original generation.
+/// Only an exact current END may use this fact; old bodies and keys remain forbidden.
+#[cfg(feature = "authority-candidate")]
+pub(super) fn end_opening_granted(
+    store: &Store,
+    sek: &Sek,
+    context: EndGrantContext<'_>,
+    original: &Stored,
+) -> Result<bool> {
+    use vox_agentcomms::envelope::{Envelope, SESSION};
+
+    let header = &original.record.message.header;
+    let Some(row) = original.row.as_ref() else {
+        return Ok(false);
+    };
+    if !context.eligible
+        || original.record.legacy_entry().is_some()
+        || original.record.room != *context.room
+        || header.author_id != *context.author
+        || header.channel_id != crate::node::drive::drive_channel(context.room)
+        || row.author != *context.author
+        || row.entry_hash != original.record.hash()
+        || !Envelope::parse(&row.body).is_ok_and(|env| env.kind == SESSION)
+    {
+        return Ok(false);
+    }
+    let (Some(membership), Some(verified)) = (context.membership, context.verified) else {
+        return Err(Error::StreamRefused(floor_index::REFRESHING));
+    };
+    governance::check_removal_generation(store, sek, context.room, context.removal_generation)?;
+    let snapshot = Arc::new(store.snapshot()?);
+    if expired(
+        original,
+        context.now,
+        context.expiry,
+        &entry_store::fence_snapshot(&snapshot, sek, context.room),
+    )? {
+        return Ok(false);
+    }
+    let view = governance::View::pinned(&snapshot, sek, context.room, context.root, context.now)?;
+    if view.is_member_removed(context.author)? || view.is_member_removed(context.recipient)? {
+        return Ok(false);
+    }
+    let index = entry_store::EntryIndex::default();
+    let read = index.read_snapshot(Arc::clone(&snapshot), sek, context.room)?;
+    if !pending_upgrade::control_ready(
+        &read,
+        sek,
+        context.room,
+        context.author,
+        verified,
+        context.controls_pending,
+    )? {
+        return Err(Error::StreamRefused(floor_index::REFRESHING));
+    }
+    drop(read);
+    drop(view);
+    drop(snapshot);
+    let floor = floor_index::authorized_floor_progress(
+        store,
+        sek,
+        context.room,
+        context.root,
+        context.now,
+        &(
+            *context.author,
+            *context.recipient,
+            header.epoch,
+            header.chain_id,
+        ),
+        membership,
+        // This proves the grant at the opening's time, not permission to
+        // backfill an old body after readmission. Only a fresh current END
+        // may use it; current membership, Drive and removal stay required.
+        false,
+        context.step,
+    )?
+    .decided()?;
+    Ok(floor.is_some_and(|(held_membership, iteration, _)| {
+        held_membership == membership && header.iteration >= iteration
+    }))
+}
+
 /// What a connection's loop asks a peer of this room's private Sessions now
 /// (`ChannelState::select_private_ask`).
 pub(crate) enum PrivateAsk {
@@ -590,6 +690,19 @@ struct LegacyWork {
     migrating: bool,
 }
 
+#[cfg(feature = "authority-candidate")]
+#[derive(Clone)]
+struct CurrentRefresh {
+    source: std::sync::Arc<super::session_projection::current_view::RefreshSource>,
+    number: u64,
+    count: Option<u64>,
+    bundle: Option<String>,
+    after: Option<[u8; 64]>,
+    copying: bool,
+    needs_copy: bool,
+    replacement: Option<u64>,
+}
+
 struct RefreshWork {
     grant: Digest32,
     public: u64,
@@ -597,6 +710,10 @@ struct RefreshWork {
     public_after: Option<(u64, u64, Digest32)>,
     private_after: Option<[u8; 64]>,
     stage: u8,
+    #[cfg(feature = "authority-candidate")]
+    current_cursor: super::session_projection::current_view::RefreshCursor,
+    #[cfg(feature = "authority-candidate")]
+    current: Option<CurrentRefresh>,
 }
 
 pub(super) fn support_body(room: &Digest32, author: &Digest32) -> Vec<u8> {

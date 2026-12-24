@@ -1150,7 +1150,9 @@ fn session_context_source(
     }
     // Signed kind establishes only that this source is not administrative
     // authority or Read consent. Installation and historical access still need
-    // their native original floor, recipient and continuity checks.
+    // their native original floor, recipient and continuity checks. An empty
+    // ContextUpdate is classified by its own kind: its coordinate, never the
+    // context it advanced.
     let Some(kind) = original
         .skeleton
         .v2
@@ -1162,6 +1164,7 @@ fn session_context_source(
                 SignedEntryKind::SessionFloor
                     | SignedEntryKind::PrivateSupport
                     | SignedEntryKind::KeyPackage
+                    | SignedEntryKind::ContextUpdate
             )
         })
     else {

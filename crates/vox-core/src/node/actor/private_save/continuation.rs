@@ -1782,6 +1782,47 @@ impl Node {
                         return;
                     }
                 }
+                After::Live { .. } => {
+                    // The page is refused as before and nothing of it is kept. That exact refusal
+                    // is proof the computer's publication lease or the room's publication was
+                    // held (`maintenance_save.rs`). Its release is private news, so the loops ask
+                    // again; the waits are Session ingress's (`session_save.rs`).
+                    let weak_room = Arc::downgrade(&continuation.instance);
+                    let weak_store = self
+                        .profile
+                        .as_ref()
+                        .map(|profile| Arc::downgrade(&profile.store_handle()));
+                    let frontier = Arc::clone(&self.history_frontier);
+                    let released = continuation
+                        .lifetime
+                        .as_ref()
+                        .map(|held| held.authority.clone())
+                        .or_else(|| self.computer_authority())
+                        .map(|authority| authority.publication_released());
+                    self.spawn_join_housekeeping(async move {
+                        if let Some(released) = released {
+                            released.await;
+                        }
+                        let Some(room_state) = weak_room.upgrade() else {
+                            return;
+                        };
+                        let Some(store) = weak_store.and_then(|store| store.upgrade()) else {
+                            return;
+                        };
+                        let channel = room_state.lock().await;
+                        let wake = channel.history_publication_wake();
+                        let busy = channel.history_publication_busy(&store);
+                        drop(channel);
+                        drop(room_state);
+                        drop(store);
+                        match busy {
+                            Ok(true) => wake.await,
+                            Ok(false) => {}
+                            Err(_) => return,
+                        }
+                        frontier.private_wake(room);
+                    });
+                }
                 _ => {}
             }
         }

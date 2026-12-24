@@ -526,6 +526,11 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn instance(&self) -> &SharedChannel {
+        &self.instance
+    }
+
     fn restore_leave_reply(&mut self) {
         if let Some(reply) = &self.leave_reply {
             self.reply = reply

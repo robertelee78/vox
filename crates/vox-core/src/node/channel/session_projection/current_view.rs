@@ -15,6 +15,7 @@ use crate::error::{Error, Result};
 use crate::hash::Digest32;
 use crate::log::entry::Entry;
 use crate::log::history::SignedEntryKind;
+use crate::node::channel::pending_session::EndSelector;
 use crate::node::store::{Batch, Snapshot, Store};
 use vox_agentcomms::envelope::{Envelope, SESSION, SESSION_END};
 
@@ -345,6 +346,215 @@ pub(in crate::node::channel) fn bootstrap(
     Ok(())
 }
 
+/// Runtime progress over the local author's active metadata, never a history receipt.
+#[derive(Clone, Default)]
+pub(in crate::node::channel) struct RefreshCursor {
+    started: bool,
+    after: Option<Key>,
+    selected: Option<Descriptor>,
+    field: usize,
+}
+
+pub(in crate::node::channel) struct RefreshSource {
+    source: Source,
+    session: String,
+    position: Key,
+    parts: Option<u64>,
+    pub opening: bool,
+}
+
+pub(in crate::node::channel) enum RefreshNext {
+    Source(std::sync::Arc<RefreshSource>),
+    Progressed,
+    Complete,
+    Waiting,
+}
+
+pub(in crate::node::channel) fn refresh_ready(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+) -> Result<bool> {
+    let Some(read) = Read::existing(snapshot, sek, room)? else {
+        return Ok(false);
+    };
+    Ok(read.header.ready
+        && read.header.locality
+        && read
+            .header
+            .published
+            .is_some_and(|(_, private)| private == read.header.private_generation)
+        && read.next(Tree::MetadataDirty, None)?.is_none())
+}
+
+/// Public originals retain their existing migration stage. This selector visits only
+/// current private opening/field originals, not the private transcript catalog.
+pub(in crate::node::channel) fn refresh_next(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    through: u64,
+    cursor: &mut RefreshCursor,
+) -> Result<RefreshNext> {
+    if !cursor.started {
+        if !refresh_ready(snapshot, sek, room)? {
+            return Ok(RefreshNext::Waiting);
+        }
+        cursor.started = true;
+    }
+    let read = Read::open(snapshot, sek, room)?;
+    if let Some(row) = &cursor.selected {
+        let fields = [row.name, row.harness, row.cwd];
+        let sources = [
+            Some(row.opening),
+            row.name.map(|field| field.envelope.first),
+            row.harness.map(|field| field.envelope.first),
+            row.cwd.map(|field| field.envelope.first),
+        ];
+        if cursor.field < sources.len() {
+            let field = cursor.field;
+            cursor.field += 1;
+            if let Some(source) = sources[field].filter(|source| {
+                source.position.private
+                    && source.id < through
+                    && !sources[..field].contains(&Some(*source))
+            }) {
+                if field == 0
+                    && read
+                        .find(
+                            INDEX,
+                            &key(OPEN, &activity_index::group(&row.id, author), 0),
+                        )?
+                        .is_none()
+                {
+                    // An active private descriptor without its native current
+                    // locator is unfinished bootstrap, not an empty current set.
+                    cursor.field = field;
+                    return Ok(RefreshNext::Waiting);
+                }
+                let parts = fields
+                    .into_iter()
+                    .flatten()
+                    .find(|field| field.envelope.first == source)
+                    .map(|field| field.envelope.parts);
+                return Ok(RefreshNext::Source(std::sync::Arc::new(RefreshSource {
+                    source,
+                    session: row.id.clone(),
+                    position: row.position.key(),
+                    parts,
+                    opening: field == 0,
+                })));
+            }
+            return Ok(RefreshNext::Progressed);
+        }
+        cursor.selected = None;
+    }
+    let Some(root) = read.find(Tree::ChronOpenSessions, &activity_index::hash_key(author))? else {
+        return Ok(RefreshNext::Complete);
+    };
+    let Some((position, id)) = read.nested_next(root, cursor.after)? else {
+        return Ok(RefreshNext::Complete);
+    };
+    cursor.after = Some(position);
+    let bytes = read.descriptor(id)?;
+    let mut decoder = crate::cbor::Decoder::new(&bytes);
+    let row = Descriptor::read(&mut decoder)?;
+    decoder.finish()?;
+    if row.node != *author || row.position.key() != position || row.ended.is_some() {
+        return Err(Error::MalformedAtRest("current refresh opening binding"));
+    }
+    cursor.selected = Some(row);
+    cursor.field = 0;
+    Ok(RefreshNext::Progressed)
+}
+
+impl RefreshSource {
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    pub fn parts(&self) -> Option<u64> {
+        self.parts
+    }
+
+    /// A yielded refresh must not resurrect an opening the author has since ended.
+    pub fn active(&self, snapshot: &Snapshot, sek: &Sek, room: &Digest32) -> Result<bool> {
+        let read = Read::open(snapshot, sek, room)?;
+        let group = activity_index::hash_key(&crate::hash::sha256_concat(&[
+            b"vox/session-projection/id/v1",
+            &self.source.author,
+            self.session.as_bytes(),
+        ]));
+        let Some(id) = read.find(Tree::Groups, &group)? else {
+            return Ok(false);
+        };
+        let bytes = read.descriptor(id)?;
+        let mut decoder = crate::cbor::Decoder::new(&bytes);
+        let row = Descriptor::read(&mut decoder)?;
+        decoder.finish()?;
+        Ok(row.node == self.source.author
+            && row.id == self.session
+            && row.position.key() == self.position
+            && row.ended.is_none()
+            && read
+                .find(
+                    INDEX,
+                    &key(
+                        OPEN,
+                        &activity_index::group(&self.session, &self.source.author),
+                        0,
+                    ),
+                )?
+                .is_some())
+    }
+
+    pub fn record(
+        &self,
+        snapshot: &Snapshot,
+        sek: &Sek,
+        room: &Digest32,
+        number: u64,
+        after: &mut Option<Key>,
+    ) -> Result<Stored> {
+        let source = if number == 1 {
+            self.source
+        } else {
+            let read = Read::open(snapshot, sek, room)?;
+            let first = self.source.position.hash;
+            let Some((key, id)) =
+                read.next(Tree::Parts, (*after).or(Some(Part::key(&first, 0))))?
+            else {
+                return Err(Error::StreamRefused(
+                    super::super::session_projection::floor_index::REFRESHING,
+                ));
+            };
+            if key[..32] != first {
+                return Err(Error::StreamRefused(
+                    super::super::session_projection::floor_index::REFRESHING,
+                ));
+            }
+            let bytes = read.descriptor(id)?;
+            let mut decoder = crate::cbor::Decoder::new(&bytes);
+            let part = Part::read(&mut decoder)?;
+            decoder.finish()?;
+            if key != Part::key(&first, part.offset)
+                || part.number != number
+                || part.source.author != self.source.author
+                || !part.source.position.private
+            {
+                return Err(Error::MalformedAtRest("current refresh part binding"));
+            }
+            *after = Some(key);
+            part.source
+        };
+        let saved = record(snapshot, sek, room, source.id)?;
+        if !source_matches(&saved, source, &self.session) {
+            return Err(Error::MalformedAtRest("current refresh source binding"));
+        }
+        Ok(saved)
+    }
+}
 fn bootstrap_needed(read: &Read<'_>, root: u64, author: &Digest32) -> Result<bool> {
     let mut after = None;
     while let Some((position, id)) = read.nested_next(root, after)? {
@@ -579,6 +789,149 @@ impl ChannelState {
     }
 }
 
+pub(in crate::node::channel) struct EndRecords {
+    pub original: Stored,
+    pub ended: Stored,
+}
+
+fn opening_descriptor(
+    read: &Read<'_>,
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    original: &Stored,
+) -> Result<Option<(u64, Descriptor)>> {
+    let Some(row) = original.row.as_ref() else {
+        return Ok(None);
+    };
+    let hash = original.record.hash();
+    let opening_hash = if read
+        .find(Tree::OpeningHash, &activity_index::hash_key(&hash))?
+        .is_some()
+    {
+        hash
+    } else {
+        let Some(id) = super::private_index::matching_lifecycle(
+            snapshot,
+            sek,
+            room,
+            author,
+            row.created_millis,
+            &row.body,
+        )?
+        else {
+            return Ok(None);
+        };
+        let copy = record(snapshot, sek, room, id)?;
+        let Some(copy_row) = copy.row.as_ref() else {
+            return Ok(None);
+        };
+        if copy.record.legacy_entry().is_some()
+            || copy.record.message.header.author_id != *author
+            || copy_row.author != *author
+            || copy_row.session_id != row.session_id
+            || copy_row.created_millis != row.created_millis
+            || copy_row.body != row.body
+        {
+            return Ok(None);
+        }
+        copy.record.hash()
+    };
+    let Some(id) = read.find(Tree::OpeningHash, &activity_index::hash_key(&opening_hash))? else {
+        return Ok(None);
+    };
+    let bytes = read.descriptor(id)?;
+    let mut decoder = crate::cbor::Decoder::new(&bytes);
+    let descriptor = Descriptor::read(&mut decoder)?;
+    decoder.finish()?;
+    if descriptor.node != *author
+        || descriptor.id != row.session_id
+        || descriptor.opening.position.hash != opening_hash
+    {
+        return Ok(None);
+    }
+    Ok(Some((id, descriptor)))
+}
+
+/// Resolve the presented opening's own closed instance, even if the id reopened later.
+pub(in crate::node::channel) fn reconcile_end(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    selector: EndSelector,
+) -> Result<Option<EndRecords>> {
+    let Some(original_id) = super::private_index::find(snapshot, sek, room, &selector.original)?
+    else {
+        return Ok(None);
+    };
+    let original = record(snapshot, sek, room, original_id)?;
+    let Some(row) = original.row.as_ref() else {
+        return Ok(None);
+    };
+    if original.record.hash() != selector.original
+        || original.record.message.header.author_id != *author
+        || original.record.legacy_entry().is_some()
+        || row.author != *author
+        || row.entry_hash != selector.original
+        || !Envelope::parse(&row.body).is_ok_and(|env| env.kind == SESSION)
+    {
+        return Ok(None);
+    }
+    let read = Read::open(snapshot, sek, room)?;
+    if read
+        .find(
+            Tree::MetadataDirty,
+            &super::locality::group(author, &row.session_id),
+        )?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let Some((_, descriptor)) = opening_descriptor(&read, snapshot, sek, room, author, &original)?
+    else {
+        return Ok(None);
+    };
+    let Some(source) = descriptor.ended else {
+        return Ok(None);
+    };
+    if !source.position.private || source.author != *author {
+        return Ok(None);
+    }
+    let end = record(snapshot, sek, room, source.id)?;
+    if !source_matches(&end, source, &row.session_id) {
+        return Ok(None);
+    }
+    let Some(end_row) = end.row.as_ref() else {
+        return Ok(None);
+    };
+    if !Envelope::parse(&end_row.body).is_ok_and(|env| env.kind == SESSION_END) {
+        return Ok(None);
+    }
+    let Some(id) = super::private_index::find(snapshot, sek, room, &selector.ended)? else {
+        return Ok(None);
+    };
+    let selected = record(snapshot, sek, room, id)?;
+    if selected.record.hash() != selector.ended
+        || selected.record.message.header.author_id != *author
+        || selected.record.legacy_entry().is_some()
+        || !selected.row.as_ref().is_some_and(|selected| {
+            selected.author == *author
+                && selected.session_id == row.session_id
+                && selected.entry_hash == selector.ended
+                && selected.created_millis == end_row.created_millis
+                && selected.body == end_row.body
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(EndRecords {
+        original,
+        ended: selected,
+    }))
+}
+
 /// Point-select one actual disposition of an already checked, permitted local
 /// original. Unknown, still waiting and retired inputs say
 /// nothing; they never manufacture a resolution or permission.
@@ -618,50 +971,15 @@ pub(in crate::node::channel) fn disposition(
         // An ordinary key refresh can retain the original opening while publishing
         // an identical logical copy. Resolve only that exact native lifecycle body,
         // never the current group (which may now be a different reopened Session).
-        let opening_hash = match read.find(Tree::OpeningHash, &activity_index::hash_key(&hash))? {
-            Some(_) => hash,
-            None => {
-                let Some(id) = super::private_index::matching_lifecycle(
-                    snapshot,
-                    sek,
-                    room,
-                    author,
-                    row.created_millis,
-                    &row.body,
-                )?
-                else {
-                    return Ok(None);
-                };
-                let copy = record(snapshot, sek, room, id)?;
-                let Some(copy_row) = copy.row.as_ref() else {
-                    return Ok(None);
-                };
-                if copy.record.legacy_entry().is_some()
-                    || copy.record.message.header.author_id != *author
-                    || copy_row.author != *author
-                    || copy_row.session_id != row.session_id
-                    || copy_row.created_millis != row.created_millis
-                    || copy_row.body != row.body
-                {
-                    return Ok(None);
-                }
-                copy.record.hash()
-            }
-        };
-        let Some(id) = read.find(Tree::OpeningHash, &activity_index::hash_key(&opening_hash))?
+        let Some((_, opening)) = opening_descriptor(&read, snapshot, sek, room, author, original)?
         else {
             return Ok(None);
         };
-        let bytes = read.descriptor(id)?;
-        let mut d = crate::cbor::Decoder::new(&bytes);
-        let opening = Descriptor::read(&mut d)?;
-        d.finish()?;
         let Some(ended) = opening.ended else {
             return Ok(None);
         };
         if opening.node != *author
             || opening.id != row.session_id
-            || opening.opening.position.hash != opening_hash
             || !ended.position.private
             || ended.author != *author
             || super::private_index::find(snapshot, sek, room, &ended.position.hash)?
@@ -670,11 +988,39 @@ pub(in crate::node::channel) fn disposition(
             return Ok(None);
         }
         let saved = record(snapshot, sek, room, ended.id)?;
-        return Ok((source_matches(&saved, ended, &row.session_id)
-            && saved.row.as_ref().is_some_and(|row| {
+        if !source_matches(&saved, ended, &row.session_id)
+            || !saved.row.as_ref().is_some_and(|row| {
                 Envelope::parse(&row.body).is_ok_and(|env| env.kind == SESSION_END)
-            }))
-        .then(|| vec![ended.id]));
+            })
+        {
+            return Ok(None);
+        }
+        let row = saved
+            .row
+            .as_ref()
+            .ok_or(Error::MalformedAtRest("Session END row missing"))?;
+        let latest = super::private_index::matching_lifecycle(
+            snapshot,
+            sek,
+            room,
+            author,
+            row.created_millis,
+            &row.body,
+        )?
+        .unwrap_or(ended.id);
+        let copy = record(snapshot, sek, room, latest)?;
+        if copy.record.legacy_entry().is_some()
+            || copy.record.message.header.author_id != *author
+            || !copy.row.as_ref().is_some_and(|copy| {
+                copy.author == *author
+                    && copy.session_id == row.session_id
+                    && copy.created_millis == row.created_millis
+                    && copy.body == row.body
+            })
+        {
+            return Ok(None);
+        }
+        return Ok(Some(vec![latest]));
     }
     let Some(fact) = activity_index::fact_if(&read, id)? else {
         return Ok(None);
@@ -802,6 +1148,7 @@ pub(in crate::node::channel) fn authored(
     id: u64,
     saved: &Stored,
     current_opening: Option<u64>,
+    preserve_current: bool,
 ) -> Result<()> {
     let row = saved
         .row
@@ -825,8 +1172,12 @@ pub(in crate::node::channel) fn authored(
                 return index.seal();
             }
             SESSION_END => {
-                index.set(INDEX, key(OPEN, &group, 0), None)?;
-                index.set(INDEX, key(TURN, &group, 0), None)?;
+                // An END repair repeats an already-authored fact for its old
+                // instance; a later instance owns any live opening and turn.
+                if !preserve_current {
+                    index.set(INDEX, key(OPEN, &group, 0), None)?;
+                    index.set(INDEX, key(TURN, &group, 0), None)?;
+                }
                 index.set(INDEX, key(DECIDED, &[0; 32], id), Some(id))?;
                 return index.seal();
             }

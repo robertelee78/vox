@@ -79,6 +79,9 @@ pub(super) struct Asking {
     // as the receiver's history cursor or a grant to another donor.
     #[cfg(feature = "authority-candidate")]
     selection: Option<(Cursor, u64, Vec<u8>)>,
+    /// Last completed/refused initial Current round at the native permission revision.
+    #[cfg(feature = "authority-candidate")]
+    current_revision: Option<u64>,
     /// A refused current selection falls back to the ordinary tail at this
     /// exact anchor/revision; public publications alone do not retry it.
     #[cfg(feature = "authority-candidate")]
@@ -177,6 +180,31 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
     })
     .await?;
     #[cfg(feature = "authority-candidate")]
+    let chosen = if candidate && matches!(&chosen, PrivateAsk::Nothing) && !reconcile_pending {
+        if let Some((through, _)) = at.0.as_ref() {
+            let through = through.clone();
+            let pending = locked(c, move |room, store| {
+                room.private_reconcile_ask(store, peer, through)
+            })
+            .await?;
+            pending
+                .filter(|ask| {
+                    state.current_revision != Some(ask.revision)
+                        || state
+                            .selection
+                            .as_ref()
+                            .is_some_and(|(_, revision, token)| {
+                                *revision == ask.revision && !token.is_empty()
+                            })
+                })
+                .map_or(PrivateAsk::Nothing, PrivateAsk::Ask)
+        } else {
+            chosen
+        }
+    } else {
+        chosen
+    };
+    #[cfg(feature = "authority-candidate")]
     let mut synthetic_reconcile = false;
     #[cfg(feature = "authority-candidate")]
     let chosen = if candidate
@@ -241,7 +269,14 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
                 0
             };
             let wants_current = (parked && seen == 0)
-                || through.after.saturating_sub(seen) > sessionstream::PAGE_RECORDS as u64;
+                || through.after.saturating_sub(seen) > sessionstream::PAGE_RECORDS as u64
+                || state.current_revision != Some(ask.revision)
+                || state
+                    .selection
+                    .as_ref()
+                    .is_some_and(|(_, revision, token)| {
+                        *revision == ask.revision && !token.is_empty()
+                    });
             let origin =
                 candidate && locked(c, move |room, _| Ok(room.holds_drive_key(&peer))).await?;
             if candidate && parked && wants_current && !origin {
@@ -411,6 +446,7 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
             {
                 if let sessionstream::Query::Current { through, .. } = &ask.query {
                     state.selection = None;
+                    state.current_revision = Some(revision);
                     state.current_refused = Some((through.clone(), revision));
                 }
             }
@@ -447,18 +483,34 @@ pub(super) async fn ask(c: &Connection, state: &mut Asking) -> Result<bool> {
         return Err(error);
     }
     match delivered {
-        Ok(Delivered::Live(LivePageResult::Complete(true))) => {
+        Ok(Delivered::Live(LivePageResult::Complete(advanced))) => {
             #[cfg(feature = "authority-candidate")]
             if let Some(selection) = selection {
+                if selection.2.is_empty() {
+                    state.current_revision = Some(selection.1);
+                }
+                if selection.2.is_empty()
+                    && state
+                        .reconciliation
+                        .as_ref()
+                        .is_none_or(|(round, revision, cursor)| {
+                            round.incarnation != selection.0.incarnation
+                                || *revision != selection.1
+                                || (cursor.is_none() && *round != selection.0)
+                        })
+                {
+                    state.reconciliation =
+                        Some((selection.0.clone(), selection.1, Some((None, None, None))));
+                }
                 state.selection = Some(selection);
             }
             #[cfg(feature = "authority-candidate")]
             if !reconciliation {
                 state.reconcile_turn = true;
             }
-            c.answered(RoundReason::Hint, true);
-            // The exchange advanced this node's pull: what was quiet before it is not now.
-            state.quiet = None;
+            c.answered(RoundReason::Hint, advanced);
+            // A valid empty terminal Current still owns its bounded reconciliation round.
+            state.quiet = if advanced { None } else { Some(at) };
         }
         Ok(_) => {
             #[cfg(feature = "authority-candidate")]

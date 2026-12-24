@@ -918,6 +918,8 @@ fn net_event_name(e: &NetEvent) -> &'static str {
         NetEvent::IngressPublicationReady { .. } => "resuming Session ingress after publication",
         NetEvent::PrivateLoopPage(_) => "applying private Session records",
         #[cfg(feature = "authority-candidate")]
+        NetEvent::PrivateEndRefresh { .. } => "refreshing a known Session endpoint",
+        #[cfg(feature = "authority-candidate")]
         NetEvent::FencePublicationFinished { .. } => "publishing room evidence",
         #[cfg(feature = "authority-candidate")]
         NetEvent::FenceReceived { .. } => "refreshing evidence after verified transfer",
@@ -1357,6 +1359,11 @@ enum NetEvent {
     },
     /// A private Session page a connection's loop fetched, for the native private admission.
     PrivateLoopPage(Box<crate::node::history_stream::private::PrivatePage>),
+    #[cfg(feature = "authority-candidate")]
+    PrivateEndRefresh {
+        request: private_serve::EndRequest,
+        reply: oneshot::Sender<private_serve::EndReply>,
+    },
     #[cfg(feature = "authority-candidate")]
     FencePublicationFinished {
         room: Digest32,
@@ -13396,6 +13403,10 @@ impl Node {
                     self.sched_rooms.insert(room);
                     self.resume_parked_private_drive(room).await;
                 }
+            }
+            #[cfg(feature = "authority-candidate")]
+            NetEvent::PrivateEndRefresh { request, reply } => {
+                self.begin_owned_end_refresh(request, reply).await;
             }
             NetEvent::SessionMediaAdmission {
                 channel_id,

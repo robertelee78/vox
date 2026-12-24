@@ -1111,6 +1111,7 @@ impl ChannelState {
                         SignedEntryKind::SessionFloor
                             | SignedEntryKind::PrivateSupport
                             | SignedEntryKind::KeyPackage
+                            | SignedEntryKind::ContextUpdate
                     )
                 }) {
                     return Ok(None);

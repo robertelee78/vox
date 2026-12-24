@@ -6,6 +6,19 @@ use crate::log::history::SignedEntryKind;
 use crate::node::history_budget::BufferCharge;
 use crate::node::sessionstream::{MAX_PAGE, MAX_RECORD, PAGE_OVERHEAD, PAGE_RECORDS};
 
+pub(super) struct Served {
+    pub page: Option<Page>,
+    #[cfg(feature = "authority-candidate")]
+    pub end: Option<Box<EndRefresh>>,
+}
+
+#[cfg(feature = "authority-candidate")]
+pub(crate) struct EndRefresh {
+    pub(crate) ask: Ask,
+    pub(crate) peer: Digest32,
+    pub(crate) selector: crate::node::channel::pending_session::EndSelector,
+}
+
 pub(super) struct Serving {
     ask: Ask,
     peer: Digest32,
@@ -406,7 +419,7 @@ impl PendingUpgrade {
         sek: &Sek,
         serving: Serving,
         check: &impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
-    ) -> Result<Page> {
+    ) -> Result<Served> {
         let Serving {
             ask,
             peer,
@@ -440,6 +453,8 @@ impl PendingUpgrade {
             expiring: None,
             charge,
         };
+        #[cfg(feature = "authority-candidate")]
+        let mut end_refresh = None;
         let filled = (|| -> Result<()> {
             let mut wire_bytes = PAGE_OVERHEAD;
             let snapshot = store.snapshot()?;
@@ -530,13 +545,66 @@ impl PendingUpgrade {
                                 if original.record.hash() != *hash
                                     || original.record.message.header.author_id != self.me
                                     || original.record.legacy_entry().is_some()
-                                    || !permitted(&original)?
+                                {
+                                    continue;
+                                }
+                                let original_allowed = permitted(&original)?;
+                                if !original_allowed
+                                    && !original.row.as_ref().is_some_and(|row| {
+                                        vox_agentcomms::envelope::Envelope::parse(&row.body)
+                                            .is_ok_and(|env| {
+                                                env.kind == vox_agentcomms::envelope::SESSION
+                                            })
+                                    })
                                 {
                                     continue;
                                 }
                                 if let Some(selected) = current_view::disposition(
                                     &snapshot, sek, &self.room, &self.me, id, &original,
                                 )? {
+                                    if !original_allowed {
+                                        let [id] = selected.as_slice() else {
+                                            continue;
+                                        };
+                                        let Some(ended) = self.at_in(&snapshot, sek, *id)? else {
+                                            continue;
+                                        };
+                                        let selector =
+                                            crate::node::channel::pending_session::EndSelector {
+                                                original: *hash,
+                                                ended: ended.record.hash(),
+                                            };
+                                        if current_view::reconcile_end(
+                                            &snapshot, sek, &self.room, &self.me, selector,
+                                        )?
+                                        .is_none()
+                                        {
+                                            continue;
+                                        }
+                                        if !end_opening_granted(
+                                            store,
+                                            sek,
+                                            EndGrantContext {
+                                                room: &self.room,
+                                                author: &self.me,
+                                                recipient: &peer,
+                                                root: self.root,
+                                                now: self.now,
+                                                removal_generation: self.removal_generation,
+                                                verified: self.heads.get(&self.me).copied(),
+                                                controls_pending: self.controls_pending,
+                                                step: !self.read_only,
+                                                membership: self.memberships.get(&peer).copied(),
+                                                eligible: holder
+                                                    && self.settled
+                                                    && self.authors.contains_key(&peer),
+                                                expiry: self.retention,
+                                            },
+                                            &original,
+                                        )? {
+                                            continue;
+                                        }
+                                    }
                                     let mut complete = true;
                                     for &id in &selected {
                                         let Some(saved) = self.at_in(&snapshot, sek, id)? else {
@@ -546,8 +614,43 @@ impl PendingUpgrade {
                                         if id > through.after
                                             || saved.record.message.header.author_id != self.me
                                             || saved.record.legacy_entry().is_some()
-                                            || !permitted(&saved)?
                                         {
+                                            complete = false;
+                                            break;
+                                        }
+                                        if !permitted(&saved)? {
+                                            if self.refresh_end
+                                                && original.row.as_ref().is_some_and(|row| {
+                                                    vox_agentcomms::envelope::Envelope::parse(
+                                                        &row.body,
+                                                    )
+                                                    .is_ok_and(|env| {
+                                                        env.kind
+                                                            == vox_agentcomms::envelope::SESSION
+                                                    })
+                                                })
+                                                && !expired(
+                                                    &saved,
+                                                    self.now,
+                                                    self.retention,
+                                                    &entry_store::fence_snapshot(
+                                                        &snapshot, sek, &self.room,
+                                                    ),
+                                                )?
+                                            {
+                                                let selector = crate::node::channel::pending_session::EndSelector {
+                                                    original: *hash,
+                                                    ended: saved.record.hash(),
+                                                };
+                                                if current_view::reconcile_end(
+                                                    &snapshot, sek, &self.room, &self.me, selector,
+                                                )?
+                                                .is_some()
+                                                {
+                                                    end_refresh = Some(selector);
+                                                    return Ok(());
+                                                }
+                                            }
                                             complete = false;
                                             break;
                                         }
@@ -799,7 +902,31 @@ impl PendingUpgrade {
             Ok(())
         })();
         match filled {
-            Ok(()) => Ok(page),
+            Ok(()) => {
+                #[cfg(feature = "authority-candidate")]
+                if let Some(selector) = end_refresh {
+                    // Move the exact original query/cursor; its page charge dies here.
+                    return Ok(Served {
+                        page: None,
+                        end: Some(Box::new(EndRefresh {
+                            ask: Ask {
+                                revision: ask.revision,
+                                room: ask.room,
+                                epoch: ask.epoch,
+                                cursor: ask.cursor,
+                                query: page.query,
+                            },
+                            peer,
+                            selector,
+                        })),
+                    });
+                }
+                Ok(Served {
+                    page: Some(page),
+                    #[cfg(feature = "authority-candidate")]
+                    end: None,
+                })
+            }
             Err(error) => {
                 if floor_index::preparing(&error) {
                     // The fill never changes the query or request cursor. Keep that

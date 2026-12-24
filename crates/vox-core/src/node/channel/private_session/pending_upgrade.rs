@@ -175,6 +175,8 @@ pub(crate) struct PendingUpgrade {
     #[cfg(feature = "authority-candidate")]
     current_sources_restart: bool,
     #[cfg(feature = "authority-candidate")]
+    refresh_end: bool,
+    #[cfg(feature = "authority-candidate")]
     current_sources_unavailable: Option<u64>,
 }
 
@@ -210,6 +212,8 @@ pub(crate) struct Saved {
         crate::node::history_demand::PrivatePlan,
     )>,
     pub(crate) page: Option<Page>,
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) end_refresh: Option<Box<serve::EndRefresh>>,
     /// An image request's decision: what the admitted record's body may not outlive, or none.
     pub(crate) admitted: Option<Option<crate::node::sessionstream::Expiring>>,
     /// One discovery quantum's outcome (`serve::Discovered`).
@@ -612,6 +616,8 @@ impl ChannelState {
             #[cfg(feature = "authority-candidate")]
             current_sources_restart: false,
             #[cfg(feature = "authority-candidate")]
+            refresh_end: false,
+            #[cfg(feature = "authority-candidate")]
             current_sources_unavailable: None,
         }))
     }
@@ -765,6 +771,11 @@ impl ChannelState {
 }
 
 impl PendingUpgrade {
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn allow_end_refresh(&mut self, allowed: bool) {
+        self.refresh_end = allowed;
+    }
+
     pub(crate) fn refused(self: Box<Self>, error: Error) -> CompletedUpgrade {
         CompletedUpgrade {
             pending: self,
@@ -798,6 +809,8 @@ impl PendingUpgrade {
                 let mut checked_invalid = false;
                 let mut checked_unknown = false;
                 let mut page = None;
+                #[cfg(feature = "authority-candidate")]
+                let mut end_refresh = None;
                 let mut admitted = None;
                 let mut discovered = None;
                 let (advance, received) = match work {
@@ -1192,7 +1205,12 @@ impl PendingUpgrade {
                         (SessionAdvance::Waiting, None)
                     }
                     Work::Serve(serving) => {
-                        page = Some(self.serve(store, sek, serving, &check)?);
+                        let served = self.serve(store, sek, serving, &check)?;
+                        page = served.page;
+                        #[cfg(feature = "authority-candidate")]
+                        {
+                            end_refresh = served.end;
+                        }
                         (SessionAdvance::Waiting, None)
                     }
                     Work::Discover(discovery) => {
@@ -1298,6 +1316,8 @@ impl PendingUpgrade {
                     cursor_committed,
                     gap_checkpoint,
                     page,
+                    #[cfg(feature = "authority-candidate")]
+                    end_refresh,
                     admitted,
                     discovered,
                     controls_ready: self.controls_ready,

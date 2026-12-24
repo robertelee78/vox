@@ -15,11 +15,25 @@ use crate::node::history_stream::private::PrivateSink;
 use crate::node::history_stream::Serving;
 use crate::node::sessionstream::{self, Ask, Page};
 
-/// What the private serve needs of this node, published by the actor while it is unlocked
-/// (`Node::publish_private_serving`): who its keyring trusts with Drive (its own records go
-/// only to them) together with the exact keyring incarnation that set was derived from, the
-/// secret-work lease lock and policy authority. The serve and its every physical write check
-/// that incarnation is still the durable one; a newer one is never sampled in its place.
+#[cfg(feature = "authority-candidate")]
+pub(super) enum EndReply {
+    Done,
+    Busy,
+    Refused,
+}
+
+#[cfg(feature = "authority-candidate")]
+pub(super) struct EndRequest {
+    pub room: Digest32,
+    pub epoch: u64,
+    pub peer: Digest32,
+    pub selector: crate::node::channel::pending_session::EndSelector,
+    pub instance: std::sync::Weak<crate::node::channel::RoomLock>,
+}
+
+/// What the private serve needs of this node, published by the actor while it is unlocked:
+/// holders and their trust incarnation, secret-work lease and policy authority. Every physical
+/// write checks that same incarnation; a newer durable one is never sampled in its place.
 pub(crate) struct PrivateServing {
     pub(super) node: Digest32,
     holders: BTreeSet<Digest32>,
@@ -31,6 +45,8 @@ pub(crate) struct PrivateServing {
     pub(super) evidence: super::fence_admission::Local,
     #[cfg(feature = "authority-candidate")]
     signer: std::sync::Weak<crate::atrest::vault::VaultRootSigner>,
+    #[cfg(feature = "authority-candidate")]
+    end_tx: mpsc::Sender<NetEvent>,
 }
 
 impl Node {
@@ -59,6 +75,8 @@ impl Node {
                         .and_then(|p| p.signer_arc().ok())
                         .map(|s| Arc::downgrade(&s))
                         .unwrap_or_default(),
+                    #[cfg(feature = "authority-candidate")]
+                    end_tx: self.net_tx.clone(),
                 })
             });
         self.serving.set_private(private);
@@ -152,6 +170,8 @@ async fn page(
     } else {
         Lane::Live
     };
+    #[cfg(feature = "authority-candidate")]
+    let mut refresh_end = true;
     loop {
         let node = serving.private().ok_or(Error::AtRestLocked)?.node;
         let job = serving.budget.admit_job(node, lane).await;
@@ -173,7 +193,12 @@ async fn page(
             serving,
             peer,
             (ask.room, ask.epoch),
-            Native::Page { ask, page_charge },
+            Native::Page {
+                ask,
+                page_charge,
+                #[cfg(feature = "authority-candidate")]
+                refresh_end,
+            },
             (job, work),
         )
         .await?
@@ -184,6 +209,33 @@ async fn page(
                     .take()
                     .ok_or(Error::Profile("native private page receipt missing"))?;
                 return Ok((page, store, nonce));
+            }
+            #[cfg(feature = "authority-candidate")]
+            Ran::End(request, back, released) => {
+                // native() has installed and released its owner, job, page
+                // capacity and leases before this actor request can be sent.
+                let tx = serving.private().ok_or(Error::AtRestLocked)?.end_tx.clone();
+                let (reply, receipt) = oneshot::channel();
+                let outcome = if tx
+                    .send(NetEvent::PrivateEndRefresh { request, reply })
+                    .await
+                    .is_ok()
+                {
+                    receipt.await.unwrap_or(EndReply::Refused)
+                } else {
+                    EndReply::Refused
+                };
+                match outcome {
+                    EndReply::Busy => {
+                        ask = back;
+                        released.await;
+                    }
+                    EndReply::Done | EndReply::Refused => {
+                        // Answer this exact frozen query without another event.
+                        refresh_end = false;
+                        ask = back;
+                    }
+                }
             }
             Ran::Held(released, back) => {
                 ask = back.ok_or(Error::Profile("held private page lost its ask"))?;
@@ -253,6 +305,8 @@ pub(crate) async fn discover(
     let (mut saved, nonce) = match ran {
         Ran::Saved(saved, _, nonce) => (saved, nonce),
         Ran::Held(released, _) => return Ok(Quantum::Held(released)),
+        #[cfg(feature = "authority-candidate")]
+        Ran::End(..) => return Err(Error::Profile("private discovery returned an END request")),
         Ran::Progressed(_) => {
             return Err(Error::Profile(
                 "private discovery returned a page continuation",
@@ -286,6 +340,8 @@ enum Native {
     Page {
         ask: Ask,
         page_charge: BufferCharge,
+        #[cfg(feature = "authority-candidate")]
+        refresh_end: bool,
     },
     Discover {
         before: u64,
@@ -318,6 +374,8 @@ enum Ran {
     Held(Released, Option<Ask>),
     /// A page's bounded local preparation saved progress; no external fact is missing.
     Progressed(Ask),
+    #[cfg(feature = "authority-candidate")]
+    End(EndRequest, Ask, Released),
 }
 
 /// The native private step for `peer` in `room`, with every serve check: the room's last
@@ -449,14 +507,27 @@ async fn native(
                     }
                 }
                 match work {
-                    Native::Page { ask, page_charge } => room.prepare_pending_private_page(
-                        &store,
-                        Arc::clone(&owner),
+                    Native::Page {
                         ask,
-                        peer,
-                        &holders,
                         page_charge,
-                    ),
+                        #[cfg(feature = "authority-candidate")]
+                        refresh_end,
+                    } => {
+                        let pending = room.prepare_pending_private_page(
+                            &store,
+                            Arc::clone(&owner),
+                            ask,
+                            peer,
+                            &holders,
+                            page_charge,
+                        );
+                        #[cfg(feature = "authority-candidate")]
+                        let pending = pending.map(|mut pending| {
+                            pending.allow_end_refresh(refresh_end);
+                            pending
+                        });
+                        pending
+                    }
                     Native::Discover { before, floor, .. } => room
                         .prepare_pending_private_discovery(
                             &store,
@@ -483,7 +554,17 @@ async fn native(
         }
         let mut room = shared.blocking_lock();
         let saved = room.finish_pending_private_upgrade(completed);
+        #[cfg(feature = "authority-candidate")]
+        let mut saved = saved;
         room.release_pending_text(&owner, false);
+        // Arm only for the selected endpoint, AFTER our own release and
+        // BEFORE sending. A Busy receipt names a later owner's release.
+        #[cfg(feature = "authority-candidate")]
+        let end_refresh = saved
+            .as_mut()
+            .ok()
+            .and_then(|saved| saved.end_refresh.take())
+            .map(|refresh| (refresh, room.history_publication_wake()));
         drop(room);
         if let Some(ask) =
             preparing.filter(|_| saved.as_ref().is_err_and(CompletedUpgrade::serve_preparing))
@@ -503,6 +584,21 @@ async fn native(
         let saved = saved?;
         #[cfg(feature = "authority-candidate")]
         let mut saved = saved;
+        #[cfg(feature = "authority-candidate")]
+        if let Some((refresh, end_released)) = end_refresh {
+            current()?;
+            return Ok(Ran::End(
+                EndRequest {
+                    room: room_id,
+                    epoch,
+                    peer: refresh.peer,
+                    selector: refresh.selector,
+                    instance: Arc::downgrade(&shared),
+                },
+                refresh.ask,
+                end_released,
+            ));
+        }
         #[cfg(feature = "authority-candidate")]
         if let Some(page) = saved.page.as_mut().filter(|p| p.current.is_some()) {
             store.with_publication_fence(|| {

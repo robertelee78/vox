@@ -7,10 +7,25 @@ use crate::log::history::SignedEntryKind;
 use crate::node::drive::DriveState;
 use crate::node::session_ingress::Completion;
 
+/// Untrusted query coordinates. The writer re-derives the original and current END.
+#[cfg(feature = "authority-candidate")]
+#[derive(Clone, Copy)]
+pub(crate) struct EndSelector {
+    pub(crate) original: Digest32,
+    pub(crate) ended: Digest32,
+}
+
 pub(crate) enum SessionWrite {
     Append {
         content: crate::node::content::SessionEntry,
         completion: Option<Completion>,
+    },
+    #[cfg(feature = "authority-candidate")]
+    ReconcileEnd {
+        epoch: u64,
+        peer: Digest32,
+        selector: EndSelector,
+        nonce: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
     },
     /// Rotate the room-bound Drive chain before any post-removal egress.
     RemovalRotation,
@@ -50,7 +65,20 @@ impl SessionWrite {
     }
 }
 
+#[cfg(feature = "authority-candidate")]
+enum CurrentRefreshStep {
+    Advanced(usize),
+    Complete,
+    Full,
+}
+
 pub(crate) enum SessionSaved {
+    #[cfg(feature = "authority-candidate")]
+    EndRefreshed {
+        changed: bool,
+    },
+    #[cfg(feature = "authority-candidate")]
+    EndRefused,
     RemovalRotated,
     Appended(Digest32),
     Drive {
@@ -104,6 +132,8 @@ pub(crate) struct PendingSession {
     /// the package's append.
     ledger_mark: Option<((Digest32, u64, Digest32), SealedSegment)>,
     refresh_changed: bool,
+    #[cfg(feature = "authority-candidate")]
+    reconcile_nonce: Option<Option<[u8; crate::atrest::sek::NONCE_LEN]>>,
 }
 
 pub(crate) struct CompletedSession {
@@ -212,6 +242,11 @@ impl ChannelState {
         if self.poisoned.get() {
             return Err(self.save_failure());
         }
+        #[cfg(feature = "authority-candidate")]
+        let reconcile_nonce = match &write {
+            SessionWrite::ReconcileEnd { nonce, .. } => Some(*nonce),
+            _ => None,
+        };
         let delivered = matches!(&write, SessionWrite::Delivered { .. });
         let package = matches!(&write, SessionWrite::Package { .. });
         let refresh_request = matches!(&write, SessionWrite::Refresh { .. });
@@ -351,6 +386,10 @@ impl ChannelState {
                     public_after: work.public_after,
                     private_after: work.private_after,
                     stage: work.stage,
+                    #[cfg(feature = "authority-candidate")]
+                    current_cursor: work.current_cursor.clone(),
+                    #[cfg(feature = "authority-candidate")]
+                    current: work.current.clone(),
                 })
         } else {
             None
@@ -479,6 +518,8 @@ impl ChannelState {
             package_hash: None,
             ledger_mark,
             refresh_changed: false,
+            #[cfg(feature = "authority-candidate")]
+            reconcile_nonce,
         })
     }
 
@@ -557,6 +598,8 @@ impl PendingSession {
     /// Includes writer admission, native durability, floor cursors and refresh permission work.
     /// The caller must not hold ChannelState or Computer.state while this runs.
     pub(crate) fn run(mut self, store: &Store, signer: &dyn RootSigner) -> CompletedSession {
+        #[cfg(feature = "authority-candidate")]
+        let reconcile = matches!(self.write.as_ref(), Some(SessionWrite::ReconcileEnd { .. }));
         let sek = self.sek.clone();
         let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             sek.with(|sek| self.run_inner(store, sek, signer))
@@ -564,6 +607,18 @@ impl PendingSession {
         let result = match work {
             Ok(result) => result,
             Err(_) => Err(Error::Profile("Session save worker stopped")),
+        };
+        #[cfg(feature = "authority-candidate")]
+        let result = if reconcile && !self.encrypted {
+            match result {
+                Err(error) if floor_index::preparing(&error) => {
+                    Ok(SessionSaved::Refreshed(SessionRefresh::Progressed))
+                }
+                Err(error) if floor_index::refreshing(&error) => Ok(SessionSaved::EndRefused),
+                result => result,
+            }
+        } else {
+            result
         };
         let mut failure = result
             .as_ref()
@@ -737,6 +792,62 @@ impl PendingSession {
                 |saved| self.expired(store, sek, saved).map(|expired| !expired),
             )?;
         }
+        #[cfg(feature = "authority-candidate")]
+        let reconcile = if let SessionWrite::ReconcileEnd {
+            epoch,
+            peer,
+            selector,
+            nonce,
+        } = &write
+        {
+            use super::super::session_projection::current_view;
+            if *epoch != self.epoch
+                || self.refresh_wait.is_some()
+                || self.refresh_finished
+                || !self.members.contains(peer)
+                || !self.holders.contains(peer)
+                || store.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                    crate::node::trust::TRUST_META_KEY,
+                )? != *nonce
+            {
+                return Ok(SessionSaved::EndRefused);
+            }
+            let snapshot = store.snapshot()?;
+            let Some(records) =
+                current_view::reconcile_end(&snapshot, sek, &self.room, &self.me, *selector)?
+            else {
+                return Ok(SessionSaved::EndRefused);
+            };
+            if self.expired(store, sek, &records.ended)?
+                || !end_opening_granted(
+                    store,
+                    sek,
+                    EndGrantContext {
+                        room: &self.room,
+                        author: &self.me,
+                        recipient: peer,
+                        root: self.root,
+                        now: self.now,
+                        removal_generation: self.removal_generation,
+                        verified: self.own_feed.as_ref().map(|feed| feed.max_seq()),
+                        controls_pending: false,
+                        step: true,
+                        membership: self.memberships.get(peer).copied(),
+                        eligible: self.members.contains(peer) && self.holders.contains(peer),
+                        expiry: self.expiry,
+                    },
+                    &records.original,
+                )?
+            {
+                return Ok(SessionSaved::EndRefused);
+            }
+            if self.permitted(store, sek, &records.ended.record, peer)? {
+                return Ok(SessionSaved::EndRefreshed { changed: false });
+            }
+            Some((*peer, records.ended))
+        } else {
+            None
+        };
         let lost = self.drive.lost(&self.holders);
         let rotated = !lost.is_empty() && self.drive.chain.is_some();
         if rotated {
@@ -749,11 +860,52 @@ impl PendingSession {
             self.persist_drive(store, sek)?;
         }
         match write {
+            #[cfg(feature = "authority-candidate")]
+            SessionWrite::ReconcileEnd { .. } => {
+                let (peer, ended) = reconcile.ok_or(Error::Profile(
+                    "Session reconciliation native selection missing",
+                ))?;
+                if self.drive.chain.as_ref().is_none_or(|chain| {
+                    chain.epoch() != self.epoch || chain.should_rotate(self.now)
+                }) {
+                    self.begin_drive(store, sek)?;
+                }
+                if !self.ensure_floors(store, sek, signer)? {
+                    return Ok(SessionSaved::Refreshed(SessionRefresh::Progressed));
+                }
+                let row = ended.row.as_ref().ok_or(Error::MalformedAtRest(
+                    "Session reconciliation END unreadable",
+                ))?;
+                let before = self.committed_rows;
+                self.refresh_one(
+                    store,
+                    sek,
+                    signer,
+                    &[peer],
+                    (
+                        row.created_millis,
+                        &row.session_id,
+                        &row.body,
+                        ended.record.hash(),
+                    ),
+                    true,
+                )?;
+                Ok(SessionSaved::EndRefreshed {
+                    changed: self.committed_rows != before,
+                })
+            }
             SessionWrite::Append {
                 content,
                 completion,
             } => self
-                .append(store, sek, signer, content, completion.as_ref(), None)
+                .append(
+                    store,
+                    sek,
+                    signer,
+                    content,
+                    completion.as_ref(),
+                    (None, None, false),
+                )
                 .map(SessionSaved::Appended),
             SessionWrite::Refresh { owed } => self
                 .refresh_records(store, sek, signer, &owed)
@@ -811,7 +963,7 @@ impl PendingSession {
                         crate::node::drive::KEY_CHANGED,
                         r#"{"kind":"drive-key"}"#,
                     )?;
-                    Some(self.append(store, sek, signer, content, None, None)?)
+                    Some(self.append(store, sek, signer, content, None, (None, None, false))?)
                 } else {
                     None
                 };
@@ -1202,7 +1354,11 @@ impl PendingSession {
         signer: &dyn RootSigner,
         content: crate::node::content::SessionEntry,
         completion: Option<&Completion>,
-        attention_after: Option<AttentionOpening>,
+        (attention_after, current_opening, preserve_current): (
+            Option<AttentionOpening>,
+            Option<u64>,
+            bool,
+        ),
     ) -> Result<Digest32> {
         if let Some(error) = self.authoring_error.take() {
             return Err(error);
@@ -1231,7 +1387,7 @@ impl PendingSession {
             signer,
             content,
             completion,
-            (attention_after, None),
+            (attention_after, current_opening, preserve_current),
         )
     }
 
@@ -1337,7 +1493,11 @@ impl PendingSession {
                 signer,
                 content,
                 None,
-                (saved.attention_after, (count != 1).then_some(selected)),
+                (
+                    saved.attention_after,
+                    (count != 1).then_some(selected),
+                    false,
+                ),
             )?;
             if number == 1 && count != 1 {
                 replacement = private_index::find(&store.snapshot()?, sek, &self.room, &hash)?
@@ -1359,7 +1519,11 @@ impl PendingSession {
         signer: &dyn RootSigner,
         content: crate::node::content::SessionEntry,
         completion: Option<&Completion>,
-        (attention_after, current_opening): (Option<AttentionOpening>, Option<u64>),
+        (attention_after, current_opening, preserve_current): (
+            Option<AttentionOpening>,
+            Option<u64>,
+            bool,
+        ),
     ) -> Result<Digest32> {
         governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
         let boundary =
@@ -1434,6 +1598,17 @@ impl PendingSession {
         governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
         // Unchanged ruled durability; inbox receipt, record, index and advanced ratchet are atomic.
         batch.ruled();
+        #[cfg(feature = "authority-candidate")]
+        if let Some(nonce) = self.reconcile_nonce {
+            if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                crate::node::trust::TRUST_META_KEY,
+            )? != nonce
+            {
+                return Err(Error::StreamRefused(
+                    "private authority changed or request expired",
+                ));
+            }
+        }
         if let Some(old) = old {
             private_index::remove(&mut batch, sek, &self.room, id, &old)?;
         }
@@ -1448,9 +1623,10 @@ impl PendingSession {
             id,
             &saved,
             current_opening,
+            preserve_current,
         )?;
         #[cfg(not(feature = "authority-candidate"))]
-        let _ = current_opening;
+        let _ = (current_opening, preserve_current);
         if let Some(completion) = completion {
             completion.queue(&mut batch)?;
         }
@@ -1604,6 +1780,7 @@ impl PendingSession {
         signer: &dyn RootSigner,
         owed: &[Digest32],
         record: (u64, &str, &str, Digest32),
+        preserve_current: bool,
     ) -> Result<()> {
         let (created, session, body, source) = record;
         let matched = private_index::matching_lifecycle(
@@ -1646,8 +1823,212 @@ impl PendingSession {
             },
         };
         let content = crate::node::content::SessionEntry::new(created, session, body)?;
-        self.append(store, sek, signer, content, None, Some(attention_after))?;
+        self.append(
+            store,
+            sek,
+            signer,
+            content,
+            None,
+            (Some(attention_after), None, preserve_current),
+        )?;
         Ok(())
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn refresh_recipients(&self) -> Vec<Digest32> {
+        self.holders
+            .iter()
+            .filter(|peer| self.members.contains(*peer))
+            .copied()
+            .collect()
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn refresh_current(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        signer: &dyn RootSigner,
+        recipients: &[Digest32],
+        work: &mut RefreshWork,
+        remaining: usize,
+    ) -> Result<CurrentRefreshStep> {
+        use super::super::session_projection::current_view::{self, RefreshNext};
+        use vox_agentcomms::envelope::{Envelope, SESSION};
+
+        let snapshot = store.snapshot()?;
+        let Some(mut current) = work.current.take() else {
+            return match current_view::refresh_next(
+                &snapshot,
+                sek,
+                &self.room,
+                &self.me,
+                work.through,
+                &mut work.current_cursor,
+            )? {
+                RefreshNext::Source(source) => {
+                    work.current = Some(CurrentRefresh {
+                        source,
+                        number: 1,
+                        count: None,
+                        bundle: None,
+                        after: None,
+                        copying: false,
+                        needs_copy: false,
+                        replacement: None,
+                    });
+                    Ok(CurrentRefreshStep::Advanced(0))
+                }
+                RefreshNext::Progressed => Ok(CurrentRefreshStep::Advanced(0)),
+                RefreshNext::Complete => Ok(CurrentRefreshStep::Complete),
+                RefreshNext::Waiting => Err(Error::StreamRefused(floor_index::REFRESHING)),
+            };
+        };
+        let previous_after = current.after;
+        let mut keep = true;
+        let result = (|| {
+            if !current.source.active(&snapshot, sek, &self.room)? {
+                keep = false;
+                return Ok(CurrentRefreshStep::Advanced(0));
+            }
+            let saved = current.source.record(
+                &snapshot,
+                sek,
+                &self.room,
+                current.number,
+                &mut current.after,
+            )?;
+            let size = saved.record.message.ciphertext.len();
+            if size > remaining {
+                current.after = previous_after;
+                return Ok(CurrentRefreshStep::Full);
+            }
+            if self.expired(store, sek, &saved)? {
+                keep = false;
+                return Ok(CurrentRefreshStep::Advanced(size));
+            }
+            let row = saved
+                .row
+                .as_ref()
+                .ok_or(Error::MalformedAtRest("current refresh source unreadable"))?;
+            let envelope = Envelope::parse(&row.body)
+                .map_err(|_| Error::MalformedAtRest("current refresh source envelope"))?;
+            if envelope.kind != SESSION && !current.source.opening {
+                // A title can come from ordinary activity. Keep that original;
+                // refreshing metadata must never reauthor a request or its body.
+                keep = false;
+                return Ok(CurrentRefreshStep::Advanced(size));
+            }
+            let bundle = envelope.data["session_parts"].as_str();
+            let part = serde_json::from_str::<serde_json::Value>(&row.body)
+                .map_err(|_| Error::MalformedAtRest("current refresh source JSON"))?;
+            let count = if bundle.is_some() {
+                part["part"]
+                    .as_array()
+                    .filter(|part| part.len() == 2)
+                    .and_then(|part| part[1].as_u64())
+                    .filter(|count| *count != 0)
+                    .ok_or(Error::MalformedAtRest("current refresh source parts"))?
+            } else {
+                1
+            };
+            if envelope.kind != SESSION
+                || row.author != self.me
+                || row.session_id != current.source.session()
+                || bundle.is_some() && part["part"][0].as_u64() != Some(current.number)
+                || current
+                    .source
+                    .parts()
+                    .is_some_and(|expected| expected != count)
+                || current.count.is_some_and(|expected| expected != count)
+                || current.count.is_some() && current.bundle.as_deref() != bundle
+                || current.number > count
+            {
+                return Err(Error::MalformedAtRest("current refresh bundle binding"));
+            }
+            if current.count.is_none() {
+                current.count = Some(count);
+                current.bundle = bundle.map(str::to_owned);
+            }
+            if !current.copying {
+                for peer in recipients {
+                    if !self.permitted(store, sek, &saved.record, peer)? {
+                        current.needs_copy = true;
+                    }
+                }
+                if current.number == count {
+                    if !current.needs_copy {
+                        keep = false;
+                    } else {
+                        current.copying = true;
+                        current.number = 1;
+                        current.after = None;
+                    }
+                } else {
+                    current.number += 1;
+                }
+                return Ok(CurrentRefreshStep::Advanced(size));
+            }
+            let attention = match saved.attention_after {
+                Some(attention) => attention,
+                None => AttentionOpening {
+                    after: self.boundary(store, sek)?,
+                    identity: saved.record.hash(),
+                },
+            };
+            let row = saved
+                .row
+                .ok_or(Error::MalformedAtRest("current refresh source unreadable"))?;
+            let content = crate::node::content::SessionEntry::new(
+                row.created_millis,
+                &row.session_id,
+                &row.body,
+            )?;
+            // A yielded activity append may have refreshed the opening. Preserve
+            // its current locator, not the one seen during bundle validation.
+            let selected = if current.source.opening && current.number == count {
+                current.replacement
+            } else {
+                Some(
+                    current_view::opening(
+                        &snapshot,
+                        sek,
+                        &self.room,
+                        &self.me,
+                        current.source.session(),
+                    )?
+                    .ok_or(Error::StreamRefused(floor_index::REFRESHING))?
+                    .id,
+                )
+            };
+            let hash = self.append(
+                store,
+                sek,
+                signer,
+                content,
+                None,
+                (Some(attention), selected, false),
+            )?;
+            if current.number == 1 {
+                current.replacement = Some(
+                    private_index::find(&store.snapshot()?, sek, &self.room, &hash)?
+                        .ok_or(Error::MalformedAtRest("current refresh copy missing"))?,
+                );
+            }
+            if current.number == count {
+                keep = false;
+            } else {
+                current.number += 1;
+            }
+            Ok(CurrentRefreshStep::Advanced(size))
+        })();
+        if result.is_err() {
+            current.after = previous_after;
+        }
+        if keep {
+            work.current = Some(current);
+        }
+        result
     }
 
     fn refresh_records(
@@ -1655,7 +2036,7 @@ impl PendingSession {
         store: &Store,
         sek: &Sek,
         signer: &dyn RootSigner,
-        owed: &[Digest32],
+        _owed: &[Digest32],
     ) -> Result<SessionRefresh> {
         if let Some(wait) = self.refresh_wait {
             return Ok(SessionRefresh::Waiting(wait));
@@ -1663,6 +2044,19 @@ impl PendingSession {
         if self.refresh_finished {
             return Ok(SessionRefresh::Complete);
         }
+        // Preparation has no releases to cover and must not wait for a peer's
+        // floor facts before publishing the room. A later Drive has a distinct
+        // grant binding and uses the stable eligible set across its deliveries.
+        #[cfg(feature = "authority-candidate")]
+        let recipients = if _owed.is_empty() {
+            Vec::new()
+        } else {
+            self.refresh_recipients()
+        };
+        #[cfg(feature = "authority-candidate")]
+        let owed = recipients.as_slice();
+        #[cfg(not(feature = "authority-candidate"))]
+        let owed = _owed;
         let grant = self.refresh_grant(store, sek, owed)?;
         let public = self
             .entries
@@ -1680,6 +2074,10 @@ impl PendingSession {
                 public_after: None,
                 private_after: None,
                 stage: 0,
+                #[cfg(feature = "authority-candidate")]
+                current_cursor: Default::default(),
+                #[cfg(feature = "authority-candidate")]
+                current: None,
             });
         }
         let mut work = self
@@ -1749,54 +2147,85 @@ impl PendingSession {
                                 signer,
                                 owed,
                                 (row.created_millis, &session, &row.text, row.entry_hash),
+                                false,
                             )?;
                         }
                     }
                     work.public_after = Some(key);
                 } else if work.stage == 1 {
-                    let next = private_index::candidate_after(
-                        &store.snapshot()?,
-                        sek,
-                        &self.room,
-                        work.private_after,
-                    )?;
-                    let Some((key, id)) = next else {
-                        work.stage = 2;
-                        break;
-                    };
-                    if id < work.through {
-                        let saved = self.private_at(store, sek, id)?;
-                        let size = saved.record.message.ciphertext.len();
-                        if bytes != 0 && bytes.saturating_add(size) > WORK_BYTES {
-                            break;
-                        }
-                        bytes = bytes.saturating_add(size);
-                        #[cfg(feature = "test-knobs")]
-                        {
-                            walked.0 += 1;
-                            walked.1 +=
-                                usize::from(saved.record.message.header.author_id != self.me);
-                        }
-                        if !self.expired(store, sek, &saved)? {
-                            if let Some(row) = saved.row.filter(|row| {
-                                row.author == self.me && crate::node::sessions::is_record(&row.body)
-                            }) {
-                                self.refresh_one(
-                                    store,
-                                    sek,
-                                    signer,
-                                    owed,
-                                    (
-                                        row.created_millis,
-                                        &row.session_id,
-                                        &row.body,
-                                        row.entry_hash,
-                                    ),
-                                )?;
+                    #[cfg(feature = "authority-candidate")]
+                    {
+                        match self.refresh_current(
+                            store,
+                            sek,
+                            signer,
+                            owed,
+                            &mut work,
+                            WORK_BYTES.saturating_sub(bytes),
+                        )? {
+                            CurrentRefreshStep::Complete => {
+                                work.stage = 2;
+                                break;
+                            }
+                            CurrentRefreshStep::Full => break,
+                            CurrentRefreshStep::Advanced(size) => {
+                                bytes = bytes.saturating_add(size);
+                                #[cfg(feature = "test-knobs")]
+                                {
+                                    walked.0 += usize::from(size != 0);
+                                }
                             }
                         }
+                        continue;
                     }
-                    work.private_after = Some(key);
+                    #[cfg(not(feature = "authority-candidate"))]
+                    {
+                        let next = private_index::candidate_after(
+                            &store.snapshot()?,
+                            sek,
+                            &self.room,
+                            work.private_after,
+                        )?;
+                        let Some((key, id)) = next else {
+                            work.stage = 2;
+                            break;
+                        };
+                        if id < work.through {
+                            let saved = self.private_at(store, sek, id)?;
+                            let size = saved.record.message.ciphertext.len();
+                            if bytes != 0 && bytes.saturating_add(size) > WORK_BYTES {
+                                break;
+                            }
+                            bytes = bytes.saturating_add(size);
+                            #[cfg(feature = "test-knobs")]
+                            {
+                                walked.0 += 1;
+                                walked.1 +=
+                                    usize::from(saved.record.message.header.author_id != self.me);
+                            }
+                            if !self.expired(store, sek, &saved)? {
+                                if let Some(row) = saved.row.filter(|row| {
+                                    row.author == self.me
+                                        && crate::node::sessions::is_record(&row.body)
+                                }) {
+                                    self.refresh_one(
+                                        store,
+                                        sek,
+                                        signer,
+                                        owed,
+                                        (
+                                            row.created_millis,
+                                            &row.session_id,
+                                            &row.body,
+                                            row.entry_hash,
+                                        ),
+                                        false,
+                                    )?;
+                                }
+                            }
+                        }
+                        work.private_after = Some(key);
+                    }
                 } else {
                     break;
                 }
