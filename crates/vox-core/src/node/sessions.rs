@@ -474,8 +474,11 @@ pub(crate) fn read_rows_bounded(
     Ok(rows)
 }
 
+pub(crate) const EXACT_ID_AMBIGUOUS: &str =
+    "more than one Session has that exact id; give its node";
+
 /// The one Session of `rows` that `typed` names (ADR-029 TA-1, DR-5), for every client alike: its
-/// whole id, a prefix of its id of at least 8 characters, or its current name when exactly one
+/// whole id first, then a prefix of at least 8 characters, then its current name when exactly one
 /// Session has it. Nothing is ever guessed: no match and more than one are refused, and so is an
 /// ended Session unless `ended_ok` (reading one is fine, SE-5; addressing one is not, TA-5).
 /// `label` says how a refusal names a Session ([`vox_agentcomms::envelope::session_label`] with the
@@ -495,9 +498,11 @@ pub fn resolve<'a>(
             "name a Session: its id, the first 8 or more characters of it, or its name".into(),
         );
     }
+    let exact = rows.iter().any(|s| s.id == typed);
+    let prefix = !exact && typed.chars().count() >= 8;
     let by_id: Vec<&SessionRow> = rows
         .iter()
-        .filter(|s| s.id == typed || (typed.chars().count() >= 8 && s.id.starts_with(typed)))
+        .filter(|s| s.id == typed || (prefix && s.id.starts_with(typed)))
         .collect();
     let found: Vec<&SessionRow> = if by_id.is_empty() {
         rows.iter()
@@ -511,6 +516,7 @@ pub fn resolve<'a>(
         [] => Err(format!("no Session in this room is named {typed}")),
         [one] if !one.open && !ended_ok => Err(format!("{} has ended", label(one))),
         [one] => Ok(one),
+        _ if exact => Err(EXACT_ID_AMBIGUOUS.into()),
         several => Err(format!(
             "more than one Session is named {typed}: {}",
             several

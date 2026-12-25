@@ -455,6 +455,8 @@ const T_SESSIONS_PAGE: u64 = 5438;
 const SESSIONS_PAGE_REFRESHING: usize = 1024;
 /// Exact Session metadata, using the existing bounded SessionsPage reply.
 const T_SESSION_LOOKUP: u64 = 8721;
+/// Whole-id selection across listed members, with no historical metadata walk.
+const T_SESSION_SELECT_EXACT: u64 = 89913;
 /// Opaque selection basis, independent of ordinary Session activity.
 const T_SESSION_SELECTION_REVISION_REQ: u64 = 89901;
 const T_SESSION_SELECTION_REVISION: u64 = 89902;
@@ -982,6 +984,16 @@ pub enum Request {
         /// The authenticated Session author.
         node: Digest32,
         /// The complete harness Session id.
+        id: String,
+    },
+    /// Select a whole id among listed members, refusing duplicate-node ambiguity.
+    /// Uses [`Frame::SessionsPage`] with at most one readable row and no continuation.
+    SessionSelectExact {
+        /// The room.
+        channel_id: Digest32,
+        /// Restrict selection to this member, when named.
+        node: Option<Digest32>,
+        /// Selection text; a miss may subsequently be searched as a prefix or name.
         id: String,
     },
     /// Chronological opening/end notices for All, bounded independently of the
@@ -1887,6 +1899,17 @@ impl Request {
                     .uint(T_SESSION_LOOKUP)
                     .bytes(channel_id)
                     .bytes(node)
+                    .text(id);
+            }
+            Request::SessionSelectExact {
+                channel_id,
+                node,
+                id,
+            } => {
+                e.array(4)
+                    .uint(T_SESSION_SELECT_EXACT)
+                    .bytes(channel_id)
+                    .bytes(node.as_ref().map_or(&[][..], |node| &node[..]))
                     .text(id);
             }
             Request::SessionLifecycle {
@@ -3089,6 +3112,27 @@ impl Request {
                 d.finish()
                     .map_err(|_| Error::MalformedIpc("ipc request trailing"))?;
                 Ok(Request::SessionLookup {
+                    channel_id,
+                    node,
+                    id,
+                })
+            }
+            (T_SESSION_SELECT_EXACT, 4) => {
+                let channel_id = digest(&mut d)?;
+                let node = d.bytes()?;
+                let node = if node.is_empty() {
+                    None
+                } else {
+                    Some(
+                        node.try_into()
+                            .map_err(|_| Error::MalformedIpc("ipc Session node"))?,
+                    )
+                };
+                // A selection may be a legal name rather than a legal harness id.
+                // An exact miss must leave the prefix/name search available.
+                let id = d.text()?.to_owned();
+                d.finish()?;
+                Ok(Request::SessionSelectExact {
                     channel_id,
                     node,
                     id,
@@ -6835,7 +6879,7 @@ async fn write_sessions(
     after: Option<Digest32>,
     whole: bool,
     open_only: bool,
-    exact: Option<(Digest32, Option<String>)>,
+    selection: Option<crate::node::channel::session_projection::Query>,
     lifecycle: Option<(Option<crate::node::sessions::LifecycleCursor>, Option<u64>)>,
     writing: &std::sync::atomic::AtomicBool,
 ) -> Result<bool> {
@@ -6847,16 +6891,12 @@ async fn write_sessions(
             limit: SESSIONS_PAGE_ROWS,
         }
     } else {
-        match exact {
-            Some((node, Some(id))) => Query::Exact { node, id },
-            Some((node, None)) => Query::Join { node },
-            None => Query::Page {
-                open_only,
-                after,
-                revision: None,
-                limit: SESSIONS_PAGE_ROWS,
-            },
-        }
+        selection.unwrap_or(Query::Page {
+            open_only,
+            after,
+            revision: None,
+            limit: SESSIONS_PAGE_ROWS,
+        })
     };
     let selected = tokio::select! {
         result = session_projection(handle, room, query) => result,
@@ -7169,6 +7209,7 @@ fn read_may_be_cut(request: &Request) -> bool {
             | Request::SessionsOpenPage { .. }
             | Request::SessionJoin { .. }
             | Request::SessionLookup { .. }
+            | Request::SessionSelectExact { .. }
             | Request::SessionLifecycle { .. }
             | Request::OmpMedia { .. }
     )
@@ -7954,12 +7995,37 @@ async fn serve_requests(
                 None,
                 false,
                 false,
-                Some((*node, Some(id.clone()))),
+                Some(crate::node::channel::session_projection::Query::Exact {
+                    node: *node,
+                    id: id.clone(),
+                }),
                 None,
             )),
-            Request::SessionJoin { channel_id, node } => {
-                Some((*channel_id, None, false, true, Some((*node, None)), None))
-            }
+            Request::SessionSelectExact {
+                channel_id,
+                node,
+                id,
+            } => Some((
+                *channel_id,
+                None,
+                false,
+                false,
+                Some(
+                    crate::node::channel::session_projection::Query::SelectExact {
+                        node: *node,
+                        id: id.clone(),
+                    },
+                ),
+                None,
+            )),
+            Request::SessionJoin { channel_id, node } => Some((
+                *channel_id,
+                None,
+                false,
+                true,
+                Some(crate::node::channel::session_projection::Query::Join { node: *node }),
+                None,
+            )),
             Request::SessionLifecycle {
                 channel_id,
                 before,
@@ -7974,10 +8040,10 @@ async fn serve_requests(
             )),
             _ => None,
         };
-        if let Some((room, after, whole, open_only, exact, lifecycle)) = sessions {
+        if let Some((room, after, whole, open_only, selection, lifecycle)) = sessions {
             let writing = std::sync::atomic::AtomicBool::new(false);
             tokio::select! {
-                result = write_sessions(&mut stream, handle, room, after, whole, open_only, exact, lifecycle, &writing) => {
+                result = write_sessions(&mut stream, handle, room, after, whole, open_only, selection, lifecycle, &writing) => {
                     match result {
                         Err(error) if asks_again(&error) => {}
                         result => if !result? { return Ok(()); },
@@ -8785,6 +8851,7 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
         | Request::SessionsWaiting { channel_id, .. }
         | Request::SessionsPending { channel_id, .. }
         | Request::SessionLookup { channel_id, .. }
+        | Request::SessionSelectExact { channel_id, .. }
         | Request::SessionSelectionRevision { channel_id, .. }
         | Request::SessionLifecycle { channel_id, .. }
         | Request::Pull { channel_id, .. }
@@ -9967,6 +10034,7 @@ async fn serve_request(handle: &NodeHandle, request: Request) -> Frame {
         | Request::SessionsPage { .. }
         | Request::SessionsOpenPage { .. }
         | Request::SessionLookup { .. }
+        | Request::SessionSelectExact { .. }
         | Request::SessionJoin { .. }
         | Request::SessionLifecycle { .. } => Frame::Error {
             reason: "Sessions require a reply stream".into(),
@@ -11713,6 +11781,22 @@ impl IpcClient {
         Ok(self.older_daemon(reply))
     }
 
+    pub(crate) async fn session_select_exact(
+        &mut self,
+        channel_id: Digest32,
+        node: Option<Digest32>,
+        id: String,
+    ) -> Result<Frame> {
+        let reply = self
+            .request(&Request::SessionSelectExact {
+                channel_id,
+                node,
+                id,
+            })
+            .await?;
+        Ok(self.older_daemon(reply))
+    }
+
     /// A Session selection that carries no revision ([`Request::SessionsPage`],
     /// [`Request::SessionsOpenPage`], [`Request::SessionLookup`], [`Request::SessionJoin`]),
     /// asked again while the node refuses it as [`SESSIONS_CHANGED`] because the room's
@@ -11737,6 +11821,7 @@ impl IpcClient {
         let (Request::SessionsPage { channel_id, .. }
         | Request::SessionsOpenPage { channel_id, .. }
         | Request::SessionLookup { channel_id, .. }
+        | Request::SessionSelectExact { channel_id, .. }
         | Request::SessionJoin { channel_id, .. }) = req
         else {
             return Err(Error::MalformedIpc("not a Session selection"));

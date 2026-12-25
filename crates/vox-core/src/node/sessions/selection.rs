@@ -83,7 +83,8 @@ pub async fn resolve(
         .ok_or_else(|| format!("no Session in this room is named {}", typed.trim()))
 }
 
-/// Resolve the newest opening of each id, returning absence only after the full bounded scan.
+/// Resolve a whole id by member point lookups; search prefixes and names in bounded pages.
+/// Return absence only after that full scan.
 /// Read callers may then use the existing opening-not-received activity path.
 ///
 /// # Errors
@@ -133,6 +134,34 @@ async fn select(
     let stamp = selection_revision(client, room).await?;
     #[cfg(feature = "test-knobs")]
     hold_selection_for_proof().await?;
+    match client
+        .session_select_exact(room, node, typed.to_owned())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Frame::SessionsPage {
+            mut sessions,
+            more: false,
+            ..
+        } if sessions.len() <= 1 => {
+            if selection_revision(client, room).await? != stamp {
+                return Err("the room's Sessions changed while selecting; try again".into());
+            }
+            if let Some(row) = sessions.pop() {
+                if row.id != typed || node.is_some_and(|node| row.node != node) {
+                    return Err("the node did not answer the exact Session selection".into());
+                }
+                return if !row.open && !ended_ok {
+                    Err(format!("{} has ended", label(&row)))
+                } else {
+                    Ok(Some(row))
+                };
+            }
+        }
+        Frame::Error { reason } => return Err(reason),
+        Frame::NodeDetached { node } => return Err(format!("the connection to node {node} ended")),
+        _ => return Err("the node did not answer the exact Session selection".into()),
+    }
     let prefix = typed.chars().count() >= 8;
     let mut by_id = None;
     let mut by_name = None;
