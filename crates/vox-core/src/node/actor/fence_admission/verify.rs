@@ -100,7 +100,7 @@ impl Admission {
                 id: evidence.manifest.id(),
             },
         };
-        admission.install(evidence)
+        admission.install(evidence).map(|_| ())
     }
 
     fn select_adoption(
@@ -709,7 +709,7 @@ impl Admission {
         Ok(())
     }
 
-    pub(super) fn install(&self, evidence: Evidence) -> Result<()> {
+    pub(super) fn install(&self, evidence: Evidence) -> Result<bool> {
         let _lease = self
             .local
             .secret_work
@@ -742,13 +742,14 @@ impl Admission {
             }
             Source::Transfer { .. } => previous,
         };
+        let mut equal_sender = false;
         let proof = match subject {
             Subject::Authority(_) => return Err(refused()),
             Subject::AuthorityFor { signer, recipient } => {
                 self.authority(&bytes, signer, recipient, compare)?
             }
             Subject::Sender { sender, recipient } => {
-                self.sender(&bytes, sender, recipient, compare)?
+                self.sender(&bytes, sender, recipient, compare, &mut equal_sender)?
             }
         };
         drop(bytes);
@@ -778,11 +779,8 @@ impl Admission {
                 }
             });
         };
-        if room
-            .fence_manifest(&self.store, subject)?
-            .as_ref()
-            .map(Manifest::id)
-            != previous
+        let current = room.fence_summary(&self.store, subject)?;
+        if current.as_ref().map(|held| held.manifest.id()) != previous
             || room.history_instance(&self.store)? != instance
             || !proof.still_current(&room, &self.store, self.now())?
         {
@@ -790,12 +788,22 @@ impl Admission {
                 "room evidence inputs moved during verification",
             ));
         }
+        // Only identical typed Sender state permits a cache-envelope tie. Neither
+        // signed time nor manifest identity orders branches or grants permission.
+        let retain_current = equal_sender
+            && current
+                .as_ref()
+                .zip(previous)
+                .is_some_and(|(held, held_id)| {
+                    held.binding == binding
+                        && (manifest.created_ms, id) <= (held.manifest.created_ms, held_id)
+                });
         let _policy = self
             .local
             .authority
             .try_acquire_publication()?
             .ok_or_else(refused)?;
-        room.fence_promote_checked(&self.store, subject, id, binding, |batch| {
+        let guard = |batch: &crate::node::store::Batch<'_>| {
             if self.retired()
                 || !self.local.authority.current()
                 || history_stream::transfer_generation_in(
@@ -809,7 +817,14 @@ impl Admission {
                 return Err(refused());
             }
             Ok(())
-        })
+        };
+        if retain_current {
+            room.fence_discard_checked(&self.store, subject, id, guard)?;
+            Ok(false)
+        } else {
+            room.fence_promote_checked(&self.store, subject, id, binding, guard)?;
+            Ok(true)
+        }
     }
 
     fn load(&self, subject: Subject) -> Result<Option<Evidence>> {
@@ -1154,6 +1169,7 @@ impl Admission {
         sender: Digest32,
         recipient: Digest32,
         prior: Option<Digest32>,
+        equal_sender: &mut bool,
     ) -> Result<Checked> {
         let envelope = SealedSenderArtifact::from_wire(bytes)?;
         if recipient != self.local.node {
@@ -1192,21 +1208,26 @@ impl Admission {
                 if earlier != statement {
                     return self.invalidate(subject, old_id);
                 }
-                return Err(Error::Profile("same sender statement already retained"));
-            }
-            if earlier.head.head.root.leaves >= statement.head.head.root.leaves {
-                return Err(refused());
-            }
-            let head = original
-                .artifact()
-                .evidence
-                .heads
-                .get(&statement.head.head.id())
-                .ok_or_else(refused)?;
-            if !self.both_accepted(&earlier.head, head)?
-                && !Self::has_branch(original.branches(), &earlier.head, head)
-            {
-                self.branch_with_sources(&earlier.head, head, Some(&original.artifact().evidence))?;
+                *equal_sender = true;
+            } else {
+                if earlier.head.head.root.leaves >= statement.head.head.root.leaves {
+                    return Err(refused());
+                }
+                let head = original
+                    .artifact()
+                    .evidence
+                    .heads
+                    .get(&statement.head.head.id())
+                    .ok_or_else(refused)?;
+                if !self.both_accepted(&earlier.head, head)?
+                    && !Self::has_branch(original.branches(), &earlier.head, head)
+                {
+                    self.branch_with_sources(
+                        &earlier.head,
+                        head,
+                        Some(&original.artifact().evidence),
+                    )?;
+                }
             }
         }
         let (settled, creator) = {

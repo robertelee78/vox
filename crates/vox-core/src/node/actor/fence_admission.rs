@@ -468,16 +468,19 @@ pub(crate) async fn admit(
     c: &Connection,
     evidence: Evidence,
     charge: history_stream::pull::RoomCharge,
-) -> Result<()> {
+) -> Result<bool> {
     let local = c.serving.private().ok_or(Error::AtRestLocked)?;
     let worker = verify::Admission::new(c, Arc::clone(&local));
     let subject = evidence.manifest.subject;
-    tokio::task::spawn_blocking(move || {
+    let changed = tokio::task::spawn_blocking(move || {
         let _charge = charge;
         worker.install(evidence)
     })
     .await
     .map_err(|_| Error::Profile("room evidence admission worker stopped"))??;
+    if !changed {
+        return Ok(false);
+    }
     fence::published(c.node, c.room);
     c.frontier.wake();
     if matches!(
@@ -492,5 +495,5 @@ pub(crate) async fn admit(
             .await
             .map_err(|_| Error::AtRestLocked)?;
     }
-    Ok(())
+    Ok(true)
 }

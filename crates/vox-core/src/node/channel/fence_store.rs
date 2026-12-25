@@ -985,7 +985,17 @@ impl ChannelState {
         subject: Subject,
         id: Digest32,
     ) -> Result<()> {
+        self.fence_discard_checked(store, subject, id, |_| Ok(()))
+    }
+    pub(crate) fn fence_discard_checked(
+        &self,
+        store: &Store,
+        subject: Subject,
+        id: Digest32,
+        guard: impl FnOnce(&crate::node::store::Batch<'_>) -> Result<()>,
+    ) -> Result<()> {
         self.fence_write(store, |write, _| {
+            write.fence_guard(guard)?;
             let Some(mut slot) = Slot::load(write, subject)? else {
                 return Ok(());
             };
