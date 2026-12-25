@@ -464,13 +464,16 @@ pub(super) async fn serve(
 
 /// The caller holds the shared assembly credit for the entire validation and
 /// promotion. A refused or pending candidate never changes the serving slot.
-pub(crate) async fn admit(c: &Connection, evidence: Evidence) -> Result<()> {
+pub(crate) async fn admit(c: &Connection, evidence: Evidence) -> Result<bool> {
     let local = c.serving.private().ok_or(Error::AtRestLocked)?;
     let worker = verify::Admission::new(c, Arc::clone(&local));
     let subject = evidence.manifest.subject;
-    tokio::task::spawn_blocking(move || worker.install(evidence))
+    let changed = tokio::task::spawn_blocking(move || worker.install(evidence))
         .await
         .map_err(|_| Error::Profile("room evidence admission worker stopped"))??;
+    if !changed {
+        return Ok(false);
+    }
     fence::published(c.node, c.room);
     c.frontier.wake();
     if matches!(
@@ -485,5 +488,5 @@ pub(crate) async fn admit(c: &Connection, evidence: Evidence) -> Result<()> {
             .await
             .map_err(|_| Error::AtRestLocked)?;
     }
-    Ok(())
+    Ok(true)
 }
