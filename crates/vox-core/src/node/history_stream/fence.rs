@@ -158,7 +158,7 @@ pub(crate) fn changed(node: Digest32, room: Digest32) {
     }
 }
 
-pub(super) fn branch_ready(node: Digest32, room: Digest32) {
+pub(crate) fn branch_ready(node: Digest32, room: Digest32) {
     let links = lock(&LINKS);
     for registered in links.values().filter(|registered| registered.node == node) {
         let mut rooms = lock(&registered.link.rooms);
@@ -233,6 +233,7 @@ pub(super) struct Asking {
     next: usize,
     pass: Option<News>,
     blocked: Option<News>,
+    attempt_news: Option<News>,
     deferred: BTreeMap<Subject, News>,
     told: u64,
     released: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
@@ -251,6 +252,7 @@ impl Asking {
             next: 0,
             pass: None,
             blocked: None,
+            attempt_news: None,
             deferred: BTreeMap::new(),
             told: 0,
             released: None,
@@ -276,6 +278,7 @@ impl Asking {
     /// Local Pending is not a failed history connection. Retry only when evidence or its
     /// actual eligibility input changes; repeated Hello/Have buys no attempt.
     pub(super) async fn defer(&mut self, c: &Connection, error: &Error) {
+        let attempt_news = self.attempt_news.take();
         self.replacement = None;
         lock(&self.link.rooms)
             .entry(c.room)
@@ -325,11 +328,11 @@ impl Asking {
                 Err(_) => {} // Defer until real evidence or credential news.
             }
         }
-        let at = {
+        let at = attempt_news.unwrap_or_else(|| {
             let mut rooms = lock(&self.link.rooms);
             let news = rooms.entry(c.room).or_default();
             (news.credentials, news.local.max(1), news.remote)
-        };
+        });
         if let Some(subject) = self.active.take() {
             self.deferred.insert(subject, at);
         } else {
@@ -617,11 +620,15 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
             if let Some(evidence) = evidence {
                 // Arm before the verifier takes its snapshots, so a head
                 // committed concurrently cannot be lost behind a parked pass.
-                lock(&link.rooms).entry(c.room).or_default().awaiting_branch = true;
-                let result = crate::node::actor::fence_admission::admit(c, evidence).await;
-                if !matches!(&result,Err(Error::Profile(reason)) if reason.starts_with("Pending: original") || reason.starts_with("Pending: ordinary control"))
                 {
-                    lock(&link.rooms).entry(c.room).or_default().awaiting_branch = false;
+                    let mut rooms = lock(&link.rooms);
+                    let news = rooms.entry(c.room).or_default();
+                    asking.attempt_news = Some((news.credentials, news.local.max(1), news.remote));
+                    news.awaiting_branch = true;
+                }
+                let result = crate::node::actor::fence_admission::admit(c, evidence).await;
+                if result.is_ok() {
+                    asking.attempt_news = None;
                 }
                 if result? {
                     SyncBook::with(&c.book, c.room, c.peer, |port| {

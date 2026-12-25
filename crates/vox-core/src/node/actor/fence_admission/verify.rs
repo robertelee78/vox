@@ -1223,7 +1223,7 @@ impl Admission {
                 let room = self.room.blocking_lock();
                 let now = self.now();
                 if room
-                    .advance_verify_sender_evidence(&self.store, &mut work, now)?
+                    .advance_verify_sender_evidence(&self.store, &mut work, now, true)?
                     .is_some()
                 {
                     return Ok(Checked::Sender {

@@ -12,6 +12,74 @@ use crate::log::history::{
     MAX_CONTEXT_BYTES, MAX_FRAME_BYTES, MAX_HEADER_BYTES,
 };
 
+#[cfg(feature = "authority-candidate")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OriginalWait {
+    head: Digest32,
+    binding: TreeBinding,
+    selected: crate::log::history::TreeRange,
+    missing: crate::log::history::TreeRange,
+}
+
+#[cfg(feature = "authority-candidate")]
+#[derive(Default)]
+pub(super) struct OriginalWaits {
+    ranges: Vec<OriginalWait>,
+    unknown: bool,
+}
+
+#[cfg(feature = "authority-candidate")]
+impl EntryIndex {
+    /// A retry hint only: verification still proves the complete original branch.
+    pub(crate) fn original_proofs_ready(
+        &self,
+        store: &Store,
+        sek: &Sek,
+        channel: &Digest32,
+    ) -> bool {
+        {
+            let waits = self.original_waits.borrow();
+            if waits.ranges.is_empty() && !waits.unknown {
+                return false;
+            }
+        }
+        let mut waits = std::mem::take(&mut *self.original_waits.borrow_mut());
+        if waits.unknown {
+            waits.ranges.clear();
+            waits.unknown = false;
+            *self.original_waits.borrow_mut() = waits;
+            return true;
+        }
+        let mut ready = false;
+        match self.read(store, sek, channel) {
+            Ok(read) => {
+                let mut at = 0;
+                while at < waits.ranges.len() {
+                    let want = waits.ranges[at];
+                    match read.original_wait_ready(want) {
+                        Ok(true) => {
+                            waits.ranges.swap_remove(at);
+                            ready = true;
+                        }
+                        Ok(false) => at += 1,
+                        Err(_) => {
+                            waits.ranges.clear();
+                            ready = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                waits.ranges.clear();
+                ready = true;
+            }
+        }
+        *self.original_waits.borrow_mut() = waits;
+        ready
+    }
+}
+
 /// One slice of the one-time proof-cache reclamation of an old store
 /// (`cleanup_history_proof_ranges`): object locators visited, and cache objects deleted.
 const PROOF_CLEANUP_VISITS: usize = 4096;
@@ -1412,6 +1480,67 @@ impl Read<'_> {
         Ok(self
             .history_entry(hash)?
             .is_some_and(|entry| entry.payload.is_some()))
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn wait_original_range(
+        &self,
+        head: crate::log::history::HeadTarget,
+        selected: crate::log::history::TreeRange,
+        missing: crate::log::history::TreeRange,
+    ) {
+        let want = OriginalWait {
+            head: head.id(),
+            binding: head.binding,
+            selected,
+            missing,
+        };
+        let mut waits = self.original_waits.borrow_mut();
+        if waits.ranges.contains(&want) {
+            return;
+        }
+        if waits.ranges.len() == crate::log::history::MAX_TREE_DEPTH {
+            waits.unknown = true;
+        } else {
+            waits.ranges.push(want);
+        }
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn original_wait_ready(&self, want: OriginalWait) -> Result<bool> {
+        let mut selected = want.selected;
+        loop {
+            if self
+                .history_range(want.binding, selected.start, selected.leaves)?
+                .is_some()
+                || self
+                    .history_proof_range(&want.head, want.binding, selected.start, selected.leaves)?
+                    .is_some()
+            {
+                return Ok(true);
+            }
+            if selected == want.missing {
+                break;
+            }
+            let left = crate::log::history::split(selected.leaves)?;
+            if want.missing.start < selected.start + left {
+                selected.leaves = left;
+            } else {
+                selected.start += left;
+                selected.leaves -= left;
+            }
+        }
+        let seq = want.missing.start;
+        Ok(want.missing.leaves == 1
+            && (self
+                .history_validated_header(&want.binding.author, seq)?
+                .is_some()
+                || self
+                    .history_inclusion_receipt(&want.head, &want.binding.author, seq)?
+                    .is_some()
+                || self
+                    .history_included_header(&want.binding.author, seq)?
+                    .is_some()))
     }
 
     pub(crate) fn sparse_history_instance(&self) -> [u8; 16] {

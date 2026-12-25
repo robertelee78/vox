@@ -261,7 +261,7 @@ impl SenderWork {
             for _ in 0..4096 {
                 let (next, next_work, result) = tokio::task::spawn_blocking(move || {
                     let result = self.turn(|room, now| {
-                        room.advance_verify_sender_evidence(&self.store, &mut work, now)
+                        room.advance_verify_sender_evidence(&self.store, &mut work, now, false)
                     });
                     (self, work, result)
                 })

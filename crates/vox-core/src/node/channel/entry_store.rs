@@ -1419,6 +1419,8 @@ impl Source<'_> {
 #[derive(Default)]
 pub(crate) struct EntryIndex {
     cache: RefCell<PageCache>,
+    #[cfg(feature = "authority-candidate")]
+    original_waits: RefCell<sparse::OriginalWaits>,
     cache_revision: Cell<u64>,
     /// In-memory signal for maintenance scans whose safety depends on retained bodies.
     commit_generation: Cell<u64>,
@@ -1453,6 +1455,8 @@ impl std::ops::Deref for ReadSnapshot {
 pub(crate) struct Read<'a> {
     snapshot: ReadSnapshot,
     cache: &'a RefCell<PageCache>,
+    #[cfg(feature = "authority-candidate")]
+    original_waits: &'a RefCell<sparse::OriginalWaits>,
     sek: &'a Sek,
     channel: &'a Digest32,
     directory: Directory,
@@ -1511,6 +1515,8 @@ impl EntryIndex {
         Ok(Read {
             snapshot,
             cache: &self.cache,
+            #[cfg(feature = "authority-candidate")]
+            original_waits: &self.original_waits,
             sek,
             channel,
             directory,
