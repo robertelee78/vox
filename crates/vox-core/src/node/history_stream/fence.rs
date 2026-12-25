@@ -623,23 +623,25 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                 {
                     lock(&link.rooms).entry(c.room).or_default().awaiting_branch = false;
                 }
-                result?;
-                SyncBook::with(&c.book, c.room, c.peer, |port| {
-                    let status = &mut port.evidence;
-                    status.admitted = status.admitted.saturating_add(1);
-                    if subject.owner() != c.peer {
-                        match subject {
-                            Subject::AuthorityFor { recipient, .. } if recipient == c.node => {
-                                status.relayed_authorities =
-                                    status.relayed_authorities.saturating_add(1);
+                if result? {
+                    SyncBook::with(&c.book, c.room, c.peer, |port| {
+                        let status = &mut port.evidence;
+                        status.admitted = status.admitted.saturating_add(1);
+                        if subject.owner() != c.peer {
+                            match subject {
+                                Subject::AuthorityFor { recipient, .. } if recipient == c.node => {
+                                    status.relayed_authorities =
+                                        status.relayed_authorities.saturating_add(1);
+                                }
+                                Subject::Sender { recipient, .. } if recipient == c.node => {
+                                    status.relayed_senders =
+                                        status.relayed_senders.saturating_add(1);
+                                }
+                                _ => {}
                             }
-                            Subject::Sender { recipient, .. } if recipient == c.node => {
-                                status.relayed_senders = status.relayed_senders.saturating_add(1);
-                            }
-                            _ => {}
                         }
-                    }
-                });
+                    });
+                }
                 lock(&link.rooms).entry(c.room).or_default().status.failure = None;
             }
             asking.active = None;
