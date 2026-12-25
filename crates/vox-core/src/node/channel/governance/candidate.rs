@@ -46,10 +46,11 @@ impl ContextSource for Contexts<'_, '_> {
 /// A missing block/leaf stops; this never walks a historical interval to invent a range.
 fn range(
     read: &Read<'_>,
-    head: &SignedHead,
+    head: &crate::log::history::HeadTarget,
     selected: TreeRange,
     contexts: &mut BTreeMap<Digest32, ControlContext>,
     visits: &mut usize,
+    missing: &mut Option<TreeRange>,
 ) -> Result<Descriptor> {
     *visits += 1;
     if *visits > 4 * MAX_TREE_DEPTH + 4 {
@@ -79,7 +80,10 @@ fn range(
                         Some(exact) => exact,
                         None => read
                             .history_included_header(&head.binding.author, selected.start)?
-                            .ok_or(pending("Pending: original source inclusion leaf missing"))?,
+                            .ok_or_else(|| {
+                                *missing = Some(selected);
+                                pending("Pending: original source inclusion leaf missing")
+                            })?,
                     };
                     (included.head_id(), included.header().entry().clone())
                 }
@@ -104,6 +108,7 @@ fn range(
     // Adjacent leaves of a just-advanced head can precede publication
     // of their parent block. Rebuild only a bounded pair; never scan an archive.
     if selected.leaves.is_power_of_two() && selected.leaves > 2 {
+        *missing = Some(selected);
         return Err(pending("Pending: original source inclusion block missing"));
     }
     let left_size = split(selected.leaves)?;
@@ -116,6 +121,7 @@ fn range(
         },
         contexts,
         visits,
+        missing,
     )?;
     let right = range(
         read,
@@ -126,6 +132,7 @@ fn range(
         },
         contexts,
         visits,
+        missing,
     )?;
     match join_descriptors(
         head.binding,
@@ -457,7 +464,14 @@ impl ArtifactBuild {
             }
             let mut nodes = Vec::new();
             for selected in consistency_ranges(from, head.root.leaves)? {
-                let value = range(read, &head, selected, &mut self.artifact.contexts, &mut 0)?;
+                let value = range(
+                    read,
+                    &head.target(),
+                    selected,
+                    &mut self.artifact.contexts,
+                    &mut 0,
+                    &mut None,
+                )?;
                 keep_context(read, &mut self.artifact.contexts, value.frontier)?;
                 nodes.push(value);
             }
@@ -550,7 +564,14 @@ impl ArtifactBuild {
                 if tokens.len() == MAX_PROOF_TOKENS || pending_nodes.len() > MAX_TREE_DEPTH {
                     return Err(Error::SizeLimitExceeded("authority ordinary control page"));
                 }
-                let value = range(read, &head, selected, &mut self.artifact.contexts, &mut 0)?;
+                let value = range(
+                    read,
+                    &head.target(),
+                    selected,
+                    &mut self.artifact.contexts,
+                    &mut 0,
+                    &mut None,
+                )?;
                 keep_context(read, &mut self.artifact.contexts, value.frontier)?;
                 let end = selected.start + selected.leaves - 1;
                 if end < lo || selected.start > hi || value.controls == 0 {
@@ -749,7 +770,14 @@ impl ArtifactBuild {
                 .ok_or(pending("Pending: original source own head missing"))?;
             let mut siblings = Vec::new();
             for selected in inclusion_ranges(entry.skeleton.seq, head.root.leaves)? {
-                let value = range(&read, &head, selected, &mut self.artifact.contexts, &mut 0)?;
+                let value = range(
+                    &read,
+                    &head.target(),
+                    selected,
+                    &mut self.artifact.contexts,
+                    &mut 0,
+                    &mut None,
+                )?;
                 keep_context(&read, &mut self.artifact.contexts, value.frontier)?;
                 siblings.push(value);
             }
@@ -834,7 +862,14 @@ pub(super) fn original_source(
     }
     let mut siblings = Vec::new();
     for selected in inclusion_ranges(entry.skeleton.seq, head.root.leaves)? {
-        let value = range(read, head, selected, &mut artifact.contexts, &mut 0)?;
+        let value = range(
+            read,
+            &head.target(),
+            selected,
+            &mut artifact.contexts,
+            &mut 0,
+            &mut None,
+        )?;
         keep_context(read, &mut artifact.contexts, value.frontier)?;
         siblings.push(value);
     }
@@ -871,7 +906,7 @@ pub(crate) fn original_consistency(
     current: &SignedHead,
     support: &mut Artifact,
 ) -> Result<ConsistencyProof> {
-    consistency_with_sources(read, old, current, support, None)
+    consistency(read, old, current, support, None, false)
 }
 
 /// The new envelope can arrive before the ordinary verifier has stored its
@@ -884,6 +919,30 @@ pub(crate) fn consistency_with_sources(
     support: &mut Artifact,
     sources: Option<&Artifact>,
 ) -> Result<ConsistencyProof> {
+    consistency(read, old, current, support, sources, true)
+}
+
+#[cfg(feature = "authority-candidate")]
+fn missing_original_range(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Profile(
+            "Pending: original source inclusion block missing"
+                | "Pending: original source inclusion leaf missing"
+        )
+    )
+}
+
+fn consistency(
+    read: &Read<'_>,
+    old: crate::log::history::HeadTarget,
+    current: &SignedHead,
+    support: &mut Artifact,
+    sources: Option<&Artifact>,
+    wait_for_missing: bool,
+) -> Result<ConsistencyProof> {
+    #[cfg(not(feature = "authority-candidate"))]
+    let _ = wait_for_missing;
     if old.binding != current.binding || old.root.leaves > current.root.leaves {
         return Err(pending(
             "Unusable: sender administrative branches are incomparable",
@@ -935,7 +994,30 @@ pub(crate) fn consistency_with_sources(
     for selected in selected_ranges {
         let value = match supplied.get(&(selected.start, selected.leaves)) {
             Some(value) => *value,
-            None => range(read, current, selected, &mut support.contexts, &mut 0)?,
+            None => {
+                let mut missing = None;
+                match range(
+                    read,
+                    &current.target(),
+                    selected,
+                    &mut support.contexts,
+                    &mut 0,
+                    &mut missing,
+                ) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        #[cfg(feature = "authority-candidate")]
+                        if wait_for_missing && missing_original_range(&error) {
+                            read.wait_original_range(
+                                current.target(),
+                                selected,
+                                missing.unwrap_or(selected),
+                            );
+                        }
+                        return Err(error);
+                    }
+                }
+            }
         };
         if let Some(ctx) = sources.and_then(|a| a.contexts.get(&value.frontier)) {
             support

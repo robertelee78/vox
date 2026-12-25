@@ -1039,7 +1039,20 @@ impl Source {
                     } else {
                         Ok(())
                     };
-                    result.and_then(|value| publication.and(settled).map(|()| value))
+                    #[cfg(feature = "authority-candidate")]
+                    let retry_proofs =
+                        (owns && committed && room.original_proofs_ready(&source.store))
+                            .then_some((room.me(), room.channel_id()));
+                    let result = result.and_then(|value| publication.and(settled).map(|()| value));
+                    #[cfg(feature = "authority-candidate")]
+                    {
+                        drop(room);
+                        // Native completion owns this edge even if its async waiter left.
+                        if let Some((node, room)) = retry_proofs {
+                            super::fence::branch_ready(node, room);
+                        }
+                    }
+                    result
                 }));
                 let result = match completed {
                     Ok(result) => result,
