@@ -1409,6 +1409,7 @@ impl ChannelState {
         store: &Store,
         work: &mut SenderEvidenceVerify,
         now: Ms,
+        wait_for_missing: bool,
     ) -> Result<Option<String>> {
         self.require_own_history_current()?;
         self.require_legacy_current(store)?;
@@ -1511,8 +1512,17 @@ impl ChannelState {
                 let signed = read.history_head(&current.id())?.ok_or(pending(
                     "Pending: current original branch SignedHead missing",
                 ))?;
-                let proof =
-                    candidate::original_consistency(&read, old.head, &signed, &mut work.support)?;
+                let proof = if wait_for_missing {
+                    candidate::consistency_with_sources(
+                        &read,
+                        old.head,
+                        &signed,
+                        &mut work.support,
+                        None,
+                    )?
+                } else {
+                    candidate::original_consistency(&read, old.head, &signed, &mut work.support)?
+                };
                 let key = self
                     .authors
                     .get(&old.head.binding.author)

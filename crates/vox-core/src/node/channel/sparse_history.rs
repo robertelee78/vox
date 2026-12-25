@@ -683,7 +683,18 @@ impl ChannelState {
         batch.commit()?;
         self.entries.committed();
         self.publish_room_snapshot(store);
+        // A later proof can fill a missing range without advancing its signed head.
+        #[cfg(feature = "authority-candidate")]
+        if self.original_proofs_ready(store) {
+            crate::node::history_stream::fence::branch_ready(self.me(), self.channel_id);
+        }
         Ok(result)
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn original_proofs_ready(&self, store: &Store) -> bool {
+        self.entries
+            .original_proofs_ready(store, &self.sek, &self.channel_id)
     }
 
     pub(crate) fn history_read<'a>(&'a self, store: &Store) -> Result<entry_store::Read<'a>> {
