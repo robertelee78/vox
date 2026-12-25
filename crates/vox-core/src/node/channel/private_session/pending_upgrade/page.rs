@@ -47,6 +47,7 @@ pub(crate) struct PageFlow {
     missing: Vec<crate::node::sessionstream::Locator>,
     blocked: Vec<(Locator, CheckedRecord, Option<Digest32>)>,
     gap: bool,
+    recent_gap: Option<(u64, u64)>,
     gap_stamp: Option<Digest32>,
     opening_basis: Option<Digest32>,
     automatic: Option<AutoSelection>,
@@ -233,6 +234,15 @@ impl PageFlow {
                 ));
             }
         }
+        let recent_gap = if !selected && gap && previous > 0 {
+            page.positions.first().and_then(|first| {
+                let lo = previous.saturating_add(1);
+                let hi = first.saturating_sub(1);
+                (lo <= hi).then_some((lo, hi))
+            })
+        } else {
+            None
+        };
         let overflow_possible = channel
             .private_sessions
             .demands
@@ -267,6 +277,7 @@ impl PageFlow {
                     rediscover: false,
                     projection: None,
                     pending_projection: false,
+                    recent: None,
                 });
             // Preserve rediscovery's cross-donor mark-list component. A synthetic demand
             // gives completed scans a different stamp from their otherwise unchanged tail.
@@ -296,6 +307,7 @@ impl PageFlow {
             missing: Vec::new(),
             blocked: Vec::new(),
             gap,
+            recent_gap,
             gap_stamp,
             opening_basis: None,
             automatic: None,
@@ -356,6 +368,7 @@ impl PageFlow {
             missing: Vec::new(),
             blocked: Vec::new(),
             gap: false,
+            recent_gap: None,
             gap_stamp: None,
             opening_basis: None,
             automatic: None,
@@ -424,6 +437,7 @@ impl PageFlow {
             blocked: Vec::new(),
             opening_basis: None,
             gap: false,
+            recent_gap: None,
             gap_stamp: None,
             automatic: Some(selected),
             resolved: Vec::new(),
@@ -804,6 +818,7 @@ impl PageFlow {
                                 self.gap_stamp,
                                 self.opening_basis.unwrap_or(PROJECTION_UNAVAILABLE),
                                 skipped,
+                                self.recent_gap,
                             ),
                             now,
                         )

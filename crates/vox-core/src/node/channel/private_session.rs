@@ -178,6 +178,27 @@ struct PullProjection {
     scan_through: Option<u64>,
 }
 
+/// Disposable native search priority. All positions remain owed by the ordinary range.
+#[derive(Clone, Default)]
+struct PullRecent {
+    range: Option<(u64, u64)>,
+    wait: Option<Digest32>,
+    // The old alternation bit while the shared pending page belongs to recent inventory.
+    saved_projection: Option<bool>,
+}
+
+impl PullRecent {
+    fn validate(&self, pending: &[Locator], pending_projection: bool) -> Result<()> {
+        if self.range.is_some_and(|(lo, hi)| lo == 0 || lo > hi)
+            || (self.wait.is_some() && self.range.is_none())
+            || (self.saved_projection.is_some() && (pending.is_empty() || pending_projection))
+        {
+            return Err(Error::MalformedAtRest("private recent demand"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct PullDemand {
     incarnation: Digest32,
@@ -194,9 +215,61 @@ struct PullDemand {
     projection: Option<PullProjection>,
     // Last inventory kind, also the owner of pending: alternate independent intervals.
     pending_projection: bool,
+    recent: Option<PullRecent>,
 }
 
 impl PullDemand {
+    fn ready_recent(&mut self, lo: u64, hi: u64) {
+        let recent = self.recent.get_or_insert_with(PullRecent::default);
+        recent.range = Some(match recent.range {
+            Some((first, last))
+                if recent.wait.is_none()
+                    || (lo <= last.saturating_add(1) && first <= hi.saturating_add(1)) =>
+            {
+                (first.min(lo), last.max(hi))
+            }
+            _ => (lo, hi),
+        });
+        recent.wait = None;
+    }
+
+    fn wait_recent(&mut self, position: u64, stamp: Digest32) {
+        let recent = self.recent.get_or_insert_with(PullRecent::default);
+        match recent.range {
+            Some(_) if recent.wait.is_none() => {}
+            Some((lo, hi))
+                if position >= lo.saturating_sub(1) && position <= hi.saturating_add(1) =>
+            {
+                recent.range = Some((lo.min(position), hi.max(position)));
+                // Keep the older baseline: this new blocker must not hide its eligibility.
+            }
+            _ => {
+                recent.range = Some((position, position));
+                recent.wait = Some(stamp);
+            }
+        }
+    }
+
+    fn recent_pending(&self) -> bool {
+        self.recent
+            .as_ref()
+            .is_some_and(|recent| recent.saved_projection.is_some())
+    }
+
+    fn restore_recent_projection(&mut self) {
+        if !self.pending.is_empty() {
+            return;
+        }
+        if let Some(recent) = &mut self.recent {
+            if let Some(saved) = recent.saved_projection.take() {
+                self.pending_projection = saved;
+            }
+            if recent.range.is_none() {
+                self.recent = None;
+            }
+        }
+    }
+
     fn extend_range(&mut self, lo: u64, hi: u64, stamp: Option<Digest32>, unscanned: bool) {
         let previous = self.range;
         self.range = Some(match previous {
@@ -300,6 +373,7 @@ struct AutoSelection {
     stamp: Digest32,
     authority_generation: u64,
     projection: bool,
+    recent: bool,
     attempted: Option<(PullEvidence, Option<Digest32>)>,
 }
 
@@ -312,7 +386,10 @@ fn encode_pull_demands(e: &mut Encoder, demands: &BTreeMap<Digest32, PullDemand>
         if demand.marks.len() > PULL_MARKS_PER_DONOR {
             return Err(Error::MalformedAtRest("private pull demand mark bound"));
         }
-        e.array(14)
+        if let Some(recent) = &demand.recent {
+            recent.validate(&demand.pending, demand.pending_projection)?;
+        }
+        e.array(15)
             .bytes(peer)
             .bytes(&demand.incarnation)
             .array(demand.marks.len());
@@ -397,6 +474,21 @@ fn encode_pull_demands(e: &mut Encoder, demands: &BTreeMap<Digest32, PullDemand>
             e.array(0);
         }
         e.uint(u64::from(demand.pending_projection));
+        if let Some(recent) = &demand.recent {
+            e.array(3);
+            if let Some((lo, hi)) = recent.range {
+                e.array(2).uint(lo).uint(hi);
+            } else {
+                e.array(0);
+            }
+            e.bytes(recent.wait.as_ref().map_or(&[][..], |stamp| &stamp[..]));
+            e.array(usize::from(recent.saved_projection.is_some()));
+            if let Some(saved) = recent.saved_projection {
+                e.uint(u64::from(saved));
+            }
+        } else {
+            e.array(0);
+        }
     }
     Ok(())
 }
@@ -424,7 +516,7 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
     let mut demands = BTreeMap::new();
     for _ in 0..count {
         let fields = d.array()?;
-        if !matches!(fields, 12 | 14) {
+        if !matches!(fields, 12 | 14 | 15) {
             return Err(Error::MalformedAtRest("private pull demand row"));
         }
         let peer = digest(d)?;
@@ -529,7 +621,7 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
             1 => true,
             _ => return Err(Error::MalformedAtRest("private pull rediscovery flag")),
         };
-        let projection = if fields == 14 {
+        let projection = if fields >= 14 {
             match d.array()? {
                 0 => None,
                 7 => {
@@ -562,7 +654,7 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
         } else {
             None
         };
-        let pending_projection = fields == 14
+        let pending_projection = fields >= 14
             && match d.uint()? {
                 0 => false,
                 1 => true,
@@ -573,6 +665,38 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
                 "private projection pending without range",
             ));
         }
+        let recent = if fields == 15 {
+            match d.array()? {
+                0 => None,
+                3 => {
+                    let range = match d.array()? {
+                        0 => None,
+                        2 => Some((d.uint()?, d.uint()?)),
+                        _ => return Err(Error::MalformedAtRest("private recent range")),
+                    };
+                    let wait = stamp(d)?;
+                    let saved_projection = match d.array()? {
+                        0 => None,
+                        1 => Some(match d.uint()? {
+                            0 => false,
+                            1 => true,
+                            _ => return Err(Error::MalformedAtRest("private recent pending flag")),
+                        }),
+                        _ => return Err(Error::MalformedAtRest("private recent pending")),
+                    };
+                    let recent = PullRecent {
+                        range,
+                        wait,
+                        saved_projection,
+                    };
+                    recent.validate(&pending, pending_projection)?;
+                    Some(recent)
+                }
+                _ => return Err(Error::MalformedAtRest("private recent demand row")),
+            }
+        } else {
+            None
+        };
         let demand = PullDemand {
             incarnation,
             marks,
@@ -587,6 +711,7 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
             rediscover,
             projection,
             pending_projection,
+            recent,
         };
         if demands.insert(peer, demand).is_some() {
             return Err(Error::MalformedAtRest("duplicate private pull demand peer"));
@@ -786,6 +911,7 @@ pub(super) struct PrivateSessions {
     cursors: BTreeMap<Digest32, Cursor>,
     demands: BTreeMap<Digest32, PullDemand>,
     automatic: BTreeMap<Digest32, AutoSelection>,
+    yield_old: BTreeSet<Digest32>,
     observed_tips: BTreeMap<Digest32, Cursor>,
     tip: PrivateTip,
     revision: u64,
@@ -1556,12 +1682,39 @@ impl ChannelState {
                 },
                 authority_generation,
                 projection: demand.pending_projection,
+                recent: demand.recent_pending(),
                 attempted: demand
                     .marks
                     .get(&locator.hash)
                     .map(|mark| self.private_mark_attempt(store, mark))
                     .transpose()?,
             }));
+        }
+        let recent = demand
+            .recent
+            .as_ref()
+            .filter(|recent| recent.wait.is_none_or(|wait| wait != stamp))
+            .and_then(|recent| recent.range)
+            .and_then(|(lo, hi)| {
+                let hi = hi
+                    .min(lo.saturating_add(WORK_ROWS as u64 - 1))
+                    .min(boundary.after);
+                (lo <= hi).then(|| AutoSelection {
+                    query: PrivateQuery::ArchiveInventory {
+                        lo,
+                        hi,
+                        before: hi.saturating_add(1),
+                    },
+                    cursor: boundary.clone(),
+                    stamp,
+                    authority_generation,
+                    projection: false,
+                    recent: true,
+                    attempted: None,
+                })
+            });
+        if recent.is_some() && !self.private_sessions.yield_old.contains(&peer) {
+            return Ok(recent);
         }
         let mut earliest: Option<(Digest32, &PullMark)> = None;
         for (hash, mark) in &demand.marks {
@@ -1595,6 +1748,7 @@ impl ChannelState {
                 stamp,
                 authority_generation,
                 projection: false,
+                recent: false,
                 attempted: Some(self.private_mark_attempt(store, mark)?),
             }));
         }
@@ -1640,6 +1794,7 @@ impl ChannelState {
                     stamp,
                     authority_generation,
                     projection: false,
+                    recent: false,
                     attempted: None,
                 }));
             }
@@ -1666,13 +1821,14 @@ impl ChannelState {
                             stamp: projection.active_basis.unwrap_or(basis),
                             authority_generation,
                             projection: true,
+                            recent: false,
                             attempted: None,
                         }));
                     }
                 }
             }
         }
-        Ok(None)
+        Ok(recent)
     }
 
     fn restore_private_pulls(&mut self, store: &Store) -> Result<()> {
@@ -1902,6 +2058,20 @@ impl ChannelState {
                     query: selection.query.clone(),
                     cursor: selection.cursor.clone(),
                 };
+                // Pending may itself carry mark evidence; snapshot its real owner rather
+                // than inferring an old nonpending turn from selection.attempted.
+                let pending = self
+                    .private_sessions
+                    .demands
+                    .get(&peer)
+                    .is_some_and(|demand| !demand.pending.is_empty());
+                if selection.recent
+                    && matches!(&selection.query, PrivateQuery::ArchiveInventory { .. })
+                {
+                    self.private_sessions.yield_old.insert(peer);
+                } else if !selection.recent && !pending {
+                    self.private_sessions.yield_old.remove(&peer);
+                }
                 self.private_sessions.automatic.insert(peer, selection);
                 return Ok(PrivateAsk::Ask(ask));
             }
@@ -2056,6 +2226,7 @@ impl ChannelState {
         self.private_sessions.cursors.clear();
         self.private_sessions.observed_tips.clear();
         self.private_sessions.automatic.clear();
+        self.private_sessions.yield_old.clear();
     }
 }
 

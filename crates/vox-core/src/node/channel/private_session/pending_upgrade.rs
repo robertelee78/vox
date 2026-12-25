@@ -107,6 +107,7 @@ pub(crate) type LivePullCursorRequest = (
     Option<Digest32>,
     Digest32,
     bool,
+    Option<(u64, u64)>,
 );
 
 #[derive(Default)]
@@ -2584,6 +2585,7 @@ impl ChannelState {
             gap_stamp,
             opening_basis,
             skipped,
+            recent_gap,
         ) = request;
         self.require_governance_ready(store, now)?;
         if self.poisoned.get()
@@ -2626,6 +2628,7 @@ impl ChannelState {
                 rediscover,
                 projection: None,
                 pending_projection: false,
+                recent: None,
             });
             if demand.incarnation != cursor.incarnation {
                 demand.unidentified |= demand.range.is_some() || demand.projection.is_some();
@@ -2634,6 +2637,8 @@ impl ChannelState {
                 demand.scan_after = None;
                 demand.scan_through = None;
                 demand.pending.clear();
+                demand.recent = None;
+                self.private_sessions.yield_old.remove(&peer);
                 demand.completed_stamp = None;
                 demand.active_stamp = None;
                 demand.successor_stamp = None;
@@ -2653,6 +2658,15 @@ impl ChannelState {
                     demand.extend_range(lo, cursor.after, gap_stamp, true);
                 }
             }
+            if let Some((carried_lo, hi)) = recent_gap.filter(|_| gap) {
+                let previous = self.private_recovery_after(&peer, cursor.incarnation);
+                if previous > 0 {
+                    let lo = carried_lo.max(previous.saturating_add(1));
+                    if lo <= hi {
+                        demand.ready_recent(lo, hi);
+                    }
+                }
+            }
             for (locator, header, projection_wait) in blocked {
                 let mark = PullMark {
                     incarnation: cursor.incarnation,
@@ -2670,6 +2684,9 @@ impl ChannelState {
                     demand.extend_projection(locator.id, opening_basis);
                 } else {
                     demand.extend_range(locator.id, locator.id, gap_stamp, false);
+                    if let Some(stamp) = gap_stamp {
+                        demand.wait_recent(locator.id, stamp);
+                    }
                 }
             }
         }
@@ -2778,6 +2795,7 @@ impl ChannelState {
         let demand = demands
             .get_mut(&peer)
             .ok_or(Error::StreamRefused("private refetch demand missing"))?;
+        let recent_origin = selected.recent || demand.recent_pending();
         if selected.projection {
             let projection = demand
                 .projection
@@ -2787,8 +2805,9 @@ impl ChannelState {
                 let active = projection.active_basis.unwrap_or(selected.stamp);
                 projection.successor_basis = (basis != active).then_some(basis);
             }
-        } else if demand.active_stamp.is_some()
-            || matches!(&selected.query, PrivateQuery::ArchiveInventory { .. })
+        } else if !recent_origin
+            && (demand.active_stamp.is_some()
+                || matches!(&selected.query, PrivateQuery::ArchiveInventory { .. }))
         {
             let active = demand.active_stamp.unwrap_or(selected.stamp);
             demand.successor_stamp = (current_stamp != active).then_some(current_stamp);
@@ -2801,8 +2820,26 @@ impl ChannelState {
                         "private refetch inventory crossed pending records",
                     ));
                 }
-                demand.pending_projection = selected.projection;
-                if selected.projection {
+                if selected.recent {
+                    let recent = demand.recent.get_or_insert_with(PullRecent::default);
+                    if let Some((first, last)) = recent.range {
+                        // Only the captured prefix is spent. A late lower arrival and every
+                        // higher suffix survive this already-in-flight bounded query.
+                        if first == *lo {
+                            recent.range = if *hi >= last {
+                                None
+                            } else {
+                                Some((hi.saturating_add(1), last))
+                            };
+                            // The awakened suffix is unattempted ready work. A blocker
+                            // from this prefix must not rewind it under the old wait stamp.
+                            recent.wait = None;
+                        }
+                    }
+                    recent.saved_projection = Some(demand.pending_projection);
+                    demand.pending_projection = false;
+                } else if selected.projection {
+                    demand.pending_projection = true;
                     let projection = demand
                         .projection
                         .as_mut()
@@ -2824,6 +2861,7 @@ impl ChannelState {
                         ));
                     }
                 } else {
+                    demand.pending_projection = false;
                     demand.active_stamp.get_or_insert(selected.stamp);
                     let frontier = if demand.unidentified || demand.rediscover {
                         selected.cursor.after
@@ -2881,6 +2919,7 @@ impl ChannelState {
                         demand.extend_projection(locator.id, opening_basis);
                     } else {
                         demand.extend_range(locator.id, locator.id, Some(current_stamp), false);
+                        demand.wait_recent(locator.id, current_stamp);
                     }
                 }
             }
@@ -2892,11 +2931,16 @@ impl ChannelState {
                 return Err(Error::Profile("private refetch query changed"))
             }
         }
-        demand.finish_scan();
-        if demand
-            .projection
-            .as_ref()
-            .is_some_and(|projection| projection.range.0 > projection.range.1)
+        if recent_origin {
+            demand.restore_recent_projection();
+        } else {
+            demand.finish_scan();
+        }
+        if !recent_origin
+            && demand
+                .projection
+                .as_ref()
+                .is_some_and(|projection| projection.range.0 > projection.range.1)
         {
             demand.projection = None;
         }
@@ -2955,6 +2999,7 @@ impl ChannelState {
         let demand = demands
             .get_mut(&peer)
             .ok_or(Error::Profile("private refetch demand missing"))?;
+        let recent_origin = demand.recent_pending();
         for position in positions {
             demand
                 .pending
@@ -2966,7 +3011,11 @@ impl ChannelState {
                 mark.projection_wait = projection;
             }
         }
-        demand.finish_scan();
+        if recent_origin {
+            demand.restore_recent_projection();
+        } else {
+            demand.finish_scan();
+        }
         self.set_aside.push(format!(
             "private Session donor could not provide retained activity: {error}"
         ));
