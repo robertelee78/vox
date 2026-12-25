@@ -256,18 +256,12 @@ impl MemberStatus {
             if let Some(position) = c.pending_effect {
                 let _ = write!(detail, "\nAdmitted but not yet applied at {position}");
             }
-            let end = c.kinds.through.max(c.through);
-            if end == 0 {
-                detail.push_str("\nNo verified control interval yet");
+            if c.kinds.through == 0 {
+                detail.push_str("\nNo individually observed control headers");
             } else {
-                let partial = if c.admitted < c.known || end > c.through {
-                    " (partial)"
-                } else {
-                    ""
-                };
                 let _ = write!(
                     detail,
-                    "\nVerified control headers, positions 1–{end}{partial}: {}",
+                    "\nIndividually observed control headers (not necessarily all): {}",
                     c.kinds
                 );
             }
