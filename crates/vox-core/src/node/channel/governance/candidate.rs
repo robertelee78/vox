@@ -875,7 +875,7 @@ pub(crate) fn original_consistency(
 }
 
 /// The new envelope can arrive before the ordinary verifier has stored its
-/// terminal leaves. Reuse its exact inclusion path as reconstruction input.
+/// ranges. Reuse its exact inclusion and consistency paths as reconstruction input.
 /// The caller still verifies the entire consistency proof against both roots.
 pub(crate) fn consistency_with_sources(
     read: &Read<'_>,
@@ -894,6 +894,7 @@ pub(crate) fn consistency_with_sources(
     if old.root.leaves.is_power_of_two() && old.root.leaves < current.root.leaves {
         keep_context(read, &mut support.contexts, old.root.frontier)?;
     }
+    let selected_ranges = consistency_ranges(old.root.leaves, current.root.leaves)?;
     let mut supplied = BTreeMap::new();
     if let Some(artifact) = sources {
         let id = current.id();
@@ -915,9 +916,23 @@ pub(crate) fn consistency_with_sources(
                 supplied.insert((seq, 1), leaf);
             }
         }
+        for (_, target, proof) in &artifact.consistency {
+            if *target != id || proof.to != current.root.leaves {
+                continue;
+            }
+            let ranges = consistency_ranges(proof.from, proof.to)?;
+            if ranges.len() != proof.nodes.len() {
+                continue;
+            }
+            for (at, descriptor) in ranges.into_iter().zip(&proof.nodes) {
+                if at.leaves == descriptor.leaves && selected_ranges.contains(&at) {
+                    supplied.entry((at.start, at.leaves)).or_insert(*descriptor);
+                }
+            }
+        }
     }
     let mut nodes = Vec::new();
-    for selected in consistency_ranges(old.root.leaves, current.root.leaves)? {
+    for selected in selected_ranges {
         let value = match supplied.get(&(selected.start, selected.leaves)) {
             Some(value) => *value,
             None => range(read, current, selected, &mut support.contexts, &mut 0)?,
