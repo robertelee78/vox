@@ -646,6 +646,25 @@ impl ArtifactBuild {
         Ok(false)
     }
 
+    /// Read the refusal's current head without changing the captured build or its guards.
+    pub(crate) fn publication_head_change(
+        &self,
+        channel: &ChannelState,
+        store: &Store,
+        now: crate::time::Ms,
+    ) -> Result<Option<Digest32>> {
+        channel.authority_projection_head_change(store, &self.authority, now)
+    }
+
+    /// Advancement checks the channel's clock hint, not the worker's later clock sample.
+    pub(crate) fn publication_advance_head_change(
+        &self,
+        channel: &ChannelState,
+        store: &Store,
+    ) -> Result<Option<Digest32>> {
+        self.publication_head_change(channel, store, crate::time::Ms(channel.now_hint))
+    }
+
     pub(crate) fn advance(&mut self, channel: &ChannelState, store: &Store) -> Result<bool> {
         if !channel.authority_projection_current(
             store,
