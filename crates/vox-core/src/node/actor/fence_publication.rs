@@ -65,6 +65,10 @@ struct Room {
     fold_owed: Arc<std::sync::atomic::AtomicBool>,
     /// Such a job finished before that fold settled: its settle publishes once more.
     after_fold: bool,
+    /// Written only by this room's single active job, consumed at its completion.
+    moved_head: Arc<std::sync::Mutex<Option<Digest32>>>,
+    /// The same refused head cannot schedule an unbounded sequence of fresh captures.
+    last_moved_head: Option<Digest32>,
 }
 
 #[derive(Default)]
@@ -111,6 +115,7 @@ impl Node {
                     state.cache = Arc::default();
                     state.report = Arc::default();
                     state.after_fold = false;
+                    state.last_moved_head = None;
                 }
                 state.instance = Some(Arc::downgrade(shared));
             }
@@ -159,6 +164,7 @@ impl Node {
                     report: Arc::clone(&self.fence_publication.rooms[&id].report),
                     cache: Arc::clone(&self.fence_publication.rooms[&id].cache),
                     fold_owed: Arc::clone(&self.fence_publication.rooms[&id].fold_owed),
+                    moved_head: Arc::clone(&self.fence_publication.rooms[&id].moved_head),
                     capacity: None,
                     blocked: Arc::default(),
                 })
@@ -180,6 +186,11 @@ impl Node {
             };
             state.running = true;
             state
+                .moved_head
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            state
                 .fold_owed
                 .store(false, std::sync::atomic::Ordering::Release);
             state.generation = next;
@@ -187,7 +198,12 @@ impl Node {
             let tx = self.net_tx.clone();
             tokio::spawn(async move {
                 let blocked = Arc::clone(&work.blocked);
+                let moved_head = Arc::clone(&work.moved_head);
                 let result = work.run().await;
+                let moved_head = moved_head
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
                 // The run relinquishes its worker, buffers, signing lifetime and
                 // local room before waiting for an existing reader to finish.
                 if let Some(release) =
@@ -201,6 +217,7 @@ impl Node {
                         room: id,
                         generation,
                         result,
+                        moved_head,
                     })
                     .await;
             });
@@ -212,6 +229,7 @@ impl Node {
         room: Digest32,
         generation: u64,
         result: std::result::Result<(), String>,
+        moved_head: Option<Digest32>,
     ) {
         let Some(state) = self.fence_publication.rooms.get_mut(&room) else {
             return;
@@ -220,6 +238,11 @@ impl Node {
             return;
         }
         state.running = false;
+        let recapture = moved_head.is_some_and(|head| {
+            let changed = state.last_moved_head != Some(head);
+            state.last_moved_head = Some(head);
+            changed
+        });
         let fold_owed = state
             .fold_owed
             .swap(false, std::sync::atomic::Ordering::AcqRel);
@@ -254,6 +277,14 @@ impl Node {
                 if owed {
                     state.after_fold = true;
                 } else {
+                    state.dirty = true;
+                }
+            }
+        }
+        if recapture {
+            if let Some(state) = self.fence_publication.rooms.get_mut(&room) {
+                // A pending fold's settlement already owns the next capture.
+                if !state.after_fold {
                     state.dirty = true;
                 }
             }
@@ -355,6 +386,7 @@ struct Work {
     report: Arc<std::sync::Mutex<Report>>,
     cache: Arc<std::sync::Mutex<AuthorityPublication>>,
     fold_owed: Arc<std::sync::atomic::AtomicBool>,
+    moved_head: Arc<std::sync::Mutex<Option<Digest32>>>,
     capacity: Option<Arc<BufferCharge>>,
     blocked: Arc<std::sync::OnceLock<Release>>,
 }
@@ -428,6 +460,12 @@ impl Inputs {
 }
 
 impl Work {
+    fn note_head_change(slot: &std::sync::Mutex<Option<Digest32>>, head: Option<Digest32>) {
+        if let Some(head) = head {
+            *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(head);
+        }
+    }
+
     fn check(&self) -> crate::error::Result<()> {
         current(&self.live, self.id).map_err(|_| {
             Error::Profile("Pending: evidence publication cancelled by room close or lock")
@@ -1240,9 +1278,17 @@ impl Work {
                     None
                 };
                 let signer = Arc::clone(&self.signer);
+                let moved_head = Arc::clone(&self.moved_head);
                 let mut builder = self
                     .turn(move |room, store, now| {
                         if !room.authority_projection_current(store, &projection.authority, now)? {
+                            if let Ok(head) = room.authority_projection_head_change(
+                                store,
+                                &projection.authority,
+                                now,
+                            ) {
+                                Self::note_head_change(&moved_head, head);
+                            }
                             return Err(Error::Profile(
                                 "Pending: selected publication sources moved",
                             ));
@@ -1262,10 +1308,18 @@ impl Work {
                     })
                     .await?;
                 loop {
+                    let moved_head = Arc::clone(&self.moved_head);
                     let (next, complete) = self
                         .turn(move |room, store, _| {
-                            let complete = builder.advance(room, store)?;
-                            Ok((builder, complete))
+                            let result = builder.advance(room, store);
+                            if result.is_err() {
+                                if let Ok(head) =
+                                    builder.publication_advance_head_change(room, store)
+                                {
+                                    Self::note_head_change(&moved_head, head);
+                                }
+                            }
+                            Ok((builder, result?))
                         })
                         .await?;
                     builder = next;
@@ -1275,9 +1329,17 @@ impl Work {
                     tokio::task::yield_now().await;
                 }
                 let signer = Arc::clone(&self.signer);
+                let moved_head = Arc::clone(&self.moved_head);
                 let artifact = self
                     .signing_turn(move |room, store, now| {
-                        builder.finish(room, store, signer.as_ref(), now)
+                        let observed_head = builder.publication_head_change(room, store, now);
+                        let result = builder.finish(room, store, signer.as_ref(), now);
+                        if result.is_err() {
+                            if let Ok(head) = observed_head {
+                                Self::note_head_change(&moved_head, head);
+                            }
+                        }
+                        result
                     })
                     .await;
                 match artifact {

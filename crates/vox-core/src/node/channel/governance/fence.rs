@@ -495,6 +495,44 @@ impl ChannelState {
         Ok(true)
     }
 
+    /// A refused publisher may recapture a moved committed head, never a missing input
+    /// or changed eligibility. This observation grants nothing and does not relax the guard.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn authority_projection_head_change(
+        &self,
+        store: &Store,
+        authority: &IndependentAuthority,
+        now: crate::time::Ms,
+    ) -> Result<Option<Digest32>> {
+        if self.poisoned.get() || self.has_left(&self.me()) {
+            return Ok(None);
+        }
+        let view = self.checked_governance(store, now.get())?;
+        if authority.room != self.channel_id
+            || authority.epoch != self.epoch
+            || authority.basis != view.authority_inputs(self.epoch)
+        {
+            return Ok(None);
+        }
+        let read = self.history_read(store)?;
+        let mut moved = None;
+        for boundary in &authority.boundaries {
+            if self.dag.is_frozen(&boundary.head.binding.author) {
+                return Ok(None);
+            }
+            let Some(current) = read
+                .sparse_author(&boundary.head.binding.author, LogScope::Public)?
+                .and_then(|state| state.committed)
+            else {
+                return Ok(None);
+            };
+            if moved.is_none() && current != boundary.head.id() {
+                moved = Some(current);
+            }
+        }
+        Ok(moved)
+    }
+
     /// Advance one bounded read-only current-authority derivation. A changed relevant
     /// source/effect projection restarts the partial work; no partial generation is returned.
     pub fn derive_authority(
