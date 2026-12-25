@@ -1362,6 +1362,7 @@ enum NetEvent {
         room: Digest32,
         generation: u64,
         result: std::result::Result<(), String>,
+        moved_head: Option<Digest32>,
     },
     #[cfg(feature = "authority-candidate")]
     FenceReceived {
@@ -13431,8 +13432,9 @@ impl Node {
                 room,
                 generation,
                 result,
+                moved_head,
             } => {
-                self.finish_fence_publication(room, generation, result);
+                self.finish_fence_publication(room, generation, result, moved_head);
             }
             #[cfg(feature = "authority-candidate")]
             NetEvent::FenceReceived { room } => {
