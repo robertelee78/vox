@@ -17,6 +17,7 @@ use crate::log::history::{
 struct OriginalWait {
     head: Digest32,
     binding: TreeBinding,
+    from: u64,
     selected: crate::log::history::TreeRange,
     missing: crate::log::history::TreeRange,
 }
@@ -58,7 +59,7 @@ impl EntryIndex {
                     let want = waits.ranges[at];
                     match read.original_wait_ready(want) {
                         Ok(true) => {
-                            waits.ranges.swap_remove(at);
+                            waits.ranges.remove(at);
                             ready = true;
                         }
                         Ok(false) => at += 1,
@@ -1486,12 +1487,14 @@ impl Read<'_> {
     pub(crate) fn wait_original_range(
         &self,
         head: crate::log::history::HeadTarget,
+        from: u64,
         selected: crate::log::history::TreeRange,
         missing: crate::log::history::TreeRange,
     ) {
         let want = OriginalWait {
             head: head.id(),
             binding: head.binding,
+            from,
             selected,
             missing,
         };
@@ -1504,6 +1507,34 @@ impl Read<'_> {
         } else {
             waits.ranges.push(want);
         }
+    }
+
+    /// One incoming Sender deferral may ask its author's latest exact proof need.
+    /// This is read only at that failure, never by ordinary history planning.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn pending_original_proof(
+        &self,
+        author: &Digest32,
+    ) -> Result<Option<(Digest32, TreeBinding, u64)>> {
+        let want = {
+            let waits = self.original_waits.borrow();
+            if waits.unknown {
+                return Ok(None);
+            }
+            waits
+                .ranges
+                .iter()
+                .rev()
+                .find(|want| want.binding.author == *author)
+                .copied()
+        };
+        let Some(want) = want else {
+            return Ok(None);
+        };
+        if self.original_wait_ready(want)? {
+            return Ok(None);
+        }
+        Ok(Some((want.head, want.binding, want.from)))
     }
 
     #[cfg(feature = "authority-candidate")]
