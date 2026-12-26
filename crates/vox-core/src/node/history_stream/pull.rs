@@ -1740,6 +1740,10 @@ enum PrivateChange {
 struct Asking {
     author: Digest32,
     want: RangeWant,
+    #[cfg(feature = "authority-candidate")]
+    head: Digest32,
+    #[cfg(feature = "authority-candidate")]
+    anchor: u64,
 }
 
 /// What a loop's plan reads of the frontier, taken once per plan: the room's needs, per author
@@ -2748,6 +2752,10 @@ impl Frontier {
         let asking = Asking {
             author: ask.author,
             want: ask.want,
+            #[cfg(feature = "authority-candidate")]
+            head: ask.head.id(),
+            #[cfg(feature = "authority-candidate")]
+            anchor: ask.anchor,
         };
         let mut inner = lock(&self.inner);
         inner.marked += 1;
@@ -4937,6 +4945,8 @@ async fn ask(c: &Connection) -> Result<()> {
     // the frontier keeps (`Frontier::keep_partial`), or the same ask, when its answer stopped on
     // contexts.
     let mut continued: Option<(Ask, BTreeSet<Digest32>, Marked<'_>)> = None;
+    #[cfg(feature = "authority-candidate")]
+    let mut original_continued = false;
     let mut private = super::private::Asking::default();
     #[cfg(feature = "authority-candidate")]
     let mut fence = super::fence::Asking::new(c);
@@ -4946,6 +4956,10 @@ async fn ask(c: &Connection) -> Result<()> {
         if lock(&c.parked).is_some() {
             // A parked connection keeps no request marked: another connection may ask it.
             continued = None;
+            #[cfg(feature = "authority-candidate")]
+            {
+                original_continued = false;
+            }
             drop(c.frontier.take_partial((c.room, c.peer, c.conn.serial())));
             #[cfg(feature = "authority-candidate")]
             {
@@ -4988,6 +5002,10 @@ async fn ask(c: &Connection) -> Result<()> {
         let member = snapshot.is_member(&c.peer);
         if !member {
             continued = None;
+            #[cfg(feature = "authority-candidate")]
+            {
+                original_continued = false;
+            }
             drop(c.frontier.take_partial((c.room, c.peer, c.conn.serial())));
         }
         if member {
@@ -5028,6 +5046,8 @@ async fn ask(c: &Connection) -> Result<()> {
         // Optional evidence gets one bounded turn, then private and public each get their
         // turn before it may run again. Unsupported transport never parks ordinary history.
         #[cfg(feature = "authority-candidate")]
+        let mut original = None;
+        #[cfg(feature = "authority-candidate")]
         if member && continued.is_none() && !fence.yielded && !private.yielded {
             match super::fence::turn(c, &mut fence).await {
                 Ok(true) => {
@@ -5035,14 +5055,24 @@ async fn ask(c: &Connection) -> Result<()> {
                     continue;
                 }
                 Ok(false) => {}
-                Err(error) => fence.defer(c, &error).await,
+                Err(error) => {
+                    let need = fence.original_proof(c, &error).await.ok().flatten();
+                    fence.defer(c, &error).await;
+                    original = need.and_then(|(head, binding, anchor)| {
+                        original_proof_ask(&snapshot, c, head, binding, anchor)
+                    });
+                }
             }
         }
+        #[cfg(feature = "authority-candidate")]
+        let original_selected = original.is_some();
+        #[cfg(not(feature = "authority-candidate"))]
+        let original_selected = false;
         // Private Sessions (ruling correction 2): one exchange of a saved private request owed
         // to this donor, of the old automatic private debt, or of the peer's newer private tip.
         // After one, the next turn goes to the public plan first (`Asking::yielded`).
         let skipped = std::mem::take(&mut private.yielded);
-        if member && continued.is_none() && !skipped {
+        if member && continued.is_none() && !skipped && !original_selected {
             match super::private::ask(c, &mut private).await {
                 Ok(false) => {}
                 Ok(true) => {
@@ -5070,9 +5100,22 @@ async fn ask(c: &Connection) -> Result<()> {
         // Handing a page over and asking the next thing are independent: entries this
         // connection handed over that are still ready, in admission or waiting gate nothing but
         // the bytes above; the plan passes over only their positions.
+        #[cfg(feature = "authority-candidate")]
+        let original_request = original_selected || original_continued;
+        let original_next = {
+            #[cfg(feature = "authority-candidate")]
+            {
+                original.map(|(ask, mark)| (ask, BTreeSet::new(), mark))
+            }
+            #[cfg(not(feature = "authority-candidate"))]
+            {
+                None
+            }
+        };
         let next = match continued.take() {
             Some(next) => Some(next),
             None if !member => None,
+            None if original_next.is_some() => original_next,
             // MP-9: what the peer's Have makes this node ask that peer comes before any plan.
             None => match c.holdings.take_listing(c.room, c.peer, c.conn.serial()) {
                 Some((author, Listing::Object(query))) => {
@@ -5161,6 +5204,29 @@ async fn ask(c: &Connection) -> Result<()> {
         } else {
             None
         };
+        #[cfg(feature = "authority-candidate")]
+        if original_request {
+            continued = match exchange(c, ask, received, mark, history.as_deref()).await {
+                Ok(next) => next,
+                Err(error)
+                    if !c.fence.is_retired()
+                        && current(c, &cell).is_ok()
+                        && !matches!(error, Error::Unreachable(why) if why == NOT_MEMBER)
+                        && !matches!(
+                            error,
+                            Error::MalformedBundle(_) | Error::SizeLimitExceeded(_)
+                        ) =>
+                {
+                    // Only the evidence subject is deferred. This optional refusal must
+                    // not park unrelated ordinary work on the connection.
+                    drop(c.frontier.take_partial((c.room, c.peer, c.conn.serial())));
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            original_continued = continued.is_some();
+            continue;
+        }
         continued = match exchange(c, ask, received, mark, history.as_deref()).await {
             Ok(next) => next,
             Err(error) => {
@@ -5169,6 +5235,62 @@ async fn ask(c: &Connection) -> Result<()> {
             }
         };
     }
+}
+
+/// Repair only an incoming Sender's registered missing proof, on its offering connection.
+#[cfg(feature = "authority-candidate")]
+fn original_proof_ask<'a>(
+    snapshot: &RoomSnapshot,
+    c: &'a Connection,
+    head: Digest32,
+    binding: crate::log::history::TreeBinding,
+    anchor: u64,
+) -> Option<(Ask, Marked<'a>)> {
+    let author = binding.author;
+    if lock(&c.parked).is_some()
+        || !snapshot.is_member(&c.peer)
+        || !snapshot.is_author(&author)
+        || snapshot.is_frozen(&author)
+    {
+        return None;
+    }
+    let head = c
+        .holdings
+        .authors(c.room, c.peer, c.conn.serial())
+        .into_iter()
+        .find(|(listed, _)| *listed == author)
+        .and_then(|(_, held)| held.head)
+        .filter(|listed| {
+            listed.id() == head && listed.binding == binding && anchor < listed.root.leaves
+        })?;
+    let leaves = head.root.leaves;
+    let ask = Ask {
+        author,
+        head,
+        anchor,
+        // Controls carries the anchored consistency proof without fetching any content body.
+        want: RangeWant::Controls {
+            lo: leaves,
+            hi: leaves,
+        },
+        need: None,
+        current: false,
+    };
+    let _planning = lock(&c.frontier.planning);
+    if lock(&c.frontier.inner)
+        .asking
+        .iter()
+        .any(|((room, _, _), (_, held))| {
+            *room == c.room
+                && held.head == ask.head.id()
+                && held.anchor == anchor
+                && held.want == ask.want
+        })
+    {
+        return None;
+    }
+    let mark = c.frontier.mark((c.room, c.peer, c.conn.serial()), &ask);
+    Some((ask, mark))
 }
 
 /// Resolve only the checked initial header's hash-addressed pre-context. This object

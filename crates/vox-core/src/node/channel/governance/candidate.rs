@@ -1010,6 +1010,7 @@ fn consistency(
                         if wait_for_missing && missing_original_range(&error) {
                             read.wait_original_range(
                                 current.target(),
+                                old.root.leaves,
                                 selected,
                                 missing.unwrap_or(selected),
                             );

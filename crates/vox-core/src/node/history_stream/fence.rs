@@ -13,6 +13,8 @@ use super::pull::Connection;
 use crate::error::{Error, Result};
 use crate::hash::Digest32;
 use crate::node::channel::fence_store::Reclaim;
+#[cfg(feature = "authority-candidate")]
+use crate::node::channel::room_snapshot::ServedRoom;
 use crate::node::channel::ChannelState;
 use crate::node::fence_post::{Manifest, Subject, MAX_BYTES};
 use crate::node::fencestream::{self, Answer, Ask, Query};
@@ -281,6 +283,37 @@ impl Asking {
             return;
         }
         std::future::pending().await
+    }
+
+    /// Capture one exact incoming dependency while this deferral still names its Sender.
+    /// Adoption-only waits do not initiate requests here.
+    pub(super) async fn original_proof(
+        &self,
+        c: &Connection,
+        error: &Error,
+    ) -> Result<Option<(Digest32, crate::log::history::TreeBinding, u64)>> {
+        if !matches!(
+            error,
+            Error::Profile(
+                "Pending: original source inclusion leaf missing"
+                    | "Pending: original source inclusion block missing"
+            )
+        ) {
+            return Ok(None);
+        }
+        let Some(Subject::Sender { sender, recipient }) = self.active else {
+            return Ok(None);
+        };
+        if recipient != c.node {
+            return Ok(None);
+        }
+        c.with_room(move |room, store, _| {
+            if room.history_author_frozen(&sender) {
+                return Ok(None);
+            }
+            room.history_read(store)?.pending_original_proof(&sender)
+        })
+        .await
     }
 
     /// Local Pending is not a failed history connection. Retry only when evidence or its
