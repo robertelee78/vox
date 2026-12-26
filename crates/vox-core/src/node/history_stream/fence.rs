@@ -434,11 +434,30 @@ async fn subjects(c: &Connection) -> Result<Vec<Subject>> {
                 }
             }
         }
-        // Equal bounded turns for this reader and the carrier work; no quadratic recipient
-        // roster and no carrier's backlog before all of this reader's own subjects.
+        // At most three existing reader subjects precede the equal bounded reader/carrier
+        // turns. The constant prefix adds no subjects and never discards carrier work.
+        let creator = room.genesis().creator_pubkey().fingerprint();
+        let mut result = Vec::new();
+        for subject in [
+            Subject::AuthorityFor {
+                signer: creator,
+                recipient: me,
+            },
+            Subject::AuthorityFor {
+                signer: peer,
+                recipient: me,
+            },
+            Subject::Sender {
+                sender: peer,
+                recipient: me,
+            },
+        ] {
+            if own.remove(&subject) {
+                result.push(subject);
+            }
+        }
         let mut own = own.into_iter();
         let mut carried = carried.into_iter();
-        let mut result = Vec::new();
         loop {
             let (a, b) = (own.next(), carried.next());
             if a.is_none() && b.is_none() {
