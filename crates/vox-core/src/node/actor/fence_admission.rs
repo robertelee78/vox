@@ -462,15 +462,22 @@ pub(super) async fn serve(
     }
 }
 
-/// The caller holds the shared assembly credit for the entire validation and
-/// promotion. A refused or pending candidate never changes the serving slot.
-pub(crate) async fn admit(c: &Connection, evidence: Evidence) -> Result<bool> {
+/// The installer owns assembly credit through validation and promotion, releasing
+/// it before actor notification. Refused or pending evidence never changes the slot.
+pub(crate) async fn admit(
+    c: &Connection,
+    evidence: Evidence,
+    charge: history_stream::pull::RoomCharge,
+) -> Result<bool> {
     let local = c.serving.private().ok_or(Error::AtRestLocked)?;
     let worker = verify::Admission::new(c, Arc::clone(&local));
     let subject = evidence.manifest.subject;
-    let changed = tokio::task::spawn_blocking(move || worker.install(evidence))
-        .await
-        .map_err(|_| Error::Profile("room evidence admission worker stopped"))??;
+    let changed = tokio::task::spawn_blocking(move || {
+        let _charge = charge;
+        worker.install(evidence)
+    })
+    .await
+    .map_err(|_| Error::Profile("room evidence admission worker stopped"))??;
     if !changed {
         return Ok(false);
     }

@@ -26,6 +26,8 @@ use crate::node::channel::{
     ChannelState, PinnedHistory, RoomSnapshot, RoomSnapshotCell, ServedRoom,
 };
 use crate::node::history_budget::{Budget, Lane};
+#[cfg(feature = "authority-candidate")]
+use crate::node::history_budget::{BufferCharge, Job};
 use crate::node::store::Store;
 use crate::transport::quic::VoxConnection;
 use crate::transport::stream_transport::Fence;
@@ -3808,25 +3810,86 @@ fn refusal(status: Status) -> Error {
 /// its removal was applied here).
 const NOT_MEMBER: &str = "connection's peer is no longer a member";
 
+/// Credit follows actual bounded buffers into native work, never a publication wait.
+#[cfg(feature = "authority-candidate")]
+pub(crate) struct RoomCharge {
+    _job: Job,
+    _charge: BufferCharge,
+}
+
 impl Connection {
     /// One bounded local step under the room's lock, off the async runtime.
     pub(super) async fn with_room<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut ChannelState, &Store, &PendingHistoryRead) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        // The room's own save holds its history writes: wait for its release edge (local work,
-        // this connection only), never answer it as an error.
-        let room = loop {
+        self.room_step(|| std::future::ready(Ok(())), work)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(super) async fn charge(&self, bytes: usize, headroom: usize) -> Result<RoomCharge> {
+        loop {
+            let job = self.job().await?;
+            match job.reserve_or_pressure_with_headroom(bytes, headroom) {
+                Ok(charge) => {
+                    return Ok(RoomCharge {
+                        _job: job,
+                        _charge: charge,
+                    })
+                }
+                Err(Error::HistoryCapacity(pressure)) => {
+                    drop(job);
+                    tokio::select! {
+                        biased;
+                        () = self.fence.retired() => return Err(gone()),
+                        () = pressure.released() => {}
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Charge before decoding/assembling, but relinquish both credit and worker
+    /// whenever the room needs its ordinary publication to finish first.
+    #[cfg(feature = "authority-candidate")]
+    pub(super) async fn with_room_charged<T: Send + 'static>(
+        &self,
+        bytes: usize,
+        headroom: usize,
+        work: impl FnOnce(&mut ChannelState, &Store, &PendingHistoryRead) -> Result<T> + Send + 'static,
+    ) -> Result<(T, RoomCharge)> {
+        self.room_step(|| self.charge(bytes, headroom), work).await
+    }
+
+    async fn room_step<T, R, F, Fut>(
+        &self,
+        reserve: F,
+        work: impl FnOnce(&mut ChannelState, &Store, &PendingHistoryRead) -> Result<T> + Send + 'static,
+    ) -> Result<(T, R)>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn() -> Fut + Send,
+        Fut: Future<Output = Result<R>> + Send,
+    {
+        // No room-mutex holder awaits history bytes. Credit may therefore cross
+        // lock acquisition, but never the publication edge that needs that credit.
+        let (room, held) = loop {
+            let held = reserve().await?;
             let room = tokio::select! {
                 biased;
                 () = self.fence.retired() => return Err(gone()),
                 room = Arc::clone(&self.shared).lock_owned() => room,
             };
             if !room.post_pending() && !room.history_publication_busy(&self.store)? {
-                break room;
+                break (room, held);
             }
             let wake = room.history_publication_wake();
             drop(room);
+            drop(held);
             tokio::select! {
                 biased;
                 () = self.fence.retired() => return Err(gone()),
@@ -3854,7 +3917,7 @@ impl Connection {
                 return Err(error);
             }
             drop(pin);
-            result
+            result.map(|value| (value, held))
         })
         .await
         .map_err(|_| Error::Unreachable("history loop worker stopped"))?

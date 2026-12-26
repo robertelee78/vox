@@ -16,7 +16,6 @@ use crate::node::channel::fence_store::Reclaim;
 use crate::node::channel::ChannelState;
 use crate::node::fence_post::{Manifest, Subject, MAX_BYTES};
 use crate::node::fencestream::{self, Answer, Ask, Query};
-use crate::node::history_budget::{BufferCharge, Job};
 use crate::node::status::SyncBook;
 use crate::node::store::Store;
 use crate::transport::quic::VoxConnection;
@@ -223,6 +222,15 @@ struct Selection {
     replacement: Option<Manifest>,
 }
 
+enum Discovery {
+    Finished(Option<(usize, Subject)>, Option<Manifest>),
+    Failed {
+        offset: usize,
+        subject: Subject,
+        error: Error,
+    },
+}
+
 pub(super) struct Asking {
     link: Arc<Link>,
     /// A running transfer pins its target. Discovery after interruption or unavailability
@@ -373,24 +381,6 @@ fn capability(link: &Link, state: &mut State, value: Capability) {
     }
 }
 
-async fn charges(c: &Connection, bytes: usize) -> Result<(Job, BufferCharge)> {
-    loop {
-        let job = c.job().await?;
-        match job.reserve_or_pressure_with_headroom(bytes, fencestream::ANSWER_ENVELOPE) {
-            Ok(charge) => return Ok((job, charge)),
-            Err(Error::HistoryCapacity(pressure)) => {
-                drop(job);
-                tokio::select! {
-                    biased;
-                    () = c.fence.retired() => return Err(Error::Unreachable("connection ended")),
-                    () = pressure.released() => {}
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 /// Network input is private and capped to one answer. No room/store lock, worker or shared
 /// byte credit survives this await. A refused capability stays unavailable for this connection.
 async fn fetch(c: &Connection, ask: &Ask) -> Result<fencestream::Received> {
@@ -494,7 +484,9 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         };
         match fetch(c, &ask).await {
             Ok(received) => {
-                let (_job, _charge) = charges(c, fencestream::ANSWER_ENVELOPE).await?;
+                let _charge = c
+                    .charge(fencestream::ANSWER_ENVELOPE, fencestream::ANSWER_ENVELOPE)
+                    .await?;
                 if matches!(received.decode(&ask)?, Answer::Supported) {
                     capability(&link, &mut state, Capability::Supported);
                 }
@@ -523,7 +515,9 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
             query: Query::Announce { generation: local },
         };
         let received = fetch(c, &ask).await?;
-        let (_job, _charge) = charges(c, fencestream::ANSWER_ENVELOPE).await?;
+        let _charge = c
+            .charge(fencestream::ANSWER_ENVELOPE, fencestream::ANSWER_ENVELOPE)
+            .await?;
         if !matches!(received.decode(&ask)?, Answer::Supported) {
             return Err(Error::StreamRefused(
                 "room evidence announcement unavailable",
@@ -543,35 +537,38 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
     if let Some(manifest) = asking.replacement.take() {
         // An old incoming generation is reclaimed only in the existing bounded storage
         // quantum. Do not repeat discovery or retain a network request while doing it.
-        let (_job, _charge) = charges(c, fencestream::ANSWER_ENVELOPE).await?;
-        let (manifest, ready, step) = c
-            .with_room(move |room, store, _| {
-                let current = binding(room, store)?;
-                let ready = room
-                    .fence_replace_incoming(
-                        store,
-                        &manifest,
-                        current,
-                        crate::transport::quic::unix_now_ms(),
-                    )?
-                    .is_some();
-                let step = if ready {
-                    Reclaim::Ready
-                } else {
-                    match room.fence_reclaim(store, manifest.subject)? {
+        let ((manifest, ready, step), _charge) = c
+            .with_room_charged(
+                fencestream::ANSWER_ENVELOPE,
+                fencestream::ANSWER_ENVELOPE,
+                move |room, store, _| {
+                    let current = binding(room, store)?;
+                    let ready = room
+                        .fence_replace_incoming(
+                            store,
+                            &manifest,
+                            current,
+                            crate::transport::quic::unix_now_ms(),
+                        )?
+                        .is_some();
+                    let step = if ready {
                         Reclaim::Ready
-                            if room.fence_maintenance(
-                                store,
-                                crate::transport::quic::unix_now_ms(),
-                            )? =>
-                        {
-                            Reclaim::More
+                    } else {
+                        match room.fence_reclaim(store, manifest.subject)? {
+                            Reclaim::Ready
+                                if room.fence_maintenance(
+                                    store,
+                                    crate::transport::quic::unix_now_ms(),
+                                )? =>
+                            {
+                                Reclaim::More
+                            }
+                            step => step,
                         }
-                        step => step,
-                    }
-                };
-                Ok((manifest, ready, step))
-            })
+                    };
+                    Ok((manifest, ready, step))
+                },
+            )
             .await?;
         asking.active = Some(manifest.subject);
         if !ready {
@@ -608,14 +605,19 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         if plan.missing.is_empty() {
             // Release every small page reservation before taking full-artifact work. The
             // existing foreground lane fits this envelope; no capacity is invented here.
-            let (_job, _charge) = charges(c, COMPLETE_ENVELOPE).await?;
-            let evidence = c
-                .with_room(move |room, store, _| {
-                    if binding(room, store)? != plan.binding {
-                        return Err(Error::StreamRefused("room evidence authorization changed"));
-                    }
-                    room.fence_finish(store, subject, id)
-                })
+            let (evidence, charge) = c
+                .with_room_charged(
+                    COMPLETE_ENVELOPE,
+                    fencestream::ANSWER_ENVELOPE,
+                    move |room, store, _| {
+                        if binding(room, store)? != plan.binding {
+                            return Err(Error::StreamRefused(
+                                "room evidence authorization changed",
+                            ));
+                        }
+                        room.fence_finish(store, subject, id)
+                    },
+                )
                 .await?;
             if let Some(evidence) = evidence {
                 // Arm before the verifier takes its snapshots, so a head
@@ -626,7 +628,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                     asking.attempt_news = Some((news.credentials, news.local.max(1), news.remote));
                     news.awaiting_branch = true;
                 }
-                let result = crate::node::actor::fence_admission::admit(c, evidence).await;
+                let result = crate::node::actor::fence_admission::admit(c, evidence, charge).await;
                 if result.is_ok() {
                     asking.attempt_news = None;
                 }
@@ -669,37 +671,49 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         // Only the connection probe decides capability. A later refusal can
         // be local to one subject, for instance when its generation retired.
         let received = fetch(c, &ask).await?;
-        let (_job, _charge) = charges(c, fencestream::ANSWER_ENVELOPE).await?;
-        match received.decode(&ask)? {
-            Answer::Pages { pages, .. } => {
-                SyncBook::with(&c.book, c.room, c.peer, |port| {
-                    let status = &mut port.evidence;
-                    status.pages = status.pages.saturating_add(pages.len() as u64);
-                    status.received_bytes = status
-                        .received_bytes
-                        .saturating_add(pages.iter().map(|page| page.len() as u64).sum::<u64>());
-                });
-                c.with_room(move |room, store, _| {
-                    let current = binding(room, store)?;
-                    if current != plan.binding {
-                        return Err(Error::StreamRefused("room evidence authorization changed"));
+        let (received, _charge) = c
+            .with_room_charged(
+                fencestream::ANSWER_ENVELOPE,
+                fencestream::ANSWER_ENVELOPE,
+                move |room, store, _| match received.decode(&ask)? {
+                    Answer::Pages { pages, .. } => {
+                        let totals = (
+                            pages.len() as u64,
+                            pages.iter().map(|page| page.len() as u64).sum::<u64>(),
+                        );
+                        let saved = (|| -> Result<()> {
+                            let current = binding(room, store)?;
+                            if current != plan.binding {
+                                return Err(Error::StreamRefused(
+                                    "room evidence authorization changed",
+                                ));
+                            }
+                            for (offset, bytes) in pages.into_iter().enumerate() {
+                                let index = first as usize + offset;
+                                plan.manifest.check_page(index, &bytes)?;
+                                room.fence_put_page(store, subject, id, index, &bytes, current)?;
+                            }
+                            Ok(())
+                        })();
+                        Ok(Some((totals, saved)))
                     }
-                    for (offset, bytes) in pages.into_iter().enumerate() {
-                        let index = first as usize + offset;
-                        plan.manifest.check_page(index, &bytes)?;
-                        room.fence_put_page(store, subject, id, index, &bytes, current)?;
-                    }
-                    Ok(())
-                })
-                .await?;
-                lock(&link.rooms).entry(c.room).or_default().status.failure = None;
-            }
-            Answer::Unavailable => {
-                // Keep durable progress but do not ask this target again without real news.
-                asking.active = None;
-                asking.pending(c.room, !asking.deferred.is_empty());
-            }
-            _ => return Err(Error::MalformedBundle("fence transfer page response")),
+                    Answer::Unavailable => Ok(None),
+                    _ => Err(Error::MalformedBundle("fence transfer page response")),
+                },
+            )
+            .await?;
+        if let Some(((pages, bytes), saved)) = received {
+            SyncBook::with(&c.book, c.room, c.peer, |port| {
+                let status = &mut port.evidence;
+                status.pages = status.pages.saturating_add(pages);
+                status.received_bytes = status.received_bytes.saturating_add(bytes);
+            });
+            saved?;
+            lock(&link.rooms).entry(c.room).or_default().status.failure = None;
+        } else {
+            // Keep durable progress but do not ask this target again without real news.
+            asking.active = None;
+            asking.pending(c.room, !asking.deferred.is_empty());
         }
         return Ok(true);
     }
@@ -735,36 +749,36 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         port.evidence.discoveries = port.evidence.discoveries.saturating_add(1);
     });
     let received = fetch(c, &ask).await?;
-    let (_job, _charge) = charges(c, fencestream::ANSWER_ENVELOPE).await?;
-    let selected = match received.decode(&ask)? {
-        Answer::Manifests(manifests) => {
-            let mut manifests: BTreeMap<_, _> = manifests
-                .into_iter()
-                .map(|manifest| (manifest.subject, manifest))
-                .collect();
-            let mut selected = None;
-            for (offset, subject) in candidates {
-                let offered = manifests.remove(&subject);
-                asking.next = start + offset + 1;
-                // Process candidates in their original fair order, including fresh offers
-                // before a later resumable plan. A failed subject alone is deferred.
-                asking.active = Some(subject);
-                let selection = c
-                    .with_room(move |room, store, _| {
-                        let current = binding(room, store)?;
-                        if let Some(manifest) = offered {
+    // Decode and select the bounded discovery window in one charged room step.
+    // No decoded map or page buffer may retain credit across a publication wait.
+    let (discovery, _charge) = c
+        .with_room_charged(
+            fencestream::ANSWER_ENVELOPE,
+            fencestream::ANSWER_ENVELOPE,
+            move |room, store, _| {
+                let mut manifests: BTreeMap<_, _> = match received.decode(&ask)? {
+                    Answer::Manifests(manifests) => manifests
+                        .into_iter()
+                        .map(|manifest| (manifest.subject, manifest))
+                        .collect(),
+                    Answer::Unavailable => return Ok(Discovery::Finished(None, None)),
+                    _ => return Err(Error::MalformedBundle("fence transfer discovery response")),
+                };
+                let current = binding(room, store)?;
+                for (offset, subject) in candidates {
+                    let selection = (|| -> Result<Selection> {
+                        Ok(if let Some(manifest) = manifests.remove(&subject) {
                             if room
                                 .fence_manifest(store, subject)?
                                 .is_some_and(|held| held.id() == manifest.id())
                             {
-                                return Ok(Selection {
+                                Selection {
                                     resume: false,
                                     replacement: None,
-                                });
-                            }
-                            // Verifies room, owner and signature before touching hidden incoming
-                            // data. Same-id pages remain intact, including another donor's work.
-                            return Ok(
+                                }
+                            } else {
+                                // Check the original manifest before touching hidden data;
+                                // preserve same-id saved pages from every donor.
                                 match room.fence_replace_incoming(
                                     store,
                                     &manifest,
@@ -779,35 +793,57 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                                         resume: true,
                                         replacement: Some(manifest),
                                     },
+                                }
+                            }
+                        } else {
+                            // A saved target may remain useful without being advertised,
+                            // but cannot preempt an earlier candidate in this window.
+                            match room.fence_plan(store, subject)? {
+                                Some(plan) if plan.binding == current => Selection {
+                                    resume: true,
+                                    replacement: None,
                                 },
-                            );
-                        }
-                        // An unadvertised saved target may still be held under its exact id.
-                        // Keep those useful pages, but never let it preempt an earlier offer.
-                        Ok(match room.fence_plan(store, subject)? {
-                            Some(plan) if plan.binding == current => Selection {
-                                resume: true,
-                                replacement: None,
-                            },
-                            _ => Selection {
-                                resume: false,
-                                replacement: None,
-                            },
+                                _ => Selection {
+                                    resume: false,
+                                    replacement: None,
+                                },
+                            }
                         })
-                    })
-                    .await?;
-                if selection.resume {
-                    asking.replacement = selection.replacement;
-                    selected = Some((offset, subject));
-                    break;
+                    })();
+                    let selection = match selection {
+                        Ok(selection) => selection,
+                        Err(error) => {
+                            return Ok(Discovery::Failed {
+                                offset,
+                                subject,
+                                error,
+                            })
+                        }
+                    };
+                    if selection.resume {
+                        return Ok(Discovery::Finished(
+                            Some((offset, subject)),
+                            selection.replacement,
+                        ));
+                    }
                 }
-                asking.active = None;
-            }
-            selected
+                Ok(Discovery::Finished(None, None))
+            },
+        )
+        .await?;
+    let (selected, replacement) = match discovery {
+        Discovery::Finished(selected, replacement) => (selected, replacement),
+        Discovery::Failed {
+            offset,
+            subject,
+            error,
+        } => {
+            asking.next = start + offset + 1;
+            asking.active = Some(subject);
+            return Err(error);
         }
-        Answer::Unavailable => None,
-        _ => return Err(Error::MalformedBundle("fence transfer discovery response")),
     };
+    asking.replacement = replacement;
     asking.next = selected.map_or(end, |(offset, _)| start + offset + 1);
     asking.active = selected.map(|(_, subject)| subject);
     asking.pending(
