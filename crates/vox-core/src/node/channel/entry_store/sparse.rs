@@ -1515,7 +1515,7 @@ impl Read<'_> {
     pub(crate) fn pending_original_proof(
         &self,
         author: &Digest32,
-    ) -> Result<Option<(SignedHead, u64)>> {
+    ) -> Result<Option<(Digest32, TreeBinding, u64)>> {
         let want = {
             let waits = self.original_waits.borrow();
             if waits.unknown {
@@ -1534,10 +1534,7 @@ impl Read<'_> {
         if self.original_wait_ready(want)? {
             return Ok(None);
         }
-        Ok(self
-            .history_head(&want.head)?
-            .filter(|head| head.binding == want.binding && want.from < head.root.leaves)
-            .map(|head| (head, want.from)))
+        Ok(Some((want.head, want.binding, want.from)))
     }
 
     #[cfg(feature = "authority-candidate")]

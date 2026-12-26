@@ -291,7 +291,7 @@ impl Asking {
         &self,
         c: &Connection,
         error: &Error,
-    ) -> Result<Option<(crate::log::history::SignedHead, u64)>> {
+    ) -> Result<Option<(Digest32, crate::log::history::TreeBinding, u64)>> {
         if !matches!(
             error,
             Error::Profile(

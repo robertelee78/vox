@@ -5058,8 +5058,9 @@ async fn ask(c: &Connection) -> Result<()> {
                 Err(error) => {
                     let need = fence.original_proof(c, &error).await.ok().flatten();
                     fence.defer(c, &error).await;
-                    original = need
-                        .and_then(|(head, anchor)| original_proof_ask(&snapshot, c, head, anchor));
+                    original = need.and_then(|(head, binding, anchor)| {
+                        original_proof_ask(&snapshot, c, head, binding, anchor)
+                    });
                 }
             }
         }
@@ -5241,32 +5242,31 @@ async fn ask(c: &Connection) -> Result<()> {
 fn original_proof_ask<'a>(
     snapshot: &RoomSnapshot,
     c: &'a Connection,
-    head: SignedHead,
+    head: Digest32,
+    binding: crate::log::history::TreeBinding,
     anchor: u64,
 ) -> Option<(Ask, Marked<'a>)> {
-    let author = head.binding.author;
+    let author = binding.author;
     if lock(&c.parked).is_some()
         || !snapshot.is_member(&c.peer)
         || !snapshot.is_author(&author)
         || snapshot.is_frozen(&author)
-        || !c
-            .holdings
-            .authors(c.room, c.peer, c.conn.serial())
-            .iter()
-            .any(|(listed, held)| {
-                *listed == author
-                    && held
-                        .head
-                        .as_ref()
-                        .is_some_and(|listed| listed.id() == head.id())
-            })
     {
         return None;
     }
+    let head = c
+        .holdings
+        .authors(c.room, c.peer, c.conn.serial())
+        .into_iter()
+        .find(|(listed, _)| *listed == author)
+        .and_then(|(_, held)| held.head)
+        .filter(|listed| {
+            listed.id() == head && listed.binding == binding && anchor < listed.root.leaves
+        })?;
     let leaves = head.root.leaves;
     let ask = Ask {
         author,
-        head: Arc::new(head),
+        head,
         anchor,
         // Controls carries the anchored consistency proof without fetching any content body.
         want: RangeWant::Controls {
