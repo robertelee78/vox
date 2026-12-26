@@ -1261,6 +1261,42 @@ impl ChannelState {
         Ok(())
     }
 
+    /// Observe only a refused token's moved committed issuer head for the publisher's
+    /// existing one-per-head recapture. This grants no authority and does not relax
+    /// the exact endpoint, membership or exclusion checks used by the next build.
+    pub(crate) fn sender_verified_authority_head_change(
+        &self,
+        store: &Store,
+        authority: &VerifiedAuthority,
+        now: Ms,
+    ) -> Result<Option<Digest32>> {
+        match self.sender_verified_authority_current(store, authority, now) {
+            Ok(()) => return Ok(None),
+            Err(Error::Profile(
+                "Pending: verified authority needs the current issuer interval",
+            )) => {}
+            Err(error) => return Err(error),
+        }
+        let read = self.history_read(store)?;
+        let mut moved = None;
+        for boundary in &authority.statement().boundaries {
+            let author = &boundary.head.binding.author;
+            if self.dag.is_frozen(author) {
+                return Ok(None);
+            }
+            let Some(current) = read
+                .sparse_author(author, LogScope::Public)?
+                .and_then(|state| state.committed)
+            else {
+                return Ok(None);
+            };
+            if moved.is_none() && current != boundary.head.id() {
+                moved = Some(current);
+            }
+        }
+        Ok(moved)
+    }
+
     /// Refresh the sender frontier when its controls change, including a grant
     /// to somebody else. Ordinary posts do not change the control count.
     pub(crate) fn sender_publication_revision(
