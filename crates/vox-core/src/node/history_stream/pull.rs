@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use crate::error::{Error, Result};
 use crate::hash::Digest32;
 use crate::log::entry::Entry;
-use crate::log::history::{SignedEntryKind, SignedHead, MAX_PAGE_ENTRIES};
+use crate::log::history::{SignedEntryKind, SignedHead};
 use crate::node::channel::held_history::{self, HeldAuthor, HeldHistory, Runs};
 use crate::node::channel::history::PendingHistoryRead;
 use crate::node::channel::{
@@ -35,6 +35,15 @@ use crate::transport::stream_transport::Fence;
 use super::bundle::{self, Partial};
 use super::transport::{Private, Read};
 use super::{AuthorHave, Frame, Preamble, Purpose, Query, RangeWant, Status};
+
+/// Bound ordinary Entries bookkeeping under the room lock per answer, letting optional
+/// current-proof work advance between completed pages. This is not the owed live-window
+/// width or the protocol maximum. Controls intervals and Body continuations keep their
+/// independent response bounds.
+#[cfg(feature = "authority-candidate")]
+const ORDINARY_ENTRY_QUANTUM: u64 = 16;
+#[cfg(not(feature = "authority-candidate"))]
+const ORDINARY_ENTRY_QUANTUM: u64 = crate::log::history::MAX_PAGE_ENTRIES as u64;
 
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -1010,10 +1019,6 @@ pub(crate) struct Ready {
     checked: Option<Arc<StdMutex<Option<KeptChecked>>>>,
     /// Current-access generation under which this root was taken for admission.
     access_generation: u64,
-    /// Scheduling hint only. A held control through this position need not
-    /// prevent a first validation turn. Preflight still checks the exact
-    /// grant, context and parent in the current transaction.
-    scheduled_cut: u64,
 }
 
 /// An original signature/inclusion-checked body. Its assembly charge follows every native
@@ -1032,7 +1037,7 @@ impl CurrentBody {
         &self.entry
     }
 
-    fn ready(self, cut: u64) -> Ready {
+    fn ready(self) -> Ready {
         Ready {
             head: self.head,
             entry: self.entry,
@@ -1042,7 +1047,6 @@ impl CurrentBody {
             charge: self.charge,
             checked: None,
             access_generation: 0,
-            scheduled_cut: cut,
         }
     }
 }
@@ -1058,7 +1062,6 @@ pub(crate) enum CurrentKeyResult {
 #[cfg(feature = "authority-candidate")]
 struct CurrentSender {
     seq: u64,
-    cut: u64,
     body: Option<CurrentBody>,
     retry: bool,
     context_ready: bool,
@@ -1438,6 +1441,25 @@ struct FrontierInner {
     /// hint cannot retain a second body while that handoff is still running.
     #[cfg(feature = "authority-candidate")]
     current_flights: HashMap<(Digest32, Digest32), CurrentFlight>,
+}
+
+/// A live scheduling hint only, never authority to admit a source or skip native checks.
+/// Missing, conflicted and own-recovery rows use the ordinary queue barrier.
+fn scheduling_cut(current: Option<(Digest32, &HeldHistory)>, author: &Digest32) -> u64 {
+    #[cfg(feature = "authority-candidate")]
+    {
+        current
+            .filter(|(node, _)| node != author)
+            .and_then(|(_, history)| history.author(author))
+            .filter(|row| !row.conflict)
+            .and_then(HeldAuthor::adopted_through)
+            .unwrap_or(0)
+    }
+    #[cfg(not(feature = "authority-candidate"))]
+    {
+        let _ = (current, author);
+        0
+    }
 }
 
 impl FrontierInner {
@@ -1821,10 +1843,16 @@ impl FrontierInner {
                     self.queue(room, post);
                 }
             }
-        } else if let Some(below) = self
-            .blocker(room, &item.entry)
-            .filter(|below| *below > item.scheduled_cut)
-        {
+        } else if let Some(below) = self.blocker(room, &item.entry).filter(|below| {
+            #[cfg(feature = "authority-candidate")]
+            let current = self
+                .current
+                .get(&room)
+                .map(|current| (current.node, current.history.as_ref()));
+            #[cfg(not(feature = "authority-candidate"))]
+            let current = None;
+            *below > scheduling_cut(current, &author)
+        }) {
             if let Some(peer) = self.admitting.remove(&(room, author, seq)) {
                 self.wait(
                     room,
@@ -2299,7 +2327,10 @@ impl Frontier {
             else {
                 continue;
             };
-            let Some((seq, cut)) = row.current_package.zip(row.adopted_through()) else {
+            let Some(seq) = row
+                .current_package
+                .filter(|_| row.adopted_through().is_some())
+            else {
                 continue;
             };
             // A published current package already has an ordinary native source.
@@ -2309,16 +2340,12 @@ impl Frontier {
             }
             let old = previous.senders.remove(&author);
             let sender = match old {
-                Some(mut old) if old.seq == seq => {
-                    old.cut = cut;
-                    old
-                }
+                Some(old) if old.seq == seq => old,
                 _ => {
                     changed = true;
                     released.push(author);
                     CurrentSender {
                         seq,
-                        cut,
                         body: None,
                         retry: false,
                         context_ready: false,
@@ -2625,9 +2652,8 @@ impl Frontier {
             }
             CurrentKeyResult::OrdinaryFallback => {
                 sender.result = Some(result);
-                let cut = sender.cut;
                 inner.release(room, Wait::Current(author));
-                let item = body.ready(cut);
+                let item = body.ready();
                 let key = (room, author, item.entry.skeleton.seq);
                 if !inner.admitting.contains_key(&key) && !inner.waits_for.contains_key(&key) {
                     let peer = item.charge.connection.1;
@@ -5441,7 +5467,7 @@ fn controls_first(
         // request. If all positions are in flight, keep the single-position retry.
         let ceiling = end
             .min(size)
-            .min(lo.saturating_add(MAX_PAGE_ENTRIES as u64 - 1));
+            .min(lo.saturating_add(ORDINARY_ENTRY_QUANTUM - 1));
         let mut limit = owed.run_end(lo, ceiling);
         if let Some(runs) = asked {
             limit = limit.min(runs.present_from(lo).saturating_sub(1));
@@ -6022,7 +6048,7 @@ fn choose(
             // As in controls_first, older body pages can outlive the proof listing.
             // A correction withdrawing a proof withdraws its body too (AuthorHave::without).
             let pick = |seq: u64| run_of(&held.bodies, seq);
-            let span = MAX_PAGE_ENTRIES as u64 - 1;
+            let span = ORDINARY_ENTRY_QUANTUM - 1;
             for (from, to) in debts {
                 let page = if newest {
                     let mut found = None;
@@ -6476,15 +6502,11 @@ async fn exchange<'a>(
     let handing = if handing.is_empty() {
         Vec::new()
     } else {
-        let snapshot = c.cell.current();
-        let history = snapshot.as_ref().and_then(|s| s.history());
         let ready = handing
             .into_iter()
             .map(|(head, entry, key_body, session_source)| {
-                let row = history.and_then(|h| h.author(&entry.skeleton.author_id));
                 Ready {
                     head,
-                    scheduled_cut: row.and_then(HeldAuthor::adopted_through).unwrap_or(0),
                     #[cfg(feature = "authority-candidate")]
                     current_parkable: true,
                     entry: Arc::new(entry),
