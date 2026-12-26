@@ -1000,6 +1000,10 @@ pub(crate) struct Ready {
     pub(crate) key_body: Option<super::KeyBodyNeed>,
     #[cfg(feature = "authority-candidate")]
     pub(crate) session_source: bool,
+    /// A locally held unfinished old Content effect uses retained-history decryption, including
+    /// after a need/give-back transfers this root to another admission.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) historical: bool,
     /// False after any source/effect continuation was created for this root.
     #[cfg(feature = "authority-candidate")]
     current_parkable: bool,
@@ -1034,6 +1038,7 @@ impl CurrentBody {
             entry: self.entry,
             key_body: None,
             session_source: false,
+            historical: false,
             current_parkable: true,
             charge: self.charge,
             checked: None,
@@ -1359,6 +1364,9 @@ struct FrontierInner {
     /// Per room: the ready set, checked entries the room's one admission has not taken yet.
     /// Once handed over, an entry belongs to the room, not to the connection that checked it.
     ready: HashMap<Digest32, ReadySet>,
+    /// One finite reopen walk, scoped to the room instance that requested it.
+    #[cfg(feature = "authority-candidate")]
+    local_recovery: HashMap<Digest32, std::sync::Weak<RoomSnapshotCell>>,
     /// Per (room, author, seq): ready or in admission, with the connection that checked it
     /// (named in `vox status` last sync once the position publishes).
     admitting: HashMap<(Digest32, Digest32, u64), Digest32>,
@@ -2281,7 +2289,111 @@ pub(crate) struct Frontier {
     private: StdMutex<PrivateDebt>,
 }
 
+#[cfg(feature = "authority-candidate")]
+pub(super) enum LocalRecoveryHand {
+    Queued,
+    Owned,
+    Live,
+    Pressure(AssemblyWake),
+}
+
 impl Frontier {
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn request_local_recovery(
+        &self,
+        room: Digest32,
+        record: std::sync::Weak<RoomSnapshotCell>,
+    ) {
+        lock(&self.inner).local_recovery.insert(room, record);
+        self.handed.notify_one();
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn has_local_recovery(
+        &self,
+        room: Digest32,
+        record: &Arc<RoomSnapshotCell>,
+    ) -> bool {
+        lock(&self.inner)
+            .local_recovery
+            .get(&room)
+            .is_some_and(|requested| requested.ptr_eq(&Arc::downgrade(record)))
+            && record.current().is_some()
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn finish_local_recovery(&self, room: Digest32, record: &Arc<RoomSnapshotCell>) {
+        let mut inner = lock(&self.inner);
+        if inner
+            .local_recovery
+            .get(&room)
+            .is_some_and(|requested| requested.ptr_eq(&Arc::downgrade(record)))
+        {
+            inner.local_recovery.remove(&room);
+        }
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn forget_local_recovery(&self, room: Digest32) {
+        lock(&self.inner).local_recovery.remove(&room);
+    }
+
+    /// Hand one already durable source to the same local admission as network arrivals.
+    /// Deduplication, live priority and assembly ownership are decided under one frontier lock.
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn hand_local_recovery(
+        &self,
+        room: Digest32,
+        node: Digest32,
+        head: Digest32,
+        entry: Entry,
+    ) -> LocalRecoveryHand {
+        let mut released = self.assembly.released.subscribe();
+        let key = (room, entry.skeleton.author_id, entry.skeleton.seq);
+        let bytes = entry.skeleton.payload_len as usize + crate::log::history::MAX_HEADER_BYTES + 9;
+        for attempt in 0..2 {
+            let mut inner = lock(&self.inner);
+            if inner.admitting.contains_key(&key) || inner.waits_for.contains_key(&key) {
+                return LocalRecoveryHand::Owned;
+            }
+            if inner
+                .ready
+                .get(&room)
+                .is_some_and(|ready| !ready.is_empty())
+            {
+                return LocalRecoveryHand::Live;
+            }
+            if let Some(charge) = self.assembly.charge((room, node), bytes) {
+                inner.make_ready(
+                    room,
+                    node,
+                    Ready {
+                        head,
+                        entry: Arc::new(entry),
+                        key_body: None,
+                        session_source: false,
+                        historical: true,
+                        current_parkable: false,
+                        charge: Arc::new(charge),
+                        checked: None,
+                        access_generation: 0,
+                    },
+                );
+                drop(inner);
+                self.handed.notify_one();
+                self.change();
+                return LocalRecoveryHand::Queued;
+            }
+            drop(inner);
+            if attempt != 0 || !self.shed(None) {
+                break;
+            }
+        }
+        LocalRecoveryHand::Pressure(Box::pin(async move {
+            let _ = released.changed().await;
+        }))
+    }
+
     /// Seek once per kind, without scanning all waiting entries or retaining signed heads.
     pub(crate) fn history_waits(&self, room: &Digest32) -> Vec<crate::node::status::HistoryWait> {
         let inner = lock(&self.inner);
@@ -3249,12 +3361,27 @@ impl Frontier {
             }
         }
         let more = !inner.reconsidering.is_empty() || !inner.deferred_releases.is_empty();
-        let rooms = inner
+        let rooms: Vec<_> = inner
             .ready
             .iter()
             .filter(|(_, ready)| !ready.is_empty())
             .map(|(room, _)| *room)
             .collect();
+        #[cfg(feature = "authority-candidate")]
+        let rooms = {
+            let mut rooms = rooms;
+            inner.local_recovery.retain(|_, record| {
+                record
+                    .upgrade()
+                    .is_some_and(|record| record.current().is_some())
+            });
+            for room in inner.local_recovery.keys() {
+                if !rooms.contains(room) {
+                    rooms.push(*room);
+                }
+            }
+            rooms
+        };
         drop(inner);
         if more {
             self.handed.notify_one();
@@ -6700,6 +6827,8 @@ async fn exchange<'a>(
                     key_body,
                     #[cfg(feature = "authority-candidate")]
                     session_source,
+                    #[cfg(feature = "authority-candidate")]
+                    historical: false,
                     #[cfg(not(feature = "authority-candidate"))]
                     // Keep the tuple shape shared without adding a non-candidate field.
                     charge: {
