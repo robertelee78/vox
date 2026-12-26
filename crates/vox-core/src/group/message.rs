@@ -203,6 +203,21 @@ impl GroupMessage {
     /// Parse a wire-framed group message, rejecting a wrong domain label, arity,
     /// or malformed signature.
     pub fn from_wire(bytes: &[u8]) -> Result<Self> {
+        let (header, ciphertext, signature) = Self::wire_parts(bytes)?;
+        Ok(Self {
+            header,
+            ciphertext: ciphertext.to_vec(),
+            signature,
+        })
+    }
+
+    /// Validate the same wire structure without copying its ciphertext.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn header_from_wire(bytes: &[u8]) -> Result<MessageHeader> {
+        Self::wire_parts(bytes).map(|(header, _, _)| header)
+    }
+
+    fn wire_parts(bytes: &[u8]) -> Result<(MessageHeader, &[u8], CompositeSignature)> {
         let body = bytes
             .strip_prefix(GROUP_MSG_SIGN_DOMAIN.as_bytes())
             .ok_or(Error::MalformedBundle("group-msg domain label"))?;
@@ -211,18 +226,14 @@ impl GroupMessage {
             return Err(Error::MalformedBundle("group-msg arity"));
         }
         let header = MessageHeader::from_canonical_body(d.bytes()?)?;
-        let ciphertext = d.bytes()?.to_vec();
+        let ciphertext = d.bytes()?;
         let sig_bytes = d.bytes()?;
         let sig_arr: [u8; crate::hash::COMPOSITE_SIG_LEN] = sig_bytes
             .try_into()
             .map_err(|_| Error::MalformedBundle("group-msg signature length"))?;
         let signature = CompositeSignature::from_bytes(&sig_arr)?;
         d.finish()?;
-        Ok(Self {
-            header,
-            ciphertext,
-            signature,
-        })
+        Ok((header, ciphertext, signature))
     }
 }
 

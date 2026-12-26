@@ -8487,6 +8487,10 @@ impl Node {
                 // the members whose loop saved history this node did not hold (`last sync`).
                 () = frontier.advanced_wake.notified(), if !save_pending => {
                     let started = std::time::Instant::now();
+                    #[cfg(feature = "authority-candidate")]
+                    for room in frontier.current_key_rooms() {
+                        self.key_package_rooms.entry(room).or_insert(false);
+                    }
                     for (room, (rendered, governance)) in frontier.take_advanced() {
                         self.room_advanced(room, rendered, governance).await;
                         // What the loop admitted while this node's own history is behind wakes

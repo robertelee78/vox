@@ -783,6 +783,7 @@ impl SparseValidation {
         input: &entry_store::Read<'_>,
         budget: &mut WorkBudget,
         splits: &super::Splits,
+        received: &Entry,
     ) -> Result<SparseValidationStep> {
         if self.finished {
             return Err(Error::MalformedAtRest(
@@ -792,7 +793,19 @@ impl SparseValidation {
         if !budget.take_context_load() {
             return Ok(SparseValidationStep::Yielded);
         }
-        let entry = self.included.header().entry();
+        let header = self.included.header().entry();
+        if received.entry_hash() != header.entry_hash() {
+            return Err(Error::MalformedBundle(
+                "sparse received body names another header",
+            ));
+        }
+        // The checked body remains owned by the admission root, not this cursor.
+        // Current Content's operation proof needs it before source publication.
+        let entry = if received.payload.is_some() {
+            received
+        } else {
+            header
+        };
         let v2 = entry
             .skeleton
             .v2

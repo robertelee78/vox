@@ -50,6 +50,17 @@ pub(crate) struct OutboundFrame {
 }
 
 pub(crate) enum Work {
+    #[cfg(feature = "authority-candidate")]
+    OpenCurrent {
+        body: crate::node::history_stream::pull::CurrentBody,
+        ring: Arc<tokio::sync::Mutex<crate::node::prekeys::PrekeyRing>>,
+        trusted: BTreeSet<Digest32>,
+    },
+    #[cfg(feature = "authority-candidate")]
+    InstallCurrent {
+        source: Box<super::current::CurrentKeySource>,
+        skdm: Option<Box<Skdm>>,
+    },
     Select {
         trust_digest: Digest32,
         replay: bool,
@@ -107,8 +118,52 @@ pub(crate) enum Work {
     },
 }
 
+/// Runtime authority, never an ordinary log locator invented for a current-only body.
+enum Origin {
+    Direct,
+    Published {
+        author: Digest32,
+        log_id: u64,
+    },
+    #[cfg(feature = "authority-candidate")]
+    Current(Box<super::current::CurrentKeySource>),
+}
+
+impl Origin {
+    fn published(&self) -> Option<(Digest32, u64)> {
+        match self {
+            Self::Published { author, log_id } => Some((*author, *log_id)),
+            Self::Direct => None,
+            #[cfg(feature = "authority-candidate")]
+            Self::Current(_) => None,
+        }
+    }
+
+    fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct)
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn is_current(&self) -> bool {
+        matches!(self, Self::Current(_))
+    }
+}
+
+impl Work {
+    pub(crate) fn is_current(&self) -> bool {
+        #[cfg(feature = "authority-candidate")]
+        {
+            matches!(self, Self::OpenCurrent { .. } | Self::InstallCurrent { .. })
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            false
+        }
+    }
+}
+
 pub(crate) struct Attempt {
-    pub(crate) locator: Option<(Digest32, u64)>,
+    origin: Origin,
     pub(crate) accepted: Option<AcceptedSkdm>,
     pub(crate) refusal: Option<Error>,
     pub(crate) author: Option<Digest32>,
@@ -125,7 +180,28 @@ pub(crate) struct Attempt {
     probe: bool,
 }
 
+impl Attempt {
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn current_key_available(&self) -> bool {
+        self.origin.is_current()
+            && self.accepted.is_some()
+            && self.floor_resolved
+            && !self.tombstoned
+            && !self.probe
+    }
+}
 pub(crate) enum Saved {
+    /// Existing native receiver capability under this exact live grant, not an
+    /// acknowledgement or a claim that its original signed SKDM wire is retained.
+    #[cfg(feature = "authority-candidate")]
+    CurrentAvailable {
+        source: Box<super::current::CurrentKeySource>,
+    },
+    #[cfg(feature = "authority-candidate")]
+    OpenedCurrent {
+        source: Option<Box<super::current::CurrentKeySource>>,
+        skdm: Option<Box<Skdm>>,
+    },
     Selected {
         progress: Progress,
         context: crate::join::session::JoinContext,
@@ -174,6 +250,17 @@ pub(crate) enum Saved {
 }
 
 enum Native {
+    #[cfg(feature = "authority-candidate")]
+    OpenCurrent {
+        selected: Option<(
+            Box<super::current::CurrentKeySource>,
+            crate::node::keypackage::KeyPackage,
+        )>,
+        available: bool,
+        context: crate::join::session::JoinContext,
+        ring: Arc<tokio::sync::Mutex<crate::node::prekeys::PrekeyRing>>,
+        trusted: BTreeSet<Digest32>,
+    },
     Select {
         queue: key_package_queue::Queue,
         heads: BTreeMap<Digest32, u64>,
@@ -443,14 +530,16 @@ impl ChannelState {
         if self.poisoned.get() && !matches!(&work, Work::ResetDelivery { .. }) {
             return Err(self.save_failure());
         }
-        let removal_generation = if matches!(
-            &work,
-            Work::Open { .. }
-                | Work::Attempt { .. }
-                | Work::Accept { .. }
-                | Work::SealOutbound { .. }
-                | Work::FrameOutbound { .. }
-        ) {
+        let installs = work.is_current()
+            || matches!(
+                &work,
+                Work::Open { .. }
+                    | Work::Attempt { .. }
+                    | Work::Accept { .. }
+                    | Work::SealOutbound { .. }
+                    | Work::FrameOutbound { .. }
+            );
+        let removal_generation = if installs {
             let generation = self.removal_generation(store)?;
             let me = self.me();
             if self.is_member_removed(store, &me)? {
@@ -494,6 +583,65 @@ impl ChannelState {
             None
         };
         let native = match work {
+            #[cfg(feature = "authority-candidate")]
+            Work::OpenCurrent {
+                body,
+                ring,
+                trusted,
+            } => {
+                if self.own_history_behind() {
+                    return Err(Error::Profile(governance::REFRESHING));
+                }
+                let entry = body.entry();
+                // Current authority can bridge unknown ordinary eligibility, never a known
+                // removal/readmission denial, and never spend an untrusted author's prekey.
+                let denied = !trusted.contains(&entry.skeleton.author_id)
+                    || self.is_member_removed(store, &entry.skeleton.author_id)?
+                    || matches!(
+                        self.content_eligibility(store, entry)?,
+                        governance::ContentEligibility::Ineligible
+                    )
+                    || matches!(
+                        self.recipient_body_eligibility(store, &self.me(), entry)?,
+                        governance::ContentEligibility::Ineligible
+                    );
+                let selected = if denied {
+                    None
+                } else {
+                    self.history_read(store)?
+                        .current_initial_package(
+                            body,
+                            self.me(),
+                            crate::time::Ms(self.now_hint.max(super::current::wall().get())),
+                        )?
+                        .map(super::current::CurrentInitialPackage::into_parts)
+                };
+                // A deleted generation is never usable. This is terminal fallback, not the
+                // ordinary tombstone acknowledgement, and need not spend a prekey to learn it.
+                let selected = selected.filter(|(source, _)| {
+                    let grant = source.grant();
+                    !self
+                        .deleted_receivers
+                        .covers(&grant.sender, grant.epoch, grant.generation)
+                });
+                let available = selected
+                    .as_ref()
+                    .is_some_and(|(source, _)| self.current_receiver_covers(source.grant()));
+                if available {
+                    self.require_legacy_current(store)?;
+                }
+                Native::OpenCurrent {
+                    selected,
+                    available,
+                    context: self.join_context()?,
+                    ring,
+                    trusted,
+                }
+            }
+            #[cfg(feature = "authority-candidate")]
+            Work::InstallCurrent { source, skdm } => {
+                self.package_install(store, Origin::Current(source), skdm, None)?
+            }
             Work::Select {
                 trust_digest,
                 replay,
@@ -684,11 +832,24 @@ impl ChannelState {
             } => {
                 #[cfg(not(feature = "authority-candidate"))]
                 let failure = None;
-                self.package_install(store, Some(locator), skdm, failure)?
+                self.package_install(
+                    store,
+                    Origin::Published {
+                        author: locator.0,
+                        log_id: locator.1,
+                    },
+                    skdm,
+                    failure,
+                )?
             }
-            Work::Accept { skdm } => self.package_install(store, None, Some(skdm), None)?,
+            Work::Accept { skdm } => {
+                self.package_install(store, Origin::Direct, Some(skdm), None)?
+            }
             Work::Acknowledge(receipt) => {
-                let queue = receipt.locator.map(|_| self.key_packages.clone());
+                let queue = receipt
+                    .origin
+                    .published()
+                    .map(|_| self.key_packages.clone());
                 Native::Acknowledge { receipt, queue }
             }
             Work::ResetDelivery { target, history } => {
@@ -718,13 +879,52 @@ impl ChannelState {
         })
     }
 
+    /// Scheduling capability only: the existing authenticated receiver can derive the whole
+    /// authorized interval in the grant's current generation without changing its live head.
+    /// The retained body hash is NOT grant.skdm_ref (which includes a signature we do not
+    /// retain); no SKDM identity, new permission, install or source admission is inferred.
+    #[cfg(feature = "authority-candidate")]
+    fn current_receiver_covers(&self, grant: &super::current::Grant) -> bool {
+        if grant.recipient != self.me()
+            || grant.epoch != self.epoch
+            || grant.floor.0 > grant.generation
+            || !self.authors.contains_key(&grant.sender)
+            || self
+                .deleted_receivers
+                .covers(&grant.sender, grant.epoch, grant.generation)
+        {
+            return false;
+        }
+        let Some(receiver) = self.receivers.get(&(grant.sender, grant.generation)) else {
+            return false;
+        };
+        let first = if grant.floor.0 == grant.generation {
+            u64::from(grant.floor.1)
+        } else {
+            0
+        };
+        let released = receiver.history_iteration();
+        receiver.bound_to(
+            &self.channel_id,
+            grant.epoch,
+            &grant.sender,
+            grant.generation,
+        ) && released <= first
+            && u64::from(grant.iteration)
+                .checked_sub(released)
+                .is_some_and(|gap| gap <= crate::pairwise::MAX_SKIP)
+    }
+
     fn package_install(
         &self,
         store: &Store,
-        locator: Option<(Digest32, u64)>,
+        origin: Origin,
         skdm: Option<Box<Skdm>>,
         _failure: Option<Digest32>,
     ) -> Result<Native> {
+        // Only Published participates in catalog/floor debt. Direct alone owns return probes
+        // and V210-118 reverse-history debt; Current is neither of those origins.
+        let locator = origin.published();
         #[cfg(feature = "authority-candidate")]
         let recovery_excluded = if skdm.is_none() {
             if let Some((author, log)) = locator {
@@ -780,7 +980,7 @@ impl ChannelState {
         // answers a direct offer as taken only for a release it holds a tombstone for or its
         // existing receiver already covers, installing nothing (`run` decides coverage). The
         // own-history-behind and departure checks stay ahead of it; any other offer is refused.
-        let probe = locator.is_none()
+        let probe = origin.is_direct()
             && !drive
             && !fresh
             && skdm.is_some()
@@ -809,7 +1009,7 @@ impl ChannelState {
             // `VOX_TEST_FWD_MUTANT=direct-accepted` undoes the rule: a direct offer is taken
             // as if this node had never left.
             #[cfg(feature = "test-knobs")]
-            let direct_accepted = locator.is_none()
+            let direct_accepted = origin.is_direct()
                 && std::env::var("VOX_TEST_FWD_MUTANT").as_deref() == Ok("direct-accepted");
             #[cfg(not(feature = "test-knobs"))]
             let direct_accepted = false;
@@ -826,19 +1026,48 @@ impl ChannelState {
             if !drive && !direct_accepted {
                 let me = self.me();
                 if self.own_history_behind() {
-                    return Err(match locator {
-                        Some(_) => Error::Profile(governance::REFRESHING),
-                        None => Error::StreamRefused(
-                            "this node does not yet know whether it left the room",
-                        ),
+                    return Err(if origin.is_direct() {
+                        Error::StreamRefused("this node does not yet know whether it left the room")
+                    } else {
+                        Error::Profile(governance::REFRESHING)
                     });
                 }
-                if locator.is_none() && (self.key_departed(&me) || self.key_returned(&me)) && !probe
+                if origin.is_direct()
+                    && (self.key_departed(&me) || self.key_returned(&me))
+                    && !probe
                 {
                     return Err(Error::StreamRefused(
                         "a node that came back takes room keys only from its return-bound packages",
                     ));
                 }
+            }
+            #[cfg(feature = "authority-candidate")]
+            if let Origin::Current(source) = &origin {
+                let entry = source.entry();
+                let grant = source.grant();
+                let read = self.history_read(store)?;
+                let now = crate::time::Ms(self.now_hint.max(super::current::wall().get()));
+                if read.current_grant(&grant.sender, now)?.as_ref() != Some(grant) {
+                    return Err(Error::StreamRefused("current initial key grant changed"));
+                }
+                if drive
+                    || source.reference().author != skdm.body.author_id
+                    || source.reference().hash != entry.entry_hash()
+                    || self.is_member_removed(store, &grant.sender)?
+                    || matches!(
+                        self.content_eligibility(store, entry)?,
+                        governance::ContentEligibility::Ineligible
+                    )
+                    || matches!(
+                        self.recipient_body_eligibility(store, &self.me(), entry)?,
+                        governance::ContentEligibility::Ineligible
+                    )
+                {
+                    return Err(Error::StreamRefused(
+                        "current initial key package is not eligible",
+                    ));
+                }
+                current = Some(Box::new(grant.clone()));
             }
             if let Some((author, log)) = locator {
                 if author != skdm.body.author_id {
@@ -1015,12 +1244,12 @@ impl ChannelState {
         // that installs the key, before the key is acknowledged, so the periodic rekeys owe it
         // from then on, whatever becomes of the stream or of any attempt to deliver at once.
         let debt = match (&selected, author) {
-            (Ok(Some(_)), Some(target)) if fresh && locator.is_none() => self.owed_again(target),
+            (Ok(Some(_)), Some(target)) if fresh && origin.is_direct() => self.owed_again(target),
             _ => None,
         };
         Ok(Native::Install {
             receipt: Attempt {
-                locator,
+                origin,
                 accepted: None,
                 refusal: recovery_excluded
                     .then_some(Error::StreamRefused(EXCLUDED_SESSION_GENERATION)),
@@ -1229,6 +1458,44 @@ impl Prepared {
                         delta = Delta::Queue(queue);
                         Ok(Saved::Selected { progress, context })
                     }
+                    #[cfg(feature = "authority-candidate")]
+                    Native::OpenCurrent {
+                        selected,
+                        available,
+                        context,
+                        ring,
+                        trusted,
+                    } => {
+                        let Some((source, package)) = selected else {
+                            return Ok(Saved::OpenedCurrent {
+                                source: None,
+                                skdm: None,
+                            });
+                        };
+                        let grant = source.grant();
+                        let index = entry_store::EntryIndex::default();
+                        let read = index.read(store, sek, &room)?;
+                        let live = crate::time::Ms(now.get().max(super::current::wall().get()));
+                        if read.current_grant(&grant.sender, live)?.as_ref() != Some(grant) {
+                            return Err(Error::StreamRefused("current initial key grant changed"));
+                        }
+                        drop(read);
+                        if available {
+                            return Ok(Saved::CurrentAvailable { source });
+                        }
+                        poison = true;
+                        let (skdm, _) = PackageOpening {
+                            package: &package,
+                            context: &context,
+                            ring: &ring,
+                            trusted: &trusted,
+                        }
+                        .run(store, signer, now.get(), None)?;
+                        Ok(Saved::OpenedCurrent {
+                            source: Some(source),
+                            skdm,
+                        })
+                    }
                     Native::Open {
                         pending,
                         context,
@@ -1250,59 +1517,24 @@ impl Prepared {
                         }
                         poison = true;
                         let locator = (pending.author, pending.log_id);
-                        #[cfg(feature = "authority-candidate")]
-                        let mut failure = None;
-                        let skdm = if !eligible {
-                            None
-                        } else {
-                            match pending.package.initial_message() {
-                                Ok(initial) => {
-                                    match respond(
-                                        &initial,
-                                        &context,
-                                        &ring,
-                                        store,
-                                        signer,
-                                        now.get(),
-                                    )? {
-                                        Ok(mut session) => {
-                                            match pending.package.open(&mut session, now.get()) {
-                                                Ok(skdm) => trusted
-                                                    .contains(&skdm.body.author_id)
-                                                    .then(|| Box::new(skdm)),
-                                                Err(_error) => {
-                                                    // A fresh one-shot session has no consumed
-                                                    // message state: authentication failure for
-                                                    // these fixed original bytes is terminal.
-                                                    #[cfg(feature = "authority-candidate")]
-                                                    if terminal_open_error(&_error)
-                                                        || matches!(_error, Error::SignatureInvalid)
-                                                    {
-                                                        failure = recovery;
-                                                    }
-                                                    None
-                                                }
-                                            }
-                                        }
-                                        // A missing prekey, declined hello or changing local
-                                        // state is not evidence that this original is terminal.
-                                        Err(_) => None,
-                                    }
-                                }
-                                Err(_error) => {
-                                    #[cfg(feature = "authority-candidate")]
-                                    if terminal_open_error(&_error) {
-                                        failure = recovery;
-                                    }
-                                    None
-                                }
+                        #[cfg(not(feature = "authority-candidate"))]
+                        let recovery = None;
+                        let (skdm, _failure) = if eligible {
+                            PackageOpening {
+                                package: &pending.package,
+                                context: &context,
+                                ring: &ring,
+                                trusted: &trusted,
                             }
+                            .run(store, signer, now.get(), recovery)?
+                        } else {
+                            (None, None)
                         };
                         Ok(Saved::Opened {
                             locator,
                             skdm,
                             #[cfg(feature = "authority-candidate")]
-                            failure,
+                            failure: _failure,
                         })
                     }
                     Native::Respond {
@@ -1429,7 +1661,8 @@ impl Prepared {
                         })
                     }
                     Native::Acknowledge { mut receipt, queue } => {
-                        if let (Some((author, log_id)), Some(mut queue)) = (receipt.locator, queue)
+                        if let (Some((author, log_id)), Some(mut queue)) =
+                            (receipt.origin.published(), queue)
                         {
                             poison = true;
                             queue.attempted(
@@ -1471,7 +1704,8 @@ impl Prepared {
                         };
                         let Some(selected) = selected else {
                             #[cfg(feature = "authority-candidate")]
-                            if let (Some(opening), Some((author, log))) = (failure, receipt.locator)
+                            if let (Some(opening), Some((author, log))) =
+                                (failure, receipt.origin.published())
                             {
                                 let sealed = store
                                     .get_segment(&pending.room, SegmentKind::LogDb, log)?
@@ -1523,8 +1757,17 @@ impl Prepared {
                         if let Some(grant) = selected.current.as_deref() {
                             let index = entry_store::EntryIndex::default();
                             let read = index.read(store, sek, &pending.room)?;
-                            if read.current_grant(&grant.sender, now)?.as_ref() != Some(grant) {
-                                return Err(Error::Profile(governance::REFRESHING));
+                            let live = if receipt.origin.is_current() {
+                                crate::time::Ms(now.get().max(super::current::wall().get()))
+                            } else {
+                                now
+                            };
+                            if read.current_grant(&grant.sender, live)?.as_ref() != Some(grant) {
+                                return Err(if receipt.origin.is_current() {
+                                    Error::StreamRefused("current initial key grant changed")
+                                } else {
+                                    Error::Profile(governance::REFRESHING)
+                                });
                             }
                         }
                         #[cfg(feature = "authority-candidate")]
@@ -1616,7 +1859,7 @@ impl Prepared {
                                 ))?;
                                 if floor.is_none_or(|(_, iteration, _)| body.iteration < iteration)
                                 {
-                                    if receipt.locator.is_none() {
+                                    if receipt.origin.is_direct() {
                                         return Err(Error::StreamRefused(
                                             "drive key lacks restored floor authority",
                                         ));
@@ -1653,7 +1896,7 @@ impl Prepared {
                             // Said for a proof (`test-knobs` only): a key package from the log
                             // re-offered a generation this node deleted.
                             #[cfg(feature = "test-knobs")]
-                            if receipt.locator.is_some() {
+                            if receipt.origin.published().is_some() {
                                 eprintln!(
                                     "test-knobs: a key package of deleted generation {} was \
                                      answered as taken; nothing installed",
@@ -1788,13 +2031,22 @@ impl Prepared {
                                     return Err(Error::Profile(governance::REFRESHING));
                                 }
                             }
-                            if view.current_grant(&grant.sender, now)?.as_ref() != Some(grant)
+                            let live = if receipt.origin.is_current() {
+                                crate::time::Ms(now.get().max(super::current::wall().get()))
+                            } else {
+                                now
+                            };
+                            if view.current_grant(&grant.sender, live)?.as_ref() != Some(grant)
                                 || (!(selected.current_after_grant
                                     || receipt.drive && selected.current_recovered_drive)
                                     && crate::governance::membership::skdm_ref(&selected.skdm)
                                         != grant.skdm_ref)
                             {
-                                return Err(Error::Profile(governance::REFRESHING));
+                                return Err(if receipt.origin.is_current() {
+                                    Error::StreamRefused("current initial key grant changed")
+                                } else {
+                                    Error::Profile(governance::REFRESHING)
+                                });
                             }
                         }
                         poison = true;
@@ -1970,6 +2222,58 @@ impl Completed {
             Saved::DeliveryReset { error: Some(error) } => Err(error),
             saved => Ok(saved),
         }
+    }
+}
+
+/// Both published and current-only originals use the same native one-shot opening.
+struct PackageOpening<'a> {
+    package: &'a crate::node::keypackage::KeyPackage,
+    context: &'a crate::join::session::JoinContext,
+    ring: &'a tokio::sync::Mutex<crate::node::prekeys::PrekeyRing>,
+    trusted: &'a BTreeSet<Digest32>,
+}
+
+impl PackageOpening<'_> {
+    fn run(
+        self,
+        store: &Store,
+        signer: &dyn RootSigner,
+        now: u64,
+        _recovery: Option<Digest32>,
+    ) -> Result<(Option<Box<Skdm>>, Option<Digest32>)> {
+        #[cfg(feature = "authority-candidate")]
+        let mut failure = None;
+        #[cfg(not(feature = "authority-candidate"))]
+        let failure = None;
+        let skdm = match self.package.initial_message() {
+            Ok(initial) => match respond(&initial, self.context, self.ring, store, signer, now)? {
+                Ok(mut session) => match self.package.open(&mut session, now) {
+                    Ok(skdm) => self
+                        .trusted
+                        .contains(&skdm.body.author_id)
+                        .then(|| Box::new(skdm)),
+                    Err(_error) => {
+                        // Original fixed bytes in a fresh one-shot session: authentication
+                        // failure is terminal. Missing prekeys and declined hellos are not.
+                        #[cfg(feature = "authority-candidate")]
+                        if terminal_open_error(&_error) || matches!(_error, Error::SignatureInvalid)
+                        {
+                            failure = _recovery;
+                        }
+                        None
+                    }
+                },
+                Err(_) => None,
+            },
+            Err(_error) => {
+                #[cfg(feature = "authority-candidate")]
+                if terminal_open_error(&_error) {
+                    failure = _recovery;
+                }
+                None
+            }
+        };
+        Ok((skdm, failure))
     }
 }
 

@@ -1465,7 +1465,7 @@ pub(super) fn ready_entry(
             return Err(local("entry validation read"));
         };
         let splits = room.history_splits(store)?;
-        match cursor.advance(read, &mut bound.work, &splits)? {
+        match cursor.advance(read, &mut bound.work, &splits, entry)? {
             governance::SparseValidationStep::Complete(token) => {
                 return Ok(EntryReady::Validated(token, binding));
             }

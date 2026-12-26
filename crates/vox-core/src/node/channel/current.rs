@@ -13,7 +13,7 @@ use crate::governance::sender_statement::{
     AdministrativeEligibility, ConsentValue, SessionSources, VerifiedSenderStatement,
     MAX_SESSION_SOURCES,
 };
-use crate::hash::{sha256_concat, Digest32};
+use crate::hash::{sha256, sha256_concat, Digest32};
 use crate::log::entry::Entry;
 use crate::log::history::{
     ControlContext, EntryReference, HeadTarget, LogScope, SignedEntryKind, SignedHead,
@@ -163,6 +163,41 @@ pub(crate) struct Grant {
     pub(crate) skdm_ref: Digest32,
     pub(crate) basis: Digest32,
     pub(crate) head: HeadTarget,
+}
+
+/// The exact encrypted initial package authenticated by a live current grant.
+/// This receipt carries no log locator and does not admit its source or context.
+#[derive(Clone)]
+pub(crate) struct CurrentKeySource {
+    grant: Grant,
+    reference: EntryReference,
+    body: crate::node::history_stream::pull::CurrentBody,
+}
+
+impl CurrentKeySource {
+    pub(crate) fn grant(&self) -> &Grant {
+        &self.grant
+    }
+
+    pub(crate) fn entry(&self) -> &Entry {
+        self.body.entry()
+    }
+
+    pub(crate) fn reference(&self) -> &EntryReference {
+        &self.reference
+    }
+}
+
+/// A native v2 package plus its current-only authority and charged original.
+pub(crate) struct CurrentInitialPackage {
+    source: Box<CurrentKeySource>,
+    package: crate::node::keypackage::KeyPackage,
+}
+
+impl CurrentInitialPackage {
+    pub(crate) fn into_parts(self) -> (Box<CurrentKeySource>, crate::node::keypackage::KeyPackage) {
+        (self.source, self.package)
+    }
 }
 
 fn invalid() -> Error {
@@ -364,12 +399,26 @@ impl Read<'_> {
         entry: Option<&Entry>,
         now: Ms,
     ) -> Result<governance::ContentEligibility> {
+        self.current_service_for(peer, entry, now, false)
+    }
+
+    fn current_service_for(
+        &self,
+        peer: &Digest32,
+        entry: Option<&Entry>,
+        now: Ms,
+        unrestricted_only: bool,
+    ) -> Result<governance::ContentEligibility> {
         use governance::{
             ContentEligibility::{Eligible, Ineligible, Refreshing},
             RecipientCut,
         };
         let Some(bytes) = self.fence_record(&slot(7, self.channel()), MAX_RECORD)? else {
-            return Ok(Eligible);
+            return Ok(if unrestricted_only {
+                Refreshing
+            } else {
+                Eligible
+            });
         };
         let mut d = Decoder::new(&bytes);
         if d.array()? != 9 || d.uint()? != 1 {
@@ -385,14 +434,19 @@ impl Read<'_> {
         }
         let subject = Subject::decode(&mut d)?;
         let id = digest(&mut d)?;
-        let Transaction::Snapshot(snapshot) = self.transaction() else {
-            unreachable!()
+        let (nonce, removal) = match self.transaction() {
+            Transaction::Batch(batch) => (
+                batch.get_meta_prefix(crate::node::trust::TRUST_META_KEY)?,
+                governance::removal_generation_in(batch, self.channel())?,
+            ),
+            Transaction::Snapshot(snapshot) => (
+                snapshot.get_meta_prefix(crate::node::trust::TRUST_META_KEY)?,
+                snapshot
+                    .get_meta_prefix::<8>(&governance::removal_generation_key(self.channel()))?
+                    .map(u64::from_be_bytes)
+                    .unwrap_or(0),
+            ),
         };
-        let nonce = snapshot.get_meta_prefix(crate::node::trust::TRUST_META_KEY)?;
-        let removal = snapshot
-            .get_meta_prefix::<8>(&governance::removal_generation_key(self.channel()))?
-            .map(u64::from_be_bytes)
-            .unwrap_or(0);
         if (expiry != 0 && now.get() >= expiry)
             || !active(self, subject, id)?
             || binding
@@ -447,6 +501,13 @@ impl Read<'_> {
             }
         }
         d.finish()?;
+        if unrestricted_only
+            && (me != *peer
+                || !matches!(recipient, RecipientCut::Unrestricted)
+                || !matches!(author, RecipientCut::Unrestricted))
+        {
+            return Ok(Refreshing);
+        }
         match recipient {
             RecipientCut::Removed => return Ok(Ineligible),
             RecipientCut::Refreshing => return Ok(Refreshing),
@@ -476,13 +537,14 @@ impl Read<'_> {
         if matches!(recipient, RecipientCut::Unrestricted) {
             return Ok(Eligible);
         }
-        let view = match governance::View::pinned(
-            snapshot,
-            self.sek(),
-            self.channel(),
-            owner,
-            now.get(),
-        ) {
+        let view = match match self.transaction() {
+            Transaction::Snapshot(snapshot) => {
+                governance::View::pinned(snapshot, self.sek(), self.channel(), owner, now.get())
+            }
+            Transaction::Batch(batch) => {
+                governance::View::in_batch(batch, self.sek(), self.channel(), owner, now.get())
+            }
+        } {
             Ok(view) => view,
             Err(e) if governance::refreshing(&e) => return Ok(Refreshing),
             Err(e) => return Err(e),
@@ -2570,10 +2632,191 @@ impl Read<'_> {
         entry: &Entry,
         coordinate: &EntryReference,
     ) -> Result<bool> {
-        if self.operation(entry, wall())?.is_none() {
+        let now = wall();
+        let Some(witness) = self.operation(entry, now)? else {
+            return Ok(false);
+        };
+        if self.current_coordinate(coordinate)? {
+            return Ok(true);
+        }
+        self.current_chat_dependency(entry, coordinate, &witness, now)
+    }
+
+    /// FP-2 proves neither principal has an administrative cut; FP-3 owns this
+    /// author's recipient state. A foreign prefix cannot change that chat relation.
+    /// Inclusion proves only the exact coordinate, never prefix completeness.
+    fn current_chat_dependency(
+        &self,
+        entry: &Entry,
+        coordinate: &EntryReference,
+        witness: &Witness,
+        now: Ms,
+    ) -> Result<bool> {
+        let grant = &witness.grant;
+        // Effect evaluation uses the published Header object. It must judge the
+        // same bound body as admission, never grant a stop from a bodyless header.
+        let published = if entry.payload.is_none() {
+            self.history_entry(&entry.entry_hash())?
+        } else {
+            None
+        };
+        let entry = published.as_ref().unwrap_or(entry);
+        if !entry
+            .skeleton
+            .v2
+            .as_ref()
+            .is_some_and(|v2| v2.kind == SignedEntryKind::Content && v2.scope == LogScope::Public)
+            || entry.skeleton.seq <= grant.grant.seq
+            || coordinate.author == grant.sender
+            || !witness.returns.is_empty()
+            || !self.current_chat_body(entry, grant)
+            || self.current_service_for(&grant.recipient, Some(entry), now, true)?
+                != governance::ContentEligibility::Eligible
+        {
             return Ok(false);
         }
-        self.current_coordinate(coordinate)
+        let Some(foreign) = self.witness(&coordinate.author, now)? else {
+            return Ok(false);
+        };
+        if foreign.grant.epoch != grant.epoch || coordinate.seq > foreign.grant.head.root.leaves {
+            return Ok(false);
+        }
+        // target() refuses observed conflicts, termination and unresolved branches.
+        let Some(target) = self.target(&coordinate.author)? else {
+            return Ok(false);
+        };
+        if target.root.leaves < coordinate.seq
+            || !self.history_head_committed(&target.id(), foreign.grant.head.binding)?
+        {
+            return Ok(false);
+        }
+        let included = self.history_included_header(&coordinate.author, coordinate.seq)?;
+        let enumerated = if included.is_none() {
+            self.history_control_header(&coordinate.author, coordinate.seq)?
+        } else {
+            None
+        };
+        let control = match included.as_ref() {
+            Some(included) => {
+                if !self.history_head_committed(&included.head_id(), foreign.grant.head.binding)? {
+                    return Ok(false);
+                }
+                included.header().entry()
+            }
+            None => match enumerated.as_ref() {
+                Some(control) => control,
+                None => return Ok(false),
+            },
+        };
+        Ok(control.skeleton.channel_id == *self.channel()
+            && control.skeleton.author_id == coordinate.author
+            && control.skeleton.seq == coordinate.seq
+            && control.skeleton.epoch == grant.epoch
+            && control.entry_hash() == coordinate.hash
+            && control.skeleton.v2.as_ref().is_some_and(|v2| {
+                v2.scope == LogScope::Public
+                    && v2.kind.is_control()
+                    && v2.kind != SignedEntryKind::Termination
+            }))
+    }
+
+    fn current_chat_body(&self, entry: &Entry, grant: &Grant) -> bool {
+        let Some(payload) = entry.payload.as_deref() else {
+            return false;
+        };
+        if entry.skeleton.payload_len != payload.len() as u64
+            || entry.skeleton.payload_hash != sha256(payload)
+        {
+            return false;
+        }
+        let Ok(header) = crate::group::GroupMessage::header_from_wire(payload) else {
+            return false;
+        };
+        header.channel_id == *self.channel()
+            && header.epoch == grant.epoch
+            && header.author_id == grant.sender
+            && header.chain_id == grant.generation
+            && (header.chain_id, header.iteration) >= (grant.floor.0, u64::from(grant.floor.1))
+    }
+
+    /// Authorize only the initial chat-key delivery named by the current grant.
+    /// The verified reference came from FP-3 signature and inclusion checks.
+    /// Ordinary source admission, its predecessor and display remain separate.
+    pub(crate) fn current_initial_package(
+        &self,
+        body: crate::node::history_stream::pull::CurrentBody,
+        recipient: Digest32,
+        now: Ms,
+    ) -> Result<Option<CurrentInitialPackage>> {
+        let entry = body.entry();
+        let skeleton = &entry.skeleton;
+        let Some(v2) = &skeleton.v2 else {
+            return Ok(None);
+        };
+        if v2.kind != SignedEntryKind::KeyPackage
+            || v2.recipient != Some(recipient)
+            || v2.scope != LogScope::Public
+            || skeleton.channel_id != *self.channel()
+        {
+            return Ok(None);
+        }
+        let reference = EntryReference {
+            author: skeleton.author_id,
+            seq: skeleton.seq,
+            hash: entry.entry_hash(),
+        };
+        let initial = |witness: &Witness| {
+            let grant = &witness.grant;
+            grant.sender == skeleton.author_id
+                && grant.recipient == recipient
+                && grant.epoch == skeleton.epoch
+                && skeleton.seq.checked_add(1) == Some(grant.grant.seq)
+                && reference.hash == grant.previous
+                && witness
+                    .controls
+                    .iter()
+                    .any(|(at, kind)| at == &reference && *kind == SignedEntryKind::KeyPackage)
+        };
+        let witness = match self.operation(entry, now)? {
+            Some(witness) => witness,
+            None => {
+                // A matching stored reference is discovery only. Retry only while its
+                // witness is not live; a live witness's context/return-cut refusal must
+                // release the ordinary route rather than park it on every publication.
+                if self.witness(&skeleton.author_id, now)?.is_none()
+                    && Witness::load(self, &skeleton.author_id)?
+                        .as_ref()
+                        .is_some_and(initial)
+                {
+                    return Err(Error::Profile(governance::REFRESHING));
+                }
+                return Ok(None);
+            }
+        };
+        if !initial(&witness) {
+            return Ok(None);
+        }
+        let Some(payload) = entry.payload.as_deref() else {
+            return Ok(None);
+        };
+        if skeleton.payload_len != payload.len() as u64 || skeleton.payload_hash != sha256(payload)
+        {
+            return Ok(None);
+        }
+        let Ok(package) = crate::node::keypackage::KeyPackage::from_wire(payload) else {
+            return Ok(None);
+        };
+        if !package.opens() || package.recipient != recipient {
+            return Ok(None);
+        }
+        Ok(Some(CurrentInitialPackage {
+            source: Box::new(CurrentKeySource {
+                grant: witness.grant,
+                reference,
+                body,
+            }),
+            package,
+        }))
     }
 
     pub(crate) fn current_body(&self, entry: &Entry, now: Ms) -> Result<Option<Grant>> {
@@ -2593,21 +2836,12 @@ impl Read<'_> {
         let Some(v2) = &s.v2 else {
             return Ok(None);
         };
-        let Some(payload) = entry.payload.as_deref() else {
+        if entry.payload.is_none() {
             return Ok(None);
-        };
+        }
         match v2.kind {
             SignedEntryKind::Content => {
-                let Ok(message) = crate::group::GroupMessage::from_wire(payload) else {
-                    return Ok(None);
-                };
-                let h = &message.header;
-                if h.channel_id != *self.channel()
-                    || h.epoch != g.epoch
-                    || h.author_id != g.sender
-                    || h.chain_id != g.generation
-                    || (h.chain_id, h.iteration) < (g.floor.0, u64::from(g.floor.1))
-                {
+                if !self.current_chat_body(entry, &g) {
                     return Ok(None);
                 }
             }

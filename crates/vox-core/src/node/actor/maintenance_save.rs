@@ -823,6 +823,7 @@ impl Node {
             Continuation::Leave(next) => next.take_authored_wait(),
             _ => None,
         };
+        let current_package = matches!(&work, Work::Packages(work) if work.is_current());
         let own_trust = matches!(&continuation, Continuation::Governance(next) if next.is_trust());
         let cancellation = leave_work.then(|| watch::channel(false));
         let mut leave_cancelled = cancellation.as_ref().map(|(_, changed)| changed.clone());
@@ -946,9 +947,12 @@ impl Node {
                 // stands aside (`history_stream::source`); and they wait for an unfinished
                 // history publication to end, whose own step goes on meanwhile, rather than
                 // being refused by it. So does every step of a room's part of this node's own trust
-                // change, the governance projection it refreshes among them.
+                // change, the governance projection it refreshes among them. A current initial
+                // key uses this same priority to finish an older sparse publication first; its
+                // continuation retains the registration between Open and Install.
                 let mut waiting = original_waiting.or_else(|| {
                     (own_trust
+                        || current_package
                         || matches!(
                             &work,
                             Work::Trust(_)
@@ -1375,6 +1379,16 @@ impl Node {
                 }
                 Continuation::Metadata(next) => {
                     metadata_save::retire_detached(room, result, next, pending.reply).await
+                }
+                Continuation::Packages(next) if next.is_current() => {
+                    self.reject_owned_packages(
+                        room,
+                        result
+                            .err()
+                            .unwrap_or(Error::Profile("room changed before key installation")),
+                        next,
+                        pending.reply,
+                    );
                 }
                 _ => {
                     if let Some(reply) = pending.reply {
