@@ -7,7 +7,9 @@ use crate::governance::authority_cut::{
     Boundary, Conflicts, IndependentAuthority, Purpose, Verification, VerifiedAuthority,
 };
 use crate::governance::authority_value::Membership;
-use crate::governance::sender_statement::SealedSenderArtifact;
+use crate::governance::sender_statement::{
+    OriginalSenderEvidence, SealedSenderArtifact, SenderStatement,
+};
 use crate::log::history::{
     ConsistencyVerifier, ConsistentPrefix, HistoryStep, SignedHead, WorkBudget,
 };
@@ -764,16 +766,18 @@ impl Admission {
                 "room evidence inputs moved during verification",
             ));
         }
-        // Only identical typed Sender state permits a cache-envelope tie. Neither
-        // signed time nor manifest identity orders branches or grants permission.
-        let retain_current = equal_sender
-            && current
-                .as_ref()
-                .zip(previous)
-                .is_some_and(|(held, held_id)| {
-                    held.binding == binding
-                        && (manifest.created_ms, id) <= (held.manifest.created_ms, held_id)
-                });
+        // A proven stale authority basis never replaces the retained Sender state.
+        // Only identical typed state permits a cache-envelope tie; neither signed
+        // time nor manifest identity orders branches or grants permission.
+        let retain_current = matches!(&proof, Checked::KeepPrior)
+            || (equal_sender
+                && current
+                    .as_ref()
+                    .zip(previous)
+                    .is_some_and(|(held, held_id)| {
+                        held.binding == binding
+                            && (manifest.created_ms, id) <= (held.manifest.created_ms, held_id)
+                    }));
         let _policy = self
             .local
             .authority
@@ -1139,6 +1143,64 @@ impl Admission {
         Err(Error::Profile("Pending: branch verification incomplete"))
     }
 
+    /// A replay can name older administrative prefixes without changing any
+    /// sender-owned state. Prove that narrow case before discarding only its copy.
+    fn stale_sender_basis(
+        &self,
+        incoming: &OriginalSenderEvidence,
+        retained: &OriginalSenderEvidence,
+    ) -> Result<bool> {
+        let new = incoming.statement();
+        let old = retained.statement();
+        if !same_sender_state(new, old) || new.authority.len() != old.authority.len() {
+            return Ok(false);
+        }
+        let mut decreased = false;
+        for (new, old) in new.authority.iter().zip(&old.authority) {
+            if new.head.binding != old.head.binding
+                || new.head.root.leaves > old.head.root.leaves
+                || (new.head.root.leaves == old.head.root.leaves && new != old)
+            {
+                return Ok(false);
+            }
+            decreased |= new != old;
+        }
+        if !decreased {
+            return Ok(false);
+        }
+
+        let unproven = || Error::Profile("Pending: stale sender authority prefix is unproven");
+        for (new, old) in new.authority.iter().zip(&old.authority) {
+            if self
+                .room
+                .blocking_lock()
+                .history_author_frozen(&old.head.binding.author)
+            {
+                return Ok(false);
+            }
+            if new == old {
+                continue;
+            }
+            let head = retained
+                .artifact()
+                .evidence
+                .heads
+                .get(&old.head.id())
+                .ok_or_else(unproven)?;
+            if !Self::has_branch(retained.branches(), new, head)
+                && !self.both_accepted(new, head)?
+            {
+                match self.branch_with_sources(new, head, Some(&retained.artifact().evidence)) {
+                    Ok(_) => {}
+                    Err(Error::MalformedBundle("consistency root mismatch")) => return Ok(false),
+                    Err(Error::Profile(_) | Error::StreamRefused(_)) => return Err(unproven()),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn sender(
         &self,
         bytes: &[u8],
@@ -1182,6 +1244,9 @@ impl Admission {
             let earlier = old.statement();
             if earlier.head == statement.head {
                 if earlier != statement {
+                    if self.stale_sender_basis(&original, &old)? {
+                        return Ok(Checked::KeepPrior);
+                    }
                     return self.invalidate(subject, old_id);
                 }
                 *equal_sender = true;
@@ -1244,8 +1309,59 @@ impl Admission {
     }
 }
 
+/// Exhaustive borrowed comparison: administrative coordinates are the only
+/// excluded field, not sender controls, incarnation, key boundaries or Session state.
+fn same_sender_state(left: &SenderStatement, right: &SenderStatement) -> bool {
+    let SenderStatement {
+        room,
+        epoch,
+        sender,
+        recipient,
+        authority: _,
+        head,
+        predecessor,
+        sender_incarnation,
+        recipient_incarnation,
+        value,
+    } = left;
+    let SenderStatement {
+        room: other_room,
+        epoch: other_epoch,
+        sender: other_sender,
+        recipient: other_recipient,
+        authority: _,
+        head: other_head,
+        predecessor: other_predecessor,
+        sender_incarnation: other_sender_incarnation,
+        recipient_incarnation: other_recipient_incarnation,
+        value: other_value,
+    } = right;
+    (
+        room,
+        epoch,
+        sender,
+        recipient,
+        head,
+        predecessor,
+        sender_incarnation,
+        recipient_incarnation,
+        value,
+    ) == (
+        other_room,
+        other_epoch,
+        other_sender,
+        other_recipient,
+        other_head,
+        other_predecessor,
+        other_sender_incarnation,
+        other_recipient_incarnation,
+        other_value,
+    )
+}
+
 enum Checked {
     Opaque,
+    KeepPrior,
     Portable(VerifiedAuthority),
     Full(IndependentAuthority),
     Sender {
@@ -1258,7 +1374,7 @@ enum Checked {
 impl Checked {
     fn still_current(&self, room: &ChannelState, store: &Store, now: Ms) -> Result<bool> {
         match self {
-            Self::Opaque => Ok(true),
+            Self::Opaque | Self::KeepPrior => Ok(true),
             Self::Portable(authority) => {
                 for boundary in &authority.statement().boundaries {
                     let author = &boundary.head.binding.author;
