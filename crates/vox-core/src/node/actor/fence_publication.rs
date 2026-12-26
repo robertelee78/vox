@@ -364,43 +364,59 @@ impl Inputs {
         now: crate::time::Ms,
         token: &VerifiedAuthority,
     ) -> crate::error::Result<()> {
-        match self {
-            Self::Authority(expected) => {
-                room.sender_verified_authority_current(store, token, now)?;
-                if room.authority_publication_revision(store, now)? != *expected {
-                    return Err(Error::Profile(
-                        "Pending: authority inputs changed before publication",
-                    ));
+        let result = (|| {
+            match self {
+                Self::Authority(expected) => {
+                    room.sender_verified_authority_current(store, token, now)?;
+                    if room.authority_publication_revision(store, now)? != *expected {
+                        return Err(Error::Profile(
+                            "Pending: authority inputs changed before publication",
+                        ));
+                    }
+                }
+                Self::Selection { revision, digest } => {
+                    let source = room.fence_manifest(store, Subject::Authority(room.me()))?;
+                    if !room.authority_publication_signer(store, now)?
+                        || room.authority_publication_revision(store, now)? != *revision
+                        || !source.is_some_and(|m| m.revision == *revision && m.digest == *digest)
+                    {
+                        return Err(Error::Profile("Pending: recipient proof source changed"));
+                    }
+                }
+                Self::Sender {
+                    build,
+                    recipient,
+                    prekey,
+                } => {
+                    if !room.sender_evidence_current(store, build, now)? {
+                        return Err(Error::Profile(
+                            "Pending: sender inputs changed before publication",
+                        ));
+                    }
+                    let current = work.bundle(token.statement().epoch, *recipient)?;
+                    if sha256_concat(&[&current.signed_prekey.canonical_body()]) != *prekey {
+                        return Err(Error::Profile(
+                            "Pending: recipient signed prekey rotated before publication",
+                        ));
+                    }
                 }
             }
-            Self::Selection { revision, digest } => {
-                let source = room.fence_manifest(store, Subject::Authority(room.me()))?;
-                if !room.authority_publication_signer(store, now)?
-                    || room.authority_publication_revision(store, now)? != *revision
-                    || !source.is_some_and(|m| m.revision == *revision && m.digest == *digest)
-                {
-                    return Err(Error::Profile("Pending: recipient proof source changed"));
-                }
-            }
-            Self::Sender {
-                build,
-                recipient,
-                prekey,
-            } => {
-                if !room.sender_evidence_current(store, build, now)? {
-                    return Err(Error::Profile(
-                        "Pending: sender inputs changed before publication",
-                    ));
-                }
-                let current = work.bundle(token.statement().epoch, *recipient)?;
-                if sha256_concat(&[&current.signed_prekey.canonical_body()]) != *prekey {
-                    return Err(Error::Profile(
-                        "Pending: recipient signed prekey rotated before publication",
-                    ));
-                }
+            Ok(())
+        })();
+        if matches!(
+            &result,
+            Err(Error::Profile(
+                "Pending: verified authority needs the current issuer interval"
+            ))
+        ) {
+            // The artifact can become stale after its exact-head signing check, during
+            // verification or page publication. Refuse it unchanged, but retain the same
+            // recapture edge as a head move observed while building the artifact.
+            if let Ok(head) = room.sender_verified_authority_head_change(store, token, now) {
+                Work::note_head_change(&work.moved_head, head);
             }
         }
-        Ok(())
+        result
     }
 }
 
@@ -1529,10 +1545,24 @@ impl Work {
             };
             let produced = loop {
                 let signer = Arc::clone(&self.signer);
+                let token = Arc::clone(&verified);
+                let moved_head = Arc::clone(&self.moved_head);
                 let step = self
                     .signing_turn(move |room, store, now| {
                         let result =
                             room.advance_sender_evidence(store, &mut build, signer.as_ref(), now);
+                        if matches!(
+                            &result,
+                            Err(Error::Profile(
+                                "Pending: verified authority needs the current issuer interval"
+                            ))
+                        ) {
+                            if let Ok(head) =
+                                room.sender_verified_authority_head_change(store, &token, now)
+                            {
+                                Self::note_head_change(&moved_head, head);
+                            }
+                        }
                         Ok((build, result))
                     })
                     .await?;
