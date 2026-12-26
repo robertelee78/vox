@@ -2,8 +2,24 @@
 //! an offline signer is required. The publisher owns the shared archive credit.
 
 use super::*;
+use crate::node::channel::current::Adoption;
 use crate::node::channel::{AuthorityPublication, RoomLock};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Mutex;
+
+enum PreparedAdoption {
+    Done(bool),
+    Proof(Box<Adoption>),
+}
+
+enum AdoptionWrite {
+    Done(bool),
+    Wait {
+        proof: Box<Adoption>,
+        released: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+    },
+}
 
 struct Sweep {
     serving: Arc<Serving>,
@@ -198,7 +214,7 @@ pub(in crate::node::actor) async fn refresh(
 }
 
 impl Sweep {
-    fn adopt_one(&self, author: Digest32, reopening: bool) -> Result<bool> {
+    fn prepare_adoption(&self, author: Digest32, reopening: bool) -> Result<PreparedAdoption> {
         let now = Ms((self.local.evidence.clock)());
         let subject = Subject::Sender {
             sender: author,
@@ -216,28 +232,28 @@ impl Sweep {
                 || !self.local.evidence.reads(&author)
                 || !eligible(&room, &self.store, &author)?
             {
-                return Ok(false);
+                return Ok(PreparedAdoption::Done(false));
             }
             if room.current_read(&self.store, &author, now)?.is_some() {
                 if reopening {
                     room.current_packages_changed(&self.store, &author)?;
                 }
-                return Ok(reopening);
+                return Ok(PreparedAdoption::Done(reopening));
             }
             let Some(hold) = room.fence_summary(&self.store, subject)? else {
-                return Ok(false);
+                return Ok(PreparedAdoption::Done(false));
             };
             if hold.binding != self.binding {
-                return Ok(false);
+                return Ok(PreparedAdoption::Done(false));
             }
             let read = room.history_read(&self.store)?;
             let Some(head) = room.history_head(&self.store, &author)? else {
-                return Ok(false);
+                return Ok(PreparedAdoption::Done(false));
             };
             if read.control_sources_complete(&head.id(), head.root.leaves)?
                 && read.control_effects_complete(&head.id(), head.root.leaves)?
             {
-                return Ok(false);
+                return Ok(PreparedAdoption::Done(false));
             }
             // Keep an already functioning, fully caught-up participant on
             // the ordinary path for a short extension. A first missing grant
@@ -252,17 +268,21 @@ impl Sweep {
                     && read.parked_before(&author)?.is_none()
                     && read.service_deadline_active()?.is_none()
                 {
-                    return Ok(false);
+                    return Ok(PreparedAdoption::Done(false));
                 }
             }
             room.fence_load(&self.store, subject)?.ok_or_else(refused)?
         };
-        let proof = verify::for_adoption(
+        verify::for_adoption(
             Arc::clone(&self.local),
             Arc::clone(&self.room),
             Arc::clone(&self.store),
             evidence,
-        )?;
+        )
+        .map(|proof| PreparedAdoption::Proof(Box::new(proof)))
+    }
+
+    fn write_adoption(&self, author: Digest32, proof: Box<Adoption>) -> Result<AdoptionWrite> {
         let _lease = self
             .local
             .secret_work
@@ -281,12 +301,47 @@ impl Sweep {
         if !self.local.evidence.reads(&author) {
             return Err(refused());
         }
-        if !room.adopt_current(&self.store, proof, Ms((self.local.evidence.clock)()))? {
-            return Ok(false);
+        if room.history_publication_busy(&self.store)? {
+            // Subscribe before releasing the room; the proof stays untouched while
+            // the existing owner brings the directory back to idle.
+            return Ok(AdoptionWrite::Wait {
+                proof,
+                released: room.history_publication_wake(),
+            });
+        }
+        if !room.adopt_current(&self.store, *proof, Ms((self.local.evidence.clock)()))? {
+            return Ok(AdoptionWrite::Done(false));
         }
         match room.current_packages_changed(&self.store, &author) {
-            Ok(()) | Err(Error::SizeLimitExceeded(_)) => Ok(true),
+            Ok(()) | Err(Error::SizeLimitExceeded(_)) => Ok(AdoptionWrite::Done(true)),
             Err(error) => Err(error),
+        }
+    }
+
+    async fn finish_adoption(
+        self: &Arc<Self>,
+        author: Digest32,
+        mut proof: Box<Adoption>,
+    ) -> Result<Result<bool>> {
+        // Verification is complete before this local writer registers. New served
+        // writes yield, while the existing publication's completion remains runnable.
+        let _waiting = self.room.lock().await.authored_save_waiting();
+        loop {
+            let worker = Arc::clone(self);
+            let step = tokio::task::spawn_blocking(move || worker.write_adoption(author, proof))
+                .await
+                .map_err(|_| Error::Profile("current read worker stopped"))?;
+            match step {
+                Ok(AdoptionWrite::Done(installed)) => return Ok(Ok(installed)),
+                Err(error) => return Ok(Err(error)),
+                Ok(AdoptionWrite::Wait {
+                    proof: pending,
+                    released,
+                }) => {
+                    proof = pending;
+                    released.await;
+                }
+            }
         }
     }
 
@@ -315,10 +370,17 @@ impl Sweep {
             }
             let result = loop {
                 let worker = Arc::clone(self);
-                let result =
-                    tokio::task::spawn_blocking(move || worker.adopt_one(author, reopening))
+                let prepared =
+                    tokio::task::spawn_blocking(move || worker.prepare_adoption(author, reopening))
                         .await
                         .map_err(|_| Error::Profile("current read worker stopped"))?;
+                let result = match prepared {
+                    Ok(PreparedAdoption::Done(installed)) => Ok(installed),
+                    Ok(PreparedAdoption::Proof(proof)) => {
+                        self.finish_adoption(author, proof).await?
+                    }
+                    Err(error) => Err(error),
+                };
                 if !matches!(
                     result,
                     Err(Error::Profile(
