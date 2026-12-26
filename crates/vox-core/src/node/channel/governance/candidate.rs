@@ -923,7 +923,7 @@ pub(crate) fn consistency_with_sources(
 }
 
 #[cfg(feature = "authority-candidate")]
-fn missing_original_range(error: &Error) -> bool {
+pub(crate) fn missing_original_range(error: &Error) -> bool {
     matches!(
         error,
         Error::Profile(

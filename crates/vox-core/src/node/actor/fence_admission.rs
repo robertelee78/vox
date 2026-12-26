@@ -22,6 +22,7 @@ pub(super) struct Local {
     ring: Option<Arc<tokio::sync::Mutex<PrekeyRing>>>,
     clock: Clock,
     events: tokio::sync::mpsc::Sender<NetEvent>,
+    frontier: Arc<history_stream::pull::Frontier>,
     view: tokio::sync::watch::Receiver<NodeView>,
     cache: std::collections::BTreeMap<
         Digest32,
@@ -35,6 +36,7 @@ impl Local {
             ring: node.prekeys.clone(),
             clock: Arc::clone(&node.clock),
             events: node.net_tx.clone(),
+            frontier: Arc::clone(&node.history_frontier),
             view: node.view_tx.subscribe(),
             cache: node.fence_authority_cache(),
         }

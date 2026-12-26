@@ -2333,6 +2333,22 @@ impl Frontier {
         self.changed.send_modify(|at| *at = at.wrapping_add(1));
     }
 
+    /// Prioritize the existing promotion ask when adoption lacks a newer head's branch.
+    /// This scheduling need proves nothing and has the same lifetime as ordinary needs.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn adoption_head_needed(&self, room: Digest32, author: Digest32, size: u64) {
+        let mut inner = lock(&self.inner);
+        let needs = inner.needs.entry(room).or_default();
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            needs.entry(Need::Head { author, size })
+        {
+            slot.insert(None);
+            inner.views.remove(&room);
+            drop(inner);
+            self.change();
+        }
+    }
+
     /// Reconsider parked admissions when independently verified current-access evidence changes.
     /// This does not meet a need or publish a receipt; shed entries become owed again.
     #[cfg(feature = "authority-candidate")]

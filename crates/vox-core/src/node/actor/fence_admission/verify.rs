@@ -561,7 +561,16 @@ impl Admission {
                 .get(&boundary.head.id())
                 .ok_or_else(refused)?;
             if !Self::has_branch(receipts, &prefix, later) {
-                self.branch_with_sources(&prefix, later, Some(artifact))?;
+                if let Err(error) = self.branch_with_sources(&prefix, later, Some(artifact)) {
+                    if candidate::missing_original_range(&error) {
+                        self.local.evidence.frontier.adoption_head_needed(
+                            self.id,
+                            boundary.head.binding.author,
+                            current.root.leaves,
+                        );
+                    }
+                    return Err(error);
+                }
             }
             Vec::new()
         };
