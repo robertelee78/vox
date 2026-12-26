@@ -115,6 +115,9 @@ pub(crate) struct Flow {
     live_context: Option<Arc<Context>>,
     control_context: Arc<Context>,
     initialized: bool,
+    /// Position in the capped existing authority-debt index for this room-open pass.
+    #[cfg(feature = "authority-candidate")]
+    recovery_after: Option<[u8; 64]>,
     /// An admission flow (design simple-sync §3): the node's frontier, whose room ready set it
     /// takes its roots from one at a time. Such a flow fetches nothing: a need ends its root.
     frontier: Option<Arc<super::pull::Frontier>>,
@@ -212,6 +215,8 @@ impl Flow {
             live_context: Some(live),
             control_context: control,
             initialized: false,
+            #[cfg(feature = "authority-candidate")]
+            recovery_after: None,
             frontier: Some(frontier),
             record: Some(record),
             admit_root: None,
@@ -650,10 +655,21 @@ impl Flow {
     pub(crate) fn done(&self) -> bool {
         self.tasks.is_empty()
             && self.replay.is_none()
-            && self
-                .frontier
-                .as_ref()
-                .is_none_or(|frontier| !frontier.has_ready(self.room))
+            && self.frontier.as_ref().is_none_or(|frontier| {
+                !frontier.has_ready(self.room) && {
+                    #[cfg(feature = "authority-candidate")]
+                    {
+                        !self
+                            .record
+                            .as_ref()
+                            .is_some_and(|record| frontier.has_local_recovery(self.room, record))
+                    }
+                    #[cfg(not(feature = "authority-candidate"))]
+                    {
+                        true
+                    }
+                }
+            })
     }
 
     /// The exact request whose sparse publication is between Begin and Cleanup in the next
@@ -944,6 +960,17 @@ impl Flow {
         fence: Arc<Fence>,
         deadline: tokio::time::Instant,
     ) -> Receiver {
+        // Recovered old Content must not consume the live ratchet's replay result as an
+        // unreadable terminal effect. The root carries this mode through needs and give-back:
+        // decrypt_history reuses skipped keys or the existing authenticated retention floor,
+        // and an unsuccessful historical decrypt remains Unavailable, not Applied.
+        #[cfg(feature = "authority-candidate")]
+        let historical = self
+            .admit_root
+            .as_ref()
+            .is_some_and(|(held, _)| held.historical);
+        #[cfg(not(feature = "authority-candidate"))]
+        let historical = false;
         let receiver = Receiver::new(
             self.shared.clone(),
             store,
@@ -953,7 +980,7 @@ impl Flow {
             self.node,
             self.received.clone(),
             None,
-            false,
+            historical,
             // The admission's root carries the live package body debt an explicit Body
             // answer fills (`pull::Ready::key_body`): its typed refill checks it again.
             self.admit_root.as_ref().and_then(|(held, _)| held.key_body),
@@ -1168,6 +1195,85 @@ impl Flow {
         Ok(())
     }
 
+    /// Only idle local admission slices visit the capped durable index. No network, archive
+    /// intent or new receipt is created: a held source resumes the ordinary native effect.
+    #[cfg(feature = "authority-candidate")]
+    async fn recover_local_content(&mut self, source: &Source, job: &Job) -> Result<()> {
+        let (Some(frontier), Some(record)) = (self.frontier.clone(), self.record.clone()) else {
+            return Ok(());
+        };
+        if !frontier.has_local_recovery(self.room, &record) {
+            return Ok(());
+        }
+        let after = self.recovery_after;
+        let node = self.node;
+        let page = source
+            .read(job, 64 * 1024, move |channel, store| {
+                Ok(Some(
+                    channel
+                        .history_read(store)?
+                        .local_content_recovery(node, after)?,
+                ))
+            })
+            .await?;
+        let Lookup::Found(page) = page else {
+            self.waiting = true;
+            return Ok(());
+        };
+        let page = page.value;
+        let Some((head, header)) = page.candidate else {
+            self.recovery_after = page.after;
+            if page.done {
+                frontier.finish_local_recovery(self.room, &record);
+            }
+            return Ok(());
+        };
+        let author = header.skeleton.author_id;
+        let hash = header.entry_hash();
+        let wire = header.skeleton.payload_len as usize + crate::log::history::MAX_HEADER_BYTES + 9;
+        // history_entry decodes one sealed wire and returns one body; its working copies
+        // remain under the existing record lane until the assembly owns the returned entry.
+        let envelope = 5 * wire + 64 * 1024;
+        let body = source
+            .read(job, envelope, move |channel, store| {
+                use crate::node::channel::ServedRoom;
+                if channel.history_author_frozen(&author) {
+                    return Ok(None);
+                }
+                let read = channel.history_read(store)?;
+                if read.history_effect_finished(&hash)? {
+                    return Ok(None);
+                }
+                let Some(signed) = read.history_head(&head)? else {
+                    return Ok(None);
+                };
+                if !read.history_head_committed(&head, signed.binding)? {
+                    return Ok(None);
+                }
+                Ok(read
+                    .history_entry(&hash)?
+                    .filter(|entry| entry.payload.is_some()))
+            })
+            .await?;
+        match body {
+            Lookup::Found(body) => {
+                match frontier.hand_local_recovery(self.room, node, head, body.value) {
+                    super::pull::LocalRecoveryHand::Queued
+                    | super::pull::LocalRecoveryHand::Owned => self.recovery_after = page.after,
+                    super::pull::LocalRecoveryHand::Live => {}
+                    super::pull::LocalRecoveryHand::Pressure(wake) => {
+                        self.slot_wait = Some(wake);
+                        self.waiting = true;
+                    }
+                }
+            }
+            // Missing bodies and now-ineligible sources stay durably owed for the next open.
+            Lookup::Missing => self.recovery_after = page.after,
+            Lookup::Busy => self.waiting = true,
+        }
+        Ok(())
+    }
+
     // One bounded turn uses the same stream, job and deadline throughout.
     #[allow(clippy::too_many_arguments)]
     async fn turn_inner(
@@ -1245,6 +1351,10 @@ impl Flow {
             }
         }
         let Some(task) = self.tasks.pop() else {
+            #[cfg(feature = "authority-candidate")]
+            if !self.waiting {
+                self.recover_local_content(&source, job).await?;
+            }
             return Ok(());
         };
         self.selected_request = Some(task.request);
@@ -1483,6 +1593,22 @@ impl Flow {
                     // nothing waits for it and nothing is fetched for it: the root leaves the
                     // frontier, and the posts its held control position blocked run again.
                     if matches!(result.need, Some(LocalNeed::KeyBodyRetired)) {
+                        self.tasks.clear();
+                        self.replay = None;
+                        self.settle_root(None, None, None);
+                        return Ok(());
+                    }
+                    #[cfg(feature = "authority-candidate")]
+                    if matches!(result.need, Some(LocalNeed::StagedBody))
+                        && self.admit_root.as_ref().is_some_and(|(ready, _)| {
+                            ready.historical
+                                && matches!(&step, LocalStep::Entry { head, seq, .. }
+                                    if *head == ready.head && *seq == ready.entry.skeleton.seq)
+                        })
+                    {
+                        // A held old body that cannot be opened is not missing from a peer.
+                        // Leave its durable Authority debt for a later reopen, without
+                        // creating a network need or claiming its effect completed.
                         self.tasks.clear();
                         self.replay = None;
                         self.settle_root(None, None, None);

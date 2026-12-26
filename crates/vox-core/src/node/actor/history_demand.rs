@@ -497,6 +497,11 @@ impl Node {
             .auto_pending
             .insert(room, self.history_demand.auto_intent);
         self.restore_public_history(room);
+        #[cfg(feature = "authority-candidate")]
+        if let Some(open) = self.serving.room(&room) {
+            self.history_frontier
+                .request_local_recovery(room, open.snapshot.clone());
+        }
     }
 
     fn wait_admitted_recovery(

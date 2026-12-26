@@ -1250,6 +1250,8 @@ impl Node {
             let (Some(shared), Some(epoch), Some(record)) =
                 (self.channels.get(&room).map(Arc::clone), epoch, record)
             else {
+                #[cfg(feature = "authority-candidate")]
+                self.history_frontier.forget_local_recovery(room);
                 continue;
             };
             // Only a lock in progress holds the secret work, and nothing starts until the unlock.

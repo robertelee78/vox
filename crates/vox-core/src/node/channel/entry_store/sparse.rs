@@ -909,6 +909,13 @@ impl ObligationKind {
     }
 }
 
+#[cfg(feature = "authority-candidate")]
+pub(crate) struct LocalContentRecovery {
+    pub after: Option<[u8; 64]>,
+    pub done: bool,
+    pub candidate: Option<(Digest32, Entry)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Obligation {
     pub head: Digest32,
@@ -1927,6 +1934,107 @@ impl Read<'_> {
             .map(|id| source.sparse_record(self.sek, self.channel, id, kind.limit()))
             .transpose()
     }
+    /// One finite reopen pass over existing durable effect debt. This reads at most sixteen
+    /// scalar keys and their headers; it neither settles debt nor loads a body.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn local_content_recovery(
+        &self,
+        node: Digest32,
+        mut after: Option<[u8; 64]>,
+    ) -> Result<LocalContentRecovery> {
+        let source = self.source();
+        for _ in 0..16 {
+            let seek = match after {
+                Some(key) => match dag_facts::successor(key) {
+                    Some(next) => next,
+                    None => {
+                        return Ok(LocalContentRecovery {
+                            after,
+                            done: true,
+                            candidate: None,
+                        })
+                    }
+                },
+                None => [0; 64],
+            };
+            let Some((key, value)) = source.first(
+                self.sek,
+                self.channel,
+                self.directory.active.sparse.obligations,
+                &seek,
+                0,
+            )?
+            else {
+                return Ok(LocalContentRecovery {
+                    after,
+                    done: true,
+                    candidate: None,
+                });
+            };
+            let Value::Number(id) = value else {
+                return Err(invalid("local recovery obligation locator"));
+            };
+            let obligation = Obligation::parse(&source.sparse_record(
+                self.sek,
+                self.channel,
+                id,
+                STATE_BYTES,
+            )?)?;
+            if obligation.key()? != key {
+                return Err(invalid("local recovery obligation binding"));
+            }
+            after = Some(key);
+            if obligation.kind != ObligationKind::Authority || obligation.author == node {
+                continue;
+            }
+            if self.history_effect_finished(&obligation.object)?
+                || self
+                    .sparse_author(&obligation.author, LogScope::Public)?
+                    .is_some_and(|state| state.observed_conflict.is_some())
+            {
+                continue;
+            }
+            let Some(head) = self.history_head(&obligation.head)? else {
+                continue;
+            };
+            if head.binding.author != obligation.author
+                || head.binding.scope != LogScope::Public
+                || !self.history_head_committed(&obligation.head, head.binding)?
+            {
+                continue;
+            }
+            let Some(header) = self.history_position_header(&obligation.author, obligation.from)?
+            else {
+                continue;
+            };
+            if obligation.from != obligation.through
+                || header.entry_hash() != obligation.object
+                || header.skeleton.author_id != obligation.author
+                || header.skeleton.seq != obligation.from
+            {
+                return Err(invalid("local recovery source binding"));
+            }
+            if !header
+                .skeleton
+                .v2
+                .as_ref()
+                .is_some_and(|v2| v2.kind == crate::log::history::SignedEntryKind::Content)
+            {
+                continue;
+            }
+            return Ok(LocalContentRecovery {
+                after,
+                done: false,
+                candidate: Some((obligation.head, header)),
+            });
+        }
+        Ok(LocalContentRecovery {
+            after,
+            done: false,
+            candidate: None,
+        })
+    }
+
     /// A source may require both a semantic-effect receipt and its addressed key body.
     /// Callers reserve this small capacity before mutating local sender state.
     pub(crate) fn history_obligation_capacity(&self) -> u64 {
