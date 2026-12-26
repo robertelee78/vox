@@ -5397,19 +5397,19 @@ async fn receipt(c: &Connection) -> Result<bool> {
 /// coverage of its history; then each control that coverage enumerated and that is neither
 /// admitted nor ready, in admission or waiting, as a page of consecutive controls (one
 /// predecessor receipt leads the page). Prefer positions no live request asks. Controls of different
-/// authors then wait for one another here, in the frontier. Asked of this peer under the head
-/// [`under`] names.
+/// authors then wait for one another here, in the frontier. A live adopted cut bounds this
+/// prerequisite to the post-cut suffix for exact support and body asks alike; admission
+/// still checks every returned original. Asked under the head [`under`] names.
 fn controls_first(
     row: &HeldAuthor,
     owed: &Owed<'_>,
     author: Digest32,
     held: &PeerAuthor,
     asked: Option<&Runs>,
-    use_cut: bool,
 ) -> Option<Ask> {
     let (head, anchor) = under(held, row)?;
     let size = head.root.leaves;
-    let cut = use_cut.then(|| row.adopted_through()).flatten();
+    let cut = row.adopted_through();
     let covered = cut.map_or_else(
         || row.controls_covered(),
         |cut| row.suffix_covered().unwrap_or(cut).max(cut),
@@ -5736,7 +5736,8 @@ fn choose(
             let Some(held) = held else {
                 continue;
             };
-            // What stands before the author's posts is asked before any position of them.
+            // Post-cut controls still precede an exact support ask. A live adopted cut
+            // must not make that point receipt wait for the superseded control prefix.
             if controls.is_none() {
                 let before = row.and_then(|row| {
                     controls_first(
@@ -5745,7 +5746,6 @@ fn choose(
                         author,
                         held,
                         view.asked.get(&author),
-                        false,
                     )
                 });
                 if let Some(ask) = before {
@@ -5838,7 +5838,6 @@ fn choose(
                 author,
                 held,
                 view.asked.get(&author),
-                true,
             );
             if let Some(ask) = before.and_then(|ask| pass(prefer, ask)) {
                 return Some(ask);

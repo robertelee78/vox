@@ -403,6 +403,11 @@ impl HeldHistory {
         self.authors.get(author).map(|row| &**row)
     }
 
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn authors(&self) -> impl Iterator<Item = &Digest32> {
+        self.authors.keys()
+    }
+
     /// Every page of every author's Have.
     pub(crate) fn haves(&self) -> impl Iterator<Item = &AuthorHave> {
         self.authors
