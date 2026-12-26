@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use crate::error::{Error, Result};
 use crate::hash::Digest32;
 use crate::log::entry::Entry;
-use crate::log::history::{SignedEntryKind, SignedHead};
+use crate::log::history::{SignedEntryKind, SignedHead, MAX_PAGE_ENTRIES};
 use crate::node::channel::held_history::{self, HeldAuthor, HeldHistory, Runs};
 use crate::node::channel::history::PendingHistoryRead;
 use crate::node::channel::{
@@ -35,15 +35,6 @@ use crate::transport::stream_transport::Fence;
 use super::bundle::{self, Partial};
 use super::transport::{Private, Read};
 use super::{AuthorHave, Frame, Preamble, Purpose, Query, RangeWant, Status};
-
-/// Bound ordinary Entries bookkeeping under the room lock per answer, letting optional
-/// current-proof work advance between completed pages. This is not the owed live-window
-/// width or the protocol maximum. Controls intervals and Body continuations keep their
-/// independent response bounds.
-#[cfg(feature = "authority-candidate")]
-const ORDINARY_ENTRY_QUANTUM: u64 = 16;
-#[cfg(not(feature = "authority-candidate"))]
-const ORDINARY_ENTRY_QUANTUM: u64 = crate::log::history::MAX_PAGE_ENTRIES as u64;
 
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -1474,8 +1465,17 @@ impl FrontierInner {
         };
         author != current.node
             && sender.result != Some(CurrentKeyResult::OrdinaryFallback)
-            && seq == sender.seq
-            && is_package(&item.entry)
+            && ((seq == sender.seq && is_package(&item.entry))
+                || (is_post(&item.entry)
+                    && current.history.author(&author).is_some_and(|row| {
+                        !row.conflict
+                            && row.adopted_through().is_some()
+                            && seq < row.scheduling_floor()
+                    })
+                    && self
+                        .waiting
+                        .get(&(room, Wait::At(author, seq)))
+                        .is_none_or(|waiters| waiters.is_empty())))
             && item.current_parkable
             && item.key_body.is_none()
             && !item.session_source
@@ -1574,6 +1574,46 @@ impl FrontierInner {
             Some((peer, item)),
         );
         self.refresh(room, author, seq);
+    }
+
+    /// A real dependency retries only its parked target, not its author's other roots.
+    #[cfg(feature = "authority-candidate")]
+    fn retry_current_position(&mut self, room: Digest32, author: Digest32, seq: u64) {
+        let wait = Wait::Current(author);
+        let Some(kept) = self
+            .waiting
+            .get_mut(&(room, wait))
+            .and_then(|waiters| waiters.remove(&(author, seq)))
+        else {
+            return;
+        };
+        if self
+            .waiting
+            .get(&(room, wait))
+            .is_some_and(BTreeMap::is_empty)
+        {
+            self.waiting.remove(&(room, wait));
+        }
+        self.waits_for.remove(&(room, author, seq));
+        if let Some(generation) = self.wait_generation.remove(&(room, author, seq)) {
+            self.wait_generations
+                .remove(&(room, generation, author, seq));
+        }
+        match kept {
+            Some((peer, ready)) => {
+                if let Some((a, s)) = self.next_rest(room, (author, seq), wait) {
+                    self.wait(room, (author, seq), Wait::At(a, s), Some((peer, ready)));
+                } else {
+                    self.make_ready(room, peer, ready);
+                }
+            }
+            None => {
+                self.rest.remove(&(room, author, seq));
+                if self.refresh(room, author, seq) {
+                    self.release(room, Wait::At(author, seq));
+                }
+            }
+        }
     }
 
     /// The held consents whose hold is gone go back to their room's ready set; whether any did.
@@ -1906,17 +1946,26 @@ impl FrontierInner {
             if self.waits_for.get(&(room, a, s)) == Some(&Wait::Current(a))
                 && self
                     .waiting
-                    .get(&(room, Wait::At(a, s)))
-                    .is_some_and(|waiters| {
-                        waiters.values().any(|kept| {
-                            kept.as_ref()
-                                .is_none_or(|(_, root)| !self.obsolete_current_root(room, root))
-                        })
+                    .get(&(room, Wait::Current(a)))
+                    .and_then(|waiters| waiters.get(&(a, s)))
+                    .is_some_and(|kept| match kept {
+                        Some((_, root)) => !self.should_park_current(room, root),
+                        // A shed target has no kind to inspect. Keep the existing
+                        // requester rule rather than inferring its kind from a position.
+                        None => self
+                            .waiting
+                            .get(&(room, Wait::At(a, s)))
+                            .is_some_and(|waiters| {
+                                waiters.values().any(|kept| {
+                                    kept.as_ref().is_none_or(|(_, root)| {
+                                        !self.obsolete_current_root(room, root)
+                                    })
+                                })
+                            }),
                     })
             {
-                // An actual live/explicit/source-owned dependency outranks automatic
-                // parking. Queue rechecks every other root rather than acknowledging any.
-                self.release(room, Wait::Current(a));
+                // Recheck after registering the dependency, then retry just its target.
+                self.retry_current_position(room, a, s);
             }
         }
     }
@@ -5467,7 +5516,7 @@ fn controls_first(
         // request. If all positions are in flight, keep the single-position retry.
         let ceiling = end
             .min(size)
-            .min(lo.saturating_add(ORDINARY_ENTRY_QUANTUM - 1));
+            .min(lo.saturating_add(MAX_PAGE_ENTRIES as u64 - 1));
         let mut limit = owed.run_end(lo, ceiling);
         if let Some(runs) = asked {
             limit = limit.min(runs.present_from(lo).saturating_sub(1));
@@ -6048,7 +6097,7 @@ fn choose(
             // As in controls_first, older body pages can outlive the proof listing.
             // A correction withdrawing a proof withdraws its body too (AuthorHave::without).
             let pick = |seq: u64| run_of(&held.bodies, seq);
-            let span = ORDINARY_ENTRY_QUANTUM - 1;
+            let span = MAX_PAGE_ENTRIES as u64 - 1;
             for (from, to) in debts {
                 let page = if newest {
                     let mut found = None;
