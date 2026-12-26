@@ -1100,6 +1100,74 @@ impl Flow {
         Ok(what)
     }
 
+    /// Yield only an automatic pre-source root. Never cancel/reuse the Flow's contexts or
+    /// discard a source, Verify, Publish, Cleanup, refill or effect continuation.
+    #[cfg(feature = "authority-candidate")]
+    async fn park_obsolete_current_root(&mut self, store: Arc<Store>) -> Result<()> {
+        let Some(frontier) = self.frontier.clone() else {
+            return Ok(());
+        };
+        let Some((ready, false)) = self.admit_root.as_ref() else {
+            return Ok(());
+        };
+        if !frontier.should_park_current_root(self.room, ready) {
+            return Ok(());
+        }
+        let pre_source = |task: &Task| {
+            matches!(
+                task.operation,
+                Operation::LocalProof(_)
+                    | Operation::Governance
+                    | Operation::Local(LocalStep::Entry {
+                        phase: EntryPhase::Start
+                            | EntryPhase::Preflight { .. }
+                            | EntryPhase::Validate,
+                        ..
+                    })
+            )
+        };
+        if !self.tasks.iter().all(pre_source) || !self.replay.as_ref().is_none_or(pre_source) {
+            // Source-owned continuations finish through their ordinary path before a later
+            // pre-source root can park. A scheduling hint cannot retire their semantic debt.
+            return Ok(());
+        }
+        self.settle_received(Arc::clone(&store)).await?;
+        {
+            let room = self.shared.lock().await;
+            if room
+                .history_publication_request(&store)?
+                .is_some_and(|owner| self.owns_request(owner))
+            {
+                // All retained phases said pre-source; a durable publication owned by one of
+                // them contradicts that invariant. Fail into real retirement, never fake ACK.
+                return Err(Error::MalformedAtRest(
+                    "pre-source current parking still owns a history publication",
+                ));
+            }
+            if room.post_pending() || room.history_publication_busy(&store)? {
+                return Ok(());
+            }
+        }
+        let Some((ready, false)) = self.admit_root.as_ref() else {
+            return Ok(());
+        };
+        if frontier.park_current_root(self.room, ready) {
+            self.admit_root = None;
+            self.tasks.clear();
+            self.replay = None;
+            self.checked.clear();
+            self.root_also.clear();
+            self.headroom = None;
+            self.selected_request = None;
+            self.publication_wait = false;
+            self.publication_owner_wait = None;
+            self.slot_wait = None;
+            self.byte_pressure = None;
+            self.waiting = false;
+        }
+        Ok(())
+    }
+
     // One bounded turn uses the same stream, job and deadline throughout.
     #[allow(clippy::too_many_arguments)]
     async fn turn_inner(
@@ -1141,6 +1209,8 @@ impl Flow {
             self.initialized = true;
             return Ok(());
         }
+        #[cfg(feature = "authority-candidate")]
+        self.park_obsolete_current_root(Arc::clone(&store)).await?;
         if self.publication_wait {
             let owner = source.publication_owner(job).await?;
             match owner {
@@ -1330,9 +1400,18 @@ impl Flow {
                 let resumed = key.and_then(|key| self.checked.remove(&key));
                 let checked: super::admission::CheckedSlot =
                     Arc::new(std::sync::Mutex::new(resumed));
-                let mut result = receiver
+                let local = receiver
                     .local_step(job, step, &checked, crate::time::Ms(now))
-                    .await?;
+                    .await;
+                #[cfg(feature = "authority-candidate")]
+                if local.is_err() {
+                    // A failed physical callback may have committed a source before its
+                    // response failed. Real retirement, never hint parking, owns that case.
+                    if let Some((ready, _)) = self.admit_root.as_mut() {
+                        ready.source_started();
+                    }
+                }
+                let mut result = local?;
                 let kept = checked
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1341,6 +1420,22 @@ impl Flow {
                     self.keep_checked(key, kept)?;
                 }
                 self.controls_ready |= result.controls_ready;
+                #[cfg(feature = "authority-candidate")]
+                if result.next.is_some_and(|next| {
+                    !matches!(
+                        next,
+                        LocalStep::Entry {
+                            phase: EntryPhase::Start
+                                | EntryPhase::Preflight { .. }
+                                | EntryPhase::Validate,
+                            ..
+                        }
+                    )
+                }) {
+                    if let Some((ready, _)) = self.admit_root.as_mut() {
+                        ready.source_started();
+                    }
+                }
                 // The root's own stop names what else it lacks; a nested dependency's does not.
                 if let LocalStep::Entry { head, seq, .. } = step {
                     if self.admit_root.as_ref().is_some_and(|(ready, settled)| {

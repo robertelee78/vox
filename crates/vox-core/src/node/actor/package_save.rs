@@ -105,6 +105,14 @@ enum Opening {
     },
 }
 enum After {
+    #[cfg(feature = "authority-candidate")]
+    Current {
+        body: crate::node::history_stream::pull::CurrentBody,
+        replay: bool,
+        // Retained across Open/Install: an unrelated ordinary root must not win the gap
+        // between native children. The existing save worker waits out an older publication.
+        _waiting: crate::node::channel::pending_text::AuthoredWait,
+    },
     Logged {
         replay: bool,
     },
@@ -172,6 +180,16 @@ impl Continuation {
     pub(super) fn is_preparation(&self) -> bool {
         matches!(&self.after, After::Preparation(_))
     }
+    pub(super) fn is_current(&self) -> bool {
+        #[cfg(feature = "authority-candidate")]
+        {
+            matches!(&self.after, After::Current { .. })
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            false
+        }
+    }
     /// The sender and connection of the inbound key this continuation will answer, if any.
     pub(super) fn inbound_key(&self) -> Option<(Digest32, u64)> {
         match &self.after {
@@ -235,6 +253,44 @@ impl Node {
             return false;
         }
         let replay = self.key_package_rooms.remove(&room).unwrap_or(false);
+        #[cfg(feature = "authority-candidate")]
+        if self.pending_posts.is_empty() && self.room_change_allowed() {
+            if let Some(body) = self.history_frontier.take_current_key(room) {
+                if let Some(ring) = self.prekeys.as_ref().map(Arc::clone) {
+                    let waiting = instance.lock().await.authored_save_waiting();
+                    let continuation = Continuation {
+                        instance,
+                        attachment: self.delivery_epoch,
+                        lifetime,
+                        after: After::Current {
+                            body: body.clone(),
+                            replay,
+                            _waiting: waiting,
+                        },
+                        stage: Stage::Open,
+                        attempt: None,
+                    };
+                    return self
+                        .begin_pending_maintenance(
+                            room,
+                            CommonWork::Packages(Work::OpenCurrent {
+                                body,
+                                ring,
+                                trusted: self.trust.trusted(),
+                            }),
+                            maintenance_save::Continuation::Packages(continuation),
+                            reply,
+                        )
+                        .await;
+                }
+                // No local opening capability: return the real original to ordinary admission.
+                self.history_frontier.finish_current_key(
+                    room,
+                    body,
+                    crate::node::history_stream::pull::CurrentKeyResult::OrdinaryFallback,
+                );
+            }
+        }
         let continuation = Continuation {
             instance,
             attachment: self.delivery_epoch,
@@ -265,6 +321,32 @@ impl Node {
         let attached = continuation.attached(self, &room);
         let lifetime = continuation.lifetime();
         match continuation.after {
+            #[cfg(feature = "authority-candidate")]
+            After::Current { body, replay, .. } => {
+                let temporary = attached
+                    && (matches!(
+                        error,
+                        Error::Profile("room publication is busy; retry this operation")
+                    ) || matches!(fault_of(&error), Fault::GovernanceRefreshing));
+                let result = if temporary {
+                    crate::node::history_stream::pull::CurrentKeyResult::Retry
+                } else {
+                    crate::node::history_stream::pull::CurrentKeyResult::OrdinaryFallback
+                };
+                self.history_frontier.finish_current_key(room, body, result);
+                if attached {
+                    self.key_package_rooms
+                        .entry(room)
+                        .and_modify(|pending| *pending |= replay)
+                        .or_insert(replay);
+                    if matches!(fault_of(&error), Fault::GovernanceRefreshing) {
+                        self.governance_work.wake_room(room);
+                    }
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(Outcome::Failed(fault_of(&error)));
+                }
+            }
             After::Preparation(next) => self.reject_owned_preparation(room, error, *next, reply),
             After::Inbound(inbound) => {
                 let mut inbound = *inbound;
@@ -392,11 +474,18 @@ impl Node {
         reply: Reply,
     ) {
         if !continuation.attached(self, &room) {
-            if let After::Inbound(inbound) = continuation.after {
-                answer_inbound(
+            match continuation.after {
+                #[cfg(feature = "authority-candidate")]
+                After::Current { body, .. } => self.history_frontier.finish_current_key(
+                    room,
+                    body,
+                    crate::node::history_stream::pull::CurrentKeyResult::OrdinaryFallback,
+                ),
+                After::Inbound(inbound) => answer_inbound(
                     *inbound,
                     Some(Err(crate::node::pairwise_stream::KeyRefusal::NotAccepted)),
-                );
+                ),
+                _ => {}
             }
             if let Some(reply) = reply {
                 let _ = reply.send(
@@ -420,6 +509,53 @@ impl Node {
             inbound.lifetime = Some(Arc::clone(&lifetime));
         }
         let work = match (continuation.stage, saved) {
+            #[cfg(feature = "authority-candidate")]
+            (Stage::Open, CommonSaved::Packages(Saved::CurrentAvailable { source })) => {
+                let After::Current { body, replay, .. } = continuation.after else {
+                    unreachable!("current-only receiver capability continuation")
+                };
+                // Native checked an actual retained receiver and the exact live grant.
+                // No package was opened, no receiver changed, no ordinary debt was settled.
+                self.history_frontier.finish_current_key(
+                    room,
+                    body,
+                    crate::node::history_stream::pull::CurrentKeyResult::Available,
+                );
+                drop(source);
+                self.key_package_rooms
+                    .entry(room)
+                    .and_modify(|pending| *pending |= replay)
+                    .or_insert(replay);
+                if let Some(reply) = reply {
+                    let _ = reply.send(Outcome::Done);
+                }
+                self.post_save_wake.notify_one();
+                return;
+            }
+            #[cfg(feature = "authority-candidate")]
+            (Stage::Open, CommonSaved::Packages(Saved::OpenedCurrent { source, skdm })) => {
+                let Some(source) = source else {
+                    let After::Current { body, replay, .. } = continuation.after else {
+                        unreachable!("current-only opening continuation")
+                    };
+                    self.history_frontier.finish_current_key(
+                        room,
+                        body,
+                        crate::node::history_stream::pull::CurrentKeyResult::OrdinaryFallback,
+                    );
+                    self.key_package_rooms
+                        .entry(room)
+                        .and_modify(|pending| *pending |= replay)
+                        .or_insert(replay);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Outcome::Done);
+                    }
+                    self.post_save_wake.notify_one();
+                    return;
+                };
+                continuation.stage = Stage::Install;
+                CommonWork::Packages(Work::InstallCurrent { source, skdm })
+            }
             (Stage::Select, CommonSaved::Packages(Saved::Selected { progress, context })) => {
                 if progress.floor_changed {
                     // A floor changed: old automatic private debt may be runnable now, and what
@@ -477,6 +613,40 @@ impl Node {
                 })
             }
             (Stage::Install, CommonSaved::Packages(Saved::Installed(attempt))) => {
+                #[cfg(feature = "authority-candidate")]
+                if continuation.is_current() {
+                    let available = attempt.current_key_available();
+                    // Native installation queues ordinary backfill, but this initial current
+                    // turn makes the usable key available before rendering unrelated history.
+                    if attempt.accepted.is_some_and(|accepted| accepted.changed) {
+                        self.governance_work.wake_room(room);
+                    }
+                    if available {
+                        self.apply_attempt_effect(room, &attempt, None);
+                    }
+                    let After::Current { body, replay, .. } = continuation.after else {
+                        unreachable!("current-only install continuation")
+                    };
+                    self.history_frontier.finish_current_key(
+                        room,
+                        body,
+                        if available {
+                            crate::node::history_stream::pull::CurrentKeyResult::Available
+                        } else {
+                            crate::node::history_stream::pull::CurrentKeyResult::OrdinaryFallback
+                        },
+                    );
+                    self.key_package_rooms
+                        .entry(room)
+                        .and_modify(|pending| *pending |= replay)
+                        .or_insert(replay);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Outcome::Done);
+                    }
+                    self.post_save_wake.notify_one();
+                    self.publish_soon();
+                    return;
+                }
                 if attempt
                     .refusal
                     .as_ref()
@@ -616,6 +786,12 @@ impl Node {
                     }
                     After::AdoptJoin { .. } => {
                         unreachable!("non-package continuation has no key attempt")
+                    }
+                    #[cfg(feature = "authority-candidate")]
+                    After::Current { .. } => {
+                        unreachable!(
+                            "current-only installation never acknowledges a catalog cursor"
+                        )
                     }
                 }
                 return;

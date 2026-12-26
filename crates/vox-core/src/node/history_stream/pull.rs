@@ -998,6 +998,9 @@ pub(crate) struct Ready {
     pub(crate) key_body: Option<super::KeyBodyNeed>,
     #[cfg(feature = "authority-candidate")]
     pub(crate) session_source: bool,
+    /// False after any source/effect continuation was created for this root.
+    #[cfg(feature = "authority-candidate")]
+    current_parkable: bool,
     charge: Arc<Charge>,
     /// What its last admission operation checked before it stopped (JoinDesign S1), kept with
     /// it across a wait under its own charge: the copies of this entry share it, and the one
@@ -1009,6 +1012,71 @@ pub(crate) struct Ready {
     /// prevent a first validation turn. Preflight still checks the exact
     /// grant, context and parent in the current transaction.
     scheduled_cut: u64,
+}
+
+/// An original signature/inclusion-checked body. Its assembly charge follows every native
+/// handoff; this is neither an ordinary admission receipt nor authority to install a key.
+#[cfg(feature = "authority-candidate")]
+#[derive(Clone)]
+pub(crate) struct CurrentBody {
+    head: Digest32,
+    entry: Arc<Entry>,
+    charge: Arc<Charge>,
+}
+
+#[cfg(feature = "authority-candidate")]
+impl CurrentBody {
+    pub(crate) fn entry(&self) -> &Entry {
+        &self.entry
+    }
+
+    fn ready(self, cut: u64) -> Ready {
+        Ready {
+            head: self.head,
+            entry: self.entry,
+            key_body: None,
+            session_source: false,
+            current_parkable: true,
+            charge: self.charge,
+            checked: None,
+            access_generation: 0,
+            scheduled_cut: cut,
+        }
+    }
+}
+
+#[cfg(feature = "authority-candidate")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CurrentKeyResult {
+    Available,
+    OrdinaryFallback,
+    Retry,
+}
+
+#[cfg(feature = "authority-candidate")]
+struct CurrentSender {
+    seq: u64,
+    cut: u64,
+    body: Option<CurrentBody>,
+    retry: bool,
+    context_ready: bool,
+    result: Option<CurrentKeyResult>,
+}
+
+#[cfg(feature = "authority-candidate")]
+struct CurrentFlight {
+    entry: std::sync::Weak<Entry>,
+    peer: Digest32,
+    access_generation: u64,
+    valid: bool,
+}
+
+#[cfg(feature = "authority-candidate")]
+struct CurrentRoom {
+    node: Digest32,
+    history: Arc<HeldHistory>,
+    senders: BTreeMap<Digest32, CurrentSender>,
+    turn: VecDeque<Digest32>,
 }
 
 /// What admission checked of one root, kept with it while it waits in the frontier, under its
@@ -1077,6 +1145,11 @@ impl CheckedRoom {
 pub(super) type AssemblyWake = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 impl Ready {
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn source_started(&mut self) {
+        self.current_parkable = false;
+    }
+
     /// Keeps what admission checked with this entry, with its charge.
     pub(super) fn keep_checked(&mut self, kept: KeptChecked) {
         self.checked = Some(Arc::new(StdMutex::new(Some(kept))));
@@ -1274,6 +1347,9 @@ impl ReadySet {
 enum Wait {
     At(Digest32, u64),
     Need(Need),
+    /// Reversible scheduling only: the original remains unadmitted and unacknowledged.
+    #[cfg(feature = "authority-candidate")]
+    Current(Digest32),
 }
 
 type Waiters = BTreeMap<(Digest32, u64), Option<(Digest32, Ready)>>;
@@ -1354,9 +1430,128 @@ struct FrontierInner {
     said: HashMap<(Digest32, Option<(Digest32, u64)>), String>,
     /// Changes only when the room's independent current-access evidence changes.
     access_generation: HashMap<Digest32, u64>,
+    #[cfg(feature = "authority-candidate")]
+    current: HashMap<Digest32, CurrentRoom>,
+    /// Weak identity only: the native worker owns the sole charged body. A replacement
+    /// hint cannot retain a second body while that handoff is still running.
+    #[cfg(feature = "authority-candidate")]
+    current_flights: HashMap<(Digest32, Digest32), CurrentFlight>,
 }
 
 impl FrontierInner {
+    #[cfg(feature = "authority-candidate")]
+    fn obsolete_current_root(&self, room: Digest32, item: &Ready) -> bool {
+        let Some(current) = self.current.get(&room) else {
+            return false;
+        };
+        let (author, seq) = (item.entry.skeleton.author_id, item.entry.skeleton.seq);
+        let Some(sender) = current.senders.get(&author) else {
+            return false;
+        };
+        author != current.node
+            && sender.result != Some(CurrentKeyResult::OrdinaryFallback)
+            && seq == sender.seq
+            && is_package(&item.entry)
+            && item.current_parkable
+            && item.key_body.is_none()
+            && !item.session_source
+            && !current
+                .history
+                .author(&author)
+                .is_some_and(|row| row.session_sources.contains(&seq))
+            && !self.archive.values().any(|owed| {
+                owed.room == room
+                    && owed.author == author
+                    && owed.lo <= seq
+                    && seq <= owed.hi
+                    && !owed.fence.is_retired()
+            })
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn should_park_current(&self, room: Digest32, item: &Ready) -> bool {
+        if !self.obsolete_current_root(room, item) {
+            return false;
+        }
+        let position = (item.entry.skeleton.author_id, item.entry.skeleton.seq);
+        // A live ordinary dependency is stronger than the automatic-root hint. Missing
+        // copies are conservatively protected too; a scheduling cut proves no prefix.
+        !self
+            .waiting
+            .get(&(room, Wait::At(position.0, position.1)))
+            .is_some_and(|waiters| {
+                waiters.values().any(|kept| {
+                    kept.as_ref()
+                        .is_none_or(|(_, root)| !self.obsolete_current_root(room, root))
+                })
+            })
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn offer_current(&mut self, room: Digest32, item: &Ready) -> bool {
+        if item.key_body.is_some()
+            || item.session_source
+            || !is_package(&item.entry)
+            || item.entry.payload.is_none()
+        {
+            return false;
+        }
+        if self
+            .current_flights
+            .contains_key(&(room, item.entry.skeleton.author_id))
+        {
+            return false;
+        }
+        let Some(current) = self.current.get_mut(&room) else {
+            return false;
+        };
+        let Some(sender) = current.senders.get_mut(&item.entry.skeleton.author_id) else {
+            return false;
+        };
+        if sender.seq != item.entry.skeleton.seq || sender.body.is_some() || sender.result.is_some()
+        {
+            return false;
+        }
+        sender.context_ready = false;
+        sender.body = Some(CurrentBody {
+            head: item.head,
+            entry: Arc::clone(&item.entry),
+            charge: Arc::clone(&item.charge),
+        });
+        current.turn.push_back(item.entry.skeleton.author_id);
+        true
+    }
+
+    /// Remove only needs whose last actual waiter was parked. No receipt or Busy
+    /// position is declared complete by this scheduling operation.
+    #[cfg(feature = "authority-candidate")]
+    fn prune_current_needs(&mut self, room: Digest32) {
+        if let Some(needs) = self.needs.get_mut(&room) {
+            needs.retain(|need, _| {
+                self.waiting.contains_key(&(room, Wait::Need(*need)))
+                    || matches!(*need, Need::Position { author, seq }
+                        if self.waiting.contains_key(&(room, Wait::At(author, seq))))
+            });
+        }
+        self.views.remove(&room);
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn park_current(&mut self, room: Digest32, item: Ready) {
+        let (author, seq) = (item.entry.skeleton.author_id, item.entry.skeleton.seq);
+        let Some(peer) = self.admitting.remove(&(room, author, seq)) else {
+            return;
+        };
+        self.rest.remove(&(room, author, seq));
+        self.wait(
+            room,
+            (author, seq),
+            Wait::Current(author),
+            Some((peer, item)),
+        );
+        self.refresh(room, author, seq);
+    }
+
     /// The held consents whose hold is gone go back to their room's ready set; whether any did.
     #[cfg(feature = "test-knobs")]
     fn release_held_consents(&mut self) -> bool {
@@ -1605,6 +1800,11 @@ impl FrontierInner {
     /// ready set never holds a post a held control blocks.
     fn queue(&mut self, room: Digest32, item: Ready) {
         let (author, seq) = (item.entry.skeleton.author_id, item.entry.skeleton.seq);
+        #[cfg(feature = "authority-candidate")]
+        if self.should_park_current(room, &item) {
+            self.park_current(room, item);
+            return;
+        }
         let control = is_control(&item.entry);
         if control {
             let held = self.controls.entry((room, author)).or_default();
@@ -1671,6 +1871,22 @@ impl FrontierInner {
         if let Wait::At(a, s) = wait {
             if let Some(ready) = self.ready.get_mut(&room) {
                 ready.promote(a, s);
+            }
+            #[cfg(feature = "authority-candidate")]
+            if self.waits_for.get(&(room, a, s)) == Some(&Wait::Current(a))
+                && self
+                    .waiting
+                    .get(&(room, Wait::At(a, s)))
+                    .is_some_and(|waiters| {
+                        waiters.values().any(|kept| {
+                            kept.as_ref()
+                                .is_none_or(|(_, root)| !self.obsolete_current_root(room, root))
+                        })
+                    })
+            {
+                // An actual live/explicit/source-owned dependency outranks automatic
+                // parking. Queue rechecks every other root rather than acknowledging any.
+                self.release(room, Wait::Current(a));
             }
         }
     }
@@ -2039,6 +2255,11 @@ impl Frontier {
     #[cfg(feature = "authority-candidate")]
     pub(crate) fn current_access_changed(&self, room: Digest32) {
         let mut inner = lock(&self.inner);
+        if let Some(current) = inner.current.remove(&room) {
+            for author in current.senders.keys() {
+                inner.release(room, Wait::Current(*author));
+            }
+        }
         let generation = inner.access_generation.entry(room).or_default();
         *generation = generation.wrapping_add(1);
         inner.needs.remove(&room);
@@ -2048,6 +2269,399 @@ impl Frontier {
         drop(inner);
         self.handed.notify_one();
         self.change();
+    }
+
+    /// Adopt discovery hints, retaining at most one charged initial body per live sender.
+    /// Clone already-held exact bodies before parking any obsolete automatic roots.
+    #[cfg(feature = "authority-candidate")]
+    fn current_support(&self, room: Digest32, node: Digest32, history: Arc<HeldHistory>) {
+        let mut inner = lock(&self.inner);
+        inner
+            .current_flights
+            .retain(|_, flight| flight.entry.strong_count() != 0);
+        let previous = inner.current.remove(&room);
+        let mut previous = previous.unwrap_or_else(|| CurrentRoom {
+            node,
+            history: Arc::clone(&history),
+            senders: BTreeMap::new(),
+            turn: VecDeque::new(),
+        });
+        let mut changed = false;
+        let mut senders = BTreeMap::new();
+        let mut released = Vec::new();
+        for have in history.haves() {
+            let author = have.author;
+            let Some(row) = history
+                .author(&author)
+                .filter(|row| !row.conflict && author != node)
+            else {
+                continue;
+            };
+            let Some((seq, cut)) = row.current_package.zip(row.adopted_through()) else {
+                continue;
+            };
+            // A published current package already has an ordinary native source.
+            // Missing published bodies remain the typed KeyBodyNeed refill's work.
+            if row.held(seq) {
+                continue;
+            }
+            let old = previous.senders.remove(&author);
+            let sender = match old {
+                Some(mut old) if old.seq == seq => {
+                    old.cut = cut;
+                    old
+                }
+                _ => {
+                    changed = true;
+                    released.push(author);
+                    CurrentSender {
+                        seq,
+                        cut,
+                        body: None,
+                        retry: false,
+                        context_ready: false,
+                        result: None,
+                    }
+                }
+            };
+            if previous
+                .history
+                .author(&author)
+                .map(|row| &row.session_sources)
+                != Some(&row.session_sources)
+            {
+                changed = true;
+                released.push(author);
+            }
+            senders.insert(author, sender);
+        }
+        released.extend(previous.senders.keys().copied());
+        changed |= !previous.senders.is_empty();
+        previous.turn.retain(|author| {
+            senders
+                .get(author)
+                .is_some_and(|sender| sender.body.is_some())
+        });
+        inner.current.insert(
+            room,
+            CurrentRoom {
+                node,
+                history,
+                senders,
+                turn: previous.turn,
+            },
+        );
+        // Only exact initial bodies are cloned, never the historical backlog. A real
+        // rearm may find the same original still held by its ordinary waiter.
+        let exact: Vec<_> = inner.current[&room]
+            .senders
+            .iter()
+            .filter_map(|(author, sender)| {
+                if sender.body.is_some()
+                    || sender.result.is_some()
+                    || inner.current_flights.contains_key(&(room, *author))
+                {
+                    return None;
+                }
+                let ready = inner
+                    .ready
+                    .get(&room)
+                    .and_then(|ready| {
+                        ready
+                            .urgent
+                            .authors
+                            .get(author)
+                            .and_then(|entries| entries.get(&sender.seq))
+                            .or_else(|| {
+                                ready
+                                    .ordinary
+                                    .authors
+                                    .get(author)
+                                    .and_then(|entries| entries.get(&sender.seq))
+                            })
+                    })
+                    .or_else(|| {
+                        let wait = inner.waits_for.get(&(room, *author, sender.seq))?;
+                        inner
+                            .waiting
+                            .get(&(room, *wait))?
+                            .get(&(*author, sender.seq))?
+                            .as_ref()
+                            .map(|(_, ready)| ready)
+                    });
+                ready.cloned()
+            })
+            .collect();
+        let mut offered = false;
+        for ready in exact {
+            offered |= inner.offer_current(room, &ready);
+        }
+        if !changed && !offered {
+            return;
+        }
+        for author in released {
+            inner.release(room, Wait::Current(author));
+        }
+        if let Some(ready) = inner.ready.remove(&room) {
+            for item in ready.into_items() {
+                inner.queue(room, item);
+            }
+        }
+        // An obsolete root may already be waiting on a historical dependency. Move its
+        // real wait, then remove only needs no other live root still requires.
+        let inner_ref: &FrontierInner = &inner;
+        let parked: Vec<_> = inner
+            .waiting
+            .iter()
+            .filter(|((r, wait), _)| *r == room && !matches!(wait, Wait::Current(_)))
+            .flat_map(|((_, wait), waiters)| {
+                waiters.iter().filter_map(move |(position, kept)| {
+                    kept.as_ref()
+                        .filter(|(_, item)| inner_ref.should_park_current(room, item))
+                        .map(|_| (*wait, *position))
+                })
+            })
+            .collect();
+        for (wait, (author, seq)) in parked {
+            let kept = inner
+                .waiting
+                .get_mut(&(room, wait))
+                .and_then(|waiters| waiters.remove(&(author, seq)))
+                .flatten();
+            if inner
+                .waiting
+                .get(&(room, wait))
+                .is_some_and(BTreeMap::is_empty)
+            {
+                inner.waiting.remove(&(room, wait));
+            }
+            inner.waits_for.remove(&(room, author, seq));
+            if let Some(generation) = inner.wait_generation.remove(&(room, author, seq)) {
+                inner
+                    .wait_generations
+                    .remove(&(room, generation, author, seq));
+            }
+            if let Some((peer, item)) = kept {
+                inner.admitting.insert((room, author, seq), peer);
+                inner.park_current(room, item);
+            }
+        }
+        inner.prune_current_needs(room);
+        drop(inner);
+        self.handed.notify_one();
+        self.change();
+        if offered {
+            self.advanced_wake.notify_one();
+        }
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn current_context(
+        &self,
+        room: Digest32,
+        waits: &mut BTreeMap<Digest32, (Digest32, u64)>,
+        version: u64,
+    ) -> Option<(Digest32, Digest32)> {
+        let inner = lock(&self.inner);
+        let current = inner.current.get(&room)?;
+        // One scalar per live sender on this connection, never a cache of old keys.
+        // Only this peer's actual Have news rearms its unavailable context.
+        waits.retain(|author, (_, seen)| current.senders.contains_key(author) && *seen == version);
+        current.turn.iter().find_map(|author| {
+            let sender = current.senders.get(author)?;
+            if sender.context_ready {
+                return None;
+            }
+            let v2 = sender.body.as_ref()?.entry.skeleton.v2.as_ref()?;
+            (waits.get(author) != Some(&(v2.pre_context, version)))
+                .then_some((*author, v2.pre_context))
+        })
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn current_context_ready(&self, room: Digest32, author: Digest32, hash: Digest32) {
+        let mut inner = lock(&self.inner);
+        let Some(sender) = inner
+            .current
+            .get_mut(&room)
+            .and_then(|current| current.senders.get_mut(&author))
+        else {
+            return;
+        };
+        if !sender.body.as_ref().is_some_and(|body| {
+            body.entry
+                .skeleton
+                .v2
+                .as_ref()
+                .is_some_and(|v2| v2.pre_context == hash)
+        }) {
+            return;
+        }
+        sender.context_ready = true;
+        drop(inner);
+        self.advanced_wake.notify_one();
+    }
+
+    /// Only independently meaningful local events rearm a temporary Retry.
+    /// A signed-source refusal stays terminal for that exact initial package.
+    #[cfg(feature = "authority-candidate")]
+    fn rearm_current(&self, room: Digest32) {
+        let mut inner = lock(&self.inner);
+        let mut ready = false;
+        if let Some(current) = inner.current.get_mut(&room) {
+            for sender in current.senders.values_mut() {
+                sender.retry = false;
+                ready |= sender.body.is_some();
+            }
+        }
+        drop(inner);
+        if ready {
+            self.advanced_wake.notify_one();
+        }
+        self.change();
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn current_key_rooms(&self) -> Vec<Digest32> {
+        lock(&self.inner)
+            .current
+            .iter()
+            .filter_map(|(room, current)| {
+                current
+                    .senders
+                    .values()
+                    .any(|sender| sender.body.is_some() && sender.context_ready && !sender.retry)
+                    .then_some(*room)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn take_current_key(&self, room: Digest32) -> Option<CurrentBody> {
+        let mut inner = lock(&self.inner);
+        let generation = inner.access_generation.get(&room).copied().unwrap_or(0);
+        let selected = {
+            let current = inner.current.get_mut(&room)?;
+            let count = current.turn.len();
+            let mut selected = None;
+            for _ in 0..count {
+                let author = current.turn.pop_front()?;
+                let sender = current.senders.get_mut(&author)?;
+                if sender.retry || !sender.context_ready {
+                    current.turn.push_back(author);
+                    continue;
+                }
+                if let Some(body) = sender.body.take() {
+                    selected = Some((author, body));
+                    break;
+                }
+            }
+            selected
+        };
+        let (author, body) = selected?;
+        inner.current_flights.insert(
+            (room, author),
+            CurrentFlight {
+                entry: Arc::downgrade(&body.entry),
+                peer: body.charge.connection.1,
+                access_generation: generation,
+                valid: true,
+            },
+        );
+        Some(body)
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn finish_current_key(
+        &self,
+        room: Digest32,
+        body: CurrentBody,
+        result: CurrentKeyResult,
+    ) {
+        let mut inner = lock(&self.inner);
+        let author = body.entry.skeleton.author_id;
+        let Some(flight) = inner.current_flights.get(&(room, author)) else {
+            return;
+        };
+        if !flight.entry.ptr_eq(&Arc::downgrade(&body.entry)) {
+            return;
+        }
+        let valid = flight.valid
+            && flight.access_generation == inner.access_generation.get(&room).copied().unwrap_or(0);
+        inner.current_flights.remove(&(room, author));
+        let Some(current) = inner.current.get_mut(&room) else {
+            drop(inner);
+            self.change();
+            return;
+        };
+        let Some(sender) = current.senders.get_mut(&author) else {
+            drop(inner);
+            self.change();
+            return;
+        };
+        if !valid || sender.seq != body.entry.skeleton.seq {
+            drop(inner);
+            self.change();
+            return;
+        }
+        match result {
+            CurrentKeyResult::Retry => {
+                sender.body = Some(body);
+                sender.retry = true;
+                current.turn.push_back(author);
+                return;
+            }
+            CurrentKeyResult::Available => {
+                sender.result = Some(result);
+                // Scheduling places remain reversible, but success retains no old key
+                // payload cache: those original roots are fetched only if later owed.
+                if let Some(waiters) = inner.waiting.get_mut(&(room, Wait::Current(author))) {
+                    for kept in waiters.values_mut() {
+                        *kept = None;
+                    }
+                }
+            }
+            CurrentKeyResult::OrdinaryFallback => {
+                sender.result = Some(result);
+                let cut = sender.cut;
+                inner.release(room, Wait::Current(author));
+                let item = body.ready(cut);
+                let key = (room, author, item.entry.skeleton.seq);
+                if !inner.admitting.contains_key(&key) && !inner.waits_for.contains_key(&key) {
+                    let peer = item.charge.connection.1;
+                    inner.make_ready(room, peer, item);
+                }
+            }
+        }
+        drop(inner);
+        self.handed.notify_one();
+        self.change();
+    }
+
+    /// The running Flow calls this only after settling durability and proving its
+    /// retained work has not started a source/publication/effect.
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn park_current_root(&self, room: Digest32, item: &Ready) -> bool {
+        let mut inner = lock(&self.inner);
+        let offered = inner.offer_current(room, item);
+        let park = inner.should_park_current(room, item);
+        if park {
+            inner.park_current(room, item.clone());
+            inner.prune_current_needs(room);
+        }
+        drop(inner);
+        if offered {
+            self.advanced_wake.notify_one();
+        }
+        if park {
+            self.change();
+        }
+        park
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(super) fn should_park_current_root(&self, room: Digest32, item: &Ready) -> bool {
+        lock(&self.inner).should_park_current(room, item)
     }
 
     /// Mark `ask` as the one live request of connection `key` (room, peer, serial), replacing
@@ -2073,6 +2687,8 @@ impl Frontier {
     /// An admission published into `room`: marked for the actor, never waiting for it. The
     /// marks coalesce per room however many publications happen while the actor is busy.
     pub(crate) fn advanced(&self, room: Digest32, rendered: bool, governance: bool) {
+        #[cfg(feature = "authority-candidate")]
+        self.rearm_current(room);
         let mut advanced = lock(&self.advanced);
         let mark = advanced.entry(room).or_default();
         mark.0 |= rendered;
@@ -2092,8 +2708,15 @@ impl Frontier {
         let mut inner = lock(&self.inner);
         inner.archive.retain(|_, was| !was.fence.is_retired());
         inner.views.remove(&owed.room);
+        let room = owed.room;
+        let author = owed.author;
         inner.archive.insert(request, owed);
+        #[cfg(feature = "authority-candidate")]
+        inner.release(room, Wait::Current(author));
+        #[cfg(not(feature = "authority-candidate"))]
+        let _ = (room, author);
         drop(inner);
+        self.handed.notify_one();
         self.change();
     }
 
@@ -2249,6 +2872,8 @@ impl Frontier {
         }
         drop(private);
         lock(&self.inner).quiet.remove(&room);
+        #[cfg(feature = "authority-candidate")]
+        self.rearm_current(room);
         self.change();
     }
 
@@ -2259,15 +2884,32 @@ impl Frontier {
     fn hand(&self, room: Digest32, peer: Digest32, items: Vec<Ready>) -> Vec<u64> {
         let mut inner = lock(&self.inner);
         let mut taken = Vec::new();
+        #[cfg(feature = "authority-candidate")]
+        let mut current_offered = false;
+        #[cfg(not(feature = "authority-candidate"))]
+        let current_offered = false;
         for item in items {
+            #[cfg(feature = "authority-candidate")]
+            let offered = inner.offer_current(room, &item);
+            #[cfg(not(feature = "authority-candidate"))]
+            let offered = false;
+            #[cfg(feature = "authority-candidate")]
+            {
+                current_offered |= offered;
+            }
             let key = (room, item.entry.skeleton.author_id, item.entry.skeleton.seq);
             if !inner.admitting.contains_key(&key) && !inner.waits_for.contains_key(&key) {
                 taken.push(key.2);
                 inner.make_ready(room, peer, item);
+            } else if offered {
+                taken.push(key.2);
             }
         }
         drop(inner);
-        if !taken.is_empty() {
+        if current_offered {
+            self.advanced_wake.notify_one();
+        }
+        if !taken.is_empty() || current_offered {
             self.handed.notify_one();
             self.change();
         }
@@ -2838,6 +3480,32 @@ impl Frontier {
     /// the room's.
     fn forget(&self, room: Digest32, peer: Digest32) {
         let mut inner = lock(&self.inner);
+        #[cfg(feature = "authority-candidate")]
+        {
+            if let Some(current) = inner.current.get_mut(&room) {
+                for sender in current.senders.values_mut() {
+                    if sender
+                        .body
+                        .as_ref()
+                        .is_some_and(|body| body.charge.connection == (room, peer))
+                    {
+                        sender.body = None;
+                        sender.retry = false;
+                    }
+                }
+                current.turn.retain(|author| {
+                    current
+                        .senders
+                        .get(author)
+                        .is_some_and(|sender| sender.body.is_some())
+                });
+            }
+            for ((r, _), flight) in &mut inner.current_flights {
+                if *r == room && flight.peer == peer {
+                    flight.valid = false;
+                }
+            }
+        }
         for ((r, _), waiters) in &mut inner.waiting {
             if *r == room {
                 for kept in waiters.values_mut() {
@@ -3855,6 +4523,21 @@ struct Ask {
     anchor: u64,
     want: RangeWant,
     need: Option<Need>,
+    #[cfg(feature = "authority-candidate")]
+    current: bool,
+}
+
+impl Ask {
+    fn is_current(&self) -> bool {
+        #[cfg(feature = "authority-candidate")]
+        {
+            self.current
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            false
+        }
+    }
 }
 
 /// The peer's signed heads this node does not hold are observed here, as a Head answer is,
@@ -4109,6 +4792,8 @@ async fn ask(c: &Connection) -> Result<()> {
     let mut published = cell.next_publication();
     let mut frontier = c.frontier.changed.subscribe();
     let mut debt = DebtTurn::default();
+    #[cfg(feature = "authority-candidate")]
+    let mut current_context_waits = BTreeMap::new();
     // The ask this connection continues next, with the identities of the contexts it already
     // received of it (their number is `Query::Range`'s `skip`): a body's continuation, whose cut
     // the frontier keeps (`Frontier::keep_partial`), or the same ask, when its answer stopped on
@@ -4174,6 +4859,22 @@ async fn ask(c: &Connection) -> Result<()> {
             }
         }
         let history = snapshot.history().cloned().filter(|_| member);
+        #[cfg(feature = "authority-candidate")]
+        if let Some(history) = history.as_ref() {
+            c.frontier
+                .current_support(c.room, c.node, Arc::clone(history));
+        }
+        #[cfg(feature = "authority-candidate")]
+        if member && continued.is_none() {
+            match current_context(c, &mut current_context_waits).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    c.refused(error, before)?;
+                    continue;
+                }
+            }
+        }
         // A receipt owed by the peer's Have: its role-complete head of this node's feed, above
         // what this node noted it holds (ADR-028 R-6, and a leave's departure), asked once.
         if member && continued.is_none() {
@@ -4249,6 +4950,8 @@ async fn ask(c: &Connection) -> Result<()> {
                         anchor,
                         want,
                         need: None,
+                        #[cfg(feature = "authority-candidate")]
+                        current: false,
                     };
                     let mark = c.frontier.mark((c.room, c.peer, c.conn.serial()), &ask);
                     Some((ask, BTreeSet::new(), mark))
@@ -4328,6 +5031,87 @@ async fn ask(c: &Connection) -> Result<()> {
             }
         };
     }
+}
+
+/// Resolve only the checked initial header's hash-addressed pre-context. This object
+/// supplies no admitted coordinate, predecessor receipt or historical prefix.
+#[cfg(feature = "authority-candidate")]
+async fn current_context(
+    c: &Connection,
+    waits: &mut BTreeMap<Digest32, (Digest32, u64)>,
+) -> Result<bool> {
+    let version = c.holdings.version(c.room, c.peer, c.conn.serial());
+    let Some((author, hash)) = c.frontier.current_context(c.room, waits, version) else {
+        return Ok(false);
+    };
+    let result: Result<()> = async {
+        let held = c
+            .with_room(move |room, store, _| {
+                Ok(room.history_read(store)?.history_context(&hash)?.is_some())
+            })
+            .await?;
+        if !held {
+            let reply = bundle::ask(
+                &c.conn,
+                c.node,
+                c.preamble(Purpose::Live)?,
+                Query::Context(hash),
+                None,
+                Arc::clone(&c.fence),
+            )
+            .await?;
+            if reply.status != Status::Complete {
+                return Err(refusal(reply.status));
+            }
+            let context = reply
+                .answer
+                .context(&hash)
+                .ok_or(Error::MalformedBundle("current context response differs"))?;
+            let bytes = reply.answer.bytes();
+            let Some(charge) = c.frontier.assembly.charge((c.room, c.peer), bytes) else {
+                drop(reply);
+                c.assembly_room(None, || {
+                    c.frontier
+                        .assembly
+                        .has_room(crate::log::history::MAX_RESPONSE_BYTES)
+                        .then_some(())
+                })
+                .await?;
+                return Err(Error::Unreachable(
+                    "current context answer exceeded assembly room",
+                ));
+            };
+            let wire = context.to_wire()?;
+            drop(reply);
+            c.with_room(move |room, store, pin| {
+                let _charge = charge;
+                let committed = std::sync::atomic::AtomicBool::new(false);
+                let observed = std::sync::atomic::AtomicBool::new(false);
+                super::admission::stage(
+                    &PinnedHistory::new(room, pin),
+                    store,
+                    (&committed, &observed),
+                    [0; 16],
+                    [0; 32],
+                    &Query::Context(hash),
+                    super::Object::Context(&wire),
+                )?;
+                Ok(())
+            })
+            .await?;
+            c.answered(crate::node::status::RoundReason::Hint, true);
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        // A holder's unavailable context says nothing about the signed initial source.
+        // Retain its charge, but never ask this peer again on unrelated local wakes.
+        waits.insert(author, (hash, version));
+        return Err(error);
+    }
+    c.frontier.current_context_ready(c.room, author, hash);
+    Ok(true)
 }
 
 /// MP-9: ask the listing peer for one object its Have names (a fork proof, or an unresolved
@@ -4614,6 +5398,8 @@ fn controls_first(
         anchor,
         want,
         need: None,
+        #[cfg(feature = "authority-candidate")]
+        current: false,
     })
 }
 
@@ -4666,6 +5452,8 @@ fn promotion(author: Digest32, held: &PeerAuthor, row: &HeldAuthor) -> Option<As
         anchor: row.committed_size(),
         want: RangeWant::Entries { lo: size, hi: size },
         need: None,
+        #[cfg(feature = "authority-candidate")]
+        current: false,
     })
 }
 
@@ -4692,9 +5480,80 @@ fn plan<'a>(
 ) -> Option<(Ask, Marked<'a>)> {
     let _planning = lock(&c.frontier.planning);
     let view = c.frontier.view(c.room);
-    let ask = choose(snapshot, history, c, &view, authors, debt)?;
+    let ask = {
+        #[cfg(feature = "authority-candidate")]
+        {
+            current_body_ask(snapshot, history, c, authors, debt)
+                .or_else(|| choose(snapshot, history, c, &view, authors, debt))?
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        choose(snapshot, history, c, &view, authors, debt)?
+    };
     let mark = c.frontier.mark((c.room, c.peer, c.conn.serial()), &ask);
     Some((ask, mark))
+}
+
+/// Point-fetch the exact initial body before ordinary Busy, owner, needs and control-prefix
+/// scheduling. Discovery does not consume ordinary KeyBodyNeed debt or authorize native use.
+#[cfg(feature = "authority-candidate")]
+fn current_body_ask(
+    snapshot: &RoomSnapshot,
+    history: &HeldHistory,
+    c: &Connection,
+    authors: &[(Digest32, PeerAuthor)],
+    debt: &mut DebtTurn,
+) -> Option<Ask> {
+    let inner = lock(&c.frontier.inner);
+    let current = inner.current.get(&c.room)?;
+    let start = debt.last.map_or(0, |last| {
+        authors.partition_point(|(author, _)| *author <= last)
+    });
+    for (author, held) in authors[start..].iter().chain(&authors[..start]) {
+        let Some(sender) = current.senders.get(author) else {
+            continue;
+        };
+        if sender.body.is_some()
+            || inner.current_flights.contains_key(&(c.room, *author))
+            || sender.result.is_some()
+            || !snapshot.is_author(author)
+            || snapshot.is_frozen(author)
+            || !covers(&held.bodies, sender.seq, sender.seq)
+        {
+            continue;
+        }
+        let Some(row) = history.author(author) else {
+            continue;
+        };
+        // A published body debt always goes through its typed ordinary refill.
+        if row.owed_bodies().contains(sender.seq) {
+            continue;
+        }
+        if inner.asking.iter().any(|((room, _, _), (_, ask))| {
+            *room == c.room
+                && ask.author == *author
+                && matches!(ask.want, RangeWant::Body { seq, .. } if seq == sender.seq)
+        }) {
+            continue;
+        }
+        let Some((head, anchor)) =
+            under(held, row).filter(|(head, _)| sender.seq <= head.root.leaves)
+        else {
+            continue;
+        };
+        debt.last = Some(*author);
+        return Some(Ask {
+            author: *author,
+            head,
+            anchor,
+            want: RangeWant::Body {
+                seq: sender.seq,
+                offset: 0,
+            },
+            need: None,
+            current: true,
+        });
+    }
+    None
 }
 
 /// Choose one ask from the peer's last Have, the record of what this node holds and the
@@ -4875,6 +5734,8 @@ fn choose(
                 anchor,
                 want,
                 need: Some(*need),
+                #[cfg(feature = "authority-candidate")]
+                current: false,
             };
             if let Some(ask) = pass(prefer, ask) {
                 chosen = Some(ask);
@@ -4944,6 +5805,8 @@ fn choose(
                         anchor,
                         want: RangeWant::Controls { lo: first, hi: end },
                         need: None,
+                        #[cfg(feature = "authority-candidate")]
+                        current: false,
                     },
                 ) {
                     return Some(ask);
@@ -5000,37 +5863,36 @@ fn choose(
                             RangeWant::Entries { lo: seq, hi: seq }
                         },
                         need: None,
+                        #[cfg(feature = "authority-candidate")]
+                        current: false,
                     });
                 }
             }
+            let first = row.adopted_through().map_or(1, |cut| cut.saturating_add(1));
+            // Only the exact current initial package is exempt from the adopted cut.
+            // Every other historical body debt keeps its existing scheduling boundary.
             #[cfg(feature = "authority-candidate")]
             if let Some(seq) = row.current_package.filter(|seq| {
-                *seq <= size
-                    && !row.held(*seq)
+                *seq < first
+                    && *seq <= size
+                    && row.owed_bodies().contains(*seq)
                     && free(*seq) == *seq
                     && run_of(&held.bodies, *seq).is_some()
             }) {
-                let want = if row.owed_bodies().contains(seq) {
-                    RangeWant::Body { seq, offset: 0 }
-                } else {
-                    RangeWant::Entries { lo: seq, hi: seq }
+                let ask = Ask {
+                    author,
+                    head: Arc::clone(head),
+                    anchor: size,
+                    want: RangeWant::Body { seq, offset: 0 },
+                    need: None,
+                    current: false,
                 };
-                if let Some(ask) = pass(
-                    prefer,
-                    Ask {
-                        author,
-                        head: Arc::clone(head),
-                        anchor: size,
-                        want,
-                        need: None,
-                    },
-                ) {
+                if let Some(ask) = pass(prefer, ask) {
                     return Some(ask);
                 }
             }
             for (a, b) in row.owed_bodies().iter() {
                 for &(c_lo, c_hi) in &held.bodies {
-                    let first = row.adopted_through().map_or(1, |cut| cut.saturating_add(1));
                     let (lo, hi) = (a.max(c_lo).max(first), b.min(c_hi).min(size));
                     if lo > hi {
                         continue;
@@ -5045,6 +5907,8 @@ fn choose(
                         anchor: size,
                         want: RangeWant::Body { seq, offset: 0 },
                         need: None,
+                        #[cfg(feature = "authority-candidate")]
+                        current: false,
                     };
                     if let Some(ask) = pass(prefer, ask) {
                         return Some(ask);
@@ -5153,6 +6017,8 @@ fn choose(
                     anchor,
                     want: RangeWant::Entries { lo, hi },
                     need: None,
+                    #[cfg(feature = "authority-candidate")]
+                    current: false,
                 };
                 if let Some(ask) = pass(prefer, ask) {
                     // Asked: the next debt selection starts after this author, whose next page
@@ -5198,6 +6064,7 @@ async fn exchange<'a>(
     planned: Option<&HeldHistory>,
 ) -> Result<Option<(Ask, BTreeSet<Digest32>, Marked<'a>)>> {
     let preamble = c.preamble(Purpose::Live)?;
+    let current_request = ask.is_current();
     let head_id = ask.head.id();
     let query = Query::Range {
         head: head_id,
@@ -5452,7 +6319,13 @@ async fn exchange<'a>(
             handing.push((head, entry, Some(need), false));
             continue;
         }
-        // A package body asked explicitly goes only to the typed refill of its debt.
+        // A current-purpose response retains the checked original independently of ordinary
+        // ownership. A real published debt above always wins and remains a typed refill.
+        if current_request && is_package(&entry) && entry.payload.is_some() {
+            handing.push((head, entry, None, false));
+            continue;
+        }
+        // An ordinary explicit package body goes only to its published typed debt.
         if matches!(want, RangeWant::Body { .. }) && is_package(&entry) && entry.payload.is_some() {
             continue;
         }
@@ -5545,26 +6418,28 @@ async fn exchange<'a>(
         let history = snapshot.as_ref().and_then(|s| s.history());
         let ready = handing
             .into_iter()
-            .map(|(head, entry, key_body, session_source)| Ready {
-                head,
-                scheduled_cut: history
-                    .and_then(|h| h.author(&entry.skeleton.author_id))
-                    .and_then(HeldAuthor::adopted_through)
-                    .unwrap_or(0),
-                entry: Arc::new(entry),
-                key_body,
-                #[cfg(feature = "authority-candidate")]
-                session_source,
-                #[cfg(not(feature = "authority-candidate"))]
-                // Keep the tuple shape shared without adding a non-candidate field.
-                charge: {
-                    let _ = session_source;
-                    Arc::clone(&shared)
-                },
-                #[cfg(feature = "authority-candidate")]
-                charge: Arc::clone(&shared),
-                checked: None,
-                access_generation: 0,
+            .map(|(head, entry, key_body, session_source)| {
+                let row = history.and_then(|h| h.author(&entry.skeleton.author_id));
+                Ready {
+                    head,
+                    scheduled_cut: row.and_then(HeldAuthor::adopted_through).unwrap_or(0),
+                    #[cfg(feature = "authority-candidate")]
+                    current_parkable: true,
+                    entry: Arc::new(entry),
+                    key_body,
+                    #[cfg(feature = "authority-candidate")]
+                    session_source,
+                    #[cfg(not(feature = "authority-candidate"))]
+                    // Keep the tuple shape shared without adding a non-candidate field.
+                    charge: {
+                        let _ = session_source;
+                        Arc::clone(&shared)
+                    },
+                    #[cfg(feature = "authority-candidate")]
+                    charge: Arc::clone(&shared),
+                    checked: None,
+                    access_generation: 0,
+                }
             })
             .collect();
         c.frontier.hand(room, peer, ready)
@@ -5638,6 +6513,8 @@ async fn exchange<'a>(
         anchor,
         want: RangeWant::Body { seq, offset },
         need: ask.need,
+        #[cfg(feature = "authority-candidate")]
+        current: current_request,
     };
     let kept = Kept {
         partial: Some(partial),

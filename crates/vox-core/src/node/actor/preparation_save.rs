@@ -1179,6 +1179,10 @@ impl Node {
                 Stage::Remember => Some(Work::Metadata(metadata_save::Work::Remember)),
                 Stage::Ready => return Ok(true),
                 Stage::Packages => {
+                    // Current initial bodies are only offered after publication: open_room is
+                    // the sole Serving installation, and fence witness adoption requires that
+                    // published instance. Preparation therefore keeps its ordinary catalog
+                    // selection; it must not manufacture a published Current continuation.
                     #[cfg(feature = "test-knobs")]
                     if let Some(path) = held_packages_path() {
                         note_package_hold_engaged(&path);

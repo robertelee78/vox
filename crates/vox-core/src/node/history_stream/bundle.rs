@@ -50,11 +50,13 @@ pub(crate) async fn ask(
 ) -> Result<Reply> {
     use crate::transport::streams::{open_typed, StreamKind};
     query.validate()?;
-    if query.target_head() != target.as_ref().map(crate::log::history::HeadTarget::id)
-        || !matches!(
-            query,
-            Query::Range { .. } | Query::Fork(_) | Query::HeadById(_) | Query::Head(_)
-        )
+    let supported = matches!(
+        query,
+        Query::Range { .. } | Query::Fork(_) | Query::HeadById(_) | Query::Head(_)
+    );
+    #[cfg(feature = "authority-candidate")]
+    let supported = supported || matches!(query, Query::Context(_));
+    if query.target_head() != target.as_ref().map(crate::log::history::HeadTarget::id) || !supported
     {
         return Err(Error::Profile("range ask names another head"));
     }
@@ -224,6 +226,12 @@ impl Answer {
     /// already received (`pull::exchange`, `Query::Range`'s `skip`).
     pub(crate) fn context_ids(&self) -> impl Iterator<Item = &Digest32> {
         self.contexts.keys()
+    }
+
+    /// A hash-addressed context object, not evidence for any coordinate it names.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn context(&self, hash: &Digest32) -> Option<&ControlContext> {
+        self.contexts.get(hash)
     }
 
     /// Take one response frame already admitted by the request's wire credit.
