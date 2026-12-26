@@ -1010,10 +1010,6 @@ pub(crate) struct Ready {
     checked: Option<Arc<StdMutex<Option<KeptChecked>>>>,
     /// Current-access generation under which this root was taken for admission.
     access_generation: u64,
-    /// Scheduling hint only. A held control through this position need not
-    /// prevent a first validation turn. Preflight still checks the exact
-    /// grant, context and parent in the current transaction.
-    scheduled_cut: u64,
 }
 
 /// An original signature/inclusion-checked body. Its assembly charge follows every native
@@ -1032,7 +1028,7 @@ impl CurrentBody {
         &self.entry
     }
 
-    fn ready(self, cut: u64) -> Ready {
+    fn ready(self) -> Ready {
         Ready {
             head: self.head,
             entry: self.entry,
@@ -1042,7 +1038,6 @@ impl CurrentBody {
             charge: self.charge,
             checked: None,
             access_generation: 0,
-            scheduled_cut: cut,
         }
     }
 }
@@ -1058,7 +1053,6 @@ pub(crate) enum CurrentKeyResult {
 #[cfg(feature = "authority-candidate")]
 struct CurrentSender {
     seq: u64,
-    cut: u64,
     body: Option<CurrentBody>,
     retry: bool,
     context_ready: bool,
@@ -1440,6 +1434,25 @@ struct FrontierInner {
     current_flights: HashMap<(Digest32, Digest32), CurrentFlight>,
 }
 
+/// A live scheduling hint only, never authority to admit a source or skip native checks.
+/// Missing, conflicted and own-recovery rows use the ordinary queue barrier.
+fn scheduling_cut(current: Option<(Digest32, &HeldHistory)>, author: &Digest32) -> u64 {
+    #[cfg(feature = "authority-candidate")]
+    {
+        current
+            .filter(|(node, _)| node != author)
+            .and_then(|(_, history)| history.author(author))
+            .filter(|row| !row.conflict)
+            .and_then(HeldAuthor::adopted_through)
+            .unwrap_or(0)
+    }
+    #[cfg(not(feature = "authority-candidate"))]
+    {
+        let _ = (current, author);
+        0
+    }
+}
+
 impl FrontierInner {
     #[cfg(feature = "authority-candidate")]
     fn obsolete_current_root(&self, room: Digest32, item: &Ready) -> bool {
@@ -1452,8 +1465,17 @@ impl FrontierInner {
         };
         author != current.node
             && sender.result != Some(CurrentKeyResult::OrdinaryFallback)
-            && seq == sender.seq
-            && is_package(&item.entry)
+            && ((seq == sender.seq && is_package(&item.entry))
+                || (is_post(&item.entry)
+                    && current.history.author(&author).is_some_and(|row| {
+                        !row.conflict
+                            && row.adopted_through().is_some()
+                            && seq < row.scheduling_floor()
+                    })
+                    && self
+                        .waiting
+                        .get(&(room, Wait::At(author, seq)))
+                        .is_none_or(|waiters| waiters.is_empty())))
             && item.current_parkable
             && item.key_body.is_none()
             && !item.session_source
@@ -1552,6 +1574,46 @@ impl FrontierInner {
             Some((peer, item)),
         );
         self.refresh(room, author, seq);
+    }
+
+    /// A real dependency retries only its parked target, not its author's other roots.
+    #[cfg(feature = "authority-candidate")]
+    fn retry_current_position(&mut self, room: Digest32, author: Digest32, seq: u64) {
+        let wait = Wait::Current(author);
+        let Some(kept) = self
+            .waiting
+            .get_mut(&(room, wait))
+            .and_then(|waiters| waiters.remove(&(author, seq)))
+        else {
+            return;
+        };
+        if self
+            .waiting
+            .get(&(room, wait))
+            .is_some_and(BTreeMap::is_empty)
+        {
+            self.waiting.remove(&(room, wait));
+        }
+        self.waits_for.remove(&(room, author, seq));
+        if let Some(generation) = self.wait_generation.remove(&(room, author, seq)) {
+            self.wait_generations
+                .remove(&(room, generation, author, seq));
+        }
+        match kept {
+            Some((peer, ready)) => {
+                if let Some((a, s)) = self.next_rest(room, (author, seq), wait) {
+                    self.wait(room, (author, seq), Wait::At(a, s), Some((peer, ready)));
+                } else {
+                    self.make_ready(room, peer, ready);
+                }
+            }
+            None => {
+                self.rest.remove(&(room, author, seq));
+                if self.refresh(room, author, seq) {
+                    self.release(room, Wait::At(author, seq));
+                }
+            }
+        }
     }
 
     /// The held consents whose hold is gone go back to their room's ready set; whether any did.
@@ -1821,10 +1883,16 @@ impl FrontierInner {
                     self.queue(room, post);
                 }
             }
-        } else if let Some(below) = self
-            .blocker(room, &item.entry)
-            .filter(|below| *below > item.scheduled_cut)
-        {
+        } else if let Some(below) = self.blocker(room, &item.entry).filter(|below| {
+            #[cfg(feature = "authority-candidate")]
+            let current = self
+                .current
+                .get(&room)
+                .map(|current| (current.node, current.history.as_ref()));
+            #[cfg(not(feature = "authority-candidate"))]
+            let current = None;
+            *below > scheduling_cut(current, &author)
+        }) {
             if let Some(peer) = self.admitting.remove(&(room, author, seq)) {
                 self.wait(
                     room,
@@ -1878,17 +1946,26 @@ impl FrontierInner {
             if self.waits_for.get(&(room, a, s)) == Some(&Wait::Current(a))
                 && self
                     .waiting
-                    .get(&(room, Wait::At(a, s)))
-                    .is_some_and(|waiters| {
-                        waiters.values().any(|kept| {
-                            kept.as_ref()
-                                .is_none_or(|(_, root)| !self.obsolete_current_root(room, root))
-                        })
+                    .get(&(room, Wait::Current(a)))
+                    .and_then(|waiters| waiters.get(&(a, s)))
+                    .is_some_and(|kept| match kept {
+                        Some((_, root)) => !self.should_park_current(room, root),
+                        // A shed target has no kind to inspect. Keep the existing
+                        // requester rule rather than inferring its kind from a position.
+                        None => self
+                            .waiting
+                            .get(&(room, Wait::At(a, s)))
+                            .is_some_and(|waiters| {
+                                waiters.values().any(|kept| {
+                                    kept.as_ref().is_none_or(|(_, root)| {
+                                        !self.obsolete_current_root(room, root)
+                                    })
+                                })
+                            }),
                     })
             {
-                // An actual live/explicit/source-owned dependency outranks automatic
-                // parking. Queue rechecks every other root rather than acknowledging any.
-                self.release(room, Wait::Current(a));
+                // Recheck after registering the dependency, then retry just its target.
+                self.retry_current_position(room, a, s);
             }
         }
     }
@@ -2299,7 +2376,10 @@ impl Frontier {
             else {
                 continue;
             };
-            let Some((seq, cut)) = row.current_package.zip(row.adopted_through()) else {
+            let Some(seq) = row
+                .current_package
+                .filter(|_| row.adopted_through().is_some())
+            else {
                 continue;
             };
             // A published current package already has an ordinary native source.
@@ -2309,16 +2389,12 @@ impl Frontier {
             }
             let old = previous.senders.remove(&author);
             let sender = match old {
-                Some(mut old) if old.seq == seq => {
-                    old.cut = cut;
-                    old
-                }
+                Some(old) if old.seq == seq => old,
                 _ => {
                     changed = true;
                     released.push(author);
                     CurrentSender {
                         seq,
-                        cut,
                         body: None,
                         retry: false,
                         context_ready: false,
@@ -2625,9 +2701,8 @@ impl Frontier {
             }
             CurrentKeyResult::OrdinaryFallback => {
                 sender.result = Some(result);
-                let cut = sender.cut;
                 inner.release(room, Wait::Current(author));
-                let item = body.ready(cut);
+                let item = body.ready();
                 let key = (room, author, item.entry.skeleton.seq);
                 if !inner.admitting.contains_key(&key) && !inner.waits_for.contains_key(&key) {
                     let peer = item.charge.connection.1;
@@ -5397,19 +5472,19 @@ async fn receipt(c: &Connection) -> Result<bool> {
 /// coverage of its history; then each control that coverage enumerated and that is neither
 /// admitted nor ready, in admission or waiting, as a page of consecutive controls (one
 /// predecessor receipt leads the page). Prefer positions no live request asks. Controls of different
-/// authors then wait for one another here, in the frontier. Asked of this peer under the head
-/// [`under`] names.
+/// authors then wait for one another here, in the frontier. A live adopted cut bounds this
+/// prerequisite to the post-cut suffix for exact support and body asks alike; admission
+/// still checks every returned original. Asked under the head [`under`] names.
 fn controls_first(
     row: &HeldAuthor,
     owed: &Owed<'_>,
     author: Digest32,
     held: &PeerAuthor,
     asked: Option<&Runs>,
-    use_cut: bool,
 ) -> Option<Ask> {
     let (head, anchor) = under(held, row)?;
     let size = head.root.leaves;
-    let cut = use_cut.then(|| row.adopted_through()).flatten();
+    let cut = row.adopted_through();
     let covered = cut.map_or_else(
         || row.controls_covered(),
         |cut| row.suffix_covered().unwrap_or(cut).max(cut),
@@ -5736,7 +5811,8 @@ fn choose(
             let Some(held) = held else {
                 continue;
             };
-            // What stands before the author's posts is asked before any position of them.
+            // Post-cut controls still precede an exact support ask. A live adopted cut
+            // must not make that point receipt wait for the superseded control prefix.
             if controls.is_none() {
                 let before = row.and_then(|row| {
                     controls_first(
@@ -5745,7 +5821,6 @@ fn choose(
                         author,
                         held,
                         view.asked.get(&author),
-                        false,
                     )
                 });
                 if let Some(ask) = before {
@@ -5838,7 +5913,6 @@ fn choose(
                 author,
                 held,
                 view.asked.get(&author),
-                true,
             );
             if let Some(ask) = before.and_then(|ask| pass(prefer, ask)) {
                 return Some(ask);
@@ -6477,15 +6551,11 @@ async fn exchange<'a>(
     let handing = if handing.is_empty() {
         Vec::new()
     } else {
-        let snapshot = c.cell.current();
-        let history = snapshot.as_ref().and_then(|s| s.history());
         let ready = handing
             .into_iter()
             .map(|(head, entry, key_body, session_source)| {
-                let row = history.and_then(|h| h.author(&entry.skeleton.author_id));
                 Ready {
                     head,
-                    scheduled_cut: row.and_then(HeldAuthor::adopted_through).unwrap_or(0),
                     #[cfg(feature = "authority-candidate")]
                     current_parkable: true,
                     entry: Arc::new(entry),

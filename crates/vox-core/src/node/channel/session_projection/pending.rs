@@ -230,6 +230,16 @@ impl ChannelState {
                     self.governance_display.revision != display.revision || !self.governance_ready;
                 self.governance_display = display;
                 self.governance_ready = true;
+                // Refresh permission-dependent hints from the cached rows, not their
+                // already-held positions, even when this fold's effects are unchanged.
+                #[cfg(feature = "authority-candidate")]
+                if let Some(snapshot) = self.room_snapshot.current() {
+                    if let Some(history) = snapshot.history() {
+                        for author in history.authors() {
+                            store.touch_history(self.channel_id, *author, Default::default());
+                        }
+                    }
+                }
                 if progress.changed {
                     self.owed_decided.governance_changed();
                 }
