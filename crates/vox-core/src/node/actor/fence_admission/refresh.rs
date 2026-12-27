@@ -301,8 +301,9 @@ impl Sweep {
         author: Digest32,
         mut proof: Box<Adoption>,
     ) -> Result<Result<bool>> {
-        // Verification is complete before this local writer registers. New served
-        // writes yield, while the existing publication's completion remains runnable.
+        // Verification is complete before this local writer registers. The evidence
+        // installer may also earn one charged retry after a fully checked promote loses
+        // the slot. New served writes yield; an existing publication can still finish.
         let _waiting = self.room.lock().await.authored_save_waiting();
         loop {
             let worker = Arc::clone(self);

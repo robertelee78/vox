@@ -464,18 +464,25 @@ pub(super) async fn serve(
     }
 }
 
-/// The installer owns assembly credit through validation and promotion, releasing
-/// it before actor notification. Refused or pending evidence never changes the slot.
+/// Only a fully verified incoming Sender whose promotion lost the local write slot earns
+/// a single priority window on its next attempt. Proof and discard failures earn nothing.
+pub(crate) const VERIFIED_SENDER_BUSY: &str =
+    "verified sender publication is busy; retry this operation";
+
+/// The installer owns assembly credit and any earned priority through validation and
+/// promotion, releasing both before actor notification. Pending evidence changes no slot.
 pub(crate) async fn admit(
     c: &Connection,
     evidence: Evidence,
     charge: history_stream::pull::RoomCharge,
+    waiting: Option<crate::node::channel::pending_text::AuthoredWait>,
 ) -> Result<bool> {
     let local = c.serving.private().ok_or(Error::AtRestLocked)?;
     let worker = verify::Admission::new(c, Arc::clone(&local));
     let subject = evidence.manifest.subject;
     let changed = tokio::task::spawn_blocking(move || {
         let _charge = charge;
+        let _waiting = waiting;
         worker.install(evidence)
     })
     .await

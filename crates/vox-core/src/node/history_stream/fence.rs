@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use super::pull::Connection;
 use crate::error::{Error, Result};
 use crate::hash::Digest32;
+use crate::node::actor::fence_admission::VERIFIED_SENDER_BUSY;
 use crate::node::channel::fence_store::Reclaim;
 #[cfg(feature = "authority-candidate")]
 use crate::node::channel::room_snapshot::ServedRoom;
@@ -245,6 +246,8 @@ pub(super) struct Asking {
     blocked: Option<News>,
     attempt_news: Option<News>,
     deferred: BTreeMap<Subject, News>,
+    /// Plain manifest identity only: no priority or budget survives the release wait.
+    promotion_retry: Option<Digest32>,
     told: u64,
     released: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
     pub(super) yielded: bool,
@@ -264,6 +267,7 @@ impl Asking {
             blocked: None,
             attempt_news: None,
             deferred: BTreeMap::new(),
+            promotion_retry: None,
             told: 0,
             released: None,
             yielded: false,
@@ -342,7 +346,7 @@ impl Asking {
         self.pending(c.room, true);
         if matches!(
             error,
-            Error::Profile("room publication is busy; retry this operation")
+            Error::Profile("room publication is busy; retry this operation" | VERIFIED_SENDER_BUSY)
         ) {
             let room = tokio::select! {
                 biased;
@@ -373,6 +377,7 @@ impl Asking {
             let news = rooms.entry(c.room).or_default();
             (news.credentials, news.local.max(1), news.remote)
         });
+        self.promotion_retry = None;
         if let Some(subject) = self.active.take() {
             self.deferred.insert(subject, at);
         } else {
@@ -505,6 +510,8 @@ async fn subjects(c: &Connection) -> Result<Vec<Subject>> {
 
 /// Exactly one probe, announcement, discovery, page answer, or completed-artifact admission.
 /// Refusal of this optional flow never parks, retries or changes ordinary history negotiation.
+/// A fully checked Sender promotion that lost the write slot can earn local-writer priority
+/// for one install retry, after acquiring its credit and finding the publication slot idle.
 pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
     if let Some(released) = asking.released.as_mut() {
         // Public work may remain runnable continuously. Observe the native edge here too,
@@ -586,6 +593,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         asking.pass = Some(at);
     }
     if let Some(manifest) = asking.replacement.take() {
+        asking.promotion_retry = None;
         // An old incoming generation is reclaimed only in the existing bounded storage
         // quantum. Do not repeat discovery or retain a network request while doing it.
         let ((manifest, ready, step), _charge) = c
@@ -649,6 +657,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
             .await?;
         let Some(plan) = plan else {
             asking.active = None;
+            asking.promotion_retry = None;
             asking.pending(c.room, !asking.deferred.is_empty());
             return Ok(true);
         };
@@ -656,7 +665,8 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         if plan.missing.is_empty() {
             // Release every small page reservation before taking full-artifact work. The
             // existing foreground lane fits this envelope; no capacity is invented here.
-            let (evidence, charge) = c
+            let promotion_retry = asking.promotion_retry.take() == Some(id);
+            let ((evidence, waiting), charge) = c
                 .with_room_charged(
                     COMPLETE_ENVELOPE,
                     fencestream::ANSWER_ENVELOPE,
@@ -666,7 +676,12 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                                 "room evidence authorization changed",
                             ));
                         }
-                        room.fence_finish(store, subject, id)
+                        let evidence = room.fence_finish(store, subject, id)?;
+                        // Credit and the idle publication slot were acquired first under this
+                        // same lock. Spend the earned window on exactly one full recheck.
+                        let waiting = (promotion_retry && evidence.is_some())
+                            .then(|| room.authored_save_waiting());
+                        Ok((evidence, waiting))
                     },
                 )
                 .await?;
@@ -679,7 +694,10 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                     asking.attempt_news = Some((news.credentials, news.local.max(1), news.remote));
                     news.awaiting_branch = true;
                 }
-                let result = crate::node::actor::fence_admission::admit(c, evidence, charge).await;
+                let result =
+                    crate::node::actor::fence_admission::admit(c, evidence, charge, waiting).await;
+                asking.promotion_retry =
+                    matches!(&result, Err(Error::Profile(VERIFIED_SENDER_BUSY))).then_some(id);
                 if result.is_ok() {
                     asking.attempt_news = None;
                 }
@@ -764,6 +782,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         } else {
             // Keep durable progress but do not ask this target again without real news.
             asking.active = None;
+            asking.promotion_retry = None;
             asking.pending(c.room, !asking.deferred.is_empty());
         }
         return Ok(true);
@@ -895,6 +914,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         }
     };
     asking.replacement = replacement;
+    asking.promotion_retry = None;
     asking.next = selected.map_or(end, |(offset, _)| start + offset + 1);
     asking.active = selected.map(|(_, subject)| subject);
     asking.pending(

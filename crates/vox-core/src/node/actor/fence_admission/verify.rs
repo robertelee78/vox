@@ -897,7 +897,15 @@ impl Admission {
             room.fence_discard_checked(&self.store, subject, id, guard)?;
             Ok(false)
         } else {
-            room.fence_promote_checked(&self.store, subject, id, binding, guard)?;
+            match room.fence_promote_checked(&self.store, subject, id, binding, guard) {
+                Err(Error::Profile("room publication is busy; retry this operation"))
+                    if matches!(subject, Subject::Sender { .. })
+                        && matches!(&self.source, Source::Transfer { .. }) =>
+                {
+                    return Err(Error::Profile(VERIFIED_SENDER_BUSY));
+                }
+                result => result?,
+            }
             Ok(true)
         }
     }

@@ -13,10 +13,11 @@ pub(crate) mod read;
 #[path = "pending_recovery.rs"]
 pub(crate) mod recovery;
 
-/// An authored save registered as waiting for the room's pending write. While it lives, a
-/// served write that wakes on the room's release stands aside; it is dropped once the save
-/// holds `pending_text` or stops waiting, and that wakes the writes standing aside, since a
-/// save that leaves without reserving releases nothing.
+/// Local writer priority: an authored save waiting for the room's pending write, or one
+/// retry of the same fully verified Sender evidence whose promotion lost that slot.
+/// Served writes stand aside while it lives. Authored saves drop it once they own the
+/// write or stop waiting; an evidence retry acquires all credit first and drops it with
+/// its synchronous install, on every outcome. Dropping it wakes writes standing aside.
 pub(crate) struct AuthoredWait {
     waiters: Arc<std::sync::atomic::AtomicUsize>,
     changed: Arc<tokio::sync::Notify>,
@@ -209,7 +210,7 @@ impl ChannelState {
         self.pending_text.is_some()
     }
 
-    /// Register this node's authored save as waiting for the room's pending write.
+    /// Register local writer priority, including an earned, charged Sender install retry.
     pub(crate) fn authored_save_waiting(&self) -> AuthoredWait {
         self.authored_waiters
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
