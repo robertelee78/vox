@@ -965,11 +965,10 @@ pub(crate) enum Need {
     /// `author`'s control coverage `lo..=hi`: met once its verified coverage from position 1
     /// reaches `hi` (`Frontier::covered`), whatever committed head proved it.
     Controls { author: Digest32, lo: u64, hi: u64 },
-    /// A committed head of `author` strictly larger than `size`, which is always the author's
-    /// committed size the step saw: a head newer than any this node held then. Raised only when
-    /// what the step needs is not under the committed head (`Flow::resolve_need`, the
-    /// malformed-root wait); met once this node's committed head of the author passes `size`,
-    /// whichever head that is.
+    /// A committed head of `author` strictly larger than `size`: either the committed size
+    /// the step saw, or one less than an exact required position from its checked context.
+    /// Raised only when that requirement is not under the committed head; met once this
+    /// node's committed head of the author passes `size`, whichever head that is.
     Head { author: Digest32, size: u64 },
     /// Rule F2 E: a fork proof of `author` whose boundary here is at or below `at`: met once one
     /// is recorded (`RoomSnapshot::fork_boundary`). Not a range ask: MP-9's comparisons and fork
@@ -1354,6 +1353,9 @@ enum Wait {
 }
 
 type Waiters = BTreeMap<(Digest32, u64), Option<(Digest32, Ready)>>;
+
+#[cfg(feature = "authority-candidate")]
+pub(super) type WireHints = Vec<(Need, Option<Arc<SignedHead>>)>;
 
 #[derive(Default)]
 struct FrontierInner {
@@ -3502,6 +3504,7 @@ impl Frontier {
         kept: Option<(Digest32, Ready)>,
         at: Option<(Digest32, u64)>,
         also: Vec<(Digest32, u64)>,
+        #[cfg(feature = "authority-candidate")] wire_hints: WireHints,
     ) {
         let mut inner = lock(&self.inner);
         inner.admitting.remove(&(room, author, seq));
@@ -3533,6 +3536,43 @@ impl Frontier {
                 inner.rest.insert((room, author, seq), also);
             }
             inner.wait(room, (author, seq), wait, kept);
+            #[cfg(feature = "authority-candidate")]
+            {
+                // Optional lookahead never replaces a primary key (which may own waiters).
+                // The whole existing map cap is deliberately conservative: ordinary needs
+                // can suppress these hints, but remain uncapped themselves.
+                let needs = inner.needs.entry(room).or_default();
+                for (hint, head) in wire_hints
+                    .into_iter()
+                    .take(super::admission::MAX_WIRE_HINTS)
+                {
+                    if needs.len() >= 16 {
+                        break;
+                    }
+                    let start = match hint {
+                        Need::Head { author, .. } => Need::Head { author, size: 0 },
+                        Need::Controls { author, .. } => Need::Controls {
+                            author,
+                            lo: 0,
+                            hi: 0,
+                        },
+                        _ => continue,
+                    };
+                    let existing = needs.range(start..).next().is_some_and(|(found, _)| {
+                        match (hint, *found) {
+                            (Need::Head { author, .. }, Need::Head { author: held, .. })
+                            | (
+                                Need::Controls { author, .. },
+                                Need::Controls { author: held, .. },
+                            ) => author == held,
+                            _ => false,
+                        }
+                    });
+                    if !existing {
+                        needs.insert(hint, head);
+                    }
+                }
+            }
             // M13 (`VOX_MUTANT_NEED_SETTLES_EVERY_ROOT`): every entry of the room's ready set,
             // every author's, waits on this one need too.
             #[cfg(feature = "test-knobs")]

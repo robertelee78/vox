@@ -562,14 +562,32 @@ impl Receiver {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner),
                             &mut bound,
                             &mut ready,
+                            #[cfg(feature = "authority-candidate")]
+                            now,
                         )
                     })?;
                     let (validated, binding) = match reached {
                         admission::EntryReady::Validated(validated, binding) => {
                             (validated, binding)
                         }
-                        admission::EntryReady::Stop { resume, need, also } => {
-                            return Ok((record, Admitted::Stopped { resume, need, also }, ready));
+                        admission::EntryReady::Stop {
+                            resume,
+                            need,
+                            also,
+                            #[cfg(feature = "authority-candidate")]
+                            wire_hints,
+                        } => {
+                            return Ok((
+                                record,
+                                Admitted::Stopped {
+                                    resume,
+                                    need,
+                                    also,
+                                    #[cfg(feature = "authority-candidate")]
+                                    wire_hints,
+                                },
+                                ready,
+                            ));
                         }
                         admission::EntryReady::Busy => return Ok((record, Admitted::Busy, ready)),
                     };
@@ -987,6 +1005,8 @@ pub(super) enum Admitted {
         resume: admission::Resume,
         need: Option<admission::EntryNeed>,
         also: Vec<(Digest32, u64)>,
+        #[cfg(feature = "authority-candidate")]
+        wire_hints: Vec<admission::WireHint>,
     },
     /// Another publication owns the room, or its bounded work queue is full.
     Busy,
@@ -1299,6 +1319,8 @@ pub(crate) struct LocalResult {
     /// With a need: the other authors' controls (author, position) the stopped entry lacks
     /// too; it waits for each in turn (`pull::Frontier::settled`).
     pub(crate) also: Vec<(Digest32, u64)>,
+    #[cfg(feature = "authority-candidate")]
+    pub(super) wire_hints: Vec<admission::WireHint>,
 }
 impl From<admission::EntryNeed> for LocalNeed {
     fn from(need: admission::EntryNeed) -> Self {
@@ -1321,6 +1343,8 @@ impl LocalResult {
             byte_pressure: None,
             controls_ready: false,
             also: Vec::new(),
+            #[cfg(feature = "authority-candidate")]
+            wire_hints: Vec::new(),
         }
     }
     fn done() -> Self {
@@ -1334,6 +1358,8 @@ impl LocalResult {
             byte_pressure: None,
             controls_ready: false,
             also: Vec::new(),
+            #[cfg(feature = "authority-candidate")]
+            wire_hints: Vec::new(),
         }
     }
     fn wait(step: LocalStep, need: LocalNeed) -> Self {
@@ -1347,6 +1373,8 @@ impl LocalResult {
             byte_pressure: None,
             controls_ready: false,
             also: Vec::new(),
+            #[cfg(feature = "authority-candidate")]
+            wire_hints: Vec::new(),
         }
     }
     fn busy(step: LocalStep) -> Self {
@@ -1360,6 +1388,8 @@ impl LocalResult {
             byte_pressure: None,
             controls_ready: false,
             also: Vec::new(),
+            #[cfg(feature = "authority-candidate")]
+            wire_hints: Vec::new(),
         }
     }
 
@@ -1546,6 +1576,8 @@ impl Receiver {
                     byte_pressure: None,
                     controls_ready: false,
                     also: Vec::new(),
+                    #[cfg(feature = "authority-candidate")]
+                    wire_hints: Vec::new(),
                 },
             }
         };
@@ -1580,6 +1612,11 @@ impl Receiver {
             result
         };
         let admitted = |mut admitted: Admitted, ready| -> LocalResult {
+            #[cfg(feature = "authority-candidate")]
+            let wire_hints = match &mut admitted {
+                Admitted::Stopped { wire_hints, .. } => std::mem::take(wire_hints),
+                _ => Vec::new(),
+            };
             let also = match &mut admitted {
                 Admitted::Stopped { also, .. } => std::mem::take(also),
                 _ => Vec::new(),
@@ -1639,6 +1676,10 @@ impl Receiver {
             };
             result.controls_ready = ready;
             result.also = also;
+            #[cfg(feature = "authority-candidate")]
+            {
+                result.wire_hints = wire_hints;
+            }
             result
         };
         Ok(match phase {

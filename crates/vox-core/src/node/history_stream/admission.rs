@@ -4,6 +4,8 @@
 use crate::error::{Error, Result};
 use crate::hash::Digest32;
 use crate::log::entry::Entry;
+#[cfg(feature = "authority-candidate")]
+use crate::log::history::SignedEntryKind;
 use crate::log::history::{
     ConsistencyVerifier, ControlContext, ControlRangeVerifier, Descriptor, HistoryStep,
     InclusionVerifier, LogScope, SignedHead, VerifiedHeader, WorkBudget,
@@ -998,6 +1000,17 @@ pub(super) enum EntryNeed {
     Fork(ForkWait),
 }
 
+/// Scheduling hints only; the unchanged primary need and validator still own admission.
+#[cfg(feature = "authority-candidate")]
+#[derive(Clone)]
+pub(super) enum WireHint {
+    Head { author: Digest32, through: u64 },
+    Controls { head: Digest32, lo: u64, hi: u64 },
+}
+
+#[cfg(feature = "authority-candidate")]
+pub(super) const MAX_WIRE_HINTS: usize = 8;
+
 /// How far one entry's bounded admission operation reached before Begin (`ready_entry`).
 #[allow(clippy::large_enum_variant)]
 pub(super) enum EntryReady {
@@ -1012,6 +1025,8 @@ pub(super) enum EntryReady {
         resume: Resume,
         need: Option<EntryNeed>,
         also: Vec<(Digest32, u64)>,
+        #[cfg(feature = "authority-candidate")]
+        wire_hints: Vec<WireHint>,
     },
     /// Another publication owns the room, or its bounded work queue is full.
     Busy,
@@ -1311,6 +1326,7 @@ pub(super) fn ready_entry(
     checked: &mut Option<Box<Checked>>,
     bound: &mut Bound,
     ready: &mut bool,
+    #[cfg(feature = "authority-candidate")] now: crate::time::Ms,
 ) -> Result<EntryReady> {
     if room.history_publication_busy(store)? {
         return Ok(EntryReady::Busy);
@@ -1323,6 +1339,8 @@ pub(super) fn ready_entry(
             resume,
             need,
             also: Vec::new(),
+            #[cfg(feature = "authority-candidate")]
+            wire_hints: Vec::new(),
         })
     };
     let binding = |head| CursorBinding {
@@ -1432,6 +1450,8 @@ pub(super) fn ready_entry(
                         resume: Resume::Preflight { parent, next },
                         need,
                         also,
+                        #[cfg(feature = "authority-candidate")]
+                        wire_hints: Vec::new(),
                     });
                 }
                 governance::PayloadValidation::Yielded => {
@@ -1574,6 +1594,28 @@ pub(super) fn ready_entry(
                 .collect();
         }
     }
+    #[cfg(feature = "authority-candidate")]
+    let wire_hints = match &need {
+        Some(
+            primary @ EntryNeed::Wire(
+                Query::Head(_)
+                | Query::Proof {
+                    kind: ProofKind::Control,
+                    ..
+                },
+            ),
+        ) => wire_lookahead(
+            room,
+            store,
+            head,
+            entry,
+            cursor.parents(),
+            primary,
+            bound,
+            now,
+        )?,
+        _ => Vec::new(),
+    };
     // An operation that stops inside validation keeps its exact cursor with the entry, in
     // memory; it commits nothing for it (S1).
     cursor.end_operation();
@@ -1586,6 +1628,8 @@ pub(super) fn ready_entry(
         resume: Resume::Validate,
         need,
         also,
+        #[cfg(feature = "authority-candidate")]
+        wire_hints,
     })
 }
 
@@ -1717,6 +1761,12 @@ enum Preflight {
         next: usize,
     },
     Need(Query),
+    #[cfg(feature = "authority-candidate")]
+    Head {
+        author: Digest32,
+        through: u64,
+        next: usize,
+    },
     Control {
         head: Digest32,
         through: u64,
@@ -1829,6 +1879,18 @@ fn prerequisites(
                         Prerequisites::Stopped((at, coordinate), None, Vec::new()),
                     ));
                 }
+                #[cfg(feature = "authority-candidate")]
+                Preflight::Head { author, .. } => {
+                    return Ok(stopped(
+                        first,
+                        also,
+                        Prerequisites::Stopped(
+                            (parent, next),
+                            Some(EntryNeed::Wire(Query::Head(author))),
+                            Vec::new(),
+                        ),
+                    ));
+                }
                 Preflight::Need(query) => {
                     return Ok(stopped(
                         first,
@@ -1900,6 +1962,137 @@ fn prerequisites(
             }
         }
     }
+}
+
+/// Read-only lookahead for a current chat tip that stopped on wire evidence. Reuse preflight's
+/// exact context, fork and current-dependency rules, but never advance a prefix or effect.
+/// Partial discovery is intentional: it shares the stopped operation's remaining budget.
+#[cfg(feature = "authority-candidate")]
+#[allow(clippy::too_many_arguments)]
+fn wire_lookahead(
+    room: &impl HistoryAdmissionRoom,
+    store: &Store,
+    head: Digest32,
+    entry: &Entry,
+    parents: &[Option<governance::SparseParent>],
+    primary: &EntryNeed,
+    bound: &mut Bound,
+    now: crate::time::Ms,
+) -> Result<Vec<WireHint>> {
+    let mut hints = Vec::new();
+    let Some(v2) = entry
+        .skeleton
+        .v2
+        .as_ref()
+        .filter(|v2| v2.kind == SignedEntryKind::Content && v2.scope == LogScope::Public)
+    else {
+        return Ok(hints);
+    };
+    if entry.skeleton.author_id == room.me() || bound.spent() || !bound.work.take_control_lookup() {
+        return Ok(hints);
+    }
+    let input = room.history_read(store)?;
+    let Some(offered) = input.history_head(&head)? else {
+        return Ok(hints);
+    };
+    if offered.binding.author != entry.skeleton.author_id
+        || offered.root.leaves != entry.skeleton.seq
+        || !input.history_head_committed(&head, offered.binding)?
+        || input
+            .current_grant(&entry.skeleton.author_id, now)?
+            .is_none()
+        || !bound.work.take_context_load()
+    {
+        return Ok(hints);
+    }
+    let Some(pre) = input.history_context(&v2.pre_context)? else {
+        return Ok(hints);
+    };
+    bound.work.refund_context_load(pre.coordinates.len());
+    if pre.room != room.channel_id() || pre.scope != v2.scope {
+        return Ok(hints);
+    }
+    let splits = room.history_splits(store)?;
+    let mut skip = std::collections::BTreeSet::new();
+    match primary {
+        EntryNeed::Wire(Query::Head(author)) => {
+            skip.insert(*author);
+        }
+        EntryNeed::Wire(Query::Proof {
+            head,
+            kind: ProofKind::Control,
+            ..
+        }) => {
+            if !bound.work.take_control_lookup() {
+                return Ok(hints);
+            }
+            if let Some(primary) = input.history_head(head)? {
+                skip.insert(primary.binding.author);
+            }
+        }
+        _ => return Ok(hints),
+    }
+    let (mut parent, mut next) = (0, 0);
+    while hints.len() < MAX_WIRE_HINTS && !bound.spent() {
+        let hint = match preflight(
+            &input,
+            &splits,
+            entry,
+            &pre,
+            parents,
+            parent,
+            next,
+            &skip,
+            &mut bound.work,
+        )? {
+            Preflight::Progress {
+                parent: at,
+                next: coordinate,
+            } => {
+                (parent, next) = (at, coordinate);
+                continue;
+            }
+            Preflight::Head {
+                author,
+                through,
+                next: resume,
+            } => {
+                skip.insert(author);
+                next = resume;
+                Some(WireHint::Head { author, through })
+            }
+            Preflight::Control {
+                head,
+                through,
+                author,
+                next: resume,
+                ..
+            } => {
+                skip.insert(author);
+                next = resume;
+                if !bound.work.take_control_lookup() {
+                    break;
+                }
+                let covered = input.history_controls_covered(&author)?;
+                (covered < through).then_some(WireHint::Controls {
+                    head,
+                    lo: covered.saturating_add(1),
+                    hi: through,
+                })
+            }
+            Preflight::Yielded { .. }
+            | Preflight::Need(_)
+            | Preflight::Fork(_)
+            | Preflight::Complete => break,
+        };
+        if let Some(hint) = hint {
+            if hints.is_empty() {
+                hints.reserve_exact(MAX_WIRE_HINTS);
+            }
+            hints.push(hint);
+        }
+    }
+    Ok(hints)
 }
 
 /// Read-only: one parent's control prefixes and its frontier, or one chunk of the entry's own
@@ -2023,12 +2216,26 @@ fn preflight(
                 .sparse_author(&coordinate.author, LogScope::Public)?
                 .and_then(|state| state.committed)
             else {
+                #[cfg(feature = "authority-candidate")]
+                return Ok(Preflight::Head {
+                    author: coordinate.author,
+                    through: coordinate.seq,
+                    next: next + at + 1,
+                });
+                #[cfg(not(feature = "authority-candidate"))]
                 return Ok(Preflight::Need(Query::Head(coordinate.author)));
             };
             let target = input
                 .history_head(&control_head)?
                 .ok_or(local("preflight control head missing"))?;
             if target.root.leaves < coordinate.seq {
+                #[cfg(feature = "authority-candidate")]
+                return Ok(Preflight::Head {
+                    author: coordinate.author,
+                    through: coordinate.seq,
+                    next: next + at + 1,
+                });
+                #[cfg(not(feature = "authority-candidate"))]
                 return Ok(Preflight::Need(Query::Head(coordinate.author)));
             }
             // Advance the authenticated control range from its durable prefix.

@@ -17,7 +17,11 @@ const MAX_TASKS: usize = 128;
 type Wake = Pin<Box<dyn Future<Output = ()> + Send>>;
 #[derive(Clone)]
 enum Operation {
-    LocalProof(Query),
+    LocalProof {
+        query: Query,
+        #[cfg(feature = "authority-candidate")]
+        wire_hints: Vec<super::admission::WireHint>,
+    },
     Local(LocalStep),
     Governance,
 }
@@ -318,6 +322,25 @@ impl Flow {
         )>,
         at: Option<(Digest32, u64)>,
     ) {
+        self.settle_root_with_hints(
+            published,
+            need,
+            at,
+            #[cfg(feature = "authority-candidate")]
+            Vec::new(),
+        );
+    }
+
+    fn settle_root_with_hints(
+        &mut self,
+        published: Option<(Digest32, u64)>,
+        need: Option<(
+            super::pull::Need,
+            Option<Arc<crate::log::history::SignedHead>>,
+        )>,
+        at: Option<(Digest32, u64)>,
+        #[cfg(feature = "authority-candidate")] wire_hints: super::pull::WireHints,
+    ) {
         let Some(frontier) = self.frontier.clone() else {
             return;
         };
@@ -356,7 +379,82 @@ impl Flow {
         }
         let kept = need.as_ref().map(|_| (self.peer, ready.clone()));
         let also = std::mem::take(&mut self.root_also);
-        frontier.settled(self.room, author, seq, need, kept, at, also);
+        frontier.settled(
+            self.room,
+            author,
+            seq,
+            need,
+            kept,
+            at,
+            also,
+            #[cfg(feature = "authority-candidate")]
+            wire_hints,
+        );
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    fn resolve_wire_hints(
+        &self,
+        read: &crate::node::channel::entry_store::Read<'_>,
+        hints: Vec<super::admission::WireHint>,
+    ) -> Result<super::pull::WireHints> {
+        use super::admission::WireHint;
+        use super::pull::Need;
+        let Some(snapshot) = self.record.as_ref().and_then(|cell| cell.current()) else {
+            return Ok(Vec::new());
+        };
+        let mut resolved = Vec::new();
+        for hint in hints.into_iter().take(super::admission::MAX_WIRE_HINTS) {
+            let found = match hint {
+                WireHint::Head { author, through } => {
+                    let Some(size) = through.checked_sub(1) else {
+                        continue;
+                    };
+                    if !snapshot.is_author(&author) || snapshot.is_frozen(&author) {
+                        continue;
+                    }
+                    let committed = read
+                        .sparse_author(&author, crate::log::history::LogScope::Public)?
+                        .and_then(|state| state.committed);
+                    if let Some(head) = committed {
+                        if read
+                            .history_head(&head)?
+                            .is_some_and(|head| head.root.leaves >= through)
+                        {
+                            continue;
+                        }
+                    }
+                    Some((Need::Head { author, size }, None))
+                }
+                WireHint::Controls { head, lo, hi } => {
+                    let Some(target) = read.history_head(&head)? else {
+                        continue;
+                    };
+                    let author = target.binding.author;
+                    if !snapshot.is_author(&author)
+                        || snapshot.is_frozen(&author)
+                        || read.history_controls_covered(&author)? >= hi
+                    {
+                        continue;
+                    }
+                    Self::resolve_need(
+                        read,
+                        Some(&snapshot),
+                        None,
+                        Some(&Query::Proof {
+                            head,
+                            kind: super::ProofKind::Control,
+                            from: lo,
+                            to: hi,
+                        }),
+                    )?
+                }
+            };
+            if let Some(found) = found {
+                resolved.push(found);
+            }
+        }
+        Ok(resolved)
     }
 
     /// The root waits for position `seq` under `head` when that position is a control handed
@@ -1143,7 +1241,7 @@ impl Flow {
         let pre_source = |task: &Task| {
             matches!(
                 task.operation,
-                Operation::LocalProof(_)
+                Operation::LocalProof { .. }
                     | Operation::Governance
                     | Operation::Local(LocalStep::Entry {
                         phase: EntryPhase::Start
@@ -1443,7 +1541,11 @@ impl Flow {
     ) -> Result<()> {
         let receiver = self.receiver(store, fence, deadline);
         match task.operation.clone() {
-            Operation::LocalProof(query) => {
+            Operation::LocalProof {
+                query,
+                #[cfg(feature = "authority-candidate")]
+                wire_hints,
+            } => {
                 let before = self.record.as_ref().and_then(|cell| cell.current());
                 match receiver
                     .local_proof(job, task.request, query.clone())
@@ -1462,9 +1564,20 @@ impl Flow {
                             None,
                             Some(&query),
                         )?;
+                        #[cfg(feature = "authority-candidate")]
+                        let wire_hints = self.resolve_wire_hints(
+                            &room.history_read(&self.cleanup_store)?,
+                            wire_hints,
+                        )?;
                         self.tasks.clear();
                         self.replay = None;
-                        self.settle_root(None, need, None);
+                        self.settle_root_with_hints(
+                            None,
+                            need,
+                            None,
+                            #[cfg(feature = "authority-candidate")]
+                            wire_hints,
+                        );
                         drop(room);
                         return Ok(());
                     }
@@ -1545,6 +1658,13 @@ impl Flow {
                     if let Some((ready, _)) = self.admit_root.as_mut() {
                         ready.source_started();
                     }
+                }
+                #[cfg(feature = "authority-candidate")]
+                if !matches!(step, LocalStep::Entry { head, seq, .. }
+                    if self.admit_root.as_ref().is_some_and(|(ready, settled)|
+                        !settled && ready.head == head && ready.entry.skeleton.seq == seq))
+                {
+                    result.wire_hints.clear();
                 }
                 // The root's own stop names what else it lacks; a nested dependency's does not.
                 if let LocalStep::Entry { head, seq, .. } = step {
@@ -1666,9 +1786,20 @@ impl Flow {
                             Some(&step),
                             query.as_ref(),
                         )?;
+                        #[cfg(feature = "authority-candidate")]
+                        let wire_hints = self.resolve_wire_hints(
+                            &room.history_read(&self.cleanup_store)?,
+                            std::mem::take(&mut result.wire_hints),
+                        )?;
                         self.tasks.clear();
                         self.replay = None;
-                        self.settle_root(None, need, at);
+                        self.settle_root_with_hints(
+                            None,
+                            need,
+                            at,
+                            #[cfg(feature = "authority-candidate")]
+                            wire_hints,
+                        );
                         drop(room);
                         return Ok(());
                     }
@@ -1767,7 +1898,11 @@ impl Flow {
                     Some(LocalNeed::Wire(query)) => {
                         self.push(Task {
                             request: task.request,
-                            operation: Operation::LocalProof(query),
+                            operation: Operation::LocalProof {
+                                query,
+                                #[cfg(feature = "authority-candidate")]
+                                wire_hints: std::mem::take(&mut result.wire_hints),
+                            },
                         })?;
                     }
                     Some(LocalNeed::KeyBodyRetired) => {
