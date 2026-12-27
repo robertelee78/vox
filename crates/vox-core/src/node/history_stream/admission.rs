@@ -453,16 +453,20 @@ pub(super) fn advance(
         if mutant == Some(WitnessMutant::Unkept) {
             return Ok(());
         }
-        for (start, descriptor) in &ranges {
-            let range = crate::log::history::TreeRange {
-                start: *start,
-                leaves: descriptor.leaves,
-            };
-            if needed.contains(&range) || mutant == Some(WitnessMutant::EveryTrace) {
-                index.keep_history_proof_range(binding.head, tree, *start, *descriptor)?;
-            }
-        }
-        Ok(())
+        index.keep_history_proof_ranges(
+            binding.head,
+            tree,
+            ranges
+                .iter()
+                .filter(|(start, descriptor)| {
+                    let range = crate::log::history::TreeRange {
+                        start: *start,
+                        leaves: descriptor.leaves,
+                    };
+                    needed.contains(&range) || mutant == Some(WitnessMutant::EveryTrace)
+                })
+                .map(|(start, descriptor)| Ok((*start, *descriptor))),
+        )
     };
     let cache_ranges = || -> Result<()> {
         for (start, descriptor) in &ranges {
@@ -586,15 +590,19 @@ pub(super) fn advance(
                 keep_generated(index)?;
                 if witness_mutant() != Some(WitnessMutant::ControlUnkept) {
                     let mut collapsed = 0;
-                    for (start, descriptor) in &ranges {
-                        if *start <= collapsed {
-                            continue;
-                        }
-                        index.keep_history_proof_range(binding.head, tree, *start, *descriptor)?;
-                        if descriptor.controls == 0 {
-                            collapsed = start + descriptor.leaves - 1;
-                        }
-                    }
+                    index.keep_history_proof_ranges(
+                        binding.head,
+                        tree,
+                        ranges.iter().filter_map(|(start, descriptor)| {
+                            if *start <= collapsed {
+                                return None;
+                            }
+                            if descriptor.controls == 0 {
+                                collapsed = start + descriptor.leaves - 1;
+                            }
+                            Some(Ok((*start, *descriptor)))
+                        }),
+                    )?;
                     index.keep_history_blocks(tree, &ranges)?;
                 }
                 if let entry_store::sparse::CoverageKept::Partial =

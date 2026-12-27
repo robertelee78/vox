@@ -395,11 +395,10 @@ impl ProofRangeRestore {
                     &std::sync::atomic::AtomicBool::new(false),
                     |index| {
                         index.keep_history_context(&context)?;
-                        index.keep_history_proof_range(
+                        index.keep_history_proof_ranges(
                             cursor.head,
                             cursor.binding,
-                            start,
-                            descriptor,
+                            std::iter::once(Ok((start, descriptor))),
                         )
                     },
                 )?;
