@@ -165,6 +165,9 @@ pub(crate) struct HeldAuthor {
     pub(crate) session_controls: Option<(u64, u64, u64)>,
     #[cfg(feature = "authority-candidate")]
     parked_before: Option<u64>,
+    /// Derived automatic-body boundary only; never stored or used as a receipt.
+    #[cfg(feature = "authority-candidate")]
+    current_body_floor: u64,
     #[cfg(feature = "authority-candidate")]
     suffix_covered: Option<u64>,
     /// Actual contiguous role-complete receipt, independent of the adopted cut.
@@ -282,14 +285,23 @@ impl HeldAuthor {
         self.floor
     }
 
-    /// First position of the automatic live walk; older positions remain independently owed
-    /// when explicitly requested.
-    pub(crate) fn scheduling_floor(&self) -> u64 {
+    /// The persisted walk and adopted-body boundaries. Rebuilding held rows must still
+    /// inspect retained older data, independently of automatic download scheduling.
+    fn retained_floor(&self) -> u64 {
         #[cfg(feature = "authority-candidate")]
         if let Some(first) = self.parked_before {
             return self.floor.max(first);
         }
         self.floor
+    }
+
+    /// First position of the automatic live walk; older positions remain independently owed
+    /// when explicitly requested.
+    pub(crate) fn scheduling_floor(&self) -> u64 {
+        let floor = self.retained_floor();
+        #[cfg(feature = "authority-candidate")]
+        let floor = floor.max(self.current_body_floor);
+        floor
     }
 
     pub(crate) fn adopted_through(&self) -> Option<u64> {
@@ -383,13 +395,20 @@ pub(crate) struct HeldHistory {
 }
 
 impl HeldHistory {
-    /// A parked interval is unknown until each of its positions has actually completed.
+    /// Older positions remain unknown before adoption too. A scheduling preference never
+    /// receives or expires a gap; only actual completed positions settle it.
     #[cfg(feature = "authority-candidate")]
     pub(crate) fn older_messages_not_loaded(&self) -> bool {
         self.authors.values().any(|row| {
-            row.parked_before.is_some_and(|first| {
-                row.walked.absent_from(row.held_through.saturating_add(1)) < first
-            })
+            let from = row.held_through.saturating_add(1);
+            if let Some(first) = row.parked_before {
+                return row.walked.absent_from(from) < first;
+            }
+            let newest = row
+                .committed_size()
+                .saturating_sub(crate::log::history::MAX_PAGE_ENTRIES as u64 - 1)
+                .max(1);
+            row.floor > 0 && row.walked.absent_from(from.max(row.floor)) < newest
         })
     }
 
@@ -600,6 +619,16 @@ impl ChannelState {
         row.floor = state.floor;
         #[cfg(feature = "authority-candidate")]
         {
+            // FP-5 body scheduling is independent of cut readiness and which peer carries
+            // evidence. Root production and this node's own recovery retain the full walk.
+            row.current_body_floor = if author != self.me()
+                && self.me() != self.genesis.creator_pubkey().fingerprint()
+            {
+                size.saturating_sub(crate::log::history::MAX_PAGE_ENTRIES as u64 - 1)
+                    .max(1)
+            } else {
+                0
+            };
             (row.adopted_through, row.current_package) =
                 read.current_window(&author, &mut row.session_sources)?;
             row.parked_before = read.parked_before(&author)?;
@@ -633,7 +662,7 @@ impl ChannelState {
         if old.is_none() {
             // The walk reads its own positions once, here; below the floor nothing is owed, and
             // a need below it that is already met is found so by the answer check.
-            for seq in row.scheduling_floor().max(1)..=size {
+            for seq in row.retained_floor().max(1)..=size {
                 if row.proof.contains(seq) {
                     row.position(self, read, &author, seq, true)?;
                 }
