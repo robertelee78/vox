@@ -5366,7 +5366,15 @@ async fn ask(c: &Connection) -> Result<()> {
                     .as_deref()
                     .and_then(|history| {
                         let authors = c.holdings.authors(c.room, c.peer, c.conn.serial());
-                        plan(&snapshot, history, c, &authors, &mut debt)
+                        plan(
+                            &snapshot,
+                            history,
+                            c,
+                            &authors,
+                            &mut debt,
+                            #[cfg(feature = "authority-candidate")]
+                            fence_skipped,
+                        )
                     })
                     .map(|(ask, mark)| (ask, BTreeSet::new(), mark)),
             },
@@ -6005,6 +6013,7 @@ fn plan<'a>(
     c: &'a Connection,
     authors: &[(Digest32, PeerAuthor)],
     debt: &mut DebtTurn,
+    #[cfg(feature = "authority-candidate")] prefer_evidence: bool,
 ) -> Option<(Ask, Marked<'a>)> {
     let _planning = lock(&c.frontier.planning);
     let view = c.frontier.view(c.room);
@@ -6023,6 +6032,28 @@ fn plan<'a>(
         #[cfg(not(feature = "authority-candidate"))]
         choose(snapshot, history, c, &view, authors, debt)?
     };
+    #[cfg(feature = "authority-candidate")]
+    if prefer_evidence && ask.need.is_none() && !ask.current && ask.author != c.node {
+        if let RangeWant::Entries { lo, hi } = ask.want {
+            let explicit = view.archive.iter().any(|owed| {
+                owed.author == ask.author
+                    && !owed.fence.is_retired()
+                    && owed.lo <= hi
+                    && lo <= owed.hi
+            });
+            if !explicit
+                && view
+                    .asked
+                    .get(&ask.author)
+                    .is_some_and(|runs| runs.absent_from(lo) > hi)
+            {
+                // Spend the existing one-shot yield on useful evidence instead of a fully
+                // duplicated page. A non-progressing evidence turn consumes it, so another
+                // holder remains immediately eligible even if the first never answers.
+                return None;
+            }
+        }
+    }
     let mark = c.frontier.mark((c.room, c.peer, c.conn.serial()), &ask);
     Some((ask, mark))
 }
@@ -6495,10 +6526,11 @@ fn choose(
             let Some((head, anchor)) = under(held, row) else {
                 continue;
             };
+            let automatic = row.window();
             let mut debts: Vec<(u64, u64)> = if row.adopted_through().is_some() {
                 Vec::new()
             } else {
-                row.window().into_iter().collect()
+                automatic.into_iter().collect()
             };
             if !row.conflict {
                 for owed in view
@@ -6517,7 +6549,7 @@ fn choose(
                 debts.reverse();
             }
             if row.adopted_through().is_some() {
-                debts.extend(row.window());
+                debts.extend(automatic);
             }
             let owed = owed(&author, prefer);
             // As in controls_first, older body pages can outlive the proof listing.
