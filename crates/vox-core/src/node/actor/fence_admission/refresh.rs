@@ -246,31 +246,6 @@ impl Sweep {
             if hold.binding != self.binding {
                 return Ok(PreparedAdoption::Done(false));
             }
-            let read = room.history_read(&self.store)?;
-            let Some(head) = room.history_head(&self.store, &author)? else {
-                return Ok(PreparedAdoption::Done(false));
-            };
-            if read.control_sources_complete(&head.id(), head.root.leaves)?
-                && read.control_effects_complete(&head.id(), head.root.leaves)?
-            {
-                return Ok(PreparedAdoption::Done(false));
-            }
-            // Keep an already functioning, fully caught-up participant on
-            // the ordinary path for a short extension. A first missing grant
-            // is not a previously working read path.
-            if let Some((held, _)) = read.history_held_through(&author) {
-                if head.root.leaves.saturating_sub(held)
-                    <= crate::log::history::MAX_PAGE_ENTRIES as u64
-                    && read.control_sources_complete(&head.id(), held)?
-                    && read.control_effects_complete(&head.id(), held)?
-                    && room.has_sender_key(&author)
-                    && room.may_read(&self.store, &author, &room.me())?
-                    && read.parked_before(&author)?.is_none()
-                    && read.service_deadline_active()?.is_none()
-                {
-                    return Ok(PreparedAdoption::Done(false));
-                }
-            }
             room.fence_load(&self.store, subject)?.ok_or_else(refused)?
         };
         verify::for_adoption(
@@ -279,7 +254,10 @@ impl Sweep {
             Arc::clone(&self.store),
             evidence,
         )
-        .map(|proof| PreparedAdoption::Proof(Box::new(proof)))
+        .map(|proof| match proof {
+            Some(proof) => PreparedAdoption::Proof(Box::new(proof)),
+            None => PreparedAdoption::Done(false),
+        })
     }
 
     fn write_adoption(&self, author: Digest32, proof: Box<Adoption>) -> Result<AdoptionWrite> {
