@@ -5839,8 +5839,10 @@ fn under(held: &PeerAuthor, row: &HeldAuthor) -> Option<(Arc<SignedHead>, u64)> 
 
 /// The promotion of the head of `author` this peer committed ([`newer`]): its newest position
 /// under it, anchored at this node's committed size (the consistency proof comes with it).
-/// Asked for a head need (step 1), and for itself only when nothing else is owed from the peer
-/// (step 5): every other ask is made under that head already ([`under`]).
+/// Asked for a head need (step 1); in place of repeating control coverage a live request
+/// already asks (step 1's covered exit); and for itself when nothing else is owed from the peer
+/// (step 4). An ask anchored at this node's committed size commits that head ([`under`]); an
+/// original-proof repair with its own anchor need not.
 fn promotion(author: Digest32, held: &PeerAuthor, row: &HeldAuthor) -> Option<Ask> {
     // M3 (`VOX_MUTANT_NO_PROMOTION`): no head the peer committed is ever promoted here.
     #[cfg(feature = "test-knobs")]
@@ -5969,9 +5971,10 @@ fn current_body_ask(
 /// connection handed over that are still ready, in admission or waiting hold back nothing but
 /// their own positions. Authors are visited starting after the last one this connection asked
 /// debt of ([`DebtTurn`]). Within each class, work no live request of this node covers comes
-/// first; when every eligible ask of the class is covered, a covered one is asked at once (a mark
-/// is a preference, not a reservation). Every search moves by runs; nothing here locks or reads
-/// per position.
+/// first; before repeating covered control coverage for an exact need, try one uncovered head
+/// promotion from this peer. Otherwise a covered ask remains eligible immediately (a mark is a
+/// preference, not a reservation). Every search moves by runs; nothing here locks or reads per
+/// position.
 fn choose(
     snapshot: &RoomSnapshot,
     history: &HeldHistory,
@@ -6149,9 +6152,6 @@ fn choose(
     for (need, at) in &met {
         frontier.met(room_id, need, *at);
     }
-    if chosen.is_some() {
-        return chosen;
-    }
     // The peer's authors (in id order), starting after the one this connection last asked debt
     // of, round to it.
     let start = debt.last.map_or(0, |last| {
@@ -6169,6 +6169,19 @@ fn choose(
                 Some((*author, held, history.author(author)?))
             })
     };
+    if chosen
+        .as_ref()
+        .is_some_and(|ask| matches!(ask.want, RangeWant::Controls { .. }) && view.covered(ask))
+    {
+        if let Some(ask) = rows().find_map(|(author, held, row)| {
+            promotion(author, held, row).and_then(|ask| pass(true, ask))
+        }) {
+            return Some(ask);
+        }
+    }
+    if chosen.is_some() {
+        return chosen;
+    }
     // 2. What stands before an author's posts (`controls_first`).
     for prefer in [true, false] {
         for (author, held, row) in rows() {
@@ -6436,9 +6449,10 @@ fn choose(
             }
         }
     }
-    // 4. Only when no need, prerequisite, body or debt above is eligible from the peer: a newer
-    // head it committed, held here, above this node's committed one. Every ask above is made
-    // under such a head already, and its answer commits it.
+    // 4. Otherwise, when no need, prerequisite, body or debt above is eligible from the peer:
+    // a newer head it committed, held here, above this node's committed one. Earlier ordinary
+    // asks may already promote it with their current-committed-size anchor; an original-proof
+    // repair using its own anchor need not commit the head.
     for prefer in [true, false] {
         for (author, held, row) in rows() {
             if let Some(ask) = promotion(author, held, row).and_then(|ask| pass(prefer, ask)) {

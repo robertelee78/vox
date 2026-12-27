@@ -40,6 +40,11 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
   *(Amended 2026-12-06, amendment 5: the decider's ruling on the durability trade; a received
   governance entry that its author's held head already follows is saved without its own flush
   while the node catches up, in the section "Amendment 5".)*
+  *(Amended 2026-12-27, amendment 6: an implementation refinement selected by the coordinating
+  session under the approved ADR-059 FP-7 work, with independent review. A covered
+  control-coverage ask may yield to an uncovered head promotion from the same peer, as specified
+  at PL-16.3 and PL-30.5 and in "Amendment 6". This records the delegated scheduling choice, not
+  a new product ruling by the decider or a claim of implementation, acceptance or delivery.)*
 - **Date**: 2026-11-24
 - **Deciders**: Robert E. Lee
 - **Tags**: sync, fetching, serving, admission, KISS, release
@@ -686,6 +691,12 @@ app is a waste".
   3. The loop asks needs before promotions and debt, and keeps PL-4's alternation of newest
      and oldest debt. For an author of whom nothing is admitted, it asks for the control coverage of
      the author's history, then for those controls, then for the newest page, then older pages.
+     *(Amended 2026-12-27, amendment 6.)* Before repeating a control-coverage ask already
+     covered by a live request, the exact-needs class MAY instead ask the first uncovered head
+     promotion eligible from that same peer, in the existing author-turn order. If none is
+     eligible, the covered control ask remains immediately eligible. No request waits for another
+     provider to finish, and the first uncovered control ask keeps its existing priority. This
+     changes no need, proof, permission, admission or debt obligation.
   4. A need is anchored on what this node knew before the step that recorded it, so a head
      committed in between meets the need at the next plan.
   - *Source*: design.md:167, :169, :173 (which withdraws :169's "a need that names a position is
@@ -1136,6 +1147,9 @@ app is a waste".
      oldest, this node's own oldest first. Only positions walked, ready, in admission or waiting
      are taken off what is owed, never a whole connection, author or head; only bytes can hold back
      another ask.
+     *(Amended 2026-12-27, amendment 6.)* The covered-control preference at PL-16.3 is the
+     sole exception to this item's promotion ordering; it leaves the covered ask available when
+     the peer offers no uncovered promotion.
   6. *(Amended 2026-11-26, amendment 3, by the loop reviewer's ruling.)* An author's ready posts
      are taken newest and oldest in turn, newest first; urgent takes (controls and waited-for
      positions) stay oldest first. This is a narrow, ruled exception to the admission-order
@@ -2215,6 +2229,22 @@ answer from a current view as before. What the view holds is unchanged. On the t
 join's publications fell from 949 to 230, the room's detail was rebuilt 170 times instead of 626,
 and the time in the walk above fell from 6.7 s to 0.4 s (loads 126, and 118 falling to 37).
 Join work without the trace: 9.04 s (load 13 falling to 8) and 9.80 s (load 8).
+
+## Amendment 6 (2026-12-27): useful head work before a duplicate control proof
+
+During catch-up, all connection loops can repeat the same control-coverage proof while their
+peers offer newer heads that no request is fetching. Those copies can occupy the loops before
+the heads needed for current access are asked.
+
+The coordinating session selects the narrow preference at PL-16.3 and PL-30.5 under the approved
+ADR-059 FP-7 work. The existing exact-needs class, author-turn order and head eligibility decide
+which uncovered promotion can take the slot. If none is eligible, the duplicate remains eligible
+immediately. No obligation, authority check or current-access acceptance ceiling changes.
+
+A strict reservation is rejected: a provider can remain connected without completing its answer,
+so making other loops wait for that request would remove the available providers' escape path.
+The preference adds no reservation, timer, wake, need kind or state. Independent review and real
+consumer proof remain necessary before the correction can be accepted and delivered.
 
 ## Counts, by reading (the diff decides)
 
