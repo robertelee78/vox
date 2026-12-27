@@ -730,21 +730,74 @@ pub(super) fn combine_parent(
     seq: u64,
 ) -> Result<()> {
     let input = room.history_read(store)?;
-    let included = input.history_inclusion_receipt(&head, &author, seq)?;
-    let prefix = input.history_prefix_receipt(&head, &author, seq)?;
-    // MP-9: an unlinked prefix makes no parent receipt; it is not the accepted chain.
-    let prefix = match prefix {
-        Some(prefix) if unlinked_prefix(&input, &prefix)? => None,
-        other => other,
-    };
+    let parent = combined_parent(&input, head, author, seq)?;
     drop(input);
-    if let (Some(included), Some(prefix)) = (included, prefix) {
-        let parent = governance::VerifiedParentPrefix::new(included, prefix)?;
+    if let Some(parent) = parent {
         room.history_write_tracked(store, committed, |index| {
             index.keep_history_parent_receipt(&parent)
         })?;
     }
     Ok(())
+}
+
+/// One bundle's parents, after its prefix publication and head promotion. Each predicate
+/// reads only its exact position: earlier parent writes cannot change a later one's input.
+/// The MVCC read owns no writer lock; only one parent is decoded at a time under one batch.
+pub(super) fn combine_parents(
+    room: &impl HistoryAdmissionRoom,
+    store: &Store,
+    committed: &std::sync::atomic::AtomicBool,
+    head: Digest32,
+    author: Digest32,
+    mut positions: impl Iterator<Item = u64>,
+) -> Result<()> {
+    let Some(mut seq) = positions.next() else {
+        return Ok(());
+    };
+    let input = room.history_read(store)?;
+    // Do not open an empty write. Once one parent qualifies, all remaining parents share it.
+    let first = loop {
+        if let Some(parent) = combined_parent(&input, head, author, seq)? {
+            break parent;
+        }
+        let Some(next) = positions.next() else {
+            return Ok(());
+        };
+        seq = next;
+    };
+    room.history_write_tracked(store, committed, |index| {
+        index.keep_history_parent_receipt(&first)?;
+        drop(first);
+        for seq in positions {
+            if let Some(parent) = combined_parent(&input, head, author, seq)? {
+                index.keep_history_parent_receipt(&parent)?;
+            }
+        }
+        Ok(())
+    })?;
+    drop(input);
+    Ok(())
+}
+
+fn combined_parent(
+    input: &entry_store::Read<'_>,
+    head: Digest32,
+    author: Digest32,
+    seq: u64,
+) -> Result<Option<governance::VerifiedParentPrefix>> {
+    let included = input.history_inclusion_receipt(&head, &author, seq)?;
+    let prefix = input.history_prefix_receipt(&head, &author, seq)?;
+    // MP-9: an unlinked prefix makes no parent receipt; it is not the accepted chain.
+    let prefix = match prefix {
+        Some(prefix) if unlinked_prefix(input, &prefix)? => None,
+        other => other,
+    };
+    match (included, prefix) {
+        (Some(included), Some(prefix)) => {
+            governance::VerifiedParentPrefix::new(included, prefix).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 pub(super) fn promote_head(

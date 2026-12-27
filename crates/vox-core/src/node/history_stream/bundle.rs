@@ -772,12 +772,22 @@ pub(crate) fn check(
             Ok(())
         })?;
     }
+    // All prefix receipts are published above. Parent combination reads that one immutable
+    // snapshot, keeping the same order and checks but committing the derived parents together.
+    super::admission::combine_parents(
+        room,
+        store,
+        committed,
+        head_id,
+        author,
+        included
+            .iter()
+            .map(|(proved, _)| proved.header().entry().skeleton.seq)
+            .filter(|seq| !redundant(*seq)),
+    )?;
     let mut receipts = Vec::new();
     for (proved, _) in &included {
         let seq = proved.header().entry().skeleton.seq;
-        if !redundant(seq) {
-            super::admission::combine_parent(room, store, committed, head_id, author, seq)?;
-        }
         if prefixes
             .iter()
             .any(|(prefix, _)| prefix.prefix().leaves == seq)
