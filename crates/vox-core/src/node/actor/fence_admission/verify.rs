@@ -33,12 +33,14 @@ struct AdoptionCandidate {
 
 /// Verify stored evidence without installing a current-state witness.
 pub(in crate::node::actor) fn for_adoption(
+    serving: Arc<Serving>,
     local: Arc<PrivateServing>,
     room: Arc<RoomLock>,
     store: Arc<Store>,
     evidence: Evidence,
 ) -> Result<Option<Adoption>> {
     let admission = Admission {
+        serving,
         id: evidence.manifest.room,
         epoch: evidence.manifest.epoch,
         source: Source::Stored {
@@ -48,10 +50,13 @@ pub(in crate::node::actor) fn for_adoption(
         room,
         store,
     };
-    admission.adoption(evidence)
+    let result = admission.adoption(evidence);
+    admission.original_proofs_needed(result.as_ref().err());
+    result
 }
 
 pub(super) struct Admission {
+    serving: Arc<Serving>,
     local: Arc<PrivateServing>,
     room: Arc<RoomLock>,
     store: Arc<Store>,
@@ -74,6 +79,7 @@ enum Source {
 impl Admission {
     pub(super) fn new(c: &Connection, local: Arc<PrivateServing>) -> Self {
         Self {
+            serving: Arc::clone(&c.serving),
             local,
             room: Arc::clone(&c.shared),
             store: Arc::clone(&c.store),
@@ -87,12 +93,14 @@ impl Admission {
     }
 
     pub(super) fn revalidate(
+        serving: Arc<Serving>,
         local: Arc<PrivateServing>,
         room: Arc<RoomLock>,
         store: Arc<Store>,
         evidence: Evidence,
     ) -> Result<()> {
         let admission = Self {
+            serving,
             local,
             room,
             store,
@@ -807,6 +815,43 @@ impl Admission {
     }
 
     pub(super) fn install(&self, evidence: Evidence) -> Result<bool> {
+        let result = self.install_checked(evidence);
+        self.original_proofs_needed(result.as_ref().err());
+        result
+    }
+
+    fn original_proofs_needed(&self, error: Option<&Error>) {
+        if !matches!(
+            error,
+            None | Some(Error::Profile(
+                "Pending: original source inclusion leaf missing"
+                    | "Pending: original source inclusion block missing"
+            ))
+        ) {
+            return;
+        }
+        let room = self.room.blocking_lock();
+        if self.retired()
+            || room.channel_id() != self.id
+            || room.epoch() != self.epoch
+            || current(&self.local, &self.store).is_err()
+        {
+            return;
+        }
+        let pending = room
+            .history_read(&self.store)
+            .and_then(|read| read.pending_original_proofs());
+        if let Ok(pending) = pending {
+            self.serving.original_proofs_needed(
+                self.id,
+                &self.room,
+                &self.local.evidence.frontier,
+                pending,
+            );
+        }
+    }
+
+    fn install_checked(&self, evidence: Evidence) -> Result<bool> {
         let _lease = self
             .local
             .secret_work

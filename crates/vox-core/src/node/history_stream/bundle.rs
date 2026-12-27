@@ -698,33 +698,43 @@ pub(crate) fn check(
         for header in &headers {
             index.keep_history_header(header)?;
         }
-        for (proved, ranges) in &included {
-            if redundant(proved.header().entry().skeleton.seq) {
-                continue;
+        index.keep_history_proof_ranges(
+            head_id,
+            tree,
+            included
+                .iter()
+                .filter(|(proved, _)| !redundant(proved.header().entry().skeleton.seq))
+                .flat_map(|(proved, ranges)| {
+                    needed_ranges(
+                        ranges,
+                        inclusion_ranges(
+                            proved.header().entry().skeleton.seq,
+                            proved.root().leaves,
+                        ),
+                    )
+                })
+                .chain(
+                    prefixes
+                        .iter()
+                        .filter(|(prefix, _)| kept_prefix(prefix))
+                        .flat_map(|(prefix, ranges)| {
+                            needed_ranges(
+                                ranges,
+                                consistency_ranges(prefix.prefix().leaves, prefix.root().leaves),
+                            )
+                        }),
+                ),
+        )?;
+        for (proved, _) in &included {
+            if !redundant(proved.header().entry().skeleton.seq) {
+                index.keep_history_inclusion_receipt(proved)?;
             }
-            keep_needed(
-                index,
-                head_id,
-                tree,
-                ranges,
-                inclusion_ranges(proved.header().entry().skeleton.seq, proved.root().leaves)?,
-            )?;
-            index.keep_history_inclusion_receipt(proved)?;
         }
-        for (prefix, ranges) in &prefixes {
-            if !kept_prefix(prefix) {
-                continue;
+        for (prefix, _) in &prefixes {
+            if kept_prefix(prefix) {
+                // Not an accepted-chain fact until this head is accepted.
+                index.keep_history_prefix_receipt(prefix)?;
             }
-            keep_needed(
-                index,
-                head_id,
-                tree,
-                ranges,
-                consistency_ranges(prefix.prefix().leaves, prefix.root().leaves)?,
-            )?;
-            // Under this head only, unless it is already accepted: its range [1, n] is a fact
-            // of the accepted chain only once the head is (`keep_history_prefix_receipt`).
-            index.keep_history_prefix_receipt(prefix)?;
         }
         Ok(())
     })?;
@@ -801,18 +811,24 @@ pub(crate) fn check(
     // this node did not hold before only when it covers a position not covered yet.
     if !proved_controls.is_empty() && accepted {
         brought |= room.history_write_tracked(store, committed, |index| {
+            index.keep_history_proof_ranges(
+                head_id,
+                tree,
+                proved_controls.iter().flat_map(|(_, ranges)| {
+                    let mut collapsed = 0;
+                    ranges.iter().filter_map(move |(start, descriptor)| {
+                        if *start <= collapsed {
+                            return None;
+                        }
+                        if descriptor.controls == 0 {
+                            collapsed = start + descriptor.leaves - 1;
+                        }
+                        Some(Ok((*start, *descriptor)))
+                    })
+                }),
+            )?;
             let mut grew = false;
-            for (proved, ranges) in &proved_controls {
-                let mut collapsed = 0;
-                for (start, descriptor) in ranges {
-                    if *start <= collapsed {
-                        continue;
-                    }
-                    index.keep_history_proof_range(head_id, tree, *start, *descriptor)?;
-                    if descriptor.controls == 0 {
-                        collapsed = start + descriptor.leaves - 1;
-                    }
-                }
+            for (proved, _) in &proved_controls {
                 match index.keep_control_coverage(proved, 0)? {
                     entry_store::sparse::CoverageKept::Partial => {
                         return Err(invalid("bundle control coverage incomplete"));
@@ -848,21 +864,24 @@ pub(crate) fn check(
     })
 }
 
-fn keep_needed(
-    index: &mut entry_store::Write<'_, '_>,
-    head: Digest32,
-    tree: TreeBinding,
+fn needed_ranges(
     ranges: &Ranges,
-    needed: Vec<TreeRange>,
-) -> Result<()> {
-    for (start, descriptor) in ranges {
-        let range = TreeRange {
-            start: *start,
-            leaves: descriptor.leaves,
-        };
-        if needed.contains(&range) {
-            index.keep_history_proof_range(head, tree, *start, *descriptor)?;
-        }
-    }
-    Ok(())
+    needed: Result<Vec<TreeRange>>,
+) -> impl Iterator<Item = Result<(u64, Descriptor)>> + '_ {
+    let (needed, error) = match needed {
+        Ok(needed) => (needed, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    error.into_iter().map(Err).chain(
+        ranges
+            .iter()
+            .filter(move |(start, descriptor)| {
+                let range = TreeRange {
+                    start: *start,
+                    leaves: descriptor.leaves,
+                };
+                needed.contains(&range)
+            })
+            .map(|(start, descriptor)| Ok((*start, *descriptor))),
+    )
 }

@@ -92,7 +92,35 @@ impl Serving {
     }
 
     pub(crate) fn set_private(&self, private: Option<Arc<crate::node::actor::PrivateServing>>) {
-        *self.private.lock().unwrap_or_else(|e| e.into_inner()) = private;
+        let mut current = self.private.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "authority-candidate")]
+        if private.is_none() {
+            if let Some(current) = current.as_ref() {
+                current.forget_original_proofs(None);
+            }
+        }
+        *current = private;
+    }
+
+    /// Enroll only while this exact open room is still served. Holding these short metadata
+    /// locks through the update makes withdrawal/locking win over a late verifier callback.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn original_proofs_needed(
+        &self,
+        id: Digest32,
+        channel: &Arc<crate::node::channel::RoomLock>,
+        frontier: &super::pull::Frontier,
+        pending: Option<Vec<(Digest32, crate::log::history::TreeBinding, u64)>>,
+    ) -> bool {
+        let rooms = self.rooms();
+        if !rooms
+            .get(&id)
+            .is_some_and(|entry| entry.room.channel.ptr_eq(&Arc::downgrade(channel)))
+        {
+            return false;
+        }
+        let private = self.private.lock().unwrap_or_else(|e| e.into_inner());
+        private.is_some() && frontier.original_proofs_needed(id, pending)
     }
 
     fn rooms(&self) -> std::sync::MutexGuard<'_, BTreeMap<Digest32, Entry>> {
@@ -247,6 +275,10 @@ impl Serving {
     pub(crate) fn withdraw(&self, id: Digest32) {
         if let Some(entry) = self.rooms().remove(&id) {
             entry.live.into_values().for_each(Live::retire);
+        }
+        #[cfg(feature = "authority-candidate")]
+        if let Some(private) = self.private() {
+            private.forget_original_proofs(Some(id));
         }
     }
 }

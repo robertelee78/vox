@@ -30,6 +30,20 @@ pub(super) struct Local {
     >,
 }
 
+impl PrivateServing {
+    pub(crate) fn forget_original_proofs(&self, room: Option<Digest32>) {
+        self.evidence.frontier.forget_original_proofs(room);
+    }
+
+    pub(crate) async fn original_proofs_ready(&self, room: Digest32) -> Result<()> {
+        self.evidence
+            .events
+            .send(NetEvent::FenceReceived { room })
+            .await
+            .map_err(|_| Error::AtRestLocked)
+    }
+}
+
 impl Local {
     pub(super) fn new(node: &Node) -> Self {
         Self {
@@ -90,6 +104,9 @@ impl Node {
                 .collect::<Vec<_>>()
         };
         for (room, authorization) in changed {
+            if authorization {
+                self.history_frontier.forget_original_proofs(Some(room));
+            }
             if let Some(identity) = view.identity.as_ref().filter(|_| authorization) {
                 fence::changed(identity.fingerprint, room);
             }

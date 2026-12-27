@@ -16,6 +16,7 @@ use crate::log::history::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct OriginalWait {
     head: Digest32,
+    head_leaves: u64,
     binding: TreeBinding,
     from: u64,
     selected: crate::log::history::TreeRange,
@@ -1500,15 +1501,29 @@ impl Read<'_> {
     ) {
         let want = OriginalWait {
             head: head.id(),
+            head_leaves: head.root.leaves,
             binding: head.binding,
             from,
             selected,
             missing,
         };
         let mut waits = self.original_waits.borrow_mut();
-        if waits.ranges.contains(&want) {
+        if waits.ranges.contains(&want)
+            || waits.ranges.iter().any(|held| {
+                held.binding == want.binding
+                    && held.from == want.from
+                    && held.head_leaves > want.head_leaves
+            })
+        {
             return;
         }
+        // Supersede only scheduling work for an older endpoint of this feed and anchor.
+        // This does not assert ancestry; equal-height conflicts and other anchors stay.
+        waits.ranges.retain(|held| {
+            held.binding != want.binding
+                || held.from != want.from
+                || held.head_leaves >= want.head_leaves
+        });
         if waits.ranges.len() == crate::log::history::MAX_TREE_DEPTH {
             waits.unknown = true;
         } else {
@@ -1516,32 +1531,31 @@ impl Read<'_> {
         }
     }
 
-    /// One incoming Sender deferral may ask its author's latest exact proof need.
-    /// This is read only at that failure, never by ordinary history planning.
+    /// Exact unresolved original branches, newest first, bounded by `OriginalWaits`.
+    /// Read at verification failure or after new proof material, never on every pull plan.
+    /// Overflow remains undecided until the existing proof-readiness wake retries verification.
     #[cfg(feature = "authority-candidate")]
-    pub(crate) fn pending_original_proof(
+    pub(crate) fn pending_original_proofs(
         &self,
-        author: &Digest32,
-    ) -> Result<Option<(Digest32, TreeBinding, u64)>> {
-        let want = {
-            let waits = self.original_waits.borrow();
-            if waits.unknown {
-                return Ok(None);
-            }
-            waits
-                .ranges
-                .iter()
-                .rev()
-                .find(|want| want.binding.author == *author)
-                .copied()
-        };
-        let Some(want) = want else {
-            return Ok(None);
-        };
-        if self.original_wait_ready(want)? {
+    ) -> Result<Option<Vec<(Digest32, TreeBinding, u64)>>> {
+        let waits = self.original_waits.borrow();
+        if waits.unknown {
             return Ok(None);
         }
-        Ok(Some((want.head, want.binding, want.from)))
+        let mut pending = Vec::new();
+        for want in waits.ranges.iter().rev() {
+            if want.binding.room != *self.channel
+                || want.binding.scope != LogScope::Public
+                || self.original_wait_ready(*want)?
+            {
+                continue;
+            }
+            let proof = (want.head, want.binding, want.from);
+            if !pending.contains(&proof) {
+                pending.push(proof);
+            }
+        }
+        Ok(Some(pending))
     }
 
     #[cfg(feature = "authority-candidate")]
@@ -3252,55 +3266,74 @@ impl Write<'_, '_> {
         }
         Ok(())
     }
-    /// One fully verified wire piece of a durable inclusion/prefix receipt or of a control
-    /// coverage's trace, written in that owner's transaction so it can be served again after a
-    /// restart. An existing key writes nothing. This does not change prefix acceptance. A full
-    /// aligned block under a head of the author's accepted chain is kept once, by author and
-    /// position (`keep_history_blocks`), the copy every committed source reads first; only the
-    /// right edge, and every piece under a head not accepted, is kept under the head.
-    pub(crate) fn keep_history_proof_range(
+    /// Fully verified pieces of one head's durable receipts or control coverage, retained in
+    /// their owner's transaction. Existing keys write nothing. Full aligned blocks of an
+    /// accepted head are kept by author and position; all other pieces remain head-specific.
+    /// Range retention cannot change this head's acceptance, so decide that route once, lazily
+    /// at the first aligned piece. No decision or validation is needed for an empty iterator.
+    pub(crate) fn keep_history_proof_ranges(
         &mut self,
         head: Digest32,
         binding: TreeBinding,
-        start: u64,
-        descriptor: Descriptor,
+        ranges: impl IntoIterator<Item = Result<(u64, Descriptor)>>,
     ) -> Result<()> {
-        self.require_sparse_idle()?;
-        if binding.room != *self.channel {
-            return Err(invalid("proof-serving range room"));
-        }
-        descriptor.validate()?;
-        if full_block(start, descriptor.leaves) {
-            let roots = self.directory.active.sparse;
-            let source = Source::Batch(self.batch);
-            if let Some(target) = source.sparse_head(self.sek, self.channel, roots, &head)? {
-                if target.binding == binding
-                    && source.sparse_head_accepted(self.sek, self.channel, roots, &target)?
-                {
-                    return self.keep_history_range(binding, start, descriptor);
+        let mut accepted_route = None;
+        for range in ranges {
+            let (start, descriptor) = range?;
+            self.require_sparse_idle()?;
+            if binding.room != *self.channel {
+                return Err(invalid("proof-serving range room"));
+            }
+            descriptor.validate()?;
+            if full_block(start, descriptor.leaves) {
+                let route = match accepted_route {
+                    Some(accepted) => accepted,
+                    None => {
+                        let roots = self.directory.active.sparse;
+                        let source = Source::Batch(self.batch);
+                        let accepted =
+                            match source.sparse_head(self.sek, self.channel, roots, &head)? {
+                                Some(target) if target.binding == binding => source
+                                    .sparse_head_accepted(self.sek, self.channel, roots, &target)?,
+                                _ => false,
+                            };
+                        accepted_route = Some(accepted);
+                        accepted
+                    }
+                };
+                if route {
+                    self.keep_history_range(binding, start, descriptor)?;
+                    continue;
                 }
             }
-        }
-        let key = proof_range_key(&head, binding, start, descriptor.leaves)?;
-        if let Some(id) = Source::Batch(self.batch).number(
-            self.sek,
-            self.channel,
-            self.directory.active.sparse.objects,
-            &object_key(ObjectKind::ProofRange, &key),
-        )? {
-            let bytes =
-                Source::Batch(self.batch).sparse_record(self.sek, self.channel, id, STATE_BYTES)?;
-            if decode_proof_range(&bytes, &head, binding, start, descriptor.leaves)? != descriptor {
-                return Err(invalid("conflicting proof-serving range"));
+            let key = proof_range_key(&head, binding, start, descriptor.leaves)?;
+            if let Some(id) = Source::Batch(self.batch).number(
+                self.sek,
+                self.channel,
+                self.directory.active.sparse.objects,
+                &object_key(ObjectKind::ProofRange, &key),
+            )? {
+                let bytes = Source::Batch(self.batch).sparse_record(
+                    self.sek,
+                    self.channel,
+                    id,
+                    STATE_BYTES,
+                )?;
+                if decode_proof_range(&bytes, &head, binding, start, descriptor.leaves)?
+                    != descriptor
+                {
+                    return Err(invalid("conflicting proof-serving range"));
+                }
+                continue;
             }
-            return Ok(());
+            let mut e = Encoder::new();
+            e.array(5).uint(1).bytes(&head);
+            binding.encode(&mut e);
+            e.uint(start);
+            descriptor.encode(&mut e);
+            self.save_history_object(ObjectKind::ProofRange, key, &e.finish())?;
         }
-        let mut e = Encoder::new();
-        e.array(5).uint(1).bytes(&head);
-        binding.encode(&mut e);
-        e.uint(start);
-        descriptor.encode(&mut e);
-        self.save_history_object(ObjectKind::ProofRange, key, &e.finish())
+        Ok(())
     }
     /// One slice of the one-time reclamation of an old store's proof-serving cache: it visits at
     /// most `PROOF_CLEANUP_VISITS` object locators and deletes at most `PROOF_CLEANUP_DELETES`

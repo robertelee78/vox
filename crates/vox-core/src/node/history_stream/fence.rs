@@ -285,8 +285,8 @@ impl Asking {
         std::future::pending().await
     }
 
-    /// Capture one exact incoming dependency while this deferral still names its Sender.
-    /// Adoption-only waits do not initiate requests here.
+    /// Keep the incoming transfer's existing immediate repair attempt. The same registered
+    /// needs also serve stored adoption failures, under the shared exact-proof ask builder.
     pub(super) async fn original_proof(
         &self,
         c: &Connection,
@@ -311,7 +311,10 @@ impl Asking {
             if room.history_author_frozen(&sender) {
                 return Ok(None);
             }
-            room.history_read(store)?.pending_original_proof(&sender)
+            Ok(room
+                .history_read(store)?
+                .pending_original_proofs()?
+                .and_then(|pending| pending.into_iter().next()))
         })
         .await
     }
