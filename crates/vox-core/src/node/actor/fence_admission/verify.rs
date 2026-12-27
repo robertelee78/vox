@@ -37,7 +37,7 @@ pub(in crate::node::actor) fn for_adoption(
     room: Arc<RoomLock>,
     store: Arc<Store>,
     evidence: Evidence,
-) -> Result<Adoption> {
+) -> Result<Option<Adoption>> {
     let admission = Admission {
         id: evidence.manifest.room,
         epoch: evidence.manifest.epoch,
@@ -204,7 +204,64 @@ impl Admission {
         Ok(chosen)
     }
 
-    fn adoption(&self, evidence: Evidence) -> Result<Adoption> {
+    /// Declining optional adoption grants nothing. The stored envelope's authenticated cut
+    /// only narrows the existing ordinary-path waiver; positive use still verifies originals.
+    fn ordinary_sender_caught_up(
+        &self,
+        manifest: &Manifest,
+        instance: [u8; 16],
+        binding: Digest32,
+        statement: &SenderStatement,
+    ) -> Result<bool> {
+        let sender = statement.sender;
+        let room = self.room.blocking_lock();
+        self.check(&room, manifest)?;
+        if room.history_instance(&self.store)? != instance
+            || fence::binding(&room, &self.store)? != binding
+            || room
+                .fence_manifest(&self.store, manifest.subject)?
+                .as_ref()
+                .map(Manifest::id)
+                != Some(manifest.id())
+            || !self.local.evidence.reads(&sender)
+            || !eligible(&room, &self.store, &sender)?
+        {
+            return Err(refused());
+        }
+        let Some(head) = room.history_head(&self.store, &sender)? else {
+            // No accepted head was already an ordinary-path exit, not an adoption request.
+            return Ok(true);
+        };
+        if head.root.leaves < statement.head.head.root.leaves
+            || (head.root.leaves == statement.head.head.root.leaves
+                && head.target() != statement.head.head)
+        {
+            return Ok(false);
+        }
+        let read = room.history_read(&self.store)?;
+        if read.control_sources_complete(&head.id(), head.root.leaves)?
+            && read.control_effects_complete(&head.id(), head.root.leaves)?
+        {
+            return Ok(true);
+        }
+        // Keep a functioning participant on the ordinary path for a short extension, but
+        // compare both the old predicate and the stored cut against this same accepted head.
+        if let Some((held, _)) = read.history_held_through(&sender) {
+            if head.root.leaves.saturating_sub(held) <= crate::log::history::MAX_PAGE_ENTRIES as u64
+                && read.control_sources_complete(&head.id(), held)?
+                && read.control_effects_complete(&head.id(), held)?
+                && room.has_sender_key(&sender)
+                && room.may_read(&self.store, &sender, &room.me())?
+                && read.parked_before(&sender)?.is_none()
+                && read.service_deadline_active()?.is_none()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn adoption(&self, evidence: Evidence) -> Result<Option<Adoption>> {
         use crate::governance::sender_statement::{AdministrativeEligibility, ConsentValue};
 
         let _lease = self
@@ -245,15 +302,20 @@ impl Admission {
             .ring
             .as_ref()
             .ok_or(Error::AtRestLocked)?;
-        let original = SealedSenderArtifact::from_wire(&evidence.bytes)?
-            .open(
-                &ring.blocking_lock(),
-                &context,
-                sender,
-                recipient,
-                self.now().get(),
-            )?
-            .verify_originals(self.id, sender, recipient)?;
+        let opened = SealedSenderArtifact::from_wire(&evidence.bytes)?.open(
+            &ring.blocking_lock(),
+            &context,
+            sender,
+            recipient,
+            self.now().get(),
+        )?;
+        // open authenticates the owner and exact room/epoch/sender/recipient. Using that
+        // statement only to decline adoption avoids repeating the full original closure
+        // for an already caught-up ordinary reader on every publication-news pass.
+        if self.ordinary_sender_caught_up(manifest, instance, binding, &opened.signed.statement)? {
+            return Ok(None);
+        }
+        let original = opened.verify_originals(self.id, sender, recipient)?;
         let statement = original.statement();
         if !matches!(&statement.value.consent, ConsentValue::Grant { source, .. }
             if statement.value.reset.as_ref().is_none_or(|reset| source.seq > reset.seq))
@@ -262,6 +324,34 @@ impl Admission {
             return Err(Error::Profile(
                 "Pending: sender has no current effective grant",
             ));
+        }
+
+        {
+            let room = self.room.blocking_lock();
+            self.check(&room, manifest)?;
+            if room.history_instance(&self.store)? != instance
+                || fence::binding(&room, &self.store)? != binding
+                || room
+                    .fence_manifest(&self.store, manifest.subject)?
+                    .as_ref()
+                    .map(Manifest::id)
+                    != Some(manifest.id())
+                || !self.local.evidence.reads(&sender)
+                || !eligible(&room, &self.store, &sender)?
+            {
+                return Err(refused());
+            }
+            let head = room.history_head(&self.store, &sender)?;
+            let accepted = head.as_ref().map_or(0, |head| head.root.leaves);
+            if accepted < statement.head.head.root.leaves {
+                // A complete old prefix is not a caught-up sender. The verified stored
+                // original names the missing cut; promote through the existing ordinary
+                // need even when its portable artifact already carries the branch proof.
+                self.local
+                    .evidence
+                    .frontier
+                    .adoption_head_needed(self.id, sender, accepted);
+            }
         }
 
         let mut chosen = self.select_adoption(sender, recipient, creator)?;
@@ -367,7 +457,7 @@ impl Admission {
         let binding = room
             .history_read(&self.store)?
             .current_binding(&recipient, binding)?;
-        Ok(Adoption {
+        Ok(Some(Adoption {
             sender: verified,
             authority: chosen.authority,
             manifests: chosen.manifests,
@@ -375,7 +465,7 @@ impl Admission {
             valid_until,
             heads,
             binding,
-        })
+        }))
     }
 
     /// Compare whole issuer sets, proving every changed branch. Incomparable
@@ -551,6 +641,11 @@ impl Admission {
                 Vec::new()
             }
         } else {
+            self.local.evidence.frontier.adoption_head_needed(
+                self.id,
+                boundary.head.binding.author,
+                current.root.leaves,
+            );
             let prefix = Boundary {
                 head: current.target(),
                 terminal: [0; 32],
@@ -561,16 +656,7 @@ impl Admission {
                 .get(&boundary.head.id())
                 .ok_or_else(refused)?;
             if !Self::has_branch(receipts, &prefix, later) {
-                if let Err(error) = self.branch_with_sources(&prefix, later, Some(artifact)) {
-                    if candidate::missing_original_range(&error) {
-                        self.local.evidence.frontier.adoption_head_needed(
-                            self.id,
-                            boundary.head.binding.author,
-                            current.root.leaves,
-                        );
-                    }
-                    return Err(error);
-                }
+                self.branch_with_sources(&prefix, later, Some(artifact))?;
             }
             Vec::new()
         };
