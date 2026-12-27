@@ -334,9 +334,8 @@ impl Asking {
             }
             Error::SignatureInvalid => Some("room evidence signature is invalid"),
             Error::PeerRefused(crate::wire::WireError::SessionBusy) => Some("provider is busy"),
-            Error::PeerRefused(_) | Error::StreamRefused(_) => {
-                Some("provider refused room evidence")
-            }
+            Error::PeerRefused(_) => Some("provider refused room evidence"),
+            Error::StreamRefused(_) => Some("room evidence transfer was refused"),
             Error::Unreachable(_) => Some("provider unavailable"),
             _ => None,
         };
