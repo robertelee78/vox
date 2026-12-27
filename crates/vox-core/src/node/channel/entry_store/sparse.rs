@@ -16,6 +16,7 @@ use crate::log::history::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct OriginalWait {
     head: Digest32,
+    head_leaves: u64,
     binding: TreeBinding,
     from: u64,
     selected: crate::log::history::TreeRange,
@@ -1500,15 +1501,29 @@ impl Read<'_> {
     ) {
         let want = OriginalWait {
             head: head.id(),
+            head_leaves: head.root.leaves,
             binding: head.binding,
             from,
             selected,
             missing,
         };
         let mut waits = self.original_waits.borrow_mut();
-        if waits.ranges.contains(&want) {
+        if waits.ranges.contains(&want)
+            || waits.ranges.iter().any(|held| {
+                held.binding == want.binding
+                    && held.from == want.from
+                    && held.head_leaves > want.head_leaves
+            })
+        {
             return;
         }
+        // Supersede only scheduling work for an older endpoint of this feed and anchor.
+        // This does not assert ancestry; equal-height conflicts and other anchors stay.
+        waits.ranges.retain(|held| {
+            held.binding != want.binding
+                || held.from != want.from
+                || held.head_leaves >= want.head_leaves
+        });
         if waits.ranges.len() == crate::log::history::MAX_TREE_DEPTH {
             waits.unknown = true;
         } else {
@@ -1516,32 +1531,31 @@ impl Read<'_> {
         }
     }
 
-    /// One incoming Sender deferral may ask its author's latest exact proof need.
-    /// This is read only at that failure, never by ordinary history planning.
+    /// Exact unresolved original branches, newest first, bounded by `OriginalWaits`.
+    /// Read at verification failure or after new proof material, never on every pull plan.
+    /// Overflow remains undecided until the existing proof-readiness wake retries verification.
     #[cfg(feature = "authority-candidate")]
-    pub(crate) fn pending_original_proof(
+    pub(crate) fn pending_original_proofs(
         &self,
-        author: &Digest32,
-    ) -> Result<Option<(Digest32, TreeBinding, u64)>> {
-        let want = {
-            let waits = self.original_waits.borrow();
-            if waits.unknown {
-                return Ok(None);
-            }
-            waits
-                .ranges
-                .iter()
-                .rev()
-                .find(|want| want.binding.author == *author)
-                .copied()
-        };
-        let Some(want) = want else {
-            return Ok(None);
-        };
-        if self.original_wait_ready(want)? {
+    ) -> Result<Option<Vec<(Digest32, TreeBinding, u64)>>> {
+        let waits = self.original_waits.borrow();
+        if waits.unknown {
             return Ok(None);
         }
-        Ok(Some((want.head, want.binding, want.from)))
+        let mut pending = Vec::new();
+        for want in waits.ranges.iter().rev() {
+            if want.binding.room != *self.channel
+                || want.binding.scope != LogScope::Public
+                || self.original_wait_ready(*want)?
+            {
+                continue;
+            }
+            let proof = (want.head, want.binding, want.from);
+            if !pending.contains(&proof) {
+                pending.push(proof);
+            }
+        }
+        Ok(Some(pending))
     }
 
     #[cfg(feature = "authority-candidate")]

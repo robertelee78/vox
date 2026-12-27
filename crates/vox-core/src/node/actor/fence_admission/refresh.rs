@@ -89,6 +89,7 @@ impl Sweep {
             room.fence_load(&self.store, subject)?.ok_or_else(refused)?
         };
         verify::Admission::revalidate(
+            Arc::clone(&self.serving),
             Arc::clone(&self.local),
             Arc::clone(&self.room),
             Arc::clone(&self.store),
@@ -249,6 +250,7 @@ impl Sweep {
             room.fence_load(&self.store, subject)?.ok_or_else(refused)?
         };
         verify::for_adoption(
+            Arc::clone(&self.serving),
             Arc::clone(&self.local),
             Arc::clone(&self.room),
             Arc::clone(&self.store),

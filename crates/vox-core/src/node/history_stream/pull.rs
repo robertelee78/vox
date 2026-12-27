@@ -959,6 +959,14 @@ impl Holdings {
 /// brings it, under whatever committed head, meets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Need {
+    /// One registered original branch under an exact public head and anchor. Unlike a
+    /// position/coverage need it cannot borrow another head or the current committed anchor.
+    #[cfg(feature = "authority-candidate")]
+    Original {
+        author: Digest32,
+        head: Digest32,
+        from: u64,
+    },
     /// The receipt of `author`'s entry `seq` (header, inclusion, own prefix [1, seq]): met by an
     /// answer that brings it (`Frontier::received`), or by the position's admission here.
     Position { author: Digest32, seq: u64 },
@@ -1560,7 +1568,8 @@ impl FrontierInner {
     fn prune_current_needs(&mut self, room: Digest32) {
         if let Some(needs) = self.needs.get_mut(&room) {
             needs.retain(|need, _| {
-                self.waiting.contains_key(&(room, Wait::Need(*need)))
+                matches!(need, Need::Original { .. })
+                    || self.waiting.contains_key(&(room, Wait::Need(*need)))
                     || matches!(*need, Need::Position { author, seq }
                         if self.waiting.contains_key(&(room, Wait::At(author, seq))))
             });
@@ -2403,6 +2412,12 @@ impl Frontier {
         let mut waits = Vec::new();
         let author = [0; 32];
         for start in [
+            #[cfg(feature = "authority-candidate")]
+            Need::Original {
+                author,
+                head: [0; 32],
+                from: 0,
+            },
             Need::Position { author, seq: 0 },
             Need::Controls {
                 author,
@@ -2424,6 +2439,10 @@ impl Frontier {
                 continue;
             }
             let (author, kind, range) = match *need {
+                #[cfg(feature = "authority-candidate")]
+                Need::Original { author, from, .. } => {
+                    (author, "original branch proof from", (from, from))
+                }
                 Need::Position { author, seq } => {
                     (author, "entry, proof or context at", (seq, seq))
                 }
@@ -2443,6 +2462,65 @@ impl Frontier {
 
     fn change(&self) {
         self.changed.send_modify(|at| *at = at.wrapping_add(1));
+    }
+
+    /// Mirror only the native verifier's bounded unresolved original ranges. Overflow is
+    /// undecided, not permission to erase or invent a range. Enrollment wakes idle loops.
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn original_proofs_needed(
+        &self,
+        room: Digest32,
+        pending: Option<Vec<(Digest32, crate::log::history::TreeBinding, u64)>>,
+    ) -> bool {
+        let Some(pending) = pending else {
+            return false;
+        };
+        let needs: Vec<_> = pending
+            .into_iter()
+            .filter(|(_, binding, _)| {
+                binding.room == room && binding.scope == crate::log::history::LogScope::Public
+            })
+            .map(|(head, binding, from)| Need::Original {
+                author: binding.author,
+                head,
+                from,
+            })
+            .collect();
+        let retired = lock(&self.inner).needs.get(&room).is_some_and(|held| {
+            held.keys()
+                .any(|need| matches!(need, Need::Original { .. }) && !needs.contains(need))
+        });
+        self.meet(room, |need| {
+            matches!(need, Need::Original { .. }) && !needs.contains(&need)
+        });
+        let mut inner = lock(&self.inner);
+        let mut changed = false;
+        for need in needs {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                inner.needs.entry(room).or_default().entry(need)
+            {
+                slot.insert(None);
+                changed = true;
+            }
+        }
+        if changed {
+            inner.views.remove(&room);
+            drop(inner);
+            self.change();
+        }
+        retired
+    }
+
+    #[cfg(feature = "authority-candidate")]
+    pub(crate) fn forget_original_proofs(&self, room: Option<Digest32>) {
+        if let Some(room) = room {
+            self.meet(room, |need| matches!(need, Need::Original { .. }));
+        } else {
+            let rooms: Vec<_> = lock(&self.inner).needs.keys().copied().collect();
+            for room in rooms {
+                self.meet(room, |need| matches!(need, Need::Original { .. }));
+            }
+        }
     }
 
     /// Prioritize the existing promotion ask when adoption lacks a newer head's branch.
@@ -2473,7 +2551,11 @@ impl Frontier {
         }
         let generation = inner.access_generation.entry(room).or_default();
         *generation = generation.wrapping_add(1);
-        inner.needs.remove(&room);
+        if let Some(needs) = inner.needs.get_mut(&room) {
+            // These are public proof requests, not cached current-access permissions.
+            // Actual authorization changes and room retirement clear them separately.
+            needs.retain(|need, _| matches!(need, Need::Original { .. }));
+        }
         inner.quiet.remove(&room);
         inner.reconsidering.insert(room);
         inner.views.remove(&room);
@@ -5348,7 +5430,9 @@ async fn ask(c: &Connection) -> Result<()> {
             None
         };
         #[cfg(feature = "authority-candidate")]
-        if original_request {
+        if original_request || matches!(ask.need, Some(Need::Original { .. })) {
+            let original_need = ask.need;
+            let original_news = before;
             continued = match exchange(c, ask, received, mark, history.as_deref()).await {
                 Ok(next) => next,
                 Err(error)
@@ -5367,6 +5451,18 @@ async fn ask(c: &Connection) -> Result<()> {
                 }
                 Err(error) => return Err(error),
             };
+            // A successful answer can still leave the exact range unresolved. Spend one
+            // attempt per real news generation, but never interrupt its valid continuation.
+            if continued.is_none() {
+                if let Some(need) = original_need {
+                    let view = c.frontier.view(c.room);
+                    debt.original_refused
+                        .retain(|held, _| view.needs.iter().any(|(live, _)| live == held));
+                    if view.needs.iter().any(|(live, _)| *live == need) {
+                        debt.original_refused.insert(need, original_news);
+                    }
+                }
+            }
             original_continued = continued.is_some();
             continue;
         }
@@ -5380,7 +5476,51 @@ async fn ask(c: &Connection) -> Result<()> {
     }
 }
 
-/// Repair only an incoming Sender's registered missing proof, on its offering connection.
+/// The shared exact-proof request for incoming and already-held original evidence. A peer's
+/// newer head cannot substitute for the registered head, and no content body is requested.
+#[cfg(feature = "authority-candidate")]
+fn original_ask(
+    snapshot: &RoomSnapshot,
+    c: &Connection,
+    authors: &[(Digest32, PeerAuthor)],
+    head: Digest32,
+    binding: crate::log::history::TreeBinding,
+    anchor: u64,
+    need: Option<Need>,
+) -> Option<Ask> {
+    let author = binding.author;
+    if binding.room != c.room
+        || binding.scope != crate::log::history::LogScope::Public
+        || lock(&c.parked).is_some()
+        || !snapshot.is_member(&c.peer)
+        || !snapshot.is_author(&author)
+        || snapshot.is_frozen(&author)
+    {
+        return None;
+    }
+    let signed = authors
+        .iter()
+        .find(|(listed, _)| *listed == author)
+        .and_then(|(_, held)| held.head.as_ref())
+        .filter(|listed| {
+            listed.id() == head && listed.binding == binding && anchor < listed.root.leaves
+        })?;
+    let leaves = signed.root.leaves;
+    let want = RangeWant::Controls {
+        lo: leaves,
+        hi: leaves,
+    };
+    Some(Ask {
+        author,
+        head: Arc::clone(signed),
+        anchor,
+        want,
+        need,
+        current: false,
+    })
+}
+
+/// Preserve the incoming transfer's immediate attempt and optional refusal policy.
 #[cfg(feature = "authority-candidate")]
 fn original_proof_ask<'a>(
     snapshot: &RoomSnapshot,
@@ -5389,45 +5529,26 @@ fn original_proof_ask<'a>(
     binding: crate::log::history::TreeBinding,
     anchor: u64,
 ) -> Option<(Ask, Marked<'a>)> {
-    let author = binding.author;
-    if lock(&c.parked).is_some()
-        || !snapshot.is_member(&c.peer)
-        || !snapshot.is_author(&author)
-        || snapshot.is_frozen(&author)
-    {
-        return None;
-    }
-    let head = c
-        .holdings
-        .authors(c.room, c.peer, c.conn.serial())
-        .into_iter()
-        .find(|(listed, _)| *listed == author)
-        .and_then(|(_, held)| held.head)
-        .filter(|listed| {
-            listed.id() == head && listed.binding == binding && anchor < listed.root.leaves
-        })?;
-    let leaves = head.root.leaves;
-    let ask = Ask {
-        author,
-        head,
-        anchor,
-        // Controls carries the anchored consistency proof without fetching any content body.
-        want: RangeWant::Controls {
-            lo: leaves,
-            hi: leaves,
-        },
-        need: None,
-        current: false,
-    };
+    let authors = c.holdings.authors(c.room, c.peer, c.conn.serial());
     let _planning = lock(&c.frontier.planning);
+    let ask = original_ask(
+        snapshot,
+        c,
+        &authors,
+        head,
+        binding,
+        anchor,
+        Some(Need::Original {
+            author: binding.author,
+            head,
+            from: anchor,
+        }),
+    )?;
     if lock(&c.frontier.inner)
         .asking
         .iter()
         .any(|((room, _, _), (_, held))| {
-            *room == c.room
-                && held.head == ask.head.id()
-                && held.anchor == anchor
-                && held.want == ask.want
+            *room == c.room && held.head == head && held.anchor == anchor && held.want == ask.want
         })
     {
         return None;
@@ -5871,6 +5992,8 @@ fn promotion(author: Digest32, held: &PeerAuthor, row: &HeldAuthor) -> Option<As
 struct DebtTurn {
     last: Option<Digest32>,
     oldest: BTreeSet<Digest32>,
+    #[cfg(feature = "authority-candidate")]
+    original_refused: BTreeMap<Need, News>,
 }
 
 /// Choose one ask and mark it as this connection's live request, under the frontier's planning
@@ -5885,6 +6008,12 @@ fn plan<'a>(
 ) -> Option<(Ask, Marked<'a>)> {
     let _planning = lock(&c.frontier.planning);
     let view = c.frontier.view(c.room);
+    #[cfg(feature = "authority-candidate")]
+    {
+        let news = c.news();
+        debt.original_refused
+            .retain(|need, seen| *seen == news && view.needs.iter().any(|(live, _)| live == need));
+    }
     let ask = {
         #[cfg(feature = "authority-candidate")]
         {
@@ -6001,6 +6130,25 @@ fn choose(
     'needs: for prefer in [true, false] {
         for (need, named) in &view.needs {
             let (author, hi, controls) = match *need {
+                #[cfg(feature = "authority-candidate")]
+                Need::Original { author, head, from } => {
+                    if debt.original_refused.contains_key(need) {
+                        continue;
+                    }
+                    let binding = crate::log::history::TreeBinding {
+                        room: c.room,
+                        scope: crate::log::history::LogScope::Public,
+                        author,
+                    };
+                    if let Some(ask) =
+                        original_ask(snapshot, c, authors, head, binding, from, Some(*need))
+                            .and_then(|ask| pass(prefer, ask))
+                    {
+                        chosen = Some(ask);
+                        break 'needs;
+                    }
+                    continue;
+                }
                 Need::Head { author, size } => {
                     // Met once this node's committed head of the author passed `size`, whichever
                     // head that is; until then asked as the promotion of the head this peer
@@ -6559,7 +6707,11 @@ async fn exchange<'a>(
     // given back before the next request is written.
     let job = c.job().await?;
     let frontier = Arc::clone(&c.frontier);
-    let (checked, walked_now, hand_head, covered, debt, session_sources) = c
+    #[cfg(feature = "authority-candidate")]
+    let serving = Arc::clone(&c.serving);
+    #[cfg(feature = "authority-candidate")]
+    let shared = Arc::clone(&c.shared);
+    let (checked, walked_now, hand_head, covered, debt, session_sources, original_ready) = c
         .with_room(move |room, store, pin| {
             let committed = std::sync::atomic::AtomicBool::new(false);
             let observed = std::sync::atomic::AtomicBool::new(false);
@@ -6586,6 +6738,26 @@ async fn exchange<'a>(
             }
             // Positions admission already completed are not handed over again.
             let read = room.history_read(store)?;
+            #[cfg(feature = "authority-candidate")]
+            let original_ready = {
+                let pending = lock(&frontier.inner)
+                    .needs
+                    .get(&room_id)
+                    .is_some_and(|needs| {
+                        needs.keys().any(|need| {
+                            matches!(need, Need::Original { author: waiting, .. } if *waiting == author)
+                        })
+                    });
+                pending
+                    && serving.original_proofs_needed(
+                        room_id,
+                        &shared,
+                        &frontier,
+                        read.pending_original_proofs()?,
+                    )
+            };
+            #[cfg(not(feature = "authority-candidate"))]
+            let original_ready = false;
             #[cfg(feature = "authority-candidate")]
             let session_sources: BTreeSet<_> = read
                 .current_session_sources(
@@ -6677,6 +6849,7 @@ async fn exchange<'a>(
                 covered,
                 debt,
                 session_sources,
+                original_ready,
             ))
         })
         .await
@@ -6818,6 +6991,14 @@ async fn exchange<'a>(
     let carried_charge = charge.split(carried_bytes);
     let shared = Arc::new(charge);
     drop(job);
+    #[cfg(feature = "authority-candidate")]
+    if original_ready {
+        if let Some(private) = c.serving.private() {
+            private.original_proofs_ready(room).await?;
+        }
+    }
+    #[cfg(not(feature = "authority-candidate"))]
+    let _ = original_ready;
     // What the room's ready set took of the entries handed over: a position another admission
     // already owns (ready, in admission, or waiting for a need such as its own prefix) is not
     // taken again, so an answer that brings only such entries handed nothing over. `owned`: this
@@ -6897,6 +7078,11 @@ async fn exchange<'a>(
     };
     drop(now);
     let met = matches!(ask.need, Some(Need::Controls { hi, .. }) if hi <= covered);
+    #[cfg(feature = "authority-candidate")]
+    let met = met
+        || matches!(ask.need, Some(need @ Need::Original { .. })
+            if !lock(&c.frontier.inner).needs.get(&room)
+                .is_some_and(|needs| needs.contains_key(&need)));
     let refused = matches!(status, Status::Busy | Status::Cancelled)
         || (stopped_early && !resume)
         || (!gave && stood && !owned && !met);
