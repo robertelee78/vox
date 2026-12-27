@@ -678,11 +678,19 @@ impl ChannelState {
         let mut index = self
             .entries
             .write(&mut batch, &self.sek, &self.channel_id)?;
+        let segments = index.segments_written();
         let result = operation(&mut index)?;
-        index.seal()?;
-        batch.commit()?;
-        self.entries.committed();
-        self.publish_room_snapshot(store);
+        // As for owned admission, unchanged derived facts need no revision or cache reset.
+        // A durable write still flushes earlier commits even when its own facts are unchanged.
+        if durable || !index.unchanged(segments) {
+            index.seal()?;
+            batch.commit()?;
+            self.entries.committed();
+            self.publish_room_snapshot(store);
+        } else {
+            drop(index);
+            drop(batch);
+        }
         // A later proof can fill a missing range without advancing its signed head.
         #[cfg(feature = "authority-candidate")]
         if self.original_proofs_ready(store) {
