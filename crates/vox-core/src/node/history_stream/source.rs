@@ -1593,7 +1593,11 @@ impl Source {
                 let end = start
                     .checked_add(leaves - 1)
                     .ok_or(Error::MalformedAtRest("history range overflow"))?;
-                if end < lo || start > hi || descriptor.controls == 0 {
+                #[cfg(feature = "authority-candidate")]
+                let singleton_leaf = lo == hi && start <= lo && end >= hi && leaves > 1;
+                #[cfg(not(feature = "authority-candidate"))]
+                let singleton_leaf = false;
+                if end < lo || start > hi || (descriptor.controls == 0 && !singleton_leaf) {
                     tokens.push(ControlToken::Collapse(descriptor));
                 } else if leaves == 1 {
                     if headers == MAX_CONTROL_HEADERS {

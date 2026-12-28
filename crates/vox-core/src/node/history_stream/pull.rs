@@ -966,6 +966,9 @@ pub(crate) enum Need {
         author: Digest32,
         head: Digest32,
         from: u64,
+        head_leaves: u64,
+        missing_start: u64,
+        missing_leaves: u64,
     },
     /// The receipt of `author`'s entry `seq` (header, inclusion, own prefix [1, seq]): met by an
     /// answer that brings it (`Frontier::received`), or by the position's admission here.
@@ -2417,6 +2420,9 @@ impl Frontier {
                 author,
                 head: [0; 32],
                 from: 0,
+                head_leaves: 0,
+                missing_start: 0,
+                missing_leaves: 0,
             },
             Need::Position { author, seq: 0 },
             Need::Controls {
@@ -2470,20 +2476,24 @@ impl Frontier {
     pub(crate) fn original_proofs_needed(
         &self,
         room: Digest32,
-        pending: Option<Vec<(Digest32, crate::log::history::TreeBinding, u64)>>,
+        pending: Option<Vec<crate::node::channel::entry_store::sparse::OriginalProof>>,
     ) -> bool {
         let Some(pending) = pending else {
             return false;
         };
         let needs: Vec<_> = pending
             .into_iter()
-            .filter(|(_, binding, _)| {
-                binding.room == room && binding.scope == crate::log::history::LogScope::Public
+            .filter(|proof| {
+                proof.binding.room == room
+                    && proof.binding.scope == crate::log::history::LogScope::Public
             })
-            .map(|(head, binding, from)| Need::Original {
-                author: binding.author,
-                head,
-                from,
+            .map(|proof| Need::Original {
+                author: proof.binding.author,
+                head: proof.head,
+                from: proof.from,
+                head_leaves: proof.head_leaves,
+                missing_start: proof.missing_start,
+                missing_leaves: proof.missing_leaves,
             })
             .collect();
         let retired = lock(&self.inner).needs.get(&room).is_some_and(|held| {
@@ -5283,9 +5293,7 @@ async fn ask(c: &Connection) -> Result<()> {
                 Err(error) => {
                     let need = fence.original_proof(c, &error).await.ok().flatten();
                     fence.defer(c, &error).await;
-                    original = need.and_then(|(head, binding, anchor)| {
-                        original_proof_ask(&snapshot, c, head, binding, anchor)
-                    });
+                    original = need.and_then(|proof| original_proof_ask(&snapshot, c, proof));
                 }
             }
         }
@@ -5484,18 +5492,18 @@ async fn ask(c: &Connection) -> Result<()> {
     }
 }
 
-/// The shared exact-proof request for incoming and already-held original evidence. A peer's
-/// newer head cannot substitute for the registered head, and no content body is requested.
+/// Fetch reconstruction data without replacing the registered original target. Prefer its
+/// exact head. A newer, already committed same-feed head may prove one missing leaf; the
+/// original verifier must still rebuild and compare the exact old root. No body is requested.
 #[cfg(feature = "authority-candidate")]
 fn original_ask(
     snapshot: &RoomSnapshot,
     c: &Connection,
     authors: &[(Digest32, PeerAuthor)],
-    head: Digest32,
-    binding: crate::log::history::TreeBinding,
-    anchor: u64,
+    proof: crate::node::channel::entry_store::sparse::OriginalProof,
     need: Option<Need>,
 ) -> Option<Ask> {
+    let binding = proof.binding;
     let author = binding.author;
     if binding.room != c.room
         || binding.scope != crate::log::history::LogScope::Public
@@ -5510,19 +5518,27 @@ fn original_ask(
         .iter()
         .find(|(listed, _)| *listed == author)
         .and_then(|(_, held)| held.head.as_ref())
-        .filter(|listed| {
-            listed.id() == head && listed.binding == binding && anchor < listed.root.leaves
-        })?;
-    let leaves = signed.root.leaves;
-    let want = RangeWant::Controls {
-        lo: leaves,
-        hi: leaves,
+        .filter(|listed| listed.binding == binding)?;
+    let (anchor, seq) = if signed.id() == proof.head && proof.from < signed.root.leaves {
+        (proof.from, signed.root.leaves)
+    } else {
+        let committed = snapshot.history()?.author(&author)?.committed.as_ref()?;
+        if committed.id() != signed.id()
+            || proof.missing_leaves != 1
+            || proof.missing_start == 0
+            || proof.missing_start > proof.head_leaves
+            || proof.from >= proof.head_leaves
+            || proof.head_leaves >= signed.root.leaves
+        {
+            return None;
+        }
+        (signed.root.leaves, proof.missing_start)
     };
     Some(Ask {
         author,
         head: Arc::clone(signed),
         anchor,
-        want,
+        want: RangeWant::Controls { lo: seq, hi: seq },
         need,
         current: false,
     })
@@ -5533,9 +5549,7 @@ fn original_ask(
 fn original_proof_ask<'a>(
     snapshot: &RoomSnapshot,
     c: &'a Connection,
-    head: Digest32,
-    binding: crate::log::history::TreeBinding,
-    anchor: u64,
+    proof: crate::node::channel::entry_store::sparse::OriginalProof,
 ) -> Option<(Ask, Marked<'a>)> {
     let authors = c.holdings.authors(c.room, c.peer, c.conn.serial());
     let _planning = lock(&c.frontier.planning);
@@ -5543,20 +5557,24 @@ fn original_proof_ask<'a>(
         snapshot,
         c,
         &authors,
-        head,
-        binding,
-        anchor,
+        proof,
         Some(Need::Original {
-            author: binding.author,
-            head,
-            from: anchor,
+            author: proof.binding.author,
+            head: proof.head,
+            from: proof.from,
+            head_leaves: proof.head_leaves,
+            missing_start: proof.missing_start,
+            missing_leaves: proof.missing_leaves,
         }),
     )?;
     if lock(&c.frontier.inner)
         .asking
         .iter()
         .any(|((room, _, _), (_, held))| {
-            *room == c.room && held.head == head && held.anchor == anchor && held.want == ask.want
+            *room == c.room
+                && held.head == ask.head.id()
+                && held.anchor == ask.anchor
+                && held.want == ask.want
         })
     {
         return None;
@@ -6162,7 +6180,14 @@ fn choose(
         for (need, named) in &view.needs {
             let (author, hi, controls) = match *need {
                 #[cfg(feature = "authority-candidate")]
-                Need::Original { author, head, from } => {
+                Need::Original {
+                    author,
+                    head,
+                    from,
+                    head_leaves,
+                    missing_start,
+                    missing_leaves,
+                } => {
                     if debt.original_refused.contains_key(need) {
                         continue;
                     }
@@ -6171,9 +6196,16 @@ fn choose(
                         scope: crate::log::history::LogScope::Public,
                         author,
                     };
-                    if let Some(ask) =
-                        original_ask(snapshot, c, authors, head, binding, from, Some(*need))
-                            .and_then(|ask| pass(prefer, ask))
+                    let proof = crate::node::channel::entry_store::sparse::OriginalProof {
+                        head,
+                        head_leaves,
+                        binding,
+                        from,
+                        missing_start,
+                        missing_leaves,
+                    };
+                    if let Some(ask) = original_ask(snapshot, c, authors, proof, Some(*need))
+                        .and_then(|ask| pass(prefer, ask))
                     {
                         chosen = Some(ask);
                         break 'needs;

@@ -110,7 +110,7 @@ impl Serving {
         id: Digest32,
         channel: &Arc<crate::node::channel::RoomLock>,
         frontier: &super::pull::Frontier,
-        pending: Option<Vec<(Digest32, crate::log::history::TreeBinding, u64)>>,
+        pending: Option<Vec<crate::node::channel::entry_store::sparse::OriginalProof>>,
     ) -> bool {
         let rooms = self.rooms();
         if !rooms
