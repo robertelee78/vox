@@ -692,7 +692,7 @@ impl ChannelState {
             // so each package position is read by `HeldAuthor::position`, its body from its
             // stored payload, never from the runs above.
             for seq in row.control_positions.clone() {
-                if (seq < row.floor || seq > size)
+                if (seq < row.retained_floor() || seq > size)
                     && row.adopted_through().is_none_or(|cut| seq > cut)
                     && row.proof.contains(seq)
                 {
