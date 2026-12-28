@@ -6585,15 +6585,15 @@ fn choose(
             if newest {
                 debts.reverse();
             }
-            if row.adopted_through().is_some() {
-                debts.extend(automatic);
-            }
+            // A resumed older-page request remains owed, but cannot displace the bounded
+            // current window after adoption. Held current positions leave the archive eligible.
+            let current = row.adopted_through().and(automatic);
             let owed = owed(&author, prefer);
             // As in controls_first, older body pages can outlive the proof listing.
             // A correction withdrawing a proof withdraws its body too (AuthorHave::without).
             let pick = |seq: u64| run_of(&held.bodies, seq);
             let span = MAX_PAGE_ENTRIES as u64 - 1;
-            for (from, to) in debts {
+            for (from, to) in current.into_iter().chain(debts) {
                 let page = if newest {
                     let mut found = None;
                     let mut seq = owed.below(to);
