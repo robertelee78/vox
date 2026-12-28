@@ -24,7 +24,7 @@ struct OriginalWait {
 }
 
 /// Bounded reconstruction data to fetch. The old target remains the verifier's judge;
-/// a newer committed head may transport one missing leaf without replacing that target.
+/// a newer committed head may transport one missing block without replacing that target.
 #[cfg(feature = "authority-candidate")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OriginalProof {

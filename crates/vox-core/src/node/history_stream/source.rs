@@ -1573,10 +1573,16 @@ impl Source {
         if lo == 0 || lo > hi || hi > head.root.leaves {
             return Err(Error::MalformedBundle("control interval differs from head"));
         }
+        #[cfg(feature = "authority-candidate")]
+        let mut descend_singleton = true;
+        #[cfg(not(feature = "authority-candidate"))]
+        let descend_singleton = false;
         let tokens = 'interval: loop {
             let mut pending = vec![(1u64, head.root.leaves)];
             let mut tokens = Vec::new();
             let mut headers = 0;
+            #[cfg(feature = "authority-candidate")]
+            let mut descended_zero = false;
             while let Some((start, leaves)) = pending.pop() {
                 self.current()?;
                 if pending.len() > MAX_TREE_DEPTH || tokens.len() >= MAX_PROOF_TOKENS {
@@ -1585,7 +1591,16 @@ impl Source {
                 let descriptor = match self.range(job, target, start, leaves).await? {
                     Lookup::Found(found) => found.value,
                     Lookup::Busy => return Ok(Lookup::Busy),
-                    Lookup::Missing => return Ok(Lookup::Missing),
+                    Lookup::Missing => {
+                        #[cfg(feature = "authority-candidate")]
+                        if descended_zero {
+                            // Optional leaf transport must not make an ordinary control answer
+                            // unavailable on a sparse holder. Rebuild once with the old collapses.
+                            descend_singleton = false;
+                            continue 'interval;
+                        }
+                        return Ok(Lookup::Missing);
+                    }
                 };
                 if descriptor.leaves != leaves {
                     return Err(Error::MalformedAtRest("history range size differs"));
@@ -1593,10 +1608,8 @@ impl Source {
                 let end = start
                     .checked_add(leaves - 1)
                     .ok_or(Error::MalformedAtRest("history range overflow"))?;
-                #[cfg(feature = "authority-candidate")]
-                let singleton_leaf = lo == hi && start <= lo && end >= hi && leaves > 1;
-                #[cfg(not(feature = "authority-candidate"))]
-                let singleton_leaf = false;
+                let singleton_leaf =
+                    descend_singleton && lo == hi && start <= lo && end >= hi && leaves > 1;
                 if end < lo || start > hi || (descriptor.controls == 0 && !singleton_leaf) {
                     tokens.push(ControlToken::Collapse(descriptor));
                 } else if leaves == 1 {
@@ -1626,6 +1639,10 @@ impl Source {
                         Lookup::Missing => return Ok(Lookup::Missing),
                     }
                 } else {
+                    #[cfg(feature = "authority-candidate")]
+                    if descriptor.controls == 0 {
+                        descended_zero = true;
+                    }
                     let left = split(leaves)?;
                     tokens.push(ControlToken::Branch);
                     pending.push((start + left, leaves - left));

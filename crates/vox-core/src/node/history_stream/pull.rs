@@ -5493,7 +5493,7 @@ async fn ask(c: &Connection) -> Result<()> {
 }
 
 /// Fetch reconstruction data without replacing the registered original target. Prefer its
-/// exact head. A newer, already committed same-feed head may prove one missing leaf; the
+/// exact head. A newer, already committed same-feed head may prove one missing full block; the
 /// original verifier must still rebuild and compare the exact old root. No body is requested.
 #[cfg(feature = "authority-candidate")]
 fn original_ask(
@@ -5523,10 +5523,15 @@ fn original_ask(
         (proof.from, signed.root.leaves)
     } else {
         let committed = snapshot.history()?.author(&author)?.committed.as_ref()?;
+        let missing_end = proof
+            .missing_start
+            .checked_add(proof.missing_leaves.checked_sub(1)?)?;
         if committed.id() != signed.id()
-            || proof.missing_leaves != 1
-            || proof.missing_start == 0
-            || proof.missing_start > proof.head_leaves
+            || !crate::node::channel::entry_store::sparse::full_block(
+                proof.missing_start,
+                proof.missing_leaves,
+            )
+            || missing_end > proof.head_leaves
             || proof.from >= proof.head_leaves
             || proof.head_leaves >= signed.root.leaves
         {
