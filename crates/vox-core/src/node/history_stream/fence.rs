@@ -291,7 +291,7 @@ impl Asking {
         &self,
         c: &Connection,
         error: &Error,
-    ) -> Result<Option<(Digest32, crate::log::history::TreeBinding, u64)>> {
+    ) -> Result<Option<crate::node::channel::entry_store::sparse::OriginalProof>> {
         if !matches!(
             error,
             Error::Profile(

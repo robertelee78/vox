@@ -23,6 +23,19 @@ struct OriginalWait {
     missing: crate::log::history::TreeRange,
 }
 
+/// Bounded reconstruction data to fetch. The old target remains the verifier's judge;
+/// a newer committed head may transport one missing leaf without replacing that target.
+#[cfg(feature = "authority-candidate")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OriginalProof {
+    pub(crate) head: Digest32,
+    pub(crate) head_leaves: u64,
+    pub(crate) binding: TreeBinding,
+    pub(crate) from: u64,
+    pub(crate) missing_start: u64,
+    pub(crate) missing_leaves: u64,
+}
+
 #[cfg(feature = "authority-candidate")]
 #[derive(Default)]
 pub(super) struct OriginalWaits {
@@ -1535,9 +1548,7 @@ impl Read<'_> {
     /// Read at verification failure or after new proof material, never on every pull plan.
     /// Overflow remains undecided until the existing proof-readiness wake retries verification.
     #[cfg(feature = "authority-candidate")]
-    pub(crate) fn pending_original_proofs(
-        &self,
-    ) -> Result<Option<Vec<(Digest32, TreeBinding, u64)>>> {
+    pub(crate) fn pending_original_proofs(&self) -> Result<Option<Vec<OriginalProof>>> {
         let waits = self.original_waits.borrow();
         if waits.unknown {
             return Ok(None);
@@ -1550,7 +1561,14 @@ impl Read<'_> {
             {
                 continue;
             }
-            let proof = (want.head, want.binding, want.from);
+            let proof = OriginalProof {
+                head: want.head,
+                head_leaves: want.head_leaves,
+                binding: want.binding,
+                from: want.from,
+                missing_start: want.missing.start,
+                missing_leaves: want.missing.leaves,
+            };
             if !pending.contains(&proof) {
                 pending.push(proof);
             }
