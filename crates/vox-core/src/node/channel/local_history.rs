@@ -616,7 +616,7 @@ pub(super) fn authored_context(
             required_advance
                 || !applied_changes(read, binding, authors, &context, own_seq, false)?.is_empty()
         } else {
-            let current = join_current_frontiers(
+            let (current, current_advance) = join_current_frontiers(
                 read,
                 binding,
                 &context,
@@ -627,7 +627,7 @@ pub(super) fn authored_context(
             // Check every applied change before writing the carrier, even if the adopted
             // frontier itself already requires one.
             let changes = applied_changes(read, binding, authors, &current, own_seq, true)?;
-            current != context || required_advance || !changes.is_empty()
+            current_advance || required_advance || !changes.is_empty()
         };
         return Ok((context, seen, advance));
     }
@@ -671,7 +671,8 @@ pub(super) fn authored_context(
                 own_seq,
                 splits,
                 current_frontiers,
-            )?;
+            )?
+            .0;
         }
         // The advance before Content acknowledges every applied real change and required
         // ancestor, whether or not its author won one of the sixteen `seen` slots.
@@ -797,8 +798,55 @@ fn applied_changes(
     Ok(joinable)
 }
 
-/// Join only complete, independently witnessed current frontiers. The original own aggregate
-/// remains the base; no hint or numerical boundary supplies a control coordinate.
+/// An empty carrier adds no new act by its author only when its locally validated own
+/// predecessor is exactly acknowledged. Its kind alone cannot hide an intervening control.
+fn empty_carrier_after_reached(
+    read: &entry_store::Read<'_>,
+    binding: TreeBinding,
+    context: &ControlContext,
+    coordinate: &EntryReference,
+) -> Result<bool> {
+    let Some(held) = context
+        .coordinates
+        .iter()
+        .find(|held| held.author == coordinate.author)
+    else {
+        return Ok(false);
+    };
+    let Some((head, entry)) = read.history_validated_header(&coordinate.author, coordinate.seq)?
+    else {
+        return Ok(false);
+    };
+    if !read.history_head_committed(
+        &head,
+        TreeBinding {
+            author: coordinate.author,
+            ..binding
+        },
+    )? {
+        return Ok(false);
+    }
+    let Some(header) = entry.skeleton.v2.as_ref().filter(|header| {
+        header.kind == SignedEntryKind::ContextUpdate && entry.entry_hash() == coordinate.hash
+    }) else {
+        return Ok(false);
+    };
+    let Some(pre) = read.history_context(&header.pre_context)? else {
+        return Ok(false);
+    };
+    if pre.hash() != header.pre_context || pre.room != binding.room || pre.scope != binding.scope {
+        return Ok(false);
+    }
+    Ok(pre
+        .coordinates
+        .iter()
+        .find(|previous| previous.author == coordinate.author)
+        == Some(held))
+}
+
+/// Join only complete, independently witnessed current frontiers and report whether an
+/// unreached, non-exempt coordinate requires a carrier. The original own aggregate remains
+/// the base; no hint or numerical boundary supplies a control coordinate.
 fn join_current_frontiers(
     read: &entry_store::Read<'_>,
     binding: TreeBinding,
@@ -806,8 +854,9 @@ fn join_current_frontiers(
     own_seq: u64,
     splits: &governance::Splits,
     frontiers: &[ControlContext],
-) -> Result<ControlContext> {
+) -> Result<(ControlContext, bool)> {
     let mut joined = context.clone();
+    let mut advance = false;
     for frontier in frontiers {
         if frontier.room != binding.room || frontier.scope != binding.scope {
             return Err(Error::Profile(governance::REFRESHING));
@@ -827,19 +876,26 @@ fn join_current_frontiers(
                     return Err(Error::Profile(governance::REFRESHING));
                 }
             }
-            #[cfg(feature = "authority-candidate")]
-            if !joined.coordinates.iter().any(|held| {
+            let held = joined.coordinates.iter().any(|held| {
                 held.author == coordinate.author
                     && (held.seq > coordinate.seq
                         || (held.seq == coordinate.seq && held.hash == coordinate.hash))
-            }) && !read.current_coordinate(coordinate)?
-            {
+            });
+            #[cfg(feature = "authority-candidate")]
+            if !held && !read.current_coordinate(coordinate)? {
                 return Err(Error::Profile(governance::REFRESHING));
+            }
+            if !held
+                && !advance
+                && reached_by(context, &binding.author, own_seq, &coordinate.author)
+                    < coordinate.seq
+            {
+                advance = !empty_carrier_after_reached(read, binding, context, coordinate)?;
             }
         }
         joined = joined.join(frontier)?;
     }
-    Ok(joined)
+    Ok((joined, advance))
 }
 
 /// Join the authenticated prefix frontier of `who` through `seq`, less the coordinates this
