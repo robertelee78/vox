@@ -99,6 +99,7 @@ pub fn stamp_of(env: &Envelope, mine: &str) -> Stamp {
 
 /// Whether a message counts toward a worker's version: a claim-protocol operation,
 /// a *work* `hello` (one carrying a stamp), or a `bye`.
+#[must_use]
 pub fn counts(env: &Envelope) -> bool {
     !env.from.is_empty()
         && !matches!(

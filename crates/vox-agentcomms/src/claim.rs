@@ -185,6 +185,10 @@ pub fn is_claim_protocol(env: &Envelope) -> bool {
 
 /// Explicit public claim custody cutover. Other kinds and original rules-1 records
 /// retain their original meaning; the field cannot turn arbitrary chat into an owner change.
+///
+/// # Errors
+///
+/// Returns a reason when `adopt_acquisition` is not an exact original entry identifier.
 pub fn adoption(env: &Envelope) -> Result<Option<[u8; 32]>, String> {
     if env.data.get("claims").and_then(serde_json::Value::as_str) != Some("2")
         || !matches!(
@@ -487,6 +491,52 @@ fn lapse(resources: &mut BTreeMap<String, State>, resource: &str, at_millis: u64
     }
 }
 
+/// Retarget existing legacy custody, or finish an idempotent acquisition.
+fn adopt_owner(
+    resources: &mut BTreeMap<String, State>,
+    who: &Owner,
+    op: &ClaimOp,
+    witness: [u8; 32],
+) -> Result<bool, String> {
+    if !crate::envelope::is_public_participant(&who.session) {
+        return Err("adoption needs a public participant".into());
+    }
+    match resources.get_mut(op.resource()) {
+        Some(State::Held {
+            owner,
+            acquisition,
+            ttl_secs,
+            ..
+        }) if owner.author == who.author
+            && !crate::envelope::is_public_participant(&owner.session)
+            && *acquisition == witness
+            && !matches!(op, ClaimOp::Decline { .. })
+            && !matches!(op, ClaimOp::Renew { acquisition, .. } if *acquisition != witness) =>
+        {
+            *owner = who.clone();
+            // Reclaiming one's original acquisition changes only its public owner.
+            Ok(matches!(op, ClaimOp::Claim { .. })
+                || (ttl_secs.is_none() && matches!(op, ClaimOp::Renew { .. })))
+        }
+        Some(State::Pending {
+            to_fp,
+            to_session: Some(target),
+            handoff,
+            ..
+        }) if *to_fp == who.author
+            && !crate::envelope::is_public_participant(target)
+            && *handoff == witness
+            && matches!(op, ClaimOp::Claim { .. } | ClaimOp::Decline { .. }) =>
+        {
+            target.clone_from(&who.session);
+            Ok(false)
+        }
+        _ => Err(
+            "adoption is not this author's current legacy acquisition or reserved handoff".into(),
+        ),
+    }
+}
+
 fn apply(resources: &mut BTreeMap<String, State>, posted: &Posted, op: ClaimOp) -> Outcome {
     let who = Owner {
         author: posted.author,
@@ -498,47 +548,10 @@ fn apply(resources: &mut BTreeMap<String, State>, posted: &Posted, op: ClaimOp) 
         Err(why) => return Outcome::Invalid(why),
     };
     if let Some(witness) = adoption {
-        if !crate::envelope::is_public_participant(&who.session) {
-            return Outcome::Invalid("adoption needs a public participant".into());
-        }
-        match resources.get_mut(op.resource()) {
-            Some(State::Held {
-                owner,
-                acquisition,
-                ttl_secs,
-                ..
-            }) if owner.author == who.author
-                && !crate::envelope::is_public_participant(&owner.session)
-                && *acquisition == witness
-                && !matches!(&op, ClaimOp::Decline { .. })
-                && !matches!(&op, ClaimOp::Renew { acquisition, .. } if *acquisition != witness) =>
-            {
-                *owner = who.clone();
-                // Reclaiming one's original acquisition changes only its public owner.
-                if matches!(&op, ClaimOp::Claim { .. })
-                    || (ttl_secs.is_none() && matches!(&op, ClaimOp::Renew { .. }))
-                {
-                    return Outcome::Applied;
-                }
-            }
-            Some(State::Pending {
-                to_fp,
-                to_session: Some(target),
-                handoff,
-                ..
-            }) if *to_fp == who.author
-                && !crate::envelope::is_public_participant(target)
-                && *handoff == witness
-                && matches!(&op, ClaimOp::Claim { .. } | ClaimOp::Decline { .. }) =>
-            {
-                target.clone_from(&who.session);
-            }
-            _ => {
-                return Outcome::Invalid(
-                    "adoption is not this author's current legacy acquisition or reserved handoff"
-                        .into(),
-                )
-            }
+        match adopt_owner(resources, &who, &op, witness) {
+            Ok(true) => return Outcome::Applied,
+            Ok(false) => {}
+            Err(why) => return Outcome::Invalid(why),
         }
     }
     let held_by_who =
