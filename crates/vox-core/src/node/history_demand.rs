@@ -130,9 +130,6 @@ impl Context {
             _secret_work: secret_work,
         })
     }
-    pub(crate) fn secret_work(&self) -> Arc<tokio::sync::OwnedRwLockReadGuard<()>> {
-        Arc::clone(&self._secret_work)
-    }
     pub fn cancellation(&self) -> Cancellation {
         self.cancellation.clone()
     }
@@ -240,6 +237,18 @@ struct Cleanup {
     last: u64,
 }
 
+/// Original author authority and exclusive local anchor for a bounded scoped page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScopedPrivatePlan {
+    pub author: Digest32,
+    pub author_membership: u64,
+    pub grant: super::channel::private_policy::Grant,
+    pub before: Option<super::sessionstream::scoped::Coordinate>,
+    #[serde(default)]
+    pub legacy_gap: Option<super::channel::session_gap::GapRequest>,
+}
+
 /// A private operation uses the same archive slot and immutable original interval.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -250,11 +259,56 @@ pub(crate) struct PrivatePlan {
     pub positions: Vec<super::sessionstream::Locator>,
     #[serde(default)]
     pub gap: Option<super::channel::session_gap::GapRequest>,
+    #[serde(default)]
+    pub scoped: Option<ScopedPrivatePlan>,
 }
+/// Bind the immutable local page selection, never a carrier-local sequence.
+pub(crate) fn scoped_head(
+    binding: Binding,
+    donor: Digest32,
+    scoped: &ScopedPrivatePlan,
+) -> Digest32 {
+    let mut bytes = Vec::with_capacity(160);
+    bytes.extend_from_slice(b"vox/scoped-private-archive/v1\0");
+    bytes.extend_from_slice(&binding.room);
+    bytes.extend_from_slice(&binding.instance);
+    bytes.extend_from_slice(&binding.epoch.to_be_bytes());
+    bytes.extend_from_slice(&donor);
+    bytes.extend_from_slice(&scoped.author);
+    bytes.extend_from_slice(&scoped.author_membership.to_be_bytes());
+    bytes.extend_from_slice(&scoped.grant.membership.to_be_bytes());
+    bytes.extend_from_slice(&scoped.grant.start.generation.to_be_bytes());
+    bytes.extend_from_slice(&scoped.grant.start.iteration.to_be_bytes());
+    if let Some(before) = scoped.before {
+        bytes.push(1);
+        bytes.extend_from_slice(&before.epoch.to_be_bytes());
+        bytes.extend_from_slice(&before.generation.to_be_bytes());
+        bytes.extend_from_slice(&before.iteration.to_be_bytes());
+    } else {
+        bytes.push(0);
+    }
+    if let Some(gap) = scoped.legacy_gap {
+        bytes.push(1);
+        bytes.extend_from_slice(&gap.selector);
+        bytes.extend_from_slice(&gap.generation.to_be_bytes());
+        bytes.push(u8::from(gap.complete));
+    }
+    crate::hash::sha256(&bytes)
+}
+
 impl PrivatePlan {
     fn validate(&self, bounds: Bounds) -> Result<()> {
+        if self.scoped.is_some() {
+            if bounds.lo != 1
+                || bounds.hi != bounds.entries as u64
+                || bounds.entries > super::sessionstream::PAGE_RECORDS
+                || !self.positions.is_empty()
+            {
+                return Err(bad());
+            }
+            return Ok(());
+        }
         if bounds.hi - bounds.lo >= super::sessionstream::PAGE_RECORDS as u64
-            || self.gap.is_some()
             || self.positions.len() > super::sessionstream::PAGE_RECORDS
             || (!self.inventory_done && !self.positions.is_empty())
             || self
@@ -333,6 +387,17 @@ impl State {
         self.bounds.validate()?;
         if let Some(private) = &self.private {
             private.validate(self.bounds)?;
+            if let Some(scoped) = &private.scoped {
+                if self.binding.audience != private.donor
+                    || self.binding.grant != private.grant
+                    || scoped
+                        .before
+                        .is_some_and(|before| before.epoch != self.binding.epoch)
+                    || scoped_head(self.binding, private.donor, scoped) != self.bounds.head
+                {
+                    return Err(bad());
+                }
+            }
             if self.body.is_some() || self.cursor.is_some() || self.legacy.is_some() {
                 return Err(bad());
             }
@@ -1351,7 +1416,16 @@ pub(crate) fn owe_private(
 ) -> Result<RequestId> {
     bounds.validate()?;
     plan.validate(bounds)?;
-    if plan.inventory_done || binding.audience != plan.donor {
+    if plan.inventory_done
+        || binding.audience != plan.donor
+        || plan.scoped.as_ref().is_some_and(|scoped| {
+            plan.grant != binding.grant
+                || scoped
+                    .before
+                    .is_some_and(|before| before.epoch != binding.epoch)
+                || scoped_head(binding, plan.donor, scoped) != bounds.head
+        })
+    {
         return Err(bad());
     }
     let key = key(context)?;

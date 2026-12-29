@@ -164,6 +164,8 @@ fn the_drain_says_once_when_a_claim_was_lost_and_why() {
     // does at the start of a turn (ADR-020 §6.15 RA-3).
     support::register_sending_session(alice, r, "s1");
     support::register_sending_session(bob, r, "b1");
+    let bob_public = support::introduce_public_participant(bob, r, "b1");
+    let reserved_public = support::introduce_public_participant(alice, r, "s9");
 
     // ---- (1) held and unchanged: nothing ----
     claim(alice, "s1", r, "kept", "600");
@@ -214,14 +216,14 @@ fn the_drain_says_once_when_a_claim_was_lost_and_why() {
         &["room", "board", r, "--json"],
         |o: &Out| {
             o.ok && support::resource(&o.json(), "taken")
-                .is_some_and(|x| x["owner_session"] == "b1")
+                .is_some_and(|x| x["owner_session"] == bob_public)
         },
     );
     let told = drain(alice, r, "s1");
     assert!(
         told.contains("You no longer hold `taken`: your claim lapsed, and it is now held by")
             // Named as the reader names it: alice's name for bob (V210-162).
-            && told.contains(&format!("{}/b1", bob.name)),
+            && told.contains(&format!("{}/{}", bob.name, bob_public)),
         "PRODUCT: a claim someone else now holds must name the holder: {told:?}"
     );
 
@@ -249,7 +251,7 @@ fn the_drain_says_once_when_a_claim_was_lost_and_why() {
             "--to",
             &alice_fp[..16],
             "--to-session",
-            "s9",
+            &reserved_public,
         ],
     );
     assert!(
@@ -270,7 +272,7 @@ fn the_drain_says_once_when_a_claim_was_lost_and_why() {
     assert!(
         told.contains(
             "You no longer hold `reserved`: your claim lapsed, and it is now reserved for" // The recipient is alice's own node, which she reads as "you" (V210-162).
-        ) && told.contains("you/s9"),
+        ) && told.contains(&format!("you/{reserved_public}")),
         "PRODUCT: a lapsed claim now reserved by a handoff must say so and name the recipient: \
          {told:?}"
     );

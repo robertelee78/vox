@@ -705,27 +705,19 @@ final class NodeModel: ObservableObject {
 
     var sessionGapActionTitle: String? {
         guard shownSession != nil, sessionPages.instance != nil else { return nil }
-        switch sessionGapStatus {
-        case .recoverable: return "Recover room Session gap"
-        case .recovering: return "Resume saved room Session recovery"
-        case .blocked: return "Retry room Session recovery"
-        case .unavailable: return "Acknowledge unavailable room Session scope"
-        default: return nil
-        }
+        return sessionGapStatus.recoveryActionTitle
     }
 
-    /// Acknowledgement never means recovery. The daemon resolves the exact saved selector.
-    func actOnSessionGap() async {
+    var sessionGapAcknowledgementAvailable: Bool {
+        shownSession != nil && sessionPages.instance != nil
+            && sessionGapStatus.actionSelector(acknowledge: true) != nil
+    }
+
+    /// Acknowledgement is a separate explicit choice, never inferred from unresolved coverage.
+    func actOnSessionGap(acknowledge: Bool) async {
         guard !sessionGapWorking, let room = roomOnScreen, let session = shownSession,
-              let instance = sessionPages.instance else { return }
-        let selector: String, acknowledge: Bool
-        switch sessionGapStatus {
-        case let .recoverable(saved), let .recovering(saved), let .blocked(saved, _):
-            selector = saved; acknowledge = false
-        case let .unavailable(saved, _):
-            selector = saved; acknowledge = true
-        default: return
-        }
+              let instance = sessionPages.instance,
+              let selector = sessionGapStatus.actionSelector(acknowledge: acknowledge) else { return }
         let actor = me, epoch = nodeObservationEpoch, generation = roomReadGeneration
         let operation = acknowledge ? "acknowledge-session-gap" : "recover-session-gap"
         let attempt = begin(operation)

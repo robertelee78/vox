@@ -28,6 +28,32 @@ const DECIDED: u8 = 6;
 const PACKAGE: u8 = 7;
 const RETAINED_FLOOR: u8 = 8;
 const GENERATION_PACKAGE: u8 = 9;
+// Only an original local append moves this marker. Incoming private activity and
+// retention cannot change another author's Current stamp.
+const OWN_TIP: u8 = 10;
+
+pub(in crate::node::channel) fn own_tip(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+) -> Result<Option<(u64, crate::node::sessionstream::scoped::Coordinate)>> {
+    let Some(read) = Read::existing(snapshot, sek, room)? else {
+        return Ok(None);
+    };
+    let Some(id) = read.find(INDEX, &key(OWN_TIP, author, 0))? else {
+        return Ok(None);
+    };
+    let bytes = read.descriptor(id)?;
+    let mut d = crate::cbor::Decoder::new(&bytes);
+    if d.array()? != 2 {
+        return Err(Error::MalformedAtRest("current own tip"));
+    }
+    let id = d.uint()?;
+    let at = crate::node::sessionstream::scoped::Coordinate::read(&mut d)?;
+    d.finish()?;
+    Ok(Some((id, at)))
+}
 
 fn retained_floor_key(key: &crate::node::drive::SessionFloorKey) -> Key {
     let scope = crate::hash::sha256_concat(&[
@@ -245,6 +271,36 @@ pub(in crate::node::channel) fn opening<'a>(
     }))
 }
 
+/// Exact published lifecycle, independent of the raw author-history index. Drive
+/// refresh runs after the existing Session projection prerequisite under the same
+/// publication owner; a partial replacement must keep this older complete opening.
+pub(in crate::node::channel) fn active_session(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    session: &str,
+) -> Result<bool> {
+    let read = Read::open(snapshot, sek, room)?;
+    if !read.header.ready || read.header.published.is_none() {
+        return Err(Error::StreamRefused(super::floor_index::PREPARING));
+    }
+    let group = activity_index::group(session, author);
+    let mut k = [0; 64];
+    k[..32].copy_from_slice(&group);
+    let Some(id) = read.find(Tree::Groups, &k)? else {
+        return Ok(false);
+    };
+    let bytes = read.descriptor(id)?;
+    let mut d = crate::cbor::Decoder::new(&bytes);
+    let descriptor = super::record::Descriptor::read(&mut d)?;
+    d.finish()?;
+    if descriptor.node != *author || descriptor.id != session {
+        return Err(Error::MalformedAtRest("current Session lifecycle binding"));
+    }
+    Ok(descriptor.ended.is_none())
+}
+
 pub(in crate::node::channel) fn authored(
     batch: &mut Batch<'_>,
     sek: &Sek,
@@ -259,6 +315,17 @@ pub(in crate::node::channel) fn authored(
         .ok_or(Error::Profile("missing authored Session row"))?;
     let group = activity_index::group(&row.session_id, &row.author);
     let mut index = Write::open(batch, sek, room)?;
+    let tip_key = key(OWN_TIP, &row.author, 0);
+    let mut tip = crate::cbor::Encoder::new();
+    tip.array(2).uint(id);
+    crate::node::sessionstream::scoped::Coordinate::of(&saved.record).put(&mut tip);
+    let tip = tip.finish();
+    if let Some(descriptor) = index.find(INDEX, &tip_key)? {
+        index.replace_descriptor(descriptor, &tip)?;
+    } else {
+        let descriptor = index.put_descriptor(&tip)?;
+        index.set(INDEX, tip_key, Some(descriptor))?;
+    }
     if let Ok(env) = Envelope::parse(&row.body) {
         match env.kind.as_str() {
             SESSION => {
@@ -290,11 +357,11 @@ pub(in crate::node::channel) fn authored(
         return index.seal();
     }
     let Some(locator) = index.find(Tree::ActivityFacts, &activity_index::arrival_key(id))? else {
-        return Ok(());
+        return index.seal();
     };
     let fact = activity_index::Fact::read(&index.descriptor(locator)?)?;
     let Some(occurrence) = fact.association else {
-        return Ok(());
+        return index.seal();
     };
     match fact.kind {
         Kind::Approval | Kind::Question if fact.answerable => {
@@ -309,7 +376,7 @@ pub(in crate::node::channel) fn authored(
             // disposition. Select changes after the reader's actual cursor.
             index.set(INDEX, key(DECIDED, &[0; 32], id), Some(id))?;
         }
-        _ => return Ok(()),
+        _ => return index.seal(),
     }
     index.seal()
 }
@@ -346,6 +413,7 @@ pub(super) fn remove(index: &mut Write<'_, '_>, id: u64, saved: &Stored) -> Resu
 
 /// Sealed by the serving author before leaving this node. `row` is the
 /// directory position, `after` the position within that one selection.
+#[derive(Clone)]
 pub(in crate::node::channel) struct Resume {
     pub row: Key,
     pub after: u64,
@@ -419,19 +487,34 @@ impl Resume {
 
 pub(in crate::node::channel) struct Selection {
     pub records: Vec<u64>,
+    /// Resume before each selected record, so the byte budget can stop before it.
+    pub before: Vec<Resume>,
     pub next: Option<Resume>,
 }
 
-pub(in crate::node::channel) fn page(
+/// No raw author-index readiness dependency: this is the existing authored directory.
+pub(in crate::node::channel) fn scoped_page(
     snapshot: &Snapshot,
     sek: &Sek,
     room: &Digest32,
     resume: Option<Resume>,
-    seen: u64,
+    seen: Option<crate::node::sessionstream::scoped::Coordinate>,
+    through: u64,
+) -> Result<Selection> {
+    page_inner(snapshot, sek, room, resume, seen, through)
+}
+
+fn page_inner(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    resume: Option<Resume>,
+    seen: Option<crate::node::sessionstream::scoped::Coordinate>,
     through: u64,
 ) -> Result<Selection> {
     let read = Read::open(snapshot, sek, room)?;
     let mut records = Vec::new();
+    let mut before = Vec::new();
     let mut cursor = resume.unwrap_or(Resume {
         row: [0; 64],
         after: 0,
@@ -442,28 +525,70 @@ pub(in crate::node::channel) fn page(
         if records.len() == 8 {
             break;
         }
+        let checkpoint = cursor.clone();
         if cursor.row[0] == DECIDED {
-            if seen == 0 {
+            let selected = match seen {
+                None => {
+                    return Ok(Selection {
+                        records,
+                        before,
+                        next: None,
+                    });
+                }
+                Some(_) => read.previous(
+                    INDEX,
+                    Some(key(
+                        DECIDED,
+                        &[0; 32],
+                        if cursor.after == 0 {
+                            u64::MAX
+                        } else {
+                            cursor.after
+                        },
+                    )),
+                )?,
+            };
+            let Some((_, id)) = selected.filter(|(k, _)| k[0] == DECIDED) else {
                 return Ok(Selection {
                     records,
-                    next: None,
-                });
-            }
-            let after = key(DECIDED, &[0; 32], cursor.after.max(seen));
-            let Some((k, id)) = read.next(INDEX, Some(after))? else {
-                return Ok(Selection {
-                    records,
+                    before,
                     next: None,
                 });
             };
-            if k[0] != DECIDED || id > through {
-                return Ok(Selection {
-                    records,
-                    next: None,
-                });
-            }
-            records.push(id);
             cursor.after = id;
+            if id > through {
+                continue;
+            }
+            if let Some(seen) = seen {
+                // Read only the original header, not cached Session plaintext, and stop
+                // the newest-first run as soon as it reaches this author's seen point.
+                let segment = snapshot
+                    .get_segment_bounded(
+                        room,
+                        SegmentKind::PrivateSession,
+                        id,
+                        2 * crate::node::sessionstream::MAX_RECORD,
+                    )?
+                    .ok_or(Error::MalformedAtRest("current disposition missing"))?;
+                let plain = open_segment(sek, SegmentKind::PrivateSession, id, &segment)?;
+                let mut d = crate::cbor::Decoder::new(&plain);
+                if !matches!(
+                    (d.array()?, d.uint()?),
+                    (4, 1) | (7, 2) | (8, 3) | (8, 4) | (9, 5)
+                ) {
+                    return Err(Error::MalformedAtRest("current disposition version"));
+                }
+                let original = crate::node::sessionstream::Record::read(d.bytes()?)?;
+                if crate::node::sessionstream::scoped::Coordinate::of(&original) <= seen {
+                    return Ok(Selection {
+                        records,
+                        before,
+                        next: None,
+                    });
+                }
+            }
+            before.push(checkpoint);
+            records.push(id);
             continue;
         }
         if cursor.after == 0 {
@@ -482,6 +607,7 @@ pub(in crate::node::channel) fn page(
                     continue;
                 }
             }
+            before.push(checkpoint);
             records.push(id);
             cursor.after = id;
             continue;
@@ -499,6 +625,7 @@ pub(in crate::node::channel) fn page(
             .next(tree, Some(after))?
             .filter(|(k, id)| k[..scope] == after[..scope] && *id <= through)
         {
+            before.push(cursor.clone());
             cursor.after = id;
             records.push(id);
         } else {
@@ -507,6 +634,7 @@ pub(in crate::node::channel) fn page(
     }
     Ok(Selection {
         records,
+        before,
         next: Some(cursor),
     })
 }

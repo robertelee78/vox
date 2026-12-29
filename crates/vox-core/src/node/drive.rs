@@ -7,11 +7,11 @@
 //! per Session: drive is granted per keyring entry, so all of a node's Sessions have the same
 //! readers, and a key per Session would only multiply the releases.
 //!
-//! It is the sender-key machinery (ADR-006) over its own namespace: the chain, its SKDMs and its
-//! messages are bound to [`drive_channel`] rather than the room's id, so its AEAD data, its
-//! cross-signature and its receiver slots can never be taken for the sender key's, nor the sender
-//! key's for it. New steps use the private Session stream and store outside the room log (SA-7).
-//! Published older writers' ordinary drive-sealed entries remain readable during upgrade.
+//! It is the sender-key machinery (ADR-006) over its own namespace. New private-policy chains,
+//! their SKDMs and messages bind [`policy_drive_channel`]; older originals retain their
+//! [`drive_channel`] binding. Both differ from the room sender key's namespace. New steps use
+//! the private Session stream and store outside the room log (SA-7). Published older writers'
+//! ordinary drive-sealed entries remain readable during upgrade.
 //!
 //! - **Release** (SC-2a): to each member admitted to the room whose keyring entry carries drive,
 //!   from where it became owed the key, so it reads from then onward: a member that had drive when
@@ -39,20 +39,61 @@ use crate::group::skdm::Skdm;
 use crate::group::state::{ReceiverChain, SenderChain};
 use crate::hash::Digest32;
 use crate::identity::composite::RootSigner;
+use crate::node::channel::private_policy::{Grant, Position};
+
+/// Exact durable release obligation. A receiver acknowledgement must name the whole
+/// obligation, not merely a generation which may have belonged to an earlier grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeliveryIntent {
+    pub revision: u64,
+    pub grant: Grant,
+    pub mark: Position,
+}
+
+/// Primary author permission state, never reconstructed from a Session projection.
+pub(crate) struct AuthorPolicy {
+    pub epoch: u64,
+    pub author_membership: u64,
+    pub revision: u64,
+    pub introduced: Position,
+    pub effective: Position,
+    pub holders: BTreeMap<Digest32, Grant>,
+    /// Existing holders whose bounded legacy start selection has not decided yet.
+    pub initial: BTreeMap<Digest32, u64>,
+    /// Former holders learn only their own denial; retained for retry after restart.
+    pub denials: BTreeMap<Digest32, (u64, u64)>,
+}
+
+pub(crate) struct OwedDelivery {
+    pub intent: DeliveryIntent,
+    pub sealed: bool,
+}
 
 /// Domain of a room's drive namespace.
 const DRIVE_DOMAIN: &[u8] = b"vox/session-key/v1";
+const POLICY_DRIVE_DOMAIN: &[u8] = b"vox/session-key/private-policy/v1";
 
 /// Encoding version of the sealed drive state.
-const DRIVE_VERSION: u64 = 2;
+const DRIVE_VERSION: u64 = 3;
 
 /// The most drive keys a room holds from other members, across generations.
 pub const MAX_DRIVE_CHAINS: usize = 4096;
+
+/// Retained sealed originals cannot consume the live generation's intent capacity.
+pub(crate) const MAX_SEALED_DRIVE_DELIVERIES: usize = MAX_DRIVE_CHAINS;
+pub(crate) const MAX_DRIVE_DELIVERY_INTENTS: usize =
+    MAX_SEALED_DRIVE_DELIVERIES + crate::node::channel::AUTHORS_HARD_LIMIT;
 
 /// The id a room's drive keys are bound to in place of the room's own: `SHA-256(domain ‖ room)`.
 #[must_use]
 pub fn drive_channel(channel_id: &Digest32) -> Digest32 {
     crate::hash::sha256_concat(&[DRIVE_DOMAIN, channel_id])
+}
+
+/// The native channel for private-policy-governed drive generations.
+#[must_use]
+pub fn policy_drive_channel(channel_id: &Digest32) -> Digest32 {
+    crate::hash::sha256_concat(&[POLICY_DRIVE_DOMAIN, channel_id])
 }
 
 /// The session id of the entry a node writes under a new drive generation when it changed its
@@ -102,6 +143,11 @@ pub struct DriveState {
     pub(crate) receivers: BTreeMap<(Digest32, u64), ReceiverChain>,
     /// Member → the generation of this node's drive key last released to it.
     pub(crate) delivered: BTreeMap<Digest32, u64>,
+    pub(crate) policy: Option<AuthorPolicy>,
+    pub(crate) owed: BTreeMap<(Digest32, u64), OwedDelivery>,
+    /// One exact native signed SKDM per release mark, shared by all obligations
+    /// at that mark, discarded when rotation replaces the native live origin.
+    pub(crate) releases: BTreeMap<Position, Zeroizing<Vec<u8>>>,
     /// Entries opened in a render pass, placed once its batch has committed.
     pub(crate) pending: Vec<(SessionRow, u64)>,
     /// Session ids and reserved room-wide Session-news markers not yet announced
@@ -177,12 +223,11 @@ impl DriveState {
         self.marks.get(member).copied()
     }
 
-    /// Return `member`'s mark on `generation` to the earlier `iteration` it was first owed from:
-    /// a membership start placed too late had re-marked it from a later position. Never marks.
-    pub(crate) fn restore_mark(&mut self, member: &Digest32, generation: u64, iteration: u64) {
+    /// Restrict a live release to an authorized boundary; never broaden its key.
+    pub(crate) fn restrict_mark(&mut self, member: &Digest32, generation: u64, iteration: u64) {
         if let Some(mark) = self.marks.get_mut(member) {
-            if mark.0 == generation && iteration < mark.1 {
-                mark.1 = iteration;
+            if mark.0 == generation {
+                mark.1 = mark.1.max(iteration);
             }
         }
     }
@@ -195,6 +240,9 @@ impl DriveState {
         self.marks = holders.into_iter().map(|m| (m, (live, 0))).collect();
         self.origin = Some(origin);
         self.chain = Some(chain);
+        // Native rotation replaces the old origin. Retaining its plaintext
+        // SKDM would silently extend that secret's lifetime.
+        self.releases.clear();
     }
 
     /// The members owed this node's live drive key: each of `members` (the room's, this node
@@ -244,7 +292,10 @@ impl DriveState {
 
     /// Record that `member` holds generation `generation`.
     pub fn note_delivered(&mut self, member: Digest32, generation: u64) {
-        self.delivered.insert(member, generation);
+        self.delivered
+            .entry(member)
+            .and_modify(|old| *old = (*old).max(generation))
+            .or_insert(generation);
     }
 
     /// Forget `members` as holders of this node's drive key: they lost drive, and the key that
@@ -277,9 +328,11 @@ impl DriveState {
         self.receivers.keys().any(|(a, _)| a == author)
     }
 
-    /// The sealed state: `[version, chain state or empty, origin key or empty, [receiver state,
-    /// …], [[member, generation], …], [[member, generation, iteration], …]]`. Secret-bearing, so
-    /// the buffer zeroizes on drop.
+    /// The sealed v3 state: `[version, chain-or-empty, origin-or-empty, receivers,
+    /// delivered, marks, policy-or-empty, owed, live-native-releases]`. The policy
+    /// fixes introduced/revision/unbroken starts; owed rows name exact grant and
+    /// release mark plus whether a sealed original exists. V2 remains readable.
+    /// Secret-bearing, so the buffer zeroizes on drop.
     #[must_use]
     pub fn to_state(&self) -> Zeroizing<Vec<u8>> {
         self.state_with_receiver(None)
@@ -292,7 +345,7 @@ impl DriveState {
         replacement: Option<((Digest32, u64), &ReceiverChain)>,
     ) -> Zeroizing<Vec<u8>> {
         let mut e = Encoder::for_secrets();
-        e.array(6).uint(DRIVE_VERSION);
+        e.array(9).uint(DRIVE_VERSION);
         match &self.chain {
             Some(c) => e.bytes(&c.to_state()),
             None => e.bytes(&[]),
@@ -316,6 +369,7 @@ impl DriveState {
         for (m, (g, i)) in &self.marks {
             e.array(3).bytes(m).uint(*g).uint(*i);
         }
+        self.encode_authoring(&mut e);
         Zeroizing::new(e.finish())
     }
 
@@ -325,7 +379,7 @@ impl DriveState {
         replacements: &BTreeMap<(Digest32, u64), ReceiverChain>,
     ) -> Zeroizing<Vec<u8>> {
         let mut e = Encoder::for_secrets();
-        e.array(6).uint(DRIVE_VERSION);
+        e.array(9).uint(DRIVE_VERSION);
         match &self.chain {
             Some(chain) => e.bytes(&chain.to_state()),
             None => e.bytes(&[]),
@@ -346,13 +400,65 @@ impl DriveState {
         for (member, (generation, iteration)) in &self.marks {
             e.array(3).bytes(member).uint(*generation).uint(*iteration);
         }
+        self.encode_authoring(&mut e);
         Zeroizing::new(e.finish())
+    }
+
+    fn encode_authoring(&self, e: &mut Encoder) {
+        e.array(usize::from(self.policy.is_some()));
+        if let Some(policy) = &self.policy {
+            e.array(10)
+                .uint(policy.epoch)
+                .uint(policy.author_membership)
+                .uint(policy.revision)
+                .uint(policy.introduced.generation)
+                .uint(policy.introduced.iteration)
+                .uint(policy.effective.generation)
+                .uint(policy.effective.iteration)
+                .array(policy.holders.len());
+            for (member, grant) in &policy.holders {
+                e.array(4)
+                    .bytes(member)
+                    .uint(grant.membership)
+                    .uint(grant.start.generation)
+                    .uint(grant.start.iteration);
+            }
+            e.array(policy.initial.len());
+            for (member, membership) in &policy.initial {
+                e.array(2).bytes(member).uint(*membership);
+            }
+            e.array(policy.denials.len());
+            for (member, (membership, revision)) in &policy.denials {
+                e.array(3).bytes(member).uint(*membership).uint(*revision);
+            }
+        }
+        e.array(self.owed.len());
+        for ((member, generation), owed) in &self.owed {
+            e.array(8)
+                .bytes(member)
+                .uint(*generation)
+                .uint(owed.intent.revision)
+                .uint(owed.intent.grant.membership)
+                .uint(owed.intent.grant.start.generation)
+                .uint(owed.intent.grant.start.iteration)
+                .uint(owed.intent.mark.iteration)
+                .uint(u64::from(owed.sealed));
+        }
+        e.array(self.releases.len());
+        for (mark, skdm) in &self.releases {
+            e.array(3)
+                .uint(mark.generation)
+                .uint(mark.iteration)
+                .bytes(skdm);
+        }
     }
 
     /// Strict decode of [`Self::to_state`]. The Session rows come from the plaintext cache.
     pub fn from_state(bytes: &[u8]) -> Result<Self> {
         let mut d = Decoder::new(bytes);
-        if d.array()? != 6 || d.uint()? != DRIVE_VERSION {
+        let fields = d.array()?;
+        let version = d.uint()?;
+        if !matches!((fields, version), (6, 2) | (9, DRIVE_VERSION)) {
             return Err(Error::MalformedAtRest("drive state version"));
         }
         let chain = match d.bytes()? {
@@ -399,6 +505,181 @@ impl DriveState {
                 .map_err(|_| Error::MalformedAtRest("drive mark member"))?;
             marks.insert(m, (d.uint()?, d.uint()?));
         }
+        let mut policy = None;
+        let mut owed = BTreeMap::new();
+        let mut releases = BTreeMap::new();
+        if version == DRIVE_VERSION {
+            let bad = || Error::MalformedAtRest("Drive author policy");
+            let member = |d: &mut Decoder<'_>| -> Result<Digest32> {
+                d.bytes()?.try_into().map_err(|_| bad())
+            };
+            match d.array()? {
+                0 => {}
+                1 => {
+                    if d.array()? != 10 {
+                        return Err(bad());
+                    }
+                    let epoch = d.uint()?;
+                    let author_membership = d.uint()?;
+                    let revision = d.uint()?;
+                    let introduced = Position {
+                        generation: d.uint()?,
+                        iteration: d.uint()?,
+                    };
+                    let effective = Position {
+                        generation: d.uint()?,
+                        iteration: d.uint()?,
+                    };
+                    if revision == 0 || introduced > effective {
+                        return Err(bad());
+                    }
+                    let mut holders = BTreeMap::new();
+                    let n = d.array()?;
+                    if n == 0 || n > crate::node::channel::AUTHORS_HARD_LIMIT {
+                        return Err(bad());
+                    }
+                    for _ in 0..n {
+                        if d.array()? != 4 {
+                            return Err(bad());
+                        }
+                        let peer = member(&mut d)?;
+                        let grant = Grant {
+                            membership: d.uint()?,
+                            start: Position {
+                                generation: d.uint()?,
+                                iteration: d.uint()?,
+                            },
+                        };
+                        if grant.start > effective || holders.insert(peer, grant).is_some() {
+                            return Err(bad());
+                        }
+                    }
+                    let mut initial = BTreeMap::new();
+                    let n = d.array()?;
+                    if n > crate::node::channel::AUTHORS_HARD_LIMIT {
+                        return Err(bad());
+                    }
+                    for _ in 0..n {
+                        if d.array()? != 2 {
+                            return Err(bad());
+                        }
+                        let peer = member(&mut d)?;
+                        if holders.contains_key(&peer) || initial.insert(peer, d.uint()?).is_some()
+                        {
+                            return Err(bad());
+                        }
+                    }
+                    let mut denials = BTreeMap::new();
+                    let n = d.array()?;
+                    if n > crate::node::channel::AUTHORS_HARD_LIMIT {
+                        return Err(bad());
+                    }
+                    for _ in 0..n {
+                        if d.array()? != 3 {
+                            return Err(bad());
+                        }
+                        let peer = member(&mut d)?;
+                        let denial = (d.uint()?, d.uint()?);
+                        if holders.contains_key(&peer)
+                            || denial.1 == 0
+                            || denial.1 > revision
+                            || denials.insert(peer, denial).is_some()
+                        {
+                            return Err(bad());
+                        }
+                    }
+                    policy = Some(AuthorPolicy {
+                        epoch,
+                        author_membership,
+                        revision,
+                        introduced,
+                        effective,
+                        holders,
+                        initial,
+                        denials,
+                    });
+                }
+                _ => return Err(bad()),
+            }
+            let n = d.array()?;
+            if n > MAX_DRIVE_DELIVERY_INTENTS {
+                return Err(Error::SizeLimitExceeded("Drive delivery intents"));
+            }
+            for _ in 0..n {
+                if d.array()? != 8 {
+                    return Err(bad());
+                }
+                let peer = member(&mut d)?;
+                let generation = d.uint()?;
+                let intent = DeliveryIntent {
+                    revision: d.uint()?,
+                    grant: Grant {
+                        membership: d.uint()?,
+                        start: Position {
+                            generation: d.uint()?,
+                            iteration: d.uint()?,
+                        },
+                    },
+                    mark: Position {
+                        generation,
+                        iteration: d.uint()?,
+                    },
+                };
+                let sealed = match d.uint()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(bad()),
+                };
+                if policy.as_ref().is_none_or(|policy| {
+                    intent.revision == 0
+                        || intent.revision > policy.revision
+                        || policy.holders.get(&peer) != Some(&intent.grant)
+                        || intent.mark < intent.grant.start
+                        || intent.mark.generation > policy.effective.generation
+                }) || owed
+                    .insert((peer, generation), OwedDelivery { intent, sealed })
+                    .is_some()
+                {
+                    return Err(bad());
+                }
+            }
+            if owed.values().filter(|owed| owed.sealed).count() > MAX_SEALED_DRIVE_DELIVERIES {
+                return Err(Error::SizeLimitExceeded("sealed Drive deliveries"));
+            }
+            let n = d.array()?;
+            if n > MAX_DRIVE_CHAINS {
+                return Err(Error::SizeLimitExceeded("Drive native releases"));
+            }
+            for _ in 0..n {
+                if d.array()? != 3 {
+                    return Err(bad());
+                }
+                let mark = Position {
+                    generation: d.uint()?,
+                    iteration: d.uint()?,
+                };
+                let skdm = d.bytes()?;
+                if skdm.len() > 32 * 1024
+                    || releases
+                        .insert(mark, Zeroizing::new(skdm.to_vec()))
+                        .is_some()
+                {
+                    return Err(bad());
+                }
+            }
+            if releases.keys().any(|mark| {
+                chain.as_ref().is_none_or(|chain| {
+                    mark.generation != chain.chain_id() || mark.iteration > chain.next_iteration()
+                })
+            }) || owed.values().any(|owed| {
+                chain.as_ref().is_some_and(|chain| {
+                    owed.intent.mark.generation == chain.chain_id()
+                        && !releases.contains_key(&owed.intent.mark)
+                })
+            }) {
+                return Err(bad());
+            }
+        }
         d.finish()?;
         Ok(Self {
             chain,
@@ -406,6 +687,9 @@ impl DriveState {
             marks,
             receivers,
             delivered,
+            policy,
+            owed,
+            releases,
             pending: Vec::new(),
             news: Vec::new(),
             change_unsaid: None,

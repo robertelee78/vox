@@ -174,7 +174,7 @@ pub async fn show(
         }
         coverage.push_str(crate::live::CATCHING_UP);
     }
-    if let Some((action, selector)) = gap_status.action() {
+    for (action, selector) in gap_status.actions() {
         let selector = vox_core::node::api::session_gap_selector(selector);
         let command = vox_text::shell::node_command(
             &[
@@ -239,7 +239,7 @@ pub async fn show(
         vox_core::node::session_view::read(&sessions, rows, session, None, &label_of, &ByIdent)
             .map_err(AppError::Usage)?;
     // What is not shown, and how to show it, on stderr: stdout stays the page.
-    if let (Some(first), true) = (&first, older > 0 && read.hidden.is_none()) {
+    if let (Some(first), true) = (&first, older > 0) {
         let mut words = vec![
             "vox", "room", "session", &room_id, &read.id, "--before", first,
         ];
@@ -258,11 +258,6 @@ pub async fn show(
     use std::io::Write as _;
     {
         let mut out = std::io::stdout().lock();
-        if let Some(hidden) = &read.hidden {
-            let _ = writeln!(out, "{} · {}", read.label, read.state);
-            let _ = writeln!(out, "{hidden}");
-            return Ok(());
-        }
         if json {
             for l in &read.lines {
                 let d: serde_json::Map<String, Value> = l
@@ -295,18 +290,13 @@ pub async fn show(
     }
     // This is the owner's durable room state, not a flag inferred from the saved transcript.
     // A disconnected owner does not prevent reading history, and never implies Resume.
-    let pause = if read.hidden.is_none() {
-        let at = crate::client::one_shot(paths)?;
-        Some(
-            vox_core::node::room_pause::status_checked(&at, channel_id, read.node, actor, instance)
-                .await,
-        )
-    } else {
-        None
-    };
+    let at = crate::client::one_shot(paths)?;
+    let pause =
+        vox_core::node::room_pause::status_checked(&at, channel_id, read.node, actor, instance)
+            .await;
     // Preserve NDJSON activity records; status is metadata on stderr in --json mode.
     let pause_words = match pause {
-        Some(Ok(state)) if state.paused => {
+        Ok(state) if state.paused => {
             let when = if state.at_millis < 253_402_300_800_000 {
                 crate::room_cli::millis_as_time(state.at_millis)
             } else {
@@ -317,7 +307,7 @@ pub async fn show(
                 crate::ident::name_of(&state.by)
             ))
         }
-        Some(Err(why)) => Some(format!("Pause status unknown: {why}")),
+        Err(why) => Some(format!("Pause status unknown: {why}")),
         _ => None,
     };
     if let Some(pause) = pause_words {

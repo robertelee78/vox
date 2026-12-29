@@ -86,6 +86,7 @@ pub mod seatstream;
 pub mod service_reach;
 pub mod session_ingress;
 pub mod session_view;
+pub mod public_participant;
 pub mod sessions;
 pub(crate) mod sessionstream;
 pub mod shares;

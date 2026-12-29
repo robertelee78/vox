@@ -1,18 +1,17 @@
 //! The private Session serve, off the actor (ruling (b), build order 6). A peer's Session-stream
 //! ask is read and answered on the stream's own task: the room comes from the serving registry,
 //! the node's Drive holders, secret-work lease and policy authority from what the actor last
-//! published (`PrivateServing`), and the page from the unchanged native serve
-//! (`prepare_pending_private_page`, then its native run and install), which keeps every check:
-//! the room and peer preconditions, per-record `permitted_to`, continuity preparation, the
-//! first donor incarnation save, and at every physical answer write the removal generation and
-//! the keyring incarnation of the Drive holders (`sessionstream::answer`). The actor's turn is
-//! never taken.
+//! published (`PrivateServing`). The author-scoped native serve keeps current policy ahead of
+//! every record lookup, the original per-record verifier and expiry, and the room's existing
+//! pending-write owner. Every physical answer checks the exact original policy, removal
+//! generation and keyring incarnation. Obsolete private frames are refused; public history
+//! is independent. The actor's turn is never taken.
 
 use super::*;
 use crate::node::history_budget::{BufferCharge, Job, Lane};
 use crate::node::history_stream::private::PrivateSink;
 use crate::node::history_stream::Serving;
-use crate::node::sessionstream::{self, Ask, Page};
+use crate::node::sessionstream::{self, scoped};
 
 /// What the private serve needs of this node, published by the actor while it is unlocked
 /// (`Node::publish_private_serving`): who its keyring trusts with Drive (its own records go
@@ -21,15 +20,16 @@ use crate::node::sessionstream::{self, Ask, Page};
 /// that incarnation is still the durable one; a newer one is never sampled in its place.
 pub(crate) struct PrivateServing {
     pub(super) node: Digest32,
-    holders: BTreeSet<Digest32>,
+    pub(super) holders: BTreeSet<Digest32>,
+    pub(super) trusted: BTreeSet<Digest32>,
     pub(super) incarnation: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
     pub(super) secret_work: Arc<tokio::sync::RwLock<()>>,
     pub(super) authority: computer::ComputerAuthority,
-    clock: crate::time::MillisClock,
+    pub(super) clock: crate::time::MillisClock,
     #[cfg(feature = "authority-candidate")]
     pub(super) evidence: super::fence_admission::Local,
-    #[cfg(feature = "authority-candidate")]
-    signer: std::sync::Weak<crate::atrest::vault::VaultRootSigner>,
+    pub(super) signer: std::sync::Weak<crate::atrest::vault::VaultRootSigner>,
+    pub(super) ring: std::sync::Weak<tokio::sync::Mutex<crate::node::prekeys::PrekeyRing>>,
 }
 
 impl Node {
@@ -45,18 +45,23 @@ impl Node {
                 Arc::new(PrivateServing {
                     node,
                     holders: self.drive_holders(),
+                    trusted: self.trust.trusted(),
                     incarnation: self.trust_incarnation,
                     secret_work: Arc::clone(&self.secret_work),
                     authority,
                     clock: Arc::clone(&self.millis_clock),
                     #[cfg(feature = "authority-candidate")]
                     evidence: super::fence_admission::Local::new(self),
-                    #[cfg(feature = "authority-candidate")]
                     signer: self
                         .profile
                         .as_ref()
                         .and_then(|p| p.signer_arc().ok())
                         .map(|s| Arc::downgrade(&s))
+                        .unwrap_or_default(),
+                    ring: self
+                        .prekeys
+                        .as_ref()
+                        .map(Arc::downgrade)
                         .unwrap_or_default(),
                 })
             });
@@ -76,9 +81,9 @@ impl Node {
     }
 }
 
-/// Read one Session-stream ask and answer it, or refuse it: an ask that does not decode (a zero
-/// or missing LiveTail anchor among them, ruling-private-tip §6) gets the same generic refusal
-/// as any other this node will not serve, never a silent end. A readable ask is its
+/// Read one revision-3 Session-stream exchange and answer it, or refuse it. Obsolete
+/// global-cursor frames and unknown/denied author queries get the same generic refusal.
+/// A static capability probe depends only on public room membership. A readable ask is its
 /// connection's one loop exchange in the room (`Serving::place`, as a room-history Range is):
 /// registered so a retirement ends it, waiting (`page`) and transmitting alike, and answered
 /// patiently until its asker leaves. Ending it drops whatever it holds then: its page, the
@@ -91,26 +96,100 @@ pub(super) async fn serve(
     mut recv: quinn::RecvStream,
 ) {
     let unavailable = || Error::StreamRefused("private Session room unavailable");
-    let ask = sessionstream::read_ask(&mut recv).await;
     let serving = net.serving();
-    let room = ask.as_ref().map_or([0; 32], |ask| ask.room);
+    let ask = match serving {
+        Some(serving) => read_incoming(serving, &mut recv).await,
+        None => Err(unavailable()),
+    };
+    let room = ask
+        .as_ref()
+        .map_or([0; 32], |(incoming, _)| incoming.room());
     let fence = crate::transport::stream_transport::Fence::new();
     let token = serving
         .filter(|_| ask.is_ok())
         .and_then(|serving| serving.begin(room, peer, serial, Arc::clone(&fence)));
     let answered = match (ask, serving, token) {
         (Err(error), _, _) => Err(error),
-        (Ok(ask), Some(serving), Some(token))
+        (Ok((ask, input_charge)), Some(serving), Some(token))
             if serving.place(
                 room,
                 token,
-                crate::node::history_stream::Place::Loop { have: false },
+                crate::node::history_stream::Place::Private {
+                    have: matches!(&ask, Incoming::Have(_) | Incoming::Push { .. }),
+                },
             ) =>
         {
             let left = send.stopped();
             let answer = async {
-                let (page, store, trust) = page(serving, peer, ask).await?;
-                sessionstream::answer(&mut send, page, &store, &room, trust).await
+                match ask {
+                    Incoming::Ask(mut ask) => {
+                        super::private_exchange::preprocess(serving, peer, serial, &mut ask)
+                            .await?;
+                        // The large receipt/Offer input has been consumed. Do not
+                        // retain its admission while the native page admits work.
+                        drop(input_charge);
+                        let (served, store) = scoped_page(serving, peer, ask).await?;
+                        sessionstream::answer_scoped(
+                            &mut send,
+                            served.page,
+                            &store,
+                            served.authority,
+                            served.expiring,
+                            served.charge,
+                        )
+                        .await
+                    }
+                    Incoming::Probe(probe) => {
+                        drop(input_charge);
+                        let (store, removal) = probe_authorized(serving, peer, probe).await?;
+                        sessionstream::write_checked(
+                            store.emission(),
+                            || {
+                                if crate::node::channel::governance::removal_generation(
+                                    &store, &room,
+                                )? != removal
+                                {
+                                    return Err(unavailable());
+                                }
+                                Ok(())
+                            },
+                            crate::transport::framing::write_frame(
+                                &mut send,
+                                &scoped::Probe::response(),
+                            ),
+                        )
+                        .await?;
+                        send.finish()
+                            .map_err(|_| Error::Unreachable("private probe answer closed"))
+                    }
+                    Incoming::Have(have) => {
+                        drop(input_charge);
+                        if super::private_exchange::receive_have(serving, peer, serial, have)
+                            .await?
+                        {
+                            crate::transport::framing::write_frame(
+                                &mut send,
+                                &scoped::Push::settled_response(),
+                            )
+                            .await?;
+                        }
+                        send.finish()
+                            .map_err(|_| Error::Unreachable("private Have answer closed"))
+                    }
+                    Incoming::Push { push, .. } => {
+                        super::private_exchange::receive_push(serving, peer, serial, push).await?;
+                        drop(input_charge);
+                        // This only settles the submitted stream. The sender still needs
+                        // the recipient's explicit stored-policy/key receipt before Have.
+                        crate::transport::framing::write_frame(
+                            &mut send,
+                            &scoped::Push::settled_response(),
+                        )
+                        .await?;
+                        send.finish()
+                            .map_err(|_| Error::Unreachable("private control push closed"))
+                    }
+                }
             };
             tokio::select! {
                 biased;
@@ -130,26 +209,121 @@ pub(super) async fn serve(
     }
 }
 
-/// A peer's ask, answered as the room-history loop's exchanges are (design simple-sync §1,
-/// serving): this node's own business is waited for, never refused. Local admission (a job,
-/// the page's capacity) is waited for on its release; a room whose publication is held, or
-/// which cannot decide the peer now, is waited for on that edge (`Ran::Held`), with the ask
-/// back and every admission let go. No job, capacity, lease or room ownership is held while it
-/// waits; one such wait per connection and room (`Serving::place`), ended by the asker's
-/// leaving or the answer's retirement (`serve`).
-async fn page(
+enum Incoming {
+    Probe(scoped::Probe),
+    Ask(scoped::Ask),
+    Have(scoped::Have),
+    Push { room: Digest32, push: scoped::Push },
+}
+
+/// Reserve the entire bounded input envelope before the first large allocation.
+/// Essential-control admission is separate from native page jobs; its headroom
+/// also permits a receipt to finish while other inputs are waiting for capacity.
+/// No room ownership or secret-work lease is held during the network read.
+async fn read_incoming(
+    serving: &Serving,
+    recv: &mut quinn::RecvStream,
+) -> crate::error::Result<(Incoming, BufferCharge)> {
+    const MAX_INPUT: usize =
+        crate::node::channel::private_policy::MAX_CONTROL + sessionstream::PAGE_OVERHEAD;
+    const INPUT_ENVELOPE: usize = 4 * MAX_INPUT;
+    let node = serving.private().ok_or(Error::AtRestLocked)?.node;
+    let charge = loop {
+        let job = serving.budget.admit_job(node, Lane::Control).await;
+        match job.reserve_or_pressure_with_headroom(INPUT_ENVELOPE, sessionstream::PAGE_ENVELOPE) {
+            Ok(charge) => break charge,
+            Err(Error::HistoryCapacity(pressure)) => {
+                drop(job);
+                pressure.released().await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    // read_frame preserves the native FRAME_PATIENCE for the length and body.
+    let wire = crate::transport::framing::read_frame(recv, MAX_INPUT)
+        .await?
+        .ok_or(Error::MalformedBundle("private Session ask missing"))?;
+    let mut d = crate::cbor::Decoder::new(&wire);
+    let incoming = match (d.array()?, d.uint()?) {
+        (3, 3) => scoped::Probe::read(&wire).map(Incoming::Probe),
+        (10, 3) => scoped::Ask::read(&wire).map(Incoming::Ask),
+        (7, 3) => scoped::Have::read(&wire).map(Incoming::Have),
+        (4, 3) => {
+            let push = scoped::Push::read(&wire)?;
+            let room = crate::node::channel::private_policy::Control::read(&push.control)?.room;
+            Ok(Incoming::Push { room, push })
+        }
+        _ => Err(Error::StreamRefused("obsolete private protocol")),
+    }?;
+    Ok((incoming, charge))
+}
+
+impl Incoming {
+    fn room(&self) -> Digest32 {
+        match self {
+            Self::Probe(probe) => probe.room,
+            Self::Ask(ask) => ask.room,
+            Self::Have(have) => have.room,
+            Self::Push { room, .. } => *room,
+        }
+    }
+}
+
+async fn probe_authorized(
     serving: &Serving,
     peer: Digest32,
-    mut ask: Ask,
-) -> crate::error::Result<(
-    Page,
-    Arc<crate::node::store::Store>,
-    Option<[u8; crate::atrest::sek::NONCE_LEN]>,
-)> {
-    let lane = if ask.query.archive() {
-        Lane::Archive
-    } else {
-        Lane::Live
+    probe: scoped::Probe,
+) -> crate::error::Result<(Arc<crate::node::store::Store>, u64)> {
+    let refused = || Error::StreamRefused("private Session room unavailable");
+    let entry = serving.room(&probe.room).ok_or_else(refused)?;
+    let (Some(cell), Some(shared), Some(store)) = (
+        entry.snapshot.upgrade(),
+        entry.channel.upgrade(),
+        entry.store.upgrade(),
+    ) else {
+        return Err(refused());
+    };
+    let node = cell
+        .current()
+        .filter(|snapshot| snapshot.epoch() == probe.epoch)
+        .ok_or_else(refused)?
+        .me();
+    let job = serving.budget.admit_job(node, Lane::Live).await;
+    let worker = Arc::clone(&store);
+    let removal = tokio::task::spawn_blocking(move || {
+        let _job = job;
+        shared
+            .blocking_lock()
+            .prepare_scoped_probe(&worker, probe.room, probe.epoch, &peer)
+    })
+    .await
+    .map_err(|_| Error::StreamRefused("private probe worker stopped"))??;
+    Ok((store, removal))
+}
+
+/// The edge a native private step that could not run now resumes on (the room's publication
+/// released, a policy transition ended, the room's next publication), subscribed before the
+/// attempt it lets go of.
+pub(crate) type Released = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// The native authorization and expiry travel with their exact prepared bytes.
+pub(super) struct ScopedServed {
+    pub(super) page: scoped::Page,
+    pub(super) authority: sessionstream::Authority,
+    pub(super) expiring: Option<sessionstream::Expiring>,
+    pub(super) charge: BufferCharge,
+}
+
+/// The caller first processes receipt/Offer metadata through private_exchange;
+/// the native preparation refuses an unprocessed ask instead of dropping it.
+pub(super) async fn scoped_page(
+    serving: &Serving,
+    peer: Digest32,
+    mut ask: scoped::Ask,
+) -> crate::error::Result<(ScopedServed, Arc<crate::node::store::Store>)> {
+    let lane = match ask.selection {
+        scoped::Selection::Policy | scoped::Selection::Current { .. } => Lane::Live,
+        _ => Lane::Archive,
     };
     loop {
         let node = serving.private().ok_or(Error::AtRestLocked)?.node;
@@ -166,128 +340,40 @@ async fn page(
         let page_charge = work
             .split_off(sessionstream::PAGE_ENVELOPE)
             .ok_or(Error::Profile(
-                "private page reservation is smaller than its page envelope",
+                "private scoped page reservation is too small",
             ))?;
         match native(
             serving,
             peer,
             (ask.room, ask.epoch),
-            Native::Page { ask, page_charge },
+            (ask, page_charge),
             (job, work),
         )
         .await?
         {
-            Ran::Saved(mut saved, store, nonce) => {
-                let page = saved
-                    .page
+            Ran::Saved(mut saved, store, trust) => {
+                let served = saved
+                    .scoped_page
                     .take()
-                    .ok_or(Error::Profile("native private page receipt missing"))?;
-                return Ok((page, store, nonce));
+                    .ok_or(Error::Profile("native scoped page receipt missing"))?;
+                return Ok((
+                    ScopedServed {
+                        page: served.page,
+                        authority: sessionstream::Authority {
+                            removal: served.removal_generation,
+                            trust,
+                            author_policy: Some(served.policy_stamp),
+                        },
+                        expiring: served.expiring,
+                        charge: served.charge,
+                    },
+                    store,
+                ));
             }
             Ran::Held(released, back) => {
-                ask = back.ok_or(Error::Profile("held private page lost its ask"))?;
+                ask = back;
                 released.await;
             }
-        }
-    }
-}
-
-/// The edge a native private step that could not run now resumes on (the room's publication
-/// released, a policy transition ended, the room's next publication), subscribed before the
-/// attempt it lets go of.
-pub(crate) type Released = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
-
-/// One quantum of a connection teller's discovery walk (ruling-private-tip §1-§4).
-pub(crate) enum Quantum {
-    /// The newest record `peer` may be served now, and the authority it was decided under,
-    /// which the Have's physical write checks (`sessionstream::Authority`).
-    Found(sessionstream::Cursor, sessionstream::Authority),
-    /// The bound was reached; the walk goes on below this position.
-    Below(u64),
-    /// Nothing between the walk's floor and bound may be served to `peer`.
-    Exhausted,
-    /// A permission fact of the named author is not known here yet: the walk stays at this
-    /// position until that fact's own event (`history_stream::private::Wait::Author`).
-    Waiting(u64, Digest32),
-    /// The next record's permission needs more bounded local preparation (progress saved,
-    /// nothing missing): the walk stays at this position and runs its next quantum at once.
-    Preparing(u64),
-    /// The room's publication (or a policy transition) is held, or the room cannot decide the
-    /// peer now: resume on this edge.
-    Held(Released),
-}
-
-/// One bounded native quantum of `peer`'s discovery walk in `room`: below `before`, above
-/// `floor`, at most `WORK_ROWS` records and `WORK_BYTES`. A looking quantum (`write: false`)
-/// only reads: no room publication ownership, no policy publication lease, nothing installed.
-/// A writing quantum (a permission preparation step or the first donor incarnation) holds the
-/// room's pending-write ownership, released when it returns. `admitted` (the caller's job and
-/// capacity) ends with it either way.
-pub(crate) async fn discover(
-    serving: &Serving,
-    peer: Digest32,
-    (room, epoch): (Digest32, u64),
-    (before, floor): (u64, u64),
-    write: bool,
-    admitted: (Job, BufferCharge),
-) -> crate::error::Result<Quantum> {
-    let ran = native(
-        serving,
-        peer,
-        (room, epoch),
-        Native::Discover {
-            before,
-            floor,
-            write,
-        },
-        admitted,
-    )
-    .await?;
-    let (mut saved, nonce) = match ran {
-        Ran::Saved(saved, _, nonce) => (saved, nonce),
-        Ran::Held(released, _) => return Ok(Quantum::Held(released)),
-    };
-    use crate::node::channel::pending_upgrade::Discovered;
-    Ok(
-        match saved
-            .discovered
-            .take()
-            .ok_or(Error::Profile("native private discovery receipt missing"))?
-        {
-            Discovered::Found(cursor, removal) => Quantum::Found(
-                cursor,
-                sessionstream::Authority {
-                    removal,
-                    trust: nonce,
-                },
-            ),
-            Discovered::Below(at) => Quantum::Below(at),
-            Discovered::Exhausted => Quantum::Exhausted,
-            Discovered::Waiting(at, author) => Quantum::Waiting(at, author),
-            Discovered::Preparing(at) => Quantum::Preparing(at),
-        },
-    )
-}
-
-/// What a native private step does: serve a peer's page, or one discovery quantum.
-enum Native {
-    Page {
-        ask: Ask,
-        page_charge: BufferCharge,
-    },
-    Discover {
-        before: u64,
-        floor: u64,
-        write: bool,
-    },
-}
-
-impl Native {
-    /// A page's ask, given back unconsumed by a step that could not run now; its capacity ends.
-    fn into_ask(self) -> Option<Ask> {
-        match self {
-            Self::Page { ask, .. } => Some(ask),
-            Self::Discover { .. } => None,
         }
     }
 }
@@ -295,7 +381,7 @@ impl Native {
 /// A native step's result, or that it cannot run now: the room's publication is held, or the
 /// room cannot decide the peer. It resumes on that edge, with a page's ask given back.
 // A transient step result consumed at once; `Saved` is the common outcome, so boxing it would
-// allocate on every served page and discovery quantum.
+// allocate on every served page.
 #[allow(clippy::large_enum_variant)]
 enum Ran {
     Saved(
@@ -303,21 +389,19 @@ enum Ran {
         Arc<crate::node::store::Store>,
         Option<[u8; crate::atrest::sek::NONCE_LEN]>,
     ),
-    Held(Released, Option<Ask>),
+    Held(Released, scoped::Ask),
 }
 
-/// The native private step for `peer` in `room`, with every serve check: the room's last
-/// publication counts the peer eligible, the secret-work lease, the trust incarnation of the
+/// The native private step for `peer` in `room`, with every serve check: the room's publication,
+/// the secret-work lease, the trust incarnation of the
 /// published holders before and after, and the unchanged native preparation, run off the
-/// room's lock. A step that may write also holds the policy publication lease and the room's
-/// pending-write ownership and installs; a looking discovery quantum holds neither and installs
-/// nothing. Also returns the store it read and that keyring incarnation, which every physical
-/// write checks again.
+/// room's lock. The step holds the policy publication lease and the room's pending-write
+/// ownership and installs. It also returns the store and keyring incarnation for physical writes.
 async fn native(
     serving: &Serving,
     peer: Digest32,
     (room, epoch): (Digest32, u64),
-    work: Native,
+    (ask, page_charge): (scoped::Ask, BufferCharge),
     (job, charge): (Job, BufferCharge),
 ) -> crate::error::Result<Ran> {
     let refused = || Error::StreamRefused("private Session room unavailable");
@@ -330,40 +414,20 @@ async fn native(
     ) else {
         return Err(refused());
     };
-    // Only a peer the room's last publication counts eligible for its private Sessions; the
-    // native preparation checks it again and `permitted_to` decides each record. A room that
-    // cannot decide now (its governance refreshing, its Session upgrade work running) decides
-    // at a later publication: the step waits for the next one, subscribed before this look.
-    let mut next = cell.next_publication();
-    match cell
+    // Check room existence and epoch here; native preparation checks membership and policy.
+    if cell
         .current()
-        .filter(|snapshot| snapshot.epoch() == epoch)
-        .map(|snapshot| snapshot.private_peer(&peer))
+        .is_none_or(|snapshot| snapshot.epoch() != epoch)
     {
-        Some(Some(true)) => {}
-        Some(None) => {
-            let published: Released = Box::pin(async move {
-                let _ = next.changed().await;
-            });
-            return Ok(Ran::Held(published, work.into_ask()));
-        }
-        _ => return Err(refused()),
+        return Err(refused());
     }
     let lease = Arc::clone(&private.secret_work)
         .try_read_owned()
         .map_err(|_| Error::AtRestLocked)?;
-    let looks = matches!(work, Native::Discover { write: false, .. });
-    let publication = if looks {
-        None
-    } else {
-        match private.authority.try_acquire_publication()? {
-            Some(publication) => Some(publication),
-            None => {
-                return Ok(Ran::Held(
-                    private.authority.publication_released(),
-                    work.into_ask(),
-                ));
-            }
+    let publication = match private.authority.try_acquire_publication()? {
+        Some(publication) => publication,
+        None => {
+            return Ok(Ran::Held(private.authority.publication_released(), ask));
         }
     };
     // The incarnation the published holders were derived from, never a newer durable one.
@@ -374,7 +438,6 @@ async fn native(
     );
     let clock = Arc::clone(&private.clock);
     let worker = Arc::clone(&store);
-    #[cfg(feature = "authority-candidate")]
     let room_id = room;
     let ran = tokio::task::spawn_blocking(move || -> crate::error::Result<Ran> {
         let (_lease, _publication, _charge, _job) = (lease, publication, charge, job);
@@ -398,48 +461,18 @@ async fn native(
         let pending = {
             let mut room = shared.blocking_lock();
             room.observe_retention_now(&store, clock())?;
-            if looks {
-                // Looking takes no publication ownership: nothing to wait for, nothing held.
-                let Native::Discover { before, floor, .. } = work else {
-                    return Err(Error::Profile("private discovery step changed"));
-                };
-                room.prepare_pending_private_discovery(
-                    &store,
-                    Arc::clone(&owner),
-                    peer,
-                    &holders,
-                    (before, floor),
-                    false,
-                )?
-            } else {
-                // Subscribed before the attempt: a publication released after it is not missed.
-                let released = room.history_publication_wake();
-                // This node's own post has the room's next publication, or another native
-                // owner holds it: let go, and resume on its release. Checked under the lock the
-                // preparation below reserves under, so that reservation is never refused busy.
-                if room.authored_save_waits() || room.history_publication_busy(&store)? {
-                    return Ok(Ran::Held(released, work.into_ask()));
-                }
-                match work {
-                    Native::Page { ask, page_charge } => room.prepare_pending_private_page(
-                        &store,
-                        Arc::clone(&owner),
-                        ask,
-                        peer,
-                        &holders,
-                        page_charge,
-                    ),
-                    Native::Discover { before, floor, .. } => room
-                        .prepare_pending_private_discovery(
-                            &store,
-                            Arc::clone(&owner),
-                            peer,
-                            &holders,
-                            (before, floor),
-                            true,
-                        ),
-                }?
+            let released = room.history_publication_wake();
+            if room.authored_save_waits() || room.history_publication_busy(&store)? {
+                return Ok(Ran::Held(released, ask));
             }
+            room.prepare_pending_scoped_private_page(
+                &store,
+                Arc::clone(&owner),
+                ask,
+                peer,
+                &holders,
+                page_charge,
+            )?
         };
         // The native run, off the room's lock, as the native owner runs it.
         let mut completed = pending.run(&store);
@@ -448,19 +481,17 @@ async fn native(
                 completed.result = Err(error);
             }
         }
-        if looks {
-            // It changed nothing: nothing to install and no ownership to release.
-            return Ok(Ran::Saved(completed.result?, Arc::clone(&store), nonce));
-        }
         let mut room = shared.blocking_lock();
         let saved = room.finish_pending_private_upgrade(completed);
         room.release_pending_text(&owner, false);
         drop(room);
         let saved = saved?;
-        #[cfg(feature = "authority-candidate")]
         let mut saved = saved;
-        #[cfg(feature = "authority-candidate")]
-        if let Some(page) = saved.page.as_mut().filter(|p| p.current.is_some()) {
+        if let Some(scoped) = saved
+            .scoped_page
+            .as_mut()
+            .filter(|served| matches!(served.ask.selection, scoped::Selection::Current { .. }))
+        {
             store.with_publication_fence(|| {
                 current()?;
                 let signer = private.signer.upgrade().ok_or(Error::AtRestLocked)?;
@@ -468,7 +499,15 @@ async fn native(
                 if locks.for_room(&room_id).next().is_some() {
                     return Err(Error::StreamRefused("current Session publication paused"));
                 }
-                page.sign_current(&room_id, epoch, peer, signer.as_ref())
+                if store.get_segment_nonce(
+                    &room_id,
+                    crate::atrest::store::SegmentKind::PrivateControl,
+                    scoped.policy_stamp.id,
+                )? != Some(scoped.policy_stamp.nonce)
+                {
+                    return Err(Error::StreamRefused("private author policy changed"));
+                }
+                scoped.page.sign_current(&scoped.ask, peer, signer.as_ref())
             })?;
         }
         Ok(Ran::Saved(saved, Arc::clone(&store), nonce))

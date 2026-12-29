@@ -1230,11 +1230,31 @@ fn a_turn_spends_its_tokens_on_what_is_for_the_agent() {
         row_for(&rows, "ADDRESSED-SAY"),
         row_for(&rows, "OTHER-ASK"),
     );
+    let worker_handles: Vec<String> = ["worker-a", "worker-b"]
+        .iter()
+        .map(|source| {
+            let board: serde_json::Value = serde_json::from_str(&run(&[
+                "room",
+                "board",
+                &label,
+                "--session",
+                source,
+                "--json",
+            ]))
+            .expect("PRODUCT: own public participant board is not JSON");
+            board["me"]["session"]
+                .as_str()
+                .expect("PRODUCT: worker public handle missing")
+                .to_owned()
+        })
+        .collect();
     // The size the collapse saves: each chatter row in full is `[<entry> from you] <body>\n`.
     let chatter: Vec<String> = rows
         .iter()
         .filter(|(_, e)| {
-            matches!(e["from"].as_str(), Some("worker-a" | "worker-b"))
+            e["from"]
+                .as_str()
+                .is_some_and(|handle| worker_handles.iter().any(|own| own == handle))
                 && e["to"].as_array().is_none_or(Vec::is_empty)
                 && matches!(
                     e["type"].as_str(),
@@ -1297,6 +1317,37 @@ fn a_turn_spends_its_tokens_on_what_is_for_the_agent() {
         "PRODUCT: `{told}` lacks the status the drain counted"
     );
 
+    let introduce = |source: &str| {
+        run(&[
+            "room",
+            "post",
+            &label,
+            "public participant",
+            "--type",
+            "hello",
+            "--session",
+            source,
+        ]);
+        let board: serde_json::Value = serde_json::from_str(&run(&[
+            "room",
+            "board",
+            &label,
+            "--session",
+            source,
+            "--json",
+        ]))
+        .expect("PRODUCT: own public participant board is not JSON");
+        board["me"]["session"]
+            .as_str()
+            .expect("PRODUCT: own public handle missing")
+            .to_owned()
+    };
+    let reader_public = introduce(reader);
+    let other_public = introduce("someone-else");
+    let worker_public = introduce("worker-a");
+    // Finish the explicit public-identity setup before measuring the next news batch.
+    turn();
+
     // ---- (2) a handoff reserved for the reader and a result answering its assign go in full ----
     run(&["room", "claim", &label, "parser", "--session", "worker-a"]);
     run(&[
@@ -1307,7 +1358,7 @@ fn a_turn_spends_its_tokens_on_what_is_for_the_agent() {
         "--to",
         &fp,
         "--to-session",
-        reader,
+        &reader_public,
         "--session",
         "worker-a",
     ]);
@@ -1320,7 +1371,7 @@ fn a_turn_spends_its_tokens_on_what_is_for_the_agent() {
         "--to",
         &fp,
         "--to-session",
-        "someone-else",
+        &other_public,
         "--session",
         "worker-b",
     ]);
@@ -1434,7 +1485,7 @@ fn a_turn_spends_its_tokens_on_what_is_for_the_agent() {
         "--to",
         &fp,
         "--to-session",
-        "worker-a",
+        &worker_public,
         "--session",
         reader,
     ]);
@@ -3038,8 +3089,8 @@ fn a_session_opens_with_its_hook_and_ends_only_on_a_real_end() {
         "PRODUCT: a headless Codex run (`codex exec`) must open no Session (ADR-029 SE-1); the room \
          lists {with_codex:?}"
     );
-    // (7) Every message from a session carries its id and name, whatever verb posts it
-    // (ADR-029 MD-1, MD-2): a plain `vox room post` from it, and one from a session with no name.
+    // (7) Public participation carries a stable opaque handle, never private Session
+    // attribution. Authorized Session listings retain the actual id/name/harness.
     let post_as = |session: &str, text: &str| {
         let (ok, out, err) = hook_env(
             &data,
@@ -3068,12 +3119,15 @@ fn a_session_opens_with_its_hook_and_ends_only_on_a_real_end() {
     };
     let named = envelope_of("PLAIN-FROM-NAMED");
     let nameless = envelope_of("PLAIN-FROM-NAMELESS");
+    let public_handle = named["from"]
+        .as_str()
+        .expect("PRODUCT: public post has no participant");
+    let public_target = format!("codex@device-2/{public_handle}");
     let (_, nameless_listed, _) = hook(&data, &cfg, &["room", "sessions", &room], "");
     let first_label = "codex@device-2 \u{b7} gso-cap \u{b7} 3f0c25bf";
     let renamed_label = "codex@device-2 \u{b7} gso-cap-2 \u{b7} 3f0c25bf";
     let bob_first = bob_label("PLAIN-FROM-NAMED", "");
-    // (9) The person renames the session (`/rename`); its next message carries the new name, and
-    // every member's label for it follows (ADR-029 SE-3).
+    // (9) A private rename changes authorized Session labels but not the public handle.
     let mut renamed = std::fs::read_to_string(&transcript).unwrap_or_default();
     renamed.push_str(
         "{\"type\":\"custom-title\",\"customTitle\":\"gso-cap-2\",\"sessionId\":\"x\"}\n",
@@ -3084,6 +3138,7 @@ fn a_session_opens_with_its_hook_and_ends_only_on_a_real_end() {
         &person,
     );
     post_as(at, "AFTER-RENAME the cap holds");
+    let renamed_public = envelope_of("AFTER-RENAME");
     let bob_renamed = bob_label("AFTER-RENAME", &bob_first);
     // (10) bob addresses one session of the node (ADR-029 TA-1), then the node itself (TA-4). Each
     // session's next turn: the one addressed shows it in full, its sibling counts it.
@@ -3092,10 +3147,10 @@ fn a_session_opens_with_its_hook_and_ends_only_on_a_real_end() {
         all.extend_from_slice(args);
         hook(&bob.data, &bob.cfg, &all, "")
     };
-    let (ok, _, err) = bob_post(&["--to", "codex@device-2/gso-cap-2", "TO-ONE-SESSION hello"]);
+    let (ok, _, err) = bob_post(&["--to", &public_target, "TO-ONE-SESSION hello"]);
     assert!(
         ok,
-        "PRODUCT: bob's `vox room post --to codex@device-2/gso-cap-2` failed: {err}; bob had \
+        "PRODUCT: bob's public participant request failed: {err}; bob had \
          labelled the session {bob_first:?}, then {bob_renamed:?} after the rename"
     );
     let (ok, _, err) = bob_post(&["--to", "codex@device-2", "TO-THE-NODE hello all"]);
@@ -3136,6 +3191,13 @@ fn a_session_opens_with_its_hook_and_ends_only_on_a_real_end() {
          {sibling_turn}"
     );
     assert!(
+        !addressed_turn.contains("PLAIN-FROM-NAMED")
+            && !addressed_turn.contains("AFTER-RENAME")
+            && sibling_turn.contains("PLAIN-FROM-NAMED"),
+        "PRODUCT: mapped public own-post suppression must suppress only the selected private \
+         source's posts, not its sibling's; own turn={addressed_turn}; sibling={sibling_turn}"
+    );
+    assert!(
         addressed_turn.contains("TO-ONE-SESSION hello") && addressed_turn.contains("TO-THE-NODE"),
         "PRODUCT: a message addressed to one session must be shown in full in its turn, and one \
          to its node too; its turn said:\n{addressed_turn}"
@@ -3168,7 +3230,7 @@ fn a_session_opens_with_its_hook_and_ends_only_on_a_real_end() {
                 &room,
                 to_session.to_str().expect("APPARATUS: a UTF-8 path"),
                 "--to",
-                "codex@device-2/gso-cap-2",
+                &public_target,
             ],
             "",
         );
@@ -3179,7 +3241,7 @@ fn a_session_opens_with_its_hook_and_ends_only_on_a_real_end() {
     };
     assert!(
         ok,
-        "PRODUCT (staging): bob's `vox share --to codex@device-2/gso-cap-2` failed: {err}"
+        "PRODUCT (staging): bob's public participant file share failed: {err}"
     );
     let landed = data
         .join("nodes/default/files")
@@ -3223,6 +3285,16 @@ fn a_session_opens_with_its_hook_and_ends_only_on_a_real_end() {
         &person,
     );
     let after_restart = sessions();
+    post_as(at, "AFTER-RESTART identity retained");
+    let restarted_public = shown_rows(&daemon)
+        .into_iter()
+        .find(|(_, text)| text.contains("AFTER-RESTART"))
+        .and_then(|(_, text)| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .expect("PRODUCT: public post after restart is missing");
+    assert_eq!(
+        restarted_public["from"], public_handle,
+        "PRODUCT: restart changed retained public ownership identity"
+    );
     // On the log itself: no record of it more than before the restart.
     let openings = records_of(&daemon) - before_restart.min(records_of(&daemon));
     // (4) The turn ends: `Stop`. (5) A resume: `SessionEnd` whose reason is `resume`.
@@ -3270,6 +3342,23 @@ fn a_session_opens_with_its_hook_and_ends_only_on_a_real_end() {
         "[proof] (6) {:?} after the hook's real `SessionEnd` returned (a later session's turn \
          between), the node lists {after_end:?}",
         hook_returned.elapsed()
+    );
+    let (board_ok, board, board_error) = hook(&data, &cfg, &["room", "board", &room, "--json"], "");
+    assert!(
+        board_ok,
+        "PRODUCT: public participation table failed after private end: {board_error}"
+    );
+    let public_board: serde_json::Value =
+        serde_json::from_str(&board).expect("PRODUCT: public participation table is not JSON");
+    assert!(
+        public_board["participants"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["session"] == public_handle))
+            && !shown_rows(&daemon).into_iter().any(|(_, text)| {
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .is_ok_and(|env| env["type"] == "bye" && env["from"] == public_handle)
+            }),
+        "PRODUCT: private Session end must not retire its public participant or emit bye: {board}"
     );
     // Mutant: a real `SessionEnd` posts no end record (host.rs `session_end`). Red here, PRODUCT.
     let ended = of(&after_end, at);
@@ -3335,14 +3424,25 @@ fn a_session_opens_with_its_hook_and_ends_only_on_a_real_end() {
          lists {after_open:?}"
     );
     assert!(
-        named["from"] == at && named["at"]["session_name"] == "gso-cap",
-        "PRODUCT: a plain `vox room post` from a renamed session must carry its id and its name; \
-         it carried {named}"
+        public_handle.starts_with("ph-")
+            && public_handle != at
+            && named["at"].get("session_name").is_none()
+            && named["at"].get("cwd").is_none()
+            && named["at"].get("repo").is_none()
+            && named["at"].get("worktree").is_none()
+            && named["at"].get("branch").is_none()
+            && named["data"].get("session").is_none()
+            && renamed_public["from"] == public_handle,
+        "PRODUCT: public posting must retain one opaque participant across private rename, \
+         without automatic private descriptors; first={named}, renamed={}",
+        renamed_public
     );
     assert!(
-        nameless["from"] == "0a1b2c3d-nameless" && nameless["at"]["session_name"].is_null(),
-        "PRODUCT: a post from a session with no name must carry its id and no name; it carried \
-         {nameless}"
+        nameless["from"].as_str().is_some_and(|handle| {
+            handle.starts_with("ph-") && handle != "0a1b2c3d-nameless" && handle != public_handle
+        }) && nameless["at"]["session_name"].is_null(),
+        "PRODUCT: distinct private sources must have distinct opaque public participants and \
+         no private name; it carried {nameless}"
     );
     assert!(
         nameless_listed.contains("0a1b2c3d") && !nameless_listed.contains("nameless ·"),
@@ -4108,15 +4208,26 @@ fn a_session_works_in_the_room_its_start_directory_is_mapped_to() {
                 "PRODUCT: room {room} lost its own {word}: {text}"
             );
         }
+        let public_posts: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row["text"].as_str())
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .collect();
+        let handle = public_posts
+            .iter()
+            .find(|post| post["type"] == "claim")
+            .and_then(|post| post["from"].as_str())
+            .expect("PRODUCT: own claim has no public participant");
+        assert!(
+            handle.starts_with("ph-") && handle != session,
+            "PRODUCT: public ownership exposed private Session {session}: {text}"
+        );
         for kind in ["hello", "claim", "handoff"] {
             assert!(
-                rows.iter().any(|row| {
-                    row["text"]
-                        .as_str()
-                        .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
-                        .is_some_and(|e| e["type"] == kind && e["from"] == session)
-                }),
-                "PRODUCT: room {room} lacks its session's {kind}: {text}"
+                public_posts
+                    .iter()
+                    .any(|post| post["type"] == kind && post["from"] == handle),
+                "PRODUCT: room {room} lacks its public participant's {kind}: {text}"
             );
         }
         assert!(

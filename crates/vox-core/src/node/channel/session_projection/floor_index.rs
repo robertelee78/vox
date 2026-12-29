@@ -140,7 +140,6 @@ pub(in crate::node::channel) fn floor(
 }
 /// Exact original behind a retained generation's local floor. It is not a
 /// current-entitlement assertion; callers still check its committed branch.
-#[cfg(feature = "authority-candidate")]
 pub(in crate::node::channel) fn original_floor(
     transaction: Transaction<'_, '_>,
     sek: &Sek,
@@ -185,30 +184,6 @@ pub(in crate::node::channel) fn self_indexed(
         ),
     };
     Ok(floor.is_some() && floor == own)
-}
-
-/// Every retained floor `author` published for `recipient`, by (epoch, generation).
-pub(in crate::node::channel) fn floors_for(
-    snapshot: &crate::node::store::Snapshot,
-    sek: &Sek,
-    room: &Digest32,
-    author: &Digest32,
-    recipient: &Digest32,
-) -> Result<Vec<(Generation, SessionFloorBoundary)>> {
-    let Some(read) = Read::existing(snapshot, sek, room)? else {
-        return Ok(Vec::new());
-    };
-    let start = author_key(&pair(author, recipient));
-    let mut floors = Vec::new();
-    let mut row = read.find(Tree::Floors, &start)?.map(|id| (start, id));
-    if row.is_none() {
-        row = read.next(Tree::Floors, Some(start))?;
-    }
-    while let Some((key, id)) = row.filter(|(key, _)| key[..32] == start[..32]) {
-        floors.push((generation(&key), boundary(&read.descriptor(id)?)?));
-        row = read.next(Tree::Floors, Some(key))?;
-    }
-    Ok(floors)
 }
 
 /// Whether `author`'s newest retained floor for `recipient` is at drive generation `at`:
@@ -376,7 +351,6 @@ pub(in crate::node::channel) fn source_after(
     Ok(Some((seq, hash)))
 }
 /// Exact source indexed for one authenticated author's sequence.
-#[cfg(feature = "authority-candidate")]
 pub(in crate::node::channel) fn source_at(
     transaction: Transaction<'_, '_>,
     sek: &Sek,
@@ -1067,6 +1041,7 @@ impl Continuity {
 /// [`continuity_progress`] that only looks, in a store snapshot (no store writer): the range
 /// if its preparation is complete under the author's current floor revision and `membership`,
 /// else `Unfinished` (a write step prepares more).
+#[cfg(feature = "authority-candidate")]
 pub(in crate::node::channel) fn continuity_prepared(
     store: &Store,
     sek: &Sek,
@@ -1172,91 +1147,66 @@ pub(in crate::node::channel) fn continuity_progress(
     })
 }
 
-/// Resume an own-feed search without retaining entries. This is only used while publishing
-/// an absent/advanced grant, never for each Session body. A found first sequence is immutable.
+/// Select an existing holder's first unbroken position without walking Session bodies.
+/// Both native preparations remain bounded; an unfinished or missing floor is never
+/// interpreted as absence. Positions before cutover still require the original verifier.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::node::channel) fn first_sequence(
+pub(in crate::node::channel) fn initial_private_start(
     store: &Store,
     sek: &Sek,
     room: &Digest32,
-    author: &Digest32,
+    root: Digest32,
+    now: u64,
+    who: &Digest32,
+    recipient: &Digest32,
+    membership: u64,
+    recipient_current: bool,
+    cutover: crate::node::channel::private_policy::Position,
     epoch: u64,
-    generation: u64,
-    iteration: u64,
-    head: u64,
-    mut entry_at: impl FnMut(u64) -> Result<crate::log::entry::Entry>,
-) -> Result<Option<Option<u64>>> {
-    let mut key = generation_key(author, (epoch, generation));
-    key[48..56].copy_from_slice(&iteration.to_be_bytes());
-    let (mut after, mut found) = match descriptor(
-        Transaction::Snapshot(&store.snapshot()?),
+) -> Result<Step<crate::node::channel::private_policy::Position>> {
+    use crate::node::channel::private_policy::Position;
+    let lower = match continuity_progress(store, sek, room, who, recipient, membership)? {
+        Step::Done(Some((lower, _))) => lower,
+        Step::Done(None) => return Ok(Step::Done(cutover)),
+        Step::Unfinished => return Ok(Step::Unfinished),
+        Step::Missing => return Ok(Step::Missing),
+    };
+    if lower.0 != epoch {
+        return Ok(Step::Done(cutover));
+    }
+    match authorized_floor_progress(
+        store,
         sek,
         room,
-        Tree::FloorFirst,
-        &key,
+        root,
+        now,
+        &(*who, *recipient, lower.0, lower.1),
+        membership,
+        recipient_current,
+        true,
     )? {
-        None => (0, None),
-        Some(bytes) => {
-            let mut d = Decoder::new(&bytes);
-            if d.array()? != 3 || d.uint()? != 1 {
-                return Err(bad());
-            }
-            let after = d.uint()?;
-            let found = match d.array()? {
-                0 => None,
-                1 => Some(d.uint()?),
-                _ => return Err(bad()),
+        Step::Done(Some((_, iteration, _))) => Ok(Step::Done(Position {
+            generation: lower.1,
+            iteration,
+        })),
+        Step::Done(None) => {
+            let snapshot = store.snapshot()?;
+            let next = match Read::existing(&snapshot, sek, room)? {
+                Some(read) => read
+                    .next(Tree::FloorSelf, Some(generation_key(who, lower)))?
+                    .filter(|(key, _)| key[..32] == who[..])
+                    .map(|(key, _)| generation(&key)),
+                None => None,
             };
-            d.finish()?;
-            (after, found)
+            Ok(Step::Done(next.filter(|next| next.0 == epoch).map_or(
+                cutover,
+                |next| Position {
+                    generation: next.1,
+                    iteration: 0,
+                },
+            )))
         }
-    };
-    if found.is_some() {
-        return Ok(Some(found));
+        Step::Unfinished => Ok(Step::Unfinished),
+        Step::Missing => Ok(Step::Missing),
     }
-    let mut bytes = 0usize;
-    for _ in 0..64 {
-        if after >= head {
-            break;
-        }
-        let seq = after.checked_add(1).ok_or_else(bad)?;
-        let entry = entry_at(seq)?;
-        let size = entry.payload.as_ref().map_or(0, Vec::len);
-        if bytes != 0 && bytes.saturating_add(size) > 1024 * 1024 {
-            break;
-        }
-        bytes = bytes.saturating_add(size);
-        if entry
-            .payload
-            .as_deref()
-            .and_then(|p| crate::group::message::GroupMessage::from_wire(p).ok())
-            .is_some_and(|m| {
-                m.header.channel_id == crate::node::drive::drive_channel(room)
-                    && m.header.epoch == epoch
-                    && m.header.chain_id == generation
-                    && m.header.iteration >= iteration
-            })
-        {
-            found = Some(seq);
-        }
-        after = seq;
-        if found.is_some() {
-            break;
-        }
-    }
-    let mut e = Encoder::new();
-    e.array(3)
-        .uint(1)
-        .uint(after)
-        .array(usize::from(found.is_some()));
-    if let Some(seq) = found {
-        e.uint(seq);
-    }
-    let mut batch = store.batch()?;
-    batch.derived();
-    let mut index = Write::open(&mut batch, sek, room)?;
-    replace(&mut index, Tree::FloorFirst, key, &e.finish())?;
-    index.seal()?;
-    batch.commit()?;
-    Ok((found.is_some() || after >= head).then_some(found))
 }

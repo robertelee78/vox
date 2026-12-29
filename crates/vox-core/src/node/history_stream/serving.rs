@@ -42,6 +42,8 @@ pub(crate) enum Place {
     /// The exchange of a connection's one loop: its Have (`have`), or its one ask (a Range, a
     /// listed fork or head, its own receipt). One of each per connection and room.
     Loop { have: bool },
+    /// One private typed-stream announcement or request. It cannot retire public history.
+    Private { have: bool },
     /// One optional proof answer. It cannot retire a concurrent legacy history answer.
     #[cfg(feature = "authority-candidate")]
     Fence,
@@ -68,6 +70,8 @@ pub(crate) struct Serving {
     /// holders, the secret-work lease and the policy authority, as the actor last published
     /// them while unlocked (`actor::private_serve`). `None` while locked.
     private: StdMutex<Option<Arc<crate::node::actor::PrivateServing>>>,
+    // The actor's existing maintenance tick, not a second timer or retry scheduler.
+    private_tick: tokio::sync::watch::Sender<u64>,
 }
 
 impl Serving {
@@ -81,7 +85,17 @@ impl Serving {
             answered: StdMutex::new(BTreeSet::new()),
             answered_wake: tokio::sync::Notify::new(),
             private: StdMutex::new(None),
+            private_tick: tokio::sync::watch::Sender::new(0),
         }
+    }
+
+    pub(crate) fn private_ticks(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.private_tick.subscribe()
+    }
+
+    pub(crate) fn private_tick(&self) {
+        self.private_tick
+            .send_modify(|tick| *tick = tick.wrapping_add(1));
     }
 
     pub(crate) fn private(&self) -> Option<Arc<crate::node::actor::PrivateServing>> {

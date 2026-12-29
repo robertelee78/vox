@@ -1064,10 +1064,8 @@ pub struct Read {
     pub label: String,
     /// "open", "ended", or "opening not received yet".
     pub state: &'static str,
-    /// Its lines, oldest first; none when this node may not see inside it.
+    /// Its authorized lines, oldest first.
     pub lines: Vec<Line>,
-    /// When this node may not see inside it: whose trust it lacks, as a sentence (SC-3).
-    pub hidden: Option<String>,
 }
 
 /// What a Session's state reads when its opening, a room message, has not reached this node,
@@ -1102,14 +1100,13 @@ pub fn read(
         .filter(|s| node.is_none_or(|n| s.node == *n))
         .cloned()
         .collect();
-    let (id, node, label, state, can_drive) =
+    let (id, node, label, state) =
         match crate::node::sessions::resolve(&candidates, typed, true, |s| label_of(s)) {
             Ok(row) => (
                 row.id.clone(),
                 row.node,
                 label_of(row),
                 if row.open { "open" } else { "ended" },
-                row.can_drive,
             ),
             Err(refused) => {
                 let typed = typed.trim();
@@ -1132,25 +1129,10 @@ pub fn read(
                     return Err(refused);
                 };
                 let label = vox_agentcomms::envelope::session_label(&names.alias(node), None, id);
-                ((*id).to_owned(), *node, label, OPENING_NOT_RECEIVED, true)
+                ((*id).to_owned(), *node, label, OPENING_NOT_RECEIVED)
             }
         };
     let mine = of_session(rows, &id, &node);
-    // A member without drive holds the entries but cannot open them (SC-2, SC-3): it is told whose
-    // trust it lacks, never shown an empty Session.
-    if !can_drive && mine.iter().all(|r| r.author != node) {
-        return Ok(Read {
-            hidden: Some(format!(
-                "Only members {} trusts with drive see inside this Session.",
-                names.alias(&node)
-            )),
-            id,
-            node,
-            label,
-            state,
-            lines: Vec::new(),
-        });
-    }
     let lines = lines(&mine, &label, names);
     Ok(Read {
         id,
@@ -1158,7 +1140,6 @@ pub fn read(
         label,
         state,
         lines,
-        hidden: None,
     })
 }
 

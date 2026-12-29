@@ -731,23 +731,6 @@ pub fn now_millis() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// The `data` key of a session's `hello` saying how it can be reached (V030-17).
-pub const WAKE_KEY: &str = "wake";
-/// Advertised route capability, not a promise of admission or delivery. Only an exact
-/// registered native receiver may advertise automatic attention; Codex uses its normal hook.
-#[must_use]
-pub fn reachability(paths: &Paths, session: &str) -> &'static str {
-    if pause_registration(paths, session)
-        .ok()
-        .flatten()
-        .is_some_and(|reg| wakeable(&reg.harness) && reg.attention.is_some())
-    {
-        "interrupt"
-    } else {
-        "turn"
-    }
-}
-
 /// Record how this session can be woken, from what the harness put in the
 /// environment, and that its turn is running: the drain runs at the start of one.
 ///
@@ -1134,50 +1117,7 @@ pub fn codex_input(transcript_path: &str, has_turn_id: bool) -> bool {
             .is_some_and(|f| f.starts_with("rollout-") && f.ends_with(".jsonl"))
 }
 
-/// What the poster of an urgent message is told (V210-169), when it addresses this node and no
-/// session of this node can be interrupted: one line, or `None`.
-///
-/// `to` holds the addressees' whole fingerprints, as the envelope carries them, and `me` is this
-/// node's. The daemon wakes every session of an addressed node that left Vox a way to reach it;
-/// a Codex session never leaves one, because Vox never interrupts it. This says nothing of other
-/// nodes: a session there is woken, or not, by its own node.
-#[must_use]
-pub fn uninterruptible(paths: &Paths, me: &str, to: &[String]) -> Option<String> {
-    use vox_agentcomms::envelope::addressee;
-    // The sessions of this node the message names: every one for the node, or the one session a
-    // `<fingerprint>/<session id>` entry names (ADR-029 TA-3, TA-4).
-    let whole = to.iter().any(|n| n == me);
-    let named: Vec<&str> = to
-        .iter()
-        .filter_map(|n| match addressee(n) {
-            (node, Some(session)) if node == me => Some(session),
-            _ => None,
-        })
-        .collect();
-    if !whole && named.is_empty() {
-        return None;
-    }
-    let reachable = registered(paths).iter().any(|s| {
-        (whole || named.contains(&s.session.as_str()))
-            && wakeable(&s.harness)
-            && s.attention.is_some()
-    });
-    if reachable {
-        return None;
-    }
-    Some(if whole {
-        "no session of this node can be interrupted: Vox never interrupts a Codex session, and \
-         no other session here left Vox a way to reach it. Each reads the message at its next \
-         turn."
-            .to_owned()
-    } else {
-        "the session it names cannot be interrupted: Vox never interrupts a Codex session, or that \
-         session left Vox no way to reach it. It reads the message at its next turn."
-            .to_owned()
-    })
-}
-
-/// Whether `e` may wake `session` of the node `me` (ADR-020 6.2, ADR-029 TA-3): urgent, not
+/// Whether `e` may wake the public participant of the node `me`: urgent, not
 /// plumbing, and addressed to the node, which reaches every session of it, or to that one session.
 /// A wake is announce-only: it names counts and senders, never the message (V030-15).
 #[must_use]
@@ -1731,12 +1671,15 @@ pub fn asked<'a>(
     rows: impl IntoIterator<Item = &'a MessageRow>,
     me: Option<vox_core::hash::Digest32>,
     session: &str,
+    source: &str,
 ) -> std::collections::HashSet<vox_core::hash::Digest32> {
     rows.into_iter()
         .filter(|r| me == Some(r.author))
         .filter(|r| {
-            Envelope::parse(&r.text)
-                .is_ok_and(|e| e.from == session && !e.from.is_empty() && !e.to.is_empty())
+            Envelope::parse(&r.text).is_ok_and(|e| {
+                vox_core::node::public_participant::matches_own(session, source, &e.from)
+                    && !e.to.is_empty()
+            })
         })
         .map(|r| r.entry_hash)
         .collect()

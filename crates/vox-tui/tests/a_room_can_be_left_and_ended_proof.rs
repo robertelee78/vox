@@ -5119,6 +5119,11 @@ fn an_admin_the_creator_named_ends_a_room_and_then_it_takes_no_new_message() {
         "PRODUCT: carol, whose admin was taken back, was not refused `vox room end`: {o:?}"
     );
 
+    // Explicit public participation leaves retained own identity custody; neither lookup
+    // direction may outlive room removal. Private hooks below still create only cursors.
+    for w in [alice, bob, carol] {
+        support::introduce_public_participant(w, id, &format!("end-public-{}", w.name));
+    }
     // Each member's agent session reads the room once, as Claude Code's hook does: that files a
     // read cursor under the room, which must not outlive it.
     for w in [alice, bob, carol] {
@@ -5155,6 +5160,14 @@ fn an_admin_the_creator_named_ends_a_room_and_then_it_takes_no_new_message() {
         // ADR-023 RL-8.1 / RL-8.2 / RL-8.4: End erases even the continuity checkpoint.
         erased(w, id, &cid, false);
         let left = cursors_of(w, id);
+        assert!(
+            !w.paths
+                .public_participants_dir()
+                .join(vox_core::node::link::b32_encode(&cid))
+                .exists(),
+            "PRODUCT: removing the room retained own public identity/source lookup files for {}",
+            w.name
+        );
         assert!(
             left.is_empty(),
             "PRODUCT: the room is off {}'s list, but the agent cursor files kept for it are still \

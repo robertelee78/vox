@@ -101,6 +101,9 @@ pub enum SegmentKind {
     ReceiverStates,
     /// Root-signed own-author historical sender releases, indexed by epoch and chain.
     OwnHistoricalKeys,
+    /// Original signed private permission and key controls, including unacknowledged
+    /// deliveries. Primary state, never a rebuildable Session projection.
+    PrivateControl,
 }
 
 impl SegmentKind {
@@ -125,6 +128,7 @@ impl SegmentKind {
             SegmentKind::ReceiverReleases => b"vox/seg/receiver-releases/v1",
             SegmentKind::ReceiverStates => b"vox/seg/receiver-states/v1",
             SegmentKind::OwnHistoricalKeys => b"vox/seg/own-historical-keys/v1",
+            SegmentKind::PrivateControl => b"vox/seg/private-control/v1",
         }
     }
 }
@@ -229,6 +233,16 @@ pub fn sealed_segment_to_vec(seg: &SealedSegment) -> Vec<u8> {
 /// Parse a [`SealedSegment`] from canonical CBOR produced by
 /// [`sealed_segment_to_vec`].
 pub fn sealed_segment_from_slice(buf: &[u8]) -> Result<SealedSegment> {
+    let (nonce, ciphertext) = sealed_segment_parts(buf)?;
+    Ok(SealedSegment {
+        nonce,
+        ciphertext: ciphertext.to_vec(),
+    })
+}
+
+/// Borrow the authenticated segment framing without copying a potentially large body.
+/// A nonce is only an immutable-object fence; it grants no decryption or permission.
+pub(crate) fn sealed_segment_parts(buf: &[u8]) -> Result<([u8; NONCE_LEN], &[u8])> {
     use crate::cbor::Decoder;
     let mut d = Decoder::new(buf);
     if d.array().map_err(Error::from)? != 3 {
@@ -242,9 +256,9 @@ pub fn sealed_segment_from_slice(buf: &[u8]) -> Result<SealedSegment> {
         .map_err(Error::from)?
         .try_into()
         .map_err(|_| Error::MalformedAtRest("sealed segment nonce length"))?;
-    let ciphertext = d.bytes().map_err(Error::from)?.to_vec();
+    let ciphertext = d.bytes().map_err(Error::from)?;
     d.finish().map_err(Error::from)?;
-    Ok(SealedSegment { nonce, ciphertext })
+    Ok((nonce, ciphertext))
 }
 
 /// A stored content object together with its CID (ADR-010 layer-1 adjacency). The

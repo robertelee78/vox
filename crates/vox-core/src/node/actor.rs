@@ -74,11 +74,10 @@ mod peer_book_save;
 mod policy_save;
 mod post_save;
 mod preparation_save;
+pub(crate) mod private_exchange;
 mod private_save;
 mod private_serve;
-pub(crate) use private_serve::{
-    discover as private_discover, PrivateServing, Quantum as PrivateQuantum,
-};
+pub(crate) use private_serve::PrivateServing;
 mod read_save;
 mod recovery;
 mod recovery_save;
@@ -5520,6 +5519,7 @@ async fn apply_post_attempt(
 /// duplicate a post. This gives direct app/TUI clients the same just-joined patience as IPC.
 /// A Session's accepted reply settles the wake it answers before the post is acknowledged.
 pub(crate) async fn apply_post_command(
+    paths: &Paths,
     cmd_tx: &mpsc::Sender<(NodeCommand, oneshot::Sender<Outcome>)>,
     read_tx: &mpsc::Sender<ReadRequest>,
     post_slots: &Arc<Semaphore>,
@@ -5530,6 +5530,56 @@ pub(crate) async fn apply_post_command(
 ) -> Outcome {
     if text.len() > crate::node::content::MAX_TEXT_LEN {
         return Outcome::Failed(Fault::TooLong);
+    }
+    if let Ok(env) = vox_agentcomms::envelope::Envelope::parse(&text) {
+        if crate::node::public_participant::check_origin(paths, &channel_id, &env.from).is_err() {
+            return Outcome::Failed(Fault::Refused);
+        }
+        match vox_agentcomms::claim::adoption(&env) {
+            Ok(Some(entry)) => {
+                let Some(author) = view
+                    .borrow()
+                    .identity
+                    .as_ref()
+                    .map(|identity| identity.fingerprint)
+                else {
+                    return Outcome::Failed(Fault::Locked);
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |time| {
+                        u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+                    });
+                // A public original row is read, never a private Session lookup. Final
+                // append still admits under current author/room/publication authority.
+                let original = saved_history_query(
+                    view,
+                    None,
+                    channel_id,
+                    crate::node::channel::history::Query::NoticeExact { entry },
+                    now,
+                )
+                .await;
+                let Ok(crate::node::channel::history::Reply::NoticeExact(Some(original))) =
+                    original
+                else {
+                    return Outcome::Failed(Fault::Refused);
+                };
+                if crate::node::public_participant::check_adoption_witness(
+                    paths,
+                    &channel_id,
+                    author,
+                    &env,
+                    &original.row,
+                )
+                .is_err()
+                {
+                    return Outcome::Failed(Fault::Refused);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return Outcome::Failed(Fault::Refused),
+        }
     }
     let Ok(slot) = Arc::clone(post_slots).try_acquire_owned() else {
         return Outcome::Failed(Fault::PostBusy);
@@ -5577,7 +5627,7 @@ pub(crate) async fn apply_post_command(
                 .await;
             }
             Outcome::Done => {
-                settle_reply(cmd_tx, view, channel_id, instance, &text).await;
+                settle_reply(paths, cmd_tx, view, channel_id, instance, &text).await;
                 return Outcome::Done;
             }
             outcome => return outcome,
@@ -5592,6 +5642,7 @@ pub(crate) async fn apply_post_command(
 /// count it as a second one open and be refused. That scan still settles any reply this could
 /// not (the Session not open, the node locking); the post itself has succeeded either way.
 async fn settle_reply(
+    paths: &Paths,
     cmd_tx: &mpsc::Sender<(NodeCommand, oneshot::Sender<Outcome>)>,
     view: &watch::Receiver<NodeView>,
     channel_id: Digest32,
@@ -5611,7 +5662,12 @@ async fn settle_reply(
     let Some(owner) = view.borrow().identity.as_ref().map(|i| i.fingerprint) else {
         return;
     };
-    if env.from.trim().is_empty() {
+    let Ok(Some(binding)) =
+        crate::node::public_participant::local_source(paths, &channel_id, &env.from)
+    else {
+        return;
+    };
+    if crate::node::public_participant::check_source(paths, &binding).is_err() {
         return;
     }
     let (reply, settled) = oneshot::channel();
@@ -5620,7 +5676,7 @@ async fn settle_reply(
         by: owner,
         expected_instance: Some(instance),
         operation: crate::node::attention::Operation::Replied {
-            session: env.from,
+            session: binding.session,
             source,
         },
         reply,
@@ -6416,6 +6472,7 @@ impl NodeHandle {
             NodeCommand::SendTextAdmitted { .. } => Outcome::Failed(Fault::Internal),
             NodeCommand::SendText { channel_id, text } => {
                 apply_post_command(
+                    &self.paths,
                     &self.cmd_tx,
                     &self.read_tx,
                     &self.post_slots,
@@ -6432,6 +6489,7 @@ impl NodeHandle {
                 instance,
             } => {
                 apply_post_command(
+                    &self.paths,
                     &self.cmd_tx,
                     &self.read_tx,
                     &self.post_slots,
@@ -8475,8 +8533,18 @@ impl Node {
                 // Members answered off the actor retain a port for the room held now.
                 () = serving.answered_wake.notified(), if !save_pending => {
                     let started = std::time::Instant::now();
-                    for (channel_id, peer) in serving.take_answered() {
-                        self.ensure_port(&channel_id, &peer).await;
+                    let answered = serving.take_answered();
+                    for (channel_id, peer) in &answered {
+                        self.ensure_port(channel_id, peer).await;
+                    }
+                    // Native private exchanges queue Session news off the actor.
+                    // Tell clients once per room, without scheduling a public advance.
+                    let mut told = None;
+                    for (channel_id, _) in &answered {
+                        if told != Some(*channel_id) {
+                            self.say_session_news(channel_id).await;
+                            told = Some(*channel_id);
+                        }
                     }
                     self.note_if_stalled("filing requests answered off the actor", started);
                     self.publish_soon();
@@ -9085,6 +9153,7 @@ impl Node {
                     // Drive keys too (ADR-029 SC-2a, SC-2b): changed if a holder lost drive,
                     // and released to whoever is owed one.
                     let sessions_changed = self.tend_drive_keys().await;
+                    self.serving.private_tick();
                     let peers: Vec<_> = self.net.as_ref().map(|n| n.manager().peers()).unwrap_or_default();
                     for peer in peers { self.pull_presentation(peer); }
                     // Paths change on the tick with no event to say so — a retired connection

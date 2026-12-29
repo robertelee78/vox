@@ -748,7 +748,22 @@ impl Paths {
                 }
             }
         }
+        // Public operation custody survives private Session end and the public horizon,
+        // but not this node deliberately removing its room. Both lookup directions live
+        // under this one canonical room directory.
+        if let Ok(room) = crate::node::link::b32_decode(room_id, "room") {
+            if let Err(error) = crate::node::public_participant::remove_room(self, &room) {
+                eprintln!("vox: cannot remove this room's private public-identity bindings: {error}");
+            }
+        }
         gone
+    }
+
+    /// Retained own public identities, private to this author profile and separate from
+    /// live registrations because public ownership survives a private Session ending.
+    #[must_use]
+    pub fn public_participants_dir(&self) -> PathBuf {
+        self.profile_dir.join("public-participants")
     }
 
     /// Where a session records its wake channel.

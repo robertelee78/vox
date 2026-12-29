@@ -979,6 +979,12 @@ impl ChannelState {
                 plan.session_selected = true;
                 return Ok(None);
             };
+            if !self.sender_uses_legacy_session_sources() {
+                // New private-policy generations have no public floor originals.
+                // SessionSources is an optional legacy shortcut, not an absence claim.
+                plan.session_selected = true;
+                return Ok(None);
+            }
             let snapshot = store.snapshot()?;
             let control = super::super::session_projection::private_index::control(
                 &snapshot,
@@ -1295,6 +1301,15 @@ impl ChannelState {
             }
         }
         Ok(moved)
+    }
+
+    /// Only the pre-policy latest-generation shortcut depends on public Session floors.
+    pub(crate) fn sender_uses_legacy_session_sources(&self) -> bool {
+        self.drive.chain.as_ref().is_some_and(|chain| {
+            !self.drive.policy.as_ref().is_some_and(|policy| {
+                policy.epoch == self.epoch && chain.chain_id() >= policy.introduced.generation
+            })
+        })
     }
 
     /// Refresh the sender frontier when its controls change, including a grant

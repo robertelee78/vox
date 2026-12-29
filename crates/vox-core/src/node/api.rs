@@ -1136,9 +1136,9 @@ pub enum SessionGapStatus {
         /// Bounded explanation of the unavailable prerequisite.
         reason: String,
     },
-    /// An earlier authority scope cannot be recovered under the current grant.
+    /// Complete older coverage is unavailable; eligible per-author history may still be recovered.
     Unavailable {
-        /// Exact old-scope notice that may be acknowledged without deleting its audit.
+        /// Exact old-scope notice for recovery or separate acknowledgement without deleting its audit.
         selector: [u8; 16],
         /// Bounded explanation, without old donor boundaries.
         reason: String,
@@ -1156,20 +1156,25 @@ impl SessionGapStatus {
             Self::Recovering { .. } => "Room Session gap recovery progress is saved; activity may still be missing. Explicit resume or retry is available.".into(),
             Self::ExaminedAtCurrentAuthority { through, .. } => format!("The saved room Session interval through donor boundary {through} was examined under the current donor and Drive grant; this does not establish historical or expired coverage."),
             Self::Blocked { reason, .. } => format!("Room Session gap recovery is blocked: {reason}. Explicit retry is available."),
-            Self::Unavailable { reason, .. } => format!("An earlier room Session scope is unavailable: {reason}. Acknowledgement retains its audit; it does not recover activity."),
+            Self::Unavailable { reason, .. } => format!("Older Session history not fully recovered: {reason}. Explicit recovery can fetch eligible per-author history under current Drive permission, not establish complete older coverage. Separate acknowledgement ends only this recovery obligation and retains its audit; it does not recover activity or settle receipts or keys."),
         }
     }
 
-    /// The exact saved selector and explicit action; no caller supplies donor offsets.
-    #[must_use]
-    pub fn action(&self) -> Option<(&'static str, &[u8; 16])> {
+    /// Explicit actions with their exact saved selector; no caller supplies donor offsets.
+    /// Older coverage offers recovery and a separate acknowledgement, never automatic completion.
+    pub fn actions(&self) -> impl Iterator<Item = (&'static str, &[u8; 16])> {
         match self {
             Self::Recoverable { selector }
             | Self::Recovering { selector }
-            | Self::Blocked { selector, .. } => Some(("recover-session-gap", selector)),
-            Self::Unavailable { selector, .. } => Some(("acknowledge-session-gap", selector)),
-            _ => None,
+            | Self::Blocked { selector, .. } => [Some(("recover-session-gap", selector)), None],
+            Self::Unavailable { selector, .. } => [
+                Some(("recover-session-gap", selector)),
+                Some(("acknowledge-session-gap", selector)),
+            ],
+            _ => [None, None],
         }
+        .into_iter()
+        .flatten()
     }
 }
 

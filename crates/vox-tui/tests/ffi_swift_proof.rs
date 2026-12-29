@@ -170,7 +170,7 @@
 //!    applying, nothing of the removal pending; the program's status naming no node applying),
 //!    a later step of the agent's Session, typed through its hook, is shown by the agent's own
 //!    `vox room session`, while the program's open Sessions no longer list that Session and its
-//!    read of it is refused in the node's words ("this node cannot read that Session"); and the
+//!    read of it is indistinguishable from an unknown Session identifier; and the
 //!    daemon's agent node no longer lists the program's node; (f) the program retires the old
 //!    group and its status says it is in no group.
 //!    Stopping the node ends its computer's management role and drops it with its signer
@@ -1903,13 +1903,22 @@ fn a_computer(
         "(e) the daemon, removal applied: {applied}\nthe program, applied: {phone_applied}\nits \
          open Sessions: {still:?}\nits read of the agent's Session: {read_later:?}"
     );
-    let words = "this node cannot read that Session";
+    let unknown = "unknown-session-removal-control";
+    let unknown_read = app.call(&format!("read-session {phone_room} {agent_fp} {unknown}"));
     assert!(
-        agents(&still).is_empty() && read_later.as_ref().is_err_and(|said| said.contains(words)),
-        "PRODUCT: removed, the program must list the agent's Session as none it may drive, and \
-         its read of that Session, whose later step the agent's own `vox room session` shows, \
-         must be refused in the node's words ({words:?}): its open Sessions {still:?}; its read \
-         {read_later:?}"
+        agents(&still).is_empty() && read_later.is_err() && unknown_read.is_err(),
+        "PRODUCT: removed, the program must list no agent Session and answer both hidden and \
+         unknown reads without content: Sessions {still:?}; hidden {read_later:?}; \
+         unknown {unknown_read:?}"
+    );
+    assert_eq!(
+        read_later
+            .as_ref()
+            .map_err(|said| said.replace(AGENT_SESSION, "<session>")),
+        unknown_read
+            .as_ref()
+            .map_err(|said| said.replace(unknown, "<session>")),
+        "PRODUCT: removed computer's private read disclosed Session existence"
     );
     let after = until_shown(
         watch,

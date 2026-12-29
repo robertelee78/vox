@@ -1,16 +1,17 @@
 //! Claims use a claim-rules number, not the Vox package version (ADR-052 RG-10).
 //!
 //! Change [`CLAIM_RULES`] only when the fold or participation rules change. Operations
-//! under other rules are ignored, and a participating worker under other rules blocks
-//! coordination. The v0.4.30 package stamp names these same rules and remains readable.
+//! under unknown rules are ignored, and incompatible current public protocol evidence
+//! blocks coordination. Rules 2 preserve original rules-1 operations, including the
+//! v0.4.30 package-only stamp, without rewriting their ownership or signed bytes.
 
 use std::collections::BTreeSet;
 
 use crate::claim::{self, Posted, State};
-use crate::envelope::{Envelope, BYE, HELLO};
+use crate::envelope::{Envelope, BYE};
 
 /// Decimal claim-rules number. Independent of the client/daemon control protocol.
-pub const CLAIM_RULES: &str = "1";
+pub const CLAIM_RULES: &str = "2";
 /// The `data` key carrying the decimal claim-rules number.
 pub const CLAIMS_KEY: &str = "claims";
 
@@ -98,19 +99,24 @@ pub fn stamp_of(env: &Envelope, mine: &str) -> Stamp {
 
 /// Whether a message counts toward a worker's version: a claim-protocol operation,
 /// a *work* `hello` (one carrying a stamp), or a `bye`.
-fn counts(env: &Envelope) -> bool {
-    claim::is_claim_protocol(env)
-        || (env.kind == HELLO
-            && (env.data.get(CLAIMS_KEY).is_some() || env.data.get(VOX_KEY).is_some()))
-        || env.kind == BYE
+pub fn counts(env: &Envelope) -> bool {
+    !env.from.is_empty()
+        && !matches!(
+            env.kind.as_str(),
+            crate::envelope::SESSION | crate::envelope::SESSION_END
+        )
+        && (claim::is_claim_protocol(env)
+            || env.data.get(CLAIMS_KEY).is_some()
+            || env.data.get(VOX_KEY).is_some()
+            || env.kind == BYE)
 }
 
 /// One participating worker and what its latest message says.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Participant {
-    /// The worker's harness fingerprint.
+    /// The authenticated public signing author.
     pub author: [u8; 32],
-    /// The session that posted its latest counted message.
+    /// The room-public participant; original historical legacy origins remain authentic.
     pub session: String,
     /// That message's stamp.
     pub stamp: Stamp,
@@ -162,50 +168,83 @@ pub fn version_table(
     now_millis: u64,
     board: &claim::Fold,
 ) -> VersionTable {
-    let roster: BTreeSet<[u8; 32]> = roster.iter().copied().collect();
-    let mut involved: BTreeSet<[u8; 32]> = BTreeSet::new();
-    for s in board.resources.values() {
-        match s {
-            State::Held { owner, .. } => {
-                involved.insert(owner.author);
-            }
-            State::Pending { to_fp, .. } => {
-                involved.insert(*to_fp);
-            }
-        }
-    }
-
-    let mut latest: std::collections::BTreeMap<[u8; 32], &Posted> =
-        std::collections::BTreeMap::new();
-    for m in messages.iter().filter(|m| counts(&m.envelope)) {
-        let newer = latest.get(&m.author).is_none_or(|cur| {
-            (m.created_millis, m.entry_hash) > (cur.created_millis, cur.entry_hash)
-        });
-        if newer {
-            latest.insert(m.author, m);
-        }
-    }
-
-    let mut participants: Vec<Participant> = latest
-        .into_iter()
-        .filter(|(author, m)| {
-            *author != me
-                && roster.contains(author)
-                && m.envelope.kind != BYE
-                && (now_millis.saturating_sub(m.created_millis) <= PARTICIPATION_HORIZON_MILLIS
-                    || involved.contains(author))
-        })
-        .map(|(author, m)| Participant {
-            author,
-            session: m.envelope.from.clone(),
-            stamp: stamp_of(&m.envelope, mine),
-            entry_hash: m.entry_hash,
-            last_millis: m.created_millis,
-        })
-        .collect();
-    participants.sort_by(|a, b| a.author.cmp(&b.author));
+    let mut participants = public_participants(messages, roster, mine, now_millis, board);
+    participants.retain(|participant| participant.author != me);
     VersionTable {
         mine: mine.to_owned(),
         participants,
     }
+}
+
+/// Public participation is keyed by (signing author, room-public handle), never private
+/// Session liveness. Retained resources extend only their eligible public owners' horizon.
+#[must_use]
+pub fn public_participants(
+    messages: &[Posted],
+    roster: &[[u8; 32]],
+    mine: &str,
+    now_millis: u64,
+    board: &claim::Fold,
+) -> Vec<Participant> {
+    let roster: BTreeSet<[u8; 32]> = roster.iter().copied().collect();
+    let mut involved = BTreeSet::new();
+    for state in board.resources.values() {
+        match state {
+            State::Held { owner, .. } => {
+                involved.insert((owner.author, Some(owner.session.as_str())));
+            }
+            State::Pending {
+                to_fp, to_session, ..
+            } => {
+                involved.insert((*to_fp, to_session.as_deref()));
+            }
+        }
+    }
+    let mut latest = std::collections::BTreeMap::<([u8; 32], &str), &Posted>::new();
+    let mut author_protocol = std::collections::BTreeMap::<[u8; 32], &Posted>::new();
+    for message in messages.iter().filter(|m| counts(&m.envelope)) {
+        if (message.envelope.data.get(CLAIMS_KEY).is_some()
+            || message.envelope.data.get(VOX_KEY).is_some())
+            && author_protocol.get(&message.author).is_none_or(|previous| {
+                (message.created_millis, message.entry_hash)
+                    > (previous.created_millis, previous.entry_hash)
+            })
+        {
+            author_protocol.insert(message.author, message);
+        }
+        let key = (message.author, message.envelope.from.as_str());
+        if latest.get(&key).is_none_or(|previous| {
+            (message.created_millis, message.entry_hash)
+                > (previous.created_millis, previous.entry_hash)
+        }) {
+            latest.insert(key, message);
+        }
+    }
+    latest
+        .into_iter()
+        .filter(|((author, handle), message)| {
+            roster.contains(author)
+                && message.envelope.kind != BYE
+                && (now_millis.saturating_sub(message.created_millis)
+                    <= PARTICIPATION_HORIZON_MILLIS
+                    || involved.contains(&(*author, Some(*handle)))
+                    || involved.contains(&(*author, None)))
+        })
+        .map(|((author, handle), message)| Participant {
+            author,
+            session: handle.to_owned(),
+            // New public protocol evidence supersedes this author's earlier stamps,
+            // independently of each handle's retained public participation lifetime.
+            stamp: stamp_of(
+                &author_protocol
+                    .get(&author)
+                    .copied()
+                    .unwrap_or(message)
+                    .envelope,
+                mine,
+            ),
+            entry_hash: message.entry_hash,
+            last_millis: message.created_millis,
+        })
+        .collect()
 }

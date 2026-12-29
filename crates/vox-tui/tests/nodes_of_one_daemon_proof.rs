@@ -925,9 +925,35 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
         ],
         "",
     );
+    let unknown_session = "unknown-session-revocation-control";
+    let unknown_target = format!("{}/{unknown_session}", fps[1]);
+    let unknown = a.run(
+        &[
+            "room",
+            "post",
+            &room,
+            "--to",
+            &unknown_target,
+            "after-revocation",
+            "--node",
+            person,
+        ],
+        "",
+    );
     assert!(
-        !ok && format!("{out}{err}").contains("this node cannot read that Session"),
-        "PRODUCT: after 15 seconds Session addressing did not refuse for lack of read access: {out}{err}"
+        !ok && !unknown.0 && unknown.2.contains("no Session in this room is named"),
+        "PRODUCT: withdrawn and unknown Session targets must both be unknown: {out}{err}; {unknown:?}"
+    );
+    assert_eq!(
+        (
+            out.replace(REVOKE_SESSION, "<session>"),
+            err.replace(REVOKE_SESSION, "<session>"),
+        ),
+        (
+            unknown.1.replace(unknown_session, "<session>"),
+            unknown.2.replace(unknown_session, "<session>"),
+        ),
+        "PRODUCT: revoked Session target disclosed existence"
     );
     let (ok, out, err) = a.run(
         &[
@@ -942,9 +968,33 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
         ],
         "",
     );
+    let unknown = a.run(
+        &[
+            "room",
+            "session",
+            &room,
+            unknown_session,
+            "--say",
+            "must not arrive",
+            "--node",
+            person,
+        ],
+        "",
+    );
     assert!(
-        !ok && format!("{out}{err}").contains("this node cannot read that Session"),
-        "PRODUCT: after 15 seconds Drive did not refuse for lack of Session read access: {out}{err}"
+        !ok && !unknown.0 && unknown.2.contains("no Session in this room is named"),
+        "PRODUCT: withdrawn and unknown Drive targets must both be unknown: {out}{err}; {unknown:?}"
+    );
+    assert_eq!(
+        (
+            out.replace(REVOKE_SESSION, "<session>"),
+            err.replace(REVOKE_SESSION, "<session>"),
+        ),
+        (
+            unknown.1.replace(unknown_session, "<session>"),
+            unknown.2.replace(unknown_session, "<session>"),
+        ),
+        "PRODUCT: revoked Drive target disclosed Session existence"
     );
 
     manual(&["trust", "remove", &fps[3], "--node", names[1]]);

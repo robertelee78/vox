@@ -412,12 +412,6 @@ impl HeldHistory {
         })
     }
 
-    pub(crate) fn has_adoption(&self) -> bool {
-        self.authors
-            .values()
-            .any(|row| row.adopted_through().is_some())
-    }
-
     pub(crate) fn author(&self, author: &Digest32) -> Option<&HeldAuthor> {
         self.authors.get(author).map(|row| &**row)
     }

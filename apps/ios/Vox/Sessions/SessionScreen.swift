@@ -40,6 +40,8 @@ struct SessionScreen: View {
     @State private var catchingUp = false
     @State private var read = false
     @State private var readingEarlier = false
+    @State private var gapWorking = false
+    @State private var gapOutcome: String?
     @State private var failure: String?
     @State private var draft = ""
     @State private var sending = false
@@ -149,6 +151,25 @@ struct SessionScreen: View {
                 Text(pages.gapStatus.coverageNote).font(Theme.small).secondaryText()
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("session-coverage")
+                if pages.instance != nil, let title = pages.gapStatus.recoveryActionTitle {
+                    Button(title) { Task { await actOnSessionGap(acknowledge: false) } }
+                        .disabled(gapWorking)
+                        .accessibilityIdentifier("session-gap-recover")
+                }
+                if pages.instance != nil,
+                   pages.gapStatus.actionSelector(acknowledge: true) != nil {
+                    Button("Acknowledge unresolved older Session history") {
+                        Task { await actOnSessionGap(acknowledge: true) }
+                    }
+                    .disabled(gapWorking)
+                    .accessibilityHint("Ends only the recovery obligation, not records, receipts, key settlement or complete older coverage.")
+                    .accessibilityIdentifier("session-gap-acknowledge")
+                }
+                if let gapOutcome {
+                    Text(gapOutcome).font(Theme.small).secondaryText()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("session-gap-outcome")
+                }
             }
         } else if let failure {
             StateMark(kind: .danger, words: failure).accessibilityIdentifier("session-failure")
@@ -270,6 +291,32 @@ struct SessionScreen: View {
         }
     }
 
+    /// Recovery leaves the old coverage notice unresolved; only the separate button acknowledges it.
+    private func actOnSessionGap(acknowledge: Bool) async {
+        guard !gapWorking, phone.phase == .open, let s = session, s.canDrive,
+              let instance = pages.instance,
+              let selector = pages.gapStatus.actionSelector(acknowledge: acknowledge) else { return }
+        let generation = phone.generation
+        gapWorking = true
+        gapOutcome = nil
+        defer {
+            if generation == phone.generation { gapWorking = false }
+        }
+        do {
+            let status = try await phone.sessionGapAction(room, instance: instance,
+                                                          selector: selector,
+                                                          acknowledge: acknowledge)
+            guard generation == phone.generation, session?.opening == s.opening,
+                  pages.instance == instance else { return }
+            gapOutcome = status.detail
+        } catch {
+            guard generation == phone.generation, session?.opening == s.opening,
+                  pages.instance == instance else { return }
+            gapOutcome = sentence(error)
+        }
+        await readNewest()
+    }
+
     /// Read the page before the first entry held (Earlier entries).
     private func readEarlier() async {
         defer { readingEarlier = false }
@@ -331,6 +378,8 @@ struct SessionScreen: View {
         catchingUp = false
         read = false
         readingEarlier = false
+        gapWorking = false
+        gapOutcome = nil
         failure = nil
         draft = ""
         sending = false

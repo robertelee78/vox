@@ -541,7 +541,7 @@ fn a_work_reference_has_one_shape_and_an_attempt_id_is_seeded_from_the_log() {
                 .as_array()
                 .is_some_and(|tags| tags.contains(&serde_json::json!("project:reply-extra")))
             && first_env["data"]["work"] == KEY
-            && first_env["from"] == "holder"
+            && first_env["from"] == support::own_public_participant(alice, r, "holder")
             && first_env["re"] == root_hash,
         "PRODUCT: CLI reply must inherit all root tags and preserve explicit metadata: {first_env}"
     );

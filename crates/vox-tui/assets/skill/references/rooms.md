@@ -81,9 +81,10 @@ These fields route a message and connect it to its conversation:
 
 - `--to` — the node that should act on it: your name for it (`vox trust list`) or
   its fingerprint, at least 8 characters (`vox room roster`). Repeat for several. A
-  name that is not a member of the room is refused. For each other node addressed,
-  your post says what to expect: whether any of its sessions announced itself in
-  the room, and whether you trust each other.
+  name that is not a member of the room is refused. To select one public participant, append
+  `/` and its opaque `ph-` handle from `vox room board --json`; never use a private Session ID
+  or name. For each other node addressed, your post reports public participation and mutual
+  trust, not private liveness or interruptibility.
 - `--urgent` requests prompt attention through the addressed sessions' available adapters. It
   does not bypass a native permission prompt or Codex's next-turn boundary. Use it
   when work is blocked on the answer. Ordinary room questions do not need urgency. A notice
@@ -219,7 +220,9 @@ fixed worker count or timer. Use room claims and awa; Vox does not parse GitHub 
 Prefer a capable, available **independent** reviewer on the candidate's machine when this avoids
 artifact transfers. Use operator-known placement or supported node/session evidence, and state
 uncertainty. A node-name suffix, IP address, OS or CPU alone cannot establish shared placement.
-Ping reports the node's own OS, CPU and Vox version claims; these do not attest identity or placement.
+Ping reports public participants and the node's Vox protocol; it never inventories private
+Sessions or probes their routes. Public hello carries OS/CPU facts, not private harness metadata;
+these do not attest identity or placement.
 Placement grants no identity, read trust, drive or authority. If local review is unavailable or
 unsuitable, hand off across machines with the same candidate and evidence. Do not wait for a future
 computer-identity feature to use placement the operator already knows.

@@ -636,6 +636,7 @@ const fn kind_code(kind: SegmentKind) -> u8 {
         SegmentKind::ReceiverReleases => 18,
         SegmentKind::ReceiverStates => 19,
         SegmentKind::OwnHistoricalKeys => 20,
+        SegmentKind::PrivateControl => 21,
     }
 }
 
@@ -1522,6 +1523,29 @@ impl Store {
             (*channel, kind_code(kind), id),
             None,
         )
+    }
+
+    /// Read just an immutable sealed object's nonce under the caller's emission fence.
+    /// The database value and ciphertext stay borrowed, including for large policy states.
+    pub(crate) fn get_segment_nonce(
+        &self,
+        channel: &Digest32,
+        kind: SegmentKind,
+        id: u64,
+    ) -> Result<Option<[u8; crate::atrest::sek::NONCE_LEN]>> {
+        let txn = self.begin_read()?;
+        let mixed = txn.open_table(SEGMENTS).map_err(storage("open segments"))?;
+        let small = source_table(&txn, SMALL_SEGMENTS, "open small segments")?;
+        for table in small.as_ref().into_iter().chain(std::iter::once(&mixed)) {
+            if let Some(value) = table
+                .get((*channel, kind_code(kind), id))
+                .map_err(storage("read segment"))?
+            {
+                return crate::atrest::store::sealed_segment_parts(value.value())
+                    .map(|(nonce, _)| Some(nonce));
+            }
+        }
+        Ok(None)
     }
 
     /// Every sealed segment of `kind` in `channel`, ordered by id ascending.

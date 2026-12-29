@@ -26,12 +26,10 @@
 //!    line is proved in the tmux proof's own scratch server (a_claude_session_is_mirrored…, arm 11).
 //! 2. **Losing drive changes the key** (SC-2b). Alice downgrades bob to read (`vox trust read`).
 //!    Bob's node opens none of the entries alice's Session writes afterwards and still reads
-//!    alice's messages to the room. He is shown at most the Session's row he held, with
-//!    `can_drive: false` (ADR-029 CL-3, SC-3): a node lists `can_drive` for the authors whose
-//!    current drive key it holds, so this is his own node saying the key it has is no longer
-//!    alice's. His `vox room session` is refused with `this node cannot read that Session`
-//!    (manual: "When Drive is taken back … CLI private queries refuse"); none of its steps shows
-//!    in his timeline. On the wire, neither alice nor a relay serves him anything of it,
+//!    alice's messages to the room. He sees no Session row or metadata (ADR-059 FP-7);
+//!    direct and raw reads, approvals, rejections and answers are indistinguishable from an
+//!    unknown identifier in the same room. None of its steps shows in his timeline.
+//!    On the wire, neither alice nor a relay serves him anything of it,
 //!    including after his restart (a holder that resets his ask refuses it and serves nothing).
 //!    Its session-address target is refused, node-only messages still work, and the owner keeps
 //!    its own Session.
@@ -68,14 +66,12 @@
 //! - **Release the drive key on read** (claim 1): `drive_holders` in
 //!   `crates/vox-core/src/node/actor.rs` returns every trusted node. Carol's node opens alice's
 //!   Session entries: red PRODUCT.
-//! - **Return retained Sessions as drivable without current drive** (claim 2): the listing's
-//!   per-row `can_drive` in `session_projection/query.rs` is always true. Bob's listing after the
-//!   downgrade fails (`the room's Sessions changed; refresh the listing`): red PRODUCT in claim 2.
-//!   The flag `vox room sessions --json` prints (`sessions` in `room_cli.rs`) always true: bob's
-//!   row after the downgrade says `can_drive` true: red PRODUCT on the row check.
-//! - **Answer a Session read without current drive** (claim 2): `readable` in
-//!   `session_projection/query.rs` admits every author not refreshing. Bob's `vox room session` is
-//!   not refused with `this node cannot read that Session`: red PRODUCT.
+//! - **List retained Sessions without current drive** (claim 2): include all members in the
+//!   visible author set in `session_projection/query.rs`. Bob's retained row survives withdrawal:
+//!   red PRODUCT on the absence assertion.
+//! - **Look up a hidden identifier** (claim 2): select exact ids among all members rather than
+//!   visible authors. Direct/raw reads or actions differ from their unknown-id control:
+//!   red PRODUCT.
 //! - **Serve the owner's records to a member that lost drive** (claim 2): the holder check in
 //!   `pending_upgrade/serve.rs` and the continuity range in `permitted_to`
 //!   (`private_session/pending_upgrade.rs`) both cut. Alice serves bob his pre-downgrade ciphertext
@@ -92,8 +88,8 @@
 //!   file arm in `crates/vox-tui/src/host.rs`. The petabyte is accepted: red PRODUCT.
 //! - **No rotation on losing drive** (claim 2): `rotated` in `run_inner` of
 //!   `crates/vox-core/src/node/channel/pending_session.rs` is never true. Bob's node still holds
-//!   alice's current key: after the downgrade it lists her Session with `can_drive` true and
-//!   opens his earlier steps: red PRODUCT on the row check.
+//!   alice's current key: after the downgrade it still lists her Session and opens his earlier
+//!   steps: red PRODUCT on the absence check.
 //! - **Write an opening/end as ordinary room text** (#740): the read-only/revoked member's
 //!   `vox room read --json` exposes that lifecycle record: red PRODUCT.
 //! - **No lifecycle refresh on a new drive grant** (claim 6): Dave reads fresh chat but the
@@ -141,6 +137,8 @@ const ROOM_PASS: &str = "channel passphrase";
 const SESSION: &str = "3f0c25bf-1d2e-4c5b-9a8f-session-proof";
 /// How many entries alice's Session writes before, and after, bob's downgrade.
 const ENTRIES: usize = 3;
+const UNKNOWN_SESSION: &str = "unknown-session-privacy-control";
+const PRIVACY_OCCURRENCE: &str = "privacy-proof-request-occurrence";
 
 /// `vox` with none of the environment of whatever runs this proof: above all no `TMUX*` (a staged
 /// hook inheriting the operator's tmux binds its session to the operator's own pane, and a drive is
@@ -510,13 +508,32 @@ fn session_target(member: &Member, owner: &Member, room: &str, allowed: bool) {
             "PRODUCT: current driver could not address the Session: {out}{err}"
         );
     } else {
-        // A Session it does not list is unknown to it; one it lists without drive is one it
-        // cannot read. Either way it is refused, and its node is addressable.
-        let said = format!("{out}{err}");
+        let unknown = format!("{}/{UNKNOWN_SESSION}", owner.fp);
+        let control = member.vox(
+            &[
+                "room",
+                "post",
+                room,
+                "--to",
+                &unknown,
+                "session-target-proof",
+            ],
+            None,
+        );
         assert!(
-            !ok && (said.contains("no Session in this room is named")
-                || said.contains("this node cannot read that Session")),
-            "PRODUCT: member without current drive must be refused the retained Session target: {said}"
+            !ok && !control.0 && err.contains("no Session in this room is named"),
+            "PRODUCT: hidden and unknown Session targets must both be unknown: {out}{err}; {control:?}"
+        );
+        assert_eq!(
+            (
+                out.replace(SESSION, "<session>"),
+                err.replace(SESSION, "<session>")
+            ),
+            (
+                control.1.replace(UNKNOWN_SESSION, "<session>"),
+                control.2.replace(UNKNOWN_SESSION, "<session>"),
+            ),
+            "PRODUCT: hidden Session target differs from the unknown-id control"
         );
         let (ok, out, err) = member.vox(
             &["room", "post", room, "--to", &owner.fp, "node-target-proof"],
@@ -529,43 +546,140 @@ fn session_target(member: &Member, owner: &Member, room: &str, allowed: bool) {
     }
 }
 
-/// What a member that has lost drive is shown of alice's Session: at most the row it listed while
-/// it had drive, `can_drive` false (ADR-029 CL-3, SC-3), and its private queries refuse (manual,
-/// Sessions: "When Drive is taken back … CLI private queries refuse"); what it read before stays
-/// only where it copied it. `also` names fields that may have changed since, as whether the
-/// Session is open or ended, which every member may see (SC-3).
-fn shown_only_its_row(
+/// Withdrawal hides even retained metadata. Each private query/action is compared with the
+/// same command under an unknown id; only the supplied id's diagnostic echo is normalized.
+fn hidden_like_unknown(
+    rt: &tokio::runtime::Runtime,
     member: &Member,
+    owner: &Member,
+    channel: [u8; 32],
     room: &str,
-    held: &serde_json::Value,
     when: &str,
-    also: &[&str],
+    file: &Path,
+    positive: Option<(&Member, &str)>,
 ) {
-    let without_drive = |row: &serde_json::Value| {
-        let mut row = row.clone();
-        let fields = row
-            .as_object_mut()
-            .expect("PRODUCT: a Session listing row is not an object");
-        for field in std::iter::once(&"can_drive").chain(also) {
-            fields.remove(*field);
-        }
-        row
-    };
-    if let Some(row) = session_row(member, room) {
+    if let Some((driver, text)) = positive {
         assert!(
-            row["can_drive"] == false && without_drive(&row) == without_drive(held),
-            "PRODUCT: {when}, {}'s `vox room sessions --json` may show alice's Session only as \
-             the row it held, with can_drive false: held {held}, shown {row}",
+            until(Duration::from_secs(60), || {
+                can_drive(driver, room) == Some(true)
+                    && opened(driver, room).iter().any(|line| line == text)
+            }),
+            "PRODUCT: {when}, the independent current driver lost the positive-control content"
+        );
+    }
+    assert_eq!(
+        can_drive(owner, room),
+        Some(true),
+        "PRODUCT: {when}, the authorized owner lost the positive-control Session"
+    );
+    let (ok, positive, err) = owner.vox(&["room", "session", room, SESSION, "--json"], None);
+    assert!(
+        ok && positive.contains(PRIVACY_OCCURRENCE),
+        "PRODUCT: {when}, the authorized owner lost the same private request occurrence: {positive}{err}"
+    );
+    assert!(
+        session_row(member, room).is_none(),
+        "PRODUCT: {when}, {} still lists Alice's hidden Session",
+        member.name
+    );
+    // Bypass CLI selection too: the daemon's exact-id APIs must themselves hide the row,
+    // both with an explicit author and with room-wide exact-id selection.
+    let author = vox_core::node::link::b32_decode(&owner.fp, "fingerprint")
+        .expect("APPARATUS: staged owner's fingerprint");
+    for session in [SESSION, UNKNOWN_SESSION] {
+        for request in [
+            Request::SessionLookup {
+                channel_id: channel,
+                node: author,
+                id: session.to_owned(),
+            },
+            Request::SessionSelectExact {
+                channel_id: channel,
+                node: Some(author),
+                id: session.to_owned(),
+            },
+            Request::SessionSelectExact {
+                channel_id: channel,
+                node: None,
+                id: session.to_owned(),
+            },
+        ] {
+            match rt.block_on(member.socket(rt).request(&request)) {
+                Ok(Frame::SessionsPage {
+                    sessions,
+                    summaries,
+                    more: false,
+                    ..
+                }) if sessions.is_empty() && summaries.is_empty() => {}
+                other => panic!(
+                    "PRODUCT: {when}, {}'s exact-id daemon query disclosed {session:?}: {other:?}",
+                    member.name
+                ),
+            }
+        }
+    }
+    let file = file.to_str().expect("APPARATUS: UTF-8 staged file path");
+    for options in [
+        vec!["--json"],
+        vec!["--raw", "--json"],
+        vec!["--say", "must not reach a hidden Session"],
+        vec!["--interrupt"],
+        vec!["--stop"],
+        vec!["--slash", "/compact"],
+        vec!["--file", file, "--note", "must not reach a hidden Session"],
+        vec!["--approve", "privacy-approval", PRIVACY_OCCURRENCE],
+        vec![
+            "--reject",
+            "privacy-approval",
+            PRIVACY_OCCURRENCE,
+            "not now",
+        ],
+        vec![
+            "--answer",
+            "privacy-question",
+            PRIVACY_OCCURRENCE,
+            "choice=blue",
+        ],
+    ] {
+        let query = |session| {
+            let mut args = vec!["room", "session", room, session];
+            args.extend(options.iter().copied());
+            let output = vox_cmd(&member.data)
+                .args(&args)
+                .stdin(Stdio::null())
+                .output()
+                .expect("APPARATUS: run private-query comparison");
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let hidden = query(SESSION);
+        let unknown = query(UNKNOWN_SESSION);
+        assert!(
+            hidden.0.is_some_and(|code| code != 0)
+                && unknown.0.is_some_and(|code| code != 0)
+                && unknown.2.contains("no Session in this room is named"),
+            "PRODUCT: {when}, {}'s {options:?} must give the unknown-id answer: \
+             hidden {hidden:?}; unknown {unknown:?}",
+            member.name
+        );
+        assert_eq!(
+            (
+                hidden.0,
+                hidden.1.replace(SESSION, "<session>"),
+                hidden.2.replace(SESSION, "<session>"),
+            ),
+            (
+                unknown.0,
+                unknown.1.replace(UNKNOWN_SESSION, "<session>"),
+                unknown.2.replace(UNKNOWN_SESSION, "<session>"),
+            ),
+            "PRODUCT: {when}, {}'s {options:?} disclosed hidden Session existence",
             member.name
         );
     }
-    let (ok, out, err) = member.vox(&["room", "session", room, SESSION, "--json"], None);
-    assert!(
-        !ok && err.contains("this node cannot read that Session"),
-        "PRODUCT: {when}, {}'s `vox room session` must be refused with `this node cannot read \
-         that Session`: it printed {out}{err}",
-        member.name
-    );
 }
 
 /// One reply of alice's Session, in the harnesses' activity format.
@@ -940,10 +1054,41 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
     );
 
     // ---- claim 2: alice downgrades bob to read; her Session's later entries are not his ----
-    // His row as he lists it while he has drive: after the downgrade he may be shown only this,
-    // with `can_drive` false (ADR-029 CL-3, SC-3).
-    let bob_row_before = session_row(&bob, &room)
-        .expect("PRODUCT: bob, whom alice trusts with drive, no longer lists her Session");
+    // Real private requests establish a visible occurrence before withdrawal. The denied
+    // action probes below name those same requests, never parser-invalid placeholders.
+    for (kind, reference) in [
+        ("approval", "privacy-approval"),
+        ("question", "privacy-question"),
+    ] {
+        append_body(
+            &rt,
+            &alice,
+            id,
+            SESSION,
+            serde_json::json!({
+                "v": 1, "session": SESSION, "kind": kind, "ref": reference,
+                "occurrence": PRIVACY_OCCURRENCE, "tool": "Bash", "summary": "privacy control",
+                "input": "true", "questions": [{"question": "Choose", "header": "choice",
+                    "options": [{"label": "blue", "description": "blue"}]}],
+            }),
+        );
+    }
+    assert!(
+        until(Duration::from_secs(60), || {
+            let (ok, out, _) = bob.vox(&["room", "session", &room, SESSION, "--json"], None);
+            ok && out
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|line| line["occurrence"] == PRIVACY_OCCURRENCE && line["waiting"] == true)
+                .count()
+                == 2
+        }),
+        "PRODUCT: current driver did not read both private request occurrences before withdrawal"
+    );
+    assert!(
+        session_row(&bob, &room).is_some(),
+        "PRODUCT: current driver lost the visible Session before withdrawal"
+    );
     let (ok, o, e) = alice.vox(
         &[
             "trust",
@@ -987,7 +1132,21 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         "PRODUCT: after alice downgraded bob to read, he must open none of the Session entries \
          written afterwards: he opened {bob_now:?}"
     );
-    shown_only_its_row(&bob, &room, &bob_row_before, "after the downgrade", &[]);
+    hidden_like_unknown(
+        &rt,
+        &bob,
+        &alice,
+        id,
+        &room,
+        "after the downgrade",
+        &file,
+        None,
+    );
+    let (ok, shown, err) = alice.vox(&["room", "session", &room, SESSION, "--json"], None);
+    assert!(
+        ok && shown.contains(PRIVACY_OCCURRENCE),
+        "PRODUCT: the authorized owner lost the same request occurrence at the withdrawal heads: {shown}{err}"
+    );
     assert!(
         before
             .iter()
@@ -1141,7 +1300,16 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
     );
     // Carol demonstrably holds the new ciphertext now. Bob cannot get it from her or its owner.
     private_wire_refused(&mut bob, &[&alice, &carol], id, &spec);
-    shown_only_its_row(&bob, &room, &bob_row_before, "after his restart", &[]);
+    hidden_like_unknown(
+        &rt,
+        &bob,
+        &alice,
+        id,
+        &room,
+        "after his restart",
+        &file,
+        Some((&carol, late)),
+    );
     session_target(&bob, &alice, &room, false);
 
     // A fourth member joins the already-running Session with drive. Its room admission and
@@ -1194,8 +1362,10 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         "PRODUCT: late member must read only its post-admission step; got {:?}",
         opened(&dave, &room)
     );
-    let dave_row_before = session_row(&dave, &room)
-        .expect("PRODUCT: dave, whom alice trusts with drive, does not list her Session");
+    assert!(
+        session_row(&dave, &room).is_some(),
+        "PRODUCT: dave, whom alice trusts with drive, does not list her Session"
+    );
     let dave_opening_before = listed_opening(&rt, &dave, id)
         .expect("PRODUCT: dave, whom alice trusts with drive, has no opening of her Session");
     let (ok, o, e) = alice.vox(
@@ -1228,12 +1398,15 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         posts_until_read(&alice, &dave, &room, "AFTER-LATE-MEMBER-REVOKE"),
         "APPARATUS: revoked late member never read its ordinary control post"
     );
-    shown_only_its_row(
+    hidden_like_unknown(
+        &rt,
         &dave,
+        &alice,
+        id,
         &room,
-        &dave_row_before,
         "after his drive was revoked",
-        &[],
+        &file,
+        Some((&carol, absent)),
     );
 
     let (ok, o, e) = alice.vox(
@@ -1291,12 +1464,15 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
             member.name
         );
     }
-    shown_only_its_row(
+    hidden_like_unknown(
+        &rt,
         &bob,
+        &alice,
+        id,
         &room,
-        &bob_row_before,
         "after another member's join and regrant",
-        &[],
+        &file,
+        Some((&dave, regranted)),
     );
     // End through the real harness hook. Dave and Carol still have drive; Bob no longer does.
     let (ok, out, err) = alice.vox_with(
@@ -1316,12 +1492,15 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         "APPARATUS: revoked reader did not read the end's ordinary control message"
     );
     assert_no_lifecycle(&bob, &room, SESSION);
-    shown_only_its_row(
+    hidden_like_unknown(
+        &rt,
         &bob,
+        &alice,
+        id,
         &room,
-        &bob_row_before,
         "after the Session ended",
-        &["open", "ended_millis"],
+        &file,
+        Some((&dave, regranted)),
     );
     // A new grant after the end receives retained lifecycle state, never the missed steps.
     let (ok, out, err) = alice.vox(

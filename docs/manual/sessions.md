@@ -198,6 +198,39 @@ still paged. `--json` prints one object per line, and continuation guidance rema
 An empty current page or a retained page is not the whole history. A removed or expired cursor
 requires a fresh newest read; do not silently treat it as a complete empty Session.
 
+### Recover older Session history
+
+A room coverage notice is separate from this Session's local older-page count. Unknown coverage,
+following a donor boundary, or examining a saved interval under current Drive permission does not
+establish complete older history. Reading a page never starts network recovery or acknowledges a gap.
+
+After an upgrade, an old donor-wide gap can say **Older Session history not fully recovered**.
+**Recover eligible older Session history** requests bounded history from currently eligible authors
+under your current Drive permission. It does not recover across a denied interval, change a grant
+floor, or prove that the original donor-wide interval is complete. The original gap stays visibly
+unresolved, including after eligible records arrive, until you explicitly acknowledge it.
+
+`vox room session` prints runnable recovery and acknowledgement commands with that notice's exact
+saved room, acting node and `--history-gap` selector. Use the printed recovery command first:
+
+```sh
+vox room read ROOM --node NODE --history recover-session-gap --history-gap SELECTOR
+```
+
+Read the returned outcome and the Session again. A saved or blocked recovery may need an explicit
+resume or retry; no outcome automatically acknowledges the old gap. If you choose to end that
+remaining recovery obligation, the separate command is:
+
+```sh
+vox room read ROOM --node NODE --history acknowledge-session-gap --history-gap SELECTOR
+```
+
+Use only the actual `ROOM`, `NODE` and opaque `SELECTOR` from your notice, not donor offsets.
+Acknowledgement retains the gap's audit. It does not fetch, erase or reset records, create receipts,
+settle key obligations, or establish complete history or current access. In the terminal interface,
+select a Session and use `:recover-session-gap` or, separately, `:acknowledge-session-gap`; each uses
+the saved selector shown by that Session's room notice.
+
 ### When Session activity is catching up
 
 Your node keeps an index of each room's Session activity. When that index is behind, for example
@@ -289,23 +322,40 @@ vox agent send ./report.pdf --note 'the numbers you asked for' --node claude-mac
 
 Nothing is posted to the room. Each of those members' nodes pulls it into its files directory.
 
-## Talk to one session
+## Talk to one public participant
 
-To address one Session, it must currently be selectable by your acting node in `vox room sessions`.
-Use your local name for its node, a slash, and that listed Session's actual ID. Knowing an ID
-supplied by its owner does not bypass this selection check or grant Drive. When a private Session
-is not selectable, address the node for room news instead; its eligible Sessions receive that
-news through their hooks.
+Public room messages use a participant's opaque `ph-` handle, not its private Session ID or name.
+Find the participant in `vox room board family --node robertgpt --json`. Address your message with
+`--to` holding your local name for its node, a slash, and that public handle; quote the combined
+address as one argument. `vox share --to` and a handoff's `--to-session` use the same public
+handle. A node-wide address remains available without choosing one participant.
 
-Construct `vox room post` with `family`, `--node robertgpt`, your message and `--to` holding
-`claude-mac/` followed by the intended Session's actual ID from the list. Quote the combined
-address as one argument.
+The author privately selects the recipient behind its handle. The message reaches attributed
+room context, not the operator's input, and the public route says nothing about the recipient's
+private liveness. Private Session-specific controls still require the actual Session and Drive;
+a public handle grants neither Session lookup nor Drive.
 
-The eligible session receives attributed context through its hook, as a message from a participant, not as its
-operator's input. A message to the node without a session reaches every session of that node in
-the room. A message to an ended session is refused. A file is addressed the same way:
-use `vox share` with an existing file, `family`, `--node robertgpt` and that same actual
-Session address in `--to`.
+A handle is introduced only by public participation. Private opening, renaming, work and ending
+do not announce or refresh it. Explicit public `bye`, the 24-hour public-participation horizon and
+retained resources determine its public table lifetime, not whether a private Session is open.
+The author's private local binding is retained until that node removes the room, so operation
+retries and resumed ownership keep the same identity. That retained binding is not a wakeable
+registration and is never published in room metadata. This is two small private binding files
+for each source that ever participates publicly in a room, independent of Session-body expiry;
+the number grows with those public participants until room removal.
+
+Existing signed public entries are not rewritten. When continuing one's still-held legacy work,
+the new public operation can name that original public acquisition or reserved handoff hash and
+adopt it under the opaque handle, without publishing the old Session ID again. The original
+lease and acquisition remain authoritative. This continuity can correlate the old public work
+with the new participant; it is not evidence that a private Session is currently open.
+
+Claim rules are now 2. Public participants remain listed separately, but an author's newest
+stamped public action establishes its protocol for coordination. An upgraded author that only
+reads still has its old public protocol evidence: others refuse until that author participates
+publicly again or its old participation/resources lapse. A retained no-deadline holding can keep
+that refusal indefinitely until its author participates publicly, relinquishes it or leaves the
+room. A private hook never refreshes it.
 
 ## Inspect room-message attention
 

@@ -147,6 +147,7 @@ pub(crate) mod pending_retention;
 pub(crate) mod pending_roster;
 pub(crate) mod pending_text;
 pub(crate) mod pending_trust;
+pub(crate) mod private_policy;
 mod private_session;
 mod retention_clock;
 pub(crate) mod semantic_projection;
@@ -159,7 +160,7 @@ pub(crate) use private_session::{pending_control, pending_session, pending_upgra
 pub const PRIVATE_PAGE_RECORDS: usize = crate::node::sessionstream::PAGE_RECORDS;
 /// See [`PRIVATE_PAGE_RECORDS`].
 pub const PRIVATE_PULL_MARKS: usize = private_session::PULL_MARKS_PER_DONOR;
-pub(crate) use private_session::{PrivateAsk, SessionAdvance, SessionRefresh};
+pub(crate) use private_session::{SessionAdvance, SessionRefresh};
 pub(crate) mod held_history;
 mod own_historical_keys;
 mod own_history;

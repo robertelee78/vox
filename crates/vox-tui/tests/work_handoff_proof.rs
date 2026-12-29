@@ -167,6 +167,9 @@ fn a_handoff_moves_ownership_by_fingerprint_and_every_node_agrees() {
     let r = room_id.as_str();
     let (a_fp, b_fp) = (alice.b32(), bob.b32());
     let b_prefix = &b_fp[..16];
+    let a1 = support::introduce_public_participant(alice, r, "a1");
+    let b1 = support::introduce_public_participant(bob, r, "b1");
+    let b2 = support::introduce_public_participant(bob, r, "b2");
 
     // F2's premise, made true: each node knows the other by a petname nobody else uses —
     // through the shipped binary, and read back so the premise is not assumed.
@@ -217,7 +220,7 @@ fn a_handoff_moves_ownership_by_fingerprint_and_every_node_agrees() {
         "PRODUCT: a second session of the same harness must LOSE, not share: {o:?}"
     );
     assert!(
-        o.stderr.contains("held by") && o.stderr.contains("/b1"),
+        o.stderr.contains("held by") && o.stderr.contains(&format!("/{b1}")),
         "PRODUCT: the losing session must be told bob/b1 holds it: {o:?}"
     );
     let o = coordinate(bob, "b2", &["room", "release", r, "own-1"]);
@@ -231,7 +234,7 @@ fn a_handoff_moves_ownership_by_fingerprint_and_every_node_agrees() {
         r,
         "alice to see bob/b1 hold own-1",
         "own-1",
-        held_by(&b_fp, "b1"),
+        held_by(&b_fp, &b1),
     );
 
     // ---- (2) untargeted handoff, completed by a bob session ----
@@ -272,7 +275,7 @@ fn a_handoff_moves_ownership_by_fingerprint_and_every_node_agrees() {
         r,
         "alice to see the handoff completed",
         "h-any",
-        held_by(&b_fp, "b2"),
+        held_by(&b_fp, &b2),
     );
     let o = coordinate(alice, "a1", &["room", "release", r, "h-any"]);
     assert_eq!(
@@ -295,7 +298,7 @@ fn a_handoff_moves_ownership_by_fingerprint_and_every_node_agrees() {
             "--to",
             b_prefix,
             "--to-session",
-            "b2",
+            &b2,
         ],
     );
     assert!(o.ok, "PRODUCT: the session-targeted handoff failed: {o:?}");
@@ -304,7 +307,7 @@ fn a_handoff_moves_ownership_by_fingerprint_and_every_node_agrees() {
         r,
         "bob to see the targeted handoff",
         "h-targeted",
-        |x| x.is_some_and(|x| x["state"] == "pending" && x["to_session"] == "b2"),
+        |x| x.is_some_and(|x| x["state"] == "pending" && x["to_session"] == b2),
     );
     let o = coordinate(bob, "b1", &["room", "claim", r, "h-targeted"]);
     assert_eq!(
@@ -478,7 +481,7 @@ fn a_handoff_moves_ownership_by_fingerprint_and_every_node_agrees() {
          logged in different orders"
     );
     assert!(
-        held_by(&a_fp, "a1")(Some(&held[0])),
+        held_by(&a_fp, &a1)(Some(&held[0])),
         "PRODUCT: the earlier claim (alice/a1) must hold h-order on every node; both say {}",
         held[0]
     );

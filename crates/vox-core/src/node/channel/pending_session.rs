@@ -1,11 +1,16 @@
-//! Owned private-Session, drive-ledger and floor-publication transactions.
+//! Owned private-Session, author-policy and Drive-delivery transactions.
 //! Preparation reads committed authority; only the physical worker acquires Store's writer.
 use super::super::pending_text::{CompletedText, PendingText, Saved};
+use super::private_policy::{
+    Body as PolicyBody, Control as PolicyControl, Grant, Position, VerifiedControl,
+};
+use super::session_projection::private_controls::{self, Slot as ControlSlot};
 use super::*;
 use crate::atrest::sek::{Sek, WeakSek};
 use crate::log::history::SignedEntryKind;
-use crate::node::drive::DriveState;
+use crate::node::drive::{AuthorPolicy, DeliveryIntent, DriveState, OwedDelivery};
 use crate::node::session_ingress::Completion;
+use crate::node::store::Batch;
 
 pub(crate) enum SessionWrite {
     Append {
@@ -21,9 +26,22 @@ pub(crate) enum SessionWrite {
     Refresh {
         owed: Vec<Digest32>,
     },
-    Delivered {
+    /// Only an authenticated receiver's durable Have acknowledges this exact grant.
+    PrivateDelivered {
         member: Digest32,
-        generation: u64,
+        intent: DeliveryIntent,
+    },
+    PrivateUnopenable {
+        member: Digest32,
+        intent: DeliveryIntent,
+        delivery: Digest32,
+    },
+    PrivatePackage {
+        package: crate::node::keypackage::KeyPackage,
+        removal_generation: u64,
+        intent: DeliveryIntent,
+        offer: super::private_policy::VerifiedOffer,
+        refetch_unopenable: Option<Digest32>,
     },
     Package {
         package: crate::node::keypackage::KeyPackage,
@@ -31,7 +49,7 @@ pub(crate) enum SessionWrite {
         generation: u64,
         /// The room-key generation it carries and that release's `skdm_ref`: its posted mark
         /// ([`crate::node::channel::posted_release`]) is written in this append's own batch
-        /// (`ChannelState::posted`). `None` for a Drive key.
+        /// (`ChannelState::posted`). Drive keys use `PrivatePackage`, never this public append.
         mark: Option<(u64, Digest32)>,
     },
 }
@@ -55,11 +73,13 @@ pub(crate) enum SessionSaved {
     Appended(Digest32),
     Drive {
         refresh: SessionRefresh,
-        releases: Vec<(Digest32, Skdm, u64)>,
-        key_changed: Option<Digest32>,
     },
     Refreshed(SessionRefresh),
     Delivered,
+    PrivateUnopenable {
+        retired: bool,
+    },
+    PrivatePackage,
     Package {
         package: crate::node::keypackage::KeyPackage,
     },
@@ -72,7 +92,10 @@ pub(crate) struct PendingSession {
     me: Digest32,
     root: Digest32,
     removal_generation: u64,
+    expected_trust: Option<TrustNonce>,
     sek: WeakSek,
+    drive_continuity: Option<own_history::DriveContinuity>,
+    drive_lost: Vec<Digest32>,
     controls: Option<PendingText>,
     history_pin: Option<history::PendingHistoryRead>,
     drive: DriveState,
@@ -90,7 +113,6 @@ pub(crate) struct PendingSession {
     drive_input: Option<Zeroizing<Vec<u8>>>,
     refresh_wait: Option<&'static str>,
     refresh_finished: bool,
-    release_ready: bool,
     authoring_error: Option<Error>,
     now: u64,
     write: Option<SessionWrite>,
@@ -104,6 +126,13 @@ pub(crate) struct PendingSession {
     /// the package's append.
     ledger_mark: Option<((Digest32, u64, Digest32), SealedSegment)>,
     refresh_changed: bool,
+    policy_controls: Vec<(ControlSlot, VerifiedControl)>,
+    policy_removals: Vec<ControlSlot>,
+    policy_preparing: bool,
+    policy_missing: bool,
+    policy_dirty: bool,
+    policy_maintenance: bool,
+    legacy_adoption: bool,
 }
 
 pub(crate) struct CompletedSession {
@@ -199,6 +228,28 @@ impl ChannelState {
         Ok(checked != generation)
     }
 
+    /// An off-actor private exchange uses the holder set and trust nonce from the
+    /// same publication. Never pair stale holders with a newly sampled trust value.
+    pub(crate) fn prepare_pending_session_guarded(
+        &mut self,
+        store: &Arc<Store>,
+        owner: Arc<()>,
+        holders: &BTreeSet<Digest32>,
+        write: SessionWrite,
+        now: crate::time::Ms,
+        expected_trust: TrustNonce,
+    ) -> Result<PendingSession> {
+        if store.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+            crate::node::trust::TRUST_META_KEY,
+        )? != expected_trust
+        {
+            return Err(Error::StreamRefused("private trust incarnation changed"));
+        }
+        let mut pending = self.prepare_pending_session(store, owner, holders, write, now)?;
+        pending.expected_trust = Some(expected_trust);
+        Ok(pending)
+    }
+
     /// Called under the original Computer publication lease and one short room preparation.
     /// No batch, floor continuation, projection advancement or ratchet advancement occurs here.
     pub(crate) fn prepare_pending_session(
@@ -212,12 +263,21 @@ impl ChannelState {
         if self.poisoned.get() {
             return Err(self.save_failure());
         }
-        let delivered = matches!(&write, SessionWrite::Delivered { .. });
+        let delivered = matches!(
+            &write,
+            SessionWrite::PrivateDelivered { .. } | SessionWrite::PrivateUnopenable { .. }
+        );
         let package = matches!(&write, SessionWrite::Package { .. });
+        let private_package = matches!(&write, SessionWrite::PrivatePackage { .. });
         let refresh_request = matches!(&write, SessionWrite::Refresh { .. });
         let removal_rotation = matches!(&write, SessionWrite::RemovalRotation);
         let removal_generation = governance::removal_generation(store, &self.channel_id)?;
         if let SessionWrite::Package {
+            package,
+            removal_generation: expected,
+            ..
+        }
+        | SessionWrite::PrivatePackage {
             package,
             removal_generation: expected,
             ..
@@ -236,7 +296,10 @@ impl ChannelState {
                 return Err(Error::StreamRefused("key recipient has left the room"));
             }
         }
-        let refresh_wait = if delivered || package {
+        if matches!(&write, SessionWrite::Package { mark: None, .. }) {
+            return Err(Error::StreamRefused("Drive keys require private delivery"));
+        }
+        let refresh_wait = if delivered || package || private_package {
             None
         } else if !self.private_policy_ready(store, now.get())? {
             Some("its governance records to refresh")
@@ -248,6 +311,7 @@ impl ChannelState {
         let refresh_finished = self.has_left(&self.me()) || self.ended(now.get()).is_some();
         let passive = delivered
             || package
+            || private_package
             || (refresh_request && (refresh_wait.is_some() || refresh_finished));
         if !passive {
             self.require_governance_ready(store, now)?;
@@ -355,7 +419,7 @@ impl ChannelState {
         } else {
             None
         };
-        let mut members = if passive {
+        let mut members = if passive && !delivered && !private_package {
             BTreeSet::new()
         } else {
             self.drive_members()
@@ -373,22 +437,53 @@ impl ChannelState {
                 return Err(error);
             }
         }
-        let memberships = if passive {
+        let memberships = if passive && !delivered && !private_package {
             BTreeMap::new()
         } else {
             self.authors
                 .keys()
-                .filter(|peer| **peer == me || members.contains(*peer))
+                .filter(|peer| {
+                    **peer == me
+                        || members.contains(*peer)
+                        || (delivered || private_package) && holders.contains(*peer)
+                })
                 .map(|peer| (*peer, self.admission(peer).0))
                 .collect()
+        };
+        // This is the same immutable ledger/holder basis the worker uses below.
+        // Capture its loss calculation once, so unchanged bodies do not read or
+        // rewrite the identity-keyed continuity marker.
+        let drive_lost = if passive {
+            Vec::new()
+        } else {
+            self.drive
+                .lost(&holders.intersection(&members).copied().collect())
+        };
+        let observed_now = now.get().max(
+            super::super::retention_clock::read_snapshot(
+                &store.snapshot()?,
+                &self.sek,
+                &self.channel_id,
+            )?
+            .observed_ms,
+        );
+        let drive_continuity = if !passive
+            && authoring_error.is_none()
+            && (removal_rotation
+                || !drive_lost.is_empty()
+                || self.drive.policy.is_none()
+                || self.drive.chain.as_ref().is_none_or(|chain| {
+                    chain.epoch() != self.epoch || chain.should_rotate(observed_now)
+                })) {
+            Some(self.prepare_drive_continuity(store)?)
+        } else {
+            None
         };
         let own_feed = if passive {
             None
         } else {
             self.dag.feed(&me).cloned()
         };
-        let release_ready = matches!(&write, SessionWrite::Drive { .. })
-            && self.require_legacy_current(store).is_ok();
         let (mut controls, history_pin) = if (passive && !package) || authoring_error.is_some() {
             (
                 None,
@@ -438,7 +533,10 @@ impl ChannelState {
             me,
             root: self.genesis.creator_pubkey().fingerprint(),
             removal_generation,
+            expected_trust: None,
             sek: self.sek.reader(),
+            drive_continuity,
+            drive_lost,
             authoring_error,
             controls,
             history_pin,
@@ -448,7 +546,7 @@ impl ChannelState {
             own_feed,
             used,
             members,
-            holders: if passive {
+            holders: if passive && !delivered && !private_package {
                 BTreeSet::new()
             } else {
                 holders.clone()
@@ -461,14 +559,12 @@ impl ChannelState {
             expiry: self.expiry(),
             refresh_wait,
             refresh_finished,
-            release_ready,
-            now: now.get().max(
-                super::super::retention_clock::read_snapshot(
-                    &store.snapshot()?,
-                    &self.sek,
-                    &self.channel_id,
-                )?
-                .observed_ms,
+            now: observed_now,
+            policy_maintenance: matches!(
+                &write,
+                SessionWrite::Drive { .. }
+                    | SessionWrite::Refresh { .. }
+                    | SessionWrite::RemovalRotation
             ),
             write: Some(write),
             committed_drive: None,
@@ -479,6 +575,12 @@ impl ChannelState {
             package_hash: None,
             ledger_mark,
             refresh_changed: false,
+            policy_controls: Vec::new(),
+            policy_removals: Vec::new(),
+            policy_preparing: false,
+            policy_missing: false,
+            policy_dirty: false,
+            legacy_adoption: false,
         })
     }
 
@@ -558,6 +660,10 @@ impl PendingSession {
     /// The caller must not hold ChannelState or Computer.state while this runs.
     pub(crate) fn run(mut self, store: &Store, signer: &dyn RootSigner) -> CompletedSession {
         let sek = self.sek.clone();
+        let private_delivery = matches!(
+            &self.write,
+            Some(SessionWrite::PrivatePackage { .. } | SessionWrite::PrivateUnopenable { .. })
+        );
         let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             sek.with(|sek| self.run_inner(store, sek, signer))
         }));
@@ -569,18 +675,22 @@ impl PendingSession {
             .as_ref()
             .err()
             .filter(|error| {
-                !matches!(
-                    error,
-                    Error::Profile("this room's trust withdrawal is incomplete")
-                ) && (self.encrypted
-                    || !(super::super::governance::refreshing(error)
-                        || ChannelState::authorization_refreshing(error)
-                        || matches!(
-                            error,
-                            Error::OwnHistoryBehind
-                                | Error::RoomNotSynced
-                                | Error::Profile("room publication is busy; retry this operation")
-                        )))
+                !(private_delivery && matches!(error, Error::StreamRefused(_)))
+                    && !matches!(
+                        error,
+                        Error::Profile("this room's trust withdrawal is incomplete")
+                    )
+                    && (self.encrypted
+                        || !(super::super::governance::refreshing(error)
+                            || ChannelState::authorization_refreshing(error)
+                            || matches!(
+                                error,
+                                Error::OwnHistoryBehind
+                                    | Error::RoomNotSynced
+                                    | Error::Profile(
+                                        "room publication is busy; retry this operation"
+                                    )
+                            )))
             })
             .map(ToString::to_string);
         let drive = self
@@ -651,13 +761,23 @@ impl PendingSession {
         sek: &Sek,
         signer: &dyn RootSigner,
     ) -> Result<SessionSaved> {
+        if let Some(expected) = self.expected_trust {
+            if store.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                crate::node::trust::TRUST_META_KEY,
+            )? != expected
+            {
+                return Err(Error::StreamRefused("private trust incarnation changed"));
+            }
+        }
         let write = self
             .write
             .take()
             .ok_or(Error::Profile("Session save input missing"))?;
         if !matches!(
             &write,
-            SessionWrite::Delivered { .. } | SessionWrite::RemovalRotation
+            SessionWrite::PrivateDelivered { .. }
+                | SessionWrite::PrivateUnopenable { .. }
+                | SessionWrite::RemovalRotation
         ) {
             if let Some(controls) = &self.controls {
                 controls.require_trust_withdrawn(store, signer)?;
@@ -710,10 +830,37 @@ impl PendingSession {
                 .ok_or(Error::Profile("Session drive input missing"))?,
         )?;
         self.drive.change_unsaid = change_unsaid;
-        if let SessionWrite::Delivered { member, generation } = write {
-            self.drive.note_delivered(member, generation);
-            self.persist_drive(store, sek)?;
+        self.legacy_adoption = self.drive.policy.is_none() && self.drive.chain.is_some();
+        if let SessionWrite::PrivateDelivered { member, intent } = write {
+            self.acknowledge_private(store, sek, member, intent)?;
             return Ok(SessionSaved::Delivered);
+        }
+        if let SessionWrite::PrivateUnopenable {
+            member,
+            intent,
+            delivery,
+        } = write
+        {
+            let retired = self.retire_unopenable(store, sek, member, intent, delivery)?;
+            return Ok(SessionSaved::PrivateUnopenable { retired });
+        }
+        if let SessionWrite::PrivatePackage {
+            package,
+            intent,
+            offer,
+            refetch_unopenable,
+            ..
+        } = write
+        {
+            return self.save_private_package(
+                store,
+                sek,
+                signer,
+                package,
+                intent,
+                offer,
+                refetch_unopenable,
+            );
         }
         if matches!(&write, SessionWrite::RemovalRotation) {
             governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
@@ -721,11 +868,20 @@ impl PendingSession {
                 self.begin_drive(store, sek)?;
                 self.drive.change_unsaid = Some(true);
             }
+            self.reconcile_policy(store, sek, signer)?;
             self.persist_removal_rotation(store, sek)?;
             return Ok(SessionSaved::RemovalRotated);
         }
-        let lost = self.drive.lost(&self.holders);
-        let rotated = !lost.is_empty() && self.drive.chain.is_some();
+        if matches!(&write, SessionWrite::Refresh { .. }) {
+            if let Some(error) = self.authoring_error.take() {
+                return Err(error);
+            }
+        }
+        let lost = std::mem::take(&mut self.drive_lost);
+        let membership_changed = self.drive.policy.as_ref().is_some_and(|policy| {
+            self.memberships.get(&self.me) != Some(&policy.author_membership)
+        });
+        let rotated = (!lost.is_empty() || membership_changed) && self.drive.chain.is_some();
         if rotated {
             if let Some(error) = self.authoring_error.take() {
                 return Err(error);
@@ -733,7 +889,18 @@ impl PendingSession {
             self.drive.forget(&lost);
             self.begin_drive(store, sek)?;
             self.drive.change_unsaid = Some(true);
-            self.persist_drive(store, sek)?;
+        }
+        // End any old-channel generation before writing in policy mode, including
+        // one created by an earlier version that already persisted a policy.
+        // Active metadata can then be published as fresh native records without
+        // retaining the old generation's secret.
+        if !rotated
+            && self.drive.chain.as_ref().is_some_and(|chain| {
+                chain.channel_id() != &crate::node::drive::policy_drive_channel(&self.room)
+            })
+        {
+            self.begin_drive(store, sek)?;
+            self.drive.change_unsaid = Some(true);
         }
         match write {
             SessionWrite::Append {
@@ -742,35 +909,34 @@ impl PendingSession {
             } => self
                 .append(store, sek, signer, content, completion.as_ref(), None)
                 .map(SessionSaved::Appended),
-            SessionWrite::Refresh { owed } => self
-                .refresh_records(store, sek, signer, &owed)
-                .map(SessionSaved::Refreshed),
+            SessionWrite::Refresh { owed } => {
+                self.reconcile_policy(store, sek, signer)?;
+                self.persist_policy_if_changed(store, sek)?;
+                self.refresh_records(store, sek, signer, &owed)
+                    .map(SessionSaved::Refreshed)
+            }
             SessionWrite::Drive { ensure } => {
-                if ensure
-                    && self.drive.chain.is_none()
-                    && self.holders.iter().any(|peer| self.members.contains(peer))
+                if self.drive.chain.is_none()
+                    && (ensure || self.holders.iter().any(|peer| self.members.contains(peer)))
                 {
                     self.begin_drive(store, sek)?;
                     self.drive.change_unsaid = None;
-                    self.persist_drive(store, sek)?;
                 }
-                self.ensure_floors(store, sek, signer)?;
-                let owed = self.drive.take_owed(&self.members, &self.holders);
-                if !owed.is_empty() {
-                    self.persist_drive(store, sek)?;
-                }
-                let refresh = if owed.is_empty() {
-                    SessionRefresh::Complete
-                } else {
+                self.reconcile_policy(store, sek, signer)?;
+                self.persist_policy_if_changed(store, sek)?;
+                let owed: Vec<Digest32> = self
+                    .drive
+                    .owed
+                    .keys()
+                    .map(|(peer, _)| *peer)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let refresh = if self.drive.chain.is_some() {
                     self.refresh_records(store, sek, signer, &owed)?
+                } else {
+                    SessionRefresh::Complete
                 };
-                let mut releases = Vec::new();
-                if refresh == SessionRefresh::Complete && self.release_ready {
-                    for peer in &owed {
-                        let (skdm, generation) = self.drive.release_for(signer, peer)?;
-                        releases.push((*peer, skdm, generation));
-                    }
-                }
                 let unsaid = match self.drive.change_unsaid {
                     Some(unsaid) => unsaid,
                     None => {
@@ -784,23 +950,26 @@ impl PendingSession {
                     }
                 };
                 self.drive.change_unsaid = Some(unsaid);
-                let key_changed = if owed.is_empty() && unsaid {
+                if unsaid {
                     let content = crate::node::content::SessionEntry::new(
                         self.now,
                         crate::node::drive::KEY_CHANGED,
                         r#"{"kind":"drive-key"}"#,
                     )?;
-                    Some(self.append(store, sek, signer, content, None, None)?)
+                    self.append(store, sek, signer, content, None, None)?;
+                }
+                let refresh = if self.policy_preparing && refresh == SessionRefresh::Complete {
+                    SessionRefresh::Progressed
+                } else if self.policy_missing && refresh == SessionRefresh::Complete {
+                    SessionRefresh::Waiting("its Session authorization facts")
                 } else {
-                    None
+                    refresh
                 };
-                Ok(SessionSaved::Drive {
-                    refresh,
-                    releases,
-                    key_changed,
-                })
+                Ok(SessionSaved::Drive { refresh })
             }
-            SessionWrite::Delivered { .. }
+            SessionWrite::PrivateDelivered { .. }
+            | SessionWrite::PrivateUnopenable { .. }
+            | SessionWrite::PrivatePackage { .. }
             | SessionWrite::Package { .. }
             | SessionWrite::RemovalRotation => unreachable!(),
         }
@@ -835,6 +1004,10 @@ impl PendingSession {
             &self.me,
         )?
         .announced;
+        let continuity = self
+            .drive_continuity
+            .as_ref()
+            .ok_or(Error::Profile("Drive continuity preparation missing"))?;
         let floor = self
             .drive
             .chain
@@ -843,24 +1016,24 @@ impl PendingSession {
             .into_iter()
             .chain(self.drive_used(store, sek)?)
             .chain(published)
+            .chain(continuity.highwater())
             .max();
-        let first = if self.memberships.get(&self.me).copied().unwrap_or(0) == 0 {
-            0
-        } else {
-            1u64 << 63
-        };
-        let next = floor.map_or(Ok(first), |generation| {
+        let next = floor.map_or(Ok(0), |generation| {
             generation
                 .checked_add(1)
                 .ok_or(Error::MalformedBundle("drive chain_id overflow"))
         })?;
         let chain = SenderChain::new(
-            &drive_channel(&self.room),
+            &crate::node::drive::policy_drive_channel(&self.room),
             self.epoch,
             &self.me,
             next,
             self.now,
         )?;
+        self.drive_continuity
+            .as_mut()
+            .ok_or(Error::Profile("Drive continuity preparation missing"))?
+            .minted(next)?;
         self.drive.begin(
             chain,
             self.holders
@@ -871,14 +1044,51 @@ impl PendingSession {
         Ok(())
     }
 
+    fn check_trust_in(&self, batch: &crate::node::store::Batch<'_>) -> Result<()> {
+        if let Some(expected) = self.expected_trust {
+            if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                crate::node::trust::TRUST_META_KEY,
+            )? != expected
+            {
+                return Err(Error::StreamRefused("private trust incarnation changed"));
+            }
+        }
+        Ok(())
+    }
+
     fn persist_drive(&mut self, store: &Store, sek: &Sek) -> Result<()> {
+        self.persist_drive_expected(store, sek, None)
+    }
+
+    fn persist_drive_expected(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        expected: Option<(ControlSlot, Digest32)>,
+    ) -> Result<()> {
         let state = self.drive.to_state();
         let segment = seal_segment(sek, SegmentKind::KeyMaterial, SEG_DRIVE, &state)?;
         let mut batch = store.batch()?;
         governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
+        self.check_trust_in(&batch)?;
+        if let Some((slot, hash)) = expected {
+            if private_controls::read_in(&batch, sek, &self.room, slot)?
+                .is_none_or(|saved| saved.control.hash() != hash)
+            {
+                return Err(Error::StreamRefused(
+                    "private Drive delivery report changed",
+                ));
+            }
+        }
         batch.put_segment(&self.room, SegmentKind::KeyMaterial, SEG_DRIVE, &segment)?;
+        self.queue_policy(&mut batch, sek)?;
+        self.queue_drive_continuity(&mut batch)?;
         receiver_overlay::wrote_drive(&mut batch, sek, &self.room, self.receiver_version)?;
         batch.commit()?;
+        self.drive_continuity_committed();
+        self.policy_controls.clear();
+        self.policy_removals.clear();
+        self.policy_dirty = false;
         self.committed_drive = Some(state);
         self.committed_change_unsaid = Some(self.drive.change_unsaid);
         Ok(())
@@ -904,6 +1114,7 @@ impl PendingSession {
         )?;
         let mut batch = store.batch()?;
         governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
+        self.check_trust_in(&batch)?;
         batch.put_segment(&self.room, SegmentKind::KeyMaterial, SEG_DRIVE, &segment)?;
         batch.put_segment(
             &self.room,
@@ -911,238 +1122,785 @@ impl PendingSession {
             SEG_ROOM_REMOVAL_DRIVE,
             &checkpoint,
         )?;
+        self.queue_policy(&mut batch, sek)?;
+        self.queue_drive_continuity(&mut batch)?;
         receiver_overlay::wrote_drive(&mut batch, sek, &self.room, self.receiver_version)?;
         batch.commit()?;
+        self.drive_continuity_committed();
+        self.policy_controls.clear();
+        self.policy_removals.clear();
+        self.policy_dirty = false;
         self.committed_drive = Some(state);
         self.committed_change_unsaid = Some(self.drive.change_unsaid);
         Ok(())
     }
 
-    /// Supersede every retained floor of this node that still carries a membership start it had
-    /// placed too late (a sender-key rotation read as a return), once per basis: this node's
-    /// floor revision, the removal generation and its Drive holders' current starts. Each keeps its
-    /// exact signed bound: the earliest floor currently authorized at the current membership,
-    /// else the retained floor itself, which a once-removed recipient must hold under the
-    /// current removal and readmission rules. Otherwise that generation stays refused. A live
-    /// mark returns to that bound. A sweep with an undecided authorization is not recorded.
-    fn correct_floors(&mut self, store: &Store, sek: &Sek, signer: &dyn RootSigner) -> Result<()> {
-        if self.memberships.is_empty() || self.controls.is_none() {
-            return Ok(());
-        }
-        let revision = floor_index::author(
-            Transaction::Snapshot(&store.snapshot()?),
-            sek,
-            &self.room,
-            &self.me,
-        )?
-        .revision;
-        // Only a member that holds this node's Drive, and this node itself, is owed its floors.
-        let recipients = || {
-            self.holders
-                .iter()
-                .filter(|peer| self.members.contains(*peer))
-                .chain(std::iter::once(&self.me))
-                .map(|peer| (*peer, self.memberships.get(peer).copied().unwrap_or(0)))
-        };
-        if self
-            .floor_sweep
-            .as_ref()
-            .is_some_and(|(at, removals, swept)| {
-                *at == revision
-                    && *removals == self.removal_generation
-                    && swept.iter().copied().eq(recipients())
-            })
-        {
-            return Ok(());
-        }
-        let recipients: Vec<(Digest32, u64)> = recipients().collect();
-        let live = self.drive.chain.as_ref().map(SenderChain::chain_id);
-        let mut decided = true;
-        for &(recipient, membership) in &recipients {
-            let floors =
-                floor_index::floors_for(&store.snapshot()?, sek, &self.room, &self.me, &recipient)?;
-            if !floors.iter().any(|(_, (old, _, _))| *old > membership) {
-                continue;
-            }
-            let restored = {
-                let snapshot = store.snapshot()?;
-                let view =
-                    governance::View::pinned(&snapshot, sek, &self.room, self.root, self.now)?;
-                !view.validated_member_removals(&recipient)?.is_empty()
-            };
-            for ((epoch, at), (old, after, first)) in floors {
-                if old <= membership {
-                    continue;
-                }
-                let key = (self.me, recipient, epoch, at);
-                let Some(current) = floor_index::authorized_floor_step(
-                    store, sek, &self.room, self.root, self.now, &key, membership, restored,
-                )?
-                else {
-                    decided = false;
-                    continue;
-                };
-                let (bound, first_seq) = match current {
-                    Some((_, bound, first_seq)) => (bound, first_seq),
-                    None if !restored => (after, first),
-                    None => match floor_index::authorized_floor_step(
-                        store, sek, &self.room, self.root, self.now, &key, old, true,
-                    )? {
-                        Some(Some((_, bound, first_seq))) => (bound, first_seq),
-                        Some(None) => continue,
-                        None => {
-                            decided = false;
-                            continue;
-                        }
-                    },
-                };
-                if epoch == self.epoch
-                    && live == Some(at)
-                    && self
-                        .drive
-                        .floor_mark(&recipient)
-                        .is_some_and(|(marked, from)| marked == at && bound < from)
-                {
-                    self.drive.restore_mark(&recipient, at, bound);
-                    self.persist_drive(store, sek)?;
-                }
-                let floor = super::super::session_floor::Floor {
-                    room: self.room,
-                    author: self.me,
-                    recipient,
-                    epoch,
-                    generation: at,
-                    iteration: bound,
-                    first_seq,
-                    membership,
-                };
-                self.controls
-                    .as_mut()
-                    .ok_or(Error::Profile("Session floor owner missing"))?
-                    .append_control_owned(
-                        store,
-                        signer,
-                        floor.wire(),
-                        EntryKind::Content,
-                        SignedEntryKind::SessionFloor,
-                        crate::time::Ms(self.now),
-                    )?;
-            }
-        }
-        if decided {
-            self.floor_sweep = Some((revision, self.removal_generation, recipients));
+    fn queue_drive_continuity(&self, batch: &mut Batch<'_>) -> Result<()> {
+        if let Some(continuity) = &self.drive_continuity {
+            continuity.queue(batch)?;
         }
         Ok(())
     }
 
-    fn ensure_floors(&mut self, store: &Store, sek: &Sek, signer: &dyn RootSigner) -> Result<()> {
-        self.correct_floors(store, sek, signer)?;
-        let Some(generation) = self.drive.chain.as_ref().map(SenderChain::chain_id) else {
-            return Ok(());
-        };
-        let snapshot = store.snapshot()?;
-        for peer in self
-            .holders
-            .iter()
-            .filter(|peer| self.members.contains(*peer))
-        {
-            // A later membership start is a return: the key from before it is not the peer's.
-            // An earlier one corrects a start this node had placed too late (a sender-key
-            // rotation read as a return); the peer held the key throughout, so its floor is
-            // republished below from the generation's original mark, without a new release.
-            if floor_index::floor(
-                Transaction::Snapshot(&snapshot),
-                sek,
-                &self.room,
-                &(self.me, *peer, self.epoch, generation),
-            )?
-            .is_some_and(|(membership, _, _)| {
-                self.memberships
-                    .get(peer)
-                    .is_none_or(|current| membership < *current)
-            }) {
-                self.drive.forget(&[*peer]);
-            }
+    fn drive_continuity_committed(&mut self) {
+        if let Some(continuity) = &mut self.drive_continuity {
+            continuity.committed();
         }
-        drop(snapshot);
-        let owed = self.drive.take_owed(&self.members, &self.holders);
-        if !owed.is_empty() {
-            // The durable owed mark must precede even the first public floor transaction.
-            self.persist_drive(store, sek)?;
+    }
+
+    fn queue_policy(&self, batch: &mut Batch<'_>, sek: &Sek) -> Result<()> {
+        for slot in &self.policy_removals {
+            private_controls::remove(batch, sek, &self.room, *slot)?;
         }
-        let mut marks = self
-            .holders
-            .iter()
-            .filter(|peer| self.members.contains(*peer))
-            .filter_map(|peer| {
-                self.drive
-                    .floor_mark(peer)
-                    .map(|(generation, iteration)| (*peer, generation, iteration))
-            })
-            .collect::<Vec<_>>();
-        marks.push((self.me, generation, 0));
-        for (recipient, generation, iteration) in marks {
-            let membership = self.memberships.get(&recipient).copied().unwrap_or(0);
-            let floor = floor_index::floor(
-                Transaction::Snapshot(&store.snapshot()?),
-                sek,
-                &self.room,
-                &(self.me, recipient, self.epoch, generation),
-            )?;
-            // A live floor still at a later start awaits its exact correction above; it is never
-            // re-cut from the current position.
-            if floor.is_some_and(|(old, after, _)| {
-                old > membership || (old == membership && after >= iteration)
-            }) {
-                continue;
+        for (slot, control) in &self.policy_controls {
+            if matches!(slot, ControlSlot::Current { .. }) {
+                let membership = super::private_policy::CurrentMembership::captured(
+                    self.me,
+                    *self
+                        .memberships
+                        .get(&self.me)
+                        .ok_or(Error::MalformedAtRest("Drive author membership missing"))?,
+                    self.removal_generation,
+                );
+                private_controls::queue_current_for_membership(
+                    batch,
+                    sek,
+                    &self.room,
+                    *slot,
+                    control,
+                    &membership,
+                )?;
+            } else {
+                private_controls::queue(batch, sek, &self.room, *slot, control, false)?;
             }
-            let controls = self
-                .controls
-                .as_mut()
-                .ok_or(Error::Profile("Session floor owner missing"))?;
-            let head = controls.control_head(&self.me);
-            let first_seq = floor_index::first_sequence(
-                store,
-                sek,
-                &self.room,
-                &self.me,
-                self.epoch,
-                generation,
-                iteration,
-                head,
-                |seq| {
-                    self.entries
-                        .read(store, sek, &self.room)?
-                        .get(&self.me, seq)?
-                        .ok_or(Error::MalformedAtRest("Session floor feed entry missing"))
-                },
-            )?
-            .ok_or(Error::StreamRefused(floor_index::REFRESHING))?
-            .map(Ok)
-            .unwrap_or_else(|| {
-                head.checked_add(2)
-                    .ok_or(Error::MalformedAtRest("feed sequence exhausted"))
-            })?;
-            let floor = super::super::session_floor::Floor {
-                room: self.room,
-                author: self.me,
-                recipient,
-                epoch: self.epoch,
-                generation,
-                iteration,
-                first_seq,
-                membership,
-            };
-            controls.append_control_owned(
-                store,
-                signer,
-                floor.wire(),
-                EntryKind::Content,
-                SignedEntryKind::SessionFloor,
-                crate::time::Ms(self.now),
-            )?;
         }
         Ok(())
+    }
+
+    fn persist_policy_if_changed(&mut self, store: &Store, sek: &Sek) -> Result<()> {
+        if self.policy_dirty {
+            self.persist_drive(store, sek)?;
+        }
+        Ok(())
+    }
+
+    /// A policy, its generation and all native key obligations commit before any
+    /// body uses that generation. No public floor is authored after this cutover.
+    fn reconcile_policy(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        signer: &dyn RootSigner,
+    ) -> Result<()> {
+        let Some(chain) = &self.drive.chain else {
+            return Ok(());
+        };
+        let position = Position {
+            generation: chain.chain_id(),
+            iteration: chain.next_iteration(),
+        };
+        let author_membership = self
+            .memberships
+            .get(&self.me)
+            .copied()
+            .ok_or(Error::MalformedAtRest("Drive author membership missing"))?;
+        if self.policy_maintenance {
+            self.retire_empty_deliveries(store, sek, position.generation)?;
+        }
+        // A body changes neither permissions nor the generation. Avoid rebuilding
+        // holder maps, repeating bounded legacy preparations or minting a signature
+        // for that overwhelmingly common case.
+        if let Some(policy) = &self.drive.policy {
+            let count = self
+                .holders
+                .intersection(&self.members)
+                .filter(|peer| **peer != self.me && !policy.initial.contains_key(*peer))
+                .count()
+                + 1;
+            if (!self.policy_maintenance || policy.initial.is_empty())
+                && policy.initial.iter().all(|(peer, membership)| {
+                    self.holders.contains(peer)
+                        && self.members.contains(peer)
+                        && self.memberships.get(peer) == Some(membership)
+                })
+                && policy.epoch == self.epoch
+                && policy.author_membership == author_membership
+                && policy.effective.generation == position.generation
+                && policy.holders.len() == count
+                && policy.holders.iter().all(|(peer, grant)| {
+                    self.memberships.get(peer) == Some(&grant.membership)
+                        && (*peer == self.me
+                            || self.holders.contains(peer) && self.members.contains(peer))
+                        && (*peer == self.me
+                            || self.drive.delivered.get(peer) == Some(&position.generation)
+                            || self.drive.owed.contains_key(&(*peer, position.generation)))
+                })
+            {
+                return Ok(());
+            }
+        }
+        let stored = private_controls::read(
+            &store.snapshot()?,
+            sek,
+            &self.room,
+            ControlSlot::Current {
+                author: self.me,
+                recipient: self.me,
+            },
+        )?;
+        match (&self.drive.policy, &stored) {
+            (None, None) => {}
+            (Some(policy), Some(saved))
+                if saved.control.epoch == policy.epoch
+                    && saved.control.author_membership == policy.author_membership
+                    && saved.control.revision == policy.revision
+                    && matches!(&saved.control.body, PolicyBody::State { introduced, effective, holders }
+                    if *introduced == policy.introduced && *effective == policy.effective
+                        && *holders == policy.holders) => {}
+            _ => return Err(Error::MalformedAtRest("Drive primary policy mismatch")),
+        }
+        let membership_changed = self
+            .drive
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.author_membership != author_membership);
+        let first = self.drive.policy.is_none() || membership_changed;
+        if membership_changed {
+            self.drive.policy = None;
+        }
+        let mut policy = self.drive.policy.take().unwrap_or_else(|| AuthorPolicy {
+            epoch: self.epoch,
+            author_membership,
+            revision: 0,
+            introduced: position,
+            effective: position,
+            holders: BTreeMap::new(),
+            initial: if self.legacy_adoption {
+                self.holders
+                    .iter()
+                    .filter(|peer| self.members.contains(*peer))
+                    .filter_map(|peer| {
+                        self.memberships
+                            .get(peer)
+                            .map(|membership| (*peer, *membership))
+                    })
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
+            denials: BTreeMap::new(),
+        });
+        if policy.epoch != self.epoch || policy.effective > position {
+            return Err(Error::MalformedAtRest("Drive policy epoch or position"));
+        }
+        let mut changed = first
+            || policy.author_membership != author_membership
+            || policy.effective.generation != position.generation;
+        let mut denied = Vec::new();
+        let old_holders: Vec<_> = policy
+            .holders
+            .iter()
+            .map(|(peer, grant)| (*peer, *grant))
+            .collect();
+        for (peer, grant) in old_holders {
+            let current = self.memberships.get(&peer).copied();
+            if peer != self.me && (!self.holders.contains(&peer) || !self.members.contains(&peer))
+                || current != Some(grant.membership)
+            {
+                policy.holders.remove(&peer);
+                if peer != self.me {
+                    denied.push((peer, grant.membership));
+                }
+                self.drive.forget(&[peer]);
+                changed = true;
+            }
+        }
+        let initial_before = policy.initial.len();
+        policy.initial.retain(|peer, membership| {
+            self.holders.contains(peer)
+                && self.members.contains(peer)
+                && self.memberships.get(peer) == Some(membership)
+        });
+        self.policy_dirty |= policy.initial.len() != initial_before;
+        let mut desired: BTreeSet<_> = self.holders.intersection(&self.members).copied().collect();
+        desired.insert(self.me);
+        for peer in desired {
+            if policy.holders.contains_key(&peer) {
+                continue;
+            }
+            let Some(membership) = self.memberships.get(&peer).copied() else {
+                continue;
+            };
+            let start = if peer == self.me {
+                if first && self.legacy_adoption {
+                    Position {
+                        generation: 0,
+                        iteration: 0,
+                    }
+                } else {
+                    position
+                }
+            } else if policy.initial.get(&peer) == Some(&membership) {
+                if !self.policy_maintenance {
+                    continue;
+                }
+                let restored = {
+                    let snapshot = store.snapshot()?;
+                    let view =
+                        governance::View::pinned(&snapshot, sek, &self.room, self.root, self.now)?;
+                    !view.validated_member_removals(&peer)?.is_empty()
+                };
+                match floor_index::initial_private_start(
+                    store,
+                    sek,
+                    &self.room,
+                    self.root,
+                    self.now,
+                    &self.me,
+                    &peer,
+                    membership,
+                    restored,
+                    policy.introduced,
+                    self.epoch,
+                )? {
+                    floor_index::Step::Done(start) => start,
+                    floor_index::Step::Unfinished => {
+                        self.policy_preparing = true;
+                        continue;
+                    }
+                    floor_index::Step::Missing => {
+                        self.policy_missing = true;
+                        continue;
+                    }
+                }
+            } else {
+                self.drive.forget(&[peer]);
+                position
+            };
+            // An adopted holder with a pre-cutover native release mark also
+            // needs that mark's original authorization prepared. Do not publish
+            // a holder whose atomic key obligation could not yet be established.
+            if policy.initial.get(&peer) == Some(&membership) {
+                if let Some((generation, iteration)) = self.drive.floor_mark(&peer) {
+                    let mark = Position {
+                        generation,
+                        iteration: if start.generation == generation {
+                            iteration.max(start.iteration)
+                        } else {
+                            iteration
+                        },
+                    };
+                    if mark < policy.introduced {
+                        let restored = {
+                            let snapshot = store.snapshot()?;
+                            let view = governance::View::pinned(
+                                &snapshot, sek, &self.room, self.root, self.now,
+                            )?;
+                            !view.validated_member_removals(&peer)?.is_empty()
+                        };
+                        match floor_index::authorized_floor_progress(
+                            store,
+                            sek,
+                            &self.room,
+                            self.root,
+                            self.now,
+                            &(self.me, peer, self.epoch, generation),
+                            membership,
+                            restored,
+                            true,
+                        )? {
+                            floor_index::Step::Done(_) => {}
+                            floor_index::Step::Unfinished => {
+                                self.policy_preparing = true;
+                                continue;
+                            }
+                            floor_index::Step::Missing => {
+                                self.policy_missing = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            policy.initial.remove(&peer);
+            policy.holders.insert(peer, Grant { membership, start });
+            policy.denials.remove(&peer);
+            self.policy_removals.push(ControlSlot::Denial {
+                author: self.me,
+                recipient: peer,
+            });
+            changed = true;
+        }
+        if policy.holders.len() > AUTHORS_HARD_LIMIT {
+            return Err(Error::SizeLimitExceeded("private Session holders"));
+        }
+        if changed {
+            policy.revision = policy
+                .revision
+                .checked_add(1)
+                .ok_or(Error::SizeLimitExceeded("private Session policy revision"))?;
+            policy.author_membership = author_membership;
+            policy.effective = if policy.effective.generation != position.generation {
+                Position {
+                    generation: position.generation,
+                    iteration: 0,
+                }
+            } else {
+                position
+            };
+            // A membership change can remove and re-admit a recipient in this same
+            // decision. It receives the new state, never a same-revision denial.
+            for (peer, membership) in denied {
+                if policy.holders.contains_key(&peer) {
+                    continue;
+                }
+                policy.denials.insert(peer, (membership, policy.revision));
+                let denial = PolicyControl::sign(
+                    signer,
+                    self.room,
+                    self.epoch,
+                    author_membership,
+                    policy.revision,
+                    PolicyBody::Denial {
+                        recipient: peer,
+                        membership,
+                    },
+                )?;
+                self.policy_controls.push((
+                    ControlSlot::Denial {
+                        author: self.me,
+                        recipient: peer,
+                    },
+                    denial,
+                ));
+            }
+            if policy.denials.len() > AUTHORS_HARD_LIMIT {
+                return Err(Error::SizeLimitExceeded("private Session denials"));
+            }
+            let state = PolicyControl::sign(
+                signer,
+                self.room,
+                self.epoch,
+                author_membership,
+                policy.revision,
+                PolicyBody::State {
+                    introduced: policy.introduced,
+                    effective: policy.effective,
+                    holders: policy.holders.clone(),
+                },
+            )?;
+            self.policy_controls.insert(
+                0,
+                (
+                    ControlSlot::Current {
+                        author: self.me,
+                        recipient: self.me,
+                    },
+                    state,
+                ),
+            );
+            self.policy_dirty = true;
+        }
+        let retired: Vec<_> = self
+            .drive
+            .owed
+            .iter()
+            .filter(|((peer, generation), owed)| {
+                policy.holders.get(peer) != Some(&owed.intent.grant)
+                    || *generation != position.generation && !owed.sealed
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for (peer, generation) in retired {
+            self.drive.owed.remove(&(peer, generation));
+            self.policy_removals.push(ControlSlot::Delivery {
+                author: self.me,
+                recipient: peer,
+                generation,
+            });
+            self.policy_dirty = true;
+        }
+        let eligible: BTreeSet<_> = policy
+            .holders
+            .keys()
+            .filter(|peer| **peer != self.me)
+            .copied()
+            .collect();
+        let owed = self.drive.take_owed(&self.members, &eligible);
+        for peer in owed {
+            let Some((generation, _)) = self.drive.floor_mark(&peer) else {
+                continue;
+            };
+            if self.drive.owed.contains_key(&(peer, generation)) {
+                continue;
+            }
+            let grant = policy.holders[&peer];
+            if grant.start.generation == generation {
+                self.drive
+                    .restrict_mark(&peer, generation, grant.start.iteration);
+            }
+            let (_, iteration) = self
+                .drive
+                .floor_mark(&peer)
+                .ok_or(Error::MalformedAtRest("Drive delivery mark missing"))?;
+            let mark = Position {
+                generation,
+                iteration,
+            };
+            // Initial adoption may retain an old native mark in the live chain.
+            // Its key is not released merely because the new start covers it.
+            if mark < policy.introduced {
+                let restored = {
+                    let snapshot = store.snapshot()?;
+                    let view =
+                        governance::View::pinned(&snapshot, sek, &self.room, self.root, self.now)?;
+                    !view.validated_member_removals(&peer)?.is_empty()
+                };
+                match floor_index::authorized_floor_progress(
+                    store,
+                    sek,
+                    &self.room,
+                    self.root,
+                    self.now,
+                    &(self.me, peer, self.epoch, generation),
+                    grant.membership,
+                    restored,
+                    true,
+                )? {
+                    floor_index::Step::Done(Some((membership, from, _)))
+                        if membership == grant.membership && iteration >= from => {}
+                    floor_index::Step::Done(_) => {
+                        // No native authority for the old mark: release only the
+                        // current position, never an old key on the new start alone.
+                        self.drive.forget(&[peer]);
+                        let one = BTreeSet::from([peer]);
+                        self.drive.take_owed(&self.members, &one);
+                    }
+                    floor_index::Step::Unfinished => {
+                        self.policy_preparing = true;
+                        continue;
+                    }
+                    floor_index::Step::Missing => {
+                        self.policy_missing = true;
+                        continue;
+                    }
+                }
+            }
+            let (generation, iteration) = self
+                .drive
+                .floor_mark(&peer)
+                .ok_or(Error::MalformedAtRest("Drive delivery mark missing"))?;
+            let mark = Position {
+                generation,
+                iteration,
+            };
+            if mark < grant.start {
+                return Err(Error::MalformedAtRest("Drive delivery before grant"));
+            }
+            if self.drive.owed.len() >= crate::node::drive::MAX_DRIVE_DELIVERY_INTENTS {
+                return Err(Error::SizeLimitExceeded("Drive delivery intents"));
+            }
+            if !self.drive.releases.contains_key(&mark) {
+                let (skdm, _) = self.drive.release_for(signer, &peer)?;
+                self.drive.releases.insert(mark, skdm.to_wire());
+            }
+            self.drive.owed.insert(
+                (peer, generation),
+                OwedDelivery {
+                    intent: DeliveryIntent {
+                        revision: policy.revision,
+                        grant,
+                        mark,
+                    },
+                    sealed: false,
+                },
+            );
+            self.policy_dirty = true;
+        }
+        self.retain_owed_releases();
+        self.drive.policy = Some(policy);
+        Ok(())
+    }
+
+    fn retire_empty_deliveries(&mut self, store: &Store, sek: &Sek, live: u64) -> Result<()> {
+        let generations: BTreeSet<_> = self
+            .drive
+            .owed
+            .iter()
+            .filter(|((_, generation), owed)| *generation != live && owed.sealed)
+            .map(|((_, generation), _)| *generation)
+            .collect();
+        if generations.is_empty() {
+            return Ok(());
+        }
+        let snapshot = store.snapshot()?;
+        let mut empty = BTreeSet::new();
+        for generation in generations {
+            if matches!(
+                private_index::author_generation_empty(
+                    &snapshot, sek, &self.room, &self.me, self.epoch, generation,
+                )?,
+                private_index::AuthorIndex::Ready(true)
+            ) {
+                empty.insert(generation);
+            }
+        }
+        let retired: Vec<_> = self
+            .drive
+            .owed
+            .keys()
+            .filter(|(_, generation)| empty.contains(generation))
+            .copied()
+            .collect();
+        for (peer, generation) in retired {
+            self.drive.owed.remove(&(peer, generation));
+            self.policy_removals.push(ControlSlot::Delivery {
+                author: self.me,
+                recipient: peer,
+                generation,
+            });
+            self.policy_dirty = true;
+        }
+        self.retain_owed_releases();
+        Ok(())
+    }
+
+    fn retain_owed_releases(&mut self) {
+        let needed: BTreeSet<_> = self
+            .drive
+            .owed
+            .values()
+            .map(|owed| owed.intent.mark)
+            .collect();
+        self.drive.releases.retain(|mark, _| needed.contains(mark));
+    }
+
+    fn intent_current(&self, member: &Digest32, intent: DeliveryIntent) -> bool {
+        self.holders.contains(member)
+            && self.members.contains(member)
+            && self.memberships.get(member) == Some(&intent.grant.membership)
+            && self.drive.policy.as_ref().is_some_and(|policy| {
+                policy.epoch == self.epoch
+                    && policy.holders.get(member) == Some(&intent.grant)
+                    && policy.revision >= intent.revision
+            })
+            && self
+                .drive
+                .owed
+                .get(&(*member, intent.mark.generation))
+                .is_some_and(|owed| owed.intent == intent)
+    }
+
+    fn acknowledge_private(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        member: Digest32,
+        intent: DeliveryIntent,
+    ) -> Result<()> {
+        if !self.intent_current(&member, intent) {
+            return Ok(());
+        }
+        let snapshot = store.snapshot()?;
+        let view = governance::View::pinned(&snapshot, sek, &self.room, self.root, self.now)?;
+        if view.is_member_removed(&member)? || view.is_member_removed(&self.me)? {
+            return Ok(());
+        }
+        drop(view);
+        drop(snapshot);
+        self.drive.owed.remove(&(member, intent.mark.generation));
+        self.retain_owed_releases();
+        self.drive.note_delivered(member, intent.mark.generation);
+        self.policy_removals.push(ControlSlot::Delivery {
+            author: self.me,
+            recipient: member,
+            generation: intent.mark.generation,
+        });
+        self.persist_drive(store, sek)
+    }
+
+    fn retire_unopenable(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        member: Digest32,
+        intent: DeliveryIntent,
+        delivery: Digest32,
+    ) -> Result<bool> {
+        if !self.intent_current(&member, intent) {
+            return Err(Error::StreamRefused(
+                "private Drive delivery report changed",
+            ));
+        }
+        let slot = ControlSlot::Delivery {
+            author: self.me,
+            recipient: member,
+            generation: intent.mark.generation,
+        };
+        let saved = private_controls::read(&store.snapshot()?, sek, &self.room, slot)?.ok_or(
+            Error::StreamRefused("private Drive delivery report changed"),
+        )?;
+        if saved.control.hash() != delivery {
+            return Err(Error::StreamRefused(
+                "private Drive delivery report changed",
+            ));
+        }
+        if self
+            .drive
+            .chain
+            .as_ref()
+            .is_some_and(|chain| chain.chain_id() == intent.mark.generation)
+        {
+            return Ok(false);
+        }
+        self.drive.owed.remove(&(member, intent.mark.generation));
+        self.retain_owed_releases();
+        self.policy_removals.push(slot);
+        self.persist_drive_expected(store, sek, Some((slot, delivery)))?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_private_package(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        signer: &dyn RootSigner,
+        package: crate::node::keypackage::KeyPackage,
+        intent: DeliveryIntent,
+        offer: super::private_policy::VerifiedOffer,
+        refetch_unopenable: Option<Digest32>,
+    ) -> Result<SessionSaved> {
+        if !self.intent_current(&package.recipient, intent) {
+            return Err(Error::StreamRefused("private Drive delivery grant changed"));
+        }
+        let original = private_controls::read(
+            &store.snapshot()?,
+            sek,
+            &self.room,
+            ControlSlot::Delivery {
+                author: self.me,
+                recipient: package.recipient,
+                generation: intent.mark.generation,
+            },
+        )?;
+        if let Some(saved) = &original {
+            if saved.control.revision != intent.revision
+                || !matches!(&saved.control.body, PolicyBody::Delivery { grant, mark, .. }
+                    if *grant == intent.grant && *mark == intent.mark)
+            {
+                return Err(Error::MalformedAtRest("Drive delivery original intent"));
+            }
+        }
+        match refetch_unopenable {
+            None => {
+                if original.is_some() {
+                    return Ok(SessionSaved::PrivatePackage);
+                }
+            }
+            Some(reported)
+                if original
+                    .as_ref()
+                    .is_some_and(|saved| saved.control.hash() == reported) => {}
+            Some(_) => {
+                return Err(Error::StreamRefused(
+                    "private Drive delivery report changed",
+                ))
+            }
+        }
+        if offer.room() != self.room
+            || offer.epoch() != self.epoch
+            || offer.author() != self.me
+            || offer.recipient() != package.recipient
+        {
+            return Err(Error::StreamRefused("private Drive delivery offer binding"));
+        }
+        offer.fresh_at(self.now)?;
+        let initial = package.initial_message()?;
+        if initial.one_time_prekey_id != Some(offer.otp_id())
+            || initial.signed_prekey_id != offer.bundle().signed_prekey.prekey_id
+        {
+            return Err(Error::StreamRefused("private Drive delivery offer key"));
+        }
+        // A superseded native origin is not recreated to reseal an old delivery.
+        // An already sealed original above remains retryable without its secret.
+        if !self.drive.releases.contains_key(&intent.mark) {
+            return Err(Error::StreamRefused(
+                "private Drive delivery key is retired",
+            ));
+        }
+        if !self.drive.owed[&(package.recipient, intent.mark.generation)].sealed
+            && self.drive.owed.values().filter(|owed| owed.sealed).count()
+                >= crate::node::drive::MAX_SEALED_DRIVE_DELIVERIES
+        {
+            return Err(Error::StreamRefused(
+                "private Drive delivery storage is full",
+            ));
+        }
+        let control = PolicyControl::sign(
+            signer,
+            self.room,
+            self.epoch,
+            self.memberships
+                .get(&self.me)
+                .copied()
+                .ok_or(Error::MalformedAtRest("Drive author membership"))?,
+            intent.revision,
+            PolicyBody::Delivery {
+                recipient: package.recipient,
+                grant: intent.grant,
+                mark: intent.mark,
+                package,
+            },
+        )?;
+        self.drive
+            .owed
+            .get_mut(&(offer.recipient(), intent.mark.generation))
+            .ok_or(Error::MalformedAtRest("Drive delivery intent missing"))?
+            .sealed = true;
+        let state = self.drive.to_state();
+        let segment = seal_segment(sek, SegmentKind::KeyMaterial, SEG_DRIVE, &state)?;
+        let mut batch = store.batch()?;
+        governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
+        self.check_trust_in(&batch)?;
+        let slot = ControlSlot::Delivery {
+            author: self.me,
+            recipient: offer.recipient(),
+            generation: intent.mark.generation,
+        };
+        let current = private_controls::read_in(&batch, sek, &self.room, slot)?;
+        match refetch_unopenable {
+            None => {
+                if current.is_some() {
+                    return Ok(SessionSaved::PrivatePackage);
+                }
+            }
+            Some(reported)
+                if current
+                    .as_ref()
+                    .is_some_and(|saved| saved.control.hash() == reported) => {}
+            Some(_) => {
+                return Err(Error::StreamRefused(
+                    "private Drive delivery report changed",
+                ))
+            }
+        }
+        offer.fresh_at(self.now.max(crate::transport::quic::unix_now_ms()))?;
+        private_controls::queue(
+            &mut batch,
+            sek,
+            &self.room,
+            slot,
+            &control,
+            refetch_unopenable.is_some(),
+        )?;
+        private_controls::queue_spent_offer(&mut batch, sek, &self.room, &offer, control.hash())?;
+        batch.put_segment(&self.room, SegmentKind::KeyMaterial, SEG_DRIVE, &segment)?;
+        receiver_overlay::wrote_drive(&mut batch, sek, &self.room, self.receiver_version)?;
+        batch.commit()?;
+        self.committed_drive = Some(state);
+        self.committed_change_unsaid = Some(self.drive.change_unsaid);
+        Ok(SessionSaved::PrivatePackage)
     }
 
     fn boundary(&self, store: &Store, sek: &Sek) -> Result<crate::node::api::HistoryCursor> {
@@ -1176,7 +1934,8 @@ impl PendingSession {
         {
             self.begin_drive(store, sek)?;
         }
-        self.ensure_floors(store, sek, signer)?;
+        self.reconcile_policy(store, sek, signer)?;
+        self.persist_policy_if_changed(store, sek)?;
         #[cfg(feature = "authority-candidate")]
         if !crate::node::sessions::is_record(&content.body)
             && !crate::node::drive::is_key_changed(&content.session_id)
@@ -1216,7 +1975,18 @@ impl PendingSession {
             .as_ref()
             .ok_or(Error::Profile("drive key missing"))?;
         let header = &first.record.message.header;
-        if (header.epoch, header.chain_id) == (current.epoch(), current.chain_id())
+        let opening_position = Position {
+            generation: header.chain_id,
+            iteration: header.iteration,
+        };
+        let covers_current_grants = self.drive.policy.as_ref().is_some_and(|policy| {
+            policy
+                .holders
+                .values()
+                .all(|grant| opening_position >= grant.start)
+        });
+        if ((header.epoch, header.chain_id) == (current.epoch(), current.chain_id())
+            && covers_current_grants)
             || self.expired(store, sek, &first)?
         {
             return Ok(());
@@ -1390,6 +2160,7 @@ impl PendingSession {
         let drive = seal_segment(sek, SegmentKind::KeyMaterial, SEG_DRIVE, &state)?;
 
         governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
+        self.check_trust_in(&batch)?;
         // Unchanged ruled durability; inbox receipt, record, index and advanced ratchet are atomic.
         batch.ruled();
         if let Some(old) = old {
@@ -1397,6 +2168,7 @@ impl PendingSession {
         }
         batch.put_segment(&self.room, SegmentKind::PrivateSession, id, &segment)?;
         batch.put_segment(&self.room, SegmentKind::KeyMaterial, SEG_DRIVE, &drive)?;
+        self.queue_drive_continuity(&mut batch)?;
         private_index::put(&mut batch, sek, &self.room, id, &saved)?;
         #[cfg(feature = "authority-candidate")]
         super::super::session_projection::current_view::authored(
@@ -1413,6 +2185,7 @@ impl PendingSession {
             completion.queue(&mut batch)?;
         }
         batch.commit()?;
+        self.drive_continuity_committed();
         self.drive.change_unsaid = Some(false);
         self.committed_drive = Some(state);
         self.committed_change_unsaid = Some(Some(false));
@@ -1453,6 +2226,13 @@ impl PendingSession {
                     .to_be_bytes(),
             );
         }
+        hash.update(
+            self.drive
+                .policy
+                .as_ref()
+                .map_or(0, |policy| policy.revision)
+                .to_be_bytes(),
+        );
         hash.update(
             floor_index::author(
                 Transaction::Snapshot(&store.snapshot()?),
@@ -1523,6 +2303,25 @@ impl PendingSession {
         drop(view);
         drop(snapshot);
         let membership = self.memberships.get(peer).copied().unwrap_or(0);
+        if let Some(policy) = &self.drive.policy {
+            let position = Position {
+                generation: h.chain_id,
+                iteration: h.iteration,
+            };
+            if h.author_id != self.me
+                || h.epoch != policy.epoch
+                || policy.effective.generation < position.generation
+                || policy
+                    .holders
+                    .get(peer)
+                    .is_none_or(|grant| grant.membership != membership || position < grant.start)
+            {
+                return Ok(false);
+            }
+            if position >= policy.introduced {
+                return Ok(true);
+            }
+        }
         let Some((old, iteration, _)) = floor_index::authorized_floor_progress(
             store,
             sek,
@@ -1591,7 +2390,56 @@ impl PendingSession {
                         break;
                     }
                 }
-                if all {
+                // Backfill held active metadata into the private directory once.
+                // A volume rotation must not restart all parts indefinitely;
+                // a genuinely new grant still fails the per-record test above.
+                #[cfg(feature = "authority-candidate")]
+                let current_ready = if all {
+                    use super::super::session_projection::current_view;
+                    use vox_agentcomms::envelope::{Envelope, SESSION};
+                    let snapshot = store.snapshot()?;
+                    if Envelope::parse(body).is_ok_and(|env| env.kind == SESSION)
+                        && current_view::active_session(
+                            &snapshot, sek, &self.room, &self.me, session,
+                        )?
+                    {
+                        let introduced = self
+                            .drive
+                            .policy
+                            .as_ref()
+                            .ok_or(Error::MalformedAtRest("current Session policy missing"))?
+                            .introduced;
+                        let header = &saved.record.message.header;
+                        let part_private = header.epoch == self.epoch
+                            && (Position {
+                                generation: header.chain_id,
+                                iteration: header.iteration,
+                            }) >= introduced;
+                        let selected_private = match current_view::opening(
+                            &snapshot, sek, &self.room, &self.me, session,
+                        )? {
+                            Some(opening) => {
+                                let first = opening.record(opening.id)?;
+                                let header = &first.record.message.header;
+                                header.epoch == self.epoch
+                                    && (Position {
+                                        generation: header.chain_id,
+                                        iteration: header.iteration,
+                                    }) >= introduced
+                                    && !self.expired(store, sek, &first)?
+                            }
+                            None => false,
+                        };
+                        part_private && selected_private
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(feature = "authority-candidate"))]
+                let current_ready = true;
+                if all && current_ready {
                     return Ok(());
                 }
             }

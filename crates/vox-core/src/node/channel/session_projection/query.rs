@@ -20,7 +20,6 @@ use super::storage::{Read, Tree};
 
 const CHANGED: &str = crate::node::ipc::SESSIONS_CHANGED;
 const REFRESHING: &str = "the room is refreshing saved Sessions; retry";
-const CANNOT_READ: &str = "this node cannot read that Session";
 const PAGE_ROWS: usize = 64;
 const TEXT_BYTES: usize = 32 * 1024;
 
@@ -60,7 +59,7 @@ pub(crate) struct Revision {
     incarnation: Arc<std::sync::atomic::AtomicU64>,
     /// The inputs the published fold was built from; `None` before any fold has published.
     published: Option<(u64, u64, u64)>,
-    /// The known and the refreshing drive authors, as one hash ([`drive_basis`]).
+    /// The known, refreshing and metadata-visible Drive authors, bound into one hash.
     drive: Digest32,
     member: Option<Digest32>,
     refreshing: Vec<Digest32>,
@@ -68,9 +67,9 @@ pub(crate) struct Revision {
 }
 
 impl Revision {
-    /// The authors whose Session control effects are not yet current here, sorted. Their
-    /// Sessions are not in this answer; each is named so the caller can say it is fetching
-    /// them now (ADR-036 H-1), never dropped silently.
+    /// The authors whose Session control effects are not yet current here, sorted. A known
+    /// authorized author's last metadata may remain listed while its content is fetching
+    /// (ADR-056 D-4); callers must not treat that row as current content.
     pub fn refreshing(&self) -> &[Digest32] {
         &self.refreshing
     }
@@ -198,8 +197,8 @@ pub(crate) enum Query {
         node: Digest32,
         id: String,
     },
-    /// Select a whole id without walking other Sessions. Every listed member participates
-    /// in ambiguity; only the unique readable member's metadata may be returned.
+    /// Select a whole id without walking other Sessions. Only currently visible authors
+    /// participate in ambiguity; hidden identifiers are indistinguishable from unknown ones.
     SelectExact {
         node: Option<Digest32>,
         id: String,
@@ -258,22 +257,6 @@ pub(crate) enum Reply {
 pub(crate) enum Failure {
     Storage(Error),
     Request(&'static str),
-}
-impl Failure {
-    pub(crate) fn projection_pending(&self) -> bool {
-        matches!(
-            self,
-            Self::Request(REFRESHING)
-                | Self::Storage(Error::StreamRefused(super::super::history::CHANGED))
-        )
-    }
-
-    pub(crate) fn into_error(self) -> Error {
-        match self {
-            Self::Storage(error) => error,
-            Self::Request(reason) => Error::AppRefused(reason.into()),
-        }
-    }
 }
 impl From<Error> for Failure {
     fn from(e: Error) -> Self {
@@ -352,6 +335,26 @@ fn live_descriptor(read: &Read<'_>, id: u64) -> Result<Option<Descriptor>> {
         }
     }
     Ok(Some(row))
+}
+
+/// Resolve a locator only through an authorized author's index before reading its descriptor.
+/// A guessed opening from a hidden author has the same result as an unknown opening.
+fn visible_opening(
+    read: &Read<'_>,
+    opening: &Digest32,
+    authors: &[Digest32],
+) -> Result<Option<u64>> {
+    let Some(id) = read.find(Tree::OpeningHash, &hash_key(opening))? else {
+        return Ok(None);
+    };
+    for author in authors {
+        let mut key = hash_key(author);
+        key[32..40].copy_from_slice(&id.to_be_bytes());
+        if read.find(Tree::AuthorOpenings, &key)? == Some(id) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 fn next(
@@ -455,6 +458,26 @@ impl ChannelState {
             if author == me {
                 continue;
             }
+            if let Some(policy) = super::private_controls::read(
+                view.snapshot(),
+                &self.sek,
+                &self.channel_id,
+                super::private_controls::Slot::Current {
+                    author,
+                    recipient: me,
+                },
+            )? {
+                let author_removed = self.is_member_removed_in(view.read_index(), &author)?;
+                if !author_removed
+                    && policy.control.current_holder(&me, |peer| {
+                        (self.is_member(peer) && !self.has_left(peer))
+                            .then(|| self.admission(peer).0)
+                    })
+                {
+                    known.insert(author);
+                }
+                continue;
+            }
             if !self.current_session_control_ready_in(view.read_index(), &author)? {
                 refreshing.insert(author);
                 continue;
@@ -476,6 +499,30 @@ impl ChannelState {
         ))
     }
 
+    /// Metadata visibility retains only a positive current or last-decided Drive answer.
+    /// Unknown facts never grant visibility; a known withdrawal wins during refresh.
+    fn visible_session_authors<'a>(
+        &self,
+        view: &super::super::entry_store::RenderView<'_>,
+        authors: &'a [Digest32],
+        refreshing: &[Digest32],
+    ) -> Result<std::borrow::Cow<'a, [Digest32]>> {
+        let member = |author: &Digest32| self.is_member(author) && !self.has_left(author);
+        let mut visible = std::borrow::Cow::Borrowed(authors);
+        for author in refreshing {
+            if member(author) && self.drive_kept_in(view, author)? == Some(true) {
+                visible.to_mut().push(*author);
+            }
+        }
+        if authors.iter().any(|author| !member(author)) {
+            visible.to_mut().retain(member);
+        }
+        if let std::borrow::Cow::Owned(visible) = &mut visible {
+            visible.sort_unstable();
+        }
+        Ok(visible)
+    }
+
     /// Whether this node drives `author`'s Sessions by the control facts committed here; none
     /// while those facts are refreshing. For an author whose newer controls have not arrived,
     /// it is the answer last decided, which a listing shows (ADR-056 D-4): never an unknown
@@ -485,6 +532,24 @@ impl ChannelState {
         view: &super::super::entry_store::RenderView<'_>,
         author: &Digest32,
     ) -> Result<Option<bool>> {
+        let me = self.me();
+        if let Some(policy) = super::private_controls::read(
+            view.snapshot(),
+            &self.sek,
+            &self.channel_id,
+            super::private_controls::Slot::Current {
+                author: *author,
+                recipient: me,
+            },
+        )? {
+            let removed = self.is_member_removed_in(view.read_index(), author)?
+                || self.is_member_removed_in(view.read_index(), &me)?;
+            let holder = !removed
+                && policy.control.current_holder(&me, |peer| {
+                    (self.is_member(peer) && !self.has_left(peer)).then(|| self.admission(peer).0)
+                });
+            return Ok(Some(holder));
+        }
         let announced = self.floor_author(view.transaction(), author)?.announced;
         let newest = match announced {
             Some(generation) => Some(generation),
@@ -565,6 +630,10 @@ impl ChannelState {
         // upgrade ending each change what a listing can show (ADR-037 R4): wake every client.
         let (known, refreshing) = self.drive_from_known_view(view)?;
         h.update(drive_basis(&known, &refreshing));
+        h.update(drive_basis(
+            &self.visible_session_authors(view, &known, &refreshing)?,
+            &[],
+        ));
         h.update([u8::from(read.as_ref().is_some_and(|r| r.header.ready))]);
         h.update([u8::from(self.needs_session_upgrade())]);
         Ok(h.finalize().into())
@@ -682,6 +751,7 @@ impl ChannelState {
         now: u64,
     ) -> Answer<Reply> {
         let (authors, refreshing) = self.drive_from_known_view(view)?;
+        let visible = self.visible_session_authors(view, &authors, &refreshing)?;
         let me = self.me();
         let read = Read::existing(view.snapshot(), &self.sek, &self.channel_id)?
             .map(|read| read.with_sources(self, view, now));
@@ -726,6 +796,7 @@ impl ChannelState {
                 hash.update(publication.to_be_bytes());
             }
             hash.update(drive_basis(&authors, &refreshing));
+            hash.update(drive_basis(&visible, &[]));
             hash.update([u8::from(read.as_ref().is_some_and(|r| r.header.ready))]);
             hash.update([u8::from(self.needs_session_upgrade())]);
             hash.update(self.effective_retention().to_be_bytes());
@@ -740,7 +811,10 @@ impl ChannelState {
         let revision = Revision {
             incarnation: self.gen.clone(),
             published,
-            drive: drive_basis(&authors, &refreshing),
+            drive: sha256_concat(&[
+                &drive_basis(&authors, &refreshing),
+                &drive_basis(&visible, &[]),
+            ]),
             member: None,
             refreshing: refreshing.clone(),
             provisional,
@@ -763,12 +837,23 @@ impl ChannelState {
             }
             Ok(())
         };
-        // Whether this node may read `node`'s Sessions. An author whose control effects
-        // are refreshing is neither readable nor unreadable yet: that is said as such.
-        let readable = |node: &Digest32| -> Answer<()> {
-            if authors.contains(node) {
-                Ok(())
-            } else if refreshing.contains(node) {
+        // A held author's refreshing permission is waiting, not a negative answer (D-4).
+        // This is author-scoped and identical for every id, before any hidden lookup.
+        let target = match &query {
+            Query::HasOpen { node }
+            | Query::Lookup { node, .. }
+            | Query::Exact { node, .. }
+            | Query::Opening { node, .. }
+            | Query::SelectExact {
+                node: Some(node), ..
+            } => Some(node),
+            _ => None,
+        };
+        if let Some(node) = target {
+            if self.is_member(node)
+                && refreshing.contains(node)
+                && self.drive_kept_in(view, node)? != Some(false)
+            {
                 #[cfg(feature = "authority-candidate")]
                 if view.read_index().has_current_witness(node)?
                     && view
@@ -776,18 +861,36 @@ impl ChannelState {
                         .current_session_sources(node, super::super::current::wall())?
                         .is_none()
                 {
-                    // A cut cannot establish this author's changed permission
-                    // history yet. It is not bounded local projection work:
-                    // fail closed now instead of the IPC's 30-second retry.
+                    // Missing verified permission history is not bounded projection work.
                     return Err(Failure::Request(
                         "Session access is waiting for verified permission history; answer at the originating computer",
                     ));
                 }
-                Err(Failure::Request(REFRESHING))
-            } else {
-                Err(Failure::Request(CANNOT_READ))
+                return Err(Failure::Request(REFRESHING));
             }
-        };
+        }
+        // Authorize before any identifier lookup. Neither a retained descriptor nor a
+        // provisional fold may distinguish a hidden id from an unknown id.
+        match &query {
+            Query::HasOpen { node } if !visible.contains(node) => {
+                return Ok(Reply::HasOpen(false));
+            }
+            Query::Lookup { node, .. } if !visible.contains(node) => {
+                return Ok(Reply::Lookup(None));
+            }
+            Query::Exact { node, .. }
+            | Query::Opening { node, .. }
+            | Query::SelectExact {
+                node: Some(node), ..
+            } if !visible.contains(node) => {
+                return Ok(Reply::Page {
+                    rows: Vec::new(),
+                    more: false,
+                    revision,
+                });
+            }
+            _ => {}
+        }
         // A provisional fold proves no absence: a Session it does not hold may be among
         // the unfolded inputs, and "none" would let an idempotent opening post twice.
         let proven = |found: bool| -> Answer<()> {
@@ -848,13 +951,10 @@ impl ChannelState {
                     })
                 }
                 Query::HasOpen { node } if node == me => Ok(Reply::HasOpen(false)),
-                Query::HasOpen { node }
-                | Query::Exact { node, .. }
-                | Query::Lookup { node, .. }
-                | Query::Opening { node, .. } => {
-                    readable(&node)?;
-                    Err(Failure::Request(REFRESHING))
-                }
+                Query::HasOpen { .. }
+                | Query::Exact { .. }
+                | Query::Lookup { .. }
+                | Query::Opening { .. } => Err(Failure::Request(REFRESHING)),
                 Query::Summary { .. } | Query::Text { .. } | Query::Validate { .. } => {
                     Err(Failure::Request(CHANGED))
                 }
@@ -868,9 +968,8 @@ impl ChannelState {
                 revision: previous,
             } => {
                 still(&previous)?;
-                let descriptor_id = read
-                    .find(Tree::OpeningHash, &hash_key(&opening))?
-                    .ok_or(Failure::Request(CHANGED))?;
+                let descriptor_id =
+                    visible_opening(&read, &opening, &authors)?.ok_or(Failure::Request(CHANGED))?;
                 let row =
                     live_descriptor(&read, descriptor_id)?.ok_or(Failure::Request(CHANGED))?;
                 if !authors.contains(&row.node) {
@@ -1038,8 +1137,7 @@ impl ChannelState {
                 let mut cursor = match before {
                     None => None,
                     Some(cursor) => {
-                        let id = read
-                            .find(Tree::OpeningHash, &hash_key(&cursor.opening))?
+                        let id = visible_opening(&read, &cursor.opening, &authors)?
                             .ok_or(Failure::Request(CHANGED))?;
                         let row = live_descriptor(&read, id)?.ok_or(Failure::Request(CHANGED))?;
                         let time = if cursor.ended {
@@ -1111,9 +1209,6 @@ impl ChannelState {
                 // This node's own Sessions are its own durable facts (ADR-037 R5): they
                 // are answered while other authors' controls refresh, and a provisional
                 // fold does not turn its own "none" into a retry.
-                if node != me {
-                    readable(&node)?;
-                }
                 let open = next(&read, &[node], 0, true, &mut retired_remaining)?.is_some();
                 if node != me {
                     proven(open)?;
@@ -1169,50 +1264,18 @@ impl ChannelState {
                 if let Some(previous) = &previous {
                     check(previous)?;
                 }
-                // Every member's Sessions are listed, those this node cannot open among
-                // them: a member without drive sees a Session's entry and is offered no
-                // driving action on it (ADR-029 CL-3), and `can_drive` says which. Listing
-                // only the authors whose drive key this node holds made a Session vanish
-                // from the list the moment its node took drive back, instead of saying
-                // `can_drive: false`; the walk stays one sealed path per member per row.
-                let listed: Vec<Digest32> = self
-                    .authors
-                    .keys()
-                    .copied()
-                    .filter(|member| {
-                        !self.has_left(member) && (!open_only || authors.contains(member))
-                    })
-                    .collect();
+                // Current per-author permission also gates retained and legacy descriptors.
+                // Known-authorized waiting rows stay visible; withdrawal hides them immediately.
                 let mut cursor = match after {
                     None => 0,
                     Some(hash) => {
-                        let id = read
-                            .find(Tree::OpeningHash, &hash_key(&hash))?
-                            .ok_or(Failure::Request("cursor not among this room's Sessions"))?;
-                        if !listed.contains(
-                            &live_descriptor(&read, id)?
-                                .ok_or(Failure::Request(CHANGED))?
-                                .node,
-                        ) {
-                            return Err(Failure::Request(CHANGED));
-                        }
-                        id
+                        visible_opening(&read, &hash, &visible)?.ok_or(Failure::Request(CHANGED))?
                     }
                 };
-                // An author whose newer controls have not arrived is shown as last decided:
-                // a member who keeps drive is not shown losing it for that moment. This node
-                // holds a key of each such author, so one it cannot decide yet stays drivable.
-                let mut drivable: std::collections::BTreeSet<Digest32> =
-                    authors.iter().copied().collect();
-                for author in &refreshing {
-                    if self.drive_kept_in(view, author)?.unwrap_or(true) {
-                        drivable.insert(*author);
-                    }
-                }
                 let mut rows = Vec::new();
                 let mut bytes = 0u64;
                 let mut candidate =
-                    next(&read, &listed, cursor, open_only, &mut retired_remaining)?;
+                    next(&read, &visible, cursor, open_only, &mut retired_remaining)?;
                 while let Some((id, row)) = candidate {
                     let cost = 256u64
                         .saturating_add(row.name.map_or(0, |f| f.bytes))
@@ -1230,9 +1293,8 @@ impl ChannelState {
                     }
                     bytes = bytes.saturating_add(cost);
                     cursor = id;
-                    let can_drive = drivable.contains(&row.node);
-                    rows.push(Row::new(row, can_drive));
-                    candidate = next(&read, &listed, cursor, open_only, &mut retired_remaining)?;
+                    rows.push(Row::new(row, true));
+                    candidate = next(&read, &visible, cursor, open_only, &mut retired_remaining)?;
                 }
                 Ok(Reply::Page {
                     rows,
@@ -1246,23 +1308,20 @@ impl ChannelState {
                 revision: previous,
             } => {
                 still(&previous)?;
-                let id = read
-                    .find(Tree::OpeningHash, &hash_key(&opening))?
-                    .ok_or(Failure::Request(CHANGED))?;
+                let id =
+                    visible_opening(&read, &opening, &visible)?.ok_or(Failure::Request(CHANGED))?;
                 let row = live_descriptor(&read, id)?.ok_or(Failure::Request(CHANGED))?;
-                if !self.authors.contains_key(&row.node)
-                    || self.has_left(&row.node)
-                    || row.ended.map(|end| end.position.hash) != ended
-                {
+                if !visible.contains(&row.node) || row.ended.map(|end| end.position.hash) != ended {
                     return Err(Failure::Request(CHANGED));
                 }
                 Ok(Reply::Valid)
             }
             Query::SelectExact { node, id } => {
                 let mut selected = None;
-                for member in self.authors.keys().filter(|member| {
-                    !self.has_left(member) && node.is_none_or(|node| node == **member)
-                }) {
+                for member in visible
+                    .iter()
+                    .filter(|member| node.is_none_or(|node| node == **member))
+                {
                     let group =
                         sha256_concat(&[b"vox/session-projection/id/v1", member, id.as_bytes()]);
                     let Some(row_id) = read.find(Tree::Groups, &hash_key(&group))? else {
@@ -1279,9 +1338,6 @@ impl ChannelState {
                     }
                     selected = Some(row);
                 }
-                if let Some(row) = &selected {
-                    readable(&row.node)?;
-                }
                 // A miss may still be a prefix or name. Preserve the page's uncertainty
                 // instead of proving absence before that existing search has run.
                 Ok(Reply::Page {
@@ -1294,7 +1350,6 @@ impl ChannelState {
                 })
             }
             Query::Exact { node, id } => {
-                readable(&node)?;
                 let group = sha256_concat(&[b"vox/session-projection/id/v1", &node, id.as_bytes()]);
                 let row = read
                     .find(Tree::Groups, &hash_key(&group))?
@@ -1310,9 +1365,7 @@ impl ChannelState {
                 })
             }
             Query::Opening { node, opening } => {
-                readable(&node)?;
-                let row = read
-                    .find(Tree::OpeningHash, &hash_key(&opening))?
+                let row = visible_opening(&read, &opening, &[node])?
                     .map(|id| descriptor(&read, id))
                     .transpose()?;
                 let row = match row {
@@ -1329,7 +1382,6 @@ impl ChannelState {
                 })
             }
             Query::Lookup { node, id } => {
-                readable(&node)?;
                 let group = sha256_concat(&[b"vox/session-projection/id/v1", &node, id.as_bytes()]);
                 let row = read
                     .find(Tree::Groups, &hash_key(&group))?
@@ -1348,14 +1400,13 @@ impl ChannelState {
                 revision: previous,
             } => {
                 still(&previous)?;
-                let id = read
-                    .find(Tree::OpeningHash, &hash_key(&opening))?
-                    .ok_or(Failure::Request(CHANGED))?;
+                let id =
+                    visible_opening(&read, &opening, &visible)?.ok_or(Failure::Request(CHANGED))?;
                 let row = descriptor(&read, id)?;
                 if !read.retained(row.opening)? {
                     return Err(Failure::Request(CHANGED));
                 }
-                if !self.authors.contains_key(&row.node) || self.has_left(&row.node) {
+                if !visible.contains(&row.node) {
                     return Err(Failure::Request(CHANGED));
                 }
                 let field = match field {

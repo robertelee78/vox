@@ -2697,7 +2697,7 @@ fn can_drive_becomes(
 ///    rooms and of S9 (`vox room list`, `vox room read`, `vox room sessions --json`, `vox room
 ///    session --details`) is exactly what each showed before: the entry that says the key
 ///    changed is in no row, Session, message or list, and `keeper`, which may take that entry
-///    before the new key reaches it, is not told an earlier scope of the room is unavailable.
+///    before the new key reaches it, is not told "Older Session history not fully recovered".
 ///    Only the donor position in "Room Sessions are following from donor boundary N" may move:
 ///    the entry is one more record in `claude-a`'s feed.
 /// 4. S9 then calls a tool: `keeper` reads that call; `person` does not.
@@ -2723,8 +2723,8 @@ fn can_drive_becomes(
 /// not released to a member that keeps drive (arm 4: its node promised the key by the author's
 /// floor still says `can_drive`, but reads nothing S9 writes afterwards); the key change posted as
 /// a room message rather than an entry no Session has (arm 3, "showed in a room or a Session");
-/// a record taken before its key counted as a skipped interval (arm 3, `keeper` told "An earlier
-/// room Session scope is unavailable"); any waiting key-package, from any author, keeping a
+/// a record taken before its key counted as a skipped interval (arm 3, `keeper` told "Older
+/// Session history not fully recovered"); any waiting key-package, from any author, keeping a
 /// member's drive (arm 5); a listing page torn by the move not asked again
 /// (`VOX_MUTANT_D56_LISTING_NOT_REASKED`, arm 6).
 #[test]
@@ -2883,16 +2883,22 @@ fn drive_given_on_an_idle_session_is_held_at_once_and_taken_back_at_once() {
         "PRODUCT: {KEEPER} keeps drive from {AGENT}, yet within 15 s it did not read the call S9 \
          made after {PERSON} lost drive: {kept}"
     );
-    // A member that lost drive is refused the Session itself (ADR-029 CL-3; #956, #1089; the
-    // ruling of 17c3962a6), so nothing S9 wrote afterwards can reach it this way.
+    // Withdrawal hides the Session itself (ADR-059 FP-7), including its retained descriptor.
     let (ok, seen) = drive(&w, &second, S9, &[]);
+    let unknown = "unknown-session-withdrawal-control";
+    let (unknown_ok, unknown_seen) = drive(&w, &second, unknown, &[]);
     println!("[proof] (4) person's view of S9 after the call (ok {ok}):\n{seen}");
     assert!(
-        !ok && seen.contains("this node cannot read that Session")
+        !ok && !unknown_ok
+            && unknown_seen.contains("no Session in this room is named")
             && !seen.contains("after-drive-was-taken"),
-        "PRODUCT: {PERSON} no longer has drive from {AGENT}, yet `vox room session` was not \
-         refused with `this node cannot read that Session`, or it showed the call S9 made after \
-         drive was taken back:\n{seen}"
+        "PRODUCT: withdrawn Session and unknown id must both be unknown, without later content: \
+         hidden {seen}; unknown {unknown_seen}"
+    );
+    assert_eq!(
+        seen.replace(S9, "<session>"),
+        unknown_seen.replace(unknown, "<session>"),
+        "PRODUCT: withdrawn Session existence differs from its unknown-id control"
     );
 
     // ---- (5) a package waiting from another author keeps nothing of S9 ----

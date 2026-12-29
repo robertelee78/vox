@@ -761,16 +761,6 @@ fn render_channel(frame: &mut Frame, area: Rect, vm: &ViewModel, ui: &mut UiStat
                         text: format!("{} ended", x.label),
                     });
                 }
-                if !x.can_drive {
-                    notices.push(NoticeView {
-                        timestamp: u64::MAX,
-                        after: None,
-                        text: format!(
-                            "Only members {} trusts with drive see inside this Session.",
-                            x.node_alias
-                        ),
-                    });
-                }
             }
             let shown = session.map_or_else(
                 || " — a Session this room no longer lists".to_owned(),
@@ -847,21 +837,24 @@ fn render_channel(frame: &mut Frame, area: Rect, vm: &ViewModel, ui: &mut UiStat
             || vox_core::node::api::SessionGapStatus::UnknownCoverage.note(),
             vox_core::node::api::SessionGapStatus::note,
         );
-        if let Some((action, selector)) =
-            status.and_then(vox_core::node::api::SessionGapStatus::action)
+        for (action, selector) in status
+            .into_iter()
+            .flat_map(vox_core::node::api::SessionGapStatus::actions)
         {
             words.push_str(&format!(
                 "\n:{action} · saved selector {}",
                 vox_core::node::api::session_gap_selector(selector)
             ));
         }
-        let height = ((words.chars().count() as u16 / area.width.max(1)) + 2)
-            .min(area.height.saturating_sub(1));
+        let banner = Paragraph::new(words).wrap(Wrap { trim: false });
+        let height = banner
+            .line_count(area.width)
+            .min(usize::from(area.height.saturating_sub(1))) as u16;
         let split = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(height), Constraint::Min(1)])
             .split(area);
-        frame.render_widget(Paragraph::new(words).wrap(Wrap { trim: false }), split[0]);
+        frame.render_widget(banner, split[0]);
         split[1]
     } else {
         area

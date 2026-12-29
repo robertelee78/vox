@@ -11,6 +11,8 @@
 //!   7 days, the previous retained one cadence so sessions in flight still open),
 //! - the **one-time prekey pool**, refilled when it drops below its low-water mark
 //!   and consumed once per inbound session, never reused.
+//! - a separately provisioned, author-bound **private one-time pool**, using the
+//!   same native keys and retention rules but never public publication state.
 //!
 //! ## Where identity-level key material lives at rest (new ground for ADR-010)
 //! ADR-010 defines two homes: the per-channel SEK store (per-channel material) and
@@ -106,9 +108,22 @@ pub const PREKEY_RING_SEK_INFO: &[u8] = b"vox/prekey-ring-sek/v2";
 /// The ring's segment id within its pseudo-channel (one segment, latest-wins).
 pub const SEG_PREKEY_RING: u64 = 1;
 
-/// At-rest encoding version of the ring: 3, which adds the retired one-time prekeys (ADR-030
-/// P-1); every time in it in milliseconds.
-const RING_VERSION: u64 = 3;
+/// At-rest version with a separate, author-bound private one-time pool.
+const RING_VERSION: u64 = 4;
+
+/// Rings with no private provisioning retain the existing version-3 encoding.
+const RING_VERSION_PUBLIC_ONLY: u64 = 3;
+
+/// Private OTP IDs occupy the high half of the native, root-signed ID space.
+/// A legacy public ring already using that space remains usable, but cannot
+/// provision private offers.
+pub const PRIVATE_ONE_TIME_PREKEY_START: u64 = 1 << 63;
+
+/// Whether an ID belongs to the private namespace in a privately provisioned ring.
+#[must_use]
+pub const fn is_private_one_time_id(id: u64) -> bool {
+    id >= PRIVATE_ONE_TIME_PREKEY_START
+}
 
 /// The ring's version 2: no retired one-time prekeys. Still read (see [`PrekeyRing::decode`]).
 const RING_VERSION_NO_RETIRED: u64 = 2;
@@ -241,6 +256,93 @@ struct RetiredOneTime {
     retired_at: u64,
 }
 
+/// The same native OTP lifecycle, isolated from public publication and diagnostics.
+/// Assignments follow their key into the consumed/retired sets, never another author.
+struct PrivatePrekeys {
+    pool: OneTimePrekeyPool,
+    consumed: Vec<ConsumedOneTime>,
+    retired: Vec<RetiredOneTime>,
+    authors: std::collections::BTreeMap<u64, Digest32>,
+    /// In-memory persistence obligation; cleared only by a successful durable save.
+    dirty: std::sync::atomic::AtomicBool,
+}
+
+impl PrivatePrekeys {
+    fn new() -> Self {
+        Self {
+            pool: OneTimePrekeyPool::new(PRIVATE_ONE_TIME_PREKEY_START),
+            consumed: Vec::new(),
+            retired: Vec::new(),
+            authors: std::collections::BTreeMap::new(),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.pool.next_id() > PRIVATE_ONE_TIME_PREKEY_START
+    }
+
+    fn expire(&mut self, now_ms: u64) -> Maintenance {
+        let out = expire_one_time(
+            &mut self.pool,
+            &mut self.consumed,
+            &mut self.retired,
+            now_ms,
+            true,
+        );
+        self.prune_authors();
+        if out.changed() {
+            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        out
+    }
+
+    fn refill(&mut self, signer: &dyn RootSigner, now_ms: u64) -> Result<usize> {
+        let (low_water, target) = one_time_pool();
+        let available = self
+            .pool
+            .iter()
+            .filter(|p| !self.authors.contains_key(&p.public().prekey_id))
+            .count();
+        if available > low_water || self.pool.len() >= target {
+            return Ok(0);
+        }
+        let need = target - self.pool.len();
+        if self.pool.next_id().checked_add(need as u64).is_none() {
+            return Err(Error::MalformedBundle(
+                "one-time prekey namespace exhausted",
+            ));
+        }
+        let next_id = self.pool.next_id();
+        let added = self.pool.add(signer, need, now_ms);
+        // Native generation advances the allocator before its fallible keygen/sign.
+        // Preserve the obligation even if only that counter changed before failure.
+        if self.pool.next_id() != next_id {
+            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        added?;
+        Ok(need)
+    }
+
+    fn prune_authors(&mut self) {
+        let before = self.authors.len();
+        self.authors.retain(|id, _| {
+            self.pool.iter().any(|p| p.public().prekey_id == *id)
+                || self
+                    .consumed
+                    .iter()
+                    .any(|c| c.prekey.public().prekey_id == *id)
+                || self
+                    .retired
+                    .iter()
+                    .any(|r| r.prekey.public().prekey_id == *id)
+        });
+        if self.authors.len() != before {
+            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// The identity's key-agreement keys. Not `Clone` (see the module docs); every
 /// component zeroizes its secrets on drop.
 pub struct PrekeyRing {
@@ -249,6 +351,7 @@ pub struct PrekeyRing {
     previous: Option<SignedPrekey>,
     next_signed_prekey_id: u64,
     pool: OneTimePrekeyPool,
+    private: PrivatePrekeys,
     /// Recently consumed one-time prekeys, oldest first.
     consumed: Vec<ConsumedOneTime>,
     /// One-time prekeys retired unused, in their grace, oldest first (ADR-030 P-1).
@@ -325,6 +428,7 @@ impl PrekeyRing {
             previous: None,
             next_signed_prekey_id: 2,
             pool,
+            private: PrivatePrekeys::new(),
             consumed: Vec::new(),
             retired: Vec::new(),
             retired_used: std::sync::atomic::AtomicU64::new(0),
@@ -338,8 +442,15 @@ impl PrekeyRing {
     /// the current signed prekey, and the next one-time prekey if the pool is
     /// non-empty (depletion falls back to the signed prekey, never to no prekey).
     pub fn bundle(&self, root: &CompositePublicKey) -> Result<PrekeyBundlePublic> {
-        let otp = self.pool.first();
-        let bundle = PrekeyBundlePublic {
+        Ok(self.bundle_with_one_time(root, self.pool.first()))
+    }
+
+    fn bundle_with_one_time(
+        &self,
+        root: &CompositePublicKey,
+        otp: Option<&OneTimePrekey>,
+    ) -> PrekeyBundlePublic {
+        PrekeyBundlePublic {
             root_pub: root.to_bytes(),
             identity_dh_key: self.identity_dh.public().clone(),
             identity_dh_key_sig: self.identity_dh.signature().to_bytes(),
@@ -347,8 +458,224 @@ impl PrekeyRing {
             signed_prekey_sig: self.current.signature().to_bytes(),
             one_time_prekey: otp.map(|o| o.public().clone()),
             one_time_prekey_sig: otp.map(|o| o.signature().to_bytes()),
-        };
-        Ok(bundle)
+        }
+    }
+
+    /// Prepare or get a private offer for an authenticated remote author.
+    ///
+    /// Initial provisioning belongs to permission/authenticated-relationship setup,
+    /// not Session activity. The latest unconsumed, unretired assignment is returned
+    /// again; after consume/retirement, a fresh assignment is allocated.
+    /// For explicit refetch, use [`Self::refetch_private_bundle_for`].
+    /// No signed-only fallback is issued. All active assignments share the native
+    /// bounded pool target; a full assigned pool returns [`Error::PrekeyPoolEmpty`].
+    /// After the operation, including `Err`, [`save`] iff
+    /// [`Self::private_needs_save`] before releasing any offer or failure result:
+    /// expiry or partial native generation may precede failure. This never
+    /// rotates the shared signed prekey.
+    pub fn private_bundle_for(
+        &mut self,
+        signer: &dyn RootSigner,
+        author: Digest32,
+        now_ms: u64,
+    ) -> Result<PrekeyBundlePublic> {
+        self.prepare_private_bundle(signer, author, now_ms, false)
+    }
+
+    /// Explicitly refetch a fresh private OTP, even if the old delivery never
+    /// arrived. The author's prior active offer is retired with native one-hour
+    /// in-flight grace; previously retired offers keep their original timestamps.
+    /// An author has at most one active assignment, and no key is reassigned.
+    /// Afterwards, including on `Err`, [`save`] iff [`Self::private_needs_save`]
+    /// before releasing the offer or failure result. An identical original
+    /// delivery retry retains its original bytes and must not call this method.
+    pub fn refetch_private_bundle_for(
+        &mut self,
+        signer: &dyn RootSigner,
+        author: Digest32,
+        now_ms: u64,
+    ) -> Result<PrekeyBundlePublic> {
+        self.prepare_private_bundle(signer, author, now_ms, true)
+    }
+
+    fn prepare_private_bundle(
+        &mut self,
+        signer: &dyn RootSigner,
+        author: Digest32,
+        now_ms: u64,
+        fresh: bool,
+    ) -> Result<PrekeyBundlePublic> {
+        self.check_private_namespace()?;
+        self.maintain_private(signer, now_ms)?;
+        if fresh {
+            let prior = self
+                .private
+                .pool
+                .iter()
+                .find(|p| self.private.authors.get(&p.public().prekey_id) == Some(&author))
+                .map(|p| p.public().prekey_id);
+            if let Some(prekey) = prior.and_then(|id| self.private.pool.take_by_id(id)) {
+                self.private
+                    .dirty
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.private.retired.push(RetiredOneTime {
+                    prekey,
+                    retired_at: now_ms,
+                });
+                self.private.expire(now_ms);
+            }
+        }
+        // Provisioning an initially empty pool is explicit, never Session-driven.
+        // Refill counts unassigned availability, while retaining the total cap.
+        self.private.refill(signer, now_ms)?;
+        let existing = self
+            .private
+            .pool
+            .iter()
+            .filter(|p| !fresh && self.private.authors.get(&p.public().prekey_id) == Some(&author))
+            .max_by_key(|p| p.public().prekey_id);
+        let id = existing
+            .or_else(|| {
+                self.private
+                    .pool
+                    .iter()
+                    .filter(|p| !self.private.authors.contains_key(&p.public().prekey_id))
+                    .min_by_key(|p| p.public().prekey_id)
+            })
+            .map(|p| p.public().prekey_id)
+            .ok_or(Error::PrekeyPoolEmpty)?;
+        if self.private.authors.insert(id, author) != Some(author) {
+            self.private
+                .dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let otp = self
+            .private
+            .pool
+            .iter()
+            .find(|p| p.public().prekey_id == id);
+        Ok(self.bundle_with_one_time(&signer.public_key(), otp))
+    }
+
+    /// Maintain an already provisioned private pool, with the native cadence,
+    /// consumed retention, retired grace and caps. No public OTP, signed prekey,
+    /// public diagnostic counter or public offered tuple is changed.
+    ///
+    /// An unprovisioned private pool stays empty. After calling, even on `Err`,
+    /// [`save`] iff [`Self::private_needs_save`] before emitting a result: expiry
+    /// or partial generation can precede failure. An unchanged idle call creates
+    /// no persistence obligation. No private result marks public publication
+    /// changed. Late maintenance retires at signed creation time plus cadence,
+    /// not observation time, so offline time cannot renew the grace.
+    pub fn maintain_private(
+        &mut self,
+        signer: &dyn RootSigner,
+        now_ms: u64,
+    ) -> Result<Maintenance> {
+        if !self.private.enabled() {
+            return Ok(Maintenance::default());
+        }
+        let mut out = self.private.expire(now_ms);
+        out.one_time_added = self.private.refill(signer, now_ms)?;
+        Ok(out)
+    }
+
+    /// Consume only a private OTP assigned to this authenticated author.
+    /// Wrong-author, public-namespace, expired and unknown IDs all return
+    /// [`OneTimeUse::Unknown`], without consuming another author's key. Reused
+    /// keys keep their original consume time and native downgrade semantics.
+    /// Afterwards, even on `Unknown`, [`save`] iff [`Self::private_needs_save`]
+    /// before emitting a result: expiry may have removed material. A wrong-author
+    /// no-op adds no persistence obligation. Route by the authenticated private
+    /// delivery path, never by the numeric ID alone (legacy public IDs can be high).
+    pub fn use_private_one_time(
+        &mut self,
+        author: &Digest32,
+        prekey_id: u64,
+        now_ms: u64,
+    ) -> OneTimeUse {
+        if !is_private_one_time_id(prekey_id)
+            || self.private.authors.get(&prekey_id) != Some(author)
+        {
+            return OneTimeUse::Unknown;
+        }
+        self.private.expire(now_ms);
+        if self.private.authors.get(&prekey_id) != Some(author) {
+            return OneTimeUse::Unknown;
+        }
+        let used = consume_one_time(
+            &mut self.private.pool,
+            &mut self.private.consumed,
+            &mut self.private.retired,
+            prekey_id,
+            now_ms,
+            None,
+        );
+        if used == OneTimeUse::Fresh {
+            self.private
+                .dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.private.prune_authors();
+        used
+    }
+
+    /// Whether any private mutation remains uncommitted, including one preceding
+    /// `Err` or `Unknown`. Check after every mutating private operation, regardless
+    /// of its result. Only a successful durable [`save`] clears this obligation.
+    /// This is not a public publication/usable-state signal.
+    #[must_use]
+    pub fn private_needs_save(&self) -> bool {
+        self.private
+            .dirty
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Retained private responder material, only for its assigned author and
+    /// original one-hour consume window. Use [`Self::private_signed_prekey_for`] and
+    /// [`Self::identity_dh`] for the shared native PQXDH inputs.
+    #[must_use]
+    pub fn private_consumed_one_time(
+        &self,
+        author: &Digest32,
+        prekey_id: u64,
+        now_ms: u64,
+    ) -> Option<&OneTimePrekey> {
+        if !is_private_one_time_id(prekey_id)
+            || self.private.authors.get(&prekey_id) != Some(author)
+        {
+            return None;
+        }
+        self.private
+            .consumed
+            .iter()
+            .find(|c| {
+                c.prekey.public().prekey_id == prekey_id
+                    && now_ms < c.consumed_at.saturating_add(ONE_TIME_CONSUMED_RETAIN_MS)
+            })
+            .map(|c| &c.prekey)
+    }
+
+    fn check_private_namespace(&self) -> Result<()> {
+        if self.pool.next_id() > PRIVATE_ONE_TIME_PREKEY_START
+            || self
+                .pool
+                .iter()
+                .any(|p| is_private_one_time_id(p.public().prekey_id))
+            || self
+                .consumed
+                .iter()
+                .any(|c| is_private_one_time_id(c.prekey.public().prekey_id))
+            || self
+                .retired
+                .iter()
+                .any(|r| is_private_one_time_id(r.prekey.public().prekey_id))
+        {
+            return Err(Error::MalformedBundle(
+                "legacy public prekeys occupy private namespace",
+            ));
+        }
+        Ok(())
     }
 
     /// The identity DH key (`IK_B`) for the PQXDH responder.
@@ -375,6 +702,19 @@ impl PrekeyRing {
         previous
     }
 
+    /// The same current/previous signed prekey for a private responder, without
+    /// counting private activity in the public `previous_used` diagnostic.
+    #[must_use]
+    pub fn private_signed_prekey_for(&self, prekey_id: u64) -> Option<&SignedPrekey> {
+        if self.current.public().prekey_id == prekey_id {
+            Some(&self.current)
+        } else {
+            self.previous
+                .as_ref()
+                .filter(|p| p.public().prekey_id == prekey_id)
+        }
+    }
+
     /// How many initial messages this process answered with the previous signed prekey.
     #[must_use]
     pub fn previous_used(&self) -> u64 {
@@ -393,35 +733,17 @@ impl PrekeyRing {
     /// [`OneTimeUse::Reused`] the material is available from
     /// [`PrekeyRing::consumed_one_time`]; the caller must [`save`] the ring.
     pub fn use_one_time(&mut self, prekey_id: u64, now_ms: u64) -> OneTimeUse {
-        if let Some(prekey) = self.pool.take_by_id(prekey_id) {
-            self.consumed.push(ConsumedOneTime {
-                prekey,
-                consumed_at: now_ms,
-            });
-            self.enforce_consumed_cap();
-            return OneTimeUse::Fresh;
+        if self.private.enabled() && is_private_one_time_id(prekey_id) {
+            return OneTimeUse::Unknown;
         }
-        // Retired unused, and still in its grace: a delivery in flight when it was retired (ADR-030
-        // P-1). It was never consumed, so this is its first use.
-        if let Some(at) = self
-            .retired
-            .iter()
-            .position(|r| r.prekey.public().prekey_id == prekey_id)
-        {
-            let RetiredOneTime { prekey, .. } = self.retired.remove(at);
-            self.consumed.push(ConsumedOneTime {
-                prekey,
-                consumed_at: now_ms,
-            });
-            self.enforce_consumed_cap();
-            self.retired_used
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return OneTimeUse::Fresh;
-        }
-        if self.consumed_one_time(prekey_id).is_some() {
-            return OneTimeUse::Reused;
-        }
-        OneTimeUse::Unknown
+        consume_one_time(
+            &mut self.pool,
+            &mut self.consumed,
+            &mut self.retired,
+            prekey_id,
+            now_ms,
+            Some(&self.retired_used),
+        )
     }
 
     /// The material for a consumed one-time prekey still inside its retention
@@ -470,16 +792,6 @@ impl PrekeyRing {
         self.pool.iter().map(|o| o.public().created).min()
     }
 
-    /// Drop the oldest consumed entries beyond [`ONE_TIME_CONSUMED_MAX`].
-    fn enforce_consumed_cap(&mut self) -> usize {
-        if self.consumed.len() <= ONE_TIME_CONSUMED_MAX {
-            return 0;
-        }
-        let excess = self.consumed.len() - ONE_TIME_CONSUMED_MAX;
-        self.consumed.drain(..excess);
-        excess
-    }
-
     /// How many one-time prekeys remain.
     #[must_use]
     pub fn one_time_len(&self) -> usize {
@@ -508,53 +820,42 @@ impl PrekeyRing {
             self.rotate_now = false;
             out.rotated = true;
         }
-        // Unused for a whole cadence: retired, never advertised again, its secret kept for the grace
-        // (ADR-030 P-1). Before the refill, so the pool is refilled with fresh ones.
-        let stale: Vec<u64> = self
-            .pool
-            .iter()
-            .filter(|o| now_ms >= o.public().created.saturating_add(SIGNED_PREKEY_CADENCE_MS))
-            .map(|o| o.public().prekey_id)
-            .collect();
-        for id in stale {
-            if let Some(prekey) = self.pool.take_by_id(id) {
-                self.retired.push(RetiredOneTime {
-                    prekey,
-                    retired_at: now_ms,
-                });
-                out.retired += 1;
-            }
-        }
-        out.one_time_added =
-            self.pool
-                .refill_to(signer, one_time_pool().0, one_time_pool().1, now_ms)?;
-        // Grace over: the retired secrets go.
-        let held = self.retired.len();
-        self.retired
-            .retain(|r| now_ms < r.retired_at.saturating_add(ONE_TIME_RETIRED_GRACE_MS));
-        if self.retired.len() > ONE_TIME_RETIRED_MAX {
-            let excess = self.retired.len() - ONE_TIME_RETIRED_MAX;
-            self.retired.drain(..excess);
-        }
-        out.retired_pruned = held - self.retired.len();
-        // Retention elapsed: drop the consumed secrets (forward secrecy restored).
-        let before = self.consumed.len();
-        self.consumed
-            .retain(|c| now_ms < c.consumed_at.saturating_add(ONE_TIME_CONSUMED_RETAIN_MS));
-        out.consumed_pruned = before - self.consumed.len() + self.enforce_consumed_cap();
+        let one_time = maintain_one_time(
+            &mut self.pool,
+            &mut self.consumed,
+            &mut self.retired,
+            signer,
+            now_ms,
+            if self.private.enabled() {
+                PRIVATE_ONE_TIME_PREKEY_START
+            } else {
+                u64::MAX
+            },
+        )?;
+        out.one_time_added = one_time.one_time_added;
+        out.consumed_pruned = one_time.consumed_pruned;
+        out.retired = one_time.retired;
+        out.retired_pruned = one_time.retired_pruned;
         Ok(out)
     }
 
     /// Encode the ring (**secrets included**) for sealing:
     /// `[version, idk, current, previous(0|1), next_signed_prekey_id,
-    ///  pool_next_id, pool, consumed, retired]`, where a signed/one-time prekey is
+    ///  pool_next_id, pool, consumed, retired, private]` (version 4). The final
+    /// private field is omitted in public-only version 3; otherwise it contains
+    /// `[next_id, pool, consumed, retired, [[id, author], ...]]`.
+    /// A signed/one-time prekey is
     /// `[canonical_body, signature, x25519_secret, ml_kem_seed]` and the identity
     /// DH key is `[canonical_body, signature, x25519_secret]`. Reusing the ADR-002
     /// canonical bodies means the at-rest form pins exactly the bytes the root
     /// signature covers.
     fn encode(&self) -> Zeroizing<Vec<u8>> {
         let mut e = Encoder::for_secrets();
-        e.array(9).uint(RING_VERSION);
+        if self.private.enabled() {
+            e.array(10).uint(RING_VERSION);
+        } else {
+            e.array(9).uint(RING_VERSION_PUBLIC_ONLY);
+        }
         // Identity DH key.
         e.array(3)
             .bytes(&self.identity_dh.public().canonical_body())
@@ -590,6 +891,29 @@ impl PrekeyRing {
             encode_one_time_fields(&mut e, &r.prekey);
             e.uint(r.retired_at);
         }
+        if self.private.enabled() {
+            e.array(5).uint(self.private.pool.next_id());
+            e.array(self.private.pool.len());
+            for otp in self.private.pool.iter() {
+                encode_one_time(&mut e, otp);
+            }
+            e.array(self.private.consumed.len());
+            for c in &self.private.consumed {
+                e.array(5);
+                encode_one_time_fields(&mut e, &c.prekey);
+                e.uint(c.consumed_at);
+            }
+            e.array(self.private.retired.len());
+            for r in &self.private.retired {
+                e.array(5);
+                encode_one_time_fields(&mut e, &r.prekey);
+                e.uint(r.retired_at);
+            }
+            e.array(self.private.authors.len());
+            for (id, author) in &self.private.authors {
+                e.array(2).uint(*id).bytes(author);
+            }
+        }
         Zeroizing::new(e.finish())
     }
 
@@ -604,13 +928,18 @@ impl PrekeyRing {
         // so that one is rotated at once instead (the others' are never compared with anything).
         // Versions 1 and 2 hold no retired one-time prekeys (ADR-030 P-1): an empty set, and
         // `load_or_create` saves the ring as version 3 at once.
-        let (seconds, has_retired) = match (d.uint()?, arity) {
-            (RING_VERSION, 9) => (false, true),
-            (RING_VERSION_NO_RETIRED, 8) => (false, false),
-            (RING_VERSION_SECONDS, 8) => (true, false),
-            (RING_VERSION | RING_VERSION_NO_RETIRED | RING_VERSION_SECONDS, _) => {
-                return Err(Error::MalformedAtRest("prekey ring arity"))
-            }
+        let (seconds, has_retired, has_private) = match (d.uint()?, arity) {
+            (RING_VERSION, 10) => (false, true, true),
+            (RING_VERSION_PUBLIC_ONLY, 9) => (false, true, false),
+            (RING_VERSION_NO_RETIRED, 8) => (false, false, false),
+            (RING_VERSION_SECONDS, 8) => (true, false, false),
+            (
+                RING_VERSION
+                | RING_VERSION_PUBLIC_ONLY
+                | RING_VERSION_NO_RETIRED
+                | RING_VERSION_SECONDS,
+                _,
+            ) => return Err(Error::MalformedAtRest("prekey ring arity")),
             _ => return Err(Error::MalformedAtRest("prekey ring version")),
         };
         if d.array()? != 3 {
@@ -681,6 +1010,11 @@ impl PrekeyRing {
                 retired.push(RetiredOneTime { prekey, retired_at });
             }
         }
+        let private = if has_private {
+            decode_private(root, &mut d)?
+        } else {
+            PrivatePrekeys::new()
+        };
         d.finish()?;
         let pool = OneTimePrekeyPool::from_parts(pool_next_id, prekeys)?;
         if next_signed_prekey_id <= current.public().prekey_id {
@@ -703,12 +1037,21 @@ impl PrekeyRing {
                 return Err(Error::MalformedAtRest("prekey ring retired ids"));
             }
         }
+        if has_private
+            && (pool_next_id > PRIVATE_ONE_TIME_PREKEY_START
+                || ids.iter().any(|id| is_private_one_time_id(*id)))
+        {
+            return Err(Error::MalformedAtRest(
+                "prekey ring public/private namespace overlap",
+            ));
+        }
         Ok(Self {
             identity_dh,
             current,
             previous,
             next_signed_prekey_id,
             pool,
+            private,
             consumed,
             retired,
             retired_used: std::sync::atomic::AtomicU64::new(0),
@@ -1086,6 +1429,234 @@ impl RefusedOneTime {
     }
 }
 
+/// The common native consume/retain/cap behavior, with optional public diagnostics.
+fn consume_one_time(
+    pool: &mut OneTimePrekeyPool,
+    consumed: &mut Vec<ConsumedOneTime>,
+    retired: &mut Vec<RetiredOneTime>,
+    prekey_id: u64,
+    now_ms: u64,
+    retired_used: Option<&std::sync::atomic::AtomicU64>,
+) -> OneTimeUse {
+    let prekey = if let Some(prekey) = pool.take_by_id(prekey_id) {
+        Some(prekey)
+    } else if let Some(at) = retired
+        .iter()
+        .position(|r| r.prekey.public().prekey_id == prekey_id)
+    {
+        if let Some(counter) = retired_used {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(retired.remove(at).prekey)
+    } else {
+        None
+    };
+    if let Some(prekey) = prekey {
+        consumed.push(ConsumedOneTime {
+            prekey,
+            consumed_at: now_ms,
+        });
+        enforce_consumed_cap(consumed);
+        return OneTimeUse::Fresh;
+    }
+    if consumed
+        .iter()
+        .any(|c| c.prekey.public().prekey_id == prekey_id)
+    {
+        OneTimeUse::Reused
+    } else {
+        OneTimeUse::Unknown
+    }
+}
+
+fn enforce_consumed_cap(consumed: &mut Vec<ConsumedOneTime>) -> usize {
+    let excess = consumed.len().saturating_sub(ONE_TIME_CONSUMED_MAX);
+    consumed.drain(..excess);
+    excess
+}
+
+/// Native retirement and retention, without generation or signed-key rotation.
+fn expire_one_time(
+    pool: &mut OneTimePrekeyPool,
+    consumed: &mut Vec<ConsumedOneTime>,
+    retired: &mut Vec<RetiredOneTime>,
+    now_ms: u64,
+    private_deadline: bool,
+) -> Maintenance {
+    let mut out = Maintenance::default();
+    let stale: Vec<u64> = pool
+        .iter()
+        .filter(|o| now_ms >= o.public().created.saturating_add(SIGNED_PREKEY_CADENCE_MS))
+        .map(|o| o.public().prekey_id)
+        .collect();
+    for id in stale {
+        if let Some(prekey) = pool.take_by_id(id) {
+            // Public policy remains observation-time retirement. Private offers
+            // cannot acquire a new grace just because the node was offline.
+            let retired_at = if private_deadline {
+                prekey
+                    .public()
+                    .created
+                    .saturating_add(SIGNED_PREKEY_CADENCE_MS)
+            } else {
+                now_ms
+            };
+            retired.push(RetiredOneTime { prekey, retired_at });
+            out.retired += 1;
+        }
+    }
+    let held = retired.len();
+    retired.retain(|r| now_ms < r.retired_at.saturating_add(ONE_TIME_RETIRED_GRACE_MS));
+    let excess = retired.len().saturating_sub(ONE_TIME_RETIRED_MAX);
+    if excess > 0 {
+        if private_deadline {
+            // Native oldest-first cap, including retirement observed out of order.
+            retired.sort_by_key(|r| r.retired_at);
+        }
+        retired.drain(..excess);
+    }
+    out.retired_pruned = held - retired.len();
+    let before = consumed.len();
+    consumed.retain(|c| now_ms < c.consumed_at.saturating_add(ONE_TIME_CONSUMED_RETAIN_MS));
+    out.consumed_pruned = before - consumed.len() + enforce_consumed_cap(consumed);
+    out
+}
+
+fn maintain_one_time(
+    pool: &mut OneTimePrekeyPool,
+    consumed: &mut Vec<ConsumedOneTime>,
+    retired: &mut Vec<RetiredOneTime>,
+    signer: &dyn RootSigner,
+    now_ms: u64,
+    next_id_limit: u64,
+) -> Result<Maintenance> {
+    let mut out = expire_one_time(pool, consumed, retired, now_ms, false);
+    let (low_water, target) = one_time_pool();
+    let need = if pool.len() <= low_water {
+        target.saturating_sub(pool.len())
+    } else {
+        0
+    };
+    if pool
+        .next_id()
+        .checked_add(need as u64)
+        .is_none_or(|next| next > next_id_limit)
+    {
+        return Err(Error::MalformedBundle(
+            "one-time prekey namespace exhausted",
+        ));
+    }
+    out.one_time_added = pool.refill_to(signer, low_water, target, now_ms)?;
+    Ok(out)
+}
+
+fn decode_private(root: &CompositePublicKey, d: &mut Decoder<'_>) -> Result<PrivatePrekeys> {
+    if d.array()? != 5 {
+        return Err(Error::MalformedAtRest("private prekey ring arity"));
+    }
+    let next_id = d.uint()?;
+    if next_id <= PRIVATE_ONE_TIME_PREKEY_START {
+        return Err(Error::MalformedAtRest("private prekey ring next id"));
+    }
+    let count = d.array()?;
+    if count > ONE_TIME_PREKEY_TARGET {
+        return Err(Error::MalformedAtRest("private prekey pool too large"));
+    }
+    let mut prekeys = Vec::with_capacity(count);
+    for _ in 0..count {
+        if d.array()? != 4 {
+            return Err(Error::MalformedAtRest("private prekey arity"));
+        }
+        prekeys.push(decode_one_time(root, d)?);
+    }
+    let count = d.array()?;
+    if count > ONE_TIME_CONSUMED_MAX {
+        return Err(Error::MalformedAtRest("private consumed set too large"));
+    }
+    let mut consumed = Vec::with_capacity(count);
+    for _ in 0..count {
+        if d.array()? != 5 {
+            return Err(Error::MalformedAtRest("private consumed arity"));
+        }
+        consumed.push(ConsumedOneTime {
+            prekey: decode_one_time(root, d)?,
+            consumed_at: d.uint()?,
+        });
+    }
+    let count = d.array()?;
+    if count > ONE_TIME_RETIRED_MAX {
+        return Err(Error::MalformedAtRest("private retired set too large"));
+    }
+    let mut retired = Vec::with_capacity(count);
+    for _ in 0..count {
+        if d.array()? != 5 {
+            return Err(Error::MalformedAtRest("private retired arity"));
+        }
+        retired.push(RetiredOneTime {
+            prekey: decode_one_time(root, d)?,
+            retired_at: d.uint()?,
+        });
+    }
+    let pool = OneTimePrekeyPool::from_parts(next_id, prekeys)?;
+    let mut ids = std::collections::HashSet::new();
+    for prekey in pool
+        .iter()
+        .chain(consumed.iter().map(|c| &c.prekey))
+        .chain(retired.iter().map(|r| &r.prekey))
+    {
+        let id = prekey.public().prekey_id;
+        if !is_private_one_time_id(id) || id >= next_id || !ids.insert(id) {
+            return Err(Error::MalformedAtRest("private prekey ids"));
+        }
+    }
+    let count = d.array()?;
+    if count > ONE_TIME_PREKEY_TARGET + ONE_TIME_CONSUMED_MAX + ONE_TIME_RETIRED_MAX {
+        return Err(Error::MalformedAtRest("private prekey authors too large"));
+    }
+    let mut authors = std::collections::BTreeMap::new();
+    let mut previous_id = None;
+    for _ in 0..count {
+        if d.array()? != 2 {
+            return Err(Error::MalformedAtRest("private prekey author arity"));
+        }
+        let id = d.uint()?;
+        let author = d
+            .bytes()?
+            .try_into()
+            .map_err(|_| Error::MalformedAtRest("private prekey author length"))?;
+        if !ids.contains(&id) || previous_id.is_some_and(|previous| id <= previous) {
+            return Err(Error::MalformedAtRest("private prekey author ids"));
+        }
+        authors.insert(id, author);
+        previous_id = Some(id);
+    }
+    if consumed
+        .iter()
+        .any(|c| !authors.contains_key(&c.prekey.public().prekey_id))
+    {
+        return Err(Error::MalformedAtRest(
+            "private consumed prekey missing author",
+        ));
+    }
+    let mut active_authors = std::collections::HashSet::new();
+    for prekey in pool.iter() {
+        if let Some(author) = authors.get(&prekey.public().prekey_id) {
+            if !active_authors.insert(author) {
+                return Err(Error::MalformedAtRest(
+                    "private author has multiple active offers",
+                ));
+            }
+        }
+    }
+    Ok(PrivatePrekeys {
+        pool,
+        consumed,
+        retired,
+        authors,
+        dirty: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
 fn encode_one_time_fields(e: &mut Encoder, otp: &OneTimePrekey) {
     e.bytes(&otp.public().canonical_body())
         .bytes(&otp.signature().to_bytes())
@@ -1149,8 +1720,20 @@ fn take64(d: &mut Decoder<'_>) -> Result<Zeroizing<[u8; 64]>> {
     Ok(Zeroizing::new(b))
 }
 
-/// Seal and store the ring (latest-wins in its one segment).
+/// Seal and store the ring (latest-wins in its one segment). Clear the private
+/// persistence obligation only after the store's durable transaction succeeds.
 pub fn save(store: &Store, signer: &dyn RootSigner, ring: &PrekeyRing) -> Result<()> {
+    save_checked(store, signer, ring, |_| Ok(()))
+}
+
+/// A private delivery rechecks its retained room/trust/policy authority inside the
+/// same native transaction that consumes its one-time key. Failed guards leave dirty owed.
+pub(crate) fn save_checked(
+    store: &Store,
+    signer: &dyn RootSigner,
+    ring: &PrekeyRing,
+    check: impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
+) -> Result<()> {
     let sek = ring_sek(signer)?;
     let sealed = seal_segment(
         &sek,
@@ -1158,12 +1741,21 @@ pub fn save(store: &Store, signer: &dyn RootSigner, ring: &PrekeyRing) -> Result
         SEG_PREKEY_RING,
         ring.encode().as_ref(),
     )?;
-    store.put_segment(
+    let mut batch = store.batch()?;
+    // One-time consumption must survive a crash even inside a received flow.
+    batch.ruled();
+    check(&batch)?;
+    batch.put_segment(
         &ring_channel(),
         SegmentKind::PrekeyRing,
         SEG_PREKEY_RING,
         &sealed,
-    )
+    )?;
+    batch.commit()?;
+    ring.private
+        .dirty
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 /// Load the stored ring, or `Ok(None)` if this profile has none yet. A ring
@@ -1183,7 +1775,8 @@ pub fn load(store: &Store, signer: &dyn RootSigner) -> Result<Option<PrekeyRing>
 
 /// Load the ring, generating and storing one on first use (from the identity's own
 /// DH secret — see [`PrekeyRing::generate`]), then run
-/// [`PrekeyRing::maintain`] and persist if anything changed. This is the single
+/// [`PrekeyRing::maintain`] and [`PrekeyRing::maintain_private`], persisting changes
+/// (including private expiry before an error). This is the single
 /// entry point the node calls after unlocking. Returns the ring and whether it was
 /// freshly generated.
 pub fn load_or_create(
@@ -1194,10 +1787,13 @@ pub fn load_or_create(
 ) -> Result<(PrekeyRing, bool)> {
     match load(store, signer)? {
         Some(mut ring) => {
-            if ring.maintain(signer, now_ms)?.changed() || ring.older_version {
+            let public = ring.maintain(signer, now_ms)?;
+            let private = ring.maintain_private(signer, now_ms);
+            if public.changed() || ring.private_needs_save() || ring.older_version {
                 save(store, signer, &ring)?;
                 ring.older_version = false;
             }
+            private?;
             Ok((ring, false))
         }
         None => {

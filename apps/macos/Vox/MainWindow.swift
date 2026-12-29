@@ -1258,9 +1258,17 @@ private struct RoomTimelineView: View {
             .accessibilityIdentifier("session-reload-newest")
         }
         if model.showingSession, let action = model.sessionGapActionTitle {
-            Button(action) { Task { await model.actOnSessionGap() } }
+            Button(action) { Task { await model.actOnSessionGap(acknowledge: false) } }
                 .disabled(model.sessionGapWorking)
-                .accessibilityIdentifier("session-gap-action")
+                .accessibilityIdentifier("session-gap-recover")
+        }
+        if model.showingSession && model.sessionGapAcknowledgementAvailable {
+            Button("Acknowledge unresolved older Session history") {
+                Task { await model.actOnSessionGap(acknowledge: true) }
+            }
+            .help("Ends only the recovery obligation; does not recover records, settle receipts or keys, or establish complete older coverage.")
+            .disabled(model.sessionGapWorking)
+            .accessibilityIdentifier("session-gap-acknowledge")
         }
         if !model.showingSession && model.roomReloadNeeded {
             Button("Reload newest messages") {

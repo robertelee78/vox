@@ -1241,6 +1241,7 @@ pub enum FfiSessionGapStatus {
         selector: String,
         reason: String,
     },
+    /// Older coverage is unresolved. Offer eligible per-author recovery and separate acknowledgement.
     Unavailable {
         selector: String,
         reason: String,
@@ -2026,7 +2027,7 @@ pub(crate) async fn session_requests_read(
             .filter(|l| l.request.is_some())
             .map(|l| session_entry(l, &HashMap::new()))
             .collect(),
-        note: r.hidden,
+        note: None,
         gap_revision,
         gap_status,
         older,
@@ -2075,10 +2076,7 @@ pub(crate) async fn session_read_page(
         &known,
     )
     .map_err(failed)?;
-    let note = r
-        .hidden
-        .clone()
-        .or_else(|| (r.state == OPENING_NOT_RECEIVED).then(|| OPENING_NOT_RECEIVED.to_owned()));
+    let note = (r.state == OPENING_NOT_RECEIVED).then(|| OPENING_NOT_RECEIVED.to_owned());
     Ok(FfiSessionRead {
         instance: instance.to_vec(),
         entries: r
@@ -5154,6 +5152,7 @@ impl VoxClient {
     }
 
     /// Explicitly recover or retry the exact saved room Session gap. Never fetches on read.
+    /// An old donor-wide gap recovers eligible per-author history without completing older coverage.
     pub async fn recover_session_gap(
         &self,
         room: String,
@@ -5176,7 +5175,8 @@ impl VoxClient {
         .await
     }
 
-    /// Acknowledge only an unavailable old scope; the daemon retains its audit, not recovery.
+    /// End only an unresolved old scope's recovery obligation, retaining its audit.
+    /// Does not recover records, settle receipts or keys, or establish complete coverage.
     pub async fn acknowledge_session_gap(
         &self,
         room: String,
@@ -7091,7 +7091,7 @@ impl VoxClient {
                         .filter(|line| entries.contains(&line.id))
                         .map(|line| session_entry(line, &HashMap::new()))
                         .collect(),
-                    note: r.hidden,
+                    note: None,
                     gap_revision,
                     gap_status,
                     older: 0,

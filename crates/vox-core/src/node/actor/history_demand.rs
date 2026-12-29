@@ -42,10 +42,9 @@ struct Public {
 #[derive(Clone, Copy)]
 struct PrivateHeld {
     donor: Digest32,
-    grant: Digest32,
-    bounds: Bounds,
     binding: Binding,
     gap: Option<crate::node::channel::session_gap::GapRequest>,
+    scoped: Option<demand::ScopedPrivatePlan>,
 }
 
 /// What a task that saves, restores, resumes or settles public requests found, for the actor.
@@ -453,10 +452,17 @@ pub(crate) fn saved_status(
         demand::Progress::Complete => Phase::Complete,
         demand::Progress::Cancelled => Phase::Cancelled,
     };
+    let phase = if state.private.as_ref().is_some_and(|p| p.scoped.is_none())
+        && !matches!(phase, Phase::Complete | Phase::Cancelled)
+    {
+        Phase::Paused
+    } else {
+        phase
+    };
     Status {
         private_peer: state.private.as_ref().map(|p| p.donor),
-        private_lo: state.private.as_ref().map(|_| state.bounds.lo),
-        private_hi: state.private.as_ref().map(|_| state.bounds.hi),
+        private_lo: state.private.as_ref().filter(|p| p.scoped.is_none()).map(|_| state.bounds.lo),
+        private_hi: state.private.as_ref().filter(|p| p.scoped.is_none()).map(|_| state.bounds.hi),
         room: state.binding.room,
         instance: state.binding.instance,
         request: Some(state.request),
@@ -467,7 +473,7 @@ pub(crate) fn saved_status(
         offset: state
             .private
             .as_ref()
-            .map(|p| p.positions.first().map_or(state.bounds.lo, |v| v.id))
+            .map(|p| if p.scoped.is_some() { 0 } else { p.positions.first().map_or(state.bounds.lo, |v| v.id) })
             .unwrap_or_else(|| {
                 state
                     .body
@@ -482,6 +488,10 @@ pub(crate) fn saved_status(
         },
         detail: if state.reclaiming() {
             "Provisional history cleanup is pending."
+        } else if state.private.as_ref().is_some_and(|p| p.scoped.is_none()) {
+            "Unsupported private history format: original author coordinate unavailable; request remains paused."
+        } else if state.private.is_some() {
+            "This operation covers one bounded author page, not complete private history."
         } else {
             "This operation covers only its selected bounded history interval."
         }
@@ -855,8 +865,12 @@ impl Node {
                 .as_ref()
                 .is_some_and(|owed| owed.local_admitted.is_some())
         {
-            return Ok(status(room, instance, Phase::Busy,
-                "The saved history entry is recovering locally; retry this request when it finishes."));
+            return Ok(status(
+                room,
+                instance,
+                Phase::Busy,
+                "The saved history entry is recovering locally; retry this request when it finishes.",
+            ));
         }
         let cancel_request = if let Action::Cancel { request } = action {
             if self
@@ -1619,6 +1633,28 @@ impl Node {
                 None
             }
             Action::Cancel { request } if held(&request) => {
+                let scoped = self
+                    .history_demand
+                    .public
+                    .get(&request)
+                    .and_then(|public| public.private)
+                    .and_then(|held| held.scoped.map(|scoped| (held, scoped)))
+                    .filter(|(_, scoped)| scoped.legacy_gap.is_some());
+                if let Some((held, scoped)) = scoped {
+                    let serving = Arc::clone(&self.serving);
+                    self.spawn_join_housekeeping(async move {
+                        if let Err(error) = super::private_exchange::finish_gap_recovery(
+                            &serving,
+                            room,
+                            held.binding.epoch,
+                            held.donor,
+                            scoped,
+                            "The author page was stopped; old gap coverage remains unknown.",
+                        ).await {
+                            eprintln!("vox: Session gap recovery metadata could not be finalized; original gap remains unresolved: {error}");
+                        }
+                    });
+                }
                 let Some(public) = self.history_demand.public.get_mut(&request) else {
                     return Some(reply);
                 };
@@ -1914,10 +1950,9 @@ impl Node {
                     let donor = plan.donor;
                     let held = PrivateHeld {
                         donor,
-                        grant: plan.grant,
-                        bounds: saved.bounds,
                         binding: saved.binding,
                         gap: None,
+                        scoped: plan.scoped,
                     };
                     let owed = current
                         .map(|binding| Binding {
@@ -1926,7 +1961,8 @@ impl Node {
                         })
                         .filter(|binding| *binding == saved.binding);
                     match owed {
-                        Some(binding) if !saved.paused => {
+                        Some(binding) if !saved.paused && plan.scoped.is_some()
+                            && guard.scoped_archive_current(&inputs.store, donor, plan.scoped.as_ref().unwrap()).is_ok() => {
                             owe_saved_private(inputs, saved.request, binding, saved.bounds, plan);
                         }
                         _ => {
@@ -1941,10 +1977,14 @@ impl Node {
                             }
                             let mut status = private_status(saved.binding, saved.request, saved.bounds, donor);
                             status.phase = Phase::Paused;
-                            status.detail = "The room or its authorization changed since this private request was saved; resume it to fetch it again.".into();
+                            status.detail = if plan.scoped.is_none() {
+                                "This old request has no author coordinate and remains paused. Start a new scoped author recovery, or cancel it.".into()
+                            } else {
+                                "The room or its authorization changed since this private request was saved; resume it to fetch it again.".into()
+                            };
                             found.push(Found::Saved {
                                 status,
-                                author: donor,
+                                author: plan.scoped.map_or(donor, |scoped| scoped.author),
                                 lo: saved.bounds.lo,
                                 hi: saved.bounds.hi,
                                 epoch: saved.binding.epoch,
@@ -2145,16 +2185,18 @@ impl Node {
                 return;
             }
         };
-        // Intervals already asked of a donor, as (incarnation, grant, through).
-        let asked: Vec<(Digest32, Digest32, u64)> = self
+        let now = self.now_ms().get();
+        let after = self
             .history_demand
             .public
             .values()
-            .filter_map(|p| p.private)
-            .filter(|held| held.binding.room == room && held.donor == donor)
-            .map(|held| (held.bounds.head, held.grant, held.bounds.hi))
-            .collect();
-        let now = self.now_ms().get();
+            .filter(|held| {
+                held.status.room == room
+                    && held.status.instance == instance
+                    && held.private.is_some_and(|private| private.donor == donor)
+            })
+            .max_by_key(|held| held.order)
+            .map(|held| held.author);
         self.public_task(inputs, Some(reply), move |guard, inputs| {
             if donor == inputs.node {
                 return Err("Private history needs another member's computer as its donor.".into());
@@ -2163,36 +2205,28 @@ impl Node {
                 audience: donor,
                 ..public_binding(&guard, inputs, instance, now)?
             };
-            let (boundary, grant) = guard
-                .private_history_scope(&inputs.store, &donor)
+            let scoped = guard
+                .scoped_archive_plan_after(&inputs.store, donor, None, after)
                 .map_err(|e| e.to_string())?;
-            let after = asked
-                .iter()
-                .filter(|(head, held, _)| *head == boundary.incarnation && *held == grant)
-                .map(|(_, _, hi)| *hi)
-                .fold(guard.private_recovery_after(&donor, boundary.incarnation), u64::max);
-            drop(guard);
-            if after >= boundary.after {
-                return Ok((status(room, instance, Phase::Cached, "The currently advertised private interval has been examined; this is not proof of donor completeness."), Vec::new()));
-            }
-            let lo = after + 1;
-            let hi = after.saturating_add(32).min(boundary.after);
             let bounds = Bounds {
-                head: boundary.incarnation,
-                lo,
-                hi,
-                entries: (hi - lo + 1) as usize,
+                head: demand::scoped_head(binding, donor, &scoped),
+                lo: 1,
+                hi: 32,
+                entries: 32,
             };
             let plan = demand::PrivatePlan {
                 donor,
-                grant,
+                grant: binding.grant,
                 inventory_done: false,
                 positions: Vec::new(),
                 gap: None,
+                scoped: Some(scoped),
             };
+            drop(guard);
             let fresh = crate::identity::rng::random_array::<16>().map_err(|e| e.to_string())?;
-            let request = demand::owe_private(&inputs.context, fresh, binding, bounds, plan.clone())
-                .map_err(|e| e.to_string())?;
+            let request =
+                demand::owe_private(&inputs.context, fresh, binding, bounds, plan.clone())
+                    .map_err(|e| e.to_string())?;
             let status = owe_saved_private(inputs, request, binding, bounds, plan);
             Ok((status, Vec::new()))
         });
@@ -2225,22 +2259,21 @@ impl Node {
                 audience: held.donor,
                 ..public_binding(&guard, inputs, instance, now)?
             };
-            let (boundary, grant) = guard
-                .private_history_scope(&inputs.store, &held.donor)
+            if binding != held.binding {
+                return Err("Private history authorization changed; cancel this request.".into());
+            }
+            let saved = demand::public_requests(&inputs.context)
+                .map_err(|e| e.to_string())?
+                .into_iter().find(|saved| saved.request == request)
+                .ok_or("The saved private request is unavailable.")?;
+            let plan = saved.private.ok_or("The saved request is public history.")?;
+            let scoped = plan.scoped.as_ref()
+                .ok_or("This old request has no author coordinate and remains paused. Start a new scoped author recovery, or cancel this request.")?;
+            guard.scoped_archive_current(&inputs.store, held.donor, scoped)
                 .map_err(|e| e.to_string())?;
             drop(guard);
-            if binding != held.binding
-                || grant != held.grant
-                || boundary.incarnation != held.bounds.head
-            {
-                return Err(
-                    "Private history authorization or donor incarnation changed; cancel this request."
-                        .into(),
-                );
-            }
             let saved = demand::resume_public(&inputs.context, request, binding)
                 .map_err(|e| e.to_string())?;
-            let plan = saved.private.ok_or("The saved request is public history.")?;
             let status = owe_saved_private(inputs, request, binding, saved.bounds, plan);
             Ok((status, Vec::new()))
         });
@@ -2284,6 +2317,38 @@ impl Node {
             }
             return;
         }
+        if let Some((held, scoped)) = self
+            .history_demand
+            .public
+            .get(&request)
+            .and_then(|public| public.private)
+            .and_then(|held| held.scoped.map(|scoped| (held, scoped)))
+            .filter(|(_, scoped)| scoped.legacy_gap.is_some())
+        {
+            let serving = Arc::clone(&self.serving);
+            let reason = match &outcome {
+                Ok(()) => format!(
+                    "Author {} page was examined; old gap coverage remains unknown.",
+                    &crate::node::link::b32_encode(&scoped.author)[..12]
+                ),
+                Err(error) => format!(
+                    "Author {} page unavailable: {error}; old gap coverage remains unknown.",
+                    &crate::node::link::b32_encode(&scoped.author)[..12]
+                ),
+            };
+            self.spawn_join_housekeeping(async move {
+                if let Err(error) = super::private_exchange::finish_gap_recovery(
+                    &serving,
+                    held.binding.room,
+                    held.binding.epoch,
+                    held.donor,
+                    scoped,
+                    &reason,
+                ).await {
+                    eprintln!("vox: Session gap recovery metadata could not be finalized; original gap remains unresolved: {error}");
+                }
+            });
+        }
         let Some(public) = self
             .history_demand
             .public
@@ -2296,7 +2361,8 @@ impl Node {
             Ok(()) => {
                 public.status.phase = Phase::Complete;
                 public.status.remaining = 0;
-                public.status.detail = "The selected donor interval was examined. This does not prove complete private history; another interval requires an explicit request.".into();
+                public.status.detail = format!("Author {} page examined; complete private history and any old gap remain unknown.",
+                    &crate::node::link::b32_encode(&public.author)[..12]);
                 demand::Progress::Complete
             }
             Err(reason) => {
@@ -2312,22 +2378,20 @@ impl Node {
         self.settle_public(request, progress, status, None);
     }
 
-    /// A private page a connection's loop fetched goes to the native private admission
-    /// (`PageFlow`, unchanged receive checks): live and automatic pages under the current
-    /// private guard; a saved request's page under the capability it was owed with
-    /// (`PrivateOwed`: its original binding, bounds and fence, published with its debt), while
-    /// that fence stands, whether or not this actor has installed the request yet.
+    /// Admit the fetched scoped page under the original request fence and native authority.
+    /// The connection receives a result only after the native admission completes.
     pub(super) async fn private_loop_page(&mut self, page: stream::private::PrivatePage) {
         use stream::private::Delivered;
         let stream::private::PrivatePage {
             room,
             instance,
             peer,
-            revision,
-            page,
+            serial,
+            ask,
+            wire,
             job,
             charge,
-            archive,
+            archive: (_, owed),
             answer,
         } = page;
         if !self
@@ -2341,56 +2405,14 @@ impl Node {
             return;
         }
         let frontier = Arc::clone(&self.history_frontier);
-        let Some((_, owed)) = archive else {
-            let Some((_, guard)) = self.current_private_context() else {
-                let _ = answer.send(Err("Node locked; the private page was not saved.".into()));
-                return;
-            };
-            let (done, wait) = tokio::sync::oneshot::channel();
-            let now = self.now_ms().get();
-            self.begin_owned_private_live(
-                room, instance, peer, revision, page, now, charge, guard, done,
-            )
-            .await;
-            tokio::spawn(async move {
-                let result = match wait.await {
-                    Ok(Ok(result)) => Ok(Delivered::Live(result)),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err("The private page's admission stopped.".to_owned()),
-                };
-                drop(job);
-                // What follows an admission on the actor: the Session news a person sees.
-                frontier.advanced(room, false, false);
-                let _ = answer.send(result);
-            });
-            return;
-        };
         if owed.room != room || owed.donor != peer || owed.fence.is_retired() {
             let _ = answer.send(Err("The private history request is no longer owed.".into()));
             return;
         }
-        let page = match page {
-            Ok(page) => page,
-            Err(error) => {
-                let _ = answer.send(Err(error.to_string()));
-                return;
-            }
-        };
         let inputs = match self.public_inputs(room) {
             Ok(inputs) => inputs,
             Err(error) => {
                 let _ = answer.send(Err(error));
-                return;
-            }
-        };
-        let nonce = match inputs
-            .store
-            .get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
-                crate::node::trust::TRUST_META_KEY,
-            ) {
-            Ok(nonce) => nonce,
-            Err(error) => {
-                let _ = answer.send(Err(error.to_string()));
                 return;
             }
         };
@@ -2403,27 +2425,19 @@ impl Node {
             fence: owed.fence,
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         };
-        let (done, wait) = tokio::sync::oneshot::channel();
-        self.begin_owned_private_archive(
-            room,
-            instance,
-            owed.bounds,
-            owed.plan,
-            page,
-            nonce,
-            guard,
-            job,
-            charge,
-            done,
-        )
-        .await;
-        tokio::spawn(async move {
-            let result = match wait.await {
-                Ok(Ok(receipt)) => Ok(Delivered::Archive(receipt.bounds, receipt.plan)),
-                Ok(Err(error)) => Err(error),
-                Err(_) => Err("The private page's admission stopped.".to_owned()),
-            };
-            frontier.advanced(room, false, false);
+        let serving = Arc::clone(&self.serving);
+        let bounds = owed.bounds;
+        let plan = owed.plan;
+        self.spawn_join_housekeeping(async move {
+            let result = super::private_exchange::receive_archive(
+                &serving, peer, serial, ask, wire, guard, plan, bounds, job, charge,
+            )
+            .await
+            .map(|(received, plan)| Delivered::Archive(bounds, plan, received))
+            .map_err(|error| error.to_string());
+            if result.is_ok() {
+                frontier.advanced(room, false, false);
+            }
             let _ = answer.send(result);
         });
     }
@@ -2540,7 +2554,7 @@ impl Node {
 }
 
 #[derive(Clone)]
-pub(super) struct PrivateGuard {
+pub(crate) struct PrivateGuard {
     node: Digest32,
     room: Digest32,
     instance: [u8; 16],
@@ -2550,7 +2564,7 @@ pub(super) struct PrivateGuard {
     deadline: tokio::time::Instant,
 }
 impl PrivateGuard {
-    pub(super) fn check(&self, room: &ChannelState, store: &Store) -> Result<(), String> {
+    pub(crate) fn check(&self, room: &ChannelState, store: &Store) -> Result<(), String> {
         if self.fence.is_retired()
             || self.context.cancellation().is_cancelled()
             || tokio::time::Instant::now() >= self.deadline
@@ -2573,11 +2587,7 @@ impl PrivateGuard {
         Ok(())
     }
 
-    pub(super) fn secret(&self) -> Arc<tokio::sync::OwnedRwLockReadGuard<()>> {
-        self.context.secret_work()
-    }
-
-    pub(super) fn check_native(&self, store: &Store, epoch: u64) -> Result<(), String> {
+    pub(crate) fn check_native(&self, store: &Store, epoch: u64) -> Result<(), String> {
         if self.fence.is_retired()
             || self.context.cancellation().is_cancelled()
             || tokio::time::Instant::now() >= self.deadline
@@ -2977,24 +2987,39 @@ fn owe_saved_private(
 ) -> Status {
     let fence = Fence::new();
     let donor = plan.donor;
-    let status = private_status(binding, request, bounds, donor);
+    let mut status = private_status(binding, request, bounds, donor);
+    if let Some(scoped) = plan.scoped {
+        status.detail = if scoped.legacy_gap.is_some() {
+            format!(
+                "Waiting for author {} page (up to {} records); old gap coverage remains unknown.",
+                &crate::node::link::b32_encode(&scoped.author)[..12],
+                bounds.entries
+            )
+        } else {
+            format!(
+                "Waiting for {} to send up to {} older records of author {}.",
+                &crate::node::link::b32_encode(&donor)[..12],
+                bounds.entries,
+                &crate::node::link::b32_encode(&scoped.author)[..12]
+            )
+        };
+    }
     inputs
         .found
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(Found::Saved {
             status: status.clone(),
-            author: donor,
+            author: plan.scoped.map_or(donor, |scoped| scoped.author),
             lo: bounds.lo,
             hi: bounds.hi,
             epoch: binding.epoch,
             fence: Some(Arc::clone(&fence)),
             private: Some(Box::new(PrivateHeld {
                 donor,
-                grant: plan.grant,
-                bounds,
                 binding,
                 gap: plan.gap,
+                scoped: plan.scoped,
             })),
         });
     inputs.frontier.owe_private(
@@ -3014,15 +3039,14 @@ fn owe_saved_private(
 /// What a person reads of a private request being fetched.
 fn private_status(binding: Binding, request: RequestId, bounds: Bounds, donor: Digest32) -> Status {
     let detail = format!(
-        "Waiting for {} to send its private Session positions {} to {}; only that donor serves them.",
+        "Waiting for {} to send a private Session page of up to {} records.",
         &crate::node::link::b32_encode(&donor)[..12],
-        bounds.lo,
-        bounds.hi
+        bounds.entries
     );
     let mut status = status(binding.room, binding.instance, Phase::Pending, &detail);
     status.private_peer = Some(donor);
-    status.private_lo = Some(bounds.lo);
-    status.private_hi = Some(bounds.hi);
+    status.private_lo = None;
+    status.private_hi = None;
     status.request = Some(request);
     status.head = Some(bounds.head);
     status.remaining = bounds.entries;
@@ -3541,32 +3565,52 @@ impl Node {
             self.history_frontier.forgive_archive(selector);
         }
         let now = self.now_ms().get();
+        let serving = Arc::clone(&self.serving);
         self.public_task(inputs, Some(reply), move |mut guard, inputs| {
             let binding = public_binding(&guard, inputs, instance, now)?;
-            let selected = if acknowledge {
-                guard.acknowledge_session_gap(&inputs.store, instance, selector).map(|()| None)
-            } else {
-                guard.begin_session_gap(&inputs.store, instance, selector).map(Some)
-            };
-            // A successful canonical commit queued private Session news. The existing room
-            // wake publishes it; no missing position is attributed to a harness Session.
-            inputs.frontier.private_wake(room);
-            inputs.frontier.advanced(room, false, false);
-            let selected = selected.map_err(|error| error.to_string())?;
-            let Some((bounds, plan)) = selected else {
+            if acknowledge {
+                guard.acknowledge_session_gap(&inputs.store, instance, selector)
+                    .map_err(|error| error.to_string())?;
+                inputs.frontier.private_wake(room);
+                inputs.frontier.advanced(room, false, false);
                 let mut acknowledged = status(room, instance, Phase::Cancelled,
-                    "The unavailable old-scope notice was acknowledged, not recovered. Its audit is retained; prospective following remains separate.");
+                    "The old gap notice was dismissed, not recovered; historical coverage remains unknown.");
                 acknowledged.request = Some(selector);
                 let found = generation.map(|generation| Found::GapEnded(acknowledged.clone(), generation))
                     .into_iter().collect();
-                drop(guard);
                 return Ok((acknowledged, found));
+            }
+            let donor = guard.session_gap_donor(&inputs.store, instance, selector)
+                .map_err(|error| error.to_string())?;
+            let binding = Binding { audience: donor, ..binding };
+            let user_guard = PrivateGuard {
+                node: inputs.node, room, instance, generation: binding.grant,
+                context: Arc::clone(&inputs.context), fence: Arc::clone(&inputs.lifecycle),
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
             };
-            let binding = Binding { audience: plan.donor, ..binding };
-            let status = owe_saved_private(inputs, selector, binding, bounds, plan);
-            // Commit and registration are one serialized activation. A later Resume cannot
-            // publish G2 and then be replaced by this activation's older G1 registration.
             drop(guard);
+            let scoped = tokio::runtime::Handle::current().block_on(
+                super::private_exchange::begin_gap_recovery(
+                    &serving, room, binding.epoch, donor, selector, user_guard,
+                )
+            ).map_err(|error| error.to_string())?;
+            let bounds = Bounds { head: demand::scoped_head(binding, donor, &scoped),
+                lo: 1, hi: 32, entries: 32 };
+            let plan = demand::PrivatePlan { donor, grant: binding.grant,
+                inventory_done: false, positions: Vec::new(), gap: None, scoped: Some(scoped) };
+            let request = crate::identity::rng::random_array::<16>().map_err(|e| e.to_string())?;
+            let request = match demand::owe_private(&inputs.context, request, binding, bounds, plan.clone()) {
+                Ok(request) => request,
+                Err(error) => {
+                    if let Err(metadata_error) = tokio::runtime::Handle::current().block_on(
+                        super::private_exchange::finish_gap_recovery(&serving, room, binding.epoch,
+                            donor, scoped, "The author page could not be saved; old gap coverage remains unknown.")) {
+                        eprintln!("vox: Session gap recovery metadata could not be finalized; original gap remains unresolved: {metadata_error}");
+                    }
+                    return Err(error.to_string());
+                }
+            };
+            let status = owe_saved_private(inputs, request, binding, bounds, plan);
             Ok((status, Vec::new()))
         });
     }

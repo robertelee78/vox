@@ -8629,7 +8629,7 @@ async fn serve_post(
     // room, including an automatic coordination hello. Check before any append or fetch.
     if let Ok(env) = vox_agentcomms::envelope::Envelope::parse(&text) {
         if let Err(reason) =
-            crate::node::sessions::check_working_room(handle.paths(), &env.from, &channel_id)
+            crate::node::public_participant::check_origin(handle.paths(), &channel_id, &env.from)
         {
             return Frame::Error { reason };
         }
@@ -8641,12 +8641,7 @@ async fn serve_post(
     } else {
         text
     };
-    // **The session's name, filled by its node** (ADR-029 MD-2): whatever verb or client
-    // posted, a message from a registered session carries the name its harness gives.
-    let text = crate::node::sessions::fill_name(handle.paths(), &text);
-    // **A post too long says how long, against what, and why** (#549): a post from a
-    // session carries the session's id and name around its words, so words that fit
-    // alone may not fit with them. "That is longer than this field allows" named no field.
+    // Report the complete signed public envelope's size, including its opaque origin.
     let max = crate::node::content::MAX_TEXT_LEN;
     if text.len() > max {
         let from_session = vox_agentcomms::envelope::Envelope::parse(&text)
@@ -8657,7 +8652,7 @@ async fn serve_post(
                  bytes (64 KiB), so it must be {} bytes shorter",
                 text.len(),
                 if from_session {
-                    ", with the id and name of the session posting it"
+                    ", with its public participant identity"
                 } else {
                     ""
                 },

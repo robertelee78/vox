@@ -134,6 +134,9 @@ pub(in crate::node::channel) fn initialize(
             "private initialization is not empty",
         ));
     }
+    let mut index = Write::open(batch, sek, room)?;
+    index.header.private_author_ready = true;
+    index.seal()?;
     Restart {
         complete: true,
         next: 1,
@@ -177,6 +180,513 @@ fn arrival_key(id: u64) -> Key {
     let mut key = [0; 64];
     key[..8].copy_from_slice(&id.to_be_bytes());
     key
+}
+
+/// An original author's signed coordinates, never this carrier's arrival id or counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::node::channel) struct AuthorPosition {
+    pub epoch: u64,
+    pub generation: u64,
+    pub iteration: u64,
+}
+
+/// The locator is local-only. Only `author`, `position` and the original hash may describe a
+/// record on an author-scoped wire; `id` and the descriptor allocator never leave this node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::node::channel) struct AuthorRecord {
+    pub author: Digest32,
+    pub position: AuthorPosition,
+    pub id: u64,
+    pub hash: Digest32,
+}
+
+impl AuthorRecord {
+    fn original(
+        room: &Digest32,
+        id: u64,
+        record: &crate::node::sessionstream::Record,
+        hash: Digest32,
+    ) -> Result<Self> {
+        let channel = if record.uses_private_policy() {
+            crate::node::drive::policy_drive_channel(room)
+        } else {
+            crate::node::drive::drive_channel(room)
+        };
+        if id == 0 || record.room != *room || record.message.header.channel_id != channel {
+            return Err(Error::MalformedAtRest("private author record binding"));
+        }
+        let header = &record.message.header;
+        Ok(Self {
+            author: header.author_id,
+            position: AuthorPosition {
+                epoch: header.epoch,
+                generation: header.chain_id,
+                iteration: header.iteration,
+            },
+            id,
+            hash,
+        })
+    }
+
+    fn bytes(self) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.array(7)
+            .uint(1)
+            .bytes(&self.author)
+            .uint(self.position.epoch)
+            .uint(self.position.generation)
+            .uint(self.position.iteration)
+            .uint(self.id)
+            .bytes(&self.hash);
+        e.finish()
+    }
+
+    fn read(bytes: &[u8]) -> Result<Self> {
+        let mut d = Decoder::new(bytes);
+        if d.array()? != 7 || d.uint()? != 1 {
+            return Err(Error::MalformedAtRest("private author descriptor version"));
+        }
+        let author = d
+            .bytes()?
+            .try_into()
+            .map_err(|_| Error::MalformedAtRest("private author descriptor author"))?;
+        let position = AuthorPosition {
+            epoch: d.uint()?,
+            generation: d.uint()?,
+            iteration: d.uint()?,
+        };
+        let id = d.uint()?;
+        let hash = d
+            .bytes()?
+            .try_into()
+            .map_err(|_| Error::MalformedAtRest("private author descriptor hash"))?;
+        d.finish()?;
+        if id == 0 {
+            return Err(Error::MalformedAtRest("private author descriptor locator"));
+        }
+        Ok(Self {
+            author,
+            position,
+            id,
+            hash,
+        })
+    }
+
+    fn key(self) -> Key {
+        author_position_key(&self.author, self.position)
+    }
+}
+
+fn author_position_key(author: &Digest32, position: AuthorPosition) -> Key {
+    let mut key = hash_key(author);
+    key[32..40].copy_from_slice(&position.epoch.to_be_bytes());
+    key[40..48].copy_from_slice(&position.generation.to_be_bytes());
+    key[48..56].copy_from_slice(&position.iteration.to_be_bytes());
+    key
+}
+
+/// No partial inventory is a negative answer. This readiness is deliberately independent of
+/// the old private/metadata indexes and of room/public-chat readiness.
+pub(in crate::node::channel) enum AuthorIndex<T> {
+    Unready,
+    Ready(T),
+}
+
+pub(in crate::node::channel) enum AuthorPage {
+    /// Ascending signed position, strictly past this author's supplied position.
+    After(AuthorPosition),
+    /// Descending signed position, strictly before this author's supplied position.
+    Before(AuthorPosition),
+}
+
+const AUTHOR_ROWS: usize = 64;
+const AUTHOR_BYTES: usize = 1024 * 1024;
+
+pub(in crate::node::channel) fn author_ready(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+) -> Result<bool> {
+    Ok(Read::existing(snapshot, sek, room)?.is_some_and(|read| read.header.private_author_ready))
+}
+
+fn ready_authors<'a>(
+    snapshot: &'a Snapshot,
+    sek: &'a Sek,
+    room: &'a Digest32,
+) -> Result<Option<Read<'a>>> {
+    Ok(Read::existing(snapshot, sek, room)?.filter(|read| read.header.private_author_ready))
+}
+
+fn author_descriptor(read: &Read<'_>, key: Key, descriptor: u64) -> Result<AuthorRecord> {
+    let record = AuthorRecord::read(&read.descriptor(descriptor)?)?;
+    if record.key() != key {
+        return Err(Error::MalformedAtRest(
+            "private author descriptor coordinates",
+        ));
+    }
+    Ok(record)
+}
+
+/// Authorize the requester under current private policy before selecting ciphertext.
+pub(in crate::node::channel) fn author_latest(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+) -> Result<AuthorIndex<Option<AuthorRecord>>> {
+    let Some(read) = ready_authors(snapshot, sek, room)? else {
+        return Ok(AuthorIndex::Unready);
+    };
+    let Some(descriptor) = read.find(Tree::PrivateAuthors, &hash_key(author))? else {
+        return Ok(AuthorIndex::Ready(None));
+    };
+    let record = AuthorRecord::read(&read.descriptor(descriptor)?)?;
+    if record.author != *author
+        || read.find(Tree::PrivateAuthorRecords, &record.key())? != Some(descriptor)
+    {
+        return Err(Error::MalformedAtRest("private author tip binding"));
+    }
+    Ok(AuthorIndex::Ready(Some(record)))
+}
+
+/// Oldest retained original for one authorized author, using one bounded index seek.
+pub(in crate::node::channel) fn author_oldest(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    epoch: u64,
+) -> Result<AuthorIndex<Option<AuthorRecord>>> {
+    let Some(read) = ready_authors(snapshot, sek, room)? else {
+        return Ok(AuthorIndex::Unready);
+    };
+    let start = author_position_key(
+        author,
+        AuthorPosition {
+            epoch,
+            generation: 0,
+            iteration: 0,
+        },
+    );
+    let first = match read.find(Tree::PrivateAuthorRecords, &start)? {
+        Some(descriptor) => Some((start, descriptor)),
+        None => read.next(Tree::PrivateAuthorRecords, Some(start))?,
+    };
+    let Some((key, descriptor)) = first else {
+        return Ok(AuthorIndex::Ready(None));
+    };
+    if &key[..32] != author || key[32..40] != epoch.to_be_bytes() {
+        return Ok(AuthorIndex::Ready(None));
+    }
+    Ok(AuthorIndex::Ready(Some(author_descriptor(
+        &read, key, descriptor,
+    )?)))
+}
+
+pub(in crate::node::channel) fn author_records(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    page: AuthorPage,
+    limit: usize,
+) -> Result<AuthorIndex<Vec<AuthorRecord>>> {
+    let Some(read) = ready_authors(snapshot, sek, room)? else {
+        return Ok(AuthorIndex::Unready);
+    };
+    let (forward, mut cursor) = match page {
+        AuthorPage::After(position) => (true, author_position_key(author, position)),
+        AuthorPage::Before(position) => (false, author_position_key(author, position)),
+    };
+    let mut out = Vec::with_capacity(limit.min(AUTHOR_ROWS));
+    for _ in 0..limit.min(AUTHOR_ROWS) {
+        let next = if forward {
+            read.next(Tree::PrivateAuthorRecords, Some(cursor))?
+        } else {
+            read.previous(Tree::PrivateAuthorRecords, Some(cursor))?
+        };
+        let Some((key, descriptor)) = next else {
+            break;
+        };
+        if &key[..32] != author {
+            break;
+        }
+        out.push(author_descriptor(&read, key, descriptor)?);
+        cursor = key;
+    }
+    Ok(AuthorIndex::Ready(out))
+}
+
+pub(in crate::node::channel) fn author_exact(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    position: AuthorPosition,
+) -> Result<AuthorIndex<Option<AuthorRecord>>> {
+    let Some(read) = ready_authors(snapshot, sek, room)? else {
+        return Ok(AuthorIndex::Unready);
+    };
+    let key = author_position_key(author, position);
+    let record = read
+        .find(Tree::PrivateAuthorRecords, &key)?
+        .map(|descriptor| author_descriptor(&read, key, descriptor))
+        .transpose()?;
+    Ok(AuthorIndex::Ready(record))
+}
+
+/// Conservative retirement proof, not a decoded/readable-body test. Ready(true) means no
+/// retained original ciphertext remains for this author's exact epoch and generation,
+/// including unread originals. Ready(false) and Unready cannot justify retiring a delivery.
+/// This includes skipped legacy coordinate conflicts: those have separate retention-only
+/// locators, never served as author records. Native expiry removes originals and their
+/// locators atomically; deferred expiry keeps deliveries conservatively rather than turning
+/// a pending sweep into a false absence.
+pub(in crate::node::channel) fn author_generation_empty(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    author: &Digest32,
+    epoch: u64,
+    generation: u64,
+) -> Result<AuthorIndex<bool>> {
+    let Some(read) = ready_authors(snapshot, sek, room)? else {
+        return Ok(AuthorIndex::Unready);
+    };
+    let mut upper = author_position_key(
+        author,
+        AuthorPosition {
+            epoch,
+            generation,
+            iteration: u64::MAX,
+        },
+    );
+    // Every actual coordinate key has an all-zero final suffix. This exclusive upper
+    // bound includes iteration u64::MAX without overflowing generation, epoch or author.
+    upper[56..].fill(0xff);
+    let last = read.previous(Tree::PrivateAuthorRecords, Some(upper))?;
+    if last.is_some_and(|(key, _)| key[..48] == upper[..48]) {
+        return Ok(AuthorIndex::Ready(false));
+    }
+    // Stored ids are nonzero, so this exclusive lower bound includes every conflict.
+    let lower = conflict_key(author, epoch, generation, 0);
+    let conflict = read.next(Tree::Controls, Some(lower))?;
+    Ok(AuthorIndex::Ready(
+        conflict.is_none_or(|(key, _)| key[..56] != lower[..56]),
+    ))
+}
+
+// Controls' original author keys have an all-zero suffix. This disjoint namespace holds
+// one exact locator per skipped primary original, not a control or a selectable author row.
+fn conflict_key(author: &Digest32, epoch: u64, generation: u64, id: u64) -> Key {
+    let mut key = hash_key(author);
+    key[32..40].copy_from_slice(b"pvtcf001");
+    key[40..48].copy_from_slice(&epoch.to_be_bytes());
+    key[48..56].copy_from_slice(&generation.to_be_bytes());
+    key[56..64].copy_from_slice(&id.to_be_bytes());
+    key
+}
+
+fn conflict_in(index: &Write<'_, '_>, record: AuthorRecord) -> Result<Option<u64>> {
+    let key = conflict_key(
+        &record.author,
+        record.position.epoch,
+        record.position.generation,
+        record.id,
+    );
+    let descriptor = index.find(Tree::Controls, &key)?;
+    if let Some(descriptor) = descriptor {
+        if AuthorRecord::read(&index.descriptor(descriptor)?)? != record {
+            return Err(Error::MalformedAtRest("private conflict locator binding"));
+        }
+    }
+    Ok(descriptor)
+}
+
+fn put_conflict(index: &mut Write<'_, '_>, record: AuthorRecord) -> Result<()> {
+    if conflict_in(index, record)?.is_some() {
+        return Ok(());
+    }
+    let descriptor = index.put_descriptor(&record.bytes())?;
+    index.set(
+        Tree::Controls,
+        conflict_key(
+            &record.author,
+            record.position.epoch,
+            record.position.generation,
+            record.id,
+        ),
+        Some(descriptor),
+    )
+}
+
+fn remove_conflict(index: &mut Write<'_, '_>, record: AuthorRecord) -> Result<()> {
+    let Some(descriptor) = conflict_in(index, record)? else {
+        return Ok(());
+    };
+    index.set(
+        Tree::Controls,
+        conflict_key(
+            &record.author,
+            record.position.epoch,
+            record.position.generation,
+            record.id,
+        ),
+        None,
+    )?;
+    index.delete_descriptor(descriptor)
+}
+
+fn put_author(index: &mut Write<'_, '_>, record: AuthorRecord) -> Result<()> {
+    // Upgrading a skipped original after the first expires must not promote it. Only an
+    // explicit native rebuild can reconsider originals that lost their first-coordinate tie.
+    if conflict_in(index, record)?.is_some() {
+        return Ok(());
+    }
+    let key = record.key();
+    let descriptor = match index.find(Tree::PrivateAuthorRecords, &key)? {
+        Some(descriptor) => {
+            let first = AuthorRecord::read(&index.descriptor(descriptor)?)?;
+            if first.key() != key {
+                return Err(Error::MalformedAtRest(
+                    "private author descriptor coordinates",
+                ));
+            }
+            // Legacy admission can retain different signed originals at one coordinate.
+            // Keep the first selectable locator without replacing its original or poisoning
+            // the room. The later original gets only a retention-presence locator so its
+            // ciphertext still prevents premature retirement of a sealed delivery.
+            if first != record {
+                return put_conflict(index, record);
+            }
+            descriptor
+        }
+        None => {
+            let descriptor = index.put_descriptor(&record.bytes())?;
+            index.set(Tree::PrivateAuthorRecords, key, Some(descriptor))?;
+            descriptor
+        }
+    };
+    let author_key = hash_key(&record.author);
+    let latest = index
+        .find(Tree::PrivateAuthors, &author_key)?
+        .map(|id| AuthorRecord::read(&index.descriptor(id)?))
+        .transpose()?;
+    if let Some(latest) = latest {
+        if latest.author != record.author {
+            return Err(Error::MalformedAtRest("private author tip binding"));
+        }
+        if latest.position >= record.position {
+            return Ok(());
+        }
+    }
+    index.set(Tree::PrivateAuthors, author_key, Some(descriptor))
+}
+
+fn remove_author(index: &mut Write<'_, '_>, record: AuthorRecord) -> Result<()> {
+    remove_conflict(index, record)?;
+    let key = record.key();
+    let Some(descriptor) = index.find(Tree::PrivateAuthorRecords, &key)? else {
+        // This original may be unvisited migration work, or an unindexed legacy conflict
+        // whose first original has already expired. Neither owns an author locator.
+        return Ok(());
+    };
+    let first = AuthorRecord::read(&index.descriptor(descriptor)?)?;
+    if first.key() != key {
+        return Err(Error::MalformedAtRest(
+            "private author descriptor coordinates",
+        ));
+    }
+    if first != record {
+        return Ok(());
+    }
+    let author_key = hash_key(&record.author);
+    if index.find(Tree::PrivateAuthors, &author_key)? == Some(descriptor) {
+        let previous = match index.previous(Tree::PrivateAuthorRecords, Some(key))? {
+            Some((key, id)) if key[..32] == record.author => Some(id),
+            _ => None,
+        };
+        index.set(Tree::PrivateAuthors, author_key, previous)?;
+    }
+    index.set(Tree::PrivateAuthorRecords, key, None)?;
+    index.delete_descriptor(descriptor)
+}
+
+/// One native maintenance quantum, never called by a read selector. Its progress and every
+/// derived locator are queued in the caller's Batch; only that Batch's commit publishes them.
+/// It reads at most 64 existing sealed originals and 1 MiB, without opening cached Session
+/// plaintext or modifying the old restart/arrival/receiver state.
+pub(in crate::node::channel) fn advance_author_index(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+) -> Result<bool> {
+    let index = Write::open(batch, sek, room)?;
+    if index.header.private_author_ready {
+        return Ok(true);
+    }
+    let mut after = index.header.private_author_after;
+    drop(index);
+    let mut records = Vec::with_capacity(AUTHOR_ROWS);
+    let mut bytes = 0usize;
+    let mut complete = false;
+    for _ in 0..AUTHOR_ROWS {
+        let Some(id) = batch.segment_id_after(room, SegmentKind::PrivateSession, after)? else {
+            complete = true;
+            break;
+        };
+        let size = batch
+            .segment_stored_bytes(room, SegmentKind::PrivateSession, id)?
+            .ok_or(Error::MalformedAtRest(
+                "private author migration source missing",
+            ))?;
+        if size > AUTHOR_BYTES {
+            return Err(Error::MalformedAtRest(
+                "private author migration source size",
+            ));
+        }
+        if bytes.saturating_add(size) > AUTHOR_BYTES {
+            break;
+        }
+        bytes += size;
+        let segment = batch
+            .get_segment_bounded(
+                room,
+                SegmentKind::PrivateSession,
+                id,
+                2 * crate::node::sessionstream::MAX_RECORD,
+            )?
+            .ok_or(Error::MalformedAtRest(
+                "private author migration source missing",
+            ))?;
+        let plaintext = open_segment(sek, SegmentKind::PrivateSession, id, &segment)?;
+        let mut d = Decoder::new(&plaintext);
+        if !matches!(
+            (d.array()?, d.uint()?),
+            (4, 1) | (7, 2) | (8, 3) | (8, 4) | (9, 5)
+        ) {
+            return Err(Error::MalformedAtRest(
+                "private author migration source version",
+            ));
+        }
+        let original = crate::node::sessionstream::Record::read(d.bytes()?)?;
+        records.push(AuthorRecord::original(
+            room,
+            id,
+            &original,
+            original.hash(),
+        )?);
+        after = Some(id);
+    }
+    let mut index = Write::open(batch, sek, room)?;
+    for record in records {
+        put_author(&mut index, record)?;
+    }
+    index.header.private_author_after = after;
+    index.header.private_author_ready = complete;
+    index.seal()?;
+    Ok(complete)
 }
 
 pub(in crate::node::channel) fn find(
@@ -725,19 +1235,6 @@ fn permission_key(room: &Digest32) -> String {
     key
 }
 
-/// How many times a committed transaction changed a fact per-record private permission reads
-/// besides membership, removal, readiness and the keyring (`raise_permission_generation`):
-/// read with each room publication, it is part of what tells a connection's teller to decide
-/// again what it may tell (`history_stream::pull` tell).
-pub(in crate::node::channel) fn permission_generation(
-    store: &crate::node::store::Store,
-    room: &Digest32,
-) -> Result<u64> {
-    Ok(store
-        .get_meta_prefix::<8>(&permission_key(room))?
-        .map_or(0, u64::from_be_bytes))
-}
-
 fn candidate(saved: &Stored, id: u64) -> Option<Source> {
     let row = saved.row.as_ref()?;
     if !super::locality::candidate(&row.body) {
@@ -819,6 +1316,10 @@ pub(in crate::node::channel) fn put(
             "private Session hash has two locators",
         ));
     }
+    put_author(
+        &mut index,
+        AuthorRecord::original(room, id, &saved.record, hash)?,
+    )?;
     let (tree, key) = age(saved, id);
     index.set(tree, key, Some(id))?;
     index.set(Tree::PrivateHash, hash_key(&hash), Some(id))?;
@@ -911,9 +1412,14 @@ pub(in crate::node::channel) fn remove(
             .ok_or(Error::MalformedAtRest(
                 "Session activity revision exhausted",
             ))?;
+    let hash = saved.record.hash();
+    remove_author(
+        &mut index,
+        AuthorRecord::original(room, id, &saved.record, hash)?,
+    )?;
     let (tree, key) = age(saved, id);
     index.set(tree, key, None)?;
-    index.set(Tree::PrivateHash, hash_key(&saved.record.hash()), None)?;
+    index.set(Tree::PrivateHash, hash_key(&hash), None)?;
     index.set(Tree::PrivateArrival, arrival_key(id), None)?;
     index.set(Tree::PrivateUnread, arrival_key(id), None)?;
     index.set(Tree::Files, arrival_key(id), None)?;
@@ -948,18 +1454,4 @@ pub(in crate::node::channel) fn remove(
         super::locality::observe(batch, sek, room, source, row_body(saved)?, false)?;
     }
     Ok(())
-}
-
-/// Arrival locators are sealed index data; callers bound body reads separately.
-pub(in crate::node::channel) fn arrival_before(
-    snapshot: &Snapshot,
-    sek: &Sek,
-    room: &Digest32,
-    before: Option<u64>,
-) -> Result<Option<u64>> {
-    let Some(read) = Read::existing(snapshot, sek, room)? else {
-        return Ok(None);
-    };
-    read.previous(Tree::PrivateArrival, before.map(arrival_key))
-        .map(|p| p.map(|(_, id)| id))
 }

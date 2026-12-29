@@ -13,6 +13,7 @@ mod driver;
 pub(crate) mod fence;
 pub(crate) mod private;
 pub(crate) mod pull;
+mod scoped_private;
 pub(crate) mod runtime;
 mod server;
 mod serving;

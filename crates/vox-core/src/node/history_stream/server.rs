@@ -186,11 +186,11 @@ pub(super) async fn answer(
         credit.charge_overhead(incoming.wire_len())?;
         match incoming.frame()? {
             Frame::Holding(authors) => {
-                holdings.merge(preamble.room, source.peer, conn, &authors, None);
+                holdings.merge(preamble.room, source.peer, conn, &authors);
             }
-            // The holder's private Session tip (Drive peers only): kept beside its Have.
-            Frame::PrivateHolding(authors, tip) => {
-                holdings.merge(preamble.room, source.peer, conn, &authors, Some(tip));
+            // The obsolete global private cursor carries no usable scoped authority.
+            Frame::PrivateHolding(authors, _) => {
+                holdings.merge(preamble.room, source.peer, conn, &authors);
             }
             // Tag 0x0D (reserved): decoded and discarded with no effect.
             Frame::Releases => {}

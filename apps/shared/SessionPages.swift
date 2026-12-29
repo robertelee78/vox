@@ -165,7 +165,28 @@ extension FfiSessionGapStatus {
         case let .blocked(selector, reason):
             return "Room Session gap recovery is blocked: \(reason). Explicit retry is available (\(selector))."
         case let .unavailable(selector, reason):
-            return "An earlier room Session scope is unavailable: \(reason). Acknowledge (\(selector)) to retain its audit, not recover activity."
+            return "Older Session history not fully recovered: \(reason). Recover eligible per-author history under current Drive permission (\(selector)); complete older coverage remains unknown. Separate acknowledgement ends only this recovery obligation and retains its audit; it does not recover records or settle receipts or keys."
+        }
+    }
+
+    var recoveryActionTitle: String? {
+        switch self {
+        case .recoverable: return "Recover room Session gap"
+        case .recovering: return "Resume saved room Session recovery"
+        case .blocked: return "Retry room Session recovery"
+        case .unavailable: return "Recover eligible older Session history"
+        default: return nil
+        }
+    }
+
+    /// Each control supplies only its displayed saved selector; acknowledgement is never inferred.
+    func actionSelector(acknowledge: Bool) -> String? {
+        switch self {
+        case let .recoverable(selector), let .recovering(selector), let .blocked(selector, _):
+            return acknowledge ? nil : selector
+        case let .unavailable(selector, _):
+            return selector
+        default: return nil
         }
     }
 }

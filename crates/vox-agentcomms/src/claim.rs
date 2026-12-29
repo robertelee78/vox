@@ -35,8 +35,8 @@
 //!
 //! ## The protocol (ADR-021 §4)
 //!
-//! - The owner is `(author fingerprint, session)`, never the harness key alone:
-//!   two sessions on one harness are two owners.
+//! - The owner is `(author fingerprint, public participant)`, never the author alone.
+//!   Original rules-1 owners remain authentic until an explicit acquisition-hash adoption.
 //! - A resource is [`State::Held`], [`State::Pending`] a handoff, or absent (free).
 //! - `handoff` reserves the resource for a recipient **fingerprint**, and optionally
 //!   one exact session, until a deadline of the handoff's own. An eligible recipient
@@ -106,12 +106,12 @@ impl Posted {
     }
 }
 
-/// Who holds something: a harness key and one session under it.
+/// Who holds something: an authenticated author and one room-public participant.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct Owner {
     /// The harness identity's fingerprint — proven by the log's signature.
     pub author: [u8; 32],
-    /// The session under it — claimed, per ADR-020 §2.
+    /// Public participant, or an original rules-1 public origin retained unchanged.
     pub session: String,
 }
 
@@ -183,6 +183,25 @@ pub fn is_claim_protocol(env: &Envelope) -> bool {
     }
 }
 
+/// Explicit public claim custody cutover. Other kinds and original rules-1 records
+/// retain their original meaning; the field cannot turn arbitrary chat into an owner change.
+pub fn adoption(env: &Envelope) -> Result<Option<[u8; 32]>, String> {
+    if env.data.get("claims").and_then(serde_json::Value::as_str) != Some("2")
+        || !matches!(
+            env.kind.as_str(),
+            CLAIM | RELEASE | HANDOFF | RENEW | work::DECLINE
+        )
+    {
+        return Ok(None);
+    }
+    let Some(value) = env.data.get("adopt_acquisition") else {
+        return Ok(None);
+    };
+    value.as_str().and_then(from_b32).map(Some).ok_or_else(|| {
+        "adopt_acquisition must name the exact original public acquisition or handoff".into()
+    })
+}
+
 /// Read a claim-protocol message, or say exactly why it is not a valid operation.
 ///
 /// Every operation carries a resource, a session (`from`), an operation id and a
@@ -192,9 +211,20 @@ pub fn is_claim_protocol(env: &Envelope) -> bool {
 ///
 /// A reason, for a person, naming the missing or unusable field.
 pub fn parse_op(env: &Envelope) -> Result<ClaimOp, String> {
+    let adoption = adoption(env)?;
+    if adoption.is_some()
+        && env
+            .data
+            .get("resource")
+            .zip(env.data.get("work"))
+            .is_some_and(|(resource, work)| resource != work)
+    {
+        return Err("adoption resource and work disagree".into());
+    }
     let resource = env
         .data
         .get("resource")
+        .or_else(|| adoption.and_then(|_| env.data.get("work")))
         .and_then(serde_json::Value::as_str)
         .filter(|r| !r.is_empty())
         .ok_or("no data.resource")?
@@ -376,6 +406,12 @@ pub fn fold(messages: &[Posted], mine: &str, now_millis: u64) -> Fold {
                 index.insert(m.entry_hash, m.author, m.created_millis, &m.envelope);
                 ours.push(m);
             }
+            // Rules 2 preserve original rules-1 operations and acquisition provenance.
+            // A new rules-2 adoption never changes what an original rules-1 row meant.
+            Stamp::Other(rules) if mine == "2" && rules == "1" => {
+                index.insert(m.entry_hash, m.author, m.created_millis, &m.envelope);
+                ours.push(m);
+            }
             other => {
                 out.outcomes
                     .insert(m.entry_hash, Outcome::OtherVersion(other));
@@ -457,6 +493,54 @@ fn apply(resources: &mut BTreeMap<String, State>, posted: &Posted, op: ClaimOp) 
         session: posted.envelope.from.clone(),
     };
     let at = posted.created_millis;
+    let adoption = match adoption(&posted.envelope) {
+        Ok(adoption) => adoption,
+        Err(why) => return Outcome::Invalid(why),
+    };
+    if let Some(witness) = adoption {
+        if !crate::envelope::is_public_participant(&who.session) {
+            return Outcome::Invalid("adoption needs a public participant".into());
+        }
+        match resources.get_mut(op.resource()) {
+            Some(State::Held {
+                owner,
+                acquisition,
+                ttl_secs,
+                ..
+            }) if owner.author == who.author
+                && !crate::envelope::is_public_participant(&owner.session)
+                && *acquisition == witness
+                && !matches!(&op, ClaimOp::Decline { .. })
+                && !matches!(&op, ClaimOp::Renew { acquisition, .. } if *acquisition != witness) =>
+            {
+                *owner = who.clone();
+                // Reclaiming one's original acquisition changes only its public owner.
+                if matches!(&op, ClaimOp::Claim { .. })
+                    || (ttl_secs.is_none() && matches!(&op, ClaimOp::Renew { .. }))
+                {
+                    return Outcome::Applied;
+                }
+            }
+            Some(State::Pending {
+                to_fp,
+                to_session: Some(target),
+                handoff,
+                ..
+            }) if *to_fp == who.author
+                && !crate::envelope::is_public_participant(target)
+                && *handoff == witness
+                && matches!(&op, ClaimOp::Claim { .. } | ClaimOp::Decline { .. }) =>
+            {
+                target.clone_from(&who.session);
+            }
+            _ => {
+                return Outcome::Invalid(
+                    "adoption is not this author's current legacy acquisition or reserved handoff"
+                        .into(),
+                )
+            }
+        }
+    }
     let held_by_who =
         |s: Option<&State>| matches!(s, Some(State::Held { owner, .. }) if *owner == who);
     match op {

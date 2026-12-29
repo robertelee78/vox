@@ -68,6 +68,7 @@ fn names_and_me(
 #[uniffi::export]
 impl VoxNode {
     /// Request or inspect one bounded history operation for the exact saved room.
+    /// `request` carries the saved request, or the exact saved selector for a Session gap action.
     pub async fn room_history_demand(
         &self,
         room: String,
@@ -105,6 +106,14 @@ impl VoxNode {
             },
             "cancel" if before.is_none() => Action::Cancel {
                 request: request.ok_or_else(|| failed("Cancel requires the saved request."))?,
+            },
+            "recover-session-gap" if before.is_none() => Action::RecoverSessionGap {
+                selector: request
+                    .ok_or_else(|| failed("Recovery requires the saved gap selector."))?,
+            },
+            "acknowledge-session-gap" if before.is_none() => Action::AcknowledgeSessionGap {
+                selector: request
+                    .ok_or_else(|| failed("Acknowledgement requires the saved gap selector."))?,
             },
             _ => return Err(failed("The history action or its arguments are invalid.")),
         };
@@ -150,6 +159,48 @@ impl VoxNode {
                 other => Err(crate::client::unexpected(&other)),
             }
         })
+        .await
+    }
+
+    /// Recover eligible history for the exact saved gap without acknowledging older coverage.
+    pub async fn recover_session_gap(
+        &self,
+        room: String,
+        instance: Vec<u8>,
+        selector: String,
+    ) -> Result<FfiHistoryDemandStatus, VoxError> {
+        let selector =
+            vox_core::node::api::parse_session_gap_selector(&selector).ok_or_else(|| {
+                failed("The Session gap selector must be exactly 32 lowercase hex digits.")
+            })?;
+        self.room_history_demand(
+            room,
+            instance,
+            "recover-session-gap".into(),
+            None,
+            Some(selector.to_vec()),
+        )
+        .await
+    }
+
+    /// End only the old gap's recovery obligation, not records, receipts or key obligations.
+    pub async fn acknowledge_session_gap(
+        &self,
+        room: String,
+        instance: Vec<u8>,
+        selector: String,
+    ) -> Result<FfiHistoryDemandStatus, VoxError> {
+        let selector =
+            vox_core::node::api::parse_session_gap_selector(&selector).ok_or_else(|| {
+                failed("The Session gap selector must be exactly 32 lowercase hex digits.")
+            })?;
+        self.room_history_demand(
+            room,
+            instance,
+            "acknowledge-session-gap".into(),
+            None,
+            Some(selector.to_vec()),
+        )
         .await
     }
 

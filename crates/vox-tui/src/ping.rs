@@ -1,17 +1,8 @@
 //! `vox room ping <room> <member>`, and the daemon's answer to it (V030-16).
 //!
-//! A ping asks one member's node which agent sessions it holds and whether each can be reached.
-//! It is **answered by that node's daemon**, never by a model: the daemon reads its own session
-//! records, probes each one's wake endpoint, and posts a `pong` listing them. So a ping checks the
-//! plumbing from the other side, the way `vox agent doctor` checks it from this one, and costs no
-//! model a token. No drain shows a ping or a pong, and neither wakes anyone
-//! ([`vox_agentcomms::envelope::is_plumbing`]).
-//!
-//! A daemon answers only a member its keyring trusts, and answers even when it holds no session,
-//! so "no session there" is an answer. A missing answer cannot say why: the node may be offline or
-//! run no `vox daemon`, or trust is missing in one direction (it cannot read the ping, or this node
-//! cannot read its answer). The pinger is told exactly that, rather than a guess. The decider
-//! accepts that a pong shows trusted room members which sessions a node has.
+//! A ping asks for public room participation and the node's public Vox protocol. Its answer
+//! never inventories private Sessions or probes their routes, even for a trusted room member.
+//! No drain shows ping/pong and neither wakes anyone.
 
 use std::time::Duration;
 
@@ -67,37 +58,34 @@ pub fn answer(
         );
         return;
     }
-    let sessions = crate::wake::registered(paths);
-    let busy_idle = crate::wake::Settings::load(paths).0.busy_idle;
+    let paths = paths.clone();
     let (node, entry, to) = (
         node.clone(),
         b32_encode(&row.entry_hash),
         b32_encode(&row.author),
     );
     tokio::spawn(async move {
-        let mut listed = Vec::new();
-        for s in &sessions {
-            let reach = crate::wake::reach(s).await;
-            listed.push(serde_json::json!({
-                "session": s.session,
-                "harness": s.harness,
-                "reach": reach.token(),
-                "last_read_ms": s.last_drained_ms,
-                "idle": s.idle(now, busy_idle),
-            }));
-        }
-        let mut pong = Envelope::new(
-            PONG,
-            &format!(
-                "{} agent session{} on this node",
-                sessions.len(),
-                if sessions.len() == 1 { "" } else { "s" },
-            ),
-        );
+        let listed = match crate::room_cli::attach(&paths).await {
+            Ok(mut client) => match crate::coord::snapshot(&mut client, channel_id).await {
+                Ok(snapshot) => snapshot.participants.into_iter()
+                    .filter(|p| p.author == me && vox_core::node::public_participant::is_handle(&p.session))
+                    .map(|p| serde_json::json!({"participant": p.session, "claims": p.stamp.carried(vox_agentcomms::version::CLAIM_RULES)}))
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    eprintln!("vox daemon: cannot read public ping participation: {error}");
+                    return;
+                }
+            },
+            Err(error) => {
+                eprintln!("vox daemon: cannot read public ping participation: {error}");
+                return;
+            }
+        };
+        let mut pong = Envelope::new(PONG, "public room participation and Vox protocol");
         pong.re = Some(entry.clone());
         pong.to = vec![to];
         pong.data = serde_json::json!({
-            "sessions": listed,
+            "participants": listed,
             "vox": crate::coord::VERSION,
         });
         let text = pong.to_text();
@@ -136,10 +124,18 @@ pub async fn ping(
     let draft = crate::coord::Draft {
         kind: PING.into(),
         to: to.clone(),
-        body: "which agent sessions does this node hold, and can each be reached?".into(),
+        body: "which public participants and Vox protocol does this node publish?".into(),
         ..crate::coord::Draft::default()
     };
-    let session = crate::coord::posting_session(paths, None)?.unwrap_or_default();
+    let source = crate::coord::posting_session(paths, None)?.unwrap_or_default();
+    let session =
+        vox_core::node::public_participant::for_public_action(paths, &channel_id, &source)
+            .map_err(AppError::Usage)?;
+    let snap = if session.is_empty() {
+        snap
+    } else {
+        crate::coord::participate(paths, &mut client, channel_id, room, &session).await?
+    };
     let op = crate::coord::new_op()?;
     let posted =
         crate::coord::post_once(paths, &mut client, channel_id, &draft, &session, &op, &snap)
@@ -175,7 +171,7 @@ pub async fn ping(
             message: no_answer(&name, waited),
         });
     };
-    let sessions = pong.data["sessions"]
+    let participants = pong.data["participants"]
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -187,15 +183,19 @@ pub async fn ping(
             "ping": ping_key,
             "waited_ms": u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
             "vox": pong.data["vox"],
-            "sessions": sessions,
+            "participants": participants,
         });
         println!("{out}");
-    } else if sessions.is_empty() {
-        println!("{name}'s node answered: it holds no agent session");
     } else {
-        println!("{name}'s node answered:");
-        for s in &sessions {
-            println!("  {}", describe(s));
+        println!(
+            "{name}'s node answered: Vox {}",
+            pong.data["vox"].as_str().unwrap_or("unknown")
+        );
+        for participant in &participants {
+            println!(
+                "  public participant {}",
+                participant["participant"].as_str().unwrap_or("unknown")
+            );
         }
     }
     Ok(())
@@ -208,34 +208,6 @@ fn no_answer(name: &str, waited: Duration) -> String {
          no `vox daemon`; it does not trust you, so it cannot read your ping; or you do not trust \
          it, so you cannot read its answer",
         waited.as_secs()
-    )
-}
-
-/// One session in a pong, as a person reads it.
-fn describe(s: &serde_json::Value) -> String {
-    let get = |k: &str| s[k].as_str().unwrap_or("").to_owned();
-    let reach = match s["reach"].as_str() {
-        Some("interrupt") => "an urgent message interrupts it".to_owned(),
-        Some("turn") => "it cannot be interrupted; it reads at its next turn".to_owned(),
-        Some("gone") => {
-            "its wake endpoint is gone; it reads at its next turn, if it has one".to_owned()
-        }
-        Some(other) => format!("its reach is \"{other}\", which this vox does not know"),
-        None => "it did not say how it is reached".to_owned(),
-    };
-    let read = match s["last_read_ms"].as_u64() {
-        Some(ms) if ms > 0 => format!("last read {}", ago_ms(ms)),
-        _ => "not read yet".to_owned(),
-    };
-    let idle = match s["idle"].as_bool() {
-        Some(true) => "; idle",
-        Some(false) => "; busy",
-        None => "",
-    };
-    format!(
-        "session {} ({}): {reach}; {read}{idle}",
-        get("session"),
-        get("harness")
     )
 }
 
