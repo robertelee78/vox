@@ -1962,7 +1962,7 @@ impl Prepared {
                                     store,
                                     signer,
                                     &ring,
-                                    &check_private,
+                                    check_private,
                                 )?;
                                 poison = false;
                             }

@@ -2621,6 +2621,7 @@ pub(super) fn control_ready(
 }
 
 impl ChannelState {
+    #[allow(clippy::too_many_arguments)] // Keep the original selector, generation and selected author explicit.
     pub(crate) fn prepare_pending_author_gap_recovery(
         &mut self,
         store: &Arc<Store>,

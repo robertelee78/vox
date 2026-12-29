@@ -499,6 +499,7 @@ impl ChannelState {
             _ => Err("unexpected attention source answer".into()),
         }
     }
+    #[allow(clippy::too_many_arguments)] // One bounded scan retains its exact recipient and public routing scope.
     fn scan_attention(
         &mut self,
         store: &Store,
@@ -808,6 +809,7 @@ impl ChannelState {
 }
 
 impl ChannelState {
+    #[allow(clippy::too_many_arguments)] // Eligibility uses the same authenticated owner/recipient/routing inputs.
     fn attention_eligible(
         &mut self,
         store: &Store,

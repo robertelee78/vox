@@ -18,7 +18,10 @@ pub(crate) struct Offer {
     signature: Box<CompositeSignature>,
 }
 
-pub(crate) struct VerifiedOffer(Offer);
+pub(crate) struct VerifiedOffer {
+    offer: Box<Offer>,
+    otp_id: u64,
+}
 
 impl Offer {
     fn body(&self) -> Vec<u8> {
@@ -40,17 +43,18 @@ impl Offer {
         input
     }
 
-    fn validate_bundle(bundle: &PrekeyBundlePublic, recipient: Digest32, now: u64) -> Result<()> {
-        if CompositePublicKey::fingerprint_of(&bundle.root_pub)? != recipient
-            || bundle
-                .one_time_prekey
-                .as_ref()
-                .is_none_or(|key| !is_private_one_time_id(key.prekey_id))
-        {
+    fn validate_bundle(bundle: &PrekeyBundlePublic, recipient: Digest32, now: u64) -> Result<u64> {
+        if CompositePublicKey::fingerprint_of(&bundle.root_pub)? != recipient {
             return Err(malformed());
         }
+        let otp_id = bundle
+            .one_time_prekey
+            .as_ref()
+            .filter(|key| is_private_one_time_id(key.prekey_id))
+            .ok_or_else(malformed)?
+            .prekey_id;
         delivery_bundle(bundle, now, &[], SpentOneTime::Wait)
-            .map(|_| ())
+            .map(|_| otp_id)
             .map_err(|_| Error::StreamRefused("private prekey offer unavailable"))
     }
 
@@ -64,7 +68,7 @@ impl Offer {
         now: u64,
     ) -> Result<VerifiedOffer> {
         let recipient = signer.fingerprint();
-        Self::validate_bundle(&bundle, recipient, now)?;
+        let otp_id = Self::validate_bundle(&bundle, recipient, now)?;
         let mut e = Encoder::new();
         e.array(6)
             .uint(1)
@@ -74,14 +78,17 @@ impl Offer {
             .bytes(&recipient)
             .bytes(&bundle.encode_canonical());
         let signature = signer.sign(&Self::signing_input(&e.finish()))?;
-        Ok(VerifiedOffer(Self {
-            room,
-            epoch,
-            author,
-            recipient,
-            bundle,
-            signature: Box::new(signature),
-        }))
+        Ok(VerifiedOffer {
+            offer: Box::new(Self {
+                room,
+                epoch,
+                author,
+                recipient,
+                bundle,
+                signature: Box::new(signature),
+            }),
+            otp_id,
+        })
     }
 
     pub fn read(bytes: &[u8]) -> Result<Self> {
@@ -141,42 +148,39 @@ impl Offer {
             return Err(malformed());
         }
         key.verify(&Self::signing_input(&self.body()), &self.signature)?;
-        Self::validate_bundle(&self.bundle, self.recipient, now)?;
-        Ok(VerifiedOffer(self))
+        let otp_id = Self::validate_bundle(&self.bundle, self.recipient, now)?;
+        Ok(VerifiedOffer {
+            offer: Box::new(self),
+            otp_id,
+        })
     }
 }
 
 impl VerifiedOffer {
     pub fn room(&self) -> Digest32 {
-        self.0.room
+        self.offer.room
     }
     pub fn epoch(&self) -> u64 {
-        self.0.epoch
+        self.offer.epoch
     }
     pub fn author(&self) -> Digest32 {
-        self.0.author
+        self.offer.author
     }
     pub fn recipient(&self) -> Digest32 {
-        self.0.recipient
+        self.offer.recipient
     }
     pub fn otp_id(&self) -> u64 {
-        // Only sign/verify construct this type, both requiring a private one-time key.
-        self.0
-            .bundle
-            .one_time_prekey
-            .as_ref()
-            .expect("verified private offer has OTP")
-            .prekey_id
+        self.otp_id
     }
     pub fn fresh_at(&self, now: u64) -> Result<()> {
-        Offer::validate_bundle(&self.0.bundle, self.0.recipient, now)
+        Offer::validate_bundle(&self.offer.bundle, self.offer.recipient, now).map(|_| ())
     }
 
     pub fn bundle(&self) -> &PrekeyBundlePublic {
-        &self.0.bundle
+        &self.offer.bundle
     }
     pub fn wire(&self) -> Vec<u8> {
-        self.0.wire()
+        self.offer.wire()
     }
     pub fn hash(&self) -> Digest32 {
         sha256(&self.wire())

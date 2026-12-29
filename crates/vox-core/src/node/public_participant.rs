@@ -174,8 +174,11 @@ pub fn for_public_action(paths: &Paths, room: &Digest32, source: &str) -> Result
     let forward = source_file(paths, room, source);
     let reverse = handle_file(paths, room, &binding.handle);
     for path in [&forward, &reverse] {
-        create_private_dir(path.parent().expect("binding has a parent"))
-            .map_err(|e| e.to_string())?;
+        create_private_dir(
+            path.parent()
+                .ok_or("public participant binding has no directory")?,
+        )
+        .map_err(|e| e.to_string())?;
     }
     if let Some(other) = read(&reverse)? {
         if other.session != source || other.room != *room {

@@ -480,11 +480,11 @@ impl Holdings {
 
     /// Find a live existing connection and reserve one bounded author row if needed.
     /// Serial-only callbacks cannot create a connection record.
-    fn scoped_row<'a>(
-        peers: &'a mut HashMap<(Digest32, Digest32, u64), Peer>,
+    fn scoped_row(
+        peers: &mut HashMap<(Digest32, Digest32, u64), Peer>,
         key: (Digest32, Digest32, u64),
         author: Digest32,
-    ) -> Option<&'a mut Peer> {
+    ) -> Option<(&mut ScopedAuthor, &tokio::sync::watch::Sender<u64>)> {
         let others = Self::others(peers, key);
         let entry = peers.get_mut(&key)?;
         if entry.quinn.close_reason().is_some() {
@@ -501,10 +501,9 @@ impl Holdings {
                 );
                 return None;
             }
-            entry.scoped.insert(author, ScopedAuthor::default());
             entry.kept += SCOPED_AUTHOR_KEPT_BYTES;
         }
-        Some(entry)
+        Some((entry.scoped.entry(author).or_default(), &entry.version))
     }
 
     /// The peer acknowledged a policy only in the named author's membership namespace.
@@ -518,10 +517,10 @@ impl Holdings {
         revision: u64,
     ) {
         let mut peers = lock(&self.peers);
-        let Some(entry) = Self::scoped_row(&mut peers, (room, peer, serial), author) else {
+        let Some((row, version)) = Self::scoped_row(&mut peers, (room, peer, serial), author)
+        else {
             return;
         };
-        let row = entry.scoped.get_mut(&author).expect("reserved scoped row");
         let next = match row.acknowledged {
             Some((membership, old)) if membership == author_membership => {
                 (membership, old.max(revision))
@@ -530,7 +529,7 @@ impl Holdings {
         };
         if row.acknowledged != Some(next) {
             row.acknowledged = Some(next);
-            entry.version.send_modify(|at| *at = at.wrapping_add(1));
+            version.send_modify(|at| *at = at.wrapping_add(1));
         }
     }
 
@@ -543,17 +542,13 @@ impl Holdings {
         have: crate::node::sessionstream::scoped::Have,
     ) {
         let mut peers = lock(&self.peers);
-        let Some(entry) = Self::scoped_row(&mut peers, (have.room, peer, serial), have.author)
+        let Some((row, version)) =
+            Self::scoped_row(&mut peers, (have.room, peer, serial), have.author)
         else {
             return;
         };
-        let author = have.author;
-        entry
-            .scoped
-            .get_mut(&author)
-            .expect("reserved scoped row")
-            .hint = Some(have);
-        entry.version.send_modify(|at| *at = at.wrapping_add(1));
+        row.hint = Some(have);
+        version.send_modify(|at| *at = at.wrapping_add(1));
     }
 
     /// A committed permission push makes its author's actual policy receipt due.
@@ -565,13 +560,13 @@ impl Holdings {
         author: Digest32,
     ) {
         let mut peers = lock(&self.peers);
-        let Some(entry) = Self::scoped_row(&mut peers, (room, peer, serial), author) else {
+        let Some((row, version)) = Self::scoped_row(&mut peers, (room, peer, serial), author)
+        else {
             return;
         };
-        let row = entry.scoped.get_mut(&author).expect("reserved scoped row");
         if !row.receipt_due {
             row.receipt_due = true;
-            entry.version.send_modify(|at| *at = at.wrapping_add(1));
+            version.send_modify(|at| *at = at.wrapping_add(1));
         }
     }
 

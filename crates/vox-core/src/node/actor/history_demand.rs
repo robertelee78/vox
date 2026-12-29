@@ -1961,8 +1961,9 @@ impl Node {
                         })
                         .filter(|binding| *binding == saved.binding);
                     match owed {
-                        Some(binding) if !saved.paused && plan.scoped.is_some()
-                            && guard.scoped_archive_current(&inputs.store, donor, plan.scoped.as_ref().unwrap()).is_ok() => {
+                        Some(binding) if !saved.paused
+                            && plan.scoped.as_ref().is_some_and(|scoped|
+                                guard.scoped_archive_current(&inputs.store, donor, scoped).is_ok()) => {
                             owe_saved_private(inputs, saved.request, binding, saved.bounds, plan);
                         }
                         _ => {

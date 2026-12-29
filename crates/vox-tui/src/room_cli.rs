@@ -685,10 +685,11 @@ async fn public_participant_of(
         })
         .map(|participant| participant.session)
         .collect();
-    if handles.len() == 1 {
-        Ok(handles.pop_first().expect("one participant"))
-    } else if handles.is_empty() {
-        Err("unknown public participant in this room".into())
+    let first = handles
+        .pop_first()
+        .ok_or_else(|| "unknown public participant in this room".to_owned())?;
+    if handles.is_empty() {
+        Ok(first)
     } else {
         Err("public participant prefix is ambiguous; use its complete handle".into())
     }

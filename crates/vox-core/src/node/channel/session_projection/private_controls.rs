@@ -369,9 +369,7 @@ fn queue_control(
                 ));
             }
             introduced = None;
-        } else if control.revision < old.control.revision {
-            return Ok(false);
-        } else if control.hash() == old.control.hash() {
+        } else if control.revision < old.control.revision || control.hash() == old.control.hash() {
             return Ok(false);
         }
         if !membership_changed && control.revision == old.control.revision {
@@ -910,6 +908,7 @@ fn prune_author_membership(
 
 /// New Current already denies obsolete grants before this bounded physical cleanup.
 /// No package ciphertext is opened while walking/deleting catalog descriptors.
+#[allow(clippy::too_many_arguments)] // Existing bounded cleanup carries one exact author, carrier and policy.
 pub(in crate::node::channel) fn relay_retire_old_grants(
     batch: &mut Batch<'_>,
     sek: &Sek,

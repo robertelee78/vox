@@ -6,6 +6,7 @@ use crate::node::store::Store;
 type Native = pending_upgrade::Saved;
 type Result<T, E = crate::error::Error> = std::result::Result<T, E>;
 
+#[allow(clippy::large_enum_variant)] // One bounded admission capture; avoid allocating each retained save command.
 pub(super) enum Work {
     Upgrade {
         finish_initial: bool,
@@ -76,6 +77,7 @@ pub(super) enum Prepared {
         boundary: Option<Boundary>,
     },
 }
+#[allow(clippy::large_enum_variant)] // A single retained native completion owns this modest inline import result.
 pub(super) enum Completed {
     Native {
         completed: Box<pending_upgrade::CompletedUpgrade>,

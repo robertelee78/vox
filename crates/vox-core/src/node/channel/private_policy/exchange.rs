@@ -190,6 +190,7 @@ impl ChannelState {
             .ok_or(Error::StreamRefused("private author unavailable"))
     }
 
+    #[allow(clippy::too_many_arguments)] // The native receipt commit checks each captured membership and authority.
     pub(crate) fn scoped_relay_held(
         &self,
         store: &Store,

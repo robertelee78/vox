@@ -219,6 +219,7 @@ impl Continuation {
     }
 }
 
+#[allow(clippy::large_enum_variant)] // One retained slot; keep its sub-kilobyte package work inline.
 enum Prepared {
     Projection(Box<session_projection::PendingProjection>),
     Retention(Box<pending_retention::PendingRetention>),

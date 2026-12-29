@@ -559,6 +559,7 @@ fn session_target(member: &Member, owner: &Member, room: &str, public_target: &s
 
 /// Withdrawal hides even retained metadata. Each private query/action is compared with the
 /// same command under an unknown id; only the supplied id's diagnostic echo is normalized.
+#[allow(clippy::too_many_arguments)] // One real-binary privacy journey carries its matching unknown and positive controls.
 fn hidden_like_unknown(
     rt: &tokio::runtime::Runtime,
     member: &Member,

@@ -5518,6 +5518,7 @@ async fn apply_post_attempt(
 /// Only pre-mutation publication/readiness refusals are retried, so a lost success can never
 /// duplicate a post. This gives direct app/TUI clients the same just-joined patience as IPC.
 /// A Session's accepted reply settles the wake it answers before the post is acknowledged.
+#[allow(clippy::too_many_arguments)] // One shared CLI/FFI post boundary keeps routing and authority explicit.
 pub(crate) async fn apply_post_command(
     paths: &Paths,
     cmd_tx: &mpsc::Sender<(NodeCommand, oneshot::Sender<Outcome>)>,

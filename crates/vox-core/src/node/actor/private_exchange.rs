@@ -550,6 +550,7 @@ pub(crate) async fn outgoing(
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // Existing native authority and wire-selection inputs.
 pub(crate) async fn prepare_ask(
     serving: &Serving,
     room: Digest32,
@@ -987,6 +988,7 @@ pub(crate) async fn finish_gap_recovery(
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // Preserve the saved capability and its owned byte/job admission.
 pub(crate) async fn receive_archive(
     serving: &Serving,
     peer: Digest32,

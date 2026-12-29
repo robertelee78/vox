@@ -192,10 +192,10 @@ impl Telling {
                     scoped::push(&c.conn, &push, &c.store, &c.room, row.authority).await?;
                 }
             } else if let Some(have) = row.have {
-                if self.told.get(&row.author) != Some(&have) {
-                    if scoped::tell(&c.conn, &have, &c.store, row.authority).await? {
-                        self.told.insert(row.author, have);
-                    }
+                if self.told.get(&row.author) != Some(&have)
+                    && scoped::tell(&c.conn, &have, &c.store, row.authority).await?
+                {
+                    self.told.insert(row.author, have);
                 }
             }
         }
@@ -238,11 +238,9 @@ impl Asking {
         current_supported: bool,
     ) -> Result<bool> {
         let serial = c.conn.serial();
-        if self.archive_turn && self.archive_receipt.is_none() {
-            if self.archive(c).await? {
-                self.archive_turn = false;
-                return Ok(true);
-            }
+        if self.archive_turn && self.archive_receipt.is_none() && self.archive(c).await? {
+            self.archive_turn = false;
+            return Ok(true);
         }
         if self.deferred_tick == Some(tick) {
             if self.archive_receipt.is_none() && self.archive(c).await? {

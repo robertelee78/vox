@@ -675,11 +675,10 @@ impl PendingSession {
             .as_ref()
             .err()
             .filter(|error| {
-                !(private_delivery && matches!(error, Error::StreamRefused(_)))
-                    && !matches!(
-                        error,
-                        Error::Profile("this room's trust withdrawal is incomplete")
-                    )
+                !(matches!(
+                    error,
+                    Error::Profile("this room's trust withdrawal is incomplete")
+                ) || private_delivery && matches!(error, Error::StreamRefused(_)))
                     && (self.encrypted
                         || !(super::super::governance::refreshing(error)
                             || ChannelState::authorization_refreshing(error)

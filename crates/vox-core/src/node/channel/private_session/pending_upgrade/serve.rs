@@ -610,6 +610,7 @@ impl PendingUpgrade {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)] // Append one checked generation's original to this existing bounded page.
     fn scoped_delivery(
         &self,
         snapshot: &crate::node::store::Snapshot,

@@ -871,6 +871,7 @@ pub async fn snapshot(client: &mut IpcClient, channel_id: Digest32) -> Result<Sn
 
 /// Add an explicit old-public-work witness only for the exact local source that owned
 /// it. Central post admission independently checks the signed witness before signing.
+#[allow(clippy::too_many_arguments)] // Preserve the exact public operation and local custody witness inputs.
 pub(crate) async fn prepare_adoption(
     client: &mut IpcClient,
     room: Digest32,
@@ -942,6 +943,7 @@ pub(crate) async fn prepare_adoption(
 
 /// Work prose does not enlarge the claim-protocol input. The first continuation of
 /// legacy held work adopts it with one ordinary claim, then posts the work separately.
+#[allow(clippy::too_many_arguments)] // Existing posting context and immutable snapshot cross one custody boundary.
 pub(crate) async fn adopt_before_work(
     paths: &vox_core::node::paths::Paths,
     client: &mut IpcClient,
