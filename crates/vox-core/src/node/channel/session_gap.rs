@@ -392,7 +392,9 @@ pub(super) fn begin_author_recovery_in(
     gap.generation = generation;
     gap.recovery_after = Some(author);
     gap.phase = Phase::Unavailable;
-    gap.reason = "An author page was selected; coverage of the original discontinuity remains unknown.".into();
+    gap.reason =
+        "An author page was selected; coverage of the original discontinuity remains unknown."
+            .into();
     let request = GapRequest {
         selector,
         generation,

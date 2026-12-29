@@ -591,4 +591,3 @@ pub fn check_working_room(
         }
     }
 }
-

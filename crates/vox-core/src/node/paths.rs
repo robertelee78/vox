@@ -753,7 +753,9 @@ impl Paths {
         // under this one canonical room directory.
         if let Ok(room) = crate::node::link::b32_decode(room_id, "room") {
             if let Err(error) = crate::node::public_participant::remove_room(self, &room) {
-                eprintln!("vox: cannot remove this room's private public-identity bindings: {error}");
+                eprintln!(
+                    "vox: cannot remove this room's private public-identity bindings: {error}"
+                );
             }
         }
         gone

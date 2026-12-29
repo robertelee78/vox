@@ -174,7 +174,9 @@ impl ChannelState {
             None => {
                 // Only an already committed, consistency-accepted public head may seed
                 // continuity. In particular, do not sign an uncommitted replacement head.
-                let head = self.history_head(store, &me)?.ok_or(Error::OwnHistoryBehind)?;
+                let head = self
+                    .history_head(store, &me)?
+                    .ok_or(Error::OwnHistoryBehind)?;
                 Continuity {
                     head,
                     epoch: self.epoch,
@@ -205,7 +207,10 @@ impl DriveContinuity {
     }
 
     pub(super) fn minted(&mut self, generation: u64) -> Result<()> {
-        if self.highwater().is_some_and(|previous| generation <= previous) {
+        if self
+            .highwater()
+            .is_some_and(|previous| generation <= previous)
+        {
             return Err(Error::OwnHistoryBehind);
         }
         self.pending = Some(generation);
@@ -217,7 +222,10 @@ impl DriveContinuity {
             return Ok(());
         };
         self.key.with(|key| {
-            let scope = continuity_scope(&self.marker.head.binding.room, &self.marker.head.binding.author);
+            let scope = continuity_scope(
+                &self.marker.head.binding.room,
+                &self.marker.head.binding.author,
+            );
             let current = batch
                 .get_segment_bounded(&scope, SegmentKind::KeyMaterial, 0, CONTINUITY_MAX_BYTES)?
                 .map(|segment| {
@@ -243,7 +251,9 @@ impl DriveContinuity {
                 || (marker.head.root.leaves == self.marker.head.root.leaves
                     && marker.head.id() != self.marker.head.id())
                 || marker.drive_generation < self.marker.drive_generation
-                || marker.drive_generation.is_some_and(|previous| generation <= previous)
+                || marker
+                    .drive_generation
+                    .is_some_and(|previous| generation <= previous)
             {
                 return Err(Error::OwnHistoryBehind);
             }
