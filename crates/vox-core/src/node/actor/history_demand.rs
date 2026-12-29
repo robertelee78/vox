@@ -1979,6 +1979,12 @@ impl Node {
                             status.phase = Phase::Paused;
                             status.detail = if plan.scoped.is_none() {
                                 "This old request has no author coordinate and remains paused. Start a new scoped author recovery, or cancel it.".into()
+                            } else if saved.paused {
+                                if plan.scoped.is_some_and(|scoped| scoped.legacy_gap.is_some()) {
+                                    "The saved author page is paused; resume it to retry. Old gap coverage remains unknown.".into()
+                                } else {
+                                    "This private history request is paused; resume it to retry its saved author page.".into()
+                                }
                             } else {
                                 "The room or its authorization changed since this private request was saved; resume it to fetch it again.".into()
                             };
@@ -2323,19 +2329,15 @@ impl Node {
             .get(&request)
             .and_then(|public| public.private)
             .and_then(|held| held.scoped.map(|scoped| (held, scoped)))
-            .filter(|(_, scoped)| scoped.legacy_gap.is_some())
+            .filter(|(_, scoped)| scoped.legacy_gap.is_some() && outcome.is_ok())
         {
+            // Finalization advances the gap generation. A failed page must keep the
+            // immutable saved marker current so explicit Resume can retry it.
             let serving = Arc::clone(&self.serving);
-            let reason = match &outcome {
-                Ok(()) => format!(
-                    "Author {} page was examined; old gap coverage remains unknown.",
-                    &crate::node::link::b32_encode(&scoped.author)[..12]
-                ),
-                Err(error) => format!(
-                    "Author {} page unavailable: {error}; old gap coverage remains unknown.",
-                    &crate::node::link::b32_encode(&scoped.author)[..12]
-                ),
-            };
+            let reason = format!(
+                "Author {} page was examined; old gap coverage remains unknown.",
+                &crate::node::link::b32_encode(&scoped.author)[..12]
+            );
             self.spawn_join_housekeeping(async move {
                 if let Err(error) = super::private_exchange::finish_gap_recovery(
                     &serving,
@@ -2367,10 +2369,16 @@ impl Node {
             }
             Err(reason) => {
                 public.status.phase = Phase::Paused;
-                public.status.detail = format!("Private history paused: {reason}")
-                    .chars()
-                    .take(128)
-                    .collect();
+                let detail = if public
+                    .private
+                    .and_then(|held| held.scoped)
+                    .is_some_and(|scoped| scoped.legacy_gap.is_some())
+                {
+                    format!("Private history paused; old gap coverage remains unknown: {reason}")
+                } else {
+                    format!("Private history paused: {reason}")
+                };
+                public.status.detail = detail.chars().take(128).collect();
                 demand::Progress::Paused
             }
         };

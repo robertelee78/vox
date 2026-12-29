@@ -488,8 +488,9 @@ fn session_row(m: &Member, room: &str) -> Option<serde_json::Value> {
         .find(|v| v["id"] == SESSION)
 }
 
-/// A person can address a visible Session, but read-only and revoked members address its node.
-fn session_target(member: &Member, owner: &Member, room: &str, allowed: bool) {
+/// Private Session ids are never public routing aliases, even with Drive. The node and its
+/// explicitly announced public participant remain addressable without Drive.
+fn session_target(member: &Member, owner: &Member, room: &str, public_target: &str) {
     let target = format!("{}/{SESSION}", owner.fp);
     let (ok, out, err) = member.vox(
         &[
@@ -502,48 +503,58 @@ fn session_target(member: &Member, owner: &Member, room: &str, allowed: bool) {
         ],
         None,
     );
-    if allowed {
-        assert!(
-            ok,
-            "PRODUCT: current driver could not address the Session: {out}{err}"
-        );
-    } else {
-        let unknown = format!("{}/{UNKNOWN_SESSION}", owner.fp);
-        let control = member.vox(
-            &[
-                "room",
-                "post",
-                room,
-                "--to",
-                &unknown,
-                "session-target-proof",
-            ],
-            None,
-        );
-        assert!(
-            !ok && !control.0 && err.contains("no Session in this room is named"),
-            "PRODUCT: hidden and unknown Session targets must both be unknown: {out}{err}; {control:?}"
-        );
-        assert_eq!(
-            (
-                out.replace(SESSION, "<session>"),
-                err.replace(SESSION, "<session>")
-            ),
-            (
-                control.1.replace(UNKNOWN_SESSION, "<session>"),
-                control.2.replace(UNKNOWN_SESSION, "<session>"),
-            ),
-            "PRODUCT: hidden Session target differs from the unknown-id control"
-        );
-        let (ok, out, err) = member.vox(
-            &["room", "post", room, "--to", &owner.fp, "node-target-proof"],
-            None,
-        );
-        assert!(
-            ok,
-            "PRODUCT: read-only member could not address the node: {out}{err}"
-        );
-    }
+    let unknown = format!("{}/{UNKNOWN_SESSION}", owner.fp);
+    let control = member.vox(
+        &[
+            "room",
+            "post",
+            room,
+            "--to",
+            &unknown,
+            "session-target-proof",
+        ],
+        None,
+    );
+    assert!(
+        !ok && !control.0 && err.contains("unknown public participant in this room"),
+        "PRODUCT: private and unknown Session ids must both be unknown public targets: {out}{err}; {control:?}"
+    );
+    assert_eq!(
+        (
+            out.replace(SESSION, "<session>"),
+            err.replace(SESSION, "<session>")
+        ),
+        (
+            control.1.replace(UNKNOWN_SESSION, "<session>"),
+            control.2.replace(UNKNOWN_SESSION, "<session>"),
+        ),
+        "PRODUCT: private Session target differs from the unknown-id control"
+    );
+    let (ok, out, err) = member.vox(
+        &["room", "post", room, "--to", &owner.fp, "node-target-proof"],
+        None,
+    );
+    assert!(
+        ok,
+        "PRODUCT: member could not address the node independently of Drive: {out}{err}"
+    );
+    assert!(
+        until(Duration::from_secs(60), || {
+            member.vox(
+                &[
+                    "room",
+                    "post",
+                    room,
+                    "--to",
+                    public_target,
+                    "public-participant-target-proof",
+                ],
+                None,
+            ).0
+        }),
+        "PRODUCT: {} could not address {public_target}, the explicitly participating public handle, independently of Drive",
+        member.name
+    );
 }
 
 /// Withdrawal hides even retained metadata. Each private query/action is compared with the
@@ -866,8 +877,36 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         Some(true),
         "PRODUCT: the owner must still discover its own Session without a remote drive grant"
     );
-    session_target(&bob, &alice, &room, true);
-    session_target(&carol, &alice, &room, false);
+    // A private hook is not public participation. Alice deliberately speaks as this Session;
+    // use the opaque participant handle the shipped post receipt actually returns.
+    let (ok, out, err) = alice.vox(
+        &[
+            "room",
+            "post",
+            &room,
+            "--session",
+            SESSION,
+            "--json",
+            "public-participant-routing-proof",
+        ],
+        None,
+    );
+    assert!(
+        ok,
+        "PRODUCT: Alice could not participate publicly from her Session: {out}{err}"
+    );
+    let receipt: serde_json::Value = serde_json::from_str(&out)
+        .unwrap_or_else(|e| panic!("PRODUCT: public post receipt is not JSON: {out}; {e}"));
+    let handle = receipt["session"]
+        .as_str()
+        .expect("PRODUCT: public post receipt omitted its participant handle");
+    assert!(
+        handle.starts_with("ph-") && handle != SESSION,
+        "PRODUCT: public participation must carry an opaque handle, not its private Session id: {receipt}"
+    );
+    let public_target = format!("{}/{handle}", alice.fp);
+    session_target(&bob, &alice, &room, &public_target);
+    session_target(&carol, &alice, &room, &public_target);
 
     // ---- claim 3: alice's session sends a file out of its Session; it reaches bob alone ----
     let file = tmp.path().join("for-drive.bin");
@@ -1156,7 +1195,7 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
     );
     assert_no_lifecycle(&bob, &room, SESSION);
 
-    session_target(&bob, &alice, &room, false);
+    session_target(&bob, &alice, &room, &public_target);
     assert_eq!(
         can_drive(&alice, &room),
         Some(true),
@@ -1310,7 +1349,7 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         &file,
         Some((&carol, late)),
     );
-    session_target(&bob, &alice, &room, false);
+    session_target(&bob, &alice, &room, &public_target);
 
     // A fourth member joins the already-running Session with drive. Its room admission and
     // later regrant each begin a new readable interval; neither releases earlier ciphertext.
@@ -1428,7 +1467,7 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
             == Some(true)),
         "PRODUCT: regranted member did not regain its ongoing Session"
     );
-    session_target(&dave, &alice, &room, true);
+    session_target(&dave, &alice, &room, &public_target);
     // The relay has the missed step. The regranted member asks both it and the owner before
     // any new step is written: neither may backfill even encrypted earlier records. A regrant
     // begins a new readable interval with its own opening record; the probe's allowed set is
@@ -1563,7 +1602,7 @@ fn assert_no_lifecycle(member: &Member, room: &str, session: &str) {
         ok,
         "PRODUCT: member could not read its own room data: {out}{err}"
     );
-    // A legitimate room message may address this Session by ID. Only a lifecycle envelope
+    // Ordinary chat can mention a private Session id as prose. Only a lifecycle envelope
     // exposes its opening/end metadata; matching the ID anywhere would misclassify that chat.
     for line in out.lines().filter(|line| !line.trim().is_empty()) {
         let row: serde_json::Value = serde_json::from_str(line)

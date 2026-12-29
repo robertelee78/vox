@@ -473,7 +473,13 @@ pub(crate) struct ReceivedPage {
     pub next: Vec<u8>,
     pub complete: bool,
     pub latest: Option<scoped::Coordinate>,
+    /// Selection-only continuation through original records admitted by native
+    /// Check. This is not a received/cached coordinate or a coverage assertion.
+    pub scanned: Option<scoped::Coordinate>,
     pub unopenable: Option<scoped::Unopenable>,
+    /// Exact relay originals already rejected by native key admission. No coverage
+    /// or archive completion may be claimed for records using those generations.
+    pub unavailable: bool,
     pub offered_generations: Vec<u64>,
 }
 
@@ -677,6 +683,7 @@ fn receive_page_native(
         })?;
     }
     let mut unopenable = None;
+    let mut skipped = std::collections::BTreeSet::new();
     let mut offered_generations = Vec::new();
     for wire in page.deliveries {
         let parsed = Control::read(&wire)?;
@@ -692,7 +699,6 @@ fn receive_page_native(
         if !ours {
             continue;
         }
-        offered_generations.push(generation);
         let original = native.shared.blocking_lock().scoped_original_delivery(
             &native.store,
             author,
@@ -714,6 +720,16 @@ fn receive_page_native(
             ring: native.private.ring.upgrade().ok_or(Error::AtRestLocked)?,
             trusted: native.private.trusted.clone(),
         }) {
+            Err(Error::StreamRefused("private Session original Delivery was rejected"))
+                if peer != author =>
+            {
+                // This exact original was already durably rejected. A relay
+                // cannot repair it, and an author may have retired its release.
+                // Other generations can proceed, but this page must retain an
+                // explicit unavailable result rather than claim archive coverage.
+                skipped.insert(generation);
+                continue;
+            }
             Err(Error::StreamRefused("private Session original Delivery was rejected")) => {
                 unopenable = Some(scoped::Unopenable {
                     generation,
@@ -738,7 +754,7 @@ fn receive_page_native(
             saved => saved,
         };
         match saved {
-            pending_package::Saved::PrivateHeld => {}
+            pending_package::Saved::PrivateHeld => offered_generations.push(generation),
             pending_package::Saved::PrivateUnopenable {
                 generation,
                 original,
@@ -765,7 +781,9 @@ fn receive_page_native(
                 next: Vec::new(),
                 complete: false,
                 latest: None,
+                scanned: None,
                 unopenable,
+                unavailable: !skipped.is_empty(),
                 offered_generations,
             },
             receipt_due,
@@ -773,6 +791,7 @@ fn receive_page_native(
     }
     // Authorize the entire page before applying its first body. Legacy records
     // retain their unchanged public-floor and continuity checks in native Check.
+    let mut scanned = None;
     for (wire, floor) in page.records.iter().zip(&page.floors) {
         let record = crate::node::sessionstream::Record::read(wire)?;
         let permission = native.shared.blocking_lock().scoped_record_permission(
@@ -812,11 +831,16 @@ fn receive_page_native(
         if !checked.record_authorized() {
             return Err(Error::StreamRefused("private record unavailable"));
         }
+        let coordinate = scoped::Coordinate::of(&record);
+        scanned = Some(scanned.map_or(coordinate, |old: scoped::Coordinate| old.max(coordinate)));
     }
     let mut latest = None;
     for wire in page.records {
         let record = crate::node::sessionstream::Record::read(&wire)?;
         let coordinate = scoped::Coordinate::of(&record);
+        if skipped.contains(&coordinate.generation) {
+            continue;
+        }
         let hash = record.hash();
         native.upgrade(|channel, owner| {
             channel.prepare_pending_private_record(
@@ -858,7 +882,9 @@ fn receive_page_native(
             next: page.next,
             complete: page.complete,
             latest,
+            scanned,
             unopenable,
+            unavailable: !skipped.is_empty(),
             offered_generations,
         },
         receipt_due,
@@ -1005,7 +1031,7 @@ pub(crate) async fn receive_archive(
             .holdings
             .scoped_policy_receipt_due(room, peer, serial, author);
     }
-    if received.unopenable.is_none() {
+    if received.unopenable.is_none() && !received.unavailable {
         plan.inventory_done = true;
     }
     serving.answered(room, peer);

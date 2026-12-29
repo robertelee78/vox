@@ -209,9 +209,11 @@ impl PendingUpgrade {
                 },
             )?
             .ok_or_else(refused)?;
+            // Other holder changes can advance State without replacing this
+            // recipient's original denial. A future denial is never current.
             if denial.control.epoch != self.epoch
                 || denial.control.author_membership != state.author_membership
-                || denial.control.revision != state.revision
+                || denial.control.revision > state.revision
                 || !matches!(&denial.control.body, PolicyBody::Denial {
                     recipient, membership: admitted,
                 } if *recipient == peer && membership(&peer) == Some(*admitted))

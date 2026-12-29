@@ -161,7 +161,11 @@ impl Telling {
                     if self.delivery_attempted.contains(&original) {
                         continue;
                     }
-                    scoped::push(
+                    // An attempt is neither a policy ACK nor a Held receipt.
+                    // Retry on the existing tick, but do not let one refused
+                    // delivery prevent this page's remaining authors from running.
+                    self.delivery_attempted.insert(original);
+                    if let Err(error) = scoped::push(
                         &c.conn,
                         &scoped::Push {
                             control: row.control,
@@ -171,10 +175,12 @@ impl Telling {
                         &c.room,
                         row.authority,
                     )
-                    .await?;
-                    // A settled Push is not a policy ACK or Held receipt. Retry
-                    // exact originals on the existing tick, not on every view wake.
-                    self.delivery_attempted.insert(original);
+                    .await
+                    {
+                        crate::node::status::SyncBook::with(&c.book, c.room, c.peer, |status| {
+                            status.note_failure(error.to_string())
+                        });
+                    }
                 }
             } else if ack != Some(key) {
                 if self.attempted.get(&row.author) != Some(&(key.0, key.1, tick)) {
@@ -377,6 +383,22 @@ impl Asking {
                 .and_modify(|old| *old = (*old).max(at))
                 .or_insert(at);
         }
+        if result.unavailable {
+            crate::node::status::SyncBook::with(&c.book, c.room, c.peer, |status| {
+                status.note_failure(
+                    "Some private Session history remains unread: a relay's original key package was rejected; key repair requires the original author connection.".into(),
+                )
+            });
+        }
+        if result.unopenable.is_some() && author != c.peer {
+            // Only the original author may receive a key offer or rejection.
+            // Native applied no bodies, so leave Latest untouched and let this
+            // relay's other authors proceed. The author connection owns refetch.
+            self.continuation = None;
+            return Err(crate::error::Error::StreamRefused(
+                "private Session key repair requires its original author; relay page remains unread",
+            ));
+        }
         if result.unopenable.is_some() {
             // Native explicitly returned before applying bodies. Repair the key and retry
             // the exact original selection only after the policy receipt completes.
@@ -397,6 +419,18 @@ impl Asking {
                 unopenable: None,
                 receipt: false,
             });
+        } else if let Selection::After(before) = work.selection {
+            // A page may contain only explicitly unavailable generations.
+            // Its validated scan can continue without inventing cached Latest.
+            if let Some(at) = result.scanned.filter(|at| !result.complete && *at > before) {
+                self.continuation = Some(Work {
+                    author,
+                    selection: Selection::After(at),
+                    held: Vec::new(),
+                    unopenable: None,
+                    receipt: false,
+                });
+            }
         }
         if !result.offered_generations.is_empty() || result.unopenable.is_some() {
             self.work = Some(Work {
@@ -512,6 +546,14 @@ impl Asking {
         };
         if bounds != owed.bounds {
             stop("Private history page returned different original bounds.".into());
+            return Ok(true);
+        }
+        if receipt.unavailable {
+            stop("Private Session history remains unread: the relay holds a previously rejected key package. Key repair requires the original author connection; the saved page is not complete.".into());
+            return Ok(true);
+        }
+        if receipt.unopenable.is_some() && author != c.peer {
+            stop("Private Session key repair requires its original author; the relay page remains unread. Resume after repair or recover from the author.".into());
             return Ok(true);
         }
         c.frontier

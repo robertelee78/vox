@@ -1547,7 +1547,12 @@ impl PendingUpgrade {
                 if previous.control.revision > control.revision {
                     return Ok(());
                 }
-                if previous.control.revision == control.revision {
+                if previous.control.revision == control.revision
+                    && !matches!((&previous.control.body, &control.body),
+                        (Body::Delivery { recipient: a, grant: ga, mark: ma, .. },
+                         Body::Delivery { recipient: b, grant: gb, mark: mb, .. })
+                        if a == b && ga == gb && ma == mb)
+                {
                     return Err(Error::StreamRefused("conflicting private Session control"));
                 }
             }
@@ -1635,7 +1640,10 @@ impl PendingUpgrade {
                 &membership,
             )?
         } else {
-            private_controls::queue(&mut batch, sek, &self.room, slot, &control, false)?
+            // A live author may reseal the same delivery intent after an exact
+            // unopenable report. Relays retain that new signed original too;
+            // State/Denial conflicts and every current-grant check stay strict.
+            private_controls::queue(&mut batch, sek, &self.room, slot, &control, true)?
         };
         if changed {
             self.receive_persisting = true;
