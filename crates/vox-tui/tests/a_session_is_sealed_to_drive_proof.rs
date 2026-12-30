@@ -114,9 +114,6 @@ mod ports;
 #[path = "../../vox-core/tests/support/raw_sync.rs"]
 mod raw_sync;
 
-#[path = "support/test_knobs.rs"]
-mod test_knobs;
-
 #[path = "support/typed.rs"]
 mod typed;
 
@@ -558,7 +555,9 @@ fn session_target(member: &Member, owner: &Member, room: &str, public_target: &s
 }
 
 /// Withdrawal hides even retained metadata. Each private query/action is compared with the
-/// same command under an unknown id; only the supplied id's diagnostic echo is normalized.
+/// same command under an unknown id; only the supplied id's diagnostic echo is normalized. A
+/// human read or an action refuses an unknown id by name; a raw read of one prints no record and
+/// says only that coverage is unknown — the hidden id must answer exactly as that, status apart.
 #[allow(clippy::too_many_arguments)] // One real-binary privacy journey carries its matching unknown and positive controls.
 fn hidden_like_unknown(
     rt: &tokio::runtime::Runtime,
@@ -669,14 +668,26 @@ fn hidden_like_unknown(
         };
         let hidden = query(SESSION);
         let unknown = query(UNKNOWN_SESSION);
-        assert!(
-            hidden.0.is_some_and(|code| code != 0)
-                && unknown.0.is_some_and(|code| code != 0)
-                && unknown.2.contains("no Session in this room is named"),
-            "PRODUCT: {when}, {}'s {options:?} must give the unknown-id answer: \
-             hidden {hidden:?}; unknown {unknown:?}",
-            member.name
-        );
+        if options.first() == Some(&"--raw") {
+            // A raw read of an unknown id is not an error: the CLI prints no record and says only
+            // that coverage is unknown. The hidden id gets exactly that — no record, and the
+            // status and words compared below; its exit code is not pinned.
+            assert!(
+                hidden.1.is_empty() && unknown.1.is_empty(),
+                "PRODUCT: {when}, {}'s {options:?} printed records: hidden {hidden:?}; unknown \
+                 {unknown:?}",
+                member.name
+            );
+        } else {
+            assert!(
+                hidden.0.is_some_and(|code| code != 0)
+                    && unknown.0.is_some_and(|code| code != 0)
+                    && unknown.2.contains("no Session in this room is named"),
+                "PRODUCT: {when}, {}'s {options:?} must give the unknown-id answer: \
+                 hidden {hidden:?}; unknown {unknown:?}",
+                member.name
+            );
+        }
         assert_eq!(
             (
                 hidden.0,
@@ -2769,8 +2780,9 @@ fn append_body(
 /// 2. **A member given drive before the Session opened** (frank), whose first pull of alice's
 ///    private steps comes only after more than a page of them was written, lists the Session and
 ///    reads every line of it, the opening's prompt included, as alice reads them.
-///    Frank retains this original first-pull-after-a-page case; bob separately stays online
-///    with his drive-key packages held, exercising D5's deterministic late-key insertion.
+///    Frank retains this original first-pull-after-a-page case. Bob joins with read only and is
+///    given drive, the room's public encryption already established, before the Session opens;
+///    he stays online beside eve as an in-time reader.
 /// 3. **A member whose join and drive came after the opening** (dave) receives neither the
 ///    opening's prompt nor any step written before his grant, though his first pull skips the
 ///    whole earlier interval: he reads only the steps written after his grant (ADR-031 SA-8).
@@ -2780,6 +2792,12 @@ fn append_body(
 ///    grant's start (which holds, under the author's floor, at most the record at that start),
 ///    and his newest page, hold only records his own node already lists — nothing from before
 ///    his grant.
+///
+/// Late-key insertion (a Drive key reaching a member after the records it opens) is not staged
+/// here: the held-packages knob holds sender-key packages, not the revision-3 Drive keys a
+/// private Delivery carries, and bob holds the room's key before his grant. That coverage is
+/// `a_claude_session_is_mirrored_and_answered_from_either_side_proof`'s, where a grant waits on a
+/// key package the member does not yet hold.
 ///
 /// Waiting: each round appends a private Session step and counts only when the member's raw
 /// CLI transcript holds its exact hash, as H-17's private Session rounds do. A member still
@@ -2801,7 +2819,6 @@ fn append_body(
 #[test]
 #[ignore = "an anchor and scratch member daemons with production Argon2id; CI runs it in release"]
 fn a_member_receives_every_session_step_written_while_it_was_away() {
-    test_knobs::require(&["VOX_TEST_HOLD_PACKAGES_FILE"]);
     use vox_core::node::channel::{PRIVATE_PAGE_RECORDS, PRIVATE_PULL_MARKS};
     // Cross both the private recovery window and the actual visible page boundary.
     const EXTRA: usize = {
@@ -2824,13 +2841,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         .expect("APPARATUS: a runtime");
     let (_anchor, spec) = anchor(tmp.path());
     let alice = member(tmp.path(), "alice", &spec);
-    let hold = tmp.path().join("bob-hold-packages");
-    let mutant = std::env::var("VOX_MUTANT_D5_ARRIVAL_ORDER").ok();
-    let mut bob_env = vec![("VOX_TEST_HOLD_PACKAGES_FILE", hold.to_str().unwrap())];
-    if let Some(mutant) = mutant.as_deref() {
-        bob_env.push(("VOX_MUTANT_D5_ARRIVAL_ORDER", mutant));
-    }
-    let bob = member_env(tmp.path(), "bob", &spec, &bob_env);
+    let bob = member(tmp.path(), "bob", &spec);
     let eve = member(tmp.path(), "eve", &spec);
     let mut frank = member(tmp.path(), "frank", &spec);
     let mut carol = member(tmp.path(), "carol", &spec);
@@ -2873,8 +2884,8 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     );
     // Drive is granted before any Session record exists; his first private pull is after EXTRA.
     drop(frank._daemon.take());
-    // Establish ordinary room encryption before holding the separate drive-key upgrade.
-    std::fs::write(&hold, b"hold").expect("APPARATUS: hold Session key packages");
+    // Bob's drive is an upgrade after the room's public encryption reached him, granted before
+    // the Session opens.
     alice.trust(&bob, true);
     let id = channel_id(&rt, &alice, &room);
     let mut seq = 0;
@@ -2891,9 +2902,9 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         }
     };
 
-    // Bob pulls throughout with his packages held; Carol has the key in time, then is away.
-    // Eve remains connected with the key in time as the unchanged-reader control.
-    // Frank is already away before the opening, preserving IO-26's separate first-pull case.
+    // Bob and Carol have the key in time; Carol is then away. Eve remains connected with the key
+    // in time as the unchanged-reader control. Frank is already away before the opening,
+    // preserving IO-26's separate first-pull case.
     let (ok, o, e) = alice.vox_with(
         &["agent", "hook", "--node", "default", "--room", &room],
         Some(&format!(
@@ -2956,15 +2967,17 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         append_body(&rt, &alice, id, SESSION, body);
     }
     assert!(
-        posts_until_read(&alice, &bob, &room, "D5-PACKAGES-HELD")
-            && can_drive(&bob, &room) != Some(true)
-            && opened(&bob, &room).is_empty(),
-        "APPARATUS: Bob's late-key hold was not staged"
+        posts_until_read(&alice, &bob, &room, "BOB-DRIVE-BEFORE-OPENING"),
+        "CANNOT MEASURE: bob, his drive granted before the opening, never read alice's room \
+         messages"
     );
     assert!(
-        until(Duration::from_secs(90), || session_lines(&alice, &room)
-            == session_lines(&eve, &room)),
-        "CANNOT MEASURE: the in-time control did not finish receiving the staged Session"
+        until(Duration::from_secs(90), || {
+            [&bob, &eve]
+                .iter()
+                .all(|m| session_lines(&alice, &room) == session_lines(m, &room))
+        }),
+        "CANNOT MEASURE: the in-time readers did not finish receiving the staged Session"
     );
     let owned = session_lines(&alice, &room);
     assert!(
@@ -2974,7 +2987,6 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     );
     restart(&mut carol, &spec, &tmp.path().join("carol-back.err"));
     restart(&mut frank, &spec, &tmp.path().join("frank-back.err"));
-    std::fs::remove_file(&hold).expect("APPARATUS: release held key packages");
 
     // (1) and (2): what the member reads is what alice reads, every line.
     // Earlier readers' private rounds grow the author's inventory. Size each subsequent
@@ -3032,7 +3044,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     );
     assert!(
         bob_lists == Some(true),
-        "PRODUCT: bob, given drive before the Session opened with his key held, must list the \
+        "PRODUCT: bob, given read then drive before the Session opened, must list the \
          Session (listed {bob_lists:?}) and read every line including the opening: \
          alice reads {} lines, bob {}",
         alice_has.len(),
@@ -3105,8 +3117,11 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     let held_before = session_pages(&alice, &room, SESSION, &held).0;
     for m in [&bob, &carol, &eve, &frank] {
         let (actual, cursors) = session_pages(m, &room, SESSION, &boundary);
-        assert_eq!(actual, expected,
-            "PRODUCT D5: {}'s explicit pages after late-key/recovery differ from author's order/Details", m.name);
+        assert_eq!(
+            actual, expected,
+            "PRODUCT: {}'s explicit pages after recovery differ from author's order/Details",
+            m.name
+        );
         assert!(
             cursors.len() > 1,
             "PRODUCT: {} lost cross-page activity",
@@ -3136,7 +3151,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
             m.name
         );
     }
-    eprintln!("[proof] D5 daemon: late-key Bob, IO26 away Carol and first-pull Frank, in-time Eve; {} lines across {} explicit pages equal author including known prompt/replies/multipart Details; retained public cursor stable after newer steps",
+    eprintln!("[proof] IO-26 daemon: away Carol, first-pull Frank, in-time Eve and Bob (drive granted before the opening); {} lines across {} explicit pages equal author including known prompt/replies/multipart Details; retained public cursor stable after newer steps",
         expected.len(), author_cursors.len());
     // No deterministic pause inside the older-record recovery walk is staged here.
     eprintln!("[proof] NOT OBSERVED: paging back while older recovered steps are still landing");

@@ -4247,11 +4247,18 @@ final class FirstRunProof: XCTestCase {
                 } while Date() < until
                 throw Apparatus("staging not achieved: alice does not hold Session \(letter) as the author wrote it within \(Int(seconds)) s; author holds \(authored.count) records, alice \(seen.map { String($0.count) } ?? "none")")
             }
-            // A and B reach alice while she is up: A ended, B left open.
+            // A and B reach alice while she is up: A ended, B left open. A node learns an ended
+            // Session only if it saw it open, so alice holds A's prompt while A is still open, and
+            // only then does the author end it (as the original owner's A was held before C).
             try authorSays(middleSessions["A"] ?? "", middlePrompts["A"] ?? "")
-            try authorEnds(middleSessions["A"] ?? "")
-            try authorSays(middleSessions["B"] ?? "", middlePrompts["B"] ?? "")
             try aliceHoldsAsAuthored("A", within: 90)
+            try authorEnds(middleSessions["A"] ?? "")
+            let endedSeenUntil = Date().addingTimeInterval(90)
+            while sessionOpen("alice", voxEnv, middleSessions["A"] ?? "", author: owner.fp) != false, Date() < endedSeenUntil {
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+            try aliceHoldsAsAuthored("A", within: 30)
+            try authorSays(middleSessions["B"] ?? "", middlePrompts["B"] ?? "")
             try aliceHoldsAsAuthored("B", within: 90)
             guard sessionOpen("alice", voxEnv, middleSessions["A"] ?? "", author: owner.fp) == false,
                   sessionOpen("alice", voxEnv, middleSessions["B"] ?? "", author: owner.fp) == true else {
