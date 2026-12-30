@@ -485,8 +485,32 @@ fn session_row(m: &Member, room: &str) -> Option<serde_json::Value> {
         .find(|v| v["id"] == SESSION)
 }
 
+/// The public post a member reads as its witness of the owner's public participant.
+const PUBLIC_WITNESS: &str = "public-participant-witness-proof";
+
+/// Whether `m`'s own participation table (`vox room board --json`, the daemon's canonical
+/// participation fold over the public rows `m` holds) lists `author`'s `handle`.
+fn board_lists(m: &Member, room: &str, author: &str, handle: &str) -> bool {
+    let (ok, out, _) = m.vox(&["room", "board", room, "--json"], None);
+    ok && serde_json::from_str::<serde_json::Value>(out.trim()).is_ok_and(|board| {
+        board["participants"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["author"] == author && row["session"] == handle)
+        })
+    })
+}
+
 /// Private Session ids are never public routing aliases, even with Drive. The node and its
 /// explicitly announced public participant remain addressable without Drive.
+///
+/// Addressability is judged from what the member itself holds: its participation fold lists a
+/// participant only through a public row it has (`history.rs`, `Query::Participants` reads the
+/// rendered witnesses), and consent is forward-only, so a member whose Read came after the
+/// participant's first announcement holds no witness of it. For such a member the owner speaks
+/// publicly again as the same Session once that Read is ready — the receipt names the same opaque
+/// handle (`public_participant::for_public_action` keeps one binding per room and Session) — and
+/// the member must read it and list the handle in its own table before the addressability
+/// assertion below; a table that never shows it cannot measure that assertion.
 fn session_target(member: &Member, owner: &Member, room: &str, public_target: &str) {
     let target = format!("{}/{SESSION}", owner.fp);
     let (ok, out, err) = member.vox(
@@ -535,6 +559,45 @@ fn session_target(member: &Member, owner: &Member, room: &str, public_target: &s
         ok,
         "PRODUCT: member could not address the node independently of Drive: {out}{err}"
     );
+    let handle = public_target
+        .rsplit_once('/')
+        .map_or(public_target, |(_, handle)| handle);
+    if !board_lists(member, room, &owner.fp, handle) {
+        let (ok, out, err) = owner.vox(
+            &[
+                "room",
+                "post",
+                room,
+                "--session",
+                SESSION,
+                "--json",
+                PUBLIC_WITNESS,
+            ],
+            None,
+        );
+        assert!(
+            ok,
+            "APPARATUS (staging): {} could not speak publicly from her Session: {out}{err}",
+            owner.name
+        );
+        let receipt: serde_json::Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("PRODUCT: public post receipt is not JSON: {out}; {e}"));
+        assert_eq!(
+            receipt["session"].as_str(),
+            Some(handle),
+            "PRODUCT: the same Session's later public post named another participant: {receipt}"
+        );
+        assert!(
+            until(Duration::from_secs(60), || {
+                member.reads(room, PUBLIC_WITNESS) && board_lists(member, room, &owner.fp, handle)
+            }),
+            "CANNOT MEASURE: {}'s public read or participation table never showed {}'s public \
+             handle {handle}, though it posted publicly as it after {}'s Read was ready",
+            member.name,
+            owner.name,
+            member.name
+        );
+    }
     assert!(
         until(Duration::from_secs(60), || {
             member.vox(
@@ -547,7 +610,8 @@ fn session_target(member: &Member, owner: &Member, room: &str, public_target: &s
                     "public-participant-target-proof",
                 ],
                 None,
-            ).0
+            )
+            .0
         }),
         "PRODUCT: {} could not address {public_target}, the explicitly participating public handle, independently of Drive",
         member.name
@@ -2630,8 +2694,49 @@ fn session_lines(m: &Member, room: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// One explicit page, asked again while the node tears it. A page a fold of the room's Session
+/// activity tore is the documented refusal (`SESSION_ACTIVITY_CHANGED`); the client re-asks a
+/// page with a cursor once, and a person then refreshes the same page, so this does too, at the
+/// client's own pace (`SESSION_PAGE_POLL`) for its own patience (`SESSION_PAGE_PATIENCE`).
+/// Returns the last answer and whether it was that refusal.
+fn explicit_page(
+    m: &Member,
+    room: &str,
+    session: &str,
+    cursor: &str,
+) -> (bool, String, String, bool) {
+    use vox_core::node::ipc::{SESSION_ACTIVITY_CHANGED, SESSION_PAGE_PATIENCE, SESSION_PAGE_POLL};
+    let moving = format!(
+        "vox: {}",
+        vox_core::error::Error::StreamRefused(SESSION_ACTIVITY_CHANGED)
+    );
+    let began = Instant::now();
+    loop {
+        let (ok, out, err) = m.vox(
+            &[
+                "room",
+                "session",
+                room,
+                session,
+                "--details",
+                "--json",
+                "--before",
+                cursor,
+            ],
+            None,
+        );
+        let torn = !ok && err.lines().any(|line| line.trim() == moving);
+        if !torn || began.elapsed() >= SESSION_PAGE_PATIENCE {
+            return (ok, out, err, torn);
+        }
+        std::thread::sleep(SESSION_PAGE_POLL);
+    }
+}
+
 /// Explicit CLI paging, including Details. Unlike the CLI's newest-turn convenience read,
 /// every request carries an entry-hash cursor and therefore exercises bounded page selection.
+/// A page its node kept tearing for the client's whole patience cannot measure that page: the
+/// node's Session activity was still moving, which says nothing about the cursor's interval.
 fn session_pages(
     m: &Member,
     room: &str,
@@ -2647,22 +2752,16 @@ fn session_pages(
             "PRODUCT: paging repeated cursor {cursor}"
         );
         cursors.push(cursor.clone());
-        let (ok, out, err) = m.vox(
-            &[
-                "room",
-                "session",
-                room,
-                session,
-                "--details",
-                "--json",
-                "--before",
-                &cursor,
-            ],
-            None,
-        );
+        let (ok, out, err, torn) = explicit_page(m, room, session, &cursor);
         assert!(
             ok,
-            "PRODUCT: {} could not page before {cursor}: {out}{err}",
+            "{}: {} could not page before {cursor}: {out}{err}",
+            if torn {
+                "CANNOT MEASURE: the node kept tearing the page as the room's Session activity \
+                 moved, past the client's patience"
+            } else {
+                "PRODUCT"
+            },
             m.name
         );
         let page: Vec<serde_json::Value> = out

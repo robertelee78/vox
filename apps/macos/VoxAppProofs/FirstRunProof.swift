@@ -5480,9 +5480,43 @@ final class FirstRunProof: XCTestCase {
             }
             // The app shows it: C is in the Ended menu (by that title, or the item's identifier
             // `session-<first 8 of the id>`), and its original entry shows the prompt.
-            func chooseEnded() -> Bool {
-                guard locate(ui, Key.id("sessions-ended")) != nil,
-                      tap(ui, Key.id("sessions-ended"), "Ended menu in the top row") else { return false }
+            /// The Ended menu sits at the strip's far end: two long unnamed Session tabs push it past
+            /// the strip's viewport. A person scrolls the strip sideways to it, as this does with
+            /// the actual scroll gesture on the strip; offscreen alone is never a product verdict,
+            /// and a strip that cannot be moved to it is APPARATUS.
+            func scrollEndedIntoView() throws {
+                let strip = ui.windows.firstMatch.scrollViews.matching(identifier: "room-session-tabs").firstMatch
+                guard strip.exists, let menu = locate(ui, Key.id("sessions-ended")) else { return }
+                func reached() -> Bool {
+                    let f = menu.frame, s = strip.frame
+                    return s.minX <= f.minX && f.maxX <= s.maxX && ui.windows.firstMatch.frame.contains(f)
+                }
+                var sign: CGFloat = -1
+                var flips = 0
+                for _ in 0..<40 where !reached() {
+                    let before = menu.frame
+                    let toward = before.maxX > strip.frame.maxX ? CGFloat(1) : CGFloat(-1)
+                    strip.scroll(byDeltaX: 200 * sign * toward, deltaY: 0)
+                    Thread.sleep(forTimeInterval: 0.3)
+                    let after = menu.frame
+                    if after.minX == before.minX {
+                        // Unmoved: the end of the strip, or the gesture's sign is the other way.
+                        flips += 1
+                        sign = -sign
+                        guard flips <= 2 else { break }
+                    } else if abs(after.midX - strip.frame.midX) > abs(before.midX - strip.frame.midX) {
+                        sign = -sign
+                    }
+                }
+                guard reached() else {
+                    keepTree(ui, "the Ended menu could not be scrolled into the tab strip")
+                    throw Apparatus("the tab strip \(strip.frame) could not be scrolled sideways to bring the Ended menu \(menu.frame) into view; this is the proof's navigation, not a verdict on the app")
+                }
+            }
+            func chooseEnded() throws -> Bool {
+                guard locate(ui, Key.id("sessions-ended")) != nil else { return false }
+                try scrollEndedIntoView()
+                guard tap(ui, Key.id("sessions-ended"), "Ended menu in the top row") else { return false }
                 let until = Date().addingTimeInterval(10)
                 repeat {
                     if let item = locate(ui, Key.menuItem(titleC))
@@ -5496,13 +5530,13 @@ final class FirstRunProof: XCTestCase {
                 ui.typeKey(.escape, modifierFlags: [])
                 return false
             }
-            var chosen = chooseEnded()
+            var chosen = try chooseEnded()
             if !chosen {
                 // A room is read when it is shown: show another room and work again, as a person
                 // would, before judging C missing from the app.
                 tap(ui, Key.id("room-other"), "other in the sidebar", premise: inRoom(vox, voxEnv, "other"))
                 tap(ui, Key.id("room-work"), "work in the sidebar", premise: inRoom(vox, voxEnv, "work"))
-                chosen = chooseEnded()
+                chosen = try chooseEnded()
             }
             guard chosen else {
                 keepTree(ui, "C is not in the Ended menu")
