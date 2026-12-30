@@ -1,6 +1,6 @@
 # Sessions
 
-Applies to Vox v0.4.20.
+Applies to the v0.5.4 implementation candidate; this is not a release announcement.
 
 This page shows how to put an agent's sessions in the right room, follow what a session does,
 and drive it. To drive a session, the agent's node must trust your node with **read + drive**
@@ -220,6 +220,19 @@ uses the first held activity as its boundary and asks the Session's original aut
 when pressed. The screen action selects only this boundary; use the CLI to choose a different held entry.
 Read its outcome; a saved operation can be resumed or cancelled separately. This recovery does not
 complete or acknowledge the room's unresolved older-history gap.
+
+Older activity can remain unread because its Drive key was not received or was retired. Recovery
+reports that limit; it does not mean all older history arrived. Independently readable generations
+and new activity can continue. Read the saved outcome before resuming or acknowledging a gap.
+
+The sender keeps bounded pending key-delivery state. If capacity eviction loses retained delivery
+material, its daemon log names the affected member and generation. That is a loss report, not a
+receipt or evidence that the member received the history.
+
+Private Session exchange needs compatible versions on the author and its Drive holders.
+Incompatible private peers refuse the exchange rather than sending private activity through the
+shared room feed. An older binary cannot read the new private Drive-state format. Keep using the
+upgraded profile; do not return to an older binary or reset trust to work around that refusal.
 
 After an upgrade, an old donor-wide gap can say **Older Session history not fully recovered**.
 **Recover eligible older Session history** requests bounded history from currently eligible authors
