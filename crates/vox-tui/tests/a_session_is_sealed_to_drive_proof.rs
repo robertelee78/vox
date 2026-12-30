@@ -42,7 +42,10 @@
 //!    after earlier activity, sees the open Session and reads only its subsequent steps. After
 //!    losing and regaining drive he keeps previously read history, misses the revoked interval,
 //!    and reads new steps. Revision-3 requests to both the author and an authorized relay return
-//!    no ciphertext from before his first grant or from before his regrant.
+//!    no ciphertext from before his first grant or from before his regrant. Once the Session has
+//!    ended, a driver granted after the end learns it as ended — retained lifecycle, none of the
+//!    missed steps — and the same Session id, opened again by the harness's hook, is open for the
+//!    author, that driver and the one who held it through the end.
 //! 7. **Every step it is owed, across pages** (ADR-057 IO-26, H-27; its own test,
 //!    `a_member_receives_every_session_step_written_while_it_was_away`). A member away while more
 //!    than a private pull page of steps is written reads them all once back; a member given drive
@@ -1697,6 +1700,18 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         before,
         "PRODUCT: granting access to an ended Session backfilled its activity"
     );
+    // The copies that grant wrote inside it — the opening and the end — leave the Session ended
+    // for the author and for the driver who held it through the end: a copied opening neither
+    // reopens it nor moves it back among the open ones.
+    for m in [&alice, &dave] {
+        assert_eq!(
+            session_state(m, &room, SESSION),
+            Some(false),
+            "PRODUCT: {} lists the ended Session otherwise after its lifecycle was copied for a \
+             later grant",
+            m.name
+        );
+    }
     private_wire_refused(
         &mut bob,
         None,
@@ -1714,18 +1729,43 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         Some(false),
         "PRODUCT: driver lost the sealed end after reopening its own data root"
     );
+    // The same Session id opens again, through the harness's own prompt hook: it is open again
+    // for the author, for the driver who held it through the end and for the driver granted after
+    // it — the earlier end is current for none of them.
+    let (ok, out, err) = alice.vox_with(
+        &["agent", "hook", "--node", "default", "--room", &room],
+        Some(&format!(
+            r#"{{"session_id":"{SESSION}","hook_event_name":"UserPromptSubmit","cwd":"/tmp","transcript_path":"/tmp/t.jsonl","prompt":"open again after the sealed end"}}"#
+        )),
+        &[("CLAUDE_CODE_ENTRYPOINT", "cli")],
+    );
+    assert!(
+        ok,
+        "PRODUCT: the real UserPromptSubmit hook could not open the ended Session again: {out}{err}"
+    );
+    for m in [&alice, &dave, &bob] {
+        assert!(
+            until(Duration::from_secs(60), || session_state(m, &room, SESSION)
+                == Some(true)),
+            "PRODUCT: {} did not see the same Session open again after its end",
+            m.name
+        );
+    }
 }
 
 fn session_state(member: &Member, room: &str, session: &str) -> Option<bool> {
     let (ok, out, err) = member.vox(&["room", "sessions", room, "--json"], None);
     assert!(ok, "PRODUCT: Session listing failed: {out}{err}");
+    // A genuine reopen lists the ended instance and the new one under the same Session id;
+    // the newest instance is the Session's state now.
     out.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
             serde_json::from_str::<serde_json::Value>(line)
                 .unwrap_or_else(|e| panic!("PRODUCT: malformed Session listing: {line}; {e}"))
         })
-        .find(|row| row["id"] == session)
+        .filter(|row| row["id"] == session)
+        .max_by_key(|row| row["opened_millis"].as_u64().unwrap_or(0))
         .map(|row| {
             row["open"]
                 .as_bool()
@@ -2644,11 +2684,22 @@ fn restart(m: &mut Member, anchor: &str, log: &Path) {
         .spawn()
         .expect("APPARATUS: restart a daemon");
     m._daemon = Some(Proc(child));
-    assert!(
-        until(Duration::from_secs(90), || m.vox(&["room", "list"], None).0),
-        "CANNOT MEASURE: {}'s restarted daemon never answered `vox room list`",
-        m.name
-    );
+    if !until(Duration::from_secs(90), || m.vox(&["room", "list"], None).0) {
+        // What the daemon said and whether it is still running: the log is the daemon's own
+        // file, read before the scratch root goes.
+        let exited = m
+            ._daemon
+            .as_mut()
+            .and_then(|proc| proc.0.try_wait().ok().flatten())
+            .is_some();
+        let said =
+            std::fs::read_to_string(log).unwrap_or_else(|e| format!("<log unreadable: {e}>"));
+        panic!(
+            "CANNOT MEASURE: {}'s restarted daemon never answered `vox room list` (exited: \
+             {exited}); its log:\n{said}",
+            m.name
+        );
+    }
 }
 
 /// Up to `limit` rounds until `done`: alice appends one private Session step, and the

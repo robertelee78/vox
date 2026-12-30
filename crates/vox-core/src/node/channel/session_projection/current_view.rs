@@ -31,6 +31,17 @@ const GENERATION_PACKAGE: u8 = 9;
 // Only an original local append moves this marker. Incoming private activity and
 // retention cannot change another author's Current stamp.
 const OWN_TIP: u8 = 10;
+/// A Session's end (`SESSION_END`), one per group. With its `ENDED_OPENING` it is the ended
+/// lifecycle the page walk serves after the active work and the request dispositions, which
+/// wait for the reader's seen point under `DECIDED`.
+const ENDED: u8 = 11;
+/// The opening an ended Session's end closed (a refresh's copy of it once published), which the
+/// ended walk serves with that end.
+const ENDED_OPENING: u8 = 12;
+/// The ended pairings in newest-first change order, one `run_key` per pairing naming its end:
+/// the walk reads it backwards and stops at the reader's seen point without touching every
+/// retained ended Session.
+const ENDED_RUN: u8 = 13;
 
 pub(in crate::node::channel) fn own_tip(
     snapshot: &Snapshot,
@@ -209,6 +220,102 @@ pub(in crate::node::channel) fn generation_package(
     Ok(Some(seq))
 }
 
+/// The created time of the selected lifecycle record `id`, read from its own row in the batch as
+/// `Opening::record` reads one from a snapshot. The fold's instance rule (`build.rs`) binds a
+/// refresh's copy to the lifecycle it copies by this time, which the copy keeps, so the
+/// directory applies the same rule with no original-versus-copy test. A lifecycle record has no
+/// activity fact. `None` when no row of it is readable: the lifecycle it selected then stays as
+/// it was, rather than the write failing.
+fn selected_created(batch: &Batch<'_>, sek: &Sek, room: &Digest32, id: u64) -> Result<Option<u64>> {
+    let Some(sealed) = batch.get_segment_bounded(
+        room,
+        SegmentKind::PrivateSession,
+        id,
+        2 * crate::node::sessionstream::MAX_RECORD,
+    )?
+    else {
+        return Ok(None);
+    };
+    let plain = open_segment(sek, SegmentKind::PrivateSession, id, &sealed)?;
+    Ok(Stored::read(&plain)
+        .ok()
+        .and_then(|stored| stored.row.map(|row| row.created_millis)))
+}
+
+/// The lifecycle records a group's selection names, read before the write opens: its active
+/// opening, its ended pairing's end and that pairing's opening.
+#[derive(Clone, Copy)]
+struct Selected {
+    active: Option<u64>,
+    ended: Option<u64>,
+    ended_opening: Option<u64>,
+    active_at: Option<u64>,
+    ended_at: Option<u64>,
+    ended_opening_at: Option<u64>,
+}
+
+impl Selected {
+    fn of(batch: &Batch<'_>, sek: &Sek, room: &Digest32, group: &Digest32) -> Result<Self> {
+        let locator = |k: Key| -> Result<Option<u64>> {
+            super::storage::find_in(batch, sek, room, INDEX, &k)
+        };
+        let active = locator(key(OPEN, group, 0))?;
+        let ended = locator(key(ENDED, group, 0))?;
+        let ended_opening = locator(key(ENDED_OPENING, group, 0))?;
+        let created = |id: Option<u64>| match id {
+            Some(id) => selected_created(batch, sek, room, id),
+            None => Ok(None),
+        };
+        Ok(Self {
+            active_at: created(active)?,
+            ended_at: created(ended)?,
+            ended_opening_at: created(ended_opening)?,
+            active,
+            ended,
+            ended_opening,
+        })
+    }
+
+    /// An ended pairing's run position: its newest record.
+    fn change(&self) -> Option<u64> {
+        self.ended
+            .map(|end| self.ended_opening.map_or(end, |opening| opening.max(end)))
+    }
+}
+
+/// An ended pairing's run entry: kind, its change position, then its group, so the run reads
+/// newest change first and each entry names its own group without another lookup.
+fn run_key(group: &Digest32, change: u64) -> Key {
+    let mut k = [0; 64];
+    k[0] = ENDED_RUN;
+    k[1..9].copy_from_slice(&change.to_be_bytes());
+    k[9..41].copy_from_slice(group);
+    k
+}
+
+fn run_group(k: &Key) -> Result<Digest32> {
+    k[9..41]
+        .try_into()
+        .map_err(|_| Error::MalformedBundle("Session ended run group"))
+}
+
+fn ended_run_clear(index: &mut Write<'_, '_>, group: &Digest32, change: Option<u64>) -> Result<()> {
+    if let Some(change) = change {
+        index.set(INDEX, run_key(group, change), None)?;
+    }
+    Ok(())
+}
+
+fn ended_run_set(
+    index: &mut Write<'_, '_>,
+    group: &Digest32,
+    end: u64,
+    opening: Option<u64>,
+) -> Result<()> {
+    let change = opening.map_or(end, |opening| opening.max(end));
+    index.set(INDEX, run_key(group, change), Some(end))
+}
+
 /// A point-selected active opening and its exact metadata successors. Holding this
 /// snapshot keeps a multi-part copy independent of the new records it appends.
 pub(in crate::node::channel) struct Opening<'a> {
@@ -314,6 +421,14 @@ pub(in crate::node::channel) fn authored(
         .as_ref()
         .ok_or(Error::Profile("missing authored Session row"))?;
     let group = activity_index::group(&row.session_id, &row.author);
+    // The group's selection is read before the write opens the index; only a lifecycle
+    // record moves it.
+    let selected = match Envelope::parse(&row.body) {
+        Ok(env) if matches!(env.kind.as_str(), SESSION | SESSION_END) => {
+            Some(Selected::of(batch, sek, room, &group)?)
+        }
+        _ => None,
+    };
     let mut index = Write::open(batch, sek, room)?;
     let tip_key = key(OWN_TIP, &row.author, 0);
     let mut tip = crate::cbor::Encoder::new();
@@ -335,16 +450,120 @@ pub(in crate::node::channel) fn authored(
                     .unwrap_or(1);
                 // A refresh keeps the complete old opening selected until its
                 // last part commits, then publishes its new first part atomically.
+                let mut obsolete = false;
                 if let Some(opening) = current_opening.or_else(|| (part == 1).then_some(id)) {
-                    index.set(INDEX, key(OPEN, &group, 0), Some(opening))?;
+                    match current_opening {
+                        // `refresh_current_opening`'s copy of the active opening, as before.
+                        Some(_) => {
+                            index.set(INDEX, key(OPEN, &group, 0), Some(opening))?;
+                        }
+                        None => {
+                            // The fold's instance rule (`build.rs`): a lifecycle record belongs
+                            // to the selected instance its created time falls in. A copy keeps
+                            // its original's time; an opening after the end is the Session
+                            // opening again.
+                            if let Some(selected) = selected {
+                                match (selected.active, selected.ended) {
+                                    (None, None) => {
+                                        index.set(INDEX, key(OPEN, &group, 0), Some(opening))?;
+                                    }
+                                    (Some(_), None) => {
+                                        if selected
+                                            .active_at
+                                            .is_some_and(|at| row.created_millis < at)
+                                        {
+                                            obsolete = true;
+                                        } else {
+                                            index.set(
+                                                INDEX,
+                                                key(OPEN, &group, 0),
+                                                Some(opening),
+                                            )?;
+                                        }
+                                    }
+                                    (_, Some(end)) => {
+                                        let created = row.created_millis;
+                                        if selected.ended_opening_at.is_some_and(|at| created < at)
+                                        {
+                                            obsolete = true;
+                                        } else if let Some(ended_at) = selected.ended_at {
+                                            let change = selected.change();
+                                            if created <= ended_at {
+                                                index.set(
+                                                    INDEX,
+                                                    key(ENDED_OPENING, &group, 0),
+                                                    Some(opening),
+                                                )?;
+                                                ended_run_clear(&mut index, &group, change)?;
+                                                ended_run_set(
+                                                    &mut index,
+                                                    &group,
+                                                    end,
+                                                    Some(opening),
+                                                )?;
+                                            } else {
+                                                ended_run_clear(&mut index, &group, change)?;
+                                                index.set(INDEX, key(ENDED, &group, 0), None)?;
+                                                index.set(
+                                                    INDEX,
+                                                    key(ENDED_OPENING, &group, 0),
+                                                    None,
+                                                )?;
+                                                index.set(
+                                                    INDEX,
+                                                    key(OPEN, &group, 0),
+                                                    Some(opening),
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                index.set(INDEX, key(METADATA, &group, id), Some(id))?;
+                if !obsolete {
+                    index.set(INDEX, key(METADATA, &group, id), Some(id))?;
+                }
                 return index.seal();
             }
             SESSION_END => {
-                index.set(INDEX, key(OPEN, &group, 0), None)?;
-                index.set(INDEX, key(TURN, &group, 0), None)?;
-                index.set(INDEX, key(DECIDED, &[0; 32], id), Some(id))?;
+                // The fold's instance rule again. The Session's own end moves the opening from
+                // the active run to the pairing it closes; a copy of an ended pairing's end
+                // replaces it; an earlier instance's end, original or copied, changes nothing,
+                // so a reopened Session is never ended by one. HEAD always cleared TURN on an
+                // end; only an obsolete end arriving for an active instance preserves it.
+                if let Some(selected) = selected {
+                    let change = selected.change();
+                    let created = row.created_millis;
+                    match (selected.active, selected.ended) {
+                        (Some(_), _) if selected.active_at.is_some_and(|at| created < at) => {}
+                        (Some(opening), _) => {
+                            index.set(INDEX, key(OPEN, &group, 0), None)?;
+                            index.set(INDEX, key(TURN, &group, 0), None)?;
+                            index.set(INDEX, key(ENDED_OPENING, &group, 0), Some(opening))?;
+                            index.set(INDEX, key(ENDED, &group, 0), Some(id))?;
+                            ended_run_clear(&mut index, &group, change)?;
+                            ended_run_set(&mut index, &group, id, Some(opening))?;
+                        }
+                        (None, Some(_)) if selected.ended_at == Some(created) => {
+                            index.set(INDEX, key(TURN, &group, 0), None)?;
+                            index.set(INDEX, key(ENDED, &group, 0), Some(id))?;
+                            ended_run_clear(&mut index, &group, change)?;
+                            ended_run_set(&mut index, &group, id, selected.ended_opening)?;
+                        }
+                        (None, Some(_)) => {
+                            index.set(INDEX, key(TURN, &group, 0), None)?;
+                        }
+                        (None, None) => {
+                            // An opening may have expired or a directory predate this record.
+                            // Keep the end reachable to a cursor reader on its own.
+                            index.set(INDEX, key(TURN, &group, 0), None)?;
+                            index.set(INDEX, key(ENDED, &group, 0), Some(id))?;
+                            ended_run_set(&mut index, &group, id, None)?;
+                        }
+                    }
+                }
                 return index.seal();
             }
             _ => {}
@@ -394,6 +613,16 @@ pub(super) fn remove(index: &mut Write<'_, '_>, id: u64, saved: &Stored) -> Resu
         clear(key(OPEN, &group, 0))?;
         clear(key(DECIDED, &[0; 32], id))?;
         clear(key(METADATA, &group, id))?;
+        // The ended walk serves an end only with the opening it closed: whichever is removed
+        // ends that pairing and its run entry, so no orphan end stays reachable.
+        let ended = index.find(INDEX, &key(ENDED, &group, 0))?;
+        let ended_opening = index.find(INDEX, &key(ENDED_OPENING, &group, 0))?;
+        if ended == Some(id) || ended_opening == Some(id) {
+            let change = ended.map(|end| ended_opening.map_or(end, |opening| opening.max(end)));
+            ended_run_clear(index, &group, change)?;
+            index.set(INDEX, key(ENDED_OPENING, &group, 0), None)?;
+            index.set(INDEX, key(ENDED, &group, 0), None)?;
+        }
     } else {
         clear(key(TURN, &group, 0))?;
         clear(key(DECIDED, &[0; 32], id))?;
@@ -519,6 +748,8 @@ fn page_inner(
         row: [0; 64],
         after: 0,
     });
+    // Set once the ended walk has passed its last group.
+    let mut finished = false;
     // At most eight maximum-size original records fit alongside the signed view.
     // Independently bound directory work on expired or empty selections.
     for _ in 0..32 {
@@ -528,13 +759,7 @@ fn page_inner(
         let checkpoint = cursor.clone();
         if cursor.row[0] == DECIDED {
             let selected = match seen {
-                None => {
-                    return Ok(Selection {
-                        records,
-                        before,
-                        next: None,
-                    });
-                }
+                None => None,
                 Some(_) => read.previous(
                     INDEX,
                     Some(key(
@@ -549,11 +774,13 @@ fn page_inner(
                 )?,
             };
             let Some((_, id)) = selected.filter(|(k, _)| k[0] == DECIDED) else {
-                return Ok(Selection {
-                    records,
-                    before,
-                    next: None,
-                });
+                // The request dispositions are done, at once for a reader with no seen point:
+                // the ended lifecycle follows them, newest change first.
+                cursor = Resume {
+                    row: run_key(&[0; 32], u64::MAX),
+                    after: 0,
+                };
+                continue;
             };
             cursor.after = id;
             if id > through {
@@ -562,33 +789,133 @@ fn page_inner(
             if let Some(seen) = seen {
                 // Read only the original header, not cached Session plaintext, and stop
                 // the newest-first run as soon as it reaches this author's seen point.
-                let segment = snapshot
-                    .get_segment_bounded(
-                        room,
-                        SegmentKind::PrivateSession,
-                        id,
-                        2 * crate::node::sessionstream::MAX_RECORD,
-                    )?
-                    .ok_or(Error::MalformedAtRest("current disposition missing"))?;
-                let plain = open_segment(sek, SegmentKind::PrivateSession, id, &segment)?;
-                let mut d = crate::cbor::Decoder::new(&plain);
-                if !matches!(
-                    (d.array()?, d.uint()?),
-                    (4, 1) | (7, 2) | (8, 3) | (8, 4) | (9, 5)
-                ) {
-                    return Err(Error::MalformedAtRest("current disposition version"));
-                }
-                let original = crate::node::sessionstream::Record::read(d.bytes()?)?;
-                if crate::node::sessionstream::scoped::Coordinate::of(&original) <= seen {
-                    return Ok(Selection {
-                        records,
-                        before,
-                        next: None,
-                    });
+                if coordinate_of(snapshot, sek, room, id)? <= seen {
+                    cursor = Resume {
+                        row: run_key(&[0; 32], u64::MAX),
+                        after: 0,
+                    };
+                    continue;
                 }
             }
             before.push(checkpoint);
             records.push(id);
+            continue;
+        }
+        if cursor.row[0] == ENDED_RUN {
+            // The ended walk, newest change first over the run index: each retained ended
+            // Session with the opening its end closed and that opening's metadata, for a reader
+            // with no seen point; for a reader with one, only the pairings whose opening or end
+            // is above it, stopping once both are at or below it, since an author's record ids
+            // and coordinates rise together. It follows the active work and the request
+            // dispositions, so nothing pending waits on retained lifecycle. The row is the
+            // pairing's run entry, whose value is its end; `after` is 0 at the pairing's start,
+            // else the last metadata selected. Each record's checkpoint re-enters its own
+            // sub-position, so a page cut at eight records, at the step bound or by the byte
+            // budget resumes without skipping or repeating an end. A reader's seen point is its
+            // connection's latest coordinate, as the disposition walk above assumes.
+            let previous = |row: &Key| -> Result<Option<Key>> {
+                Ok(read
+                    .previous(INDEX, Some(*row))?
+                    .filter(|(k, _)| k[0] == ENDED_RUN)
+                    .map(|(k, _)| k))
+            };
+            let Some(end) = read.find(INDEX, &cursor.row)? else {
+                let Some(next) = previous(&cursor.row)? else {
+                    finished = true;
+                    break;
+                };
+                cursor.row = next;
+                cursor.after = 0;
+                continue;
+            };
+            let group = run_group(&cursor.row)?;
+            let opening = read.find(INDEX, &key(ENDED_OPENING, &group, 0))?;
+            if cursor.after == 0 {
+                // An end is served only with the opening it closed, and to a reader with a
+                // seen point only when the opening or the end is above it. Without an
+                // opening, a cursor reader still learns an end above its point, but a reader
+                // with no cursor skips it as the directory always did.
+                let mut end_alone = false;
+                let taken = match (opening, seen) {
+                    (None, None) => false,
+                    (None, Some(seen)) => {
+                        let end_at = coordinate_of(snapshot, sek, room, end)?;
+                        if end_at <= seen {
+                            finished = true;
+                            break;
+                        }
+                        end_alone = true;
+                        true
+                    }
+                    (Some(_), None) => true,
+                    (Some(opening), Some(seen)) => {
+                        let end_at = coordinate_of(snapshot, sek, room, end)?;
+                        let opening_at = coordinate_of(snapshot, sek, room, opening)?;
+                        if end_at <= seen && opening_at <= seen {
+                            finished = true;
+                            break;
+                        }
+                        end_at > seen || opening_at > seen
+                    }
+                };
+                if end_alone {
+                    if end > through {
+                        let Some(next) = previous(&cursor.row)? else {
+                            finished = true;
+                            break;
+                        };
+                        cursor.row = next;
+                        cursor.after = 0;
+                        continue;
+                    }
+                    before.push(checkpoint);
+                    records.push(end);
+                    let Some(next) = previous(&cursor.row)? else {
+                        finished = true;
+                        break;
+                    };
+                    cursor.row = next;
+                    cursor.after = 0;
+                    continue;
+                }
+                let Some(opening) = opening.filter(|o| taken && *o <= through && end <= through)
+                else {
+                    let Some(next) = previous(&cursor.row)? else {
+                        finished = true;
+                        break;
+                    };
+                    cursor.row = next;
+                    cursor.after = 0;
+                    continue;
+                };
+                before.push(checkpoint);
+                records.push(opening);
+                cursor.after = opening;
+                continue;
+            }
+            // Only the pairing's own parts: its metadata runs from its opening up to its end
+            // when the end is the later record, else up to the author's tip, so a multipart
+            // opening copied after the end (a grant, then the end, then a refresh) is served
+            // whole and the active instance's later parts stay out.
+            let after = key(METADATA, &group, cursor.after);
+            if let Some((_, id)) = read
+                .next(INDEX, Some(after))?
+                .filter(|(k, id)| k[..33] == after[..33] && *id <= through)
+                .filter(|(_, id)| opening.is_none_or(|o| end <= o || *id < end))
+            {
+                before.push(cursor.clone());
+                cursor.after = id;
+                records.push(id);
+                continue;
+            }
+            before.push(cursor.clone());
+            records.push(end);
+            let Some(next) = previous(&cursor.row)? else {
+                finished = true;
+                break;
+            };
+            cursor.row = next;
+            cursor.after = 0;
             continue;
         }
         if cursor.after == 0 {
@@ -635,6 +962,36 @@ fn page_inner(
     Ok(Selection {
         records,
         before,
-        next: Some(cursor),
+        next: (!finished).then_some(cursor),
     })
+}
+
+/// The coordinate of the original record `id`, from its header alone: never cached Session
+/// plaintext.
+fn coordinate_of(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    id: u64,
+) -> Result<crate::node::sessionstream::scoped::Coordinate> {
+    let segment = snapshot
+        .get_segment_bounded(
+            room,
+            SegmentKind::PrivateSession,
+            id,
+            2 * crate::node::sessionstream::MAX_RECORD,
+        )?
+        .ok_or(Error::MalformedAtRest("current disposition missing"))?;
+    let plain = open_segment(sek, SegmentKind::PrivateSession, id, &segment)?;
+    let mut d = crate::cbor::Decoder::new(&plain);
+    if !matches!(
+        (d.array()?, d.uint()?),
+        (4, 1) | (7, 2) | (8, 3) | (8, 4) | (9, 5)
+    ) {
+        return Err(Error::MalformedAtRest("current disposition version"));
+    }
+    let original = crate::node::sessionstream::Record::read(d.bytes()?)?;
+    Ok(crate::node::sessionstream::scoped::Coordinate::of(
+        &original,
+    ))
 }
