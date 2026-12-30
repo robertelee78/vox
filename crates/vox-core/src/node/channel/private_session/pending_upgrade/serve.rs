@@ -1,7 +1,8 @@
 //! Private serving uses the same compact permission view as receive/replay. Continuity and
 //! the first donor incarnation save run on the native owner, never under the room lock.
-//! An excluded recipient's own Denial is a read alone: it is captured under the room lock
-//! ([`ChannelState::capture_denied`]) and verified off it with the same checks.
+//! An excluded recipient's own Denial, and a relay ask's holder authorization, are reads
+//! alone: each is captured under the room lock ([`ChannelState::capture_scoped_facts`]) and
+//! verified off it with the same checks.
 use super::*;
 #[cfg(feature = "authority-candidate")]
 use crate::log::history::SignedEntryKind;
@@ -51,8 +52,9 @@ fn empty_page(room: Digest32, epoch: u64, author: Digest32) -> scoped::Page {
 /// The public room facts a scoped page's principals are checked under: this node, the asking
 /// peer and the author, each a current member of the settled room this node has not left.
 /// Nothing private: no Drive state, Session index or history. `serve_scoped` borrows its
-/// captured upgrade's; an excluded recipient's own Denial is verified against the one
-/// [`Denied`] captures under the room lock, off that lock. Both run these same checks.
+/// captured upgrade's; an excluded recipient's own Denial and a relay ask's holder
+/// authorization are verified against the one [`ScopedFacts`] captures under the room lock,
+/// off that lock. All run these same checks.
 pub(crate) struct ScopedPrincipals<'a> {
     room: Digest32,
     epoch: u64,
@@ -94,14 +96,14 @@ impl ScopedPrincipals<'_> {
         &self,
         snapshot: &Snapshot,
         sek: &Sek,
-        ask: &scoped::Ask,
+        author: &Digest32,
     ) -> Result<Option<private_controls::Saved>> {
         private_controls::read(
             snapshot,
             sek,
             &self.room,
             Slot::Current {
-                author: ask.author,
+                author: *author,
                 recipient: self.me,
             },
         )
@@ -109,10 +111,10 @@ impl ScopedPrincipals<'_> {
 
     /// Whether `state` is this room's, this epoch's, the asked author's, at that author's
     /// current membership.
-    fn binds(&self, state: &VerifiedControl, ask: &scoped::Ask) -> bool {
+    fn binds(&self, state: &VerifiedControl, author: &Digest32) -> bool {
         state.room == self.room
             && state.epoch == self.epoch
-            && state.author == ask.author
+            && state.author == *author
             && self.membership(&state.author) == Some(state.author_membership)
     }
 
@@ -157,10 +159,10 @@ impl ScopedPrincipals<'_> {
     }
 }
 
-/// What an excluded recipient's own Denial is verified against off the room lock: the public
-/// room facts above for this node, the peer and the author (this node) alone, with the room's
-/// key reader. No Drive state, Session index, history or pending write is captured or reserved.
-pub(crate) struct Denied {
+/// What an off-lock verification of a scoped ask is checked against: the public room facts
+/// above for this node, the peer and the author alone, with the room's key reader. No Drive
+/// state, Session index, history or pending write is captured or reserved.
+pub(crate) struct ScopedFacts {
     room: Digest32,
     epoch: u64,
     me: Digest32,
@@ -172,10 +174,47 @@ pub(crate) struct Denied {
     removed: BTreeSet<Digest32>,
 }
 
-impl Denied {
-    /// Verify with the one Denial verifier `serve_scoped` runs, then the excluded recipient's
-    /// own rule: the revision its ask claims is not beyond its Denial's. The answer carries
-    /// that Denial alone, under the author's exact Current state stamp for the emission fence.
+impl ScopedFacts {
+    fn principals(&self) -> ScopedPrincipals<'_> {
+        ScopedPrincipals {
+            room: self.room,
+            epoch: self.epoch,
+            me: self.me,
+            settled: self.settled,
+            me_left: self.me_left,
+            memberships: &self.memberships,
+            removed: &self.removed,
+        }
+    }
+
+    /// The checks `serve_scoped` opens with, for this node, `peer` and `author`: the captured
+    /// removal generation, the public room facts, and the author's exact Current state for this
+    /// node, bound to this room, this epoch and the author's current membership.
+    fn admitted(
+        &self,
+        store: &Store,
+        sek: &Sek,
+        author: &Digest32,
+        peer: &Digest32,
+    ) -> Result<(ScopedPrincipals<'_>, Snapshot, private_controls::Saved)> {
+        let refused = || Error::StreamRefused("private Session room unavailable");
+        governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
+        let principals = self.principals();
+        principals.admit(peer, author)?;
+        let snapshot = store.snapshot()?;
+        let current = principals
+            .current(&snapshot, sek, author)?
+            .ok_or_else(refused)?;
+        if !principals.binds(&current.control, author) {
+            return Err(refused());
+        }
+        Ok((principals, snapshot, current))
+    }
+
+    /// An excluded recipient's own Denial: the one Denial verifier `serve_scoped` runs, then
+    /// the excluded recipient's own rule: the revision its ask claims is not beyond its
+    /// Denial's. The answer carries that Denial alone, under the author's exact Current state
+    /// stamp for the emission fence.
     pub(crate) fn denial(
         self,
         store: &Store,
@@ -183,26 +222,8 @@ impl Denied {
         peer: Digest32,
         charge: BufferCharge,
     ) -> Result<ScopedPage> {
-        let refused = || Error::StreamRefused("private Session room unavailable");
         self.sek.with(|sek| {
-            governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
-            let principals = ScopedPrincipals {
-                room: self.room,
-                epoch: self.epoch,
-                me: self.me,
-                settled: self.settled,
-                me_left: self.me_left,
-                memberships: &self.memberships,
-                removed: &self.removed,
-            };
-            principals.admit(&peer, &ask.author)?;
-            let snapshot = store.snapshot()?;
-            let current = principals
-                .current(&snapshot, sek, &ask)?
-                .ok_or_else(refused)?;
-            if !principals.binds(&current.control, &ask) {
-                return Err(refused());
-            }
+            let (principals, snapshot, current) = self.admitted(store, sek, &ask.author, &peer)?;
             let denial = principals.denial(&snapshot, sek, &current.control, &ask, &peer)?;
             if ask.policy > denial.revision {
                 return Err(Error::StreamRefused("private author unavailable"));
@@ -217,6 +238,31 @@ impl Denied {
                 expiring: None,
                 charge,
             })
+        })
+    }
+
+    /// A relay ask's authorization, with the holder rule `serve_scoped` applies before any
+    /// inventory lookup: the author's exact Current state holds this node as carrier and `peer`
+    /// as recipient now. Nothing of the hidden inventory is read, so a refused ask has no
+    /// page, receipt or pending write to reserve.
+    pub(crate) fn relay_holder(
+        self,
+        store: &Store,
+        author: Digest32,
+        peer: Digest32,
+    ) -> Result<()> {
+        let refused = || Error::StreamRefused("private Session room unavailable");
+        self.sek.with(|sek| {
+            let (_, _, current) = self.admitted(store, sek, &author, &peer)?;
+            let holds = |id: &Digest32| {
+                current
+                    .control
+                    .current_holder(id, |id| self.principals().membership(id))
+            };
+            if !holds(&self.me) || !holds(&peer) {
+                return Err(refused());
+            }
+            Ok(())
         })
     }
 }
@@ -296,20 +342,21 @@ impl ChannelState {
         )
     }
 
-    /// Capture under the room lock for the off-lock serve of an excluded recipient's own
-    /// Denial ([`Denied::denial`]): the public probe, then exactly the membership facts
+    /// Capture under the room lock for an off-lock verification ([`ScopedFacts::denial`],
+    /// [`ScopedFacts::relay_holder`]): the public probe, then exactly the membership facts
     /// `capture_private_component` takes for this node, the peer and the asked author, at the
     /// author membership the ask names. Nothing else of the room crosses the lock.
-    pub(crate) fn capture_denied(
+    pub(crate) fn capture_scoped_facts(
         &self,
         store: &Store,
         room: Digest32,
         epoch: u64,
         peer: &Digest32,
-        ask: &scoped::Ask,
-    ) -> Result<Denied> {
+        author: Digest32,
+        author_membership: u64,
+    ) -> Result<ScopedFacts> {
         let removal_generation = self.prepare_scoped_probe(store, room, epoch, peer)?;
-        if self.scoped_membership(ask.author) != Some(ask.author_membership) {
+        if self.scoped_membership(author) != Some(author_membership) {
             return Err(Error::StreamRefused("private author membership changed"));
         }
         let snapshot = store.snapshot()?;
@@ -321,7 +368,7 @@ impl ChannelState {
             self.now_hint,
         )?;
         let mut removed = BTreeSet::new();
-        for id in [self.me(), *peer, ask.author] {
+        for id in [self.me(), *peer, author] {
             if view.is_member_removed(&id)? {
                 removed.insert(id);
             }
@@ -332,14 +379,14 @@ impl ChannelState {
             &self.channel_id,
             removal_generation,
         )?;
-        let memberships = [self.me(), *peer, ask.author]
+        let memberships = [self.me(), *peer, author]
             .into_iter()
             .filter(|id| {
                 self.authors.contains_key(id) && !self.has_left(id) && !removed.contains(id)
             })
             .map(|id| (id, self.admission(&id).0))
             .collect();
-        Ok(Denied {
+        Ok(ScopedFacts {
             room,
             epoch,
             me: self.me(),
@@ -404,12 +451,12 @@ impl PendingUpgrade {
         principals.admit(&peer, &ask.author)?;
         let snapshot = store.snapshot()?;
         let current = principals
-            .current(&snapshot, sek, &ask)?
+            .current(&snapshot, sek, &ask.author)?
             .ok_or_else(refused)?;
         let state = &current.control;
         let membership = |id: &Digest32| principals.membership(id);
         let mut page = empty_page(self.room, self.epoch, ask.author);
-        if !principals.binds(state, &ask) {
+        if !principals.binds(state, &ask.author) {
             return Err(refused());
         }
         let carrier = state.current_holder(&self.me, membership);

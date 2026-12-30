@@ -3767,11 +3767,34 @@ final class FirstRunProof: XCTestCase {
     ///   Session; the cancelled status remained, with no Resume or Cancel control brought back.
     ///   That is the user outcome only: late-poll orderings are not staged or controlled. No other
     ///   Sessions journey runs under this step.
+    /// - Step `private-history-before` (selected only; never part of an unselected run, and
+    ///   independent of `private-history`): omp-owner, on its own daemon, authors four distinct
+    ///   Sessions of one author that alice may drive: A (prompted, ended) and B (prompted, left
+    ///   open), both received by alice; then alice's own daemon is stopped and restarted
+    ///   (an ordinary stop and start, never reset or re-granted) around C (prompted and ended) and a newer
+    ///   D (prompted, left open), so alice reads D and public activity, holds A and B as the
+    ///   author wrote them, and holds no C record once her projection is settled. That staging is read through `vox room session
+    ///   --raw --json` of both nodes; a C alice already holds before the click is APPARATUS, not
+    ///   a pass. The app selects D and clicks Recover older Session history from author; once the
+    ///   app shows `complete`, its control is not busy, a later public post of the author has
+    ///   reached alice, and her node says nothing is catching up (no provisional/refreshing note
+    ///   of `vox room sessions`, no catching-up note nor "not received yet" of `vox room session`,
+    ///   twice, a second apart; never reached is CANNOT MEASURE), alice's own `vox room session
+    ///   --raw --json` must hold C's original record (entry, author, time, body) as the author
+    ///   wrote it, her listing must show C ended and drivable, and the app's Ended menu must
+    ///   offer C and show that original entry (`entry-line-<raw entry hash>`) with its prompt. The recovery must take D's
+    ///   loaded D window's first entry (`sessionEntries.first?.id`, which the proof does not
+    ///   observe to be D's opening or its prompt) as its Before and the author as its author
+    ///   (mutant: the app's
+    ///   `roomHistoryDemand` call without `before` and `author`, the default author-oldest
+    ///   boundary, which completes before A and never reaches C). Scope: one explicit
+    ///   author+held-D boundary recovery; complete older coverage, Cancel/Resume, other
+    ///   Sessions journeys, the phone and any other boundary are NOT RUN.
     func testSessionsAreDrivenWhereTheyAreShown() throws {
         let env = ProcessInfo.processInfo.environment
         let selectedStep = env["VOX_PROOF_STEP"] ?? ""
         guard selectedStep.isEmpty || selectedStep == "room-ask" || selectedStep == "omp-image" || selectedStep == "requests"
-                || selectedStep == "private-history" else {
+                || selectedStep == "private-history" || selectedStep == "private-history-before" else {
             throw Apparatus("unsupported Sessions journey step: \(selectedStep)")
         }
         if !selectedStep.isEmpty { print("SELECTED PROOF STEP: \(selectedStep)") }
@@ -3892,7 +3915,8 @@ final class FirstRunProof: XCTestCase {
             }
             return (read.out.contains(marker), "\(to.node)'s read exited \(read.status): \(read.out.debugDescription)")
         }
-        if selectedStep.isEmpty || selectedStep == "omp-image" || selectedStep == "private-history" {
+        if selectedStep.isEmpty || selectedStep == "omp-image" || selectedStep == "private-history"
+            || selectedStep == "private-history-before" {
             let ownerRoot = root.appendingPathComponent("omp-owner")
             let ownerHome = ownerRoot.appendingPathComponent("home").path
             let ownerKeychain = ownerRoot.appendingPathComponent("identity.keychain-db").path
@@ -4081,6 +4105,200 @@ final class FirstRunProof: XCTestCase {
             }
 
         }
+        // Step `private-history-before`: the author's saved records as a node's own CLI reads them.
+        // Its rows are the original records: entry hash, author, the time the author's node signed
+        // them, and the body, exactly as `vox room session --raw --json` prints them.
+        struct SavedRecord: Equatable {
+            let entry: String
+            let author: String
+            let created: Int64
+            let body: String
+            /// The prompt a person typed, when this record is that.
+            var prompt: String? {
+                guard let object = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any],
+                      object["kind"] as? String == "user" else { return nil }
+                return object["text"] as? String
+            }
+        }
+        /// Every saved record of `session` that `node` holds, oldest first, walking the bounded
+        /// pages back as the CLI's own cursor line says; nil rows when the node says it has not
+        /// received the Session at all (which it also says while its Sessions are provisional).
+        /// `behind` is the CLI's own note, over any page, that the Session's activity is catching
+        /// up (`crates/vox-tui/src/live.rs` CATCHING_UP): what is read is what is indexed so far.
+        /// A refresh in progress is read again, as a person would.
+        func readSaved(_ node: String, _ nodeEnv: [String: String], _ session: String) throws
+            -> (rows: [SavedRecord]?, behind: Bool) {
+            var before: String?
+            var all: [SavedRecord] = []
+            var behind = false
+            for _ in 0..<24 {
+                var args = ["room", "session", "--node", node, "--raw", "--json", room, session]
+                if let before { args += ["--before", before] }
+                var read = run(vox, args, env: nodeEnv)
+                let retryUntil = Date().addingTimeInterval(30)
+                while read.status != 0, !read.out.contains("has not been received yet"),
+                      read.out.contains("changed") || read.out.contains("refresh"), Date() < retryUntil {
+                    Thread.sleep(forTimeInterval: 0.3)
+                    read = run(vox, args, env: nodeEnv)
+                }
+                guard read.status == 0 else {
+                    if read.out.contains("has not been received yet"), before == nil { return (nil, behind) }
+                    throw Apparatus("`vox room session --raw --json` of \(node) for \(session) exited \(read.status): \(read.out.debugDescription)")
+                }
+                var page: [SavedRecord] = []
+                let lines = read.out.split(separator: "\n").map(String.init)
+                for text in lines where text.hasPrefix("{") {
+                    guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                          let entry = object["entry"] as? String, let author = object["author"] as? String,
+                          let created = (object["created_millis"] as? NSNumber)?.int64Value,
+                          let body = object["body"] as? String else {
+                        throw Apparatus("`vox room session --raw --json` of \(node) printed a line that is not a saved record: \(text.debugDescription)")
+                    }
+                    page.append(SavedRecord(entry: entry, author: author, created: created, body: body))
+                }
+                all = page + all
+                behind = behind || lines.contains { $0.contains("activity is catching up") }
+                guard let older = lines.first(where: { $0.contains("older raw records not shown:") }) else { return (all, behind) }
+                guard let marker = older.range(of: "--before "), case let cursor = String(older[marker.upperBound...].prefix(52)),
+                      cursor.count == 52, cursor == page.first?.entry else {
+                    throw Apparatus("the older-records line of \(node)'s raw read names no cursor at the page's first record: \(older.debugDescription)")
+                }
+                before = cursor
+            }
+            throw Apparatus("24 raw pages of \(session) on \(node) did not reach its start")
+        }
+        func savedRecords(_ node: String, _ nodeEnv: [String: String], _ session: String) throws -> [SavedRecord]? {
+            try readSaved(node, nodeEnv, session).rows
+        }
+        /// Whether `session`, authored by `author`, is open as `node`'s own listing says.
+        func sessionOpen(_ node: String, _ nodeEnv: [String: String], _ session: String, author: String) -> Bool? {
+            let listed = run(vox, ["room", "sessions", "--node", node, "--json", room], env: nodeEnv)
+            guard listed.status == 0 else { return nil }
+            for text in listed.out.split(separator: "\n") {
+                guard let value = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                      value["id"] as? String == session, value["node"] as? String == author else { continue }
+                return value["open"] as? Bool
+            }
+            return nil
+        }
+        let middleSessions = ["A": "71aaaaaa-4c0e-4f00-9a1b-0c0ffee54031", "B": "72bbbbbb-4c0e-4f00-9a1b-0c0ffee54032",
+                              "C": "73cccccc-4c0e-4f00-9a1b-0c0ffee54033", "D": "74dddddd-4c0e-4f00-9a1b-0c0ffee54034"]
+        let middlePrompts = ["A": "MIDDLE-A-HELD-ORIGINAL-PROMPT", "B": "MIDDLE-B-HELD-ORIGINAL-PROMPT",
+                             "C": "MIDDLE-C-MISSING-ORIGINAL-PROMPT", "D": "MIDDLE-D-NEWER-CURRENT-PROMPT"]
+        /// The author's own saved records of each Session, once its authoring was finished.
+        var middleRows: [String: [SavedRecord]] = [:]
+        if selectedStep == "private-history-before" {
+            print("[proof] SELECTED SCOPE private-history-before: alice's app, on a Session D that is newer than a middle ended Session C she never received while her daemon was stopped, recovers older history from its author; Cancel/Resume, other Sessions journeys, complete older coverage and every other boundary NOT RUN")
+            guard let owner = ompOwner else { throw Apparatus("the history author's own daemon was not staged") }
+            let authorEnv = owner.env.merging(["CLAUDE_CODE_ENTRYPOINT": "cli", "PATH": "/usr/bin:/bin"]) { $1 }
+            let retried = { (answer: String) in
+                answer.contains("try again next turn") || answer.contains("is preparing node")
+            }
+            /// One real `vox agent hook` of omp-owner's own node, as its agent runs it.
+            func authorHook(_ json: String) throws -> String {
+                let r = stager.run(["/bin/sh", "-c", "cd \"$1\" && exec \"$2\" agent hook --node omp-owner --room \"$3\"",
+                                    "hook", work, vox, room], env: authorEnv, input: json)
+                guard r.status == 0 else { throw Apparatus("omp-owner's `vox agent hook` exited \(r.status): \(r.out)") }
+                return r.out
+            }
+            /// A prompt the author's real hook sends, verified on the author's own node first so
+            /// that replication cannot be mistaken for staging; a hook that says to try again
+            /// next turn is tried again, as the agent's next turn would.
+            func authorSays(_ session: String, _ words: String) throws {
+                let until = Date().addingTimeInterval(45)
+                var answers: [String] = []
+                repeat {
+                    answers.append(try authorHook(event(session, "UserPromptSubmit", ["prompt": words])))
+                    let observeUntil = min(until, Date().addingTimeInterval(1))
+                    repeat {
+                        if try savedRecords("omp-owner", owner.env, session)?.contains(where: { $0.prompt == words }) == true { return }
+                        Thread.sleep(forTimeInterval: 0.1)
+                    } while Date() < observeUntil
+                    guard retried(answers.last ?? "") else { break }
+                } while Date() < until
+                throw Apparatus("staging not achieved: omp-owner's hook did not hold prompt \(words) in Session \(session); hook said \(answers.debugDescription)")
+            }
+            func authorEnds(_ session: String) throws {
+                let until = Date().addingTimeInterval(45)
+                var answers: [String] = []
+                repeat {
+                    answers.append(try authorHook(event(session, "SessionEnd", ["reason": "prompt_input_exit"])))
+                    let observeUntil = min(until, Date().addingTimeInterval(1))
+                    repeat {
+                        if sessionOpen("omp-owner", owner.env, session, author: owner.fp) == false { return }
+                        Thread.sleep(forTimeInterval: 0.1)
+                    } while Date() < observeUntil
+                    guard retried(answers.last ?? "") else { break }
+                } while Date() < until
+                throw Apparatus("staging not achieved: omp-owner's listing does not show Session \(session) ended; hook said \(answers.debugDescription)")
+            }
+            /// alice's own saved records of `session` come to be exactly the author's.
+            func aliceHoldsAsAuthored(_ letter: String, within seconds: TimeInterval) throws {
+                guard let session = middleSessions[letter], let authored = try savedRecords("omp-owner", owner.env, session),
+                      authored.contains(where: { $0.prompt == middlePrompts[letter] }) else {
+                    throw Apparatus("staging not achieved: the author does not hold Session \(letter)'s prompt")
+                }
+                let until = Date().addingTimeInterval(seconds)
+                var seen: [SavedRecord]?
+                repeat {
+                    seen = try savedRecords("alice", voxEnv, session)
+                    if seen == authored { middleRows[letter] = authored; return }
+                    Thread.sleep(forTimeInterval: 0.5)
+                } while Date() < until
+                throw Apparatus("staging not achieved: alice does not hold Session \(letter) as the author wrote it within \(Int(seconds)) s; author holds \(authored.count) records, alice \(seen.map { String($0.count) } ?? "none")")
+            }
+            // A and B reach alice while she is up: A ended, B left open.
+            try authorSays(middleSessions["A"] ?? "", middlePrompts["A"] ?? "")
+            try authorEnds(middleSessions["A"] ?? "")
+            try authorSays(middleSessions["B"] ?? "", middlePrompts["B"] ?? "")
+            try aliceHoldsAsAuthored("A", within: 90)
+            try aliceHoldsAsAuthored("B", within: 90)
+            guard sessionOpen("alice", voxEnv, middleSessions["A"] ?? "", author: owner.fp) == false,
+                  sessionOpen("alice", voxEnv, middleSessions["B"] ?? "", author: owner.fp) == true else {
+                throw Apparatus("staging not achieved: alice's listing does not show A ended and B open")
+            }
+            // Her daemon stops, as a person quitting; the author goes on with C and a newer D.
+            daemon?.terminate()
+            try authorSays(middleSessions["C"] ?? "", middlePrompts["C"] ?? "")
+            try authorEnds(middleSessions["C"] ?? "")
+            guard sessionOpen("omp-owner", owner.env, middleSessions["C"] ?? "", author: owner.fp) == false else {
+                throw Apparatus("staging not achieved: the author's C is not ended")
+            }
+            try authorSays(middleSessions["D"] ?? "", middlePrompts["D"] ?? "")
+            for letter in ["C", "D"] {
+                guard let session = middleSessions[letter], let authored = try savedRecords("omp-owner", owner.env, session) else {
+                    throw Apparatus("staging not achieved: the author does not hold Session \(letter)")
+                }
+                middleRows[letter] = authored
+            }
+            func authoredPrompt(_ letter: String) -> SavedRecord? {
+                middleRows[letter]?.first(where: { $0.prompt == middlePrompts[letter] })
+            }
+            guard let aPrompt = authoredPrompt("A"), let cPrompt = authoredPrompt("C"), let dPrompt = authoredPrompt("D"),
+                  aPrompt.created < cPrompt.created, cPrompt.created < dPrompt.created else {
+                throw Apparatus("staging not achieved: the author's real hooks did not give A < C < D by the time they signed their prompts")
+            }
+            // Alice restarts and is the same node, attached as on any restart.
+            daemon = try start(knobs, ["daemon", "--listen", "127.0.0.1:0"], env: voxEnv,
+                               until: "vox daemon: control socket")
+            for node in ["alice", "claude-a"] {
+                try staged(vox, ["node", "attach", node, "--passphrase-file", pass(node)], env: voxEnv)
+            }
+            // D is Current and arrives by itself, with public activity from the author.
+            try aliceHoldsAsAuthored("D", within: 180)
+            let publicRead = reachedBy("MIDDLE-PUBLIC-AFTER-RESTART", from: ("omp-owner", owner.env), to: ("alice", voxEnv))
+            guard publicRead.reached else {
+                throw Apparatus("staging not achieved: alice did not read the author's public post after restarting: \(publicRead.said)")
+            }
+            try aliceHoldsAsAuthored("A", within: 30)
+            try aliceHoldsAsAuthored("B", within: 30)
+            if let held = try savedRecords("alice", voxEnv, middleSessions["C"] ?? ""),
+               held.contains(where: { $0.prompt == middlePrompts["C"] }) {
+                throw Apparatus("APPARATUS unsuitable input: alice already holds C's prompt (\(held.count) records) before any recovery; this is not the missing middle")
+            }
+            print("[proof] private-history-before: author wrote A < C < D (\(aPrompt.created) < \(cPrompt.created) < \(dPrompt.created) ms); alice holds A, B and D as written, reads public activity, and holds no C prompt record read so far (settled absence is judged at the click); the author's oldest saved record of D is \(middleRows["D"]?.first?.entry ?? "?")")
+        }
+
         let ui = voxApp(appPath)
         ui.launchEnvironment = voxEnv
         try launchVox(ui, appPath, env: ui.launchEnvironment, scratch: scratchPath)
@@ -5022,6 +5240,289 @@ final class FirstRunProof: XCTestCase {
             XCTAssertNil(locate(ui, resumeKey), "PRODUCT: the author's saved request must not bring back Resume; the app shows \(finalSaid.debugDescription)")
             XCTAssertNil(locate(ui, cancelKey), "PRODUCT: the author's saved request must not bring back Cancel; the app shows \(finalSaid.debugDescription)")
             print("[proof] selected private-history step complete: user Cancel journey: stopped author left \(pendingSaid.debugDescription) with Cancel enabled; Cancel showed cancelled; after the author resumed and a fresh prompt showed, the app still shows \(finalSaid.debugDescription) with no Resume or Cancel. Not proven: every late-poll ordering (the race is not controlled); other Sessions flows NOT RUN")
+            return
+        }
+
+        if selectedStep == "private-history-before" {
+            guard let owner = ompOwner, let sessionC = middleSessions["C"], let sessionD = middleSessions["D"],
+                  let promptC = middlePrompts["C"],
+                  let authoredC = middleRows["C"]?.first(where: { $0.prompt == promptC }),
+                  let authoredD = middleRows["D"], let firstD = authoredD.first else {
+                throw Apparatus("the staged author's records of C and D are not at hand")
+            }
+            let recoverKey = Key.id("session-history-recover"), outcomeKey = Key.id("session-history-outcome")
+            let resumeKey = Key.id("session-history-resume")
+            func outcomeWords() -> String? {
+                guard let element = locate(ui, outcomeKey), let snapshot = try? element.snapshot() else { return nil }
+                let said = snapshotShown(snapshot)
+                return said.isEmpty ? nil : said
+            }
+            func phase(_ said: String?) -> String {
+                said?.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
+            }
+            func aliceHolds(_ session: String, as authored: [SavedRecord]) -> Premise {
+                Premise("alice's own CLI holds that Session as its author wrote it") {
+                    let now = (try? savedRecords("alice", voxEnv, session)) ?? nil
+                    return (now == authored, "alice holds \(now.map { "\($0.count) records" } ?? "nothing"), the author \(authored.count)")
+                }
+            }
+            func aliceHoldsC() throws -> Bool {
+                try savedRecords("alice", voxEnv, sessionC)?.contains(where: { $0.prompt == promptC }) == true
+            }
+            /// What the app's status bar says now: where a failed operation of the app is said
+            /// (`NodeModel.report`); the Mac app has no separate history-failure line.
+            func statusBar() -> String {
+                locate(ui, Key.id("status")).map { shown($0) } ?? ""
+            }
+            // Alice's node's Sessions projection must have caught up with its inputs before any
+            // absence or presence of C means anything: an arrived record is not readable through
+            // its Session until the node's fold has caught up (`session_projection/query.rs`: the
+            // revision is provisional while the published fold is behind the room's inputs, its
+            // metadata is dirty, or an upgrade runs). The node says so to every consumer: the CLI's
+            // "this listing is provisional" / "waiting for verified Session access" / "fetching
+            // ... Sessions now" notes of `vox room sessions` (`room_cli.rs`), and the "this
+            // Session's activity is catching up" note of `vox room session` (`live.rs`
+            // CATCHING_UP). Settled is a non-provisional listing and a definite read of D, with no
+            // note on C's read either. Under that settled projection a Session the node cannot
+            // answer ("has not been received yet", or no rows) is absent: C is the controlled
+            // expected Session, so its missing answer is the missing middle itself.
+            func aliceSettled() -> (settled: Bool, said: String, listing: String) {
+                let listing = run(vox, ["room", "sessions", "--node", "alice", "--json", room], env: voxEnv)
+                guard listing.status == 0 else {
+                    return (false, "`vox room sessions --json` exited \(listing.status): \(listing.out.debugDescription)", "")
+                }
+                let provisional = ["this listing is provisional", "waiting for verified Session access", "Sessions now"]
+                    .filter { listing.out.contains($0) }
+                guard provisional.isEmpty else {
+                    return (false, "the listing says \(provisional.debugDescription)", listing.out)
+                }
+                do {
+                    let d = try readSaved("alice", voxEnv, sessionD)
+                    guard d.rows != nil else { return (false, "D is still \"not received yet\"", listing.out) }
+                    let c = try readSaved("alice", voxEnv, sessionC)
+                    guard !d.behind, !c.behind else {
+                        return (false, "the Session reads say their activity is catching up (D: \(d.behind), C: \(c.behind))", listing.out)
+                    }
+                } catch {
+                    return (false, "\(error)", listing.out)
+                }
+                return (true, "no catching-up or provisional note", listing.out)
+            }
+            /// Two settled reads a second apart, with the same listing. A projection that never
+            /// settles, its note not changing for 180 s, is CANNOT MEASURE and never a verdict.
+            func waitSettled(_ when: String) throws -> (listing: String, seconds: TimeInterval) {
+                let start = Date()
+                var current = aliceSettled()
+                var said = current.said, changed = Date()
+                while true {
+                    if current.settled {
+                        Thread.sleep(forTimeInterval: 1)
+                        let again = aliceSettled()
+                        if again.settled && again.listing == current.listing {
+                            return (current.listing, Date().timeIntervalSince(start))
+                        }
+                        current = again
+                    } else {
+                        Thread.sleep(forTimeInterval: 0.5)
+                        current = aliceSettled()
+                    }
+                    if current.said != said { said = current.said; changed = Date() }
+                    guard Date().timeIntervalSince(changed) < 180 else {
+                        keepTree(ui, "alice's Sessions projection never settled \(when)")
+                        throw CannotMeasure("\(when), alice's node still said \(current.said) for 180 s; its projection was not settled, so C's absence or presence is no verdict")
+                    }
+                }
+            }
+            /// One Resume as a person clicks it; waits for the app to take it (its status moves
+            /// or its recover control is busy), and says whether it did.
+            func resumeOnce(from said: String) -> (clicked: Bool, taken: Bool) {
+                guard tap(ui, resumeKey, "Resume saved activity recovery") else { return (false, false) }
+                let until = Date().addingTimeInterval(15)
+                while Date() < until {
+                    if outcomeWords() != said { return (true, true) }
+                    if let control = locate(ui, recoverKey), let snapshot = try? control.snapshot(), !snapshot.isEnabled {
+                        return (true, true)
+                    }
+                    Thread.sleep(forTimeInterval: 0.25)
+                }
+                return (true, false)
+            }
+            guard tap(ui, Key.id("room-work"), "work, where omp-owner's Sessions are", premise: inRoom(vox, voxEnv, "work")),
+                  tap(ui, Key.id("session-\(sessionD.prefix(8))"), "omp-owner's newer Session D in work",
+                      premise: aliceHolds(sessionD, as: authoredD)),
+                  present(ui, recoverKey, timeout: 60,
+                          "a Session alice may drive must offer to recover older history from its author",
+                          premise: aliceHolds(sessionD, as: authoredD)) else { return }
+            // Judged against what alice holds at the click itself, once her projection is settled:
+            // a C unknown while provisional is not absent, and a C already held is not the gap.
+            _ = try waitSettled("before Recover older Session history from author is clicked")
+            guard try !aliceHoldsC() else {
+                throw Apparatus("APPARATUS unsuitable input: alice's own CLI holds C's prompt before Recover older Session history from author is clicked")
+            }
+            guard tap(ui, recoverKey, "Recover older Session history from author") else { return }
+            // Settled is the app's own outcome: complete, or More resumed as a person would, and
+            // the control no longer working. A status that does not move for 120 s is CANNOT
+            // MEASURE, never a verdict; a terminal status that is not complete is the app's words.
+            var lastSaid = "", changed = Date(), resumes = 0, stoppedResumes = 0, completeSaid = ""
+            var idleSince: Date?
+            settle: while true {
+                let said = outcomeWords() ?? ""
+                if said != lastSaid { lastSaid = said; changed = Date() }
+                switch phase(said) {
+                case "complete":
+                    completeSaid = said
+                    break settle
+                case "more":
+                    idleSince = nil
+                    guard resumes < 16, locate(ui, resumeKey) != nil else {
+                        keepTree(ui, "recovery stayed More")
+                        throw CannotMeasure("the app shows \(said.debugDescription) with no further Resume to click after \(resumes) Resumes; status bar: \(statusBar().debugDescription); no verdict on the boundary")
+                    }
+                    resumes += 1
+                    let resumed = resumeOnce(from: said)
+                    guard resumed.clicked else { return }
+                    changed = Date()
+                case "paused", "unavailable":
+                    idleSince = nil
+                    // As the phone leg does: a saved request that can be resumed is resumed once
+                    // before the outcome is judged; no Product merely because it is resumable.
+                    if stoppedResumes == 0, locate(ui, resumeKey) != nil {
+                        stoppedResumes += 1
+                        let resumed = resumeOnce(from: said)
+                        guard resumed.clicked else { return }
+                        if resumed.taken { changed = Date(); break }
+                    }
+                    keepTree(ui, "the explicit author recovery did not complete")
+                    let resumeNote = stoppedResumes == 0 ? "with no saved request to resume" : "after one Resume"
+                    XCTFail("PRODUCT: Recover older Session history from author on D (the app's Before is the first entry of its loaded D window) ended \(said.debugDescription) \(resumeNote), not complete; status bar: \(statusBar().debugDescription); alice's CLI holds C: \((try? aliceHoldsC()).map { String($0) } ?? "unread")")
+                    return
+                case "cancelled", "idle", "cached":
+                    keepTree(ui, "the explicit author recovery did not complete")
+                    XCTFail("PRODUCT: Recover older Session history from author on D ended \(said.debugDescription), not complete; status bar: \(statusBar().debugDescription); alice's CLI holds C: \((try? aliceHoldsC()).map { String($0) } ?? "unread")")
+                    return
+                case "busy":
+                    throw CannotMeasure("the node was busy with another history operation (\(said.debugDescription)); the explicit recovery was not made")
+                default:
+                    // Non-terminal (preparing, pending, or no status yet) while the recover control
+                    // is no longer busy: the app has stopped working on the request. That is the
+                    // app abandoning it (an error is said in the status bar, `NodeModel.report`),
+                    // judged on that structure, never on elapsed time.
+                    if !said.isEmpty, let control = locate(ui, recoverKey),
+                       let snapshot = try? control.snapshot(), snapshot.isEnabled {
+                        idleSince = idleSince ?? Date()
+                        if let since = idleSince, Date().timeIntervalSince(since) >= 3 {
+                            keepTree(ui, "the app abandoned the recovery")
+                            XCTFail("PRODUCT: the app's Recover older Session history from author stopped working (its control is enabled again) while still showing \(said.debugDescription); status bar: \(statusBar().debugDescription)")
+                            return
+                        }
+                    } else {
+                        idleSince = nil
+                    }
+                }
+                guard Date().timeIntervalSince(changed) < 120 else {
+                    keepTree(ui, "recovery status did not move")
+                    throw CannotMeasure("the app showed \(said.debugDescription) for 120 s without moving while its recover control was \(locate(ui, recoverKey).flatMap { try? $0.snapshot() }.map { $0.isEnabled ? "enabled" : "busy" } ?? "absent"); status bar: \(statusBar().debugDescription); elapsed time alone is no product verdict")
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            let idleUntil = Date().addingTimeInterval(60)
+            while let control = locate(ui, recoverKey), let snapshot = try? control.snapshot(), !snapshot.isEnabled {
+                guard Date() < idleUntil else {
+                    keepTree(ui, "the recover control stayed busy after complete")
+                    throw CannotMeasure("the app says \(completeSaid.debugDescription) but its recover control stayed busy for 60 s; projection not settled, no verdict")
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            // A later public post of the author reaching alice is an ordering fence only, not
+            // evidence that the recovery's records are projected: the settled gate below is.
+            let barrier = reachedBy("MIDDLE-AFTER-RECOVERY-BARRIER", from: ("omp-owner", owner.env), to: ("alice", voxEnv))
+            guard barrier.reached else {
+                throw Apparatus("the author's later public post did not reach alice after the recovery: \(barrier.said)")
+            }
+            let settled = try waitSettled("after the app showed \(completeSaid.debugDescription)")
+            let settledAfter = settled.seconds
+            let historyStatus = run(vox, ["room", "read", "--node", "alice", "--history", "status", "--json", room], env: voxEnv).out
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let recovered = try savedRecords("alice", voxEnv, sessionC)
+            guard let recoveredC = recovered?.first(where: { $0.prompt == promptC }) else {
+                keepTree(ui, "complete without C")
+                XCTFail("PRODUCT: the app shows \(completeSaid.debugDescription) for Recover older Session history from author on D (the author's oldest saved record of D is \(firstD.entry); the app's own Before is the first entry of its loaded D window); alice's node, settled (no catching-up or provisional note, \(String(format: "%.1f", settledAfter)) s after the app showed it), holds \(recovered.map { "\($0.count) records of C, none its prompt" } ?? "nothing of C") in `vox room session --raw --json`, while the author holds C's original prompt entry \(authoredC.entry) written at \(authoredC.created) ms; `vox room read --history status --json` says \(historyStatus.debugDescription)")
+                return
+            }
+            XCTAssertEqual(recoveredC, authoredC,
+                           "PRODUCT: the C prompt alice holds after the recovery must be the author's original record: entry, author, time and body, as written")
+            guard recoveredC == authoredC else { return }
+            // C is an ended, drivable Session of the author in alice's own settled listing, and that
+            // row names how the app titles it in the Ended menu: `Button(sessionTabLabel(session,
+            // includeName: true))` (Sessions.swift) is "<alias> · <name, else the whole id>".
+            var listedC: [String: Any]?
+            for text in settled.listing.split(separator: "\n") {
+                if let row = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                   row["id"] as? String == sessionC, row["node"] as? String == owner.fp { listedC = row }
+            }
+            guard let listedC, listedC["open"] as? Bool == false, listedC["can_drive"] as? Bool == true else {
+                keepTree(ui, "C is not an ended drivable Session in alice's listing")
+                XCTFail("PRODUCT: alice's node holds C's original prompt entry \(recoveredC.entry) after the recovery, settled, yet her own `vox room sessions --json` does not list C as an ended Session she can drive; it lists \(settled.listing.debugDescription)")
+                return
+            }
+            let aliasC = (listedC["label"] as? String)?.components(separatedBy: " \u{b7} ").first ?? ""
+            let nameC = (listedC["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? sessionC
+            let titleC = "\(aliasC) \u{b7} \(nameC)"
+            guard !aliasC.isEmpty else {
+                throw Apparatus("alice's listing row of C carries no label to derive its Ended menu title from: \(listedC)")
+            }
+            // The app shows it: C is in the Ended menu (by that title, or the item's identifier
+            // `session-<first 8 of the id>`), and its original entry shows the prompt.
+            func chooseEnded() -> Bool {
+                guard locate(ui, Key.id("sessions-ended")) != nil,
+                      tap(ui, Key.id("sessions-ended"), "Ended menu in the top row") else { return false }
+                let until = Date().addingTimeInterval(10)
+                repeat {
+                    if let item = locate(ui, Key.menuItem(titleC))
+                        ?? ui.menuItems.matching(identifier: "session-\(sessionC.prefix(8))").allElementsBoundByIndex
+                            .first(where: { $0.exists && $0.isHittable }) {
+                        item.click()
+                        return true
+                    }
+                    Thread.sleep(forTimeInterval: 0.25)
+                } while Date() < until
+                ui.typeKey(.escape, modifierFlags: [])
+                return false
+            }
+            var chosen = chooseEnded()
+            if !chosen {
+                // A room is read when it is shown: show another room and work again, as a person
+                // would, before judging C missing from the app.
+                tap(ui, Key.id("room-other"), "other in the sidebar", premise: inRoom(vox, voxEnv, "other"))
+                tap(ui, Key.id("room-work"), "work in the sidebar", premise: inRoom(vox, voxEnv, "work"))
+                chosen = chooseEnded()
+            }
+            guard chosen else {
+                keepTree(ui, "C is not in the Ended menu")
+                XCTFail("PRODUCT: alice's node, settled, lists C as an ended Session she can drive (\(titleC.debugDescription)) and holds its original prompt entry \(recoveredC.entry), yet after showing the room again the app's Ended menu offers neither that title nor item session-\(sessionC.prefix(8)); it shows: \(onScreen(ui))")
+                return
+            }
+            // `entry-line-<entry.id>` (Sessions.swift) is the Text of the entry whose id is
+            // b32_encode(first part's SessionRow.entry_hash) (session_view.rs At.id, client.rs
+            // session_entry): the raw record's own `entry` as the CLI prints it, for a prompt
+            // that is not split.
+            let lineKey = Key.id("entry-line-\(recoveredC.entry)")
+            let lineUntil = Date().addingTimeInterval(30)
+            while locate(ui, lineKey) == nil && Date() < lineUntil { Thread.sleep(forTimeInterval: 0.25) }
+            guard locate(ui, lineKey) != nil else {
+                keepTree(ui, "C's original entry is not shown")
+                // The app's own ADR-056 note (NodeModel.readSession): said, it is not a verdict.
+                if let note = locate(ui, Key.showing("activity is catching up")) {
+                    throw CannotMeasure("the app's Session C view says \(shown(note).debugDescription) and shows no entry yet; no verdict")
+                }
+                XCTFail("PRODUCT: the app opened ended Session C from its Ended menu, but shows no entry \(recoveredC.entry) (the prompt alice's own settled node holds as the author wrote it); it shows: \(onScreen(ui))")
+                return
+            }
+            guard words(ui, lineKey, timeout: 15,
+                        "C's original entry must show the prompt it was written with",
+                        until: { $0.contains(promptC) }) != nil else { return }
+            XCTAssertNil(locate(ui, Key.id("session-compose")), "PRODUCT: an ended Session must not offer a drive composer")
+            print("[proof] selected private-history-before step complete: alice's app, from its loaded window of D, recovered from the author with status \(completeSaid.debugDescription) (\(resumes) More-Resumes, \(stoppedResumes) Paused/Unavailable-Resumes); once her node's projection settled, her own CLI holds C's original entry \(recoveredC.entry) (author \(recoveredC.author.prefix(12)), \(recoveredC.created) ms) as written, and the app's Ended menu opens C showing that entry's prompt. Not proven: complete older coverage, Cancel/Resume paths, other boundaries, other Sessions flows, the phone: NOT RUN")
             return
         }
 
