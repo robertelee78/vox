@@ -5055,9 +5055,11 @@ impl VoxClient {
 
     /// Explicitly request one bounded peer-history quantum, or inspect/resume/cancel its saved state.
     /// Watchers and cache-only room reads never call this operation.
+    /// Private recovery requires `peer`; optional `author` and `before` must be supplied together.
     ///
     /// # Errors
     /// Malformed action or binding, changed node/room, or current authorization refusal.
+    #[allow(clippy::too_many_arguments)] // Existing history action with its explicit private selectors.
     pub async fn room_history_demand(
         &self,
         room: String,
@@ -5065,9 +5067,13 @@ impl VoxClient {
         instance: Vec<u8>,
         action: String,
         before: Option<String>,
+        peer: Option<String>,
+        author: Option<String>,
         request: Option<Vec<u8>>,
     ) -> Result<FfiHistoryDemandStatus, VoxError> {
-        use vox_core::node::api::{HistoryDemandAction as Action, HistoryDemandPhase as Phase};
+        use vox_core::node::api::{
+            HistoryDemandAction as Action, HistoryDemandPhase as Phase, PrivateHistorySelection,
+        };
         let channel_id = digest(&room, "room id")?;
         let actor = input_fingerprint(&node)?;
         let instance: [u8; 16] = instance
@@ -5079,7 +5085,29 @@ impl VoxClient {
                     .map_err(|_| failed("The history request must contain exactly 16 bytes."))
             })
             .transpose()?;
+        if action != "private-recover" && (peer.is_some() || author.is_some()) {
+            return Err(failed("Private history selectors require private-recover."));
+        }
         let action = match action.as_str() {
+            "private-recover" if request.is_none() => {
+                Action::PrivateRecover {
+                    peer: input_fingerprint(peer.as_deref().ok_or_else(|| {
+                        failed("Private recovery requires its donor fingerprint.")
+                    })?)?,
+                    selection: match (author.as_deref(), before.as_deref()) {
+                        (Some(author), Some(entry)) => Some(PrivateHistorySelection::Before {
+                            author: input_fingerprint(author)?,
+                            entry: digest(entry, "entry")?,
+                        }),
+                        (None, None) => None,
+                        _ => {
+                            return Err(failed(
+                                "Private recovery requires author and before together.",
+                            ))
+                        }
+                    },
+                }
+            }
             "newest" if request.is_none() && before.is_none() => Action::Newest,
             "older" if request.is_none() => Action::Older {
                 before: digest(
@@ -5170,6 +5198,8 @@ impl VoxClient {
             instance,
             "recover-session-gap".into(),
             None,
+            None,
+            None,
             Some(selector.to_vec()),
         )
         .await
@@ -5193,6 +5223,8 @@ impl VoxClient {
             node,
             instance,
             "acknowledge-session-gap".into(),
+            None,
+            None,
             None,
             Some(selector.to_vec()),
         )

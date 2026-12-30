@@ -210,12 +210,7 @@ impl Saved {
     }
 }
 
-pub(in crate::node::channel) fn read(
-    snapshot: &Snapshot,
-    sek: &Sek,
-    room: &Digest32,
-    slot: Slot,
-) -> Result<Option<Saved>> {
+fn snapshot_header(snapshot: &Snapshot, sek: &Sek, room: &Digest32) -> Result<Option<Header>> {
     let Some(segment) = snapshot.get_segment(room, KIND, HEADER)? else {
         return if snapshot.last_segment_id(room, KIND)?.is_some() {
             Err(bad())
@@ -226,7 +221,20 @@ pub(in crate::node::channel) fn read(
     if segment.ciphertext.len() > 64 + TAG_LEN {
         return Err(bad());
     }
-    let header = Header::read(&open_segment(sek, KIND, HEADER, &segment)?)?;
+    Ok(Some(Header::read(&open_segment(
+        sek, KIND, HEADER, &segment,
+    )?)?))
+}
+
+pub(in crate::node::channel) fn read(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    slot: Slot,
+) -> Result<Option<Saved>> {
+    let Some(header) = snapshot_header(snapshot, sek, room)? else {
+        return Ok(None);
+    };
     let Some(id) =
         session_tree::Read::snapshot(snapshot, sek, room, KIND).find(header.root, &slot.key())?
     else {
@@ -976,6 +984,53 @@ fn spent_key(offer: &VerifiedOffer) -> Key {
     key
 }
 
+/// The exact original offer and Delivery bound to one spent remote private OTP.
+pub(in crate::node::channel) struct SpentOffer {
+    pub original_offer: Digest32,
+    pub original_delivery: Digest32,
+    pub generation: Option<u64>,
+}
+
+fn read_spent(bytes: &[u8]) -> Result<SpentOffer> {
+    let mut d = Decoder::new(bytes);
+    let fields = d.array()?;
+    let version = d.uint()?;
+    let original_offer = d.bytes()?.try_into().map_err(|_| bad())?;
+    let original_delivery = d.bytes()?.try_into().map_err(|_| bad())?;
+    let generation = match (fields, version) {
+        (3, 1) => None,
+        (4, 2) => Some(d.uint()?),
+        _ => return Err(bad()),
+    };
+    d.finish()?;
+    Ok(SpentOffer {
+        original_offer,
+        original_delivery,
+        generation,
+    })
+}
+
+pub(in crate::node::channel) fn spent_offer(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    offer: &VerifiedOffer,
+) -> Result<Option<SpentOffer>> {
+    let Some(header) = snapshot_header(snapshot, sek, room)? else {
+        return Ok(None);
+    };
+    let Some(id) = session_tree::Read::snapshot(snapshot, sek, room, KIND)
+        .find(header.root, &spent_key(offer))?
+    else {
+        return Ok(None);
+    };
+    let segment = snapshot.get_segment(room, KIND, id)?.ok_or_else(bad)?;
+    if segment.ciphertext.len() > 256 {
+        return Err(bad());
+    }
+    Ok(Some(read_spent(&open_segment(sek, KIND, id, &segment)?)?))
+}
+
 /// An exact remote private OTP is spent in the same transaction that stores its original
 /// delivery. Retrying those bytes is idempotent; a second seal may not name that offer.
 pub(in crate::node::channel) fn queue_spent_offer(
@@ -983,6 +1038,7 @@ pub(in crate::node::channel) fn queue_spent_offer(
     sek: &Sek,
     room: &Digest32,
     offer: &VerifiedOffer,
+    generation: u64,
     delivery_hash: Digest32,
 ) -> Result<()> {
     if offer.room() != *room {
@@ -995,14 +1051,10 @@ pub(in crate::node::channel) fn queue_spent_offer(
             .get_segment_bounded(room, KIND, id, 128)?
             .ok_or_else(bad)?;
         let bytes = open_segment(sek, KIND, id, &segment)?;
-        let mut d = Decoder::new(&bytes);
-        if d.array()? != 3 || d.uint()? != 1 {
-            return Err(bad());
-        }
-        let original_offer: Digest32 = d.bytes()?.try_into().map_err(|_| bad())?;
-        let original_delivery: Digest32 = d.bytes()?.try_into().map_err(|_| bad())?;
-        d.finish()?;
-        return if original_offer == offer.hash() && original_delivery == delivery_hash {
+        let original = read_spent(&bytes)?;
+        return if original.original_offer == offer.hash()
+            && original.original_delivery == delivery_hash
+        {
             Ok(())
         } else {
             Err(Error::StreamRefused(
@@ -1011,10 +1063,11 @@ pub(in crate::node::channel) fn queue_spent_offer(
         };
     }
     let mut e = Encoder::new();
-    e.array(3)
-        .uint(1)
+    e.array(4)
+        .uint(2)
         .bytes(&offer.hash())
-        .bytes(&delivery_hash);
+        .bytes(&delivery_hash)
+        .uint(generation);
     let id = header.next;
     header.next = id.checked_add(1).ok_or_else(bad)?;
     let sealed = seal_segment(sek, KIND, id, &e.finish())?;

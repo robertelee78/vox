@@ -216,6 +216,13 @@ struct Work {
     held: Vec<u64>,
     unopenable: Option<Unopenable>,
     receipt: bool,
+    refresh_offer: bool,
+}
+
+#[derive(Default)]
+struct OfferRetry {
+    refusals: u8,
+    refreshed: bool,
 }
 
 #[derive(Default)]
@@ -226,6 +233,9 @@ pub(super) struct Asking {
     archive_turn: bool,
     latest: BTreeMap<Digest32, Coordinate>,
     deferred_tick: Option<u64>,
+    offer_retries: BTreeMap<Digest32, OfferRetry>,
+    retry_fetches: BTreeMap<Digest32, Selection>,
+    retry_ready: BTreeMap<Digest32, Selection>,
 }
 
 impl Asking {
@@ -267,8 +277,18 @@ impl Asking {
                         held: Vec::new(),
                         unopenable: None,
                         receipt: true,
+                        refresh_offer: false,
                     });
                 }
+            } else if let Some((author, selection)) = self.retry_ready.pop_first() {
+                self.work = Some(Work {
+                    author,
+                    selection,
+                    held: Vec::new(),
+                    unopenable: None,
+                    receipt: false,
+                    refresh_offer: false,
+                });
             } else if let Some(hint) = c
                 .holdings
                 .scoped_hints(c.room, c.peer, serial)
@@ -299,11 +319,12 @@ impl Asking {
                         held: Vec::new(),
                         unopenable: None,
                         receipt: false,
+                        refresh_offer: false,
                     });
                 }
             }
         }
-        let Some(work) = self.work.take() else {
+        let Some(mut work) = self.work.take() else {
             if self.archive_receipt.is_none() && self.archive(c).await? {
                 self.archive_turn = false;
                 return Ok(true);
@@ -338,6 +359,7 @@ impl Asking {
             selection,
             work.held.clone(),
             work.unopenable,
+            work.refresh_offer,
         )
         .await
         {
@@ -348,9 +370,34 @@ impl Asking {
                 return Err(error);
             }
         };
+        if work.refresh_offer {
+            self.offer_retries.insert(
+                author,
+                OfferRetry {
+                    refusals: 0,
+                    refreshed: true,
+                },
+            );
+            work.refresh_offer = false;
+        }
         let wire = match scoped::pull(&c.conn, &prepared.ask, &c.store, prepared.authority).await {
             Ok(wire) => wire,
             Err(error) => {
+                if matches!(
+                    &error,
+                    crate::error::Error::PeerRefused(crate::wire::WireError::AuthenticatorInvalid)
+                ) && author == c.peer
+                    && prepared.ask.offer.is_some()
+                    && prepared.ask.unopenable.is_none()
+                {
+                    let retry = self.offer_retries.entry(author).or_default();
+                    retry.refusals = retry.refusals.saturating_add(1).min(2);
+                    if retry.refusals >= 2 && !retry.refreshed {
+                        work.refresh_offer = true;
+                    }
+                } else if let Some(retry) = self.offer_retries.get_mut(&author) {
+                    retry.refusals = 0;
+                }
                 self.work = Some(work);
                 self.deferred_tick = Some(tick);
                 return Err(error);
@@ -364,7 +411,10 @@ impl Asking {
             match private_exchange::receive_page(&c.serving, c.peer, serial, prepared.ask, wire)
                 .await
             {
-                Ok(result) => result,
+                Ok(result) => {
+                    self.offer_retries.remove(&author);
+                    result
+                }
                 Err(error) => {
                     if receipt {
                         c.holdings
@@ -375,6 +425,25 @@ impl Asking {
                     return Err(error);
                 }
             };
+        if !receipt {
+            if result.unavailable {
+                self.retry_fetches
+                    .entry(author)
+                    .or_insert_with(|| work.selection.clone());
+            } else if self
+                .retry_fetches
+                .get(&author)
+                .is_some_and(|selection| selection == &work.selection)
+            {
+                self.retry_fetches.remove(&author);
+                self.retry_ready.remove(&author);
+            }
+        }
+        if !result.offered_generations.is_empty() {
+            if let Some(selection) = self.retry_fetches.get(&author).cloned() {
+                self.retry_ready.insert(author, selection);
+            }
+        }
         if let Some(at) = result.latest {
             self.latest
                 .entry(author)
@@ -382,10 +451,13 @@ impl Asking {
                 .or_insert(at);
         }
         if result.unavailable {
+            let reason = if result.missing_keys {
+                "Some private Session history remains unread: its Drive key was not received. The original author may still hold it, but an expired or retired key cannot be recovered; this is not complete history."
+            } else {
+                "Some private Session history remains unread: a relay's original key package was rejected. The original author may still be able to repair it; recovery is not guaranteed."
+            };
             crate::node::status::SyncBook::with(&c.book, c.room, c.peer, |status| {
-                status.note_failure(
-                    "Some private Session history remains unread: a relay's original key package was rejected; key repair requires the original author connection.".into(),
-                )
+                status.note_failure(reason.into())
             });
         }
         if result.unopenable.is_some() && author != c.peer {
@@ -416,6 +488,7 @@ impl Asking {
                 held: Vec::new(),
                 unopenable: None,
                 receipt: false,
+                refresh_offer: false,
             });
         } else if let Selection::After(before) = work.selection {
             // A page may contain only explicitly unavailable generations.
@@ -427,6 +500,7 @@ impl Asking {
                     held: Vec::new(),
                     unopenable: None,
                     receipt: false,
+                    refresh_offer: false,
                 });
             }
         }
@@ -437,6 +511,7 @@ impl Asking {
                 held: result.offered_generations,
                 unopenable: result.unopenable,
                 receipt: true,
+                refresh_offer: result.unopenable.is_some(),
             });
         } else {
             self.work = self.continuation.take();
@@ -476,6 +551,7 @@ impl Asking {
             selection,
             Vec::new(),
             None,
+            false,
         )
         .await
         {
@@ -547,7 +623,12 @@ impl Asking {
             return Ok(true);
         }
         if receipt.unavailable {
-            stop("Private Session history remains unread: the relay holds a previously rejected key package. Key repair requires the original author connection; the saved page is not complete.".into());
+            let reason = if receipt.missing_keys {
+                "Private Session history remains unread: its Drive key was not received. The original author may still hold it, but recovery is not guaranteed; the saved page is not complete."
+            } else {
+                "Private Session history remains unread: the relay holds a previously rejected key package. The original author may still be able to repair it; the saved page is not complete."
+            };
+            stop(reason.into());
             return Ok(true);
         }
         if receipt.unopenable.is_some() && author != c.peer {
@@ -563,6 +644,7 @@ impl Asking {
                 held: receipt.offered_generations,
                 unopenable: receipt.unopenable,
                 receipt: true,
+                refresh_offer: receipt.unopenable.is_some(),
             });
         }
         Ok(true)

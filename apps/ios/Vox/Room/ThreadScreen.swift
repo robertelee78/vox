@@ -213,13 +213,13 @@ struct ThreadScreen: View {
             let node = try phone.open
             var status = try await node.roomHistoryDemand(room: room, instance: savedInstance,
                 action: resume ? "resume" : (before == nil ? "newest" : "older"),
-                before: resume ? nil : before, request: request)
+                before: resume ? nil : before, peer: nil, author: nil, request: request)
             while ["preparing", "pending"].contains(status.phase) {
                 guard generation == phone.generation, instance == savedInstance, !Task.isCancelled else { return }
                 historyStatus = status
                 try await Task.sleep(for: .seconds(1))
                 status = try await node.roomHistoryDemand(room: room, instance: savedInstance,
-                    action: "status", before: nil, request: nil)
+                    action: "status", before: nil, peer: nil, author: nil, request: nil)
             }
             guard generation == phone.generation, instance == savedInstance, !Task.isCancelled else { return }
             historyStatus = status

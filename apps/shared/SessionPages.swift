@@ -12,6 +12,8 @@ struct SessionPages: Equatable {
     private(set) var older: UInt64 = 0
     /// Where the older entries end, for `sessionReadOlder`; nil when there are none.
     private(set) var before: String?
+    /// A held original entry remains a private recovery boundary after local pages run out.
+    var recoveryBefore: String? { older == 0 ? entries.first?.id : nil }
     /// Room-level uncertainty is independent of the number of locally older entries.
     private(set) var gapRevision: UInt64 = 0
     private(set) var gapStatus: FfiSessionGapStatus = .unknownCoverage
@@ -52,7 +54,7 @@ struct SessionPages: Equatable {
     /// may have moved it. Whether it was taken.
     @discardableResult
     mutating func older(_ page: FfiSessionRead, asked cursor: String) -> Bool {
-        guard before == cursor, instance == page.instance else { return false }
+        guard (before ?? recoveryBefore) == cursor, instance == page.instance else { return false }
         takeCoverage(page)
         let have = Set(entries.map(\.id))
         let joined = page.entries.filter { !have.contains($0.id) } + entries

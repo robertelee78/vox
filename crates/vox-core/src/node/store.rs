@@ -2750,6 +2750,33 @@ impl Batch<'_> {
             .transpose()
     }
 
+    /// Check an immutable object's incarnation inside this writer without copying ciphertext.
+    pub(crate) fn get_segment_nonce(
+        &self,
+        channel: &Digest32,
+        kind: SegmentKind,
+        id: u64,
+    ) -> Result<Option<[u8; crate::atrest::sek::NONCE_LEN]>> {
+        let mixed = self
+            .txn
+            .open_table(SEGMENTS)
+            .map_err(storage("open segments"))?;
+        let small = self
+            .txn
+            .open_table(SMALL_SEGMENTS)
+            .map_err(storage("open small segments"))?;
+        for table in [&small, &mixed] {
+            if let Some(value) = table
+                .get((*channel, kind_code(kind), id))
+                .map_err(storage("read segment"))?
+            {
+                return crate::atrest::store::sealed_segment_parts(value.value())
+                    .map(|(nonce, _)| Some(nonce));
+            }
+        }
+        Ok(None)
+    }
+
     /// Read this transaction's bounded object without first copying an unbounded value.
     pub(crate) fn get_segment_bounded(
         &self,

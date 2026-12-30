@@ -12,6 +12,22 @@ use crate::node::drive::{AuthorPolicy, DeliveryIntent, DriveState, OwedDelivery}
 use crate::node::session_ingress::Completion;
 use crate::node::store::Batch;
 
+#[cfg(feature = "authority-candidate")]
+fn opening_record_count(body: &str) -> Result<u64> {
+    use vox_agentcomms::envelope::Envelope;
+
+    let envelope = Envelope::parse(body)
+        .map_err(|_| Error::MalformedAtRest("current Session opening envelope"))?;
+    if envelope.data["session_parts"].as_str().is_none() {
+        return Ok(1);
+    }
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value["part"][1].as_u64())
+        .filter(|count| *count != 0)
+        .ok_or(Error::MalformedAtRest("current Session opening parts"))
+}
+
 pub(crate) enum SessionWrite {
     Append {
         content: crate::node::content::SessionEntry,
@@ -128,6 +144,7 @@ pub(crate) struct PendingSession {
     refresh_changed: bool,
     policy_controls: Vec<(ControlSlot, VerifiedControl)>,
     policy_removals: Vec<ControlSlot>,
+    delivery_losses: Vec<(Digest32, u64)>,
     policy_preparing: bool,
     policy_missing: bool,
     policy_dirty: bool,
@@ -467,13 +484,54 @@ impl ChannelState {
             )?
             .observed_ms,
         );
+        let records = match &write {
+            SessionWrite::Refresh { .. } => WORK_ROWS as u64,
+            SessionWrite::Drive { .. } => WORK_ROWS as u64 + 1,
+            #[cfg(feature = "authority-candidate")]
+            SessionWrite::Append { content, .. }
+                if !crate::node::sessions::is_record(&content.body)
+                    && !crate::node::drive::is_key_changed(&content.session_id) =>
+            {
+                use super::super::session_projection::current_view;
+                let snapshot = store.snapshot()?;
+                match current_view::opening(
+                    &snapshot,
+                    &self.sek,
+                    &self.channel_id,
+                    &me,
+                    &content.session_id,
+                )? {
+                    Some(opening) => {
+                        let saved = opening.record(opening.id)?;
+                        let row = saved
+                            .row
+                            .as_ref()
+                            .ok_or(Error::MalformedAtRest("current Session opening unreadable"))?;
+                        opening_record_count(&row.body)?.saturating_add(1)
+                    }
+                    None => 1,
+                }
+            }
+            SessionWrite::Append { .. } => 1,
+            _ => 0,
+        };
         let drive_continuity = if !passive
             && authoring_error.is_none()
             && (removal_rotation
                 || !drive_lost.is_empty()
                 || self.drive.policy.is_none()
+                || self
+                    .drive
+                    .policy
+                    .as_ref()
+                    .is_some_and(|policy| memberships.get(&me) != Some(&policy.author_membership))
                 || self.drive.chain.as_ref().is_none_or(|chain| {
-                    chain.epoch() != self.epoch || chain.should_rotate(observed_now)
+                    chain.epoch() != self.epoch
+                        || chain.channel_id()
+                            != &crate::node::drive::policy_drive_channel(&self.channel_id)
+                        || chain.should_rotate(observed_now)
+                        || chain.next_iteration().saturating_add(records)
+                            > crate::group::state::ROTATE_AFTER_MESSAGES
                 })) {
             Some(self.prepare_drive_continuity(store)?)
         } else {
@@ -577,6 +635,7 @@ impl ChannelState {
             refresh_changed: false,
             policy_controls: Vec::new(),
             policy_removals: Vec::new(),
+            delivery_losses: Vec::new(),
             policy_preparing: false,
             policy_missing: false,
             policy_dirty: false,
@@ -909,6 +968,9 @@ impl PendingSession {
                 .append(store, sek, signer, content, completion.as_ref(), None)
                 .map(SessionSaved::Appended),
             SessionWrite::Refresh { owed } => {
+                if self.drive.chain.is_some() {
+                    self.reserve_records(store, sek, WORK_ROWS as u64)?;
+                }
                 self.reconcile_policy(store, sek, signer)?;
                 self.persist_policy_if_changed(store, sek)?;
                 self.refresh_records(store, sek, signer, &owed)
@@ -920,6 +982,8 @@ impl PendingSession {
                 {
                     self.begin_drive(store, sek)?;
                     self.drive.change_unsaid = None;
+                } else if self.drive.chain.is_some() {
+                    self.reserve_records(store, sek, WORK_ROWS as u64 + 1)?;
                 }
                 self.reconcile_policy(store, sek, signer)?;
                 self.persist_policy_if_changed(store, sek)?;
@@ -1085,6 +1149,7 @@ impl PendingSession {
         receiver_overlay::wrote_drive(&mut batch, sek, &self.room, self.receiver_version)?;
         batch.commit()?;
         self.drive_continuity_committed();
+        self.report_delivery_losses();
         self.policy_controls.clear();
         self.policy_removals.clear();
         self.policy_dirty = false;
@@ -1126,12 +1191,25 @@ impl PendingSession {
         receiver_overlay::wrote_drive(&mut batch, sek, &self.room, self.receiver_version)?;
         batch.commit()?;
         self.drive_continuity_committed();
+        self.report_delivery_losses();
         self.policy_controls.clear();
         self.policy_removals.clear();
         self.policy_dirty = false;
         self.committed_drive = Some(state);
         self.committed_change_unsaid = Some(self.drive.change_unsaid);
         Ok(())
+    }
+
+    fn report_delivery_losses(&mut self) {
+        for (member, generation) in self.delivery_losses.drain(..) {
+            eprintln!(
+                "vox: room {}: {} can no longer receive Drive generation {generation} from {}: \
+                 pending key-delivery capacity was reached; affected older Session history may remain unread",
+                crate::node::network::short_id(self.room),
+                crate::node::network::short_id(member),
+                crate::node::network::short_id(self.me),
+            );
+        }
     }
 
     fn queue_drive_continuity(&self, batch: &mut Batch<'_>) -> Result<()> {
@@ -1506,7 +1584,9 @@ impl PendingSession {
             .iter()
             .filter(|((peer, generation), owed)| {
                 policy.holders.get(peer) != Some(&owed.intent.grant)
-                    || *generation != position.generation && !owed.sealed
+                    || *generation != position.generation
+                        && !owed.sealed
+                        && !self.drive.releases.contains_key(&owed.intent.mark)
             })
             .map(|(key, _)| *key)
             .collect();
@@ -1597,9 +1677,38 @@ impl PendingSession {
                 return Err(Error::MalformedAtRest("Drive delivery before grant"));
             }
             if self.drive.owed.len() >= crate::node::drive::MAX_DRIVE_DELIVERY_INTENTS {
-                return Err(Error::SizeLimitExceeded("Drive delivery intents"));
+                self.retire_empty_deliveries(store, sek, position.generation)?;
+                if self.drive.owed.len() >= crate::node::drive::MAX_DRIVE_DELIVERY_INTENTS {
+                    let oldest = self
+                        .drive
+                        .owed
+                        .iter()
+                        .filter(|((_, generation), owed)| {
+                            *generation != position.generation && !owed.sealed
+                        })
+                        .map(|((peer, generation), owed)| {
+                            (*generation, owed.intent.mark.iteration, *peer)
+                        })
+                        .min();
+                    let Some((generation, _, peer)) = oldest else {
+                        return Err(Error::SizeLimitExceeded("Drive delivery intents"));
+                    };
+                    self.drive.owed.remove(&(peer, generation));
+                    self.delivery_losses.push((peer, generation));
+                    self.policy_removals.push(ControlSlot::Delivery {
+                        author: self.me,
+                        recipient: peer,
+                        generation,
+                    });
+                    self.policy_dirty = true;
+                }
             }
             if !self.drive.releases.contains_key(&mark) {
+                if self.drive.releases.len() >= crate::node::drive::MAX_DRIVE_CHAINS
+                    && !self.drop_oldest_unsealed_release(position.generation)
+                {
+                    return Err(Error::SizeLimitExceeded("Drive native releases"));
+                }
                 let (skdm, _) = self.drive.release_for(signer, &peer)?;
                 self.drive.releases.insert(mark, skdm.to_wire());
             }
@@ -1626,7 +1735,7 @@ impl PendingSession {
             .drive
             .owed
             .iter()
-            .filter(|((_, generation), owed)| *generation != live && owed.sealed)
+            .filter(|((_, generation), _)| *generation != live)
             .map(|((_, generation), _)| *generation)
             .collect();
         if generations.is_empty() {
@@ -1664,12 +1773,53 @@ impl PendingSession {
         Ok(())
     }
 
+    fn drop_oldest_unsealed_release(&mut self, live: u64) -> bool {
+        let Some(oldest) = self
+            .drive
+            .releases
+            .keys()
+            .filter(|mark| {
+                mark.generation != live
+                    && self
+                        .drive
+                        .owed
+                        .values()
+                        .any(|owed| !owed.sealed && owed.intent.mark == **mark)
+            })
+            .min()
+            .copied()
+        else {
+            return false;
+        };
+        let retired: Vec<_> = self
+            .drive
+            .owed
+            .iter()
+            .filter(|(_, owed)| !owed.sealed && owed.intent.mark == oldest)
+            .map(|(key, _)| *key)
+            .collect();
+        for (peer, generation) in retired {
+            self.drive.owed.remove(&(peer, generation));
+            self.delivery_losses.push((peer, generation));
+            self.policy_removals.push(ControlSlot::Delivery {
+                author: self.me,
+                recipient: peer,
+                generation,
+            });
+            self.policy_dirty = true;
+        }
+        self.retain_owed_releases();
+        true
+    }
+
     fn retain_owed_releases(&mut self) {
+        let live = self.drive.chain.as_ref().map(|chain| chain.chain_id());
         let needed: BTreeSet<_> = self
             .drive
             .owed
-            .values()
-            .map(|owed| owed.intent.mark)
+            .iter()
+            .filter(|((_, generation), owed)| !owed.sealed || Some(*generation) == live)
+            .map(|(_, owed)| owed.intent.mark)
             .collect();
         self.drive.releases.retain(|mark, _| needed.contains(mark));
     }
@@ -1857,6 +2007,7 @@ impl PendingSession {
             .get_mut(&(offer.recipient(), intent.mark.generation))
             .ok_or(Error::MalformedAtRest("Drive delivery intent missing"))?
             .sealed = true;
+        self.retain_owed_releases();
         let state = self.drive.to_state();
         let segment = seal_segment(sek, SegmentKind::KeyMaterial, SEG_DRIVE, &state)?;
         let mut batch = store.batch()?;
@@ -1893,7 +2044,14 @@ impl PendingSession {
             &control,
             refetch_unopenable.is_some(),
         )?;
-        private_controls::queue_spent_offer(&mut batch, sek, &self.room, &offer, control.hash())?;
+        private_controls::queue_spent_offer(
+            &mut batch,
+            sek,
+            &self.room,
+            &offer,
+            intent.mark.generation,
+            control.hash(),
+        )?;
         batch.put_segment(&self.room, SegmentKind::KeyMaterial, SEG_DRIVE, &segment)?;
         receiver_overlay::wrote_drive(&mut batch, sek, &self.room, self.receiver_version)?;
         batch.commit()?;
@@ -1925,14 +2083,7 @@ impl PendingSession {
             return Err(error);
         }
         governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
-        if self
-            .drive
-            .chain
-            .as_ref()
-            .is_none_or(|chain| chain.epoch() != self.epoch || chain.should_rotate(self.now))
-        {
-            self.begin_drive(store, sek)?;
-        }
+        self.reserve_records(store, sek, 1)?;
         self.reconcile_policy(store, sek, signer)?;
         self.persist_policy_if_changed(store, sek)?;
         #[cfg(feature = "authority-candidate")]
@@ -1949,6 +2100,22 @@ impl PendingSession {
             completion,
             (attention_after, None),
         )
+    }
+
+    /// Reserve a bounded write group before publishing its grants or records.
+    /// Each individual record also reserves its own slot.
+    fn reserve_records(&mut self, store: &Store, sek: &Sek, records: u64) -> Result<bool> {
+        let records = records.min(crate::group::state::ROTATE_AFTER_MESSAGES);
+        let rotate = self.drive.chain.as_ref().is_none_or(|chain| {
+            chain.epoch() != self.epoch
+                || chain.should_rotate(self.now)
+                || chain.next_iteration().saturating_add(records)
+                    > crate::group::state::ROTATE_AFTER_MESSAGES
+        });
+        if rotate {
+            self.begin_drive(store, sek)?;
+        }
+        Ok(rotate)
     }
 
     #[cfg(feature = "authority-candidate")]
@@ -1997,15 +2164,13 @@ impl PendingSession {
         let envelope = Envelope::parse(&row.body)
             .map_err(|_| Error::MalformedAtRest("current Session opening envelope"))?;
         let bundle = envelope.data["session_parts"].as_str();
-        let count = if bundle.is_some() {
-            serde_json::from_str::<serde_json::Value>(&row.body)
-                .ok()
-                .and_then(|v| v["part"][1].as_u64())
-                .filter(|count| *count != 0)
-                .ok_or(Error::MalformedAtRest("current Session opening parts"))?
-        } else {
-            1
-        };
+        let count = opening_record_count(&row.body)?;
+        if count.saturating_add(1) > crate::group::state::ROTATE_AFTER_MESSAGES {
+            // The lifecycle walk retains and refreshes unbounded metadata one
+            // record at a time. Copying it here would exhaust an undelivered
+            // generation and repeat the whole opening on every later body.
+            return Ok(());
+        }
         // Validate the whole selected bundle before writing any copy. Work and
         // resident memory depend on this metadata alone, never Session history.
         let mut id = opening.id;
@@ -2040,6 +2205,10 @@ impl PendingSession {
                     .next(id)?
                     .ok_or(Error::StreamRefused(floor_index::REFRESHING))?;
             }
+        }
+        if self.reserve_records(store, sek, count.saturating_add(1))? {
+            self.reconcile_policy(store, sek, signer)?;
+            self.persist_policy_if_changed(store, sek)?;
         }
         let mut id = opening.id;
         let mut replacement = opening.id;
@@ -2089,6 +2258,10 @@ impl PendingSession {
         (attention_after, current_opening): (Option<AttentionOpening>, Option<u64>),
     ) -> Result<Digest32> {
         governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
+        if self.reserve_records(store, sek, 1)? {
+            self.reconcile_policy(store, sek, signer)?;
+            self.persist_policy_if_changed(store, sek)?;
+        }
         let boundary =
             if attention_after.is_none() && crate::node::sessions::is_record(&content.body) {
                 Some(self.boundary(store, sek)?)

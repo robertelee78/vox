@@ -1206,6 +1206,19 @@ pub fn parse_session_gap_selector(text: &str) -> Option<[u8; 16]> {
     Some(selector)
 }
 
+/// An exact locally held original selecting one bounded private author page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PrivateHistorySelection {
+    /// Select history before this author's exact locally held private original.
+    Before {
+        /// Original author whose current permission authorizes the selection.
+        author: Digest32,
+        /// Exact locally held original; native code derives its signed coordinate.
+        entry: Digest32,
+    },
+}
+
 /// An explicit local request for bounded peer history. Cache queries never construct this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -1217,10 +1230,13 @@ pub enum HistoryDemandAction {
         /// Exact cached message before which the bounded interval is selected.
         before: Digest32,
     },
-    /// Recover the next bounded sequential private interval from this exact donor.
+    /// Recover a bounded private author page from this exact donor.
     PrivateRecover {
-        /// Exact donor whose next private interval is recovered.
+        /// Exact donor whose private interval is recovered.
         peer: Digest32,
+        /// Exact local anchor, or the next author's oldest held original when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<PrivateHistorySelection>,
     },
     /// Recover one exact saved discontinuity under its pinned donor and Drive grant.
     RecoverSessionGap {

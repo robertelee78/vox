@@ -15,6 +15,12 @@ use crate::node::store::Store;
 
 /// Position alone is only a lookup gate. The authenticated record format decides
 /// whether the original public verifier remains mandatory.
+pub(crate) enum SpentOfferState {
+    NotSpent,
+    Deliverable(u64),
+    Unavailable,
+}
+
 pub(crate) fn record_permission(
     permission: Permission,
     record: &crate::node::sessionstream::Record,
@@ -118,18 +124,37 @@ impl ChannelState {
             .map(|owed| owed.intent)
     }
 
-    /// Only the live generation retains a native release. An old grant/start is never
-    /// used to derive a retired secret in order to reseal an older delivery.
+    /// The live generation's first seal is preferred. A retained old release can only
+    /// seal its original, still-unsealed obligation for the same unchanged grant.
     /// Refetch is authorized only after the caller verifies the exact unopenable original.
     pub(crate) fn scoped_live_release(
         &self,
         member: Digest32,
         refetch: bool,
     ) -> Result<Option<(DeliveryIntent, Skdm)>> {
-        let Some(generation) = self.drive.chain.as_ref().map(|chain| chain.chain_id()) else {
+        let Some(live) = self.drive.chain.as_ref().map(|chain| chain.chain_id()) else {
             return Ok(None);
         };
-        let Some(owed) = self.drive.owed.get(&(member, generation)) else {
+        let selected = if refetch {
+            self.drive.owed.get(&(member, live))
+        } else if let Some(live_owed) = self
+            .drive
+            .owed
+            .get(&(member, live))
+            .filter(|owed| !owed.sealed)
+        {
+            Some(live_owed)
+        } else {
+            self.drive
+                .owed
+                .iter()
+                .filter(|((peer, generation), owed)| {
+                    *peer == member && *generation != live && !owed.sealed
+                })
+                .min_by_key(|((_, generation), owed)| (*generation, owed.intent.mark.iteration))
+                .map(|(_, owed)| owed)
+        };
+        let Some(owed) = selected else {
             return Ok(None);
         };
         if owed.sealed && !refetch {
@@ -142,13 +167,71 @@ impl ChannelState {
         if skdm.body.channel_id != crate::node::drive::policy_drive_channel(&self.channel_id)
             || skdm.body.epoch != self.epoch
             || skdm.body.author_id != self.me()
-            || skdm.body.chain_id != generation
+            || skdm.body.chain_id != owed.intent.mark.generation
         {
             return Err(Error::StreamRefused(
-                "private Session live release has a different key domain",
+                "private Session release has a different key domain",
             ));
         }
         Ok(Some((owed.intent, skdm)))
+    }
+
+    /// A spent offer can be skipped only when its already sealed original is still
+    /// deliverable under the current grant. A missing or retired original stays a
+    /// refusal so the receiver replaces the spent assignment.
+    pub(crate) fn scoped_spent_offer(
+        &self,
+        store: &Store,
+        offer: &VerifiedOffer,
+    ) -> Result<SpentOfferState> {
+        let snapshot = store.snapshot()?;
+        let Some(spent) =
+            private_controls::spent_offer(&snapshot, &self.sek, &self.channel_id, offer)?
+        else {
+            return Ok(SpentOfferState::NotSpent);
+        };
+        if spent.original_offer != offer.hash() {
+            return Ok(SpentOfferState::Unavailable);
+        }
+        let Some(generation) = spent.generation else {
+            return Ok(SpentOfferState::Unavailable);
+        };
+        let Some(state) = self.scoped_policy(store, offer.author())? else {
+            return Ok(SpentOfferState::Unavailable);
+        };
+        if !self.scoped_holders_current(store, &state.control, self.me(), offer.recipient())? {
+            return Ok(SpentOfferState::Unavailable);
+        }
+        let Some(saved) = private_controls::read(
+            &snapshot,
+            &self.sek,
+            &self.channel_id,
+            Slot::Delivery {
+                author: offer.author(),
+                recipient: offer.recipient(),
+                generation,
+            },
+        )?
+        else {
+            return Ok(SpentOfferState::Unavailable);
+        };
+        if saved.control.hash() != spent.original_delivery {
+            return Ok(SpentOfferState::Unavailable);
+        }
+        Ok(
+            if state
+                .control
+                .accepts_delivery(&saved.control, &offer.recipient())
+            {
+                SpentOfferState::Deliverable(generation)
+            } else {
+                SpentOfferState::Unavailable
+            },
+        )
+    }
+
+    pub(crate) fn scoped_holds_drive_generation(&self, author: Digest32, generation: u64) -> bool {
+        self.drive.receivers.contains_key(&(author, generation))
     }
 
     pub(crate) fn scoped_denial_revision(

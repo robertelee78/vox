@@ -146,7 +146,8 @@ pub struct DriveState {
     pub(crate) policy: Option<AuthorPolicy>,
     pub(crate) owed: BTreeMap<(Digest32, u64), OwedDelivery>,
     /// One exact native signed SKDM per release mark, shared by all obligations
-    /// at that mark, discarded when rotation replaces the native live origin.
+    /// at that mark. Rotation retains only marks still referenced by an unsealed
+    /// obligation; sealed old generations keep their original Delivery instead.
     pub(crate) releases: BTreeMap<Position, Zeroizing<Vec<u8>>>,
     /// Entries opened in a render pass, placed once its batch has committed.
     pub(crate) pending: Vec<(SessionRow, u64)>,
@@ -235,14 +236,28 @@ impl DriveState {
     /// Make `chain` this node's live drive generation, marking every member of `holders` owed it
     /// from its first entry.
     pub fn begin(&mut self, chain: SenderChain, holders: impl IntoIterator<Item = Digest32>) {
+        let same_domain = self.chain.as_ref().is_some_and(|previous| {
+            previous.channel_id() == chain.channel_id() && previous.epoch() == chain.epoch()
+        });
         let (_, origin) = chain.current_position();
         let live = chain.chain_id();
         self.marks = holders.into_iter().map(|m| (m, (live, 0))).collect();
         self.origin = Some(origin);
         self.chain = Some(chain);
-        // Native rotation replaces the old origin. Retaining its plaintext
-        // SKDM would silently extend that secret's lifetime.
-        self.releases.clear();
+        // Rotation replaces the old origin. Keep only signed release marks
+        // whose obligation still has not produced a Delivery; reconcile drops
+        // changed grants and empty generations.
+        if same_domain {
+            let unsealed: BTreeSet<_> = self
+                .owed
+                .values()
+                .filter(|owed| !owed.sealed)
+                .map(|owed| owed.intent.mark)
+                .collect();
+            self.releases.retain(|mark, _| unsealed.contains(mark));
+        } else {
+            self.releases.clear();
+        }
     }
 
     /// The members owed this node's live drive key: each of `members` (the room's, this node
@@ -667,15 +682,18 @@ impl DriveState {
                     return Err(bad());
                 }
             }
-            if releases.keys().any(|mark| {
-                chain.as_ref().is_none_or(|chain| {
-                    mark.generation != chain.chain_id() || mark.iteration > chain.next_iteration()
-                })
-            }) || owed.values().any(|owed| {
-                chain.as_ref().is_some_and(|chain| {
-                    owed.intent.mark.generation == chain.chain_id()
-                        && !releases.contains_key(&owed.intent.mark)
-                })
+            let live = chain.as_ref().map(|chain| chain.chain_id());
+            if releases.keys().any(|mark| match chain.as_ref() {
+                Some(chain) if mark.generation == chain.chain_id() => {
+                    mark.iteration > chain.next_iteration()
+                }
+                Some(chain) if mark.generation < chain.chain_id() => !owed
+                    .values()
+                    .any(|owed| !owed.sealed && owed.intent.mark == *mark),
+                _ => true,
+            }) || owed.iter().any(|((_, generation), owed)| {
+                (!owed.sealed || Some(*generation) == live)
+                    && !releases.contains_key(&owed.intent.mark)
             }) {
                 return Err(bad());
             }

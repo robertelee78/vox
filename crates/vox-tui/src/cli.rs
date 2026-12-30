@@ -1651,6 +1651,9 @@ pub struct RoomReadArgs {
     /// Exact donor fingerprint for --history private-recover.
     #[arg(long, requires = "history")]
     pub history_peer: Option<String>,
+    /// Exact private-history author fingerprint; pair with --before ENTRY and --history private-recover.
+    #[arg(long, requires_all = ["history", "history_peer", "before"])]
+    pub history_author: Option<String>,
     /// Exact lowercase 32-hex-digit selector printed by the Session coverage notice.
     #[arg(long, requires = "history")]
     pub history_gap: Option<String>,
@@ -2936,6 +2939,7 @@ pub fn run() -> ExitCode {
                                 a.history_instance.as_deref(),
                                 a.history_request.as_deref(),
                                 a.history_peer.as_deref(),
+                                a.history_author.as_deref(),
                                 a.history_gap.as_deref(),
                                 &crate::room_cli::Tagged {
                                     tags: a.tag.clone(),

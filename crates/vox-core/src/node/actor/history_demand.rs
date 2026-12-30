@@ -4,6 +4,7 @@ use super::{NetEvent, Node};
 use crate::hash::Digest32;
 use crate::node::api::{
     HistoryDemandAction as Action, HistoryDemandPhase as Phase, HistoryDemandStatus as Status,
+    PrivateHistorySelection,
 };
 use crate::node::channel::legacy_provisional::LegacyProvisionalOwner;
 use crate::node::channel::{ChannelState, ServedRoom};
@@ -1589,8 +1590,8 @@ impl Node {
                 self.accept_public(room, instance, action, reply);
                 None
             }
-            Action::PrivateRecover { peer } => {
-                self.accept_private(room, instance, peer, reply);
+            Action::PrivateRecover { peer, selection } => {
+                self.accept_private(room, instance, peer, selection, reply);
                 None
             }
             Action::RecoverSessionGap { selector } => {
@@ -2173,16 +2174,15 @@ impl Node {
         self.history_demand.public_tasks.push(task);
     }
 
-    /// A person's request for a private Session interval of `donor` (`private-recover`): the
-    /// interval past this node's live cursor for the donor, within the donor's current boundary
-    /// and past what this node already asked of the same donor incarnation and grant, saved and
-    /// owed to that donor's connection in the same step (ruling build order 6). Its original
-    /// donor, incarnation, bounds and Drive grant never change; another donor never serves it.
+    /// Select a bounded private author page, either before an exact local original or by
+    /// the existing author rotation. Its original donor, author, permission and signed
+    /// coordinate are saved unchanged and owed only to that donor's connection.
     fn accept_private(
         &mut self,
         room: Digest32,
         instance: [u8; 16],
         donor: Digest32,
+        selection: Option<PrivateHistorySelection>,
         reply: Reply,
     ) {
         let inputs = match self.public_inputs(room) {
@@ -2193,17 +2193,20 @@ impl Node {
             }
         };
         let now = self.now_ms().get();
-        let after = self
-            .history_demand
-            .public
-            .values()
-            .filter(|held| {
-                held.status.room == room
-                    && held.status.instance == instance
-                    && held.private.is_some_and(|private| private.donor == donor)
-            })
-            .max_by_key(|held| held.order)
-            .map(|held| held.author);
+        let after = if selection.is_none() {
+            self.history_demand
+                .public
+                .values()
+                .filter(|held| {
+                    held.status.room == room
+                        && held.status.instance == instance
+                        && held.private.is_some_and(|private| private.donor == donor)
+                })
+                .max_by_key(|held| held.order)
+                .map(|held| held.author)
+        } else {
+            None
+        };
         self.public_task(inputs, Some(reply), move |guard, inputs| {
             if donor == inputs.node {
                 return Err("Private history needs another member's computer as its donor.".into());
@@ -2212,9 +2215,13 @@ impl Node {
                 audience: donor,
                 ..public_binding(&guard, inputs, instance, now)?
             };
-            let scoped = guard
-                .scoped_archive_plan_after(&inputs.store, donor, None, after)
-                .map_err(|e| e.to_string())?;
+            let scoped = match selection {
+                Some(PrivateHistorySelection::Before { author, entry }) => {
+                    guard.scoped_archive_plan_before(&inputs.store, donor, author, entry, now)
+                }
+                None => guard.scoped_archive_plan_after(&inputs.store, donor, None, after),
+            }
+            .map_err(|e| e.to_string())?;
             let bounds = Bounds {
                 head: demand::scoped_head(binding, donor, &scoped),
                 lo: 1,

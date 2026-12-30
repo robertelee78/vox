@@ -248,6 +248,18 @@ impl PendingUpgrade {
                 matches!(ask.selection, scoped::Selection::Current { .. }),
             )?;
         }
+        if let Some(generation) = ask.answer_delivery {
+            self.scoped_delivery(
+                &snapshot,
+                sek,
+                state,
+                &peer,
+                generation,
+                &mut delivered,
+                &mut page,
+                matches!(ask.selection, scoped::Selection::Current { .. }),
+            )?;
+        }
         // The exact state is checked before any Current directory or raw author
         // index lookup. A stale state cannot serve a newer generation below.
         match &ask.selection {

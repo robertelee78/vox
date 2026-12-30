@@ -16,6 +16,7 @@ use crate::node::store::{Batch, Store};
 struct ArchiveCapture {
     guard: crate::node::actor::history_demand::PrivateGuard,
     plan: Option<crate::node::history_demand::ScopedPrivatePlan>,
+    policy: std::cell::Cell<Option<crate::node::channel::private_policy::PolicyStamp>>,
 }
 
 struct Native {
@@ -52,6 +53,10 @@ impl Native {
                 .map_err(Error::AppRefused)?;
             if let Some(plan) = &archive.plan {
                 channel.scoped_archive_current(&self.store, self.peer, plan)?;
+                let state = channel
+                    .scoped_policy(&self.store, plan.author)?
+                    .ok_or(Error::StreamRefused("private archive policy unavailable"))?;
+                archive.policy.set(Some(state.stamp));
             }
         }
         Ok(())
@@ -72,10 +77,21 @@ impl Native {
                 .guard
                 .check_native(&self.store, self.epoch)
                 .map_err(Error::AppRefused)?;
-            if let Some(plan) = &archive.plan {
-                self.shared
-                    .blocking_lock()
-                    .scoped_archive_current(&self.store, self.peer, plan)?;
+            if archive.plan.is_some() {
+                let expected = archive
+                    .policy
+                    .get()
+                    .ok_or(Error::StreamRefused("private archive policy unavailable"))?;
+                // The writer must never wait for the channel lock: an outgoing
+                // scan can hold it while waiting for this same writer.
+                if batch.get_segment_nonce(
+                    &self.room,
+                    crate::atrest::store::SegmentKind::PrivateControl,
+                    expected.id,
+                )? != Some(expected.nonce)
+                {
+                    return Err(Error::StreamRefused("private archive policy changed"));
+                }
             }
         }
         Ok(())
@@ -331,7 +347,7 @@ pub(crate) async fn preprocess(
                 native.private.incarnation,
                 native.removal,
             )?;
-            return Ok(policy);
+            return Ok((policy, None));
         }
         // A member without Drive cannot make Session preparation, rotation or
         // lifecycle work observable through a private-query wait or refusal.
@@ -347,7 +363,7 @@ pub(crate) async fn preprocess(
             if policy > denied {
                 return Err(Error::StreamRefused("private author unavailable"));
             }
-            return Ok(policy);
+            return Ok((policy, None));
         }
         // Reconcile the actual keyring even when no Session exists. Bounded lifecycle
         // work may continue later; its already-decided current key intent need not wait.
@@ -384,6 +400,7 @@ pub(crate) async fn preprocess(
                 }
             }
         }
+        let mut answer_delivery = None;
         if let Some(wire) = offer {
             let key = {
                 let channel = native.shared.blocking_lock();
@@ -391,11 +408,35 @@ pub(crate) async fn preprocess(
             };
             let offer =
                 Offer::read(&wire)?.verify(room, epoch, author, &key, (native.private.clock)())?;
-            let release = native
-                .shared
-                .blocking_lock()
-                .scoped_live_release(peer, refetch.is_some())?;
+            let release = {
+                use crate::node::channel::private_policy::exchange::SpentOfferState;
+                let channel = native.shared.blocking_lock();
+                match channel.scoped_spent_offer(&native.store, &offer)? {
+                    SpentOfferState::NotSpent => {
+                        channel.scoped_live_release(peer, refetch.is_some())?
+                    }
+                    SpentOfferState::Deliverable(generation) => {
+                        answer_delivery = Some(generation);
+                        None
+                    }
+                    SpentOfferState::Unavailable => {
+                        // A consumed offer is irrelevant when no key needs sealing.
+                        // In particular, Held removes its Delivery and intent before
+                        // the same request continues with ordinary activity.
+                        if channel
+                            .scoped_live_release(peer, refetch.is_some())?
+                            .is_some()
+                        {
+                            return Err(Error::StreamRefused(
+                                "private prekey offer was already spent",
+                            ));
+                        }
+                        None
+                    }
+                }
+            };
             if let Some((intent, skdm)) = release {
+                let bound = intent.mark.generation;
                 let context = native.shared.blocking_lock().scoped_join_context()?;
                 let ring = native.private.ring.upgrade().ok_or(Error::AtRestLocked)?;
                 let ring = ring.blocking_lock();
@@ -414,9 +455,10 @@ pub(crate) async fn preprocess(
                     offer,
                     refetch_unopenable: refetch,
                 })?;
+                answer_delivery = Some(bound);
             }
         }
-        Ok(policy)
+        Ok((policy, answer_delivery))
     })
     .await?;
     serving.holdings.scoped_acknowledged_policy(
@@ -425,8 +467,9 @@ pub(crate) async fn preprocess(
         serial,
         author,
         author_membership,
-        acknowledged,
+        acknowledged.0,
     );
+    ask.answer_delivery = acknowledged.1;
     serving.answered(room, peer);
     Ok(())
 }
@@ -480,6 +523,7 @@ pub(crate) struct ReceivedPage {
     /// Exact relay originals already rejected by native key admission. No coverage
     /// or archive completion may be claimed for records using those generations.
     pub unavailable: bool,
+    pub missing_keys: bool,
     pub offered_generations: Vec<u64>,
 }
 
@@ -560,6 +604,7 @@ pub(crate) async fn prepare_ask(
     selection: scoped::Selection,
     held_generations: Vec<u64>,
     unopenable: Option<scoped::Unopenable>,
+    refetch_offer: bool,
 ) -> crate::error::Result<PreparedAsk> {
     native(serving, room, epoch, peer, move |native| {
         let channel = native.shared.blocking_lock();
@@ -598,7 +643,7 @@ pub(crate) async fn prepare_ask(
             let ring = native.private.ring.upgrade().ok_or(Error::AtRestLocked)?;
             let mut ring = ring.blocking_lock();
             let now = (native.private.clock)();
-            let bundle = if unopenable.is_some() {
+            let bundle = if refetch_offer {
                 ring.refetch_private_bundle_for(native.signer.as_ref(), author, now)
             } else {
                 ring.private_bundle_for(native.signer.as_ref(), author, now)
@@ -625,6 +670,7 @@ pub(crate) async fn prepare_ask(
             held,
             offer,
             unopenable,
+            answer_delivery: None,
         };
         let channel = native.shared.blocking_lock();
         if !ask.may_send_to(
@@ -785,6 +831,7 @@ fn receive_page_native(
                 scanned: None,
                 unopenable,
                 unavailable: !skipped.is_empty(),
+                missing_keys: false,
                 offered_generations,
             },
             receipt_due,
@@ -793,6 +840,7 @@ fn receive_page_native(
     // Authorize the entire page before applying its first body. Legacy records
     // retain their unchanged public-floor and continuity checks in native Check.
     let mut scanned = None;
+    let mut missing_keys = false;
     for (wire, floor) in page.records.iter().zip(&page.floors) {
         let record = crate::node::sessionstream::Record::read(wire)?;
         let permission = native.shared.blocking_lock().scoped_record_permission(
@@ -834,6 +882,15 @@ fn receive_page_native(
         }
         let coordinate = scoped::Coordinate::of(&record);
         scanned = Some(scanned.map_or(coordinate, |old: scoped::Coordinate| old.max(coordinate)));
+        if author != native.private.node
+            && !native
+                .shared
+                .blocking_lock()
+                .scoped_holds_drive_generation(author, coordinate.generation)
+        {
+            skipped.insert(coordinate.generation);
+            missing_keys = true;
+        }
     }
     let mut latest = None;
     for wire in page.records {
@@ -886,6 +943,7 @@ fn receive_page_native(
             scanned,
             unopenable,
             unavailable: !skipped.is_empty(),
+            missing_keys,
             offered_generations,
         },
         receipt_due,
@@ -926,7 +984,11 @@ pub(crate) async fn begin_gap_recovery(
         room,
         epoch,
         donor,
-        Some(ArchiveCapture { guard, plan: None }),
+        Some(ArchiveCapture {
+            guard,
+            plan: None,
+            policy: std::cell::Cell::new(None),
+        }),
         None,
         move |native| {
             let mut plan = native.shared.blocking_lock().scoped_archive_plan(
@@ -1023,6 +1085,7 @@ pub(crate) async fn receive_archive(
         Some(ArchiveCapture {
             guard,
             plan: Some(captured),
+            policy: std::cell::Cell::new(None),
         }),
         Some((job, charge)),
         move |native| receive_page_native(native, ask, wire, bounds.entries),

@@ -1586,13 +1586,39 @@ impl PendingUpgrade {
         } else {
             None
         };
-        drop(snapshot);
         let control = control.verify(&self.room, self.epoch, key)?;
         if let (Some(policy), Body::Delivery { recipient, .. }) = (&policy, &control.body) {
             if !policy.control.accepts_delivery(&control, recipient) {
                 return Err(Error::StreamRefused("private Session delivery unavailable"));
             }
         }
+        let skip_empty_foreign_delivery = matches!(
+            (&policy, &control.body),
+            (
+                Some(policy),
+                Body::Delivery {
+                    recipient,
+                    mark,
+                    ..
+                }
+            ) if *recipient != self.me
+                && matches!(
+                    &policy.control.body,
+                    Body::State { effective, .. } if mark.generation < effective.generation
+                )
+                && matches!(
+                    crate::node::channel::session_projection::private_index::author_generation_empty(
+                        &snapshot,
+                        sek,
+                        &self.room,
+                        &control.author,
+                        self.epoch,
+                        mark.generation,
+                    )?,
+                    crate::node::channel::session_projection::private_index::AuthorIndex::Ready(true)
+                )
+        );
+        drop(snapshot);
         let mut batch = store.batch()?;
         batch.ruled();
         check(&batch)?;
@@ -1623,6 +1649,9 @@ impl PendingUpgrade {
         if matches!(&control.body, Body::Delivery { recipient, .. } if *recipient == self.me)
             && private_controls::is_rejected_in(&batch, sek, &self.room, &control)?
         {
+            return Ok(());
+        }
+        if skip_empty_foreign_delivery {
             return Ok(());
         }
         let changed = if matches!(slot, Slot::Current { .. }) {

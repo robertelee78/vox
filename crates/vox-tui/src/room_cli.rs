@@ -2462,9 +2462,12 @@ async fn request_history(
     before: Option<Digest32>,
     saved_request: Option<[u8; 16]>,
     private_peer: Option<Digest32>,
+    private_author: Option<Digest32>,
     gap: Option<[u8; 16]>,
 ) -> Result<vox_core::node::api::HistoryDemandStatus, AppError> {
-    use vox_core::node::api::{HistoryDemandAction as Action, HistoryDemandPhase as Phase};
+    use vox_core::node::api::{
+        HistoryDemandAction as Action, HistoryDemandPhase as Phase, PrivateHistorySelection,
+    };
     let chosen = match action {
         "newest" => Action::Newest,
         "private-recover" => Action::PrivateRecover {
@@ -2473,6 +2476,13 @@ async fn request_history(
                     "--history private-recover requires --history-peer FINGERPRINT".into(),
                 )
             })?,
+            selection: match (private_author, before) {
+                (Some(author), Some(entry)) => Some(PrivateHistorySelection::Before { author, entry }),
+                (None, None) => None,
+                _ => return Err(AppError::Usage(
+                    "--history private-recover requires --history-author AUTHOR and --before ENTRY together.".into(),
+                )),
+            },
         },
         "recover-session-gap" => Action::RecoverSessionGap {
             selector: gap.ok_or_else(|| {
@@ -2551,12 +2561,14 @@ pub async fn read(
     history_instance: Option<&str>,
     history_request: Option<&str>,
     history_peer: Option<&str>,
+    history_author: Option<&str>,
     history_gap: Option<&str>,
     tagged: &Tagged,
 ) -> Result<(), AppError> {
     let retained_instance = history_instance.map(parse_history_id).transpose()?;
     let retained_request = history_request.map(parse_history_id).transpose()?;
     let private_peer = history_peer.map(parse_cursor).transpose()?;
+    let private_author = history_author.map(parse_cursor).transpose()?;
     let gap = history_gap.map(|text| vox_core::node::api::parse_session_gap_selector(text)
         .ok_or_else(|| AppError::Usage("--history-gap requires the exact lowercase 32-hex-digit selector from the Session notice".into())))
         .transpose()?;
@@ -2567,10 +2579,22 @@ pub async fn read(
     if gap_action != gap.is_some() {
         return Err(AppError::Usage("Session gap actions require --history-gap SELECTOR; this selector is only for those actions.".into()));
     }
-    if private_peer.is_some() && history != Some("private-recover") {
+    if (private_peer.is_some() || private_author.is_some()) && history != Some("private-recover") {
         return Err(AppError::Usage(
             "Private history selectors require --history private-recover.".into(),
         ));
+    }
+    if history == Some("private-recover") {
+        if private_peer.is_none() {
+            return Err(AppError::Usage(
+                "--history private-recover requires --history-peer FINGERPRINT.".into(),
+            ));
+        }
+        if private_author.is_some() != before.is_some() {
+            return Err(AppError::Usage(
+                "--history private-recover requires --history-author AUTHOR and --before ENTRY together.".into(),
+            ));
+        }
     }
     if retained_instance.is_some() && !matches!(history, Some("status" | "cancel" | "resume")) {
         return Err(AppError::Usage(
@@ -2612,6 +2636,7 @@ pub async fn read(
             before,
             retained_request,
             private_peer,
+            private_author,
             gap,
         )
         .await
@@ -2643,18 +2668,19 @@ pub async fn read(
                 eprintln!("vox: history {:?}: {}", state.phase, state.detail);
             }
             Err(error) => {
-                // A failed network-history request must not erase or prevent cached reads.
-                eprintln!("vox: history request unavailable: {error}; showing cached messages");
+                // Failed peer requests leave cached messages intact; explicit recovery still reports failure.
                 if matches!(
                     action,
                     "status"
                         | "cancel"
                         | "resume"
+                        | "private-recover"
                         | "recover-session-gap"
                         | "acknowledge-session-gap"
                 ) {
                     return Err(error);
                 }
+                eprintln!("vox: history request unavailable: {error}; showing cached messages");
             }
         }
     }

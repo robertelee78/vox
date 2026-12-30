@@ -46,6 +46,89 @@ impl ChannelState {
         }
     }
 
+    /// An already-held original supplies only a scheduling boundary, never a new grant or
+    /// evidence of a complete prefix. Every fetched original still passes native admission,
+    /// including the unchanged original floor and continuity checks for legacy records.
+    pub(crate) fn scoped_archive_plan_before(
+        &self,
+        store: &Store,
+        donor: Digest32,
+        author: Digest32,
+        entry: Digest32,
+        now: u64,
+    ) -> Result<ScopedPrivatePlan> {
+        let unavailable = || Error::StreamRefused("private archive authority unavailable");
+        if author == self.me() {
+            return Err(unavailable());
+        }
+        self.prepare_scoped_probe(store, self.channel_id, self.epoch, &donor)?;
+        let state = self.scoped_policy(store, author)?.ok_or_else(unavailable)?;
+        if !self.scoped_holders_current(store, &state.control, donor, self.me())? {
+            return Err(unavailable());
+        }
+        let Body::State { holders, .. } = &state.control.body else {
+            return Err(unavailable());
+        };
+        let grant = holders.get(&self.me()).copied().ok_or_else(unavailable)?;
+
+        // No private hash or body lookup occurs until the author, donor and this reader
+        // are current holders under the author's authenticated current membership.
+        let snapshot = store.snapshot()?;
+        let id = private_index::find(&snapshot, &self.sek, &self.channel_id, &entry)?
+            .ok_or_else(unavailable)?;
+        let saved = self.private_at_in(&snapshot, id)?.ok_or_else(unavailable)?;
+        let record = &saved.record;
+        let header = &record.message.header;
+        let coordinate = Coordinate::of(record);
+        let channel = if record.uses_private_policy() {
+            crate::node::drive::policy_drive_channel(&self.channel_id)
+        } else {
+            crate::node::drive::drive_channel(&self.channel_id)
+        };
+        if record.hash() != entry
+            || record.room != self.channel_id
+            || header.author_id != author
+            || header.epoch != self.epoch
+            || header.channel_id != channel
+            || super::exchange::record_permission(
+                state.control.permits(
+                    &donor,
+                    &self.me(),
+                    &author,
+                    coordinate.epoch,
+                    coordinate.position(),
+                    |peer| self.scoped_membership(*peer),
+                ),
+                record,
+            ) == Permission::Refused
+        {
+            return Err(unavailable());
+        }
+        record.verify(
+            &self.channel_id,
+            self.authors.get(&author).ok_or_else(unavailable)?,
+        )?;
+        let now = now.max(
+            super::super::retention_clock::read_snapshot(&snapshot, &self.sek, &self.channel_id)?
+                .observed_ms,
+        );
+        if super::super::private_session::expired(
+            &saved,
+            now,
+            self.expiry(),
+            &super::super::entry_store::fence_snapshot(&snapshot, &self.sek, &self.channel_id),
+        )? {
+            return Err(unavailable());
+        }
+        Ok(ScopedPrivatePlan {
+            author,
+            author_membership: state.control.author_membership,
+            grant,
+            before: Some(coordinate),
+            legacy_gap: None,
+        })
+    }
+
     pub(crate) fn scoped_archive_plan(
         &self,
         store: &Store,

@@ -661,7 +661,7 @@ impl ChannelState {
         Ok(saved.attention_after)
     }
 
-    fn private_at_in(
+    pub(super) fn private_at_in(
         &self,
         snapshot: &crate::node::store::Snapshot,
         id: u64,

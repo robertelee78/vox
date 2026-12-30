@@ -94,6 +94,7 @@ impl Coordinate {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Selection {
     /// Permission bootstrap, including a recipient's denial; no activity lookup.
     Policy,
@@ -213,6 +214,9 @@ pub(crate) struct Ask {
     pub offer: Option<Vec<u8>>,
     /// The one original delivery the receiver could not open, not a blind replay request.
     pub unopenable: Option<Unopenable>,
+    /// Native-only original Delivery generation bound to this request's offer,
+    /// so the answer carries the key that the offer just sealed or reused. Never wire.
+    pub answer_delivery: Option<u64>,
 }
 
 /// One activity-independent private-format probe on the existing Session stream.
@@ -451,6 +455,7 @@ impl Ask {
             held,
             offer,
             unopenable,
+            answer_delivery: None,
         };
         if ask.wire()? != bytes {
             return Err(invalid());

@@ -204,6 +204,23 @@ A room coverage notice is separate from this Session's local older-page count. U
 following a donor boundary, or examining a saved interval under current Drive permission does not
 establish complete older history. Reading a page never starts network recovery or acknowledges a gap.
 
+To request a bounded earlier interval for one author, use an actual private activity entry already
+held by your node as the boundary:
+
+```sh
+vox room read ROOM --node NODE --history private-recover --history-peer DONOR --history-author AUTHOR --before ENTRY
+```
+
+`AUTHOR` is the full author fingerprint, `DONOR` is a currently authorized holder, and `ENTRY` is
+the full held private entry hash from that author. `--history-author` and `--before` are a pair;
+omitting both retains the default recovery before the oldest held activity. The boundary does not
+grant access or change your current Drive permission. For another node's Session in the Mac and
+iPhone screens, once local earlier pages are exhausted, **Recover older Session history from author**
+uses the first held activity as its boundary and asks the Session's original author. It fetches only
+when pressed. The screen action selects only this boundary; use the CLI to choose a different held entry.
+Read its outcome; a saved operation can be resumed or cancelled separately. This recovery does not
+complete or acknowledge the room's unresolved older-history gap.
+
 After an upgrade, an old donor-wide gap can say **Older Session history not fully recovered**.
 **Recover eligible older Session history** requests bounded history from currently eligible authors
 under your current Drive permission. It does not recover across a denied interval, change a grant
